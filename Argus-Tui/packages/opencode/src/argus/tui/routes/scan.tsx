@@ -9,12 +9,14 @@
  * recovery (e.g. reconnecting to a running engagement).
  */
 import { createMemo, createSignal, onMount, For, Show, onCleanup } from "solid-js"
+import { useKeyboard } from "@opentui/solid"
 import { useTheme } from "@tui/context/theme"
 import { Toast } from "@tui/ui/toast"
 import { DropdownMenu } from "@tui/ui/dropdown-menu"
 import { useRouteData } from "@tui/context/route"
 import { getScanState, initScan, addPhase, completePhase, resetScan, setPlannerModel, appendLog } from "../scan-store"
 import { responsiveBarWidth } from "../../shared/terminal"
+import { ArgusKeybindingBar, useArgusBack } from "./keybinding-bar"
 
 const SPINNER_CHARS = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
@@ -41,9 +43,46 @@ export function ScanDashboard() {
   const { theme } = useTheme()
   const [loading, setLoading] = createSignal(true)
   const [error, setError] = createSignal<string | null>(null)
+  const [retrying, setRetrying] = createSignal(false)
 
   // Reactive reads from ScanStore — updates instantly on mutation
   const scanState = getScanState()
+
+  // Escape (or clicking "back") leaves this view without touching the run: the
+  // footer binds it, and the failed-run actions reuse the same destination.
+  const { goBack } = useArgusBack()
+
+  /**
+   * Re-run a failed assessment in the same engagement.
+   *
+   * The engagement id is reused on purpose: a fresh one would leave the failed
+   * record behind and the screen would still be pointing at it. The runner
+   * flips the existing engagement back to RUNNING and this view keeps
+   * rendering the same scan state it already holds.
+   */
+  async function retry(): Promise<void> {
+    if (retrying()) return
+    setRetrying(true)
+    try {
+      const { runTuiAssessment } = await import("../assessment-run")
+      await runTuiAssessment(
+        { target: route.target, engagementId: route.engagementId, mode: "assess" },
+        { navigate: false },
+      )
+    } catch (e) {
+      appendLog(`Retry failed: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setRetrying(false)
+    }
+  }
+
+  // `r` retries only a failed run, so a keypress cannot restart work in flight.
+  useKeyboard((evt) => {
+    if (evt.name !== "r" || retrying() || scanState.status !== "failed") return
+    evt.preventDefault()
+    evt.stopPropagation()
+    void retry()
+  })
 
   onMount(async () => {
     try {
@@ -438,6 +477,28 @@ export function ScanDashboard() {
           </Show>
         </box>
       </Show>
+
+      {/* A failed run used to be a dead end that only reported the error. Give
+          the operator the two things they can actually do about it. */}
+      <Show when={scanState.status === "failed"}>
+        <box flexDirection="row" gap={1} paddingTop={1}>
+          <text fg={theme.error}>✗</text>
+          <text fg={theme.text}>Run failed —</text>
+          <box onMouseUp={() => void retry()}>
+            <text fg={retrying() ? theme.textMuted : theme.primary}>
+              {retrying() ? "⟳ retrying…" : "[retry]"}
+            </text>
+          </box>
+          <box onMouseUp={goBack}>
+            <text fg={theme.textMuted}>[back]</text>
+          </box>
+        </box>
+      </Show>
+
+      {/* Shared footer — this view has no prompt input, so say how to leave. */}
+      <ArgusKeybindingBar
+        hints={scanState.status === "failed" ? [{ keys: "r", label: retrying() ? "retrying…" : "retry" }] : []}
+      />
 
       <Toast />
 

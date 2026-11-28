@@ -9,6 +9,7 @@ import { useTheme } from "@tui/context/theme"
 import { useRoute } from "@tui/context/route"
 import { Toast, useToast } from "@tui/ui/toast"
 import { Tooltip } from "@tui/ui/tooltip"
+import { ArgusKeybindingBar } from "./keybinding-bar"
 
 /**
  * Read the planner model selection. Provider credentials and the fallback
@@ -236,6 +237,11 @@ export function ArgusDashboard() {
           </box>
         </box>
       </Show>
+
+      {/* Landing route — there is nothing behind it, so the bar advertises the
+          one global key that always works instead of a back action. */}
+      <ArgusKeybindingBar back={false} hints={[{ keys: "ctrl+c", label: "quit" }]} />
+
       <Toast />
     </box>
   )

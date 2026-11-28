@@ -2,6 +2,7 @@ import { createSignal, onMount, onCleanup, For, Show } from "solid-js"
 import { useTheme } from "@tui/context/theme"
 import { useRoute } from "@tui/context/route"
 import { Toast, useToast } from "@tui/ui/toast"
+import { ArgusKeybindingBar } from "./keybinding-bar"
 
 interface EngagementDetailProps {
   engagementId: string
@@ -216,6 +217,7 @@ export function EngagementDetail(props: EngagementDetailProps) {
         )}
       </Show>
       <box flexGrow={1} />
+      <ArgusKeybindingBar />
       <Toast />
     </box>
   )

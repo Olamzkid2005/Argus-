@@ -8,6 +8,7 @@ import { createSignal, createMemo, onMount, For, Show } from "solid-js"
 import { useTheme } from "@tui/context/theme"
 import { useRoute } from "@tui/context/route"
 import { Toast, useToast } from "@tui/ui/toast"
+import { ArgusKeybindingBar } from "./keybinding-bar"
 
 interface EngagementRow {
   id: string
@@ -137,6 +138,7 @@ export function EngagementBrowser() {
       </Show>
 
       <box flexGrow={1} />
+      <ArgusKeybindingBar />
       <Toast />
     </box>
   )

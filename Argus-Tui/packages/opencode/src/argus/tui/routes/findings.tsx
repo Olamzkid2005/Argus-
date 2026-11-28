@@ -9,6 +9,7 @@ import { useTheme } from "@tui/context/theme"
 import { useRouteData } from "@tui/context/route"
 import { navigateTo } from "@/argus/tui/navigator"
 import { Toast, useToast } from "@tui/ui/toast"
+import { ArgusKeybindingBar } from "./keybinding-bar"
 
 interface FindingRow {
   id: string
@@ -288,6 +289,8 @@ export function FindingsViewer() {
           </Show>
         </Show>
       </Show>
+
+      <ArgusKeybindingBar />
       <Toast />
     </box>
   )
