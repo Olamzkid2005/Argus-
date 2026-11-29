@@ -634,6 +634,15 @@ class TestUpdateHypothesesFromResult:
         assert _finding_supports_hypothesis(
             {**other_host, "cwe_id": "CWE-89"}, cwe_hyp
         )
+        # A shared-parameter hypothesis names no host: parameter match is it.
+        param_hyp = {
+            "root_cause_key": "shared_param:q",
+            "description": "Vulnerability on parameter 'q' across 2 endpoints",
+        }
+        assert _finding_supports_hypothesis(other_host, param_hyp)
+        assert not _finding_supports_hypothesis(
+            {**other_host, "parameter": "id"}, param_hyp
+        )
 
     @patch("database.repositories.hypothesis_repository.HypothesisRepository.update")
     def test_transport_failure_is_inconclusive_not_refuting(

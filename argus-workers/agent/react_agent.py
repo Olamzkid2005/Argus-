@@ -172,6 +172,12 @@ def _endpoint_host(value: str) -> str:
     return split.hostname or ""
 
 
+def _mentioned_host(text: str) -> str:
+    """First hostname-looking token in free text ('' when there is none)."""
+    match = re.search(r"\b([a-z0-9][a-z0-9.\-]*\.[a-z]{2,})\b", str(text or "").lower())
+    return match.group(1) if match else ""
+
+
 def _finding_family(finding: dict) -> str:
     family = str(finding.get("type") or finding.get("family") or "").upper()
     if not family:
@@ -238,7 +244,7 @@ def _finding_supports_hypothesis(finding: dict, hypothesis: dict) -> bool:
         shared = root.split(":", 1)[1]
         if not param or param != shared:
             return False
-        mentioned = _endpoint_host(desc)
+        mentioned = _mentioned_host(desc)
         return not mentioned or mentioned == host
 
     # Unscoped family-only hypothesis: overlap is all there is to go on.
