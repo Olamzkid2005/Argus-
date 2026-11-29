@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import time
 from typing import Any
@@ -35,6 +36,12 @@ logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 10
 BACKOFF_DELAYS = [1, 3, 5, 5, 10, 10, 15, 15, 30, 30]
+
+# Overall wall-clock budget for the attempt loop. The runner kills tools that
+# overrun their budget ("Tool execution timed out"), which discards the
+# result entirely; stopping just inside it returns a clean TIMEOUT finding
+# instead. Against a throttled target 10 attempts x 30s requests would burn
+# minutes — fail fast and let the runner move on.
 
 # Cookie names that indicate a JWT/bearer token
 TOKEN_COOKIE_NAMES = frozenset(
@@ -157,6 +164,10 @@ def run_login(
     login_url = endpoints.get("login_url")
 
     if not login_url:
+        if endpoints.get("network_unreachable"):
+            return _fail_result(
+                "NETWORK_UNREACHABLE", ERROR_CODES["NETWORK_UNREACHABLE"], ctx
+            )
         return _fail_result("FORM_NOT_FOUND", ERROR_CODES["FORM_NOT_FOUND"], ctx)
 
     fields: dict[str, Any] = endpoints.get("login_fields", {}) or {}
@@ -175,7 +186,19 @@ def run_login(
     #   - HTML forms: build body from extracted field names
     #   - API mode: try field name permutations with form-encoded, then JSON
 
+    budget = float(os.environ.get("ARGUS_LOGIN_BUDGET_SECONDS", "50"))
+    deadline = time.monotonic() + max(budget, 5)
+
     for attempt in range(MAX_RETRIES):
+        if time.monotonic() >= deadline:
+            result_data["attempts"] = attempt
+            result_data["error_code"] = "TIMEOUT"
+            return _fail_result(
+                "TIMEOUT",
+                f"Login endpoint unresponsive after {attempt} attempt(s) "
+                f"within the {budget:g}s budget — target may be throttling",
+                ctx,
+            )
         result_data["attempts"] = attempt + 1
 
         # Build credential payload
@@ -241,7 +264,7 @@ def run_login(
                 ):
                     if attempt < MAX_RETRIES - 1:
                         last_error = ERROR_CODES["INVALID_CREDENTIALS"]
-                        _rate_limit_backoff(attempt)
+                        _rate_limit_backoff(attempt, deadline)
                         continue
                     err_msg = last_error or ERROR_CODES["INVALID_CREDENTIALS"]
                     return _fail_result("INVALID_CREDENTIALS", err_msg, ctx)
@@ -295,7 +318,7 @@ def run_login(
             ):
                 if attempt < MAX_RETRIES - 1:
                     last_error = ERROR_CODES["INVALID_CREDENTIALS"]
-                    _rate_limit_backoff(attempt)
+                    _rate_limit_backoff(attempt, deadline)
                     continue
                 err_msg = last_error or ERROR_CODES["INVALID_CREDENTIALS"]
                 return _fail_result("INVALID_CREDENTIALS", err_msg, ctx)
@@ -303,7 +326,7 @@ def run_login(
             if "rate" in body_text and "limit" in body_text:
                 last_error = ERROR_CODES["RATE_LIMITED"]
                 result_data["error_code"] = "RATE_LIMITED"
-                _rate_limit_backoff(attempt)
+                _rate_limit_backoff(attempt, deadline)
                 continue
 
             if any(kw in body_text for kw in ("locked", "disabled")):
@@ -317,7 +340,7 @@ def run_login(
         except requests.RequestException as exc:
             last_error = str(exc)
             result_data["error_code"] = "NETWORK_ERROR"
-            _rate_limit_backoff(attempt)
+            _rate_limit_backoff(attempt, deadline)
             continue
 
     # All retries exhausted
@@ -428,7 +451,7 @@ def _extract_jwt(session: requests.Session) -> str | None:
     return None
 
 
-def _rate_limit_backoff(attempt: int) -> None:
+def _rate_limit_backoff(attempt: int, deadline: float | None = None) -> None:
     """Sleep with jittered backoff based on attempt number."""
     if attempt >= len(BACKOFF_DELAYS):
         delay = float(BACKOFF_DELAYS[-1])
@@ -436,8 +459,13 @@ def _rate_limit_backoff(attempt: int) -> None:
         delay = float(BACKOFF_DELAYS[attempt])
     jitter = random.uniform(0.5, 1.5)
     sleep_time = delay * jitter
+    if deadline is not None:
+        # Never sleep past the attempt-loop budget: oversleeping only delays
+        # the timeout result the next iteration would return anyway.
+        sleep_time = min(sleep_time, max(0.0, deadline - time.monotonic()))
     logger.debug("Rate limit backoff: sleeping %.1fs (attempt %d)", sleep_time, attempt)
-    time.sleep(sleep_time)
+    if sleep_time > 0:
+        time.sleep(sleep_time)
 
 
 def _fail_result(

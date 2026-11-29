@@ -62,7 +62,9 @@ ERROR_CODES: dict[str, str] = {
     "ACCOUNT_LOCKED": "Account locked or disabled",
     "2FA_REQUIRED": "Two-factor authentication required",
     "SESSION_FAILED": "Login succeeded but no session cookie was set",
+    "TIMEOUT": "Login endpoint unresponsive — attempt budget exhausted",
     # Generic
+    "NETWORK_UNREACHABLE": "Target unreachable during auth discovery — all probes failed with connection errors, not HTTP responses. Retry, do not report as no-auth-surface.",
     "UNKNOWN_FAILURE": "Operation failed for unspecified reason",
     "UNEXPECTED_RESPONSE": "Response format unexpected",
 }
@@ -110,12 +112,31 @@ def discover_auth_endpoints(
     if recon_crawled_paths:
         _check_recon_paths(recon_crawled_paths, target, result)
 
-    # Phase 2: Scan common paths (fallback)
+    # Phase 2: Scan common paths (fallback). _scan_common_paths reports
+    # (probes, failures): when every probe raises (Cloudflare edge refusing
+    # connections on one DNS answer, captive network, etc) the caller must
+    # report NETWORK_UNREACHABLE, not FORM_NOT_FOUND, so the executor retries
+    # instead of declaring "no auth surface to test". No extra requests are
+    # made — the counts come from the scan loop itself so mocked sessions
+    # with exact response sequences keep working.
+    network_probes = 0
+    network_failures = 0
     if not result["register_url"]:
-        _scan_common_paths(target, session, REGISTER_PATHS, result, "register")
+        _p, _f = _scan_common_paths(target, session, REGISTER_PATHS, result, "register")
+        network_probes += _p
+        network_failures += _f
 
     if not result["login_url"]:
-        _scan_common_paths(target, session, LOGIN_PATHS, result, "login")
+        _p, _f = _scan_common_paths(target, session, LOGIN_PATHS, result, "login")
+        network_probes += _p
+        network_failures += _f
+
+    result["network_unreachable"] = (
+        not result["register_url"]
+        and not result["login_url"]
+        and network_probes > 0
+        and network_failures >= network_probes
+    )
 
     # Extract form fields from discovered pages
     if result["register_url"]:
@@ -184,16 +205,22 @@ def _scan_common_paths(
     paths: list[str],
     result: dict[str, Any],
     form_type: str,
-) -> None:
+) -> tuple[int, int]:
     """Probe common auth endpoints to find registration/login forms.
 
     Detects both HTML forms and API-style endpoints.
+    Returns (probes, failures): probes is the number of HTTP attempts made,
+    failures the number that raised (no HTTP response). Callers use this to
+    distinguish network outage from a genuine absence of auth surface.
     """
     key = f"{form_type}_url"
+    probes = 0
+    failures = 0
 
     for path in paths:
         url = f"{target.rstrip('/')}/{path.lstrip('/')}"
         try:
+            probes += 1
             resp = session.get(url, timeout=5)
 
             if resp.ok:
@@ -206,7 +233,7 @@ def _scan_common_paths(
                     logger.debug(
                         "Form discovery: found %s URL (HTML form) at %s", form_type, url
                     )
-                    return
+                    return (probes, failures)
 
                 # JSON API endpoint (no HTML form)
                 if "json" in content_type or resp.text.strip().startswith("{"):
@@ -216,7 +243,7 @@ def _scan_common_paths(
                     logger.debug(
                         "Form discovery: found %s API endpoint at %s", form_type, url
                     )
-                    return
+                    return (probes, failures)
 
                 # Page has auth-related keywords (require at least 2 to reduce false positives)
                 body_lower = resp.text.lower()
@@ -239,7 +266,7 @@ def _scan_common_paths(
                         matches,
                         url,
                     )
-                    return
+                    return (probes, failures)
 
             # 405 Method Not Allowed — strong signal the endpoint exists but needs POST
             if resp.status_code == 405:
@@ -253,10 +280,13 @@ def _scan_common_paths(
                     form_type,
                     url,
                 )
-                return
+                return (probes, failures)
 
         except requests.RequestException:
+            failures += 1
             continue
+
+    return (probes, failures)
 
 
 def _extract_form_fields(html: str, form_type: str = "register") -> dict[str, str]:

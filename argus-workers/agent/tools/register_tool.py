@@ -136,6 +136,22 @@ def run_register(
 
         register_url = endpoints.get("register_url")
         if not register_url:
+            if endpoints.get("network_unreachable"):
+                return (
+                    UnifiedToolResult(
+                        tool_name="register",
+                        status=ToolStatus.NONZERO_EXIT,
+                        stdout=json.dumps(
+                            {
+                                "status": "failed",
+                                "error_code": "NETWORK_UNREACHABLE",
+                                "message": ERROR_CODES["NETWORK_UNREACHABLE"],
+                            }
+                        ),
+                        stderr=ERROR_CODES["NETWORK_UNREACHABLE"],
+                    ),
+                    ctx,
+                )
             return (
                 UnifiedToolResult(
                     tool_name="register",
