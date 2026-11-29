@@ -27,9 +27,6 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-from tools.scripts.sqli_polyglot_shim import (  # type: ignore
-    _fetch,
-)
 
 _OLLAMA_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
 _OLLAMA_MODEL = os.environ.get(
@@ -137,21 +134,9 @@ def _each_mutation(tpl: dict):
     """
     from tools.scripts.request_surface import send as _send  # type: ignore
     fields = tpl.get("fields") or {}
-    if tpl.get("kind", "get") == "get":
-        split = urllib.parse.urlsplit(tpl["url"])
-        query = urllib.parse.parse_qsl(split.query, keep_blank_values=True)
-        for i, (name, value) in enumerate(query):
-            def _sender(v, _split=split, _query=query, _i=i, _name=name):
-                mutated = list(_query)
-                mutated[_i] = (_name, v)
-                probe = urllib.parse.urlunsplit(
-                    _split._replace(query=urllib.parse.urlencode(mutated)))
-                try:
-                    return _fetch(probe)
-                except Exception:
-                    return None
-            yield _sender, name, value, i
-        return
+    # GET templates carry their parameters in `fields` too, so all four kinds
+    # share one authenticated sender. Building GET probes locally meant they
+    # bypassed request_surface and went out without cookies or tokens.
     for i, (name, value) in enumerate(fields.items()):
         def _sender(v, _name=name):
             try:

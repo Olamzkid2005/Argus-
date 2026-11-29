@@ -20,6 +20,26 @@ def _get_tpl(url="http://target/s?q=hello"):
     return {"kind": "get", "url": url, "fields": {"q": "hello"}}
 
 
+def _patch_body(monkeypatch, responder):
+    """Serve probe bodies through the one transport the shims now use.
+
+    Every method — GET included — goes through ``request_surface.send``, so
+    tests fake that instead of a shim-private fetch helper. ``responder``
+    receives the mutated query value and returns the response body.
+    """
+    import urllib.parse as up
+
+    def fake_send(tpl, values):
+        split = up.urlsplit(tpl["url"])
+        query = [(n, values.get(n, v)) for n, v in
+                 up.parse_qsl(split.query, keep_blank_values=True)]
+        value = query[0][1] if query else ""
+        return (responder(value), 200, 0.05)
+
+    monkeypatch.setattr(rs, "send", fake_send)
+    return fake_send
+
+
 # ── XSS context classification ────────────────────────────────────────────
 
 
@@ -47,24 +67,14 @@ def test_reflection_context_absent():
 
 def test_xss_escaped_echo_produces_no_hit(monkeypatch):
     tpl = _get_tpl()
-
-    def fake_fetch(url):
-        return ("<p>&lt;svg onload=llmprobe000000&gt;</p>", 200, 0.05)
-
-    monkeypatch.setattr(poly, "_fetch", fake_fetch)
+    _patch_body(monkeypatch, lambda _v: "<p>&lt;svg onload=llmprobe000000&gt;</p>")
     payloads = [("reflected", '{V}\"><svg onload=llmprobe{TOKEN}>')]
     assert poly._test_xss(tpl, payloads) == []
 
 
 def test_xss_text_reflection_is_weak_not_probable(monkeypatch):
     tpl = _get_tpl()
-
-    def fake_fetch(url):
-        import urllib.parse as up
-        q = up.parse_qs(up.urlsplit(url).query).get("q", [""])[0]
-        return (f"<p>echo {q}</p>", 200, 0.05)
-
-    monkeypatch.setattr(poly, "_fetch", fake_fetch)
+    _patch_body(monkeypatch, lambda q: f"<p>echo {q}</p>")
     payloads = [("reflected", "{V}-llmprobe{TOKEN}")]
     hits = poly._test_xss(tpl, payloads)
     assert len(hits) == 1
@@ -74,13 +84,7 @@ def test_xss_text_reflection_is_weak_not_probable(monkeypatch):
 
 def test_xss_executable_context_is_detected(monkeypatch):
     tpl = _get_tpl()
-
-    def fake_fetch(url):
-        import urllib.parse as up
-        q = up.parse_qs(up.urlsplit(url).query).get("q", [""])[0]
-        return (f'<input value="{q}" autofocus>', 200, 0.05)
-
-    monkeypatch.setattr(poly, "_fetch", fake_fetch)
+    _patch_body(monkeypatch, lambda q: f'<input value="{q}" autofocus>')
     payloads = [("event-handler", '{V}\" autofocus onfocus=llmprobe{TOKEN} x=\"')]
     hits = poly._test_xss(tpl, payloads)
     assert len(hits) == 1
@@ -93,13 +97,7 @@ def test_xss_executable_context_is_detected(monkeypatch):
 
 def test_cmdi_verbatim_echo_is_not_execution(monkeypatch):
     tpl = _get_tpl()
-
-    def fake_fetch(url):
-        import urllib.parse as up
-        q = up.parse_qs(up.urlsplit(url).query).get("q", [""])[0]
-        return (f"<p>ran: {q}</p>", 200, 0.05)
-
-    monkeypatch.setattr(poly, "_fetch", fake_fetch)
+    _patch_body(monkeypatch, lambda q: f"<p>ran: {q}</p>")
     payloads = [("separator-semi", ";echo llmprobe{TOKEN}")]
     hits = poly._test_cmdi(tpl, payloads)
     assert len(hits) == 1
@@ -110,16 +108,14 @@ def test_cmdi_verbatim_echo_is_not_execution(monkeypatch):
 def test_cmdi_consumed_separator_is_execution(monkeypatch):
     tpl = _get_tpl()
 
-    def fake_fetch(url):
-        import urllib.parse as up
-        q = up.parse_qs(up.urlsplit(url).query).get("q", [""])[0]
+    def responder(q):
         # Server executed: only the token output remains, wrapper consumed.
         if ";echo " in q:
             token = q.split(";echo ", 1)[1]
-            return (f"<p>{token}</p>", 200, 0.05)
-        return ("<p>hello</p>", 200, 0.05)
+            return f"<p>{token}</p>"
+        return "<p>hello</p>"
 
-    monkeypatch.setattr(poly, "_fetch", fake_fetch)
+    _patch_body(monkeypatch, responder)
     payloads = [("separator-semi", ";echo llmprobe{TOKEN}")]
     hits = poly._test_cmdi(tpl, payloads)
     assert len(hits) == 1

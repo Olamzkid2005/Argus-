@@ -16,9 +16,10 @@ on success, and an explicit clean negative when nothing is injectable.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import shutil
-import ssl
 import subprocess
 import sys
 import time
@@ -48,12 +49,23 @@ _INPUT_RE = re.compile(r"<input[^>]+name=[\"']([^\"']+)[\"']", re.I)
 
 
 def _fetch(url: str) -> tuple[str, int]:
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Argus)"})
-    with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
-        return resp.read(400_000).decode("utf-8", "replace"), resp.status
+    """Fetch a URL through the shared authenticated transport.
+
+    This used to build its own urllib request (UA header only, TLS verification
+    off), so crawl and native-probe requests ran anonymously even after login.
+    """
+    from tools.scripts import request_surface as _rs  # type: ignore
+
+    split = urllib.parse.urlsplit(url)
+    tpl = {
+        "kind": "get",
+        "url": url,
+        "fields": dict(urllib.parse.parse_qsl(split.query, keep_blank_values=True)),
+    }
+    result = _rs.send(tpl, {})
+    if result is None:
+        raise urllib.error.URLError(f"unreachable: {url}")
+    return result[0], result[1]
 
 
 def discover(target: str) -> list[str]:
@@ -104,6 +116,20 @@ def _run_sqlmap(binary: str, url: str, timeout: int) -> str:
         "--timeout=10", "--retries=0", "--flush-session",
         "--disable-coloring", "--output-dir", "/tmp/argus-sqlmap",
     ]
+    # The binary runs in its own process, so it cannot use the in-process
+    # transport; hand it the same authenticated session as headers instead of
+    # scanning anonymously.
+    _cookies = os.environ.get("ARGUS_AUTH_COOKIES", "").strip()
+    if _cookies:
+        try:
+            _jar = json.loads(_cookies)
+            if isinstance(_jar, dict) and _jar:
+                cmd.extend(["--cookie", "; ".join(f"{k}={v}" for k, v in _jar.items())])
+        except (ValueError, AttributeError):
+            pass
+    _bearer = os.environ.get("ARGUS_AUTH_BEARER", "").strip()
+    if _bearer:
+        cmd.extend(["--headers", f"Authorization: Bearer {_bearer}"])
     try:
         proc = subprocess.run(  # noqa: S603 — list form, url comes from the target's own links
             cmd, capture_output=True, text=True, timeout=timeout,

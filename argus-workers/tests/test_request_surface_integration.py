@@ -67,7 +67,37 @@ GRAPHQL_SCHEMA = {
                         "type": {"kind": "SCALAR", "name": "String"},
                     }
                 ]
-            }
+            },
+            # A mutation with a numeric argument and one argument shaped as
+            # an input object: the first must be tested, the second recorded
+            # as SKIPPED rather than guessed.
+            "mutationType": {
+                "fields": [
+                    {
+                        "name": "updateName",
+                        "args": [
+                            {
+                                "name": "id",
+                                "type": {
+                                    "kind": "NON_NULL",
+                                    "ofType": {"kind": "SCALAR", "name": "Int"},
+                                },
+                            },
+                            {
+                                "name": "input",
+                                "type": {
+                                    "kind": "NON_NULL",
+                                    "ofType": {
+                                        "kind": "INPUT_OBJECT",
+                                        "name": "NameInput",
+                                    },
+                                },
+                            },
+                        ],
+                        "type": {"kind": "SCALAR", "name": "Boolean"},
+                    }
+                ]
+            },
         }
     }
 }
@@ -211,6 +241,29 @@ def test_auth_headers_propagate(target, monkeypatch):
     tpl = {"kind": "get", "url": f"{target}/search?q=1", "fields": {"q": "1"}}
     assert rs.send(tpl, {}) is not None
     assert _Handler.seen_cookie == "session=abc123"
+
+
+def test_get_shim_probe_is_authenticated(target, monkeypatch):
+    """GET mutations must go through the authenticated transport, not a
+    shim-private fetch. Before this fix only POST/JSON/GraphQL carried the
+    session, so authenticated query-parameter testing ran anonymously."""
+    monkeypatch.setenv("ARGUS_AUTH_COOKIES", json.dumps({"session": "get-session"}))
+    tpl = {"kind": "get", "url": f"{target}/search?q=1", "fields": {"q": "1"}}
+    result = sqli._probe(tpl, "q", "1'")
+    assert result is not None
+    assert _Handler.seen_cookie == "session=get-session"
+
+
+def test_graphql_mutation_and_scalar_args_are_tested(target, monkeypatch, tmp_path):
+    monkeypatch.setenv("ARGUS_COVERAGE_FILE", str(tmp_path / "cov.jsonl"))
+    templates = rs.discover_templates(target, budget=20)
+    meta = [t.get("meta", {}) for t in templates if t["kind"] == "graphql"]
+    mutations = [m for m in meta if m.get("operation") == "mutation"]
+    assert mutations, "mutation fields must be probed, not just queries"
+    assert any(m.get("arg_type") == "Int" for m in mutations)
+    rows = [json.loads(line) for line in (tmp_path / "cov.jsonl").read_text().splitlines()]
+    skipped = [r["reason"] for r in rows if r["verdict"] == "SKIPPED"]
+    assert any("INPUT_OBJECT" in reason for reason in skipped), skipped
 
 
 def test_budget_overflow_reported_as_skipped(target, monkeypatch, tmp_path):

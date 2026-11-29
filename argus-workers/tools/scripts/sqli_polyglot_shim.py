@@ -143,49 +143,20 @@ def _llm_payloads(stack_hint: str, count: int = 12) -> list[tuple[str, str]]:
     return out
 
 
-def _fetch(url: str, timeout: int = 20) -> tuple[str, int, float]:
-    import ssl
-
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Argus)"})
-    started = time.monotonic()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            body = resp.read(400_000).decode("utf-8", "replace")
-            return body, resp.status, time.monotonic() - started
-    except urllib.error.HTTPError as http_err:
-        # 4xx/5xx is a response with evidence, not a transport failure.
-        try:
-            body = http_err.read(400_000).decode("utf-8", "replace")
-        except Exception:
-            body = ""
-        return body, http_err.code, time.monotonic() - started
-
-
 def _probe(tpl: dict, name: str, raw_value: str):
     """Send one mutated probe for a single field of a request template.
-    Returns (body, elapsed) or None on transport failure."""
+
+    Every method — GET included — goes through request_surface.send(), the one
+    authenticated transport. The shim used to build GET requests itself and
+    send them anonymously, so authenticated query-parameter testing silently
+    ran as a logged-out user.
+
+    Returns (body, elapsed) or None on transport failure.
+    """
     try:
         from tools.scripts.request_surface import send as _send  # type: ignore
-    except Exception:
-        _send = None  # pragma: no cover
-    if _send is None or tpl.get("kind", "get") == "get":
-        split = tpl.get("split") or urllib.parse.urlsplit(tpl["url"])
-        query = list(urllib.parse.parse_qsl(split.query, keep_blank_values=True))
-        idx = next((i for i, (n, _) in enumerate(query) if n == name), None)
-        if idx is None:
-            return None
-        query[idx] = (name, raw_value)
-        probe = urllib.parse.urlunsplit(
-            split._replace(query=urllib.parse.urlencode(query))
-        )
-        try:
-            body, _status, elapsed = _fetch(probe)
-            return body, elapsed
-        except (urllib.error.URLError, OSError):
-            return None
+    except Exception:  # pragma: no cover - request_surface always ships with the shim
+        return None
     try:
         r = _send(tpl, {name: raw_value})
     except Exception:
@@ -288,12 +259,9 @@ def _test_template(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
     if not fields:
         return []
     try:
-        if tpl.get("kind", "get") == "get":
-            base_body, _, _ = _fetch(tpl["url"])
-        else:
-            from tools.scripts.request_surface import send as _send  # type: ignore
-            _r = _send(tpl, {})
-            base_body = _r[0] if _r is not None else None
+        from tools.scripts.request_surface import send as _send  # type: ignore
+        _r = _send(tpl, {})
+        base_body = _r[0] if _r is not None else None
         if base_body is None:
             raise ValueError("baseline unreachable")
     except Exception as exc:

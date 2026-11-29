@@ -64,10 +64,42 @@ _AUTH_ENV_VARS = (
 
 
 def _ctx() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+    # Certificate verification is ON by default: auth headers must never go
+    # to an unauthenticated server. Lab/self-signed targets opt out via
+    # ARGUS_INSECURE_TLS=1 (internal targets the operator explicitly runs).
+    if os.environ.get("ARGUS_INSECURE_TLS", "").lower() in ("1", "true"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    return ssl.create_default_context()
+
+
+class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only within the same origin.
+
+    urllib's default handler forwards every header — including Cookie and
+    Authorization — to wherever the redirect points. Credentials must never
+    leave the origin they were issued for, so cross-origin redirects are
+    NOT followed: returning None makes urlopen hand back the 3xx response
+    itself, which still carries differential evidence.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        absolute = urllib.parse.urljoin(req.full_url, newurl)
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(absolute)
+        if (old.scheme, old.hostname, old.port) != (
+            new.scheme, new.hostname, new.port,
+        ):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, absolute)
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        _ScopedRedirectHandler, urllib.request.HTTPSHandler(context=_ctx())
+    )
 
 
 def auth_headers() -> dict[str, str]:
@@ -114,7 +146,7 @@ def _read(url: str, data: bytes | None = None,
     req = urllib.request.Request(url, data=data, headers=merged)
     started = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=_FETCH_TIMEOUT, context=_ctx()) as resp:
+        with _opener().open(req, timeout=_FETCH_TIMEOUT) as resp:
             return resp.read(400_000).decode("utf-8", "replace"), resp.status, (
                 time.monotonic() - started
             )
@@ -169,15 +201,35 @@ def _graphql_alive(url: str) -> bool:
         return False
 
 
-def _graphql_string_args(url: str) -> list[tuple[str, str, bool]]:
-    """Scalar-returning (field, arg) pairs taking String input, via introspection.
+_GRAPHQL_SCALARS = ("String", "ID", "Int", "Float", "Boolean")
 
-    Returns (field, arg_name, needs_typename) — needs_typename is True when the
-    field returns an object type, in which case probes select {__typename}.
-    Only scalar String args are returned; other types are skipped, not guessed.
+
+def _named_type(type_node: dict) -> tuple[str | None, str]:
+    """Unwrap NON_NULL/LIST to the underlying named type: (name, kind)."""
+    node = type_node or {}
+    while node.get("kind") in ("NON_NULL", "LIST") and node.get("ofType"):
+        node = node["ofType"]
+    return node.get("name"), node.get("kind") or ""
+
+
+def _graphql_testable_args(
+    url: str,
+) -> tuple[list[tuple[str, str, str, bool, str]], list[str]]:
+    """Testable (operation, field, arg, needs_typename, arg_type) triples.
+
+    Covers query AND mutation roots. Scalar-typed args are returned; an
+    INPUT_OBJECT/ENUM/custom-scalar arg is reported in the second list as a
+    SKIPPED reason, so unsupported shapes are recorded rather than guessed.
     """
     introspection = {
-        "query": "{__schema{queryType{fields{name args{name type{name kind ofType{name kind}}} type{name kind ofType{name}}}}}}"
+        "query": (
+            "{__schema{"
+            "queryType{fields{name args{name type{name kind ofType{name kind}}}"
+            " type{name kind ofType{name kind ofType{name kind}}}}}"
+            "mutationType{fields{name args{name type{name kind ofType{name kind}}}"
+            " type{name kind ofType{name kind ofType{name kind}}}}}"
+            "}}"
+        )
     }
     try:
         raw, status, _ = _read(
@@ -185,45 +237,57 @@ def _graphql_string_args(url: str) -> list[tuple[str, str, bool]]:
             headers={"Content-Type": "application/json"},
         )
         if status != 200:
-            return []
-        schema = json.loads(raw)["data"]["__schema"]["queryType"]["fields"] or []
-    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError):
-        return []
-    out: list[tuple[str, str, bool]] = []
-    for field in schema:
-        ftype = field.get("type") or {}
-        kind = ftype.get("kind")
-        if kind == "NON_NULL":
-            inner = ftype.get("ofType") or {}
-            scalar = inner.get("name")
-            needs_typename = False
-        elif kind == "SCALAR":
-            scalar = ftype.get("name")
-            needs_typename = False
-        elif kind == "OBJECT":
-            scalar, needs_typename = None, True
-        else:
-            continue
-        if scalar is not None and scalar not in (
-            "String", "Int", "Float", "Boolean", "ID",
-        ):
-            continue
-        for arg in field.get("args") or []:
-            atype = arg.get("type") or {}
-            aname = (atype.get("name") or ""
-                     if atype.get("kind") == "SCALAR"
-                     else ((atype.get("ofType") or {}).get("name")))
-            if aname in ("String", "ID"):
-                out.append((field["name"], arg["name"], needs_typename))
-                if len(out) >= 6:
-                    return out
-    return out
+            return [], [f"introspection HTTP {status}"]
+        schema = json.loads(raw)["data"]["__schema"]
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as exc:
+        return [], [f"introspection failed: {exc}"]
+    out: list[tuple[str, str, str, bool, str]] = []
+    skipped: list[str] = []
+    for root, op in (("queryType", "query"), ("mutationType", "mutation")):
+        for field in (schema.get(root) or {}).get("fields") or []:
+            ret_name, ret_kind = _named_type(field.get("type") or {})
+            if ret_kind == "OBJECT":
+                needs_typename = True
+            elif ret_kind == "SCALAR" and ret_name in _GRAPHQL_SCALARS:
+                needs_typename = False
+            else:
+                skipped.append(
+                    f"{op}.{field.get('name')}: return {ret_kind}/{ret_name}"
+                )
+                continue
+            for arg in field.get("args") or []:
+                arg_name, arg_kind = _named_type(arg.get("type") or {})
+                if arg_kind == "SCALAR" and arg_name in _GRAPHQL_SCALARS:
+                    out.append(
+                        (op, field["name"], arg["name"], needs_typename, arg_name)
+                    )
+                else:
+                    skipped.append(
+                        f"{op}.{field.get('name')}({arg.get('name')}): "
+                        f"arg {arg_kind}/{arg_name}"
+                    )
+    return out, skipped
 
 
-def _graphql_query(field: str, arg: str, value: str, needs_typename: bool) -> str:
+def _graphql_query(
+    field: str,
+    arg: str,
+    value: str,
+    needs_typename: bool,
+    arg_type: str = "String",
+) -> str:
     safe = value.replace("\\", "\\\\").replace('"', '\\"')
+    if arg_type in ("Int", "Float"):
+        try:
+            literal = str(int(float(str(value)))) if arg_type == "Int" else str(float(value))
+        except (TypeError, ValueError):
+            literal = "1"
+    elif arg_type == "Boolean":
+        literal = "true"
+    else:
+        literal = f'"{safe}"'
     sel = " { __typename }" if needs_typename else ""
-    return f'{{ probe: {field}({arg}: "{safe}"){sel} }}'
+    return f"{{ probe: {field}({arg}: {literal}){sel} }}"
 
 
 _GRAPHQL_PATHS = ("/graphql", "/api/graphql", "/v1/graphql", "/query", "/gql")
@@ -284,23 +348,29 @@ def discover_templates(target: str, budget: int = 8) -> list[dict]:
                 _add({"kind": "get", "url": f"{action_url}{sep}{query}",
                       "fields": dict(fields)})
 
+    # Every candidate path is probed: one endpoint that answers but hides its
+    # schema must not stop the search for a second endpoint that does not.
     for path in _GRAPHQL_PATHS:
         gql_url = urllib.parse.urljoin(base.rstrip("/") + "/", path.lstrip("/"))
         if not _graphql_alive(gql_url):
             continue
-        args = _graphql_string_args(gql_url)
+        args, skipped = _graphql_testable_args(gql_url)
+        for reason in skipped:
+            ledger("discovery", target,
+                   {"kind": "graphql", "url": gql_url, "fields": {}},
+                   "", "graphql", "SKIPPED", reason)
         if not args:
             ledger("discovery", target,
                    {"kind": "graphql", "url": gql_url, "fields": {}},
                    "", "graphql", "SKIPPED",
-                   "endpoint alive but introspection disabled — schema unknown")
-            break
-        for field, arg, needs_typename in args:
+                   "endpoint alive but introspection yielded no testable scalar args")
+            continue
+        for op, field, arg, needs_typename, arg_type in args:
             _add({"kind": "graphql", "url": gql_url,
                   "fields": {f"{field}.{arg}": "1"},
-                  "meta": {"field": field, "arg": arg,
-                           "needs_typename": needs_typename}})
-        break
+                  "meta": {"operation": op, "field": field, "arg": arg,
+                           "needs_typename": needs_typename,
+                           "arg_type": arg_type}})
     if dropped:
         print(f"request_surface: {dropped} template(s) beyond budget {budget} "
               "left untested (SKIPPED in ledger).", file=sys.stderr)
@@ -331,8 +401,10 @@ def send(tpl: dict, values: dict) -> tuple[str, int, float] | None:
             meta = tpl.get("meta") or {}
             key = next(iter(tpl["fields"]))
             value = values.get(key, "1")
-            query = _graphql_query(meta.get("field", ""), meta.get("arg", ""),
-                                   str(value), bool(meta.get("needs_typename")))
+            query = _graphql_query(
+                meta.get("field", ""), meta.get("arg", ""), str(value),
+                bool(meta.get("needs_typename")), meta.get("arg_type", "String")
+            )
             return _read(tpl["url"], data=json.dumps({"query": query}).encode(),
                          headers={"Content-Type": "application/json"})
     except (urllib.error.URLError, OSError):
