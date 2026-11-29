@@ -513,6 +513,7 @@ class ReActAgent:
                 cookies=cookies,
                 bearer=bearer,
                 csrf_token=getattr(ctx, "csrf_token", "") or "",
+                engagement_id=self.engagement_id or "",
             )
         except Exception:
             logger.debug("Auth env registration failed — shims run unauthenticated",
@@ -870,7 +871,7 @@ class ReActAgent:
                     from agent import auth_env as _auth_env
 
                     overlay = (
-                        _auth_env.env_for(scope_identity)
+                        _auth_env.env_for(scope_identity, self.engagement_id or "")
                         if auth_context and _auth_env.tool_accepts_auth(tn)
                         else {}
                     )

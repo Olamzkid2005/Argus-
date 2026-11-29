@@ -1509,6 +1509,14 @@ class MCPServer:
                 "SLACK_TOKEN",
                 "ARGUS_API_KEY",
                 "ARGUS_ALLOWED_GIT_HOSTS",
+                # Auth never survives from the parent process: every session
+                # in it shares this environment. A child receives only the
+                # overlay built below, for its engagement and identity.
+                "ARGUS_AUTH_HEADERS",
+                "ARGUS_AUTH_COOKIES",
+                "ARGUS_AUTH_BEARER",
+                "ARGUS_CSRF_TOKEN",
+                "ARGUS_API_AUTH_HEADER",
             }
             for _key in BLOCKED_ENV_VARS:
                 _env.pop(_key, None)
@@ -1530,7 +1538,8 @@ class MCPServer:
                 if _auth_env.tool_accepts_auth(name):
                     _env.update(
                         _auth_env.env_for_invocation(
-                            str((arguments or {}).get("identity") or "")
+                            str((arguments or {}).get("identity") or ""),
+                            engagement_id or "",
                         )
                     )
             except Exception:  # pragma: no cover - auth is optional

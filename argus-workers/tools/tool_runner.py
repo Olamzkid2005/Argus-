@@ -430,7 +430,6 @@ class ToolRunner:
         # `env_overlay` built from that identity's session — never from the
         # parent environment, which every tool would share.
         _passthrough = (
-            "ARGUS_API_AUTH_HEADER",
             "ARGUS_COVERAGE_FILE",
             "ARGUS_COVERAGE_BUDGET",
             "OLLAMA_HOST",

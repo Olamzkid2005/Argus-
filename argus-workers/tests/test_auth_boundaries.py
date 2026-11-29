@@ -75,11 +75,51 @@ def test_registry_never_writes_process_environment():
     assert auth_env.env_for("alice@example.com")["ARGUS_CSRF_TOKEN"] == "tok-123"
 
 
+_AUTH_VARS = (
+    "ARGUS_AUTH_HEADERS",
+    "ARGUS_AUTH_COOKIES",
+    "ARGUS_AUTH_BEARER",
+    "ARGUS_CSRF_TOKEN",
+    "ARGUS_API_AUTH_HEADER",
+)
+
+
 def test_tool_runner_does_not_inherit_auth_from_parent_env(monkeypatch, tmp_path):
-    monkeypatch.setenv("ARGUS_AUTH_HEADERS", '{"Cookie": "leak=1"}')
+    """Old-style exports in the parent must not reach any child, not even an
+    auth-consuming tool's baseline env (that comes from the overlay only)."""
+    for var in _AUTH_VARS:
+        monkeypatch.setenv(var, '{"Cookie": "leak=1"}' if "HEADERS" in var else "leak")
     runner = tool_runner_mod.ToolRunner(sandbox_dir=tmp_path)
-    env = runner._locked_env("nuclei")
-    assert "ARGUS_AUTH_HEADERS" not in env
+    for tool in ("nuclei", "semgrep", "llm_polyglot", "sqli_polyglot"):
+        env = runner._locked_env(tool)
+        for var in _AUTH_VARS:
+            assert var not in env, f"{var} leaked into {tool}'s environment"
+
+
+def test_same_identity_in_two_engagements_keeps_two_sessions():
+    """The same user logged into two engagements has two session cookies, and
+    neither registration may overwrite the other."""
+    auth_env.register_identity(
+        "user@example.com", cookies={"sid": "engagement-a"}, engagement_id="eng-a"
+    )
+    auth_env.register_identity(
+        "user@example.com", cookies={"sid": "engagement-b"}, engagement_id="eng-b"
+    )
+
+    a = json.loads(
+        auth_env.env_for("user@example.com", "eng-a")["ARGUS_AUTH_COOKIES"]
+    )
+    b = json.loads(
+        auth_env.env_for("user@example.com", "eng-b")["ARGUS_AUTH_COOKIES"]
+    )
+    assert a == {"sid": "engagement-a"}
+    assert b == {"sid": "engagement-b"}
+    # Without the engagement the session is ambiguous: hand out nothing.
+    assert auth_env.env_for("user@example.com") == {}
+    # A tool call in eng-a can never receive eng-b's cookie.
+    assert auth_env.env_for_invocation("user@example.com", "eng-a") == {
+        "ARGUS_AUTH_COOKIES": '{"sid": "engagement-a"}'
+    }
 
 
 def test_two_identities_never_share_credentials_on_the_wire(monkeypatch):
