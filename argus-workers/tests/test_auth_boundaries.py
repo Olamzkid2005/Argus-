@@ -122,6 +122,30 @@ def test_same_identity_in_two_engagements_keeps_two_sessions():
     }
 
 
+def test_explicit_engagement_never_falls_back_to_unscoped_credentials():
+    """An engagement-scoped tool call resolves only its own pair.
+
+    Falling back to a registration without an engagement would let a call in
+    one engagement run with credentials stored for another context.
+    """
+    auth_env.register_identity("user@example.com", cookies={"sid": "unscoped"})
+    auth_env.register_identity(
+        "user@example.com", cookies={"sid": "engagement-a"}, engagement_id="eng-a"
+    )
+
+    assert auth_env.env_for("user@example.com", "eng-missing") == {}
+    assert json.loads(
+        auth_env.env_for("user@example.com", "eng-a")["ARGUS_AUTH_COOKIES"]
+    ) == {"sid": "engagement-a"}
+
+
+def test_unscoped_lookup_still_works_without_an_engagement():
+    auth_env.register_identity("solo@example.com", cookies={"sid": "solo"})
+    assert json.loads(
+        auth_env.env_for("solo@example.com")["ARGUS_AUTH_COOKIES"]
+    ) == {"sid": "solo"}
+
+
 def test_two_identities_never_share_credentials_on_the_wire(monkeypatch):
     """End-to-end: identity registry -> isolated child env -> HTTP request.
 

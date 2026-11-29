@@ -90,12 +90,10 @@ def register_identity(
 
 def _resolve(identity: str, engagement_id: str | None) -> dict[str, str]:
     if engagement_id is not None:
-        exact = _CREDENTIALS.get((engagement_id, identity))
-        if exact is not None:
-            return dict(exact)
-        # Entries registered without an engagement (single-engagement runs,
-        # tests and callers that predate scoping) are still addressable.
-        return dict(_CREDENTIALS.get(("", identity), {}))
+        # An explicit engagement is an isolation boundary: only that exact
+        # pair may resolve. Falling back to an unscoped registration would
+        # hand one engagement's tool call credentials from another context.
+        return dict(_CREDENTIALS.get((engagement_id, identity), {}))
     matches = {
         json.dumps(entry, sort_keys=True): entry
         for (_eng, ident), entry in _CREDENTIALS.items()
