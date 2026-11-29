@@ -1911,7 +1911,8 @@ export class WorkflowRunner {
               }
               plan.phases.splice(i + 1 + insertOffset, 0, rp)
               insertOffset++
-              plan.errorRecovery[rp.phaseId] = "retry_once_then_skip"
+              plan.errorRecovery[rp.phaseId] = rp.errorRecovery ?? "retry_once_then_skip"
+              rp.errorRecovery = plan.errorRecovery[rp.phaseId]
               phaseProvenance.set(rp.phaseId, plannedPhaseProvenance(rp, "replan"))
               phaseRecords.set(rp.phaseId, {
                 id: rp.phaseId,

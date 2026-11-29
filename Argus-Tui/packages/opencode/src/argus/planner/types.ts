@@ -52,6 +52,13 @@ export interface PhaseExecutionRequest {
   config: Record<string, unknown>
   previousPhaseResults: PhaseExecutionResult[]
   approvalGateName?: string
+  /**
+   * The workflow author's recovery policy for this phase
+   * ("fail_fast" | "retry_once_then_skip" | "skip_and_continue").
+   * The executor honors this; when absent it infers a policy from the
+   * tool's own flags (destructive / requires_auth).
+   */
+  errorRecovery?: ErrorRecovery
   execution?: "deterministic" | "llm_driven"
   /** Whether tools in this phase execute in parallel or sequentially.
    *  Drawn from the workflow YAML `execution` property. */

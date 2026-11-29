@@ -372,8 +372,11 @@ export class WorkflowPlanner {
       }
 
       const pinnedInitial = def.required_capabilities.flatMap((cap) => toolsForInitial(cap as Capability))
+      // The map key MUST be the phase's own ID: the executor and the
+      // skip-if-no-tools checks look the policy up by phaseId.
+      const phaseId = `phase-${i}-${def.name}-${crypto.randomUUID().slice(0, 8)}`
       phases.push({
-        phaseId: `phase-${i}-${def.name}-${crypto.randomUUID().slice(0, 8)}`,
+        phaseId,
         name: def.name,
         workflowName: workflow.name,
         target,
@@ -386,6 +389,7 @@ export class WorkflowPlanner {
         previousPhaseResults: [],
         approvalGateName: def.approval_gate,
         toolExecution: def.execution,
+        errorRecovery: def.error_recovery,
       })
     }
 
@@ -393,7 +397,7 @@ export class WorkflowPlanner {
       workflow: workflow.name,
       phases,
       errorRecovery: Object.fromEntries(
-        workflow.phases.map((p, i) => [`phase-${i}-${p.name}`, p.error_recovery]),
+        phases.map((p) => [p.phaseId, p.errorRecovery ?? "skip_and_continue"]),
       ),
       planCreatedAt: new Date().toISOString(),
       ...(droppedPhases.length > 0 ? { degradations: droppedPhases } : {}),
@@ -612,6 +616,9 @@ export class WorkflowPlanner {
           previousPhaseResults: [],
           toolExecution: "sequential",
           replanCycle: true,
+          // Rule-driven exploitation follow-ups retry once; the runner
+          // honors this instead of guessing from tool flags.
+          errorRecovery: "retry_once_then_skip",
         }
         chainPhases.push(phase)
         for (const cap of unclaimedCaps) {
@@ -650,7 +657,10 @@ export class WorkflowPlanner {
       Capability.COMMAND_INJECTION,
       Capability.LATERAL_MOVEMENT,
     ]
-    const regularPhases = unhandled.filter((cap) => !chainedCapabilities.has(cap)).map((cap) => {
+          // Replan phases carry an explicit policy (rule-driven follow-ups retry
+      // once; the runner must not have to guess from tool flags).
+      const REPLAN_ERROR_POLICY = "retry_once_then_skip" as const
+      const regularPhases = unhandled.filter((cap) => !chainedCapabilities.has(cap)).map((cap) => {
       const provenance = capabilityProvenance.get(cap) ?? {
         source: llmProducedPhases ? ("replan-llm" as const) : ("replan-rule" as const),
         by: llmProducedPhases ? "worker-llm" : "local-planner",
@@ -684,6 +694,7 @@ export class WorkflowPlanner {
         previousPhaseResults: [],
         toolExecution: "sequential" as const,
         replanCycle: true,
+        errorRecovery: REPLAN_ERROR_POLICY,
       }
     })
 

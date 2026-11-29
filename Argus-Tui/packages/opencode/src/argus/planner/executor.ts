@@ -685,10 +685,19 @@ export class InProcessExecutor implements PhaseExecutor {
     this.rateLimiter.reset()
     this.throttleTracker.reset()
 
-    // Approval gate check runs BEFORE phase dispatch (including hybrid)
-    const gate = this.isFeatureEnabled(Feature.APPROVAL_GATES)
+    // Approval gate check runs BEFORE phase dispatch (including hybrid).
+    // Gates resolve at execution time, not just from the initial workflow's
+    // gate list: a dynamically inserted replan phase names its gate
+    // explicitly, and a registered gate that requires confirmation must gate
+    // that phase even when the initial workflow — or the pseudo-workflow
+    // "deterministic", which loads no gates at all — never loaded it.
+    let gate = this.isFeatureEnabled(Feature.APPROVAL_GATES)
       ? this.approvalService.needsApproval(phase, this.requiredGates)
       : null
+    if (!gate && this.isFeatureEnabled(Feature.APPROVAL_GATES) && phase.approvalGateName) {
+      const registered = this.approvalService.getGate(phase.approvalGateName)
+      if (registered?.require_confirmation) gate = registered
+    }
     if (gate) {
       const result = await this.approvalService.requestApproval(gate, phase.phaseId, phase.target)
       if (!result.approved) {
@@ -768,6 +777,22 @@ export class InProcessExecutor implements PhaseExecutor {
         if (!tool) {
           errors.push(`Tool ${step.tool} not found in registry`)
           recordDeterministicOutcome(step.tool, (step.capabilities?.[0] ?? phase.requiredCapabilities[0]) as Capability, "blocked", `Tool ${step.tool} not found in registry`)
+          continue
+        }
+        // Pipeline data dependencies are enforced, not advisory: a step
+        // whose inputs were never produced must not dispatch. Skipping is
+        // deliberate (not an error) and keeps the capability out of the
+        // covered set, since a success here could prove nothing.
+        if (step.satisfied === false) {
+          const missing = step.contracts?.consumes?.length
+            ? step.contracts.consumes.join(", ")
+            : "prerequisite data"
+          const reason = `missing prerequisite data: ${missing}`
+          if (execOptions.verbose) {
+            console.log(`[executor]  Skipping ${step.tool}: ${reason}`)
+          }
+          recordDeterministicOutcome(step.tool, (step.capabilities?.[0] ?? phase.requiredCapabilities[0]) as Capability, "blocked", reason)
+          deliberatelySkipped++
           continue
         }
         // The plan was built before the MCP worker connected, so it can name a
@@ -2067,6 +2092,9 @@ export class InProcessExecutor implements PhaseExecutor {
   }
 
   private resolveErrorRecovery(phase: PhaseExecutionRequest, toolName: string): ErrorRecovery {
+    // The workflow author's configured policy for this phase wins. Only
+    // when the phase carries none do we infer from the tool's own flags.
+    if (phase.errorRecovery) return phase.errorRecovery
     const tool = this.toolRegistry.getTool(toolName)
     if (tool?.destructive) return "fail_fast"
     if (tool?.requires_auth) return "skip_and_continue"

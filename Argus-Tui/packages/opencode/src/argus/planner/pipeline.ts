@@ -74,8 +74,11 @@ export function resolvePipeline(
     })
   }
 
-  if (remaining.length > 0 && remaining.length === prevSize) {
-    circular = true
+  // `circular` means a genuine dependency cycle among the remaining tools,
+  // not merely "stalled". A stall with only missing external prerequisites
+  // is a gap (reported in `gaps`), not a cycle.
+  if (remaining.length > 0) {
+    circular = hasDependencyCycle(remaining, available)
   }
 
   return {
@@ -83,6 +86,46 @@ export function resolvePipeline(
     gaps: [...gaps],
     circular,
   }
+}
+
+/**
+ * True cycle detection over the unorderable tool subgraph: edge
+ * consumer -> provider when the consumer needs a signal some remaining tool
+ * provides (and it is not already available). A cycle here means the tools
+ * mutually block each other; anything else is a missing external input.
+ */
+function hasDependencyCycle(
+  tools: Array<{ name: string; consumes?: string[]; provides?: string[] }>,
+  available: Set<string>,
+): boolean {
+  const byName = new Map(tools.map((t) => [t.name, t]))
+  const providersOf = new Map<string, string[]>()
+  for (const t of tools) {
+    for (const p of t.provides ?? []) {
+      const list = providersOf.get(p) ?? []
+      list.push(t.name)
+      providersOf.set(p, list)
+    }
+  }
+  const WHITE = 0
+  const GRAY = 1
+  const BLACK = 2
+  const color = new Map<string, number>()
+  const visit = (name: string): boolean => {
+    color.set(name, GRAY)
+    const tool = byName.get(name)
+    for (const need of tool?.consumes ?? []) {
+      if (available.has(need)) continue
+      for (const provider of providersOf.get(need) ?? []) {
+        const state = color.get(provider) ?? WHITE
+        if (state === GRAY) return true
+        if (state === WHITE && visit(provider)) return true
+      }
+    }
+    color.set(name, BLACK)
+    return false
+  }
+  return tools.some((t) => (color.get(t.name) ?? WHITE) === WHITE && visit(t.name))
 }
 
 export function formatPipelineGaps(gaps: string[], availableTools: string[]): string {
