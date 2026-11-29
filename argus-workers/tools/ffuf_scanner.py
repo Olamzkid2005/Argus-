@@ -16,13 +16,25 @@ Usage::
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 
+from parsers.parsers.ffuf import FfufParser
 from tool_core.base import AbstractTool, ToolContext
 from tool_core.result import ToolStatus, UnifiedToolResult
 from tools.tool_runner import ToolRunner
 from utils.logging_utils import ScanLogger
 
 logger = logging.getLogger(__name__)
+
+
+def _read_output_file(path: str) -> str:
+    """Best-effort read of ffuf's -o JSON (partial when -maxtime stopped it)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return ""
 
 
 class FfufScanner(AbstractTool):
@@ -58,6 +70,9 @@ class FfufScanner(AbstractTool):
             import os
 
             for base in (
+                # The repo's own wordlists travel with the checkout, so a
+                # fresh clone works without system wordlist packages.
+                os.path.join(os.path.dirname(os.path.dirname(__file__)), "wordlists"),
                 "/usr/share/wordlists",
                 "/usr/share/ffuf",
                 os.path.expanduser("~/wordlists"),
@@ -84,7 +99,21 @@ class FfufScanner(AbstractTool):
 
         slog.tool_start("ffuf", [target])
 
-        args = ["-u", target, "-w", wordlist_path, "-json"]
+        # Bound ffuf's own runtime just inside our timeout and capture results
+        # to a file: against a throttled target (e.g. ~10 req/s observed on a
+        # Heroku-hosted app) a full wordlist outruns any sane tool budget, and
+        # without -o the kill discards everything found so far. -maxtime makes
+        # ffuf stop itself and still emit the partial result set.
+        scan_budget = max(int(timeout) - 20, 30)
+        out_fd, out_path = tempfile.mkstemp(prefix="ffuf-", suffix=".json")
+        os.close(out_fd)
+        args = [
+            "-u", target,
+            "-w", wordlist_path,
+            "-json",
+            "-o", out_path,
+            "-maxtime", str(scan_budget),
+        ]
         if aggressiveness == "aggressive":
             args.extend(["-t", "100", "-mc", "all"])
         elif aggressiveness == "high":
@@ -96,12 +125,28 @@ class FfufScanner(AbstractTool):
             if not tool_result.success:
                 if tool_result.status == ToolStatus.TIMEOUT:
                     # ffuf may time out on large wordlists — return partial results if any
-                    if not tool_result.stdout:
+                    partial_stdout = tool_result.stdout or _read_output_file(out_path)
+                    if not partial_stdout:
                         slog.tool_complete("ffuf", success=False)
                         result.status = ToolStatus.TIMEOUT
-                        result.error_message = tool_result.error_message
+                        result.error_message = (
+                            tool_result.error_message
+                            or f"ffuf exceeded its {scan_budget}s scan budget "
+                            "with no results recorded"
+                        )
                         result.mark_finished()
                         return result
+                    parsed = FfufParser().parse(partial_stdout)
+                    for finding in parsed:
+                        finding["source_tool"] = self.tool_name
+                        finding["partial"] = True
+                    result.findings = parsed
+                    result.status = ToolStatus.SUCCESS
+                    slog.tool_complete(
+                        "ffuf", success=True, findings=len(parsed)
+                    )
+                    result.mark_finished()
+                    return result
 
                 else:
                     slog.tool_complete("ffuf", success=False)
@@ -111,10 +156,8 @@ class FfufScanner(AbstractTool):
                     result.mark_finished()
                     return result
 
-            # Parse stdout JSON
-            from parsers.parsers.ffuf import FfufParser
-
-            parsed = FfufParser().parse(tool_result.stdout or "")
+            # Parse stdout JSON (fall back to the -o file if stdout is empty)
+            parsed = FfufParser().parse(tool_result.stdout or _read_output_file(out_path))
 
             for finding in parsed:
                 finding["source_tool"] = self.tool_name
@@ -126,6 +169,12 @@ class FfufScanner(AbstractTool):
             logger.warning("FfufScanner failed for %s: %s", target, e)
             result.status = ToolStatus.EXCEPTION
             result.error_message = str(e)
+
+        finally:
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
 
         result.mark_finished()
         return result
