@@ -32,6 +32,26 @@ describe("resolvePipeline", () => {
     expect(result.steps[0].satisfied).toBe(false)
   })
 
+  test("missing external prerequisite is a gap, not a circular dependency", () => {
+    // A stall with only missing external inputs must not be reported as
+    // circular: nothing in the remaining set provides what is missing.
+    const tools = [
+      { name: "dalfox", capabilities: ["xss_detection"], consumes: ["endpoints"], provides: ["xss_findings"] },
+      { name: "nuclei", capabilities: ["web_recon"], consumes: ["target"], provides: ["vulnerabilities"] },
+    ]
+    const result = resolvePipeline(tools, ["target"])
+    expect(result.circular).toBe(false)
+    expect(result.gaps).toContain("endpoints")
+  })
+
+  test("self-dependency is circular", () => {
+    const tools = [
+      { name: "loopy", capabilities: [], consumes: ["loop_data"], provides: ["loop_data"] },
+    ]
+    const result = resolvePipeline(tools, ["target"])
+    expect(result.circular).toBe(true)
+  })
+
   test("circular dependency detection", () => {
     const tools = [
       { name: "a", capabilities: [], consumes: ["b_data"], provides: ["a_data"] },

@@ -127,6 +127,40 @@ describe("InProcessExecutor", () => {
     })
   })
 
+  describe("execution-time approval gates for replanned phases", () => {
+    function gatedExec() {
+      const flags = new FeatureFlags({ [Feature.APPROVAL_GATES]: true })
+      const exec = new InProcessExecutor(
+        mockToolRegistry as any,
+        mockBridge as any,
+        new ConfidenceEngine(),
+        // Workflow whose own gate list is EMPTY (like the deterministic
+        // pseudo-workflow, or quick_scan with destructive_tools: false).
+        mockWorkflowRegistry as any,
+      )
+      exec.setFeatureFlags(flags)
+      exec.loadGates("test")
+      return exec
+    }
+
+    test("dynamically inserted destructive phase is gated even when the initial workflow loads no gates", async () => {
+      // Regression test: a replan phase naming approvalGateName
+      // destructive_tools must be approved at execution time, not only when
+      // the initial workflow happened to load that gate.
+      const exec = gatedExec()
+      const phase = makePhase({ approvalGateName: "destructive_tools" })
+      const result = await exec.execute(phase)
+      expect(result.status).toBe("skipped")
+      expect(result.errors.length).toBeGreaterThan(0)
+    })
+
+    test("phase without a gate name still runs when the workflow loads no gates", async () => {
+      const exec = gatedExec()
+      const result = await exec.execute(makePhase())
+      expect(["completed", "partial"]).toContain(result.status)
+    })
+  })
+
   describe("destructive tool confirmation (per-tool)", () => {
     test("non-destructive tool does NOT trigger per-tool destructive confirmation", async () => {
       // Non-destructive tool should proceed normally without any confirmation
@@ -271,6 +305,64 @@ describe("InProcessExecutor", () => {
       expect(result.status).toBe("completed")
       expect(result.findings.length).toBeGreaterThan(0)
     })
+
+    function makeFailingBridge(calls: string[]) {
+      return {
+        ...mockBridge,
+        callTool: async (name: string) => {
+          calls.push(name)
+          throw new Error("Tool failed")
+        },
+      }
+    }
+
+    function failingPhaseWithPolicy(policy: PhaseExecutionRequest["errorRecovery"]) {
+      return makePhase({
+        config: {
+          pipelineSteps: [
+            { tool: "test-tool", capabilities: ["web_recon"], consumes: [], provides: [] },
+          ],
+        },
+        ...(policy === undefined ? {} : { errorRecovery: policy }),
+      })
+    }
+
+    test("phase fail_fast policy stops after one attempt", async () => {
+      const calls: string[] = []
+      const exec = new InProcessExecutor(mockToolRegistry as any, makeFailingBridge(calls) as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+      exec.loadGates("test")
+      const result = await exec.execute(failingPhaseWithPolicy("fail_fast"))
+      expect(calls).toEqual(["test-tool"])
+      expect(result.errors.join(" ")).toContain("fail_fast")
+    })
+
+    test("phase retry_once_then_skip policy retries the failing tool", async () => {
+      const calls: string[] = []
+      const exec = new InProcessExecutor(mockToolRegistry as any, makeFailingBridge(calls) as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+      exec.loadGates("test")
+      const result = await exec.execute(failingPhaseWithPolicy("retry_once_then_skip"))
+      expect(calls).toEqual(["test-tool", "test-tool"])
+      expect(result.errors.join(" ")).toContain("1 retry")
+    })
+
+    test("phase skip_and_continue policy does not retry", async () => {
+      const calls: string[] = []
+      const exec = new InProcessExecutor(mockToolRegistry as any, makeFailingBridge(calls) as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+      exec.loadGates("test")
+      const result = await exec.execute(failingPhaseWithPolicy("skip_and_continue"))
+      expect(calls).toEqual(["test-tool"])
+      expect(result.errors.join(" ")).toContain("no retry")
+    })
+
+    test("phase without a policy falls back to tool-flag inference", async () => {
+      // test-tool is neither destructive nor auth-gated, so the inferred
+      // policy is retry_once_then_skip: two attempts.
+      const calls: string[] = []
+      const exec = new InProcessExecutor(mockToolRegistry as any, makeFailingBridge(calls) as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+      exec.loadGates("test")
+      await exec.execute(failingPhaseWithPolicy(undefined))
+      expect(calls).toEqual(["test-tool", "test-tool"])
+    })
   })
 
   describe("parallel execution", () => {
@@ -357,6 +449,47 @@ describe("InProcessExecutor", () => {
       // Only the runnable tool is dispatched, and the phase is not failed by
       // the two the worker cannot run.
       expect(called).toEqual(["httpx-like"])
+      expect(result.errors).toEqual([])
+    })
+
+    test("unsatisfied pipeline step is skipped without dispatching", async () => {
+      // Regression test: a step whose prerequisite data was never produced
+      // must not dispatch, and must not fail the phase.
+      const called: string[] = []
+      const bridge = {
+        ...mockBridge,
+        callTool: async (name: string) => {
+          called.push(name)
+          return { success: true, data: [{ id: "f1", title: `finding from ${name}`, severity: 2, confidence: 0 }], durationMs: 5 }
+        },
+      }
+      const toolRegistry = {
+        ...mockToolRegistry,
+        getTool: (name: string) => ({ name, capabilities: ["web_recon"], requires_auth: false, destructive: false, timeout_seconds: 30 }),
+      }
+      const exec = new InProcessExecutor(toolRegistry as any, bridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+      exec.loadGates("test")
+      const phase = makePhase({
+        config: {
+          pipelineSteps: [
+            {
+              tool: "blocked-tool",
+              capabilities: ["web_recon"],
+              contracts: { consumes: ["endpoints"], provides: [] },
+              satisfied: false,
+            },
+            {
+              tool: "test-tool",
+              capabilities: ["web_recon"],
+              contracts: { consumes: ["target"], provides: [] },
+              satisfied: true,
+            },
+          ],
+        },
+      })
+      const result = await exec.execute(phase)
+      // The unsatisfied step never dispatches; the satisfied step runs.
+      expect(called).toEqual(["test-tool"])
       expect(result.errors).toEqual([])
     })
 

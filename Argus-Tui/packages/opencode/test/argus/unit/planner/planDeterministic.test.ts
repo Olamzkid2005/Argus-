@@ -62,6 +62,20 @@ describe("planDeterministic", () => {
     expect(plan.errorRecovery["phase-5-reporting"]).toBe("skip_and_continue")
   })
 
+  test("error recovery map is keyed by exact phase IDs", () => {
+    const plan = planDeterministic("https://example.com")
+    const ids = plan.phases.map((p) => p.phaseId)
+    expect(new Set(Object.keys(plan.errorRecovery ?? {}))).toEqual(new Set(ids))
+  })
+
+  test("each phase carries its own error recovery policy", () => {
+    const plan = planDeterministic("https://example.com")
+    for (const phase of plan.phases) {
+      expect(phase.errorRecovery).toBeDefined()
+      expect(phase.errorRecovery).toBe(plan.errorRecovery[phase.phaseId])
+    }
+  })
+
   test("sets workflow to deterministic", () => {
     const plan = planDeterministic("https://example.com")
     expect(plan.workflow).toBe("deterministic")
