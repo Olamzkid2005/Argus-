@@ -1,0 +1,222 @@
+"""End-to-end request-surface tests against a live fixture HTTP server.
+
+Spins up a stdlib HTTP server with GET/SQLi, POST form, POST JSON and
+GraphQL endpoints, then verifies discovery, differentials and the coverage
+ledger across all four request kinds - no mocks on the transport path.
+"""
+
+import json
+import os
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from tools.scripts import request_surface as rs  # noqa: E402
+from tools.scripts import sqli_polyglot_shim as sqli  # noqa: E402
+
+BASE_PAGE = (
+    "<html><body>"
+    '<a href="/search?q=1">search</a>'
+    '<a href="/api/data">api</a>'
+    '<form method="post" action="/login">'
+    '<input name="email" value=""><input name="password" value="">'
+    "<input type=submit>"
+    "</form>"
+    '<form method="post" action="/api/submit">'
+    '<input name="q" value="">'
+    "<input type=submit>"
+    "</form></body></html>"
+)
+
+BASE_LEN_BODY = "<html><body><h1>results for ITEM</h1><p>aaa</p></body></html>"
+
+
+def _sqli_differential(value):
+    """(body, status) for a value on a fake SQL-backed parameter."""
+    if "SLEEP(" in value.upper():
+        time.sleep(2)
+        return "<html><body><h1>results</h1><p>aaa</p></body></html>", 200
+    if "1'='1" in value:
+        return BASE_LEN_BODY.replace("ITEM", value), 200
+    if "1'='2" in value:
+        return "<html><body><h1>no results</h1></body></html>", 200
+    if "'" in value or '"' in value:
+        return "you have an error in your sql syntax", 500
+    return BASE_LEN_BODY.replace("ITEM", value), 200
+
+
+GRAPHQL_SCHEMA = {
+    "data": {
+        "__schema": {
+            "queryType": {
+                "fields": [
+                    {
+                        "name": "search",
+                        "args": [
+                            {
+                                "name": "q",
+                                "type": {"kind": "SCALAR", "name": "String"},
+                            }
+                        ],
+                        "type": {"kind": "SCALAR", "name": "String"},
+                    }
+                ]
+            }
+        }
+    }
+}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    seen_cookie = ""
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, body, status=200, ctype="text/html"):
+        raw = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        type(self).seen_cookie = self.headers.get("Cookie", "")
+        split = urllib.parse.urlsplit(self.path)
+        if split.path == "/":
+            return self._send(BASE_PAGE)
+        if split.path == "/search":
+            q = urllib.parse.parse_qs(split.query).get("q", [""])[0]
+            body, status = _sqli_differential(q)
+            return self._send(body, status)
+        return self._send("not found", 404)
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        return self.rfile.read(length).decode("utf-8", "replace")
+
+    def do_POST(self):
+        raw = self._read_body()
+        ctype = self.headers.get("Content-Type", "")
+        type(self).seen_cookie = self.headers.get("Cookie", "")
+        if self.path == "/login":
+            fields = urllib.parse.parse_qs(raw) if "urlencoded" in ctype else {}
+            email = fields.get("email", [""])[0]
+            body, status = _sqli_differential(email)
+            return self._send(body, status)
+        if self.path in ("/api/data", "/api/submit"):
+            try:
+                payload = json.loads(raw) if "json" in ctype else {}
+            except ValueError:
+                payload = {}
+            value = str(payload.get("q", ""))
+            body, status = _sqli_differential(value)
+            return self._send(body, status, "application/json")
+        if self.path in ("/graphql", "/api/graphql"):
+            try:
+                payload = json.loads(raw or "{}")
+            except ValueError:
+                payload = {}
+            query = str(payload.get("query", ""))
+            if "__schema" in query:
+                return self._send(
+                    json.dumps(GRAPHQL_SCHEMA), 200, "application/json"
+                )
+            if "__typename" in query and "search" not in query:
+                return self._send(
+                    '{"data":{"__typename":"Query"}}', 200, "application/json"
+                )
+            if "search" in query:
+                parts = query.split('"')
+                value = parts[1] if len(parts) > 1 else ""
+                body, status = _sqli_differential(value)
+                if status == 500:
+                    return self._send(
+                        '{"errors":[{"message":"syntax error"}]}',
+                        200,
+                        "application/json",
+                    )
+                return self._send(
+                    json.dumps({"data": {"probe": body[:40]}}),
+                    200,
+                    "application/json",
+                )
+            return self._send(
+                '{"errors":[{"message":"bad query"}]}', 400, "application/json"
+            )
+        return self._send("not found", 404)
+
+
+@pytest.fixture(scope="module")
+def target():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{port}"
+    server.shutdown()
+
+
+def test_discovery_covers_all_kinds(target):
+    templates = rs.discover_templates(target, budget=12)
+    kinds = {t["kind"] for t in templates}
+    assert {"get", "post_form", "post_json", "graphql"} <= kinds
+
+
+def test_form_method_respected(target):
+    templates = rs.discover_templates(target, budget=12)
+    login_posts = [t for t in templates if t["url"].endswith("/login")]
+    assert login_posts
+    assert all(t["kind"] == "post_form" for t in login_posts)
+
+
+def test_sqli_error_differential_post_form(target):
+    tpl = {
+        "kind": "post_form",
+        "url": f"{target}/login",
+        "fields": {"email": "1", "password": "1"},
+    }
+    hits = sqli._test_template(tpl, list(sqli.FALLBACK_PAYLOADS))
+    assert any(h["technique"] == "SQL_INJECTION_ERROR" for h in hits)
+
+
+def test_sqli_boolean_differential_post_json(target):
+    tpl = {
+        "kind": "post_json",
+        "url": f"{target}/api/data",
+        "fields": {"q": "1"},
+    }
+    hits = sqli._test_template(tpl, list(sqli.FALLBACK_PAYLOADS))
+    techniques = {h["technique"] for h in hits}
+    assert techniques & {"SQL_INJECTION_BOOLEAN_BLIND", "SQL_INJECTION_ERROR"}
+
+
+def test_sqli_graphql_template_detected(target):
+    templates = rs.discover_templates(target, budget=12)
+    gql = [t for t in templates if t["kind"] == "graphql"]
+    assert gql and gql[0]["fields"] == {"search.q": "1"}
+    hits = sqli._test_template(gql[0], list(sqli.FALLBACK_PAYLOADS))
+    assert hits, "expected a GraphQL differential hit"
+
+
+def test_auth_headers_propagate(target, monkeypatch):
+    monkeypatch.setenv("ARGUS_AUTH_COOKIES", json.dumps({"session": "abc123"}))
+    tpl = {"kind": "get", "url": f"{target}/search?q=1", "fields": {"q": "1"}}
+    assert rs.send(tpl, {}) is not None
+    assert _Handler.seen_cookie == "session=abc123"
+
+
+def test_budget_overflow_reported_as_skipped(target, monkeypatch, tmp_path):
+    ledger_file = tmp_path / "cov.jsonl"
+    monkeypatch.setenv("ARGUS_COVERAGE_FILE", str(ledger_file))
+    rs.discover_templates(target, budget=1)
+    rows = [json.loads(line) for line in ledger_file.read_text().splitlines()]
+    skipped = [r for r in rows if r["verdict"] == "SKIPPED"]
+    assert skipped, "overflow templates must be reported, not dropped"

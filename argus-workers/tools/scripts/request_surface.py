@@ -24,6 +24,7 @@ import json
 import os
 import re
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -50,6 +51,17 @@ except Exception:  # pragma: no cover - standalone fallback
 _UA = {"User-Agent": "Mozilla/5.0 (Argus)"}
 _FETCH_TIMEOUT = 20
 
+# Environment variables carrying the engagement's authorized auth into
+# subprocess shims (the worker passes these through its locked env
+# allowlist). The agent exports them from the identity-scoped session
+# after login/register; every request below inherits them.
+_AUTH_ENV_VARS = (
+    "ARGUS_AUTH_HEADERS",  # JSON object of extra headers
+    "ARGUS_AUTH_COOKIES",  # JSON object of cookie name -> value
+    "ARGUS_AUTH_BEARER",  # raw bearer token
+    "ARGUS_API_AUTH_HEADER",  # legacy "Authorization: Bearer <token>" line
+)
+
 
 def _ctx() -> ssl.SSLContext:
     ctx = ssl.create_default_context()
@@ -58,9 +70,48 @@ def _ctx() -> ssl.SSLContext:
     return ctx
 
 
+def auth_headers() -> dict[str, str]:
+    """Authorized auth headers for this engagement, from the environment.
+
+    Returns {} when no auth is configured — probes then run unauthenticated
+    and the ledger records that. Never raises: malformed env is ignored so
+    a bad cookie export cannot break the whole surface scan.
+    """
+    headers: dict[str, str] = {}
+    raw_cookies = os.environ.get("ARGUS_AUTH_COOKIES", "").strip()
+    if raw_cookies:
+        try:
+            cookies = json.loads(raw_cookies)
+            if isinstance(cookies, dict) and cookies:
+                headers["Cookie"] = "; ".join(
+                    f"{k}={v}" for k, v in cookies.items()
+                )
+        except (ValueError, AttributeError):
+            pass
+    bearer = os.environ.get("ARGUS_AUTH_BEARER", "").strip()
+    if bearer and "Authorization" not in headers:
+        headers["Authorization"] = f"Bearer {bearer}"
+    legacy = os.environ.get("ARGUS_API_AUTH_HEADER", "").strip()
+    if legacy and ":" in legacy and "Authorization" not in headers:
+        name, _, value = legacy.partition(":")
+        if name.strip().lower() == "authorization" and value.strip():
+            headers["Authorization"] = value.strip()
+    raw_headers = os.environ.get("ARGUS_AUTH_HEADERS", "").strip()
+    if raw_headers:
+        try:
+            extra = json.loads(raw_headers)
+            if isinstance(extra, dict):
+                for k, v in extra.items():
+                    headers.setdefault(str(k), str(v))
+        except (ValueError, AttributeError):
+            pass
+    return headers
+
+
 def _read(url: str, data: bytes | None = None,
           headers: dict | None = None) -> tuple[str, int, float]:
-    req = urllib.request.Request(url, data=data, headers={**_UA, **(headers or {})})
+    merged = {**_UA, **auth_headers(), **(headers or {})}
+    req = urllib.request.Request(url, data=data, headers=merged)
     started = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=_FETCH_TIMEOUT, context=_ctx()) as resp:
@@ -175,16 +226,32 @@ def _graphql_query(field: str, arg: str, value: str, needs_typename: bool) -> st
     return f'{{ probe: {field}({arg}: "{safe}"){sel} }}'
 
 
+_GRAPHQL_PATHS = ("/graphql", "/api/graphql", "/v1/graphql", "/query", "/gql")
+
+
 def discover_templates(target: str, budget: int = 8) -> list[dict]:
-    """Request templates covering GET, POST form, POST JSON and GraphQL."""
+    """Request templates covering GET, POST form, POST JSON and GraphQL.
+
+    Form methods are respected:GET forms yield GET templates only; POST
+    forms yield POST-form templates, plus a JSON variant only when the
+    action looks like an API endpoint. Units beyond the budget are
+    reported as SKIPPED ledger entries — never silently dropped.
+    """
     templates: list[dict] = []
     seen: set[str] = set()
+    dropped = 0
 
     def _add(tpl: dict) -> None:
+        nonlocal dropped
         key = f"{tpl['kind']}:{tpl['url']}:{','.join(sorted(tpl.get('fields') or {}))}"
         if key not in seen:
             seen.add(key)
-            templates.append(tpl)
+            if len(templates) < budget:
+                templates.append(tpl)
+            else:
+                dropped += 1
+                ledger("discovery", target, tpl, "",
+                       "*", "SKIPPED", "beyond template budget")
 
     base = target if target.startswith(("http://", "https://")) else "http://" + target
     parts = urllib.parse.urlsplit(base)
@@ -193,12 +260,10 @@ def discover_templates(target: str, budget: int = 8) -> list[dict]:
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query,
                                         keep_blank_values=True))
         _add({"kind": "get", "url": url, "fields": q})
-        if len(templates) >= budget:
-            return templates
 
     page = _base_page(base)
     if page:
-        for action, inner, _is_post in _forms(page):
+        for action, inner, is_post in _forms(page):
             names = [n for n in _INPUT_RE.findall(inner)
                      if n.lower() not in ("submit", "reset")]
             if not names:
@@ -207,22 +272,38 @@ def discover_templates(target: str, budget: int = 8) -> list[dict]:
             if urllib.parse.urlsplit(action_url).netloc != parts.netloc:
                 continue
             fields = dict.fromkeys(names, "1")
-            _add({"kind": "post_form", "url": action_url, "fields": dict(fields)})
-            if len(templates) >= budget:
-                return templates
-            _add({"kind": "post_json", "url": action_url, "fields": dict(fields)})
-            if len(templates) >= budget:
-                return templates
+            if is_post:
+                _add({"kind": "post_form", "url": action_url,
+                      "fields": dict(fields)})
+                if "/api/" in action_url or action_url.endswith(".json"):
+                    _add({"kind": "post_json", "url": action_url,
+                          "fields": dict(fields)})
+            else:
+                query = urllib.parse.urlencode(fields)
+                sep = "&" if "?" in action_url else "?"
+                _add({"kind": "get", "url": f"{action_url}{sep}{query}",
+                      "fields": dict(fields)})
 
-    gql_url = urllib.parse.urljoin(base.rstrip("/") + "/", "graphql")
-    if _graphql_alive(gql_url):
-        for field, arg, needs_typename in _graphql_string_args(gql_url):
+    for path in _GRAPHQL_PATHS:
+        gql_url = urllib.parse.urljoin(base.rstrip("/") + "/", path.lstrip("/"))
+        if not _graphql_alive(gql_url):
+            continue
+        args = _graphql_string_args(gql_url)
+        if not args:
+            ledger("discovery", target,
+                   {"kind": "graphql", "url": gql_url, "fields": {}},
+                   "", "graphql", "SKIPPED",
+                   "endpoint alive but introspection disabled — schema unknown")
+            break
+        for field, arg, needs_typename in args:
             _add({"kind": "graphql", "url": gql_url,
                   "fields": {f"{field}.{arg}": "1"},
                   "meta": {"field": field, "arg": arg,
                            "needs_typename": needs_typename}})
-            if len(templates) >= budget:
-                return templates
+        break
+    if dropped:
+        print(f"request_surface: {dropped} template(s) beyond budget {budget} "
+              "left untested (SKIPPED in ledger).", file=sys.stderr)
     return templates
 
 

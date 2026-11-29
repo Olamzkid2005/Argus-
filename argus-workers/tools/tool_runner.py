@@ -420,6 +420,22 @@ class ToolRunner:
 
         go_bin = os.path.expanduser("~/go/bin")
 
+        # Engagement-scoped pass-through: the dispatcher sets these per run
+        # (auth session after login, coverage ledger path, local LLM route).
+        # The locked env otherwise drops them and subprocess shims silently
+        # run unauthenticated, unlogged and unreachable from Ollama.
+        _passthrough = (
+            "ARGUS_AUTH_HEADERS",
+            "ARGUS_AUTH_COOKIES",
+            "ARGUS_AUTH_BEARER",
+            "ARGUS_API_AUTH_HEADER",
+            "ARGUS_COVERAGE_FILE",
+            "ARGUS_COVERAGE_BUDGET",
+            "OLLAMA_HOST",
+            "ARGUS_LOCAL_MODEL",
+            "OLLAMA_MODEL",
+        )
+
         env = {
             "PATH": f"{venv_bin}:{go_bin}:/usr/local/bin:/usr/bin:/bin",
             # Pass through HOME so tools (gitleaks, nmap, git, nuclei) can find
@@ -442,6 +458,11 @@ class ToolRunner:
         homebrew_bin = "/opt/homebrew/bin"
         if homebrew_bin not in env["PATH"] and os.path.isdir(homebrew_bin):
             env["PATH"] = f"{homebrew_bin}:{env['PATH']}"
+
+        for _var in _passthrough:
+            _val = os.environ.get(_var)
+            if _val:
+                env[_var] = _val
 
         # For web scanning tools, strip proxy so they can reach the internet
         # Semgrep will get proxy settings from parent environment (for validation fallback)

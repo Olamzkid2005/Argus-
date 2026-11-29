@@ -228,6 +228,10 @@ def _test_xss(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
                         f"raw reflection in executable context via {tech}")
                 hits.append({"url": candidate, "param": name,
                              "technique": "XSS_REFLECTED",
+                             "verification_required": "playwright-xss",
+                             "verification_note": ("reflection in executable context "
+                                 "is not execution proof — confirm with browser "
+                                 "automation (playwright-xss) before exploiting"),
                              "title": (f"Reflected XSS via {tech} (raw reflection in "
                                          "executable context — needs browser confirmation)"),
                              "payload": raw,
@@ -408,7 +412,15 @@ def main() -> int:
         print(f"llm_polyglot: discovery failed for {target}: {exc}")
         return 0
     if not templates:
-        print(f"llm_polyglot: no parameterised requests on {target}. Clean negative.")
+        print(f"llm_polyglot: NOT TESTED — no parameterised requests discovered "
+              f"on {target}. Insufficient coverage, not a negative verdict.")
+        try:
+            from tools.scripts import request_surface as _rs  # type: ignore
+            _rs.ledger("llm_polyglot", target,
+                       {"kind": "*", "url": target, "fields": {}},
+                       "", "all", "SKIPPED", "no parameterised requests discovered")
+        except Exception:
+            pass
         return 0
 
     confirmed: list[dict] = []

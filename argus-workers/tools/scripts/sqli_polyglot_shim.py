@@ -381,9 +381,16 @@ def main() -> int:
         return 0
     if not templates:
         print(
-            "sqli_polyglot: target does not seem to be injectable — no parameter "
-            f"or form field found on {target}. Clean negative."
+            "sqli_polyglot: NOT TESTED — no parameterised requests discovered "
+            f"on {target}. Insufficient coverage, not a negative verdict."
         )
+        try:
+            from tools.scripts.request_surface import ledger as _ledger  # type: ignore
+            _ledger("sqli_polyglot", target,
+                    {"kind": "*", "url": target, "fields": {}},
+                    "", "sqli", "SKIPPED", "no parameterised requests discovered")
+        except Exception:
+            pass
         return 0
 
     stack_hint = "mysql/postgres generic"
