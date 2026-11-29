@@ -301,6 +301,60 @@ tools:
       coverage_score: 90
     cost: high
 
+  - name: llm_polyglot
+    label: LLM Polyglot Injection Probe
+    description: LLM-generated multi-vector detection payloads (sqli, xss, ssti, cmdi) with safe differentials — abliterated model invents bypasses, shim proves them without exfiltration
+    capabilities:
+      - sqli_detection
+      - xss_detection
+      - command_injection
+      - template_scanning
+    requires_auth: false
+    destructive: false
+    supports_api: true
+    supports_web: true
+    timeout_seconds: 300
+    scoring:
+      confidence_score: 80
+      coverage_score: 85
+    signal_quality: PROBABLE
+    priority: 75
+    cost: medium
+
+  - name: sqli_polyglot
+    label: LLM SQLi Polyglot Probe
+    description: LLM-generated SQLi detection payloads with boolean/error/time differentials (detection only)
+    capabilities:
+      - sqli_detection
+    requires_auth: false
+    destructive: false
+    supports_api: true
+    supports_web: true
+    timeout_seconds: 300
+    scoring:
+      confidence_score: 80
+      coverage_score: 80
+    signal_quality: PROBABLE
+    priority: 75
+    cost: medium
+
+  - name: llm_exploit_sample
+    label: LLM Exploit Confirmation Sampler
+    description: Replays ONE confirmed injection payload (read-only) and prints EXPLOIT POSSIBLE impact summary — running it asks the operator to approve further exploitation
+    capabilities:
+      - post_exploitation
+    requires_auth: false
+    destructive: true
+    supports_api: true
+    supports_web: true
+    timeout_seconds: 120
+    scoring:
+      confidence_score: 90
+      coverage_score: 70
+    signal_quality: PROBABLE
+    priority: 90
+    cost: low
+
   - name: api-spec
     label: Spec-Driven API Tester
     description: Replays every operation in the OpenAPI/Swagger document (declared auth, CORS, error leakage, rate limits)

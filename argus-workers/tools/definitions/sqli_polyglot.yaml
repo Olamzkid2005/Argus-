@@ -1,0 +1,19 @@
+name: sqli_polyglot
+command: python3
+description: "LLM-generated SQLi polyglot probe (detection only): asks the local abliterated model for WAF-aware payloads, proves them with boolean/error/time differentials"
+args:
+  - argus-workers/tools/scripts/sqli_polyglot_shim.py
+parameters:
+  - name: target
+    type: string
+    description: "Target URL"
+    required: true
+    flag: "--target"
+capabilities:
+  - sqli_detection
+signal_quality: PROBABLE
+risk_level: medium
+priority: 75
+cost: medium
+enabled: true
+timeout: 300

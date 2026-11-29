@@ -1,0 +1,28 @@
+name: llm_polyglot
+command: python3
+description: "LLM-generated multi-vector polyglot probe (detection only): sqli, xss, ssti, cmdi — abliterated model invents payloads, shim proves with safe differentials"
+args:
+  - argus-workers/tools/scripts/llm_polyglot_shim.py
+parameters:
+  - name: target
+    type: string
+    description: "Target URL"
+    required: true
+    flag: "--target"
+  - name: vector
+    type: string
+    description: "Vectors to test: sqli,xss,ssti,cmdi or all"
+    required: false
+    flag: "--vector"
+    default: "all"
+capabilities:
+  - sqli_detection
+  - xss_detection
+  - command_injection
+  - template_scanning
+signal_quality: PROBABLE
+risk_level: medium
+priority: 75
+cost: medium
+enabled: true
+timeout: 300
