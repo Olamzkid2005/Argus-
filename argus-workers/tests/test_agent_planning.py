@@ -604,6 +604,37 @@ class TestUpdateHypothesesFromResult:
         assert updated["status"] == "UNVERIFIED"
         assert updated["supporting_finding_ids"] == []
 
+    def test_host_scoped_hypothesis_requires_the_same_host(self):
+        """Same vulnerability family on another host is a different root cause.
+
+        ``type:SQLI:host:app-one`` must not be boosted by a SQL injection on
+        app-two just because both are SQLI.
+        """
+        from agent.react_agent import _finding_supports_hypothesis
+
+        hyp = {
+            "root_cause_key": "type:SQLI:host:app-one.example",
+            "description": "2 findings of type SQLI on app-one.example",
+            "finding_ids": ["f-1"],
+        }
+        other_host = {
+            "id": "f-2", "type": "SQL_INJECTION_ERROR",
+            "endpoint": "https://app-two.example/search?q=1", "parameter": "q",
+        }
+        same_host = {
+            "id": "f-3", "type": "SQL_INJECTION_ERROR",
+            "endpoint": "https://app-one.example/search?q=1", "parameter": "q",
+        }
+        assert not _finding_supports_hypothesis(other_host, hyp)
+        assert _finding_supports_hypothesis(same_host, hyp)
+        # A CWE hypothesis is cross-host by design, but it still needs the
+        # finding's CWE: family alone is not a CWE match.
+        cwe_hyp = {"root_cause_key": "cwe:89", "description": "CWE-89 cluster"}
+        assert not _finding_supports_hypothesis(other_host, cwe_hyp)
+        assert _finding_supports_hypothesis(
+            {**other_host, "cwe_id": "CWE-89"}, cwe_hyp
+        )
+
     @patch("database.repositories.hypothesis_repository.HypothesisRepository.update")
     def test_transport_failure_is_inconclusive_not_refuting(
         self, mock_update, agent, engagement_state
@@ -682,16 +713,20 @@ class TestUpdateHypothesesFromResult:
         assert updated["status"] == "REJECTED"
 
     @patch("database.repositories.hypothesis_repository.HypothesisRepository.update")
-    def test_clean_failure_still_decays_confidence(
+    def test_clean_result_decays_confidence(
         self, mock_update, agent, engagement_state
     ):
-        """A genuine valid-negative test (tool ran, found nothing) keeps the
-        old decay behaviour."""
+        """A genuine valid-negative test (tool ran, found nothing) decays.
+
+        CLEAN is the only decaying outcome; a failed execution would be
+        FAILED/INCONCLUSIVE and leave confidence untouched. Here the only
+        suggested tool came back clean, so the hypothesis is falsified.
+        """
         agent.engagement_state = engagement_state
 
         result = AgentResult(
             tool="sqlmap",
-            success=False,
+            success=True,
             output="sqlmap completed: parameter id tested, not injectable",
             error="",
         )
@@ -700,8 +735,8 @@ class TestUpdateHypothesesFromResult:
 
         mock_update.assert_called_once()
         updated = engagement_state.hypotheses[0]
-        assert updated["confidence"] == pytest.approx(0.8)  # 0.9 - 0.1
-        assert updated["status"] == "UNVERIFIED"
+        assert updated["confidence"] == pytest.approx(0.75)  # 0.9 - 0.15
+        assert updated["status"] == "REJECTED"  # only suggested tool, clean
         assert updated["refuting_finding_ids"] == ["sqlmap"]
 
 

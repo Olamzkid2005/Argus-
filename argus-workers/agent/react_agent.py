@@ -17,6 +17,7 @@ Key design decisions:
 import logging
 import re
 import time
+import urllib.parse
 from typing import Any
 
 from agent.auth_context import AuthContext
@@ -157,12 +158,43 @@ def classify_experiment(result) -> str:
     return "INCONCLUSIVE"
 
 
+def _endpoint_host(value: str) -> str:
+    """Hostname of an endpoint/URL/URL fragment ('' when there is none)."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    try:
+        split = urllib.parse.urlsplit(
+            text if "://" in text else "http://" + text.split("/", 1)[0]
+        )
+    except ValueError:
+        return ""
+    return split.hostname or ""
+
+
+def _finding_family(finding: dict) -> str:
+    family = str(finding.get("type") or finding.get("family") or "").upper()
+    if not family:
+        return ""
+    if family.startswith("SQLI") or family.startswith("SQL_INJECTION"):
+        family = "SQL_INJECTION"
+    try:
+        from models.finding_types import normalize_finding_type  # type: ignore
+
+        return str(normalize_finding_type(family)).upper()
+    except Exception:
+        return family
+
+
 def _finding_supports_hypothesis(finding: dict, hypothesis: dict) -> bool:
     """True when a new finding is actually about this hypothesis.
 
-    A HIT must not boost an unrelated hypothesis just because both exist:
-    require endpoint, parameter, finding-id, or type-family overlap with
-    what the hypothesis describes.
+    A HIT must not boost an unrelated hypothesis just because both exist.
+    Family overlap alone is not evidence: ``type:SQLI:host:app-one`` is about
+    app-one, so a SQL injection on app-two is a different root cause. Host- and
+    endpoint-scoped hypotheses therefore require that context to match, and
+    only id/endpoint/parameter matches or a genuinely unscoped family (CWE)
+    can support them.
     """
     if not isinstance(finding, dict) or not isinstance(hypothesis, dict):
         return False
@@ -170,23 +202,47 @@ def _finding_supports_hypothesis(finding: dict, hypothesis: dict) -> bool:
         return True
     desc = str(hypothesis.get("description") or "").lower()
     endpoint = str(finding.get("endpoint") or finding.get("url") or "").lower()
+    host = _endpoint_host(endpoint)
     if endpoint and endpoint in desc:
         return True
     param = str(finding.get("parameter") or finding.get("param") or "").lower()
-    if param and param in desc:
-        return True
+    found_family = _finding_family(finding)
     root = str(hypothesis.get("root_cause_key") or "").lower()
-    family = str(finding.get("type") or finding.get("family") or "").upper()
-    if family:
-        try:
-            from models.finding_types import normalize_finding_type  # type: ignore
 
-            family = normalize_finding_type(family)
-        except Exception:
-            pass
-        if root and (family.lower() in root or root in family.lower()):
+    # Grouped by CWE: the component class is the hypothesis, intentionally
+    # across hosts, so matched family is the right test.
+    if root.startswith("cwe:"):
+        cwe = str(finding.get("cwe_id") or finding.get("cwe") or "").lower()
+        if cwe and f"cwe:{cwe.replace('cwe-', '')}" == root:
             return True
-    return False
+        return bool(found_family) and found_family.lower() in root
+
+    # type:<FAMILY>:host:<host> — both must match; a same-family finding on
+    # another host is a different root cause.
+    match = re.search(r":host:([^:\s]+)$", root)
+    if match:
+        family = root.split(":")[1] if root.startswith("type:") else ""
+        same_family = bool(found_family) and found_family.lower() == family
+        return bool(host) and host == match.group(1) and same_family
+
+    # shared_endpoint:<url> — same endpoint (host and path), not same family.
+    if root.startswith("shared_endpoint:"):
+        target = root.split(":", 1)[1]
+        return bool(endpoint) and (
+            endpoint.startswith(target) or _endpoint_host(target) == host
+        )
+
+    # shared_param:<name> — the parameter is the shared component; if the
+    # description names the host, the finding must be there too.
+    if root.startswith("shared_param:"):
+        shared = root.split(":", 1)[1]
+        if not param or param != shared:
+            return False
+        mentioned = _endpoint_host(desc)
+        return not mentioned or mentioned == host
+
+    # Unscoped family-only hypothesis: overlap is all there is to go on.
+    return bool(root and found_family and found_family.lower() == root)
 
 
 class _DoneSentinel:
