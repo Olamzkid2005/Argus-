@@ -129,10 +129,10 @@ def test_cmdi_consumed_separator_is_execution(monkeypatch):
 def _bool_probe_factory(base_len=1000):
     def fake(tpl, name, raw):
         if "1'='1" in raw or '1"="1' in raw:
-            return ("A" * base_len, 0.05)
+            return ("A" * base_len, 0.05, 200)
         if "1'='2" in raw or '1"="2' in raw:
-            return ("A" * (base_len + 500), 0.05)
-        return ("A" * base_len, 0.05)
+            return ("A" * (base_len + 500), 0.05, 200)
+        return ("A" * base_len, 0.05, 200)
 
     return fake
 
@@ -149,7 +149,7 @@ def test_boolean_pair_negative_when_identical(monkeypatch):
     tpl = _get_tpl()
 
     def fake(tpl, name, raw):
-        return ("A" * 1000, 0.05)
+        return ("A" * 1000, 0.05, 200)
 
     monkeypatch.setattr(sqli, "_probe", fake)
     assert sqli._test_boolean_pair(tpl, "q", "hello", 1000) is None
@@ -162,8 +162,8 @@ def test_time_differential_requires_baseline_and_control(monkeypatch):
     def fake(tpl, name, raw):
         calls.append(raw)
         if "SLEEP(" in raw.upper():
-            return ("ok", 2.4)
-        return ("ok", 0.1)
+            return ("ok", 2.4, 200)
+        return ("ok", 0.1, 200)
 
     monkeypatch.setattr(sqli, "_probe", fake)
     hit = sqli._test_time_differential(tpl, "q", "hello", 0.1)
@@ -175,7 +175,7 @@ def test_time_differential_rejects_single_slow_sample(monkeypatch):
     tpl = _get_tpl()
 
     def fake(tpl, name, raw):
-        return ("ok", 2.5)  # everything slow, including control
+        return ("ok", 2.5, 200)  # everything slow, including control
 
     monkeypatch.setattr(sqli, "_probe", fake)
     assert sqli._test_time_differential(tpl, "q", "hello", 0.1) is None
@@ -183,7 +183,7 @@ def test_time_differential_rejects_single_slow_sample(monkeypatch):
 
 def test_time_differential_rejects_flaky_baseline(monkeypatch):
     tpl = _get_tpl()
-    monkeypatch.setattr(sqli, "_probe", lambda t, n, r: ("ok", 0.1))
+    monkeypatch.setattr(sqli, "_probe", lambda t, n, r: ("ok", 0.1, 200))
     assert sqli._test_time_differential(tpl, "q", "hello", 1.8) is None
 
 

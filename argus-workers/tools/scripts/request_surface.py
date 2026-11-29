@@ -59,8 +59,19 @@ _AUTH_ENV_VARS = (
     "ARGUS_AUTH_HEADERS",  # JSON object of extra headers
     "ARGUS_AUTH_COOKIES",  # JSON object of cookie name -> value
     "ARGUS_AUTH_BEARER",  # raw bearer token
+    "ARGUS_CSRF_TOKEN",  # anti-CSRF token for header-based frameworks
     "ARGUS_API_AUTH_HEADER",  # legacy "Authorization: Bearer <token>" line
 )
+
+#: Statuses that mean the server refused the request before the application
+#: logic ran (missing/expired session, CSRF rejection, WAF block). A probe
+#: answered this way tested nothing: it is INCONCLUSIVE, never CLEAN.
+_AUTH_REJECT_STATUSES = frozenset({401, 403, 407, 419, 440})
+
+
+def is_auth_rejection(status: int) -> bool:
+    """True when *status* is an auth/CSRF/WAF refusal, not a test result."""
+    return status in _AUTH_REJECT_STATUSES
 
 
 def _ctx() -> ssl.SSLContext:
@@ -128,6 +139,13 @@ def auth_headers() -> dict[str, str]:
         name, _, value = legacy.partition(":")
         if name.strip().lower() == "authorization" and value.strip():
             headers["Authorization"] = value.strip()
+    # Anti-CSRF token exported from the identity's session. Frameworks that
+    # expect it as a header (Django, Rails, Laravel, Spring) reject an
+    # authenticated POST without it, which looked like a clean negative.
+    csrf = os.environ.get("ARGUS_CSRF_TOKEN", "").strip()
+    if csrf:
+        headers.setdefault("X-CSRF-Token", csrf)
+        headers.setdefault("X-CSRFToken", csrf)
     raw_headers = os.environ.get("ARGUS_AUTH_HEADERS", "").strip()
     if raw_headers:
         try:
@@ -188,6 +206,36 @@ def _forms(page: str) -> list[tuple[str, str, bool]]:
         action = action_m.group(1) if action_m else ""
         out.append((action, inner, _form_is_post(tag)))
     return out
+
+
+_INPUT_TAG_RE = re.compile(r"<input\b[^>]*>", re.I)
+_ATTR_RE = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+
+
+def _form_fields(inner: str) -> dict[str, str]:
+    """Field defaults for a form, preserving hidden inputs' real values.
+
+    Seeding every field with "1" sent a bogus anti-CSRF token on every
+    authenticated POST, so the server rejected the request before the tested
+    logic ran and the probe looked clean. Hidden inputs carry on-purpose
+    values — CSRF tokens, ids, version stamps — and are kept verbatim.
+    """
+    fields: dict[str, str] = {}
+    for tag in _INPUT_TAG_RE.findall(inner):
+        attrs: dict[str, str] = {}
+        for match in _ATTR_RE.finditer(tag):
+            name = match.group(1).lower()
+            attrs[name] = next(
+                (g for g in match.groups()[1:] if g is not None), ""
+            )
+        name = attrs.get("name", "")
+        if not name or name.lower() in ("submit", "reset", "button"):
+            continue
+        if attrs.get("type", "text").lower() == "hidden":
+            fields[name] = attrs.get("value", "") or "1"
+        else:
+            fields[name] = "1"
+    return fields
 
 
 def _graphql_alive(url: str) -> bool:
@@ -269,25 +317,68 @@ def _graphql_testable_args(
     return out, skipped
 
 
+def _graphql_literal(value: object, arg_type: str) -> tuple[str, str]:
+    """(GraphQL literal, skip reason) for one probe value.
+
+    A literal that does not actually carry the probe value is not a test:
+    sending 1 for both the baseline and an injection payload produces no
+    differential and used to be recorded as CLEAN. Values that cannot be
+    expressed as the argument's type return a reason, and the caller records
+    SKIPPED instead of probing.
+    """
+    text = str(value).strip()
+    if arg_type == "Int":
+        if re.fullmatch(r"[+-]?\d+", text):
+            return str(int(text)), ""
+        return "", f"Int argument cannot carry probe value {text[:40]!r}"
+    if arg_type == "Float":
+        try:
+            return str(float(text)), ""
+        except ValueError:
+            return "", f"Float argument cannot carry probe value {text[:40]!r}"
+    if arg_type == "Boolean":
+        if text.lower() in ("true", "false"):
+            return text.lower(), ""
+        return "", f"Boolean argument cannot carry probe value {text[:40]!r}"
+    safe = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{safe}"', ""
+
+
+def unsupported_reason(tpl: dict, values: dict | None = None) -> str | None:
+    """Why this (template, value) pair cannot be sent as a real probe.
+
+    GraphQL arguments are typed: only a value of the argument's type is a
+    test of that argument. Shims call this before sending so an unbuildable
+    probe is ledgered as SKIPPED rather than mistaken for a negative.
+    """
+    if tpl.get("kind") != "graphql":
+        return None
+    meta = tpl.get("meta") or {}
+    fields = tpl.get("fields") or {}
+    key = next(iter(fields), "")
+    value = (values or {}).get(key, fields.get(key, "1"))
+    _, reason = _graphql_literal(value, meta.get("arg_type") or "String")
+    return reason or None
+
+
 def _graphql_query(
     field: str,
     arg: str,
     value: str,
     needs_typename: bool,
     arg_type: str = "String",
+    operation: str = "query",
 ) -> str:
-    safe = value.replace("\\", "\\\\").replace('"', '\\"')
-    if arg_type in ("Int", "Float"):
-        try:
-            literal = str(int(float(str(value)))) if arg_type == "Int" else str(float(value))
-        except (TypeError, ValueError):
-            literal = "1"
-    elif arg_type == "Boolean":
-        literal = "true"
-    else:
-        literal = f'"{safe}"'
+    literal, reason = _graphql_literal(value, arg_type)
+    if reason:
+        raise ValueError(reason)
     sel = " { __typename }" if needs_typename else ""
-    return f"{{ probe: {field}({arg}: {literal}){sel} }}"
+    body = f"probe: {field}({arg}: {literal}){sel}"
+    # A mutation discovered from the schema's mutationType must be sent as a
+    # mutation; sending it as a query is a validation error, not a test.
+    if operation == "mutation":
+        return f"mutation {{ {body} }}"
+    return f"{{ {body} }}"
 
 
 _GRAPHQL_PATHS = ("/graphql", "/api/graphql", "/v1/graphql", "/query", "/gql")
@@ -328,14 +419,12 @@ def discover_templates(target: str, budget: int = 8) -> list[dict]:
     page = _base_page(base)
     if page:
         for action, inner, is_post in _forms(page):
-            names = [n for n in _INPUT_RE.findall(inner)
-                     if n.lower() not in ("submit", "reset")]
-            if not names:
+            fields = _form_fields(inner)
+            if not fields:
                 continue
             action_url = urllib.parse.urljoin(base, action or base)
             if urllib.parse.urlsplit(action_url).netloc != parts.netloc:
                 continue
-            fields = dict.fromkeys(names, "1")
             if is_post:
                 _add({"kind": "post_form", "url": action_url,
                       "fields": dict(fields)})
@@ -401,10 +490,17 @@ def send(tpl: dict, values: dict) -> tuple[str, int, float] | None:
             meta = tpl.get("meta") or {}
             key = next(iter(tpl["fields"]))
             value = values.get(key, "1")
-            query = _graphql_query(
-                meta.get("field", ""), meta.get("arg", ""), str(value),
-                bool(meta.get("needs_typename")), meta.get("arg_type", "String")
-            )
+            try:
+                query = _graphql_query(
+                    meta.get("field", ""), meta.get("arg", ""), str(value),
+                    bool(meta.get("needs_typename")), meta.get("arg_type", "String"),
+                    meta.get("operation", "query"),
+                )
+            except ValueError:
+                # Unbuildable probe (typed argument, wrong shape): nothing was
+                # sent, so there is no response to judge. Callers that care
+                # call unsupported_reason() first and ledger SKIPPED.
+                return None
             return _read(tpl["url"], data=json.dumps({"query": query}).encode(),
                          headers={"Content-Type": "application/json"})
     except (urllib.error.URLError, OSError):

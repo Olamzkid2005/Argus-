@@ -25,6 +25,7 @@ BASE_PAGE = (
     '<a href="/search?q=1">search</a>'
     '<a href="/api/data">api</a>'
     '<form method="post" action="/login">'
+    '<input type="hidden" name="csrf_token" value="real-token-123">'
     '<input name="email" value=""><input name="password" value="">'
     "<input type=submit>"
     "</form>"
@@ -105,6 +106,8 @@ GRAPHQL_SCHEMA = {
 
 class _Handler(BaseHTTPRequestHandler):
     seen_cookie = ""
+    last_gql = ""
+    csrf_header = ""
 
     def log_message(self, *a):
         pass
@@ -119,9 +122,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         type(self).seen_cookie = self.headers.get("Cookie", "")
+        type(self).csrf_header = self.headers.get("X-CSRF-Token", "")
         split = urllib.parse.urlsplit(self.path)
         if split.path == "/":
             return self._send(BASE_PAGE)
+        if split.path == "/locked":
+            # Session/CSRF gate: refused before any application logic runs.
+            return self._send("forbidden", 403)
         if split.path == "/search":
             q = urllib.parse.parse_qs(split.query).get("q", [""])[0]
             body, status = _sqli_differential(q)
@@ -155,6 +162,11 @@ class _Handler(BaseHTTPRequestHandler):
             except ValueError:
                 payload = {}
             query = str(payload.get("query", ""))
+            type(self).last_gql = query
+            if query.lstrip().startswith("mutation"):
+                return self._send(
+                    '{"data":{"probe":true}}', 200, "application/json"
+                )
             if "__schema" in query:
                 return self._send(
                     json.dumps(GRAPHQL_SCHEMA), 200, "application/json"
@@ -264,6 +276,77 @@ def test_graphql_mutation_and_scalar_args_are_tested(target, monkeypatch, tmp_pa
     rows = [json.loads(line) for line in (tmp_path / "cov.jsonl").read_text().splitlines()]
     skipped = [r["reason"] for r in rows if r["verdict"] == "SKIPPED"]
     assert any("INPUT_OBJECT" in reason for reason in skipped), skipped
+
+
+def test_hidden_csrf_value_is_preserved_in_discovery(target):
+    templates = rs.discover_templates(target, budget=12)
+    login = next(t for t in templates if t["url"].endswith("/login"))
+    assert login["fields"]["csrf_token"] == "real-token-123"
+    assert login["fields"]["email"] == "1"
+
+
+def test_csrf_token_is_sent_as_header(target, monkeypatch):
+    monkeypatch.setenv("ARGUS_CSRF_TOKEN", "header-token-456")
+    tpl = {"kind": "get", "url": f"{target}/search?q=1", "fields": {"q": "1"}}
+    assert rs.send(tpl, {}) is not None
+    assert _Handler.csrf_header == "header-token-456"
+
+
+def test_rejected_probe_is_inconclusive_not_clean(target, monkeypatch, tmp_path):
+    """A 403 baseline tested nothing. The shim must not ledger CLEAN."""
+    coverage = tmp_path / "cov.jsonl"
+    monkeypatch.setenv("ARGUS_COVERAGE_FILE", str(coverage))
+    tpl = {"kind": "get", "url": f"{target}/locked?q=1", "fields": {"q": "1"}}
+    sqli._test_template(tpl, list(sqli.FALLBACK_PAYLOADS))
+    rows = [json.loads(line) for line in coverage.read_text().splitlines()]
+    assert rows, "the rejected unit must be recorded"
+    assert all(r["verdict"] == "INCONCLUSIVE" for r in rows), rows
+    assert any("403" in r["reason"] for r in rows), rows
+
+
+def test_graphql_mutation_is_executed_as_a_mutation(target):
+    """meta[operation] must reach the query builder: sending it as a query
+    fails GraphQL validation, so the mutation was never actually tested."""
+    tpl = {
+        "kind": "graphql",
+        "url": f"{target}/graphql",
+        "fields": {"updateName.id": "1"},
+        "meta": {
+            "operation": "mutation",
+            "field": "updateName",
+            "arg": "id",
+            "needs_typename": False,
+            "arg_type": "Int",
+        },
+    }
+    _Handler.last_gql = ""
+    assert rs.send(tpl, {}) is not None
+    assert _Handler.last_gql.lstrip().startswith("mutation"), _Handler.last_gql
+    assert "updateName(id: 1)" in _Handler.last_gql
+
+
+def test_unbuildable_scalar_probe_is_skipped(target, monkeypatch, tmp_path):
+    """An Int argument cannot carry a SQL payload; that is SKIPPED, not CLEAN."""
+    assert rs.unsupported_reason(
+        {
+            "kind": "graphql",
+            "fields": {"updateName.id": "1"},
+            "meta": {"arg_type": "Int"},
+        },
+        {"updateName.id": "1' AND '1'='1"},
+    )
+    coverage = tmp_path / "cov.jsonl"
+    monkeypatch.setenv("ARGUS_COVERAGE_FILE", str(coverage))
+    tpl = {
+        "kind": "graphql",
+        "url": f"{target}/graphql",
+        "fields": {"updateName.id": "1"},
+        "meta": {"operation": "mutation", "field": "updateName",
+                 "arg": "id", "arg_type": "Int"},
+    }
+    sqli._test_template(tpl, list(sqli.FALLBACK_PAYLOADS))
+    rows = [json.loads(line) for line in coverage.read_text().splitlines()]
+    assert rows and all(r["verdict"] == "SKIPPED" for r in rows), rows
 
 
 def test_budget_overflow_reported_as_skipped(target, monkeypatch, tmp_path):

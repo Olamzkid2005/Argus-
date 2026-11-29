@@ -151,7 +151,10 @@ def _probe(tpl: dict, name: str, raw_value: str):
     send them anonymously, so authenticated query-parameter testing silently
     ran as a logged-out user.
 
-    Returns (body, elapsed) or None on transport failure.
+    Returns (body, elapsed, status) or None on transport failure. The status
+    matters: a 403/401 is the server refusing the request (bad session or
+    rejected CSRF token) before the tested logic ran, and must not be read as
+    a differential-free negative.
     """
     try:
         from tools.scripts.request_surface import send as _send  # type: ignore
@@ -161,7 +164,17 @@ def _probe(tpl: dict, name: str, raw_value: str):
         r = _send(tpl, {name: raw_value})
     except Exception:
         return None
-    return (r[0], r[2]) if r is not None else None
+    return (r[0], r[2], r[1]) if r is not None else None
+
+
+def _rejection_reason(status: int) -> str:
+    try:
+        from tools.scripts.request_surface import is_auth_rejection  # type: ignore
+
+        rejected = is_auth_rejection(status)
+    except Exception:  # pragma: no cover
+        rejected = status in (401, 403, 407, 419, 440)
+    return f"HTTP {status} auth/CSRF rejection — probe did not reach tested logic" if rejected else ""
 
 
 def _has_sql_error(body: str) -> bool:
@@ -178,13 +191,18 @@ _BOOLEAN_PAIRS: list[tuple[str, str]] = [
 
 
 def _test_boolean_pair(tpl: dict, name: str, value: str,
-                       base_len: int) -> dict | None:
+                       base_len: int, state: dict | None = None) -> dict | None:
     """Order-independent boolean differential: send true AND false explicitly,
     compare each to the baseline. True must look like baseline, false must differ."""
     for true_t, false_t in _BOOLEAN_PAIRS:
         r_true = _probe(tpl, name, true_t.replace("{V}", value))
         r_false = _probe(tpl, name, false_t.replace("{V}", value))
         if r_true is None or r_false is None:
+            continue
+        rejected = [r[2] for r in (r_true, r_false) if _rejection_reason(r[2])]
+        if rejected:
+            if state is not None:
+                state["rejection"] = _rejection_reason(rejected[0])
             continue
         true_len, false_len = len(r_true[0]), len(r_false[0])
         near = max(50, base_len // 20)
@@ -204,7 +222,7 @@ def _baseline_timing(tpl: dict, name: str, value: str) -> float | None:
     samples: list[float] = []
     for _ in range(3):
         r = _probe(tpl, name, value)
-        if r is None:
+        if r is None or _rejection_reason(r[2]):
             return None
         samples.append(r[1])
     samples.sort()
@@ -212,7 +230,8 @@ def _baseline_timing(tpl: dict, name: str, value: str) -> float | None:
 
 
 def _test_time_differential(tpl: dict, name: str, value: str,
-                            base_elapsed: float) -> dict | None:
+                            base_elapsed: float,
+                            state: dict | None = None) -> dict | None:
     """Time differential with baseline AND control: SLEEP(2) must delay ~2s
     while a same-length benign comment payload must not. Single-sample elapsed
     checks are rejected — jitter alone used to confirm time-blind SQLi."""
@@ -229,11 +248,16 @@ def _test_time_differential(tpl: dict, name: str, value: str,
             if r is None:
                 ok = False
                 break
+            if _rejection_reason(r[2]):
+                if state is not None:
+                    state["rejection"] = _rejection_reason(r[2])
+                ok = False
+                break
             delays.append(r[1])
         if not ok:
             continue
         r_ctrl = _probe(tpl, name, control)
-        if r_ctrl is None:
+        if r_ctrl is None or _rejection_reason(r_ctrl[2]):
             continue
         if (all(d >= base_elapsed + 1.5 for d in delays)
                 and r_ctrl[1] < base_elapsed + 1.0):
@@ -258,18 +282,32 @@ def _test_template(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
     fields = tpl.get("fields") or {}
     if not fields:
         return []
+    # A GraphQL argument typed Int/Float/Boolean cannot carry a SQL payload
+    # without changing the value's type, which the schema rejects. Sending the
+    # baseline value instead would be a fake test, so say so instead.
+    arg_type = (tpl.get("meta") or {}).get("arg_type") or ""
+    if tpl.get("kind") == "graphql" and arg_type in ("Int", "Float", "Boolean"):
+        for name in fields:
+            _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
+                    "SKIPPED",
+                    f"{arg_type} argument cannot carry a string injection payload")
+        return []
     try:
         from tools.scripts.request_surface import send as _send  # type: ignore
         _r = _send(tpl, {})
         base_body = _r[0] if _r is not None else None
+        base_status = _r[1] if _r is not None else 0
         if base_body is None:
             raise ValueError("baseline unreachable")
+        if _rejection_reason(base_status):
+            raise ValueError(_rejection_reason(base_status))
     except Exception as exc:
-        print(f"sqli_polyglot: baseline unreachable for {tpl.get('url')}: {exc}",
+        print(f"sqli_polyglot: baseline unusable for {tpl.get('url')}: {exc}",
               file=sys.stderr)
+        reason = str(exc) or "baseline unreachable"
         for name in fields:
             _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
-                    "INCONCLUSIVE", "baseline unreachable")
+                    "INCONCLUSIVE", reason)
         return []
     base_len = len(base_body)
     confirmed: list[dict] = []
@@ -277,12 +315,16 @@ def _test_template(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
     for name, value in fields.items():
         if any(c["param"] == name for c in confirmed):
             continue
+        state: dict = {"rejection": ""}
         # Phase 1: error-based differentials from LLM/fallback payloads.
         for tech, template in payloads:
             if "SLEEP(" in template.upper():
                 continue  # timing handled in phase 3 with baseline + control
             r = _probe(tpl, name, template.replace("{V}", value))
             if r is None:
+                continue
+            if _rejection_reason(r[2]):
+                state["rejection"] = _rejection_reason(r[2])
                 continue
             if _has_sql_error(r[0]):
                 confirmed.append({
@@ -297,7 +339,7 @@ def _test_template(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
                     "HIT", confirmed[-1]["technique"])
             continue
         # Phase 2: explicit order-independent boolean pairs.
-        hit = _test_boolean_pair(tpl, name, value, base_len)
+        hit = _test_boolean_pair(tpl, name, value, base_len, state)
         if hit is not None:
             confirmed.append(hit)
             _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
@@ -307,13 +349,17 @@ def _test_template(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
         base_t = _baseline_timing(tpl, name, value)
         if base_t is None:
             _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
-                    "INCONCLUSIVE", "baseline timing failed")
+                    "INCONCLUSIVE", state["rejection"] or "baseline timing failed")
             continue
-        hit = _test_time_differential(tpl, name, value, base_t)
+        hit = _test_time_differential(tpl, name, value, base_t, state)
         if hit is not None:
             confirmed.append(hit)
             _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
                     "HIT", hit["technique"])
+        elif state["rejection"]:
+            # Nothing reached the tested logic: not a negative.
+            _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
+                    "INCONCLUSIVE", state["rejection"])
         else:
             _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
                     "CLEAN", "error/boolean/time differentials negative")

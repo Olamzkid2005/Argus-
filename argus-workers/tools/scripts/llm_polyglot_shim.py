@@ -127,13 +127,35 @@ def _each_param(candidate: str):
         yield split, query, i, name, value
 
 
+def _rejection(status: int) -> str:
+    """Reason string when the server refused the request before app logic."""
+    try:
+        from tools.scripts.request_surface import is_auth_rejection  # type: ignore
+
+        rejected = is_auth_rejection(status)
+    except Exception:  # pragma: no cover
+        rejected = status in (401, 403, 407, 419, 440)
+    return (f"HTTP {status} auth/CSRF rejection — probe did not reach tested logic"
+            if rejected else "")
+
+
 def _each_mutation(tpl: dict):
     """Yield (sender, name, value, idx) across GET/POST/JSON/GraphQL fields.
 
     sender(new_value) -> (body, status, elapsed) or None on transport failure.
     """
+    from tools.scripts.request_surface import ledger as _ledger  # type: ignore
     from tools.scripts.request_surface import send as _send  # type: ignore
     fields = tpl.get("fields") or {}
+    # Typed GraphQL arguments cannot carry these string payloads: sending the
+    # baseline value instead would be a fake test, so record SKIPPED.
+    arg_type = (tpl.get("meta") or {}).get("arg_type") or ""
+    if tpl.get("kind") == "graphql" and arg_type in ("Int", "Float", "Boolean"):
+        for name in fields:
+            _ledger("llm_polyglot", tpl.get("url", ""), tpl, name, "*",
+                    "SKIPPED",
+                    f"{arg_type} argument cannot carry a string injection payload")
+        return
     # GET templates carry their parameters in `fields` too, so all four kinds
     # share one authenticated sender. Building GET probes locally meant they
     # bypassed request_surface and went out without cookies or tokens.
@@ -206,6 +228,11 @@ def _test_xss(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
             r = sender(raw)
             if r is None:
                 continue
+            if _rejection(r[1]):
+                _ledger("llm_polyglot", candidate, tpl, name, "xss",
+                        "INCONCLUSIVE", _rejection(r[1]))
+                field_hit = True
+                break
             body = r[0]
             ctx = _reflection_context(body, raw, token)
             if ctx == "executable":
@@ -265,6 +292,11 @@ def _test_ssti(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
             r = sender(probe_val)
             if r is None:
                 continue
+            if _rejection(r[1]):
+                _ledger("llm_polyglot", candidate, tpl, name, "ssti",
+                        "INCONCLUSIVE", _rejection(r[1]))
+                field_hit = True
+                break
             body = r[0]
             # Math evaluation differential: 7*7 template renders as 49.
             # Guard: 49 must NOT already be in the baseline page (natural
@@ -321,6 +353,11 @@ def _test_cmdi(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
             r = sender(probe_val)
             if r is None:
                 continue
+            if _rejection(r[1]):
+                _ledger("llm_polyglot", candidate, tpl, name, "cmdi",
+                        "INCONCLUSIVE", _rejection(r[1]))
+                field_hit = True
+                break
             body = r[0]
             if token not in body:
                 continue
@@ -353,6 +390,10 @@ def _test_cmdi(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
                 r = sender(value + "; sleep 2")
                 if r is None:
                     continue
+                if _rejection(r[1]):
+                    _ledger("llm_polyglot", candidate, tpl, name, "cmdi",
+                            "INCONCLUSIVE", _rejection(r[1]))
+                    field_hit = True
                 if r[2] >= base_elapsed + 1.5:
                     _ledger("llm_polyglot", candidate, tpl, name, "cmdi", "HIT",
                             "sleep-2 time differential")
