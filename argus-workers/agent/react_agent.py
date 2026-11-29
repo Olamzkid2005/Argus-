@@ -59,6 +59,35 @@ from .tool_registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
 
+# Error markers that mean the test never ran cleanly, so the outcome is
+# INCONCLUSIVE rather than negative evidence. Matched case-insensitively
+# against the AgentResult error + output text. Kept as substrings (not
+# regex) so new transports fail open to inconclusive, not to refuted.
+_INCONCLUSIVE_ERROR_MARKERS = (
+    "network_unreachable",
+    "timeout",
+    "timed out",
+    "connection",
+    "refused",
+    "unreachable",
+    "dns",
+    "temporarily unavailable",
+    "try again",
+    "scope violation",
+    "blocked by scope",
+    "out of scope",
+)
+
+
+def _failure_is_inconclusive(result) -> bool:
+    """True when a failed tool result carries no evidential value.
+
+    Transport failures, timeouts and scope blocks say the experiment did
+    not execute — they must not decay hypothesis confidence.
+    """
+    text = f"{getattr(result, 'error', '') or ''} {getattr(result, 'output', '') or ''}".lower()
+    return any(m in text for m in _INCONCLUSIVE_ERROR_MARKERS)
+
 
 class _DoneSentinel:
     """Sentinel value returned when LLM signals __done__."""
@@ -208,6 +237,9 @@ class ReActAgent:
         self._candidate_list = None
         self._cancelled = False
         self._auth_context: AuthContext | None = None
+        # Latest recon context from run(), read lazily by tool closures that
+        # were registered before the loop started (e.g. web_scanner tech stack).
+        self._recon_context: Any = None
         # Tracks consecutive LLM tool selection failures for alerting
         self._llm_failure_count = 0
         # DegradationAwareness — the system's sense of self
@@ -750,43 +782,80 @@ class ReActAgent:
                     },
                 )
 
-        # web_scanner is an in-process AbstractTool, not one of the YAML
-        # tool_definitions phase tools, so the loop above never registers it.
-        # The prompt offers it and the LLM selects it, but the registry then
-        # rejected the choice as unknown and every scan fell back to the
-        # deterministic planner — which is exactly what agent_decisions showed.
-        if self.registry.get_tool("web_scanner") is None:
+        # web_scanner is an in-process scanner, not an executable: the
+        # ToolRunner binary path would resolve nothing and report
+        # NOT_INSTALLED (the swarm path already special-cases this). The
+        # SSOT loop above now lists web_scanner among the scan phase tools,
+        # so it would register a binary stub that shadows the real scanner —
+        # (re-)register the in-process implementation unconditionally so the
+        # LLM's selection actually executes.
+        def run_web_scanner(target: str = "", **kwargs):
+            try:
+                timeout = min(int(kwargs.pop("timeout", 300) or 300), 300)
+            except (TypeError, ValueError):
+                timeout = 300
+            from tools.web_scanner import WebScanner
 
-            def run_web_scanner(target: str = "", **kwargs):
-                kwargs.pop("timeout", None)
-                from tools.web_scanner import WebScanner
-
-                findings = WebScanner().scan(target)
-                return AgentResult(
-                    tool="web_scanner",
-                    success=bool(findings),
-                    output=f"web_scanner found {len(findings)} finding(s)",
-                    findings=findings,
-                )
-
-            self.registry.register(
-                "web_scanner",
-                run_web_scanner,
-                {
-                    "name": "web_scanner",
-                    "description": (
-                        "In-process web vulnerability scanner for access-control, "
-                        "authentication and API checks."
-                    ),
-                    "parameters": [
-                        {
-                            "name": "target",
-                            "description": "Target URL or path",
-                            "required": True,
-                        }
-                    ],
-                },
+            # Thread the same context the deterministic and swarm paths
+            # already pass: identity-scoped auth session (never just the
+            # last login), recon tech stack, and LLM payload generation.
+            # Read lazily — this closure runs during the loop, after any
+            # login/register actions have populated the auth context.
+            session = None
+            try:
+                auth_ctx = self.auth_context_for()
+                session = getattr(auth_ctx, "session", None)
+            except Exception:
+                session = None
+            tech_stack = list(
+                getattr(self._recon_context, "tech_stack", None) or []
             )
+            payload_gen = None
+            if self.llm_client is not None:
+                try:
+                    from tools.llm_payload_generator import (
+                        LLMPayloadGenerator,
+                    )
+
+                    payload_gen = LLMPayloadGenerator(self.llm_client)
+                except Exception:
+                    payload_gen = None
+            scanner_kwargs: dict = {
+                "engagement_id": self.engagement_id or "",
+                "timeout": timeout,
+            }
+            if tech_stack:
+                scanner_kwargs["tech_stack"] = tech_stack
+            if payload_gen is not None:
+                scanner_kwargs["llm_payload_generator"] = payload_gen
+            if session is not None:
+                scanner_kwargs["session"] = session
+            findings = WebScanner(**scanner_kwargs).scan(target)
+            return AgentResult(
+                tool="web_scanner",
+                success=bool(findings),
+                output=f"web_scanner found {len(findings)} finding(s)",
+                findings=findings,
+            )
+
+        self.registry.register(
+            "web_scanner",
+            run_web_scanner,
+            {
+                "name": "web_scanner",
+                "description": (
+                    "In-process web vulnerability scanner for access-control, "
+                    "authentication and API checks."
+                ),
+                "parameters": [
+                    {
+                        "name": "target",
+                        "description": "Target URL or path",
+                        "required": True,
+                    }
+                ],
+            },
+        )
 
     def _get_system_prompt(self, recon_context: Any = None) -> str:
         """
@@ -1274,7 +1343,10 @@ Based on these findings, what capabilities should the next phase use?
             result = llm_service.chat_json(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-                max_tokens=400,
+                # Small schema (capability names + short reasoning): a local
+                # CPU-served model emits ~4 tok/s, so every output token is
+                # ~15s of wall time against the plan-call deadline.
+                max_tokens=150,
                 temperature=0.3,
                 timeout=self.budget.bounded_timeout(300) or 1,
             )
@@ -1609,6 +1681,18 @@ Based on these findings, what capabilities should the next phase use?
                     if updates["confidence"] >= 0.85:
                         updates["status"] = "CONFIRMED"
                 elif result.success is False:
+                    if _failure_is_inconclusive(result):
+                        # The test never ran cleanly (timeout, refused
+                        # connection, DNS failure, scope block): no evidence
+                        # either way. Keep confidence and stay UNVERIFIED
+                        # instead of decaying toward REJECTED on noise.
+                        logger.debug(
+                            "Hypothesis %s: inconclusive %s result (%s) — confidence unchanged",
+                            hyp_id,
+                            tool_name,
+                            (getattr(result, "error", "") or "")[:120],
+                        )
+                        continue
                     updates = {
                         "confidence": max(
                             0.0, h.get("confidence", 0.5) - 0.1
@@ -1927,6 +2011,10 @@ Based on these findings, what capabilities should the next phase use?
         tried_tools: set[str] = set()
         total_cost_usd = 0.0
         empty_output_consecutive = 0  # FIX: track empty output, not findings count
+
+        # Stash for lazily-registered tool closures (web_scanner reads the
+        # tech stack from here at call time, after registration).
+        self._recon_context = recon_context
 
         self._ensure_phase_tools()
 

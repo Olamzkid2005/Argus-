@@ -327,8 +327,15 @@ class TestHypothesisPipeline:
             engagement_id="eng-pipeline-6",
         )
 
-        # Failed sqlmap run
-        result = _make_failed_result()
+        # Failed sqlmap run that executed cleanly but found nothing (a valid
+        # negative test). A timeout here would be inconclusive, not refuting.
+        result = AgentResult(
+            tool="sqlmap",
+            success=False,
+            error="",
+            output="sqlmap completed: parameter id tested, not injectable",
+            findings=[],
+        )
         agent._update_hypotheses_from_result("sqlmap", result)
 
         updated_hyp = state.hypotheses[0]

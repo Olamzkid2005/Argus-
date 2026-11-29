@@ -8,7 +8,11 @@ import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 from agent.agent_result import AgentResult
+from agent.auth_context import AuthContext
 from agent.react_agent import ReActAgent
 from agent.tool_registry import ToolRegistry
 from models.recon_context import ReconContext
@@ -573,6 +577,100 @@ class TestUpdateHypothesesFromResult:
         updated = engagement_state.hypotheses[0]
         assert updated["confidence"] == pytest.approx(0.8)  # 0.7 + 0.1
         assert updated["status"] == "UNVERIFIED"  # 0.8 < 0.85
+
+    @patch("database.repositories.hypothesis_repository.HypothesisRepository.update")
+    def test_transport_failure_is_inconclusive_not_refuting(
+        self, mock_update, agent, engagement_state
+    ):
+        """A NETWORK_UNREACHABLE failure must not decay confidence or record
+        refuting evidence: the test never ran, so the outcome is inconclusive."""
+        agent.engagement_state = engagement_state
+
+        result = AgentResult(
+            tool="login",
+            success=False,
+            output="",
+            error="NETWORK_UNREACHABLE: Target unreachable during auth discovery",
+        )
+        # login is not in suggested_tools; add it so the hypothesis is evaluated
+        engagement_state.hypotheses[0]["suggested_tools"] = ["login"]
+
+        agent._update_hypotheses_from_result("login", result)
+
+        mock_update.assert_not_called()
+        updated = engagement_state.hypotheses[0]
+        assert updated["confidence"] == pytest.approx(0.9)
+        assert updated["status"] == "UNVERIFIED"
+        assert updated["refuting_finding_ids"] == []
+
+    @patch("database.repositories.hypothesis_repository.HypothesisRepository.update")
+    def test_clean_failure_still_decays_confidence(
+        self, mock_update, agent, engagement_state
+    ):
+        """A genuine valid-negative test (tool ran, found nothing) keeps the
+        old decay behaviour."""
+        agent.engagement_state = engagement_state
+
+        result = AgentResult(
+            tool="sqlmap",
+            success=False,
+            output="sqlmap completed: parameter id tested, not injectable",
+            error="",
+        )
+
+        agent._update_hypotheses_from_result("sqlmap", result)
+
+        mock_update.assert_called_once()
+        updated = engagement_state.hypotheses[0]
+        assert updated["confidence"] == pytest.approx(0.8)  # 0.9 - 0.1
+        assert updated["status"] == "UNVERIFIED"
+        assert updated["refuting_finding_ids"] == ["sqlmap"]
+
+
+class TestWebScannerContextThreading:
+    """The ReAct web_scanner registration must forward engagement, auth
+    session, tech stack and LLM payload generation like the swarm path."""
+
+    def test_bare_agent_passes_identity_and_timeout(self):
+        agent = ReActAgent(ToolRegistry())
+        agent.set_tool_runner(MagicMock())
+        fn = agent.registry.get_tool("web_scanner")
+        assert fn is not None
+        with patch("tools.web_scanner.WebScanner") as scanner_cls:
+            scanner_cls.return_value.scan.return_value = []
+            result = fn("https://example.com")
+        assert result.success is False
+        _, kwargs = scanner_cls.call_args
+        assert kwargs["engagement_id"] == ""
+        assert kwargs["timeout"] == 300
+        assert "session" not in kwargs
+        assert "tech_stack" not in kwargs
+        assert "llm_payload_generator" not in kwargs
+
+    def test_full_context_is_threaded(self):
+        import requests
+
+        llm = MagicMock()
+        llm.is_available.return_value = True
+        agent = ReActAgent(ToolRegistry(), llm_client=llm, engagement_id="eng-ctx-1")
+        agent._recon_context = SimpleNamespace(tech_stack=["Django"])
+        session = requests.Session()
+        session.cookies.set("session", "abc123")
+        agent.set_auth_context(AuthContext(session=session))
+        agent.set_tool_runner(MagicMock())
+        fn = agent.registry.get_tool("web_scanner")
+        with patch("tools.web_scanner.WebScanner") as scanner_cls:
+            scanner_cls.return_value.scan.return_value = []
+            fn("https://example.com", timeout=120)
+        _, kwargs = scanner_cls.call_args
+        assert kwargs["engagement_id"] == "eng-ctx-1"
+        assert kwargs["timeout"] == 120
+        # The identity-scoped session the agent resolves. The store
+        # deep-copies on read, so compare auth content (marker cookie),
+        # not object identity.
+        assert kwargs["session"].cookies.get("session") == "abc123"
+        assert kwargs["tech_stack"] == ["Django"]
+        assert kwargs["llm_payload_generator"] is not None
 
 
 class TestReActAgentRun:
