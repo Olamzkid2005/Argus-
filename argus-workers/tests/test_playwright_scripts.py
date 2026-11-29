@@ -114,13 +114,42 @@ class TestPlaywrightXss:
         reason="playwright not installed",
     )
     def test_window_marker_alone_is_execution_proof(self):
+        """Only the marker derived from this run's nonce counts as proof."""
         mod = _import_module("playwright_xss", f"{SCRIPTS_DIR}/playwright_xss.py")
+        nonce = "argus-xss-abc123"
+        marker = mod._marker_name(nonce)
 
         class _Page:
-            def evaluate(self, _script):
-                return True
+            def __init__(self, marker_present):
+                self.marker_present = marker_present
 
-        assert mod._executed(_Page(), [])
+            def evaluate(self, script):
+                return self.marker_present and marker in script
+
+        assert mod._executed(_Page(True), [], nonce)
+        assert not mod._executed(_Page(False), [], nonce)
+        # No nonce means no way to prove this run executed anything.
+        assert not mod._executed(_Page(True), [])
+
+    @pytest.mark.skipif(
+        not _check_import_available("playwright_xss.py"),
+        reason="playwright not installed",
+    )
+    def test_stale_global_marker_is_not_current_run_proof(self):
+        """A stored payload that sets the old global marker on a revisit must
+        not satisfy a later verification whose own payload never ran."""
+        mod = _import_module("playwright_xss", f"{SCRIPTS_DIR}/playwright_xss.py")
+        nonce = "argus-xss-new"
+
+        class _Page:
+            def evaluate(self, script):
+                # Simulates a page where only the old global marker is set.
+                return 'window["__ARGUS_XSS_EXECUTED"]' in script
+
+        assert not mod._executed(_Page(), [], nonce)
+        payload = mod._proof_payload(nonce)
+        assert "__ARGUS_XSS_EXECUTED" not in payload
+        assert mod._marker_name(nonce) in payload
 
 
 class TestPlaywrightPrivesc:

@@ -26,27 +26,37 @@ XSS_PAYLOAD = "<script>alert('XSS')</script>"
 REFLECTED_PAYLOAD = '\"><img src=x onerror="window.__ARGUS_XSS_EXECUTED=1">'
 
 
+def _marker_name(nonce: str) -> str:
+    """Window property this run's payload sets, derived from its nonce."""
+    return f"__ARGUS_XSS_{nonce}"
+
+
 def _executed(page, dialogs: list[str], nonce: str = "") -> bool:
     """True only when the page ran *our* injected JavaScript.
 
     Dialog boxes are not proof on their own: a page may already alert for
     its own reasons, and any dialog used to count as a hit. The only accepted
-    evidence is the window marker our payload sets, or a dialog carrying the
-    per-run nonce that our payload embeds.
+    evidence is the nonce-derived window marker our payload sets, or a dialog
+    carrying the per-run nonce. A globally named marker is not accepted: a
+    payload stored by an earlier run could set it on the next visit and fake
+    proof for a verification whose own payload never ran.
     """
+    if not nonce:
+        return False
+    marker = _marker_name(nonce)
     try:
-        if page.evaluate("() => window.__ARGUS_XSS_EXECUTED || false"):
+        if page.evaluate(f"() => window[{json.dumps(marker)}] || false"):
             return True
     except Exception:
         pass
-    return bool(nonce) and any(nonce in message for message in dialogs)
+    return any(nonce in message for message in dialogs)
 
 
 def _proof_payload(nonce: str) -> str:
-    """Execution-only payload carrying this run's unique nonce."""
+    """Execution-only payload naming this run's unique marker."""
     return (
-        '\"><img src=x onerror="window.__ARGUS_XSS_EXECUTED=1;'
-        f"alert('{nonce}')\">"
+        '\"><img src=x onerror="window[\''
+        f"{_marker_name(nonce)}']=1;alert('{nonce}')\">"
     )
 
 
@@ -158,9 +168,10 @@ def check_reflected_xss(
     """Replay a recorded reflected-XSS request and require JS execution.
 
     The recorded parameter is overwritten with an execution-only payload; the
-    page must set ``window.__ARGUS_XSS_EXECUTED`` or raise a dialog. A payload
-    that merely appears in the HTML (escaped, inert, or in a non-executable
-    context) is reported as NOT EXECUTED, never as a finding.
+    page must set the window property derived from this run's nonce or raise a
+    dialog carrying that nonce. A payload that merely appears in the HTML
+    (escaped, inert, or in a non-executable context) is reported as NOT
+    EXECUTED, never as a finding.
     """
     findings: list[dict] = []
     split = urllib.parse.urlsplit(url)
@@ -231,7 +242,7 @@ def check_reflected_xss(
                 "evidence": [{
                     "type": "browser",
                     "content": (
-                        "window.__ARGUS_XSS_EXECUTED set" if not dialogs
+                        f"window marker {_marker_name(nonce)} set" if not dialogs
                         else f"dialog raised: {dialogs[0][:120]}"
                     ),
                 }],
@@ -242,7 +253,7 @@ def check_reflected_xss(
                 html = page.content()
             except Exception:
                 pass
-            reflected = "__ARGUS_XSS_EXECUTED" in html
+            reflected = _marker_name(nonce) in html or payload in html
             print(
                 json.dumps({
                     "title": (
@@ -327,7 +338,7 @@ def check_stored_xss(
                     "evidence": [{
                         "type": "browser",
                         "content": (
-                            "window.__ARGUS_XSS_EXECUTED set" if not dialogs
+                            f"window marker {_marker_name(nonce)} set" if not dialogs
                             else f"dialog raised: {dialogs[0][:120]}"
                         ),
                     }],
