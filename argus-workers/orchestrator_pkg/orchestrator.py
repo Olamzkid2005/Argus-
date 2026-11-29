@@ -632,11 +632,37 @@ class Orchestrator:
                 per_target_tools.append(agent_ran_tools)
 
                 for r in results:
+                    # Finding-ingestion fix: structured findings travel on the
+                    # AgentResult itself. The human-readable output summary
+                    # (e.g. "web_scanner found 2 finding(s)") carries no
+                    # finding objects, so parsing output alone drops them.
+                    # Merge them first, then parse output for anything else,
+                    # skipping entries already collected structurally.
+                    seen: set[tuple] = set()
+                    for f in getattr(r, "findings", None) or []:
+                        if not isinstance(f, dict):
+                            continue
+                        norm = self._normalize_finding(f, r.tool)
+                        if norm:
+                            all_findings.append(norm)
+                            seen.add(
+                                (
+                                    norm.get("type"),
+                                    norm.get("title"),
+                                    norm.get("endpoint"),
+                                )
+                            )
                     if r.success and r.output:
                         parsed = self.parser.parse(r.tool, r.output)
                         for p in parsed:
+                            if not isinstance(p, dict):
+                                continue
                             norm = self._normalize_finding(p, r.tool)
-                            if norm:
+                            if norm and (
+                                norm.get("type"),
+                                norm.get("title"),
+                                norm.get("endpoint"),
+                            ) not in seen:
                                 all_findings.append(norm)
             except Exception as e:
                 logger.warning(
