@@ -732,12 +732,17 @@ _register(
 _register(
     ToolDefinition(
         name="playwright-xss",
-        description="Stored Cross-Site Scripting detection via browser automation (overrides _generated_tools.py)",
+        description=("XSS verification via browser automation: replays a recorded "
+                     "URL (reflected) or submits and revisits a form (stored), "
+                     "and requires controlled JavaScript execution as proof"),
         phases=["scan", "deep_scan"],
         binary="python3",
         default_args=["argus-workers/tools/scripts/playwright_xss.py"],
         parameters=[
             ToolParameter(name="target", description="Target URL", required=True, flag="--target"),
+            ToolParameter(name="mode", description="Verification path: reflected (replay recorded URL) or stored (submit-and-revisit form)", flag="--mode", default="stored"),
+            ToolParameter(name="url", description="Exact recorded URL of the XSS finding (mode=reflected)", flag="--url"),
+            ToolParameter(name="param", description="Injectable parameter name in url (mode=reflected)", flag="--param"),
             ToolParameter(name="creds_file", description="Path to JSON credentials file (alternative to --username/--password)", flag="--creds-file"),
             ToolParameter(name="username", description="Login username", flag="--username"),
             ToolParameter(name="password", description="Login password", flag="--password"),

@@ -1,13 +1,62 @@
 #!/usr/bin/env python3
-"""Stored XSS detection via Playwright. Called as a subprocess by MCP server."""
+"""XSS verification via Playwright. Called as a subprocess by MCP server.
+
+Two distinct proof paths, because they answer different questions:
+
+- ``--mode reflected``: replay the recorded URL/parameter in a real browser
+  and require controlled JavaScript execution (window marker or dialog).
+  Finding the payload in the HTML is NOT proof — an escaped or inert
+  reflection is not XSS.
+- ``--mode stored``: log in, submit the payload into a form, revisit the page
+  and require the same execution evidence.
+"""
 
 import argparse
 import json
+import os
+import urllib.parse
 from typing import Any
 
 from playwright.sync_api import sync_playwright
 
 XSS_PAYLOAD = "<script>alert('XSS')</script>"
+#: Payload whose only observable effect is JavaScript execution. Used for
+#: reflected replay, where the goal is proof that the browser ran code.
+REFLECTED_PAYLOAD = '\"><img src=x onerror="window.__ARGUS_XSS_EXECUTED=1">'
+
+
+def _executed(page, dialogs: list[str]) -> bool:
+    """True only when the page actually ran our injected JavaScript."""
+    if dialogs:
+        return True
+    try:
+        return bool(page.evaluate("() => window.__ARGUS_XSS_EXECUTED || false"))
+    except Exception:
+        return False
+
+
+def _auth_from_env() -> tuple[dict[str, str], dict[str, str]]:
+    """Headers and cookies from the identity-scoped subprocess auth env."""
+    headers: dict[str, str] = {}
+    cookies: dict[str, str] = {}
+    for var in ("ARGUS_AUTH_HEADERS", "ARGUS_AUTH_COOKIES"):
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        if var == "ARGUS_AUTH_COOKIES":
+            cookies.update({str(k): str(v) for k, v in parsed.items()})
+        else:
+            headers.update({str(k): str(v) for k, v in parsed.items()})
+    bearer = os.environ.get("ARGUS_AUTH_BEARER", "").strip()
+    if bearer and "Authorization" not in headers:
+        headers["Authorization"] = f"Bearer {bearer}"
+    return headers, cookies
 
 
 def _single_login(creds, source: str) -> dict:
@@ -82,6 +131,119 @@ def _check_auth_success(page, target: str) -> bool:
     return True
 
 
+def check_reflected_xss(
+    target: str,
+    url: str,
+    param: str,
+    payload: str = REFLECTED_PAYLOAD,
+    timeout: int = 30000,
+    headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
+) -> list[dict]:
+    """Replay a recorded reflected-XSS request and require JS execution.
+
+    The recorded parameter is overwritten with an execution-only payload; the
+    page must set ``window.__ARGUS_XSS_EXECUTED`` or raise a dialog. A payload
+    that merely appears in the HTML (escaped, inert, or in a non-executable
+    context) is reported as NOT EXECUTED, never as a finding.
+    """
+    findings: list[dict] = []
+    split = urllib.parse.urlsplit(url)
+    query = urllib.parse.parse_qsl(split.query, keep_blank_values=True)
+    if not any(name == param for name, _ in query):
+        print(
+            json.dumps({
+                "title": "NOT TESTED: parameter missing from recorded URL",
+                "severity": 0,
+                "confidence": 0,
+                "tool": "playwright-xss",
+                "skipped": True,
+                "reason": f"parameter '{param}' not present in {url}",
+            })
+        )
+        return findings
+    replay = [(name, payload if name == param else value)
+              for name, value in query]
+    replay_url = urllib.parse.urlunsplit(split._replace(query=urllib.parse.urlencode(replay)))
+
+    dialogs: list[str] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+        context = browser.new_context()
+        if headers:
+            context.set_extra_http_headers(headers)
+        if cookies:
+            origin = urllib.parse.urlsplit(replay_url)
+            host = origin.hostname or ""
+            context.add_cookies([
+                {"name": k, "value": v, "domain": host, "path": "/"}
+                for k, v in cookies.items()
+            ])
+        page = context.new_page()
+        page.on("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
+        try:
+            page.goto(replay_url, timeout=timeout, wait_until="load")
+            page.wait_for_timeout(750)
+        except Exception as exc:
+            print(
+                json.dumps({
+                    "title": "INCONCLUSIVE: replay did not complete",
+                    "severity": 0,
+                    "confidence": 0,
+                    "tool": "playwright-xss",
+                    "skipped": True,
+                    "reason": str(exc)[:200],
+                })
+            )
+            browser.close()
+            return findings
+
+        if _executed(page, dialogs):
+            findings.append({
+                "title": "Reflected XSS: JavaScript executed in browser",
+                "severity": 4,
+                "confidence": 5,
+                "description": (
+                    f"Replaying {url} with parameter '{param}' set to the "
+                    "verification payload executed controlled JavaScript"
+                ),
+                "tool": "playwright-xss",
+                "url": replay_url,
+                "evidence": [{
+                    "type": "browser",
+                    "content": (
+                        "window.__ARGUS_XSS_EXECUTED set" if not dialogs
+                        else f"dialog raised: {dialogs[0][:120]}"
+                    ),
+                }],
+            })
+        else:
+            html = ""
+            try:
+                html = page.content()
+            except Exception:
+                pass
+            reflected = "__ARGUS_XSS_EXECUTED" in html
+            print(
+                json.dumps({
+                    "title": (
+                        "Reflected payload present but not executed"
+                        if reflected else "No reflected XSS executed"
+                    ),
+                    "severity": 0,
+                    "confidence": 5,
+                    "tool": "playwright-xss",
+                    "verified": True,
+                    "reason": (
+                        "payload reflected inert/escaped — no controlled execution"
+                        if reflected else "payload absent from rendered page"
+                    ),
+                })
+            )
+        browser.close()
+    return findings
+
+
 def check_stored_xss(
     target: str,
     credentials: dict,
@@ -92,11 +254,13 @@ def check_stored_xss(
     submit_selector: str = "button[type=submit]",
 ) -> list[dict]:
     findings: list[dict] = []
+    dialogs: list[str] = []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
         context = browser.new_context()
 
         page = context.new_page()
+        page.on("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
         page.goto(f"{target}/login", timeout=30000, wait_until="networkidle")
         page.fill(username_selector, credentials["username"])
         page.fill(password_selector, credentials["password"])
@@ -123,20 +287,44 @@ def check_stored_xss(
 
         page.goto(f"{target}", timeout=30000, wait_until="networkidle")
 
-        content = page.content()
-        if payload in content:
+        # Execution, not reflection, is the proof. A stored string can be
+        # HTML-escaped or land in a context the browser never runs.
+        if _executed(page, dialogs):
             findings.append(
                 {
-                    "title": "Stored XSS: Payload Rendered on Page",
+                    "title": "Stored XSS: JavaScript executed after injection",
                     "severity": 4,
                     "confidence": 5,
-                    "description": f"XSS payload '{payload}' was rendered after injection",
+                    "description": (
+                        f"XSS payload '{payload}' executed in the browser after "
+                        "being stored by the form"
+                    ),
                     "tool": "playwright-xss",
-                    "evidence": [
-                        {"type": "http", "content": "Payload found in page source"}
-                    ],
+                    "evidence": [{
+                        "type": "browser",
+                        "content": (
+                            "window.__ARGUS_XSS_EXECUTED set" if not dialogs
+                            else f"dialog raised: {dialogs[0][:120]}"
+                        ),
+                    }],
                 }
             )
+        else:
+            try:
+                reflected = payload in page.content()
+            except Exception:
+                reflected = False
+            print(json.dumps({
+                "title": (
+                    "Stored payload present but not executed" if reflected
+                    else "No stored XSS executed"
+                ),
+                "severity": 0,
+                "confidence": 5,
+                "tool": "playwright-xss",
+                "verified": True,
+                "reason": "no controlled JavaScript execution observed",
+            }))
 
         browser.close()
     return findings
@@ -145,6 +333,19 @@ def check_stored_xss(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", required=True)
+    parser.add_argument(
+        "--mode", choices=["stored", "reflected"], default="stored",
+        help="Verification path: replay a recorded URL (reflected) or "
+             "submit-and-revisit a form (stored)",
+    )
+    parser.add_argument(
+        "--url", default=None,
+        help="Exact recorded URL of the XSS finding (required for --mode reflected)",
+    )
+    parser.add_argument(
+        "--param", default=None,
+        help="Injectable parameter name in --url (required for --mode reflected)",
+    )
     parser.add_argument(
         "--creds-file",
         default=None,
@@ -170,6 +371,23 @@ if __name__ == "__main__":
         help="CSS selector for submit button",
     )
     args = parser.parse_args()
+
+    if args.mode == "reflected":
+        if not args.url or not args.param:
+            parser.error("--mode reflected requires --url and --param")
+        _headers, _cookies = _auth_from_env()
+        hits = check_reflected_xss(
+            args.target,
+            args.url,
+            args.param,
+            payload=args.payload if args.payload != XSS_PAYLOAD else REFLECTED_PAYLOAD,
+            headers=_headers,
+            cookies=_cookies,
+        )
+        for hit in hits:
+            print(json.dumps(hit))
+        return_code = 0
+        raise SystemExit(return_code)
 
     if args.creds_file:
         with open(args.creds_file) as f:
