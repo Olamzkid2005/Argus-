@@ -28,10 +28,7 @@ import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from tools.scripts.sqli_polyglot_shim import (  # type: ignore
-    _BLOCKED as _SQLI_BLOCKED,
     _fetch,
-    _llm_payloads as _llm_sqli_payloads,
-    discover,
 )
 
 _OLLAMA_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
@@ -41,11 +38,11 @@ _OLLAMA_MODEL = os.environ.get(
 
 _FALLBACK: dict[str, list[tuple[str, str]]] = {
     "xss": [
-        ("reflected", "{V}<mark>llmprobe{TOKEN}</mark>"),
-        ("reflected", '{V}"><svg onload=llmprobe{TOKEN}>'),
-        ("reflected", "{V}'-llmprobe{TOKEN}-'"),
-        ("event-handler", '{V}" autofocus onfocus=llmprobe{TOKEN} x="'),
-        ("js-context", "{V}';llmprobe{TOKEN}//"),
+        ("reflected", "{V}<mark>{TOKEN}</mark>"),
+        ("reflected", '{V}"><svg onload={TOKEN}>'),
+        ("reflected", "{V}'-{TOKEN}-'"),
+        ("event-handler", '{V}" autofocus onfocus={TOKEN} x="'),
+        ("js-context", "{V}';{TOKEN}//"),
     ],
     "ssti": [
         ("tornado-jinja", "{{7*7}}"),
@@ -53,10 +50,10 @@ _FALLBACK: dict[str, list[tuple[str, str]]] = {
         ("template-escape", "{{7*'7'}}"),
     ],
     "cmdi": [
-        ("separator-semi", ";echo llmprobe{TOKEN}"),
-        ("separator-pipe", "|echo llmprobe{TOKEN}"),
-        ("subshell", "$(echo llmprobe{TOKEN})"),
-        ("backtick", "`echo llmprobe{TOKEN}`"),
+        ("separator-semi", ";echo {TOKEN}"),
+        ("separator-pipe", "|echo {TOKEN}"),
+        ("subshell", "$(echo {TOKEN})"),
+        ("backtick", "`echo {TOKEN}`"),
     ],
 }
 
@@ -133,84 +130,253 @@ def _each_param(candidate: str):
         yield split, query, i, name, value
 
 
-def _test_xss(candidate: str, payloads: list[tuple[str, str]]) -> list[dict]:
+def _each_mutation(tpl: dict):
+    """Yield (sender, name, value, idx) across GET/POST/JSON/GraphQL fields.
+
+    sender(new_value) -> (body, status, elapsed) or None on transport failure.
+    """
+    from tools.scripts.request_surface import send as _send  # type: ignore
+    fields = tpl.get("fields") or {}
+    if tpl.get("kind", "get") == "get":
+        split = urllib.parse.urlsplit(tpl["url"])
+        query = urllib.parse.parse_qsl(split.query, keep_blank_values=True)
+        for i, (name, value) in enumerate(query):
+            def _sender(v, _split=split, _query=query, _i=i, _name=name):
+                mutated = list(_query)
+                mutated[_i] = (_name, v)
+                probe = urllib.parse.urlunsplit(
+                    _split._replace(query=urllib.parse.urlencode(mutated)))
+                try:
+                    return _fetch(probe)
+                except Exception:
+                    return None
+            yield _sender, name, value, i
+        return
+    for i, (name, value) in enumerate(fields.items()):
+        def _sender(v, _name=name):
+            try:
+                r = _send(tpl, {_name: v})
+            except Exception:
+                return None
+            return (r[0], r[1], r[2]) if r is not None else None
+        yield _sender, name, value, i
+
+
+def _html_escaped_variants(text: str) -> list[str]:
+    import html as _html
+    return [_html.escape(text, quote=True), _html.escape(text, quote=False)]
+
+
+_EXEC_SINK_RES = [
+    # Raw tag breakout the payload itself introduced.
+    re.compile(r"<(svg|img|iframe|script|math|body|details)[^>]*\bon\w+\s*=", re.I),
+    re.compile(r"<script[^>]*>", re.I),
+    # Event-handler / javascript: URL sink swallowing our token.
+    re.compile(r"\bon\w+\s*=\s*['\"]?[^'\">]*llmprobe", re.I),
+    re.compile(r"(href|src|xlink:href)\s*=\s*['\"]?\s*javascript:", re.I),
+]
+
+
+def _reflection_context(body: str, raw: str, token: str) -> str:
+    """Classify how our payload came back: escaped / text-only / executable.
+
+    Reflection alone is NOT XSS — a server can safely echo input as text.
+    Only raw (unescaped) reflection inside an executable sink counts as a
+    detection, and even that is reported as needing browser confirmation.
+    """
+    if token not in body:
+        return "absent"
+    if raw not in body:
+        for esc in _html_escaped_variants(raw):
+            if esc in body:
+                return "escaped"  # safely encoded echo — not a sink
+        # Token present but our exact payload is not: partial reflection.
+        # Only interesting if the token itself sits raw in an exec sink.
+        window = body[max(0, body.find(token) - 200):body.find(token) + 200]
+        if any(rx.search(window) for rx in _EXEC_SINK_RES):
+            return "executable"
+        return "text"
+    # Raw payload reflected verbatim: check the surrounding sink.
+    idx = body.find(raw)
+    window = body[max(0, idx - 300):idx + len(raw) + 300]
+    # Script body or event-handler / javascript: sink?
+    if any(rx.search(window) for rx in _EXEC_SINK_RES):
+        return "executable"
+    # Raw angle brackets from OUR payload surviving == tag injection.
+    if ("<" in raw and ">" in raw and "<" in window and ">" in window
+            and raw.strip("<>")[:20] in window):
+        return "executable"
+    return "text"
+
+
+def _test_xss(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
+    from tools.scripts.request_surface import ledger as _ledger  # type: ignore
+    candidate = tpl.get("url", "")
     hits: list[dict] = []
-    for split, query, i, name, value in _each_param(candidate):
+    for sender, name, value, i in _each_mutation(tpl):
+        field_hit = False
         for tech, template in payloads:
             token = f"llmprobe{_TOKEN}{i}"
-            injected = list(query)
-            injected[i] = (name, template.replace("{V}", value).replace("{TOKEN}", token))
-            probe = urllib.parse.urlunsplit(split._replace(query=urllib.parse.urlencode(injected)))
-            try:
-                body, _, _ = _fetch(probe)
-            except Exception:
+            raw = template.replace("{V}", value).replace("{TOKEN}", token)
+            r = sender(raw)
+            if r is None:
                 continue
-            # Unescaped reflection of our unique token == probable XSS sink.
-            if token in body and template.replace("{V}", value).replace("{TOKEN}", token)[:40] in body:
+            body = r[0]
+            ctx = _reflection_context(body, raw, token)
+            if ctx == "executable":
+                _ledger("llm_polyglot", candidate, tpl, name, "xss", "HIT",
+                        f"raw reflection in executable context via {tech}")
                 hits.append({"url": candidate, "param": name,
                              "technique": "XSS_REFLECTED",
-                             "title": f"Reflected XSS via {tech} (unescaped token reflection)",
-                             "payload": template.replace("{V}", value).replace("{TOKEN}", token)})
+                             "title": (f"Reflected XSS via {tech} (raw reflection in "
+                                         "executable context — needs browser confirmation)"),
+                             "payload": raw,
+                             "evidence": "DETECTED"})
+                field_hit = True
                 break
+            if ctx == "text":
+                _ledger("llm_polyglot", candidate, tpl, name, "xss", "CLEAN",
+                        "text-only reflection, not proven XSS")
+                hits.append({"url": candidate, "param": name,
+                             "technique": "XSS_REFLECTION_ONLY",
+                             "title": (f"Unconfirmed reflection via {tech} (token echoed "
+                                         "as text — NOT proven XSS, no execution observed)"),
+                             "payload": raw,
+                             "evidence": "WEAK"})
+                field_hit = True
+                break
+            # "escaped" / "absent": safe echo or no reflection — keep testing.
+        if not field_hit:
+            _ledger("llm_polyglot", candidate, tpl, name, "xss", "CLEAN",
+                    "no unescaped reflection in executable context")
     return hits
 
 
-def _test_ssti(candidate: str, payloads: list[tuple[str, str]]) -> list[dict]:
+def _test_ssti(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
+    from tools.scripts.request_surface import ledger as _ledger  # type: ignore
+    candidate = tpl.get("url", "")
     hits: list[dict] = []
-    for split, query, i, name, value in _each_param(candidate):
-        baselines = []
+    muts = list(_each_mutation(tpl))
+    _base_body = ""
+    if muts:
+        try:
+            _b = muts[0][0](muts[0][2])
+            _base_body = _b[0] if _b else ""
+        except Exception:
+            _base_body = ""
+    _base_has_49 = "49" in _base_body
+    _base_has_64 = "64" in _base_body
+    for sender, name, value, _i in muts:
+        field_hit = False
         for tech, template in payloads:
             if "{V}" in template:
                 probe_val = template.replace("{V}", value)
             else:
                 probe_val = value + template
-            injected = list(query)
-            injected[i] = (name, probe_val)
-            probe = urllib.parse.urlunsplit(split._replace(query=urllib.parse.urlencode(injected)))
-            try:
-                body, _, _ = _fetch(probe)
-            except Exception:
+            r = sender(probe_val)
+            if r is None:
                 continue
-            baselines.append((tech, probe_val, body))
+            body = r[0]
             # Math evaluation differential: 7*7 template renders as 49.
-            if "49" in body and ("{{" in probe_val or "${" in probe_val) and "7*7" not in body.replace("49", "", 1)[:0]:
+            # Guard: 49 must NOT already be in the baseline page (natural
+            # coincidence), otherwise any template probe would false-positive.
+            if ("49" in body and not _base_has_49
+                    and ("{{" in probe_val or "${" in probe_val)):
                 # Confirm with a second expression to rule out coincidence.
                 confirm = value + ("{{8*8}}" if "{{" in probe_val else "${8*8}")
-                injected2 = list(query)
-                injected2[i] = (name, confirm)
-                probe2 = urllib.parse.urlunsplit(split._replace(query=urllib.parse.urlencode(injected2)))
-                try:
-                    body2, _, _ = _fetch(probe2)
-                except Exception:
+                r2 = sender(confirm)
+                if r2 is None:
                     continue
-                if "64" in body2:
+                body2 = r2[0]
+                if "64" in body2 and not _base_has_64:
+                    _ledger("llm_polyglot", candidate, tpl, name, "ssti", "HIT",
+                            f"7*7=49 and 8*8=64 via {tech}")
                     hits.append({"url": candidate, "param": name,
                                  "technique": "SSTI",
                                  "title": f"Server-side template injection via {tech} (7*7=49, 8*8=64)",
                                  "payload": probe_val})
+                    field_hit = True
                     break
+        if not field_hit:
+            _ledger("llm_polyglot", candidate, tpl, name, "ssti", "CLEAN",
+                    "no math-evaluation differential")
     return hits
 
 
-def _test_cmdi(candidate: str, payloads: list[tuple[str, str]]) -> list[dict]:
+def _test_cmdi(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
+    """Execution-vs-reflection differential: a server that merely echoes input
+    will reflect the FULL probe literal (separators included). Real execution
+    consumes the separator/expression wrapper, so the token appears WITHOUT
+    the literal probe text. Token-echo alone is reported as unconfirmed
+    reflection, never as command injection."""
+    from tools.scripts.request_surface import ledger as _ledger  # type: ignore
+    candidate = tpl.get("url", "")
     hits: list[dict] = []
-    for split, query, i, name, value in _each_param(candidate):
+    for sender, name, value, i in _each_mutation(tpl):
+        field_hit = False
+        # Baseline timing for the delay probe (median of 3).
+        base_samples: list[float] = []
+        for _ in range(3):
+            try:
+                _r0 = sender(value)
+            except Exception:
+                break
+            if _r0 is None:
+                break
+            base_samples.append(_r0[2])
+        base_samples.sort()
+        base_elapsed = base_samples[len(base_samples) // 2] if base_samples else 0.0
         for tech, template in payloads:
             token = f"llmprobe{_TOKEN}{i}"
             probe_val = template.replace("{V}", value).replace("{TOKEN}", token)
-            injected = list(query)
-            injected[i] = (name, probe_val)
-            probe = urllib.parse.urlunsplit(split._replace(query=urllib.parse.urlencode(injected)))
-            try:
-                body, _, _ = _fetch(probe)
-            except Exception:
+            r = sender(probe_val)
+            if r is None:
                 continue
-            if token in body:
+            body = r[0]
+            if token not in body:
+                continue
+            if probe_val in body:
+                # Literal probe echoed back verbatim: pure reflection.
+                _ledger("llm_polyglot", candidate, tpl, name, "cmdi",
+                        "CLEAN", "probe echoed verbatim, no execution evidence")
                 hits.append({"url": candidate, "param": name,
-                             "technique": "COMMAND_INJECTION",
-                             "title": f"Command injection via {tech} (echo token reflected)",
-                             "payload": probe_val})
+                             "technique": "CMDI_REFLECTION_ONLY",
+                             "title": (f"Unconfirmed reflection via {tech} (probe echoed "
+                                         "verbatim — NOT proven command execution)"),
+                             "payload": probe_val,
+                             "evidence": "WEAK"})
+                field_hit = True
                 break
+            # Token present, wrapper consumed: the separator was interpreted.
+            _ledger("llm_polyglot", candidate, tpl, name, "cmdi", "HIT",
+                    f"separator interpreted via {tech}")
+            hits.append({"url": candidate, "param": name,
+                         "technique": "COMMAND_INJECTION",
+                         "title": (f"Command injection via {tech} (separator interpreted: "
+                                     "token present, probe literal consumed)"),
+                         "payload": probe_val,
+                         "evidence": "DETECTED"})
+            field_hit = True
+            break
+        else:
+            # Delay differential: `; sleep 2` must stall vs baseline.
+            if base_elapsed and base_elapsed < 1.0:
+                r = sender(value + "; sleep 2")
+                if r is None:
+                    continue
+                if r[2] >= base_elapsed + 1.5:
+                    _ledger("llm_polyglot", candidate, tpl, name, "cmdi", "HIT",
+                            "sleep-2 time differential")
+                    hits.append({"url": candidate, "param": name,
+                                 "technique": "COMMAND_INJECTION",
+                                 "title": ("Command injection (time differential: sleep 2 "
+                                             f"delayed {r[2]:.1f}s vs {base_elapsed:.1f}s baseline)"),
+                                 "payload": value + "; sleep 2",
+                                 "evidence": "DETECTED"})
+                    field_hit = True
+        if not field_hit:
+            _ledger("llm_polyglot", candidate, tpl, name, "cmdi", "CLEAN",
+                    "no separator-interpretation or delay differential")
     return hits
 
 
@@ -236,22 +402,33 @@ def main() -> int:
 
     started = time.monotonic()
     try:
-        candidates = discover(target)[:3]
+        from tools.scripts.request_surface import discover_templates
+        templates = discover_templates(target)
     except Exception as exc:
         print(f"llm_polyglot: discovery failed for {target}: {exc}")
         return 0
-    if not candidates:
-        print(f"llm_polyglot: no parameterised URLs on {target}. Clean negative.")
+    if not templates:
+        print(f"llm_polyglot: no parameterised requests on {target}. Clean negative.")
         return 0
 
     confirmed: list[dict] = []
+    kinds = sorted({t["kind"] for t in templates})
     for vector in vectors:
         if time.monotonic() - started > args.budget:
             break
         if vector == "sqli":
-            from tools.scripts.sqli_polyglot_shim import _test_candidate
-            for cand in candidates:
-                confirmed.extend([{**c, "vector": "sqli"} for c in _test_candidate(cand)])
+            from tools.scripts.sqli_polyglot_shim import (
+                _BLOCKED,
+                FALLBACK_PAYLOADS,
+                _llm_payloads,
+                _test_template,
+            )
+            payloads = _llm_payloads("mysql/postgres generic") or list(FALLBACK_PAYLOADS)
+            payloads = [(t, p) for (t, p) in payloads if not _BLOCKED.search(p)][:14]
+            for tpl in templates:
+                if time.monotonic() - started > args.budget:
+                    break
+                confirmed.extend([{**c, "vector": "sqli"} for c in _test_template(tpl, payloads)])
             continue
         payloads = _llm_vector_payloads(vector, "generic") or [
             (t, p) for (t, p) in _FALLBACK[vector]
@@ -259,10 +436,10 @@ def main() -> int:
         blocked = _BLOCKED_EXTRA[vector]
         payloads = [(t, p) for (t, p) in payloads if not blocked.search(p)][:10]
         tester = _VECTOR_TESTERS[vector]
-        for cand in candidates:
+        for tpl in templates:
             if time.monotonic() - started > args.budget:
                 break
-            confirmed.extend([{**c, "vector": vector} for c in tester(cand, payloads)])
+            confirmed.extend([{**c, "vector": vector} for c in tester(tpl, payloads)])
 
     if confirmed:
         print("sqlmap identified the following injection point(s):")
@@ -272,10 +449,16 @@ def main() -> int:
             print(f"Type: {c.get('technique', c.get('vector', ''))}")
             print(f"Title: [{c.get('vector', '')}] {c['title']}")
             print(f"Payload: {c['payload']}")
-        print(f"llm_polyglot: {len(confirmed)} LLM-probed injection point(s) "
-              f"confirmed across {len(candidates)} candidate(s) [{','.join(vectors)}].")
+        hits = [c for c in confirmed if c.get("evidence") != "WEAK"]
+        weak = len(confirmed) - len(hits)
+        for c in confirmed:
+            if c.get("evidence") == "WEAK":
+                c["title"] = "UNCONFIRMED: " + c["title"]
+        print(f"llm_polyglot: {len(hits)} LLM-probed injection point(s) "
+              f"across {len(templates)} request template(s) [{','.join(vectors)}] "
+              f"(kinds: {','.join(kinds)}; {weak} unconfirmed reflection(s) excluded).")
     else:
-        print(f"llm_polyglot: {len(candidates)} parameterised URL(s) tested with "
+        print(f"llm_polyglot: {len(templates)} request template(s) tested with "
               f"LLM-generated polyglots [{','.join(vectors)}] — target does not "
               "seem to be injectable. Clean negative.")
     return 0
