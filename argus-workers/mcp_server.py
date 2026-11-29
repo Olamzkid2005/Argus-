@@ -1519,6 +1519,23 @@ class MCPServer:
             _env.update(_tool_environment_overrides())
             _env["PYTHONDONTWRITEBYTECODE"] = "1"
 
+            # Credentials are per-identity and per-tool: only a tool whose
+            # implementation reads them receives them, and only for the
+            # identity this call names (or the sole registered identity).
+            # They are never inherited from the parent environment, which is
+            # shared by every session in the process.
+            try:
+                from agent import auth_env as _auth_env
+
+                if _auth_env.tool_accepts_auth(name):
+                    _env.update(
+                        _auth_env.env_for_invocation(
+                            str((arguments or {}).get("identity") or "")
+                        )
+                    )
+            except Exception:  # pragma: no cover - auth is optional
+                logger.debug("Auth env resolution failed for %s", name, exc_info=True)
+
             # A web scanner against a real internet host can run for hours: on
             # testasp.vulnweb.com nuclei and dalfox each blew through the MCP
             # call budget (measured: both killed at the 600s client timeout,

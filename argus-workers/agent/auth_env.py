@@ -91,6 +91,19 @@ def env_for(identity: str | None) -> dict[str, str]:
         return dict(_IDENTITIES.get(identity or "", {}))
 
 
+def env_for_invocation(identity: str | None) -> dict[str, str]:
+    """Credentials for a tool call that did not name an identity.
+
+    Only unambiguous cases resolve: exactly one identity registered in this
+    process. With two sessions open, an untagged call gets nothing rather
+    than guessing whose credentials to use.
+    """
+    if identity:
+        return env_for(identity)
+    identities = known_identities()
+    return env_for(identities[0]) if len(identities) == 1 else {}
+
+
 def known_identities() -> list[str]:
     with _LOCK:
         return sorted(_IDENTITIES)
