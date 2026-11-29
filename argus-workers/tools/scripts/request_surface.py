@@ -508,6 +508,51 @@ def send(tpl: dict, values: dict) -> tuple[str, int, float] | None:
     return None
 
 
+#: In-process tally of this run's coverage entries. Shims use it to decide
+#: whether their final sentence may claim a clean negative: a run whose probes
+#: were rejected or skipped tested nothing, so it must not print CLEAN.
+_COVERAGE_RUN: list[dict] = []
+
+
+def reset_coverage() -> None:
+    """Start a fresh run-local coverage tally (called once per shim main)."""
+    _COVERAGE_RUN.clear()
+
+
+def coverage_counts(tool: str | None = None) -> dict[str, int]:
+    """Count run-local ledger verdicts, optionally for one tool only."""
+    counts: dict[str, int] = {}
+    for entry in _COVERAGE_RUN:
+        if tool is not None and entry.get("tool") != tool:
+            continue
+        verdict = str(entry.get("verdict") or "INCONCLUSIVE")
+        counts[verdict] = counts.get(verdict, 0) + 1
+    return counts
+
+
+def coverage_verdict(tool: str) -> tuple[str, str]:
+    """Overall verdict for one shim run, derived from its coverage units.
+
+    CLEAN requires that at least one unit actually ran and produced negative
+    evidence, and that no unit was rejected or skipped. Partial coverage is
+    INCONCLUSIVE; a run where every unit was skipped is SKIPPED; a run with no
+    units at all is INCONCLUSIVE. HIT means a unit confirmed a finding.
+    """
+    counts = coverage_counts(tool)
+    total = sum(counts.values())
+    detail = ", ".join(f"{k.lower()}={v}" for k, v in sorted(counts.items()))
+    if counts.get("HIT"):
+        return "HIT", detail or "hit recorded"
+    if not total:
+        return "INCONCLUSIVE", "no probes were recorded"
+    clean = counts.get("CLEAN", 0)
+    if clean and counts.get("INCONCLUSIVE", 0) == 0 and counts.get("SKIPPED", 0) == 0:
+        return "CLEAN", detail
+    if not clean:
+        return ("SKIPPED" if counts.get("SKIPPED", 0) == total else "INCONCLUSIVE"), detail
+    return "INCONCLUSIVE", detail
+
+
 def ledger(tool: str, target: str, tpl: dict, field: str, vector: str,
            verdict: str, reason: str) -> None:
     """Record one tested (template, field, vector) unit.
@@ -519,6 +564,7 @@ def ledger(tool: str, target: str, tpl: dict, field: str, vector: str,
     entry = {"tool": tool, "target": target, "kind": tpl.get("kind"),
              "url": tpl.get("url"), "field": field, "vector": vector,
              "verdict": verdict, "reason": reason}
+    _COVERAGE_RUN.append(entry)
     line = "coverage: " + json.dumps(entry)
     print(line)
     path = os.environ.get("ARGUS_COVERAGE_FILE")

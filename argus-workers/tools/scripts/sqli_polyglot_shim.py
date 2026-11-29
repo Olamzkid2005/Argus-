@@ -271,8 +271,13 @@ def _test_time_differential(tpl: dict, name: str, value: str,
     return None
 
 
-def _test_template(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
-    """Test every field of one request template (GET/POST/JSON/GraphQL)."""
+def _test_template(tpl: dict, payloads: list[tuple[str, str]],
+                   tool: str = "sqli_polyglot") -> list[dict]:
+    """Test every field of one request template (GET/POST/JSON/GraphQL).
+
+    ``tool`` names the ledger owner so an llm_polyglot invocation that reuses
+    this tester is summarised against its own units, not sqli_polyglot's.
+    """
     try:
         from tools.scripts.request_surface import ledger as _ledger  # type: ignore
     except Exception:  # pragma: no cover - request_surface always ships with the shim
@@ -288,7 +293,7 @@ def _test_template(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
     arg_type = (tpl.get("meta") or {}).get("arg_type") or ""
     if tpl.get("kind") == "graphql" and arg_type in ("Int", "Float", "Boolean"):
         for name in fields:
-            _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
+            _ledger(tool, tpl.get("url", ""), tpl, name, "sqli",
                     "SKIPPED",
                     f"{arg_type} argument cannot carry a string injection payload")
         return []
@@ -306,7 +311,7 @@ def _test_template(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
               file=sys.stderr)
         reason = str(exc) or "baseline unreachable"
         for name in fields:
-            _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
+            _ledger(tool, tpl.get("url", ""), tpl, name, "sqli",
                     "INCONCLUSIVE", reason)
         return []
     base_len = len(base_body)
@@ -335,33 +340,33 @@ def _test_template(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
                 })
                 break
         if any(c["param"] == name for c in confirmed):
-            _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
+            _ledger(tool, tpl.get("url", ""), tpl, name, "sqli",
                     "HIT", confirmed[-1]["technique"])
             continue
         # Phase 2: explicit order-independent boolean pairs.
         hit = _test_boolean_pair(tpl, name, value, base_len, state)
         if hit is not None:
             confirmed.append(hit)
-            _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
+            _ledger(tool, tpl.get("url", ""), tpl, name, "sqli",
                     "HIT", hit["technique"])
             continue
         # Phase 3: time differential against baseline + control.
         base_t = _baseline_timing(tpl, name, value)
         if base_t is None:
-            _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
+            _ledger(tool, tpl.get("url", ""), tpl, name, "sqli",
                     "INCONCLUSIVE", state["rejection"] or "baseline timing failed")
             continue
         hit = _test_time_differential(tpl, name, value, base_t, state)
         if hit is not None:
             confirmed.append(hit)
-            _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
+            _ledger(tool, tpl.get("url", ""), tpl, name, "sqli",
                     "HIT", hit["technique"])
         elif state["rejection"]:
             # Nothing reached the tested logic: not a negative.
-            _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
+            _ledger(tool, tpl.get("url", ""), tpl, name, "sqli",
                     "INCONCLUSIVE", state["rejection"])
         else:
-            _ledger("sqli_polyglot", tpl.get("url", ""), tpl, name, "sqli",
+            _ledger(tool, tpl.get("url", ""), tpl, name, "sqli",
                     "CLEAN", "error/boolean/time differentials negative")
     return [{"url": tpl.get("url"), **c} for c in confirmed]
 
@@ -388,7 +393,12 @@ def main() -> int:
     target = args.target if args.target.startswith(("http://", "https://")) else "http://" + args.target
     started = time.monotonic()
     try:
-        from tools.scripts.request_surface import discover_templates  # type: ignore
+        from tools.scripts.request_surface import (  # type: ignore
+            coverage_verdict,
+            discover_templates,
+            reset_coverage,
+        )
+        reset_coverage()
         templates = discover_templates(target)
     except Exception as exc:
         print(f"sqli_polyglot: discovery failed for {target}: {exc}")
@@ -428,11 +438,19 @@ def main() -> int:
         print(f"sqli_polyglot: {len(all_confirmed)} LLM-probed injection point(s) "
               f"confirmed across {len(templates)} request template(s).")
     else:
-        print(
-            f"sqli_polyglot: {len(templates)} request template(s) tested with "
-            "LLM-generated polyglots + differentials — target does not seem to "
-            "be injectable. Clean negative."
-        )
+        verdict, detail = coverage_verdict("sqli_polyglot")
+        if verdict == "CLEAN":
+            print(
+                f"sqli_polyglot: {len(templates)} request template(s) tested with "
+                "LLM-generated polyglots + differentials — target does not seem to "
+                "be injectable. Clean negative."
+            )
+        else:
+            print(
+                f"sqli_polyglot: {len(templates)} request template(s) probed — "
+                f"verdict {verdict} ({detail}); coverage was incomplete, so this "
+                "is not a negative verdict."
+            )
     return 0
 
 

@@ -216,3 +216,121 @@ def test_graphql_query_escapes_quotes():
     q = rs._graphql_query("search", "term", 'a"b\\c', False)
     assert '\\"a\\"b' not in q  # sanity: no raw quote breakout
     assert 'a\\"b\\\\c' in q
+
+
+# ── Final verdicts must agree with the coverage ledger ────────────────────
+
+
+def test_coverage_verdict_requires_negative_evidence_from_real_probes():
+    tpl = _get_tpl()
+    rs.reset_coverage()
+    try:
+        assert rs.coverage_verdict("probe")[0] == "INCONCLUSIVE"
+        rs.ledger("probe", "u", tpl, "q", "sqli", "CLEAN", "negative")
+        assert rs.coverage_verdict("probe")[0] == "CLEAN"
+        rs.ledger("probe", "u", tpl, "q", "sqli", "INCONCLUSIVE", "HTTP 403")
+        assert rs.coverage_verdict("probe")[0] == "INCONCLUSIVE"
+        rs.reset_coverage()
+        rs.ledger("probe", "u", tpl, "q", "sqli", "SKIPPED", "typed arg")
+        assert rs.coverage_verdict("probe")[0] == "SKIPPED"
+    finally:
+        rs.reset_coverage()
+
+
+def test_sqli_summary_is_not_clean_when_probes_were_rejected(monkeypatch, capsys):
+    tpl = _get_tpl()
+
+    def fake_test(tpl_, payloads, tool="sqli_polyglot"):
+        rs.ledger(tool, tpl_["url"], tpl_, "q", "sqli", "INCONCLUSIVE", "HTTP 403")
+        return []
+
+    monkeypatch.setattr(rs, "discover_templates", lambda _t: [tpl])
+    monkeypatch.setattr(sqli, "_llm_payloads", lambda *a, **k: [])
+    monkeypatch.setattr(sqli, "_test_template", fake_test)
+    monkeypatch.setattr(
+        sys, "argv", ["sqli_polyglot", "--target", "http://target/s?q=hello"]
+    )
+    assert sqli.main() == 0
+    out = capsys.readouterr().out
+    assert "Clean negative" not in out
+    assert "INCONCLUSIVE" in out
+    assert "not a negative verdict" in out
+
+
+def test_sqli_summary_still_prints_clean_for_clean_units(monkeypatch, capsys):
+    tpl = _get_tpl()
+
+    def fake_test(tpl_, payloads, tool="sqli_polyglot"):
+        rs.ledger(tool, tpl_["url"], tpl_, "q", "sqli", "CLEAN", "no differential")
+        return []
+
+    monkeypatch.setattr(rs, "discover_templates", lambda _t: [tpl])
+    monkeypatch.setattr(sqli, "_llm_payloads", lambda *a, **k: [])
+    monkeypatch.setattr(sqli, "_test_template", fake_test)
+    monkeypatch.setattr(
+        sys, "argv", ["sqli_polyglot", "--target", "http://target/s?q=hello"]
+    )
+    assert sqli.main() == 0
+    assert "Clean negative" in capsys.readouterr().out
+
+
+def test_llm_summary_is_not_clean_when_probes_were_rejected(monkeypatch, capsys):
+    tpl = _get_tpl()
+
+    def fake_cmdi(tpl_, payloads):
+        rs.ledger("llm_polyglot", tpl_["url"], tpl_, "q", "cmdi",
+                  "INCONCLUSIVE", "HTTP 403")
+        return []
+
+    monkeypatch.setattr(rs, "discover_templates", lambda _t: [tpl])
+    monkeypatch.setattr(poly, "_llm_vector_payloads", lambda *a, **k: [])
+    monkeypatch.setitem(poly._VECTOR_TESTERS, "cmdi", fake_cmdi)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["llm_polyglot", "--target", "http://target/s?q=hello", "--vector", "cmdi"],
+    )
+    assert poly.main() == 0
+    out = capsys.readouterr().out
+    assert "Clean negative" not in out
+    assert "not a negative verdict" in out
+
+
+# ── Rejected responses are never evidence ────────────────────────────────
+
+
+def test_cmdi_rejected_delay_probe_is_not_a_hit(monkeypatch):
+    """A slow 403 is a refusal, not a 2s command delay."""
+    tpl = _get_tpl()
+
+    def fake_send(tpl_, values):
+        value = list(values.values())[0]
+        if value.endswith("; sleep 2"):
+            return ("forbidden", 403, 3.0)
+        return ("hello", 200, 0.05)
+
+    monkeypatch.setattr(rs, "send", fake_send)
+    hits = poly._test_cmdi(tpl, [("separator-semi", ";echo {TOKEN}")])
+    assert hits == []
+
+
+def test_ssti_rejected_confirmation_is_inconclusive(monkeypatch, capsys):
+    """49 alone is not proof if the 8*8 confirmation was refused."""
+    tpl = _get_tpl()
+
+    def fake_send(tpl_, values):
+        value = list(values.values())[0]
+        if value.endswith("{{8*8}}"):
+            return ("64", 403, 0.05)
+        if value.endswith("{{7*7}}"):
+            return ("49", 200, 0.05)
+        return ("hello", 200, 0.05)
+
+    monkeypatch.setattr(rs, "send", fake_send)
+    assert poly._test_ssti(tpl, [("jinja", "{{7*7}}")]) == []
+    out = capsys.readouterr().out
+    verdicts = [
+        json.loads(line[len("coverage: "):])["verdict"]
+        for line in out.splitlines() if line.startswith("coverage: ")
+    ]
+    assert "INCONCLUSIVE" in verdicts
+    assert "HIT" not in verdicts

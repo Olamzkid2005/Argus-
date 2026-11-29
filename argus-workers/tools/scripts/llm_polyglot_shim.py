@@ -308,6 +308,13 @@ def _test_ssti(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
                 r2 = sender(confirm)
                 if r2 is None:
                     continue
+                if _rejection(r2[1]):
+                    # The confirmation request was refused before the template
+                    # engine ran: the first 49 is not corroborated.
+                    _ledger("llm_polyglot", candidate, tpl, name, "ssti",
+                            "INCONCLUSIVE", _rejection(r2[1]))
+                    field_hit = True
+                    break
                 body2 = r2[0]
                 if "64" in body2 and not _base_has_64:
                     _ledger("llm_polyglot", candidate, tpl, name, "ssti", "HIT",
@@ -391,10 +398,13 @@ def _test_cmdi(tpl: dict, payloads: list[tuple[str, str]]) -> list[dict]:
                 if r is None:
                     continue
                 if _rejection(r[1]):
+                    # A rejected request never reached the command runner, so
+                    # its timing is not evidence of injection: record the
+                    # refusal and never evaluate this response's delay.
                     _ledger("llm_polyglot", candidate, tpl, name, "cmdi",
                             "INCONCLUSIVE", _rejection(r[1]))
                     field_hit = True
-                if r[2] >= base_elapsed + 1.5:
+                elif r[2] >= base_elapsed + 1.5:
                     _ledger("llm_polyglot", candidate, tpl, name, "cmdi", "HIT",
                             "sleep-2 time differential")
                     hits.append({"url": candidate, "param": name,
@@ -427,12 +437,18 @@ def main() -> int:
         vectors = ["sqli", "xss", "ssti", "cmdi"]
     vectors = [v for v in vectors if v in ("sqli", "xss", "ssti", "cmdi")]
     if not vectors:
-        print("llm_polyglot: no valid vectors requested. Clean negative.")
+        print("llm_polyglot: no valid vectors requested — nothing was tested, "
+              "so this is not a negative verdict.")
         return 0
 
     started = time.monotonic()
     try:
-        from tools.scripts.request_surface import discover_templates
+        from tools.scripts.request_surface import (
+            coverage_verdict,
+            discover_templates,
+            reset_coverage,
+        )
+        reset_coverage()
         templates = discover_templates(target)
     except Exception as exc:
         print(f"llm_polyglot: discovery failed for {target}: {exc}")
@@ -466,7 +482,9 @@ def main() -> int:
             for tpl in templates:
                 if time.monotonic() - started > args.budget:
                     break
-                confirmed.extend([{**c, "vector": "sqli"} for c in _test_template(tpl, payloads)])
+                confirmed.extend([{**c, "vector": "sqli"}
+                                  for c in _test_template(tpl, payloads,
+                                                          tool="llm_polyglot")])
             continue
         payloads = _llm_vector_payloads(vector, "generic") or [
             (t, p) for (t, p) in _FALLBACK[vector]
@@ -496,9 +514,15 @@ def main() -> int:
               f"across {len(templates)} request template(s) [{','.join(vectors)}] "
               f"(kinds: {','.join(kinds)}; {weak} unconfirmed reflection(s) excluded).")
     else:
-        print(f"llm_polyglot: {len(templates)} request template(s) tested with "
-              f"LLM-generated polyglots [{','.join(vectors)}] — target does not "
-              "seem to be injectable. Clean negative.")
+        verdict, detail = coverage_verdict("llm_polyglot")
+        if verdict == "CLEAN":
+            print(f"llm_polyglot: {len(templates)} request template(s) tested with "
+                  f"LLM-generated polyglots [{','.join(vectors)}] — target does not "
+                  "seem to be injectable. Clean negative.")
+        else:
+            print(f"llm_polyglot: {len(templates)} request template(s) probed "
+                  f"[{','.join(vectors)}] — verdict {verdict} ({detail}); coverage "
+                  "was incomplete, so this is not a negative verdict.")
     return 0
 
 
