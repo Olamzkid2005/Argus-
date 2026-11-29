@@ -741,6 +741,70 @@ describe("InProcessExecutor", () => {
         expect(calls).toEqual(["high-sig-tool"])
         expect(result.status).not.toBe("failed")
       })
+
+      // A blocked tool is filtered out of the pipeline, so its capability has no
+      // pipeline entry to read. Attributing it to WEB_RECON made the ledger and
+      // the coverage report claim recon work for an auth or API tool.
+      describe("capability attribution", () => {
+        const authBlockedRegistry = {
+          ...mockToolRegistry,
+          getTool: (name: string) => {
+            if (name === "auth-tool") {
+              return { name: "auth-tool", capabilities: ["auth_detection"], requires_auth: true, destructive: false, timeout_seconds: 30 }
+            }
+            return mockToolRegistry.getTool(name)
+          },
+          getWorkerBlockReason: (name: string) =>
+            name === "auth-tool" ? "disabled by the worker" : undefined,
+          isWorkerBlocked: (name: string) => name === "auth-tool",
+        }
+
+        test("a blocked action keeps its own capability in the ledger", async () => {
+          const { bridge, calls } = blockedBridge(["auth-tool"])
+          const exec = new InProcessExecutor(authBlockedRegistry as any, bridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+          exec.loadGates("test")
+          const result = await exec.execute(
+            hybridPhase({ requiredCapabilities: [Capability.AUTH_DETECTION] }),
+          )
+
+          expect(calls).toEqual([])
+          const record = result.actionRecords?.find(r => r.tool === "auth-tool")
+          expect(record?.outcome).toBe("blocked")
+          expect(record?.capability).toBe(Capability.AUTH_DETECTION)
+        })
+
+        test("a capability the phase requires wins over the tool's first declaration", () => {
+          const multiRegistry = {
+            ...mockToolRegistry,
+            getTool: (name: string) =>
+              name === "multi-tool"
+                ? { name: "multi-tool", capabilities: ["web_recon", "api_probing"], requires_auth: false, destructive: false, timeout_seconds: 30 }
+                : mockToolRegistry.getTool(name),
+          }
+          const exec = new InProcessExecutor(multiRegistry as any, mockBridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+          exec.loadGates("test")
+          const phase = makePhase({ requiredCapabilities: [Capability.API_PROBING] })
+
+          expect((exec as any).actionCapability("multi-tool", phase, [])).toBe(Capability.API_PROBING)
+        })
+
+        test("the pipeline's own capability wins when the tool is in it", () => {
+          const exec = new InProcessExecutor(mockToolRegistry as any, mockBridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+          exec.loadGates("test")
+          const phase = makePhase({ requiredCapabilities: [Capability.SQLI_DETECTION] })
+          const pipeline = [{ tool: "test-tool", capabilities: [Capability.XSS_DETECTION] }]
+
+          expect((exec as any).actionCapability("test-tool", phase, pipeline)).toBe(Capability.XSS_DETECTION)
+        })
+
+        test("an unknown tool falls back to what the phase requires", () => {
+          const exec = new InProcessExecutor(mockToolRegistry as any, mockBridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+          exec.loadGates("test")
+          const phase = makePhase({ requiredCapabilities: [Capability.API_PROBING] })
+
+          expect((exec as any).actionCapability("no-such-tool", phase, [])).toBe(Capability.API_PROBING)
+        })
+      })
     })
 
     // ── 2.3: the per-action ledger and coverage accounting ─────────────

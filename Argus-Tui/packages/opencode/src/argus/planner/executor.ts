@@ -1229,8 +1229,13 @@ export class InProcessExecutor implements PhaseExecutor {
       // (not in the registry and with no fallback for their capability) are
       // rejected here — never executed — and reported through `observe` so
       // the worker's audit trail shows the rejection.
-      const selectedCap = pipeline.find(p => p.tool === next.tool)?.capabilities?.[0] ?? Capability.WEB_RECON
       const selectedDef = this.toolRegistry.getTool(next.tool)
+      // The pipeline only lists worker-runnable tools, so a blocked or unknown
+      // action has no pipeline entry to read its capability from. Resolving it
+      // from the registry (preferring a capability this phase requires) keeps
+      // the action ledger, coverage accounting and reports from attributing
+      // auth or API work to recon.
+      const selectedCap = this.actionCapability(next.tool, phase, pipeline)
       // A tool the driver does not know is never dispatched, and never silently
       // swapped for a different binary either: the action named this tool, so
       // running something else would credit coverage to an action that did not
@@ -1301,7 +1306,7 @@ export class InProcessExecutor implements PhaseExecutor {
       // 4. Check tool health before executing
       if (!this.toolHealth.isHealthy(next.tool)) {
         // Blocker 6: Try fallback tool for the same capability
-        const cap = pipeline.find(p => p.tool === next.tool)?.capabilities?.[0] ?? Capability.WEB_RECON
+        const cap = selectedCap
         const fallback = this.findFallbackTool(next.tool, cap as Capability)
         if (fallback) {
           if (execOptions.verbose) console.log(`[executor]  ⛔ Tool ${next.tool} circuit-broken — hybrid fallback to ${fallback.name}`)
@@ -1434,7 +1439,7 @@ export class InProcessExecutor implements PhaseExecutor {
       // 5. Execute tool
       const toolStartTime = Date.now()
       try {
-        const cap = pipeline.find(p => p.tool === next.tool)?.capabilities?.[0] ?? Capability.WEB_RECON
+        const cap = selectedCap
         const toolArgs: Record<string, unknown> = {
           target: phase.target,
           capability: cap,
@@ -2190,6 +2195,29 @@ export class InProcessExecutor implements PhaseExecutor {
       return alt
     }
     return undefined
+  }
+
+  /**
+   * The capability an action is attributed to in the outcome ledger.
+   *
+   * The phase pipeline only lists worker-runnable tools, so a tool the worker
+   * has since blocked (or one the agent invented) has no pipeline entry. Falling
+   * back to `WEB_RECON` in that case credited auth/API work to recon in the
+   * ledger, coverage accounting and reports. Prefer the pipeline's own answer,
+   * then the tool's declared capabilities — restricted to the ones this phase
+   * requires when that intersects — and only then the phase's first required
+   * capability.
+   */
+  private actionCapability(
+    toolName: string,
+    phase: PhaseExecutionRequest,
+    pipeline: Array<{ tool: string; capabilities: Capability[] }>,
+  ): Capability {
+    const planned = pipeline.find(p => p.tool === toolName)?.capabilities?.[0]
+    if (planned) return planned
+    const declared = (this.toolRegistry.getTool(toolName)?.capabilities ?? []) as Capability[]
+    const required = declared.filter(cap => phase.requiredCapabilities.includes(cap))
+    return required[0] ?? declared[0] ?? phase.requiredCapabilities[0] ?? Capability.WEB_RECON
   }
 
   private resolveErrorRecovery(phase: PhaseExecutionRequest, toolName: string): ErrorRecovery {
