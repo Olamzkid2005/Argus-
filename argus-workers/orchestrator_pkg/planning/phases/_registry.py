@@ -25,6 +25,7 @@ class _PhaseDefinition:
         triggers: Phase names to flag for follow-up.
         depends_on: Phase names that must execute first.
     """
+
     name: str
     description: str
     order: int
@@ -62,7 +63,31 @@ from . import (
     xxe_testing,
 )
 
+
+def _never_activate_scan(rc) -> _ActivationResult:
+    """The baseline scan is executed by the scan pipeline, not the adaptive queue.
+
+    This definition exists so scan-job results (``job.get("phase", "scan")``)
+    resolve to a trigger source in :meth:`update_plan_from_results`. It never
+    self-activates from recon, so it never enters ``plan.phases`` as work to do.
+    """
+    return False, "baseline scan runs in the scan pipeline, not the adaptive queue"
+
+
+def _no_scan_tools(rc) -> list[ToolTask]:
+    """No adaptive tool tasks: scan coverage comes from the pipeline itself."""
+    return []
+
+
 PHASE_DEFINITIONS: list[_PhaseDefinition] = [
+    _PhaseDefinition(
+        name="scan",
+        description="Baseline scan (pipeline execution; trigger source for follow-up phases)",
+        order=5,
+        activate_fn=_never_activate_scan,
+        tools_fn=_no_scan_tools,
+        triggers=["auth_testing", "api_scan", "input_validation"],
+    ),
     _PhaseDefinition(
         name="ai_surface_analysis",
         description="AI attack-surface scanning (MCP servers, agent frameworks, LLM SDKs, model gateways, vector stores, API endpoints)",

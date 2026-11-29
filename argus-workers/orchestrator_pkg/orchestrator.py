@@ -509,6 +509,11 @@ class Orchestrator:
         decision_repo = AgentDecisionRepository(db_conn) if db_conn else None
         all_findings = []
         per_target_tools = []
+        # Targets whose agent attempt raised and were already covered by the
+        # per-target deterministic fallback below. The safety net in
+        # _run_scan_with_fallback must exclude them, otherwise the same
+        # deterministic pipeline runs twice on the same target.
+        agent_fallback_targets: set[str] = set()
         budget = budget or {}
 
         for target in targets:
@@ -672,6 +677,7 @@ class Orchestrator:
                     exc_info=True,
                 )
                 per_target_tools.append(set())
+                agent_fallback_targets.add(target)
                 fallback = execute_scan_pipeline(
                     self,
                     [target],
@@ -696,6 +702,10 @@ class Orchestrator:
         # _run_scan_with_fallback can use them for safety-net filtering
         # even when ENGAGEMENT_STATE feature flag is disabled.
         self._agent_tried_tools = union_set
+        # Targets already covered by the per-target fallback above: the
+        # safety net must not rescan them (double execution) and the
+        # agent-success metric must not claim them.
+        self._agent_fallback_targets = agent_fallback_targets
 
         return all_findings
 
@@ -872,6 +882,13 @@ class Orchestrator:
         # After scan produces findings, re-evaluate the plan to activate any
         # phases that the initial recon might have missed (e.g., if scan found
         # a login page that recon didn't detect, activate auth_testing).
+        # NOTE: the adaptive plan is advisory only — it guides the LLM agent
+        # (via initial context) and serves as an observability artifact. The
+        # authoritative execution controllers are the TypeScript WorkflowRunner
+        # (agent path) and execute_scan_pipeline (deterministic path); neither
+        # consumes plan.phases as a work queue. Phases triggered here are
+        # recorded on the plan (logs/metrics/downstream replanning), NOT
+        # executed by run_scan.
         # NOTE: update_plan_from_results() mutates the plan in-place via
         # plan.phases.extend(), so we capture the old length before the call.
         if hasattr(self, "_adaptive_plan") and hasattr(self, "_adaptive_planner") and self._adaptive_plan is not None and self._adaptive_planner is not None:
@@ -1080,7 +1097,15 @@ class Orchestrator:
                 bug_bounty_mode=bug_bounty_mode,
                 budget=budget,
             )
-            agent_success_count = total_targets
+            # Targets the agent failed on were already covered by the
+            # per-target deterministic fallback inside run_scan_with_agent:
+            # they are agent failures, not successes, and the safety net
+            # must not scan them again.
+            fallback_targets = set(
+                getattr(self, "_agent_fallback_targets", set()) or ()
+            )
+            safety_targets = [t for t in targets if t not in fallback_targets]
+            agent_success_count = len(safety_targets)
             agent_findings_count = len(findings)
             from feature_flags import is_enabled as _ff_enabled
 
@@ -1100,17 +1125,21 @@ class Orchestrator:
                 "Agent scan complete — safety net skipping agent tools: %s", agent_tried
             )
             tech_stack: list[str] | None = getattr(recon_context, "tech_stack", None) if recon_context else None
-            deterministic_findings = execute_scan_pipeline(
-                self,
-                targets,
-                budget,
-                aggressiveness,
-                auth_config,
-                dual_auth_config=dual_auth_config,
-                tech_stack=tech_stack,
-                skip_tools=agent_tried,
-                recon_context=recon_context,
-                cache_mode=cache_mode,
+            deterministic_findings = (
+                execute_scan_pipeline(
+                    self,
+                    safety_targets,
+                    budget,
+                    aggressiveness,
+                    auth_config,
+                    dual_auth_config=dual_auth_config,
+                    tech_stack=tech_stack,
+                    skip_tools=agent_tried,
+                    recon_context=recon_context,
+                    cache_mode=cache_mode,
+                )
+                if safety_targets
+                else []
             )
             safety_net_findings = len(deterministic_findings)
             # Normalize deterministic findings before extending — they are raw

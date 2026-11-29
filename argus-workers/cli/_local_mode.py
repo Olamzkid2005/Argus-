@@ -160,9 +160,13 @@ def _run_phases(
                 planner = getattr(orch, "_adaptive_planner", None)
                 adaptive_plan = getattr(orch, "_adaptive_plan", None)
                 if planner and adaptive_plan and hasattr(planner, "should_continue"):
+                    # phase_results counts CLI phases (recon/scan/analyze), not
+                    # plan phases: measure completion against the CLI's own
+                    # phase list, not the plan's queue length.
                     should_continue = planner.should_continue(
                         plan=adaptive_plan,
                         phase_results=phase_results,
+                        total_expected=len(phases),
                     )
                     if not should_continue:
                         logger.info(

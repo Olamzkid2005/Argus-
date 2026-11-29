@@ -105,17 +105,34 @@ class WorkflowPlan:
     total_phases: int = 0
     activated_phases: int = 0
     skipped_phases: list[dict[str, str]] = field(default_factory=list)
+    # Phase execution outcomes, recorded via record_execution():
+    # phase name -> "completed" | "failed" | "skipped". Activation is not
+    # execution — a phase can be activated (planned) without ever running.
+    executed: dict[str, str] = field(default_factory=dict)
+
+    def record_execution(self, phase_name: str, status: str = "completed") -> None:
+        """Record the outcome of running a plan phase.
+
+        Status is one of ``completed``, ``failed`` or ``skipped``. Only
+        ``completed`` counts toward execution coverage.
+        """
+        if status not in ("completed", "failed", "skipped"):
+            raise ValueError(f"unknown execution status: {status!r}")
+        self.executed[phase_name] = status
 
     def get_coverage_report(self) -> dict:
-        """Return a structured coverage report comparing planned vs executed phases.
+        """Return a structured coverage report for planned vs run phases.
 
-        Shows which phases were activated, which were skipped (with reasons),
-        and what percentage of the potential attack surface was covered.
+        ``coverage_pct`` is *activation* coverage (phases planned vs phases
+        evaluated) — it says nothing about which phases actually ran. Use
+        ``execution_coverage_pct`` (completed vs evaluated, from outcomes
+        recorded via :meth:`record_execution`) to tell what genuinely ran.
 
         Returns:
             Dict with coverage_gaps (list of skipped phases), activated (list of
-            active phases), activated_count, skipped_count, total_phases, and
-            coverage_pct (float 0.0-1.0).
+            active phases), activated_count, skipped_count, total_phases,
+            coverage_pct (float 0.0-1.0), executed/completed/failed counts,
+            executed phase names, and execution_coverage_pct (float 0.0-1.0).
         """
         if not self.phases and not self.skipped_phases:
             return {
@@ -125,6 +142,11 @@ class WorkflowPlan:
                 "skipped_count": 0,
                 "total_phases": self.total_phases,
                 "coverage_pct": 0.0,
+                "executed": [],
+                "executed_count": 0,
+                "completed_count": 0,
+                "failed_count": 0,
+                "execution_coverage_pct": 0.0,
                 "summary": self.summary,
             }
         activated_names = [p.name for p in self.phases]
@@ -132,8 +154,13 @@ class WorkflowPlan:
             {"name": s.get("name", "unknown"), "reason": s.get("reason", "")}
             for s in self.skipped_phases
         ]
-        evaluable = self.total_phases or (len(self.phases) + len(self.skipped_phases))
-        coverage_pct = self.activated_phases / max(evaluable, 1)
+        evaluable = max(
+            self.total_phases, len(self.phases) + len(self.skipped_phases), 1
+        )
+        coverage_pct = self.activated_phases / evaluable
+        executed_names = sorted(self.executed)
+        completed = sum(1 for s in self.executed.values() if s == "completed")
+        failed = sum(1 for s in self.executed.values() if s == "failed")
         return {
             "coverage_gaps": skipped_info,
             "activated": activated_names,
@@ -141,6 +168,11 @@ class WorkflowPlan:
             "skipped_count": len(self.skipped_phases),
             "total_phases": evaluable,
             "coverage_pct": round(coverage_pct, 3),
+            "executed": executed_names,
+            "executed_count": len(self.executed),
+            "completed_count": completed,
+            "failed_count": failed,
+            "execution_coverage_pct": round(completed / evaluable, 3),
             "summary": self.summary,
         }
 
@@ -241,7 +273,7 @@ class AdaptiveWorkflowPlanner:
                     engagement_id,
                 )
             else:
-                skipped.append({"phase": phase_def.name, "reason": reason})
+                skipped.append({"name": phase_def.name, "reason": reason})
                 logger.debug(
                     "[AdaptivePlanner] Skipped phase '%s': %s (engagement=%s)",
                     phase_def.name,
@@ -253,7 +285,10 @@ class AdaptiveWorkflowPlanner:
         ordered = self._order_phases(activated)
 
         # ── Step 3: Build summary ──
-        total_phases = len(self.phase_defs)
+        # total_phases is the size of this plan's execution queue (activated
+        # phases), not the registry size: queue length is what completion is
+        # measured against.
+        total_phases = len(ordered)
         activated_names = [p.name for p in ordered]
         summary_parts = [f"phases: {', '.join(activated_names)}"] if ordered else ["no phases activated"]
 
@@ -399,6 +434,7 @@ class AdaptiveWorkflowPlanner:
         phase_results: list[dict],
         hypotheses: list[dict] | None = None,
         budget_remaining: dict | None = None,
+        total_expected: int | None = None,
     ) -> bool:
         """Determine whether the assessment should continue to the next phase.
 
@@ -419,6 +455,11 @@ class AdaptiveWorkflowPlanner:
             hypotheses: Optional list of active hypotheses with suggested_tools.
             budget_remaining: Optional dict with remaining_budget_seconds and
                 remaining_phases.
+            total_expected: Optional number of phases the caller intends to
+                run. Defaults to the plan's queue length. Pass it when
+                ``phase_results`` counts caller-side phases (e.g. CLI phases)
+                rather than plan phases, so completion is measured against the
+                right denominator.
 
         Returns:
             True if the assessment should continue, False if it should stop.
@@ -427,9 +468,12 @@ class AdaptiveWorkflowPlanner:
         if not plan or not plan.phases:
             return False
 
-        # Check 2: All planned phases already executed
+        # Check 2: All planned phases already executed. The denominator is
+        # the queue that was actually scheduled (or the caller's expected
+        # count), never the registry size.
         executed_count = len(phase_results)
-        if executed_count >= plan.total_phases:
+        expected = total_expected if total_expected is not None else len(plan.phases)
+        if executed_count >= max(expected, 1):
             return False
 
         # Check 3: Budget exhaustion
@@ -488,20 +532,30 @@ class AdaptiveWorkflowPlanner:
         if not findings:
             return plan  # No results -> no trigger activation
 
+        # Build lookup from original phase definitions for tool generation
+        def_map = {p.name: p for p in self.phase_defs}
+        existing_names = {p.name for p in plan.phases}
+
         completed = next(
             (p for p in plan.phases if p.name == completed_phase_name),
             None,
         )
-        if not completed or not completed.triggers:
+        if completed is not None:
+            trigger_names = list(completed.triggers)
+        else:
+            # The completed phase was never in the adaptive queue (e.g. the
+            # baseline "scan" job, which runs in the scan pipeline rather
+            # than as a plan phase). Fall back to the registry definition so
+            # its triggers can still fire.
+            reg_def = def_map.get(completed_phase_name)
+            trigger_names = list(reg_def.triggers) if reg_def else []
+        if not trigger_names:
             return plan
 
-        # Build lookup from original phase definitions for tool generation
-        def_map = {p.name: p for p in self.phase_defs}
-        existing_names = {p.name for p in plan.phases}
         new_phases: list[TestingPhase] = []
 
         # Create properly populated triggered phases
-        for trigger_name in completed.triggers:
+        for trigger_name in trigger_names:
             if trigger_name not in existing_names:
                 phase_def = def_map.get(trigger_name)
                 if phase_def is None:
@@ -518,7 +572,7 @@ class AdaptiveWorkflowPlanner:
                     name=trigger_name,
                     description=f"Follow-up from {completed_phase_name} (triggered by findings)",
                     activation_reason=f"triggered by findings in '{completed_phase_name}'",
-                    order=completed.order + 5,
+                    order=(completed.order + 5) if completed is not None else 5,
                     tools=tools,
                     depends_on=[completed_phase_name],
                 )
@@ -534,6 +588,7 @@ class AdaptiveWorkflowPlanner:
         if new_phases:
             plan.phases.extend(new_phases)
             plan.activated_phases = len(plan.phases)
+            plan.total_phases = len(plan.phases)
             plan.phases = self._order_phases(plan.phases)
             plan.summary += f"; triggered: {', '.join(p.name for p in new_phases)}"
 
@@ -543,14 +598,17 @@ class AdaptiveWorkflowPlanner:
     def deduplicate_tools(plan: WorkflowPlan) -> WorkflowPlan:
         """Deduplicate tool+tag combinations across phases within a plan.
 
-        If two phases both recommend running the same tool with overlapping
-        nuclei tags, merge them to avoid redundant execution.
+        Two tasks are duplicates only when they invoke the same tool with the
+        same canonical argument list — the same tool name with different flags,
+        severities or targets is different work and is preserved. Of the
+        duplicates, the highest-priority occurrence (lowest ``priority``
+        number, first-seen wins ties) is kept.
 
         Args:
             plan: The WorkflowPlan to deduplicate.
 
         Returns:
-            Plan with duplicate tool+target combinations removed.
+            Plan with duplicate tool invocations removed.
             The highest-priority occurrence is kept.
         """
         if not plan.phases:
@@ -562,18 +620,24 @@ class AdaptiveWorkflowPlanner:
         for phase in plan.phases:
             deduped_tools: list[ToolTask] = []
             for task in phase.tools:
-                # Build a dedup key: tool_name + canonical args
-                tags_arg = next(
-                    (task.args_template[i + 1]
-                     for i, a in enumerate(task.args_template)
-                     if a == "-tags" and i + 1 < len(task.args_template)),
-                    "",
-                )
-                dedup_key = f"{task.tool_name}:{tags_arg}"
+                # Build a dedup key: tool_name + full canonical args.
+                # Truncating to one flag (e.g. -tags) discarded different
+                # work such as different severities or exclusions.
+                dedup_key = f"{task.tool_name}:{chr(0).join(task.args_template)}"
 
                 if dedup_key not in seen_tasks:
                     seen_tasks[dedup_key] = task
                     deduped_tools.append(task)
+                elif task.priority < seen_tasks[dedup_key].priority:
+                    # Same invocation, higher priority: replace the kept
+                    # occurrence in whichever phase held it.
+                    old = seen_tasks[dedup_key]
+                    seen_tasks[dedup_key] = task
+                    for prev_phase in deduped_phases:
+                        for i, prev_task in enumerate(prev_phase.tools):
+                            if prev_task is old:
+                                prev_phase.tools[i] = task
+                                break
             phase.tools = deduped_tools
             deduped_phases.append(phase)
 
