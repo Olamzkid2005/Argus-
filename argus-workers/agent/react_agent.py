@@ -1664,6 +1664,8 @@ Based on these findings, what capabilities should the next phase use?
                 if not hyp_id:
                     continue
 
+                prior_experiments = [e for e in (h.get("experiments") or [])
+                                     if isinstance(e, dict)][-20:]
                 if result.success and getattr(result, "findings", None):
                     updates = {
                         "confidence": min(
@@ -1677,6 +1679,9 @@ Based on these findings, what capabilities should the next phase use?
                             for f in (getattr(result, "findings", []) or [])
                             if isinstance(f, dict) and f.get("id")
                         ],
+                        "experiments": prior_experiments + [{
+                            "tool": tool_name, "outcome": "HIT",
+                        }],
                     }
                     if updates["confidence"] >= 0.85:
                         updates["status"] = "CONFIRMED"
@@ -1684,8 +1689,24 @@ Based on these findings, what capabilities should the next phase use?
                     if _failure_is_inconclusive(result):
                         # The test never ran cleanly (timeout, refused
                         # connection, DNS failure, scope block): no evidence
-                        # either way. Keep confidence and stay UNVERIFIED
-                        # instead of decaying toward REJECTED on noise.
+                        # either way. Record the attempt as INCONCLUSIVE so the
+                        # next experiment retries it instead of assuming it ran.
+                        updates = {
+                            "experiments": prior_experiments + [{
+                                "tool": tool_name, "outcome": "INCONCLUSIVE",
+                            }],
+                        }
+                        try:
+                            from database.repositories.hypothesis_repository import (
+                                HypothesisRepository,
+                            )
+
+                            HypothesisRepository().update(hyp_id, updates)
+                        except Exception as e:
+                            raise HypothesisPersistenceError(
+                                f"Postgres update failed for {hyp_id}",
+                            ) from e
+                        self.engagement_state.update_hypothesis(hyp_id, updates)
                         logger.debug(
                             "Hypothesis %s: inconclusive %s result (%s) — confidence unchanged",
                             hyp_id,
@@ -1700,23 +1721,46 @@ Based on these findings, what capabilities should the next phase use?
                         "refuting_finding_ids": h.get(
                             "refuting_finding_ids", []
                         ) + [tool_name],
+                        "experiments": prior_experiments + [{
+                            "tool": tool_name, "outcome": "FAILED",
+                        }],
                     }
                     if updates["confidence"] <= 0.2:
                         updates["status"] = "REJECTED"
                 else:
-                    # Tool succeeded but no findings — neutral evidence
-                    if hasattr(result, "output") and (
-                        not result.output
-                        or len(str(result.output).strip()) < 30
-                    ):
-                        # Empty output = slight negative signal
-                        updates = {
-                            "confidence": max(
-                                0.0, h.get("confidence", 0.5) - 0.05
-                            ),
-                        }
-                    else:
+                    # Tool succeeded but no findings: if the tool ran cleanly
+                    # and explicitly reports a negative, that is refuting
+                    # evidence for this hypothesis — a falsification, not a
+                    # neutral non-event. When every suggested tool has come
+                    # back clean, the hypothesis is REJECTED (falsified).
+                    output = str(getattr(result, "output", "") or "")
+                    clean_run = ("clean" in output.lower()
+                                 or "no " in output.lower()[:400]
+                                 or not output.strip())
+                    if not clean_run:
                         continue
+                    clean_tools = {e["tool"] for e in prior_experiments
+                                   if e.get("outcome") == "CLEAN"} | {tool_name}
+                    updates = {
+                        "confidence": max(
+                            0.0, h.get("confidence", 0.5) - 0.15
+                        ),
+                        "refuting_finding_ids": h.get(
+                            "refuting_finding_ids", []
+                        ) + [tool_name],
+                        "experiments": prior_experiments + [{
+                            "tool": tool_name, "outcome": "CLEAN",
+                        }],
+                    }
+                    suggested_set = set(suggested) or {tool_name}
+                    if clean_tools >= suggested_set:
+                        updates["status"] = "REJECTED"
+                        logger.info(
+                            "Hypothesis %s falsified: all suggested tools clean (%s)",
+                            hyp_id, sorted(clean_tools),
+                        )
+                    elif updates["confidence"] <= 0.2:
+                        updates["status"] = "REJECTED"
 
                 try:
                     from database.repositories.hypothesis_repository import (

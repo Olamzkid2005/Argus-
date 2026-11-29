@@ -755,13 +755,26 @@ def _build_hypotheses_section(hypotheses: list[dict] | None) -> str:
         status = h.get("status", "UNVERIFIED")
         steps = h.get("verification_steps", [])
         tool_names = [s.get("tool", "?") for s in steps if isinstance(s, dict)]
-        lines.append(
-            f"  - [{conf:.2f}] {desc} "
-            f"(status={status}, verify_with={', '.join(tool_names)})"
-        )
+        # Experiment history: what was tried, with what outcome. A hypothesis
+        # is investigated, not just scanned — the next tool must be one whose
+        # outcome still discriminates (not yet tried, or tried inconclusively).
+        tried = [e for e in (h.get("experiments") or []) if isinstance(e, dict)]
+        tried_clean = sorted({e["tool"] for e in tried if e.get("outcome") == "CLEAN"})
+        tried_inconclusive = sorted({e["tool"] for e in tried if e.get("outcome") == "INCONCLUSIVE"})
+        remaining = [t for t in tool_names if t not in tried_clean]
+        next_exp = remaining[0] if remaining else None
+        detail = f"(status={status}, verify_with={', '.join(tool_names)})"
+        if tried_clean:
+            detail += f" [already clean: {', '.join(tried_clean)} — do NOT repeat these]"
+        if tried_inconclusive:
+            detail += f" [inconclusive, retry allowed: {', '.join(tried_inconclusive)}]"
+        if next_exp and status == "UNVERIFIED":
+            detail += f" NEXT_EXPERIMENT={next_exp}"
+        lines.append(f"  - [{conf:.2f}] {desc} {detail}")
     lines.append(
-        "Prefer tools that confirm or refute the highest-confidence "
-        "unverified hypotheses."
+        "Investigate the highest-confidence unverified hypothesis: run its "
+        "NEXT_EXPERIMENT. A clean result refutes it — move on instead of "
+        "re-running tools already recorded as clean."
     )
     return "\n".join(lines)
 

@@ -227,7 +227,7 @@ class TestPlanNextActionWithHypotheses:
         assert "[0.65]" in prompt
         assert "verify_with=sqlmap" in prompt
         assert "verify_with=dalfox" in prompt
-        assert "Prefer tools that confirm or refute" in prompt
+        assert "NEXT_EXPERIMENT" in prompt
 
     def test_build_tool_selection_prompt_without_hypotheses(self):
         from agent.agent_prompts import build_tool_selection_prompt
@@ -281,7 +281,7 @@ class TestPlanNextActionWithHypotheses:
         user_prompt = call_args[0][1] if len(call_args[0]) > 1 else str(call_args)
         assert "=== ACTIVE HYPOTHESES ===" in user_prompt
         assert "SQL injection possible on /api/search" in user_prompt
-        assert "Prefer tools that confirm or refute" in user_prompt
+        assert "NEXT_EXPERIMENT" in user_prompt
 
         assert action is not None
         assert action.tool == "sqlmap"
@@ -459,7 +459,7 @@ class TestReActAgentRunWithHypotheses:
         user_prompt = call_args[0][1] if len(call_args[0]) > 1 else str(call_args)
         assert "=== ACTIVE HYPOTHESES ===" in user_prompt
         assert "SQL injection possible on /api/search" in user_prompt
-        assert "Prefer tools that confirm or refute" in user_prompt
+        assert "NEXT_EXPERIMENT" in user_prompt
 
     @patch("agent.react_agent._ff_enabled", return_value=False)
     def test_run_hypothesis_flag_disabled_hides_section(
@@ -597,11 +597,63 @@ class TestUpdateHypothesesFromResult:
 
         agent._update_hypotheses_from_result("login", result)
 
-        mock_update.assert_not_called()
+        # Inconclusive runs persist an INCONCLUSIVE experiment (so the next
+        # experiment retries instead of assuming the tool ran) without
+        # touching confidence or refuting evidence.
+        mock_update.assert_called_once()
+        assert mock_update.call_args[0][1]["experiments"] == [
+            {"tool": "login", "outcome": "INCONCLUSIVE"}
+        ]
         updated = engagement_state.hypotheses[0]
         assert updated["confidence"] == pytest.approx(0.9)
         assert updated["status"] == "UNVERIFIED"
         assert updated["refuting_finding_ids"] == []
+
+    @patch("database.repositories.hypothesis_repository.HypothesisRepository.update")
+    def test_clean_tool_run_records_falsifying_experiment(
+        self, mock_update, agent, engagement_state
+    ):
+        """A suggested tool that runs cleanly records a CLEAN experiment and
+        refutes the hypothesis harder than a transport failure (-0.15)."""
+        agent.engagement_state = engagement_state
+
+        result = AgentResult(
+            tool="sqlmap",
+            success=True,
+            output="sqli_polyglot: 2 request template(s) tested — target does "
+            "not seem to be injectable. Clean negative.",
+            findings=[],
+        )
+
+        agent._update_hypotheses_from_result("sqlmap", result)
+
+        mock_update.assert_called_once()
+        updated = engagement_state.hypotheses[0]
+        assert updated["experiments"] == [{"tool": "sqlmap", "outcome": "CLEAN"}]
+        assert updated["confidence"] == pytest.approx(0.75)  # 0.9 - 0.15
+        assert updated["refuting_finding_ids"] == ["sqlmap"]
+
+    @patch("database.repositories.hypothesis_repository.HypothesisRepository.update")
+    def test_all_tools_clean_falsifies_hypothesis(
+        self, mock_update, agent, engagement_state
+    ):
+        """When every suggested tool has a clean run, the hypothesis is
+        REJECTED (falsified) instead of lingering UNVERIFIED."""
+        engagement_state.hypotheses[0]["suggested_tools"] = ["sqlmap", "nuclei"]
+        engagement_state.hypotheses[0]["experiments"] = [
+            {"tool": "sqlmap", "outcome": "CLEAN"}
+        ]
+        agent.engagement_state = engagement_state
+
+        result = AgentResult(
+            tool="nuclei", success=True, output="nuclei: clean negative.", findings=[]
+        )
+        engagement_state.hypotheses[0]["suggested_tools"] = ["sqlmap", "nuclei"]
+        # nuclei must be a suggested tool for the update to apply
+        agent._update_hypotheses_from_result("nuclei", result)
+
+        updated = engagement_state.hypotheses[0]
+        assert updated["status"] == "REJECTED"
 
     @patch("database.repositories.hypothesis_repository.HypothesisRepository.update")
     def test_clean_failure_still_decays_confidence(
