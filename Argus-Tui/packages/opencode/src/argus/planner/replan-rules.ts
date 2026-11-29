@@ -37,6 +37,14 @@ export const REPLAN_INSERTABLE: Record<string, Capability> = {
   parameter_discovery: Capability.API_PROBING,
   sqli_reflective: Capability.SQLI_DETECTION,
   sqli_blind: Capability.SQLI_DETECTION,
+  // LLM polyglot probe triggers: route reflection/template signals to the
+  // multi-vector tool instead of the generic scanner.
+  xss_reflected: Capability.XSS_DETECTION,
+  xss_stored: Capability.XSS_DETECTION,
+  xss_dom: Capability.XSS_DETECTION,
+  ssti: Capability.TEMPLATE_SCANNING,
+  template_injection: Capability.TEMPLATE_SCANNING,
+  command_injection: Capability.COMMAND_INJECTION,
 
   // Confirmed-vulnerability chains that turn scanner output into red team actions.
   sqli_confirmed: Capability.POST_EXPLOITATION,
@@ -69,6 +77,28 @@ export const REPLAN_INSERTABLE: Record<string, Capability> = {
 }
 
 /**
+ * Parser subtypes that prove an injection point is real (emitted by sqlmap /
+ * llm_polyglot differentials). Any one of these queues a single gated
+ * POST_EXPLOITATION phase running llm_exploit_sample, whose destructive flag
+ * makes the executor pop `Run this tool? [y/N]` in an interactive terminal —
+ * the "exploit possible, proceed?" moment. The executedCapabilities +
+ * replanCount guards in planner.ts keep it to one popup per engagement.
+ */
+export const CONFIRMED_INJECTION_SUBTYPES: Record<string, Capability> = {
+  sql_injection: Capability.POST_EXPLOITATION,
+  sql_injection_boolean_blind: Capability.POST_EXPLOITATION,
+  sql_injection_time_blind: Capability.POST_EXPLOITATION,
+  sql_injection_union: Capability.POST_EXPLOITATION,
+  sql_injection_error: Capability.POST_EXPLOITATION,
+  sql_injection_stacked: Capability.POST_EXPLOITATION,
+  sqli: Capability.POST_EXPLOITATION,
+  xss_reflected: Capability.POST_EXPLOITATION,
+  xss_stored: Capability.POST_EXPLOITATION,
+  ssti: Capability.POST_EXPLOITATION,
+  command_injection: Capability.POST_EXPLOITATION,
+}
+
+/**
  * Finding subtypes that describe an observation, not a vulnerability.
  *
  * Every recon phase emits these (`OPEN_PORT`, `HTTP_ENDPOINT`,
@@ -89,6 +119,7 @@ const INFORMATIONAL_SUBTYPES = new Set([
   "endpoint",
   "technology_detection",
   "technology",
+  "tech_detected",
   "raw_output",
   "web_vulnerability",
   // Clean negatives from the discovery shims: the check executed and found
@@ -156,6 +187,13 @@ export function determineNewCapabilities(context: PlannerContext): Set<Capabilit
       // shims emit "PARAMETER_DISCOVERY". The tables are lowercase, so look up
       // the normalised key — otherwise a real subtype logs as unknown.
       const subtypeKey = subtype.toLowerCase()
+      // Confirmed injection holes escalate independently of any re-scan
+      // mapping below: a proven hole pops the gated exploit question even
+      // when its detection capability already ran.
+      const confirmedCap = CONFIRMED_INJECTION_SUBTYPES[subtypeKey]
+      if (confirmedCap && !context.executedCapabilities.has(confirmedCap)) {
+        result.add(confirmedCap)
+      }
       if (REPLAN_INSERTABLE[subtypeKey]) {
         const cap = REPLAN_INSERTABLE[subtypeKey]
         if (finding.negative) {

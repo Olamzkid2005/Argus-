@@ -13,4 +13,5 @@ import { Capability } from "./capabilities";
  */
 export declare const REPLAN_CHAINS: Record<string, Capability[]>;
 export declare const REPLAN_INSERTABLE: Record<string, Capability>;
+export declare const CONFIRMED_INJECTION_SUBTYPES: Record<string, Capability>;
 export declare function determineNewCapabilities(context: PlannerContext): Set<Capability>;
