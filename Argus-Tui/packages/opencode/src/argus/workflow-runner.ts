@@ -1452,6 +1452,15 @@ export class WorkflowRunner {
       const executedCapabilities = new Set<Capability>()
       const insertedPhaseIds = new Set<string>()
       const allHypotheses: Array<{ id: string; description: string; confidence: number; status: string }> = []
+      // Diagnostics the findings list alone cannot show: why phases skipped,
+      // what tools errored. Accumulated across phases and fed to the replan
+      // LLM so it can diagnose thin coverage instead of guessing blind.
+      const diagSkipped: string[] = []
+      const diagErrors: string[] = []
+      const pushDiag = (arr: string[], s: string) => {
+        const t = s.trim().replace(/\s+/g, " ").slice(0, 300)
+        if (t && !arr.includes(t) && arr.length < 30) arr.push(t)
+      }
       let replanCount = 0
       let llmReplanCount = 0
       const targetType = detectTargetType(target)
@@ -1490,6 +1499,7 @@ export class WorkflowRunner {
           emit(`⚠ Degraded mode — skipping LLM-driven phase ${phaseName}`)
           store.appendAuditLog(engagementId, "DEGRADED_SKIP",
             `Skipped ${phaseName} (LLM-driven) — MCP worker in degraded mode`)
+          pushDiag(diagSkipped, `${phaseName}: skipped (degraded mode, MCP worker unavailable)`)
           i++
           continue
         }
@@ -1543,6 +1553,7 @@ export class WorkflowRunner {
               // Audit logging is best-effort.
             }
             for (const cap of phase.requiredCapabilities) executedCapabilities.add(cap)
+            pushDiag(diagSkipped, `${phaseName}: ${reason}`)
             i++
             continue
           }
@@ -1595,6 +1606,7 @@ export class WorkflowRunner {
             // queue the same failing work again (replan budget still bounds it).
             for (const cap of phase.requiredCapabilities) executedCapabilities.add(cap)
             insertedPhaseIds.add(phase.phaseId)
+            pushDiag(diagErrors, `${phaseName}: executor threw: ${message}`)
           }
         }
         if (!result) {
@@ -1698,6 +1710,10 @@ export class WorkflowRunner {
 
         const findingCount = phaseFindings.length
         const errorCount = result.errors.length
+        for (const e of result.errors.slice(0, 5)) {
+          if (phaseStatus === "SKIPPED") pushDiag(diagSkipped, `${phaseName}: ${e}`)
+          else pushDiag(diagErrors, `${phaseName}: ${e}`)
+        }
         if (phaseStatus === "SKIPPED") {
           // A clean skip: the phase could not run and said why. It must not be
           // emitted as a phase_error, which the TUI treats as partial coverage.
@@ -1866,6 +1882,13 @@ export class WorkflowRunner {
             chainPlans,
             llmSuggestedCapabilities,
             llmReasoning: llmReasoningText,
+            executionDiagnostics: {
+              skippedReasons: [...diagSkipped].slice(-10),
+              toolErrors: [...diagErrors].slice(-10),
+              authState: String(authState),
+              credsConfigured: Boolean(defaultCreds),
+              interactive: Boolean(process.stdout?.isTTY),
+            },
             onProgress: (event) => { if (typeof event !== "string") emit(event) },
           }
           const replanPhases = await planner.replan(replanCtx)

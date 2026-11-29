@@ -469,22 +469,48 @@ export class LLMPlannerService {
       confidence: number
     }>,
     toolCatalogue?: string,
+    executedCapabilities?: ReadonlyArray<string>,
+    diagnostics?: Readonly<{
+      skippedReasons?: ReadonlyArray<string>
+      toolErrors?: ReadonlyArray<string>
+      authState?: string
+      credsConfigured?: boolean
+      interactive?: boolean
+    }>,
   ): Promise<LLMReplanSuggestion | null> {
     if (!(await this.ensureInitialized()) || !this.model) {
       return null
     }
 
-    if (findings.length === 0) {
+    const diagSkipped = (diagnostics?.skippedReasons ?? []).filter(Boolean).slice(0, 10)
+    const diagErrors = (diagnostics?.toolErrors ?? []).filter(Boolean).slice(0, 10)
+    const hasDiagnostics = diagSkipped.length > 0 || diagErrors.length > 0 || diagnostics?.authState !== undefined || diagnostics?.credsConfigured !== undefined
+    // A run with zero findings but real blockers (auth-gated, non-TTY
+    // auto-skips, tool errors) is exactly when the LLM is most needed —
+    // don't bail just because there is nothing to rank yet.
+    if (findings.length === 0 && !hasDiagnostics) {
       // No findings to analyze — LLM can't provide useful suggestions
       return null
     }
 
-    const findingsSummary = findings
-      .map(
-        (f) =>
+    // Bound the prompt: findings grow every phase, and a local CPU-served
+    // model processes ~4 tok/s — an unbounded list pushes the call past the
+    // driver's RPC budget and it is cancelled with nothing to show. Severity
+    // first, then recency, with the remainder counted, not listed.
+    const MAX_REPLAN_FINDINGS = 25
+    const ranked = [...findings]
+      .map((f, i) => ({ f, i }))
+      .sort((a, b) => b.f.severity - a.f.severity || b.i - a.i)
+      .slice(0, MAX_REPLAN_FINDINGS)
+    const findingsSummary = [
+      ...ranked.map(
+        ({ f }) =>
           `- [${f.severity >= 4 ? "CRITICAL" : f.severity >= 3 ? "HIGH" : f.severity >= 2 ? "MEDIUM" : "LOW"}] ${f.title} (${f.subtype ?? "unknown"}, confidence: ${f.confidence}/5)`,
-      )
-      .join("\n")
+      ),
+      ...(findings.length > MAX_REPLAN_FINDINGS
+        ? [`- ... and ${findings.length - MAX_REPLAN_FINDINGS} more lower-severity findings`]
+        : []),
+    ].join("\n")
 
     const catalogueSection = toolCatalogue
       ? [
@@ -527,14 +553,51 @@ export class LLMPlannerService {
       `5. Consider what tools could provide more evidence or exploitation`,
       `6. When a finding points at a specific eligible tool above, name it in next_tools`,
       `   alongside the capability in next_capabilities`,
+      ...(executedCapabilities && executedCapabilities.length > 0
+        ? [
+            ``,
+            `Already executed (do NOT suggest again unless genuinely new evidence appeared):`,
+            ...executedCapabilities.map((c) => `- ${c}`),
+            `7. Never repeat an already-executed capability — suggest only unexecuted work or stop_assessment=true.`,
+          ]
+        : []),
+      ...(hasDiagnostics
+        ? [
+            ``,
+            `Execution blockers (these explain WHY coverage is thin — treat them as first-class signals):`,
+            ...(diagnostics?.authState ? [`- Auth state: ${diagnostics.authState}`] : []),
+            ...(diagnostics?.credsConfigured !== undefined
+              ? [`- Attacker/victim credentials configured: ${diagnostics.credsConfigured ? "yes" : "NO — auth-gated tools (login, session_hijack_attempt, credential_replay, lateral_movement) cannot run without them"}`]
+              : []),
+            ...(diagnostics?.interactive !== undefined
+              ? [`- Interactive TTY: ${diagnostics.interactive ? "yes (destructive gates can prompt)" : "NO — destructive gates auto-skip in non-TTY mode; do not suggest destructive-only chains as if they ran"}`]
+              : []),
+            ...diagSkipped.map((s) => `- Skipped: ${s}`),
+            ...diagErrors.map((s) => `- Tool error: ${s}`),
+            `8. When blockers explain the gap (no creds, non-TTY skip, 0 params, connection refused, missing tool), say so in reasoning and suggest the unblocker (e.g. auth_detection with creds, content_discovery before scanners, fix target reachability) instead of re-suggesting the blocked capability.`,
+            `9. Never set stop_assessment=true just because findings are low — if blockers above are unresolved, the assessment is INCOMPLETE, not clean.`,
+          ]
+        : []),
     ].join("\n")
 
     const userPrompt = [
       `Current findings for ${target}:`,
-      findingsSummary,
+      findings.length > 0 ? findingsSummary : `- (no findings yet)`,
+      ...(hasDiagnostics
+        ? [
+            ``,
+            `Why coverage is thin (from the runner, not from findings):`,
+            ...(diagSkipped.length > 0 ? [`Skipped phases/gates:`, ...diagSkipped.map((s) => `- ${s}`)] : []),
+            ...(diagErrors.length > 0 ? [`Tool errors:`, ...diagErrors.map((s) => `- ${s}`)] : []),
+            ...(diagnostics?.authState ? [`Auth: ${diagnostics.authState}`] : []),
+            ...(diagnostics?.credsConfigured !== undefined && !diagnostics.credsConfigured
+              ? [`Credentials: NONE configured — anything needing a login is expected to have failed/skipped.`]
+              : []),
+          ]
+        : []),
       ``,
       `Analyze these findings and suggest what capabilities should be run next.`,
-      `Consider attack chains, deeper exploitation, and whether the assessment is complete.`,
+      `Consider attack chains, deeper exploitation, blockers above, and whether the assessment is complete.`,
     ].join("\n")
 
     try {

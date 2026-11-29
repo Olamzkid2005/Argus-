@@ -178,6 +178,19 @@ export interface AttackPathData {
   }
 }
 
+export interface ReplanDiagnostics {
+  /** Why phases/tools did not run (gate skips, missing creds, no usable tool). */
+  skippedReasons?: string[]
+  /** Tool/executor error strings from completed phases (truncated by caller). */
+  toolErrors?: string[]
+  /** Auth state observed by the runner (e.g. unauthenticated, credential_roles). */
+  authState?: string
+  /** Whether attacker/victim credentials were configured for this run. */
+  credsConfigured?: boolean
+  /** Whether the run is attached to an interactive TTY (destructive gates block otherwise). */
+  interactive?: boolean
+}
+
 export interface PlannerContext {
   target: string
   targetType: TargetType
@@ -223,4 +236,11 @@ export interface PlannerContext {
    * in `config.preferredTools` for the executor.
    */
   preferredTools?: string[]
+  /**
+   * Execution blockers the findings list alone cannot show: gate skips,
+   * tool errors, missing creds, non-TTY auto-skips. Fed to the replan LLM
+   * so it can diagnose "why so few findings" instead of re-suggesting
+   * already-run work. Optional: absent means "no diagnostics collected".
+   */
+  executionDiagnostics?: ReplanDiagnostics
 }

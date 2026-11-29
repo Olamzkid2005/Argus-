@@ -147,6 +147,14 @@ export interface PlannerLLM {
     target: string,
     findings: ReadonlyArray<{ title: string; severity: number; subtype?: string; confidence: number }>,
     toolCatalogue?: string,
+    executedCapabilities?: ReadonlyArray<string>,
+    diagnostics?: Readonly<{
+      skippedReasons?: ReadonlyArray<string>
+      toolErrors?: ReadonlyArray<string>
+      authState?: string
+      credsConfigured?: boolean
+      interactive?: boolean
+    }>,
   ): Promise<LLMReplanSuggestion | null>
   getModelId(): string
 }
@@ -476,7 +484,7 @@ export class WorkflowPlanner {
         const replanCatalogue = typeof describeAll === "function"
           ? describeAll.call(this.toolRegistry, replanTargetType, replanGateContext)
           : undefined
-        const llmReplan = await llmSvc.suggestReplan(context.target, context.findings, replanCatalogue)
+        const llmReplan = await llmSvc.suggestReplan(context.target, context.findings, replanCatalogue, [...context.executedCapabilities], context.executionDiagnostics)
         if (llmReplan && !llmReplan.stopAssessment) {
           for (const raw of llmReplan.nextCapabilities) {
             const cap = guessCapability(raw)
@@ -525,10 +533,15 @@ export class WorkflowPlanner {
       }
     }
 
-    // Capabilities derived from negative findings are kept even if already
-    // executed — the absence of evidence suggests a different approach is needed
+    // Capabilities derived from negative findings get ONE extra attempt, not
+    // infinite retries: without the replanCount guard every clean scan
+    // re-queued itself (the VULN_SCAN-every-phase loop). Capabilities with no
+    // usable tool still become phases here — the executor skips them with
+    // describeCapabilityGap() so the operator sees why (lateral_movement /
+    // phishing_chain / credential_replay have no MCP-dispatchable tool).
     const unhandled = Array.from(newCapabilities).filter((c) => {
       if (context.executedCapabilities.has(c)) {
+        if (context.replanCount >= 2) return false
         return context.findings.some(
           (f) => f.negative && f.subtype && REPLAN_INSERTABLE[f.subtype] === c,
         )
@@ -628,18 +641,36 @@ export class WorkflowPlanner {
       typeof capsOf === "function"
         ? preferredTools.filter((name) => (capsOf.call(this.toolRegistry, name) as string[]).includes(cap))
         : []
+    // Capabilities whose confirmation must pop the "exploit possible,
+    // proceed?" question. The phase runs llm_exploit_sample first (pinned
+    // below); its destructive flag makes the executor prompt in a TTY, and
+    // the approvalGateName covers workflows whose gates are loaded.
+    const GATED_EXPLOIT_CAPS: Capability[] = [
+      Capability.POST_EXPLOITATION,
+      Capability.COMMAND_INJECTION,
+      Capability.LATERAL_MOVEMENT,
+    ]
     const regularPhases = unhandled.filter((cap) => !chainedCapabilities.has(cap)).map((cap) => {
       const provenance = capabilityProvenance.get(cap) ?? {
         source: llmProducedPhases ? ("replan-llm" as const) : ("replan-rule" as const),
         by: llmProducedPhases ? "worker-llm" : "local-planner",
       }
       const pinned = toolsFor(cap)
+      // A confirmed injection hole must surface the sampler, not whatever
+      // the default ordering picks: pin it unless the LLM already pinned a
+      // provider of this capability.
+      const exploitPinned =
+        cap === Capability.POST_EXPLOITATION && pinned.length === 0
+          ? ["llm_exploit_sample"]
+          : pinned
+      const gated = (GATED_EXPLOIT_CAPS as string[]).includes(cap)
       return {
         phaseId: `replan-${nextReplanCount}-${cap}`,
         name: `replan-${cap.toLowerCase()}`,
         workflowName: "replan",
         target: context.target,
         requiredCapabilities: [cap],
+        ...(gated ? { approvalGateName: "destructive_tools" } : {}),
         config: {
           replan: {
             ...provenance,
@@ -648,7 +679,7 @@ export class WorkflowPlanner {
                 ? `Rule-based replan for newly observed ${cap}`
                 : `Model suggested ${cap} after ${context.findings.length} accumulated finding(s)`,
           },
-          ...(pinned.length > 0 ? { preferredTools: pinned } : {}),
+          ...(exploitPinned.length > 0 ? { preferredTools: exploitPinned } : {}),
         },
         previousPhaseResults: [],
         toolExecution: "sequential" as const,

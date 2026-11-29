@@ -161,4 +161,21 @@ export interface PlannerContext {
     llmMaxReplans?: number;
     /** Optional progress callback for emitting structured events to the TUI. */
     onProgress?: (event: ProgressEvent) => void;
+    /**
+     * Execution blockers the findings list alone cannot show: gate skips,
+     * tool errors, missing creds, non-TTY auto-skips.
+     */
+    executionDiagnostics?: ReplanDiagnostics;
+    /**
+     * Specific tool names the replan LLM selected from the eligible-tool
+     * catalogue.
+     */
+    preferredTools?: string[];
+}
+export interface ReplanDiagnostics {
+    skippedReasons?: string[];
+    toolErrors?: string[];
+    authState?: string;
+    credsConfigured?: boolean;
+    interactive?: boolean;
 }

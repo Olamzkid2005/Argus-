@@ -81,6 +81,12 @@ export declare class LLMPlannerService {
         severity: number;
         subtype?: string;
         confidence: number;
+    }>, toolCatalogue?: string, executedCapabilities?: ReadonlyArray<string>, diagnostics?: Readonly<{
+        skippedReasons?: ReadonlyArray<string>;
+        toolErrors?: ReadonlyArray<string>;
+        authState?: string;
+        credsConfigured?: boolean;
+        interactive?: boolean;
     }>): Promise<LLMReplanSuggestion | null>;
     /**
      * Get the resolved model identifier string for diagnostic/logging purposes.
