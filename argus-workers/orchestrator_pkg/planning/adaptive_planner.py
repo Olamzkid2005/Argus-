@@ -55,6 +55,17 @@ from orchestrator_pkg.planning.phases._types import (
 
 logger = logging.getLogger(__name__)
 
+# Why ``execution_coverage_pct`` can be absent: this plan is advisory. The
+# decisive execution queues live in the TypeScript workflow controller (and the
+# deterministic Python pipeline), and neither reports per-phase outcomes back
+# to this object. Until something records real outcomes via
+# ``WorkflowPlan.record_execution``, execution coverage is unknown — not zero.
+_EXECUTION_COVERAGE_NOTE = (
+    "Execution coverage unavailable: the adaptive plan is advisory and no "
+    "caller recorded phase outcomes (see WorkflowPlan.record_execution). "
+    "Absence of data is not evidence that no phase ran."
+)
+
 
 # ── Data Structures ────────────────────────────────────────────────────
 
@@ -124,15 +135,24 @@ class WorkflowPlan:
         """Return a structured coverage report for planned vs run phases.
 
         ``coverage_pct`` is *activation* coverage (phases planned vs phases
-        evaluated) — it says nothing about which phases actually ran. Use
-        ``execution_coverage_pct`` (completed vs evaluated, from outcomes
-        recorded via :meth:`record_execution`) to tell what genuinely ran.
+        evaluated) — it says nothing about which phases actually ran.
+
+        ``execution_coverage_pct`` is only reported when execution outcomes
+        were actually recorded through :meth:`record_execution`. This plan is
+        advisory: the authoritative executors (the TypeScript workflow
+        controller and the deterministic Python pipeline) do not report phase
+        outcomes back here, so with no recorded outcomes the field is ``None``
+        and ``execution_coverage_status`` is ``"unavailable"``. Reporting
+        ``0.0`` in that case would claim that nothing ran, which is false and
+        reads as an engagement-wide coverage gap.
 
         Returns:
             Dict with coverage_gaps (list of skipped phases), activated (list of
             active phases), activated_count, skipped_count, total_phases,
             coverage_pct (float 0.0-1.0), executed/completed/failed counts,
-            executed phase names, and execution_coverage_pct (float 0.0-1.0).
+            executed phase names, execution_coverage_pct (float 0.0-1.0, or
+            None when unobserved), execution_coverage_status
+            (``observed`` | ``unavailable``) and execution_coverage_note.
         """
         if not self.phases and not self.skipped_phases:
             return {
@@ -146,7 +166,9 @@ class WorkflowPlan:
                 "executed_count": 0,
                 "completed_count": 0,
                 "failed_count": 0,
-                "execution_coverage_pct": 0.0,
+                "execution_coverage_pct": None,
+                "execution_coverage_status": "unavailable",
+                "execution_coverage_note": _EXECUTION_COVERAGE_NOTE,
                 "summary": self.summary,
             }
         activated_names = [p.name for p in self.phases]
@@ -161,6 +183,7 @@ class WorkflowPlan:
         executed_names = sorted(self.executed)
         completed = sum(1 for s in self.executed.values() if s == "completed")
         failed = sum(1 for s in self.executed.values() if s == "failed")
+        observed = bool(self.executed)
         return {
             "coverage_gaps": skipped_info,
             "activated": activated_names,
@@ -172,7 +195,13 @@ class WorkflowPlan:
             "executed_count": len(self.executed),
             "completed_count": completed,
             "failed_count": failed,
-            "execution_coverage_pct": round(completed / evaluable, 3),
+            "execution_coverage_pct": round(completed / evaluable, 3)
+            if observed
+            else None,
+            "execution_coverage_status": "observed" if observed else "unavailable",
+            "execution_coverage_note": (
+                None if observed else _EXECUTION_COVERAGE_NOTE
+            ),
             "summary": self.summary,
         }
 
@@ -630,13 +659,25 @@ class AdaptiveWorkflowPlanner:
                     deduped_tools.append(task)
                 elif task.priority < seen_tasks[dedup_key].priority:
                     # Same invocation, higher priority: replace the kept
-                    # occurrence in whichever phase held it.
+                    # occurrence in whichever phase held it. The phase
+                    # currently being built is not yet in ``deduped_phases``,
+                    # so an in-phase duplicate must be replaced in
+                    # ``deduped_tools`` too.
                     old = seen_tasks[dedup_key]
                     seen_tasks[dedup_key] = task
+                    replaced = False
                     for prev_phase in deduped_phases:
                         for i, prev_task in enumerate(prev_phase.tools):
                             if prev_task is old:
                                 prev_phase.tools[i] = task
+                                replaced = True
+                                break
+                        if replaced:
+                            break
+                    if not replaced:
+                        for i, prev_task in enumerate(deduped_tools):
+                            if prev_task is old:
+                                deduped_tools[i] = task
                                 break
             phase.tools = deduped_tools
             deduped_phases.append(phase)

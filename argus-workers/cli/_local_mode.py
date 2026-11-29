@@ -568,6 +568,22 @@ def _store_coverage_report(orch: Any, eng_repo: Any, engagement_id: str) -> None
                 coverage.get("total_phases", 0),
                 pct,
             )
+            # Execution coverage is only meaningful when phase outcomes were
+            # actually recorded; the advisory plan does not observe the
+            # authoritative executor, so say "unavailable" rather than 0%.
+            exec_pct = coverage.get("execution_coverage_pct")
+            if exec_pct is None:
+                logger.info(
+                    "Phase execution coverage: unavailable (advisory plan, %s)",
+                    coverage.get("execution_coverage_status", "unavailable"),
+                )
+            else:
+                logger.info(
+                    "Phase execution coverage: %d completed, %d failed (%.0f%%)",
+                    coverage.get("completed_count", 0),
+                    coverage.get("failed_count", 0),
+                    exec_pct * 100,
+                )
     except Exception:
         logger.debug("Could not capture coverage report", exc_info=True)
 

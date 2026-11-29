@@ -559,10 +559,109 @@ describe("InProcessExecutor", () => {
       const result = await exec.execute(phase)
       expect(result.errors[0]).toContain("LLM")
     })
-  })
 
-  // ── 2.3: the per-action ledger and coverage accounting ─────────────
-  // Each of these drives the real hybrid loop through `execute()` and asserts
+    // ── 2.4: hybrid phases obey the configured recovery policy ────────
+    // The deterministic path has always honoured `phase.errorRecovery`. These
+    // pin the same behaviour for agent-driven phases, where the agent is free
+    // to replan but must not exceed the phase author's retry budget.
+    describe("2.4 hybrid recovery policies", () => {
+      /** agentNext keeps offering `tool` until the executor stops the loop. */
+      function repeatBridge(tool: string, maxOffers: number, result: any) {
+        let i = 0
+        const calls: string[] = []
+        const observed: any[] = []
+        const bridge = {
+          ...mockBridge,
+          callTool: async (name: string) => {
+            calls.push(name)
+            return typeof result === "function" ? result(name) : result
+          },
+          agentInit: async () => ({ session_id: "sess-1", plan: [], reasoning: "", phase: "phase-0" }),
+          agentNext: async () => {
+            if (i >= maxOffers) return { session_id: "sess-1", done: true, reasoning: "done" }
+            i++
+            return { session_id: "sess-1", action_id: `act-${i}`, tool, reasoning: "r", done: false }
+          },
+          agentObserve: async (params: any) => {
+            observed.push(params)
+            return { session_id: "sess-1", recorded: true, done: false, reasoning: "ack" }
+          },
+        }
+        return { bridge, calls, observed }
+      }
+
+      const hybridPhase = (overrides?: Partial<PhaseExecutionRequest>) =>
+        makePhase({ toolExecution: "llm_driven" as const, ...overrides })
+
+      const failing = { success: false, error: "tool blew up", durationMs: 5 }
+
+      test("retry_once_then_skip allows exactly one agent-directed retry", async () => {
+        const { bridge, calls } = repeatBridge("test-tool", 5, failing)
+        const exec = new InProcessExecutor(mockToolRegistry as any, bridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+        exec.loadGates("test")
+        const result = await exec.execute(hybridPhase({ errorRecovery: "retry_once_then_skip" }))
+
+        // attempt 1 + one retry, then the budget is spent — no third dispatch.
+        expect(calls.length).toBe(2)
+        expect(result.errors.join(" ")).toContain("recovery budget exhausted")
+        expect(result.errors.join(" ")).toContain("retry once then skip")
+      })
+
+      test("skip_and_continue never retries", async () => {
+        const { bridge, calls } = repeatBridge("test-tool", 5, failing)
+        const exec = new InProcessExecutor(mockToolRegistry as any, bridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+        exec.loadGates("test")
+        const result = await exec.execute(hybridPhase({ errorRecovery: "skip_and_continue" }))
+
+        expect(calls.length).toBe(1)
+        expect(result.errors.join(" ")).toContain("recovery budget exhausted")
+      })
+
+      test("fail_fast stops the hybrid phase on the first failure", async () => {
+        let i = 0
+        const calls: string[] = []
+        const bridge = {
+          ...mockBridge,
+          callTool: async (name: string) => {
+            calls.push(name)
+            return failing
+          },
+          agentInit: async () => ({ session_id: "sess-1", plan: [], reasoning: "", phase: "phase-0" }),
+          agentNext: async () => {
+            // Two different tools offered: the second must never run.
+            const tool = i === 0 ? "test-tool" : "high-sig-tool"
+            if (i >= 2) return { session_id: "sess-1", done: true, reasoning: "done" }
+            i++
+            return { session_id: "sess-1", action_id: `act-${i}`, tool, reasoning: "r", done: false }
+          },
+          agentObserve: async () => ({ session_id: "sess-1", recorded: true, done: false, reasoning: "ack" }),
+        }
+        const exec = new InProcessExecutor(mockToolRegistry as any, bridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+        exec.loadGates("test")
+        const result = await exec.execute(hybridPhase({ errorRecovery: "fail_fast" }))
+
+        expect(calls).toEqual(["test-tool"])
+        expect(result.errors.join(" ")).toContain("fail fast")
+        expect(result.status).not.toBe("completed")
+      })
+
+      test("successes do not consume the failure budget", async () => {
+        const { bridge, calls } = repeatBridge("test-tool", 2, {
+          success: true,
+          data: {},
+          durationMs: 5,
+        })
+        const exec = new InProcessExecutor(mockToolRegistry as any, bridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+        exec.loadGates("test")
+        const result = await exec.execute(hybridPhase({ errorRecovery: "retry_once_then_skip" }))
+
+        expect(calls.length).toBe(2)
+        expect(result.errors.join(" ")).not.toContain("recovery budget exhausted")
+      })
+    })
+
+    // ── 2.3: the per-action ledger and coverage accounting ─────────────
+    // Each of these drives the real hybrid loop through `execute()` and asserts
   // the phase status, so a regression in accounting shows up here rather than
   // only in a code comment.
   describe("2.3 outcome accounting", () => {
@@ -860,6 +959,7 @@ describe("InProcessExecutor", () => {
       // the worker's scope validator through the same record as its first run.
       expect(seenCallEngagement).toBe("eng-42")
     })
+  })
   })
 
   describe("CrossToolRateLimiter (blocker 44)", () => {

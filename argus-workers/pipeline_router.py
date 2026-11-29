@@ -121,6 +121,7 @@ def execute_scan_pipeline(
     skip_tools: set | None = None,
     recon_context=None,
     cache_mode: str | None = None,
+    skip_tools_by_target: dict[str, set[str]] | None = None,
 ) -> list[dict]:
     """
     Execute scanning tools with routing, retry, and phase-specific dispatching.
@@ -139,6 +140,9 @@ def execute_scan_pipeline(
         tech_stack: Detected technology stack (triggers browser scanner for SPAs)
         skip_tools: Set of tool names to skip
         cache_mode: Cache execution mode ("normal", "no_cache", "refresh")
+        skip_tools_by_target: Per-target exclusions ({"<target>": {"<tool>"}}).
+            Used by the agent safety net so a tool the agent already executed
+            against one target is still available to the others.
 
     Returns:
         List of findings
@@ -197,6 +201,7 @@ def execute_scan_pipeline(
                 skip_tools,
                 recon_context=recon_context,
                 cache_mode=cache_mode,
+                skip_tools_by_target=skip_tools_by_target,
             )
         except Exception as e:
             last_error = e

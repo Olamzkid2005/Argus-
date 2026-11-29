@@ -33,6 +33,17 @@ def _display_coverage_report(coverage: dict) -> None:
     print(f"  Activated:      {activated_count}")
     print(f"  Skipped:        {skipped_count}")
     print(f"  Coverage:       {pct * 100:.0f}%")
+    # Execution coverage is only shown when outcomes were actually recorded;
+    # the advisory plan does not observe the authoritative executor.
+    exec_pct = coverage.get("execution_coverage_pct")
+    if exec_pct is None:
+        print("  Execution:      unavailable (advisory plan, no recorded outcomes)")
+    else:
+        print(
+            f"  Execution:      {exec_pct * 100:.0f}% "
+            f"({coverage.get('completed_count', 0)} completed, "
+            f"{coverage.get('failed_count', 0)} failed)"
+        )
     if activated:
         print("\n  Activated phases:")
         for name in activated:

@@ -49,13 +49,24 @@ class TestCoverageReport:
             {"name": "ssrf_testing", "reason": "no ssrf signals"}
         ]
 
-    def test_no_execution_recorded_means_zero_execution_coverage(self):
+    def test_no_execution_recorded_reports_unavailable_not_zero(self):
+        """Absence of recorded outcomes must not be published as 0% execution."""
         report = _plan().get_coverage_report()
         assert report["executed"] == []
         assert report["completed_count"] == 0
-        assert report["execution_coverage_pct"] == 0.0
+        assert report["execution_coverage_pct"] is None
+        assert report["execution_coverage_status"] == "unavailable"
+        assert report["execution_coverage_note"]
         # Activation coverage is unchanged by the lack of execution.
         assert report["coverage_pct"] == pytest.approx(round(2 / 3, 3))
+
+    def test_recorded_execution_is_reported_as_observed(self):
+        plan = _plan()
+        plan.record_execution("auth_testing", "completed")
+        report = plan.get_coverage_report()
+        assert report["execution_coverage_status"] == "observed"
+        assert report["execution_coverage_pct"] == pytest.approx(round(1 / 3, 3))
+        assert report["execution_coverage_note"] is None
 
     def test_execution_coverage_counts_completed_only(self):
         plan = _plan()
@@ -71,10 +82,11 @@ class TestCoverageReport:
         with pytest.raises(ValueError):
             _plan().record_execution("auth_testing", "done-ish")
 
-    def test_empty_plan_reports_zero(self):
+    def test_empty_plan_reports_zero_activation_and_no_execution_claim(self):
         report = WorkflowPlan().get_coverage_report()
         assert report["coverage_pct"] == 0.0
-        assert report["execution_coverage_pct"] == 0.0
+        assert report["execution_coverage_pct"] is None
+        assert report["execution_coverage_status"] == "unavailable"
 
 
 class TestShouldContinue:
@@ -216,3 +228,45 @@ class TestDedupKeepsHighestPriority:
         assert total == 1
         kept = deduped.phases[0].tools[0]
         assert kept.priority == 10, "highest-priority occurrence must survive"
+
+    def test_same_phase_duplicate_keeps_highest_priority(self):
+        """A duplicate inside a single phase is replaced too.
+
+        The kept occurrence lives in the phase currently being built, which
+        is not yet in ``deduped_phases`` — the replacement search must also
+        cover the phase in progress.
+        """
+        low = ToolTask(
+            tool_name="nuclei",
+            priority=100,
+            args_template=["-u", "{target}", "-tags", "auth"],
+        )
+        high = ToolTask(
+            tool_name="nuclei",
+            priority=10,
+            args_template=["-u", "{target}", "-tags", "auth"],
+        )
+        phase = TestingPhase(name="auth_testing", order=20, tools=[low, high])
+        plan = WorkflowPlan(phases=[phase])
+        deduped = AdaptiveWorkflowPlanner.deduplicate_tools(plan)
+        assert len(deduped.phases) == 1
+        assert len(deduped.phases[0].tools) == 1
+        assert deduped.phases[0].tools[0].priority == 10
+
+    def test_same_phase_duplicate_keeps_first_on_equal_priority(self):
+        first = ToolTask(
+            tool_name="nuclei",
+            priority=50,
+            args_template=["-u", "{target}"],
+        )
+        second = ToolTask(
+            tool_name="nuclei",
+            priority=50,
+            args_template=["-u", "{target}"],
+        )
+        phase = TestingPhase(name="scan", order=10, tools=[first, second])
+        deduped = AdaptiveWorkflowPlanner.deduplicate_tools(
+            WorkflowPlan(phases=[phase])
+        )
+        assert len(deduped.phases[0].tools) == 1
+        assert deduped.phases[0].tools[0] is first, "ties keep the first-seen task"

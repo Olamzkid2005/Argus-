@@ -420,6 +420,20 @@ const RECOVERY_LABELS: Record<ErrorRecovery, string> = {
 }
 
 /**
+ * How many *failed* dispatch attempts each recovery policy allows before the
+ * tool is no longer re-dispatched.
+ *
+ * `retry_once_then_skip` = the first failure plus exactly one retry.
+ * `skip_and_continue` = no retry at all. `fail_fast` = no retry, and the phase
+ * stops on the first failure.
+ */
+const RECOVERY_FAILURE_BUDGET: Record<ErrorRecovery, number> = {
+  retry_once_then_skip: 2,
+  skip_and_continue: 1,
+  fail_fast: 1,
+}
+
+/**
  * Tool messages that mean "the thing you asked for is not present here".
  *
  * Matched on the message text because the worker reports these as failures:
@@ -1177,6 +1191,12 @@ export class InProcessExecutor implements PhaseExecutor {
     // eligible for replanning without unbounded retries.
     let nextTrigger: "stuck" | "new_finding" | undefined = undefined
 
+    // 2.4: configured recovery policies bound hybrid execution too. The
+    // deterministic path honours `phase.errorRecovery`; without this ledger the
+    // hybrid path let the agent re-dispatch a failing tool indefinitely, so the
+    // same workflow behaved differently depending on execution mode.
+    const toolFailures = new Map<string, number>()
+
     while (!done) {
       if (++iterations >= maxIterations) {
         errors.push(`Hybrid executor exceeded maximum iterations (${maxIterations}) — stopping`)
@@ -1355,6 +1375,34 @@ export class InProcessExecutor implements PhaseExecutor {
         await new Promise(r => setTimeout(r, thrRemaining))
       }
 
+      // 4e. Recovery policy: the configured retry budget bounds how often a
+      // failing tool may be re-dispatched. The agent still chooses the retry
+      // (agent-directed), but it cannot spend more attempts than the phase
+      // author configured.
+      const recoveryPolicy = this.resolveErrorRecovery(phase, next.tool)
+      const failureBudget = RECOVERY_FAILURE_BUDGET[recoveryPolicy]
+      const priorFailures = toolFailures.get(next.tool) ?? 0
+      if (priorFailures >= failureBudget) {
+        const reason =
+          `Tool ${next.tool} not re-dispatched: recovery budget exhausted ` +
+          `(${RECOVERY_LABELS[recoveryPolicy]}, ${priorFailures} failed attempt${priorFailures === 1 ? "" : "s"})`
+        console.log(`[executor]  ⛔ ${reason}`)
+        errors.push(reason)
+        nextTrigger = "stuck"
+        recordHybridOutcome({ actionId: next.action_id, tool: next.tool, capability: selectedCap, outcome: "skipped", detail: reason })
+        await this.bridge.agentObserve({
+          session_id: session.session_id,
+          action_id: next.action_id,
+          tool: next.tool,
+          arguments: { ...(next.arguments ?? {}), target: phase.target },
+          reasoning: next.reasoning,
+          identity: workerAction.identity || undefined,
+          success: false,
+          summary: reason,
+        }).catch(() => {})
+        continue
+      }
+
       // 5. Execute tool
       const toolStartTime = Date.now()
       try {
@@ -1493,8 +1541,13 @@ export class InProcessExecutor implements PhaseExecutor {
           }
           errors.push(`Tool ${next.tool} failed: ${result.error}`)
 
+          // 2.4: account the failure against the configured recovery policy.
+          // `fail_fast` stops the phase on the first failure, exactly as the
+          // deterministic path returns `failFast: true`.
+          const failuresSoFar = priorFailures + 1
+          toolFailures.set(next.tool, failuresSoFar)
+
           const failedOutcome = isTimeoutMessage(result.error ?? "") ? "timed-out" : "failed"
-          nextTrigger = "stuck"
           recordHybridOutcome({ actionId: next.action_id, tool: next.tool, capability: cap, outcome: failedOutcome, detail: result.error ?? undefined })
           const observeAck = await this.bridge.agentObserve({
             session_id: session.session_id,
@@ -1508,6 +1561,15 @@ export class InProcessExecutor implements PhaseExecutor {
             summary: `${next.tool} failed: ${result.error}${normalizedTargetNote}`,
           })
           if (observeAck.error) errors.push(`Observe rejected for ${next.tool}: ${observeAck.error}`)
+
+          if (recoveryPolicy === "fail_fast") {
+            errors.push(
+              `Tool ${next.tool} failed (${RECOVERY_LABELS[recoveryPolicy]}) — stopping hybrid phase`,
+            )
+            done = true
+            break
+          }
+          nextTrigger = "stuck"
         }
       } catch (error) {
         if (error instanceof LLMUnavailableError) {
@@ -1539,6 +1601,10 @@ export class InProcessExecutor implements PhaseExecutor {
         this.toolHealth.recordFailure(next.tool, errorMsg)
         errors.push(`Tool ${next.tool} error: ${errorMsg}`)
 
+        // 2.4: a thrown dispatch failure counts against the recovery budget
+        // exactly like a non-success result, so the policy bounds both paths.
+        toolFailures.set(next.tool, priorFailures + 1)
+
         nextTrigger = "stuck"
         recordHybridOutcome({ actionId: next.action_id, tool: next.tool, capability: selectedCap, outcome: isTimeoutMessage(errorMsg) ? "timed-out" : "failed", detail: errorMsg })
         await this.bridge.agentObserve({
@@ -1551,6 +1617,13 @@ export class InProcessExecutor implements PhaseExecutor {
           success: false,
           summary: errorMsg,
         })
+        if (recoveryPolicy === "fail_fast") {
+          errors.push(
+            `Tool ${next.tool} failed (${RECOVERY_LABELS[recoveryPolicy]}) — stopping hybrid phase`,
+          )
+          done = true
+          break
+        }
       }
     }
 

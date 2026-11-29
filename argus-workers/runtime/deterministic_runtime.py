@@ -46,6 +46,7 @@ class DeterministicRuntime:
         tech_stack: list[str] | None = None,
         skip_tools: set | None = None,
         recon_context: Any = None,
+        skip_tools_by_target: dict[str, set[str]] | None = None,
     ) -> list[dict]:
         """
         Execute deterministic fallback scan.
@@ -58,6 +59,8 @@ class DeterministicRuntime:
             tech_stack: Detected technology stack for SPA detection
             skip_tools: Set of tool names to skip (already run by agent)
             recon_context: Optional ReconContext
+            skip_tools_by_target: Per-target exclusions, so a tool the agent
+                ran against one target still runs against the others
 
         Returns:
             List of finding dicts
@@ -77,6 +80,7 @@ class DeterministicRuntime:
             tech_stack=tech_stack,
             skip_tools=skip_tools,
             recon_context=recon_context,
+            skip_tools_by_target=skip_tools_by_target,
         )
 
     def run_recon(

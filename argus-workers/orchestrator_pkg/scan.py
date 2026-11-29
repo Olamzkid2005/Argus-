@@ -65,6 +65,31 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _is_tool_skipped(
+    tool: str,
+    target: str,
+    skip_tools: set[str] | None,
+    skip_tools_by_target: dict[str, set[str]] | None,
+) -> bool:
+    """Whether ``tool`` must not run against ``target``.
+
+    Two sources of exclusion, deliberately kept separate:
+
+    * ``skip_tools`` — engagement-wide. The tool is already accounted for on
+      every target (e.g. an explicit operator exclusion).
+    * ``skip_tools_by_target`` — per target. The agent already executed this
+      tool *against this target*, so the safety net must not repeat it there.
+      Other targets keep the tool: a tool executed against target A is not
+      evidence about target B, and skipping it globally silently dropped the
+      safety-net scan for every other target.
+    """
+    if skip_tools and tool in skip_tools:
+        return True
+    if not skip_tools_by_target:
+        return False
+    return tool in (skip_tools_by_target.get(target) or ())
+
+
 def _should_run_tool(
     tool_name: str,
     recon_context=None,
@@ -436,6 +461,7 @@ def execute_scan_tools(
     skip_tools: set | None = None,
     recon_context=None,
     cache_mode: str | None = None,
+    skip_tools_by_target: dict[str, set[str]] | None = None,
 ) -> list[dict]:
     """
     Execute scanning tools against targets.
@@ -452,6 +478,12 @@ def execute_scan_tools(
         tech_stack: Detected technology stack (triggers browser scanner for SPAs)
         cache_mode: Cache execution mode ("normal", "no_cache", "refresh").
                      Forwarded to ToolRunner.run() for cache control.
+        skip_tools_by_target: Per-target exclusions, e.g.
+                     ``{"https://a.example": {"nuclei"}}``. Tools listed for a
+                     target are not executed against *that* target only. This
+                     is what the agent safety net needs: a tool the agent ran
+                     against target A must still run as a safety-net pass
+                     against target B.
 
     Returns:
         List of findings
@@ -478,6 +510,14 @@ def execute_scan_tools(
     _temp_outputs: list[str] = []
     agg = aggressiveness or DEFAULT_AGGRESSIVENESS
     _skip = set(skip_tools or [])
+    # Per-target exclusions (agent safety net). Keyed by the exact target
+    # string. The global `_skip` still applies on top for engagement-wide
+    # exclusions, but a tool an agent already ran against one target must
+    # not suppress that tool for the others.
+
+    def _skip_for(tool: str, target: str) -> bool:
+        """Whether ``tool`` must not run against ``target``."""
+        return _is_tool_skipped(tool, target, _skip, skip_tools_by_target)
 
     # Guard against None targets list
     if not targets:
@@ -686,7 +726,7 @@ def execute_scan_tools(
         slog.target_start(target, index=target_idx + 1, total=len(targets))
 
         # Phase 1: arjun (parameter discovery) — must run first for injection tools
-        if "arjun" not in _skip:
+        if not _skip_for("arjun", target):
             try:
                 import hashlib
 
@@ -728,7 +768,7 @@ def execute_scan_tools(
                 logger.warning("arjun failed for %s: %s", target, e)
 
         # Phase 1.5: WAF detection — run before vulnerability scanners
-        if "wafw00f" not in _skip:
+        if not _skip_for("wafw00f", target):
             try:
                 waf_timeout = 120
                 slog.tool_start("wafw00f", [target])
@@ -771,7 +811,7 @@ def execute_scan_tools(
 
         # Build and run nuclei command with streaming (real-time findings)
         # L-18: Nuclei counts toward the budget like all other tools.
-        if "nuclei" not in _skip and not _budget_exceeded():
+        if not _skip_for("nuclei", target) and not _budget_exceeded():
             _tool_count += 1
             nuclei_cmd = ["-u", target, "-jsonl", "-silent"]
             if templates_exist:
@@ -806,7 +846,7 @@ def execute_scan_tools(
                 logger.warning("nuclei streaming failed for %s: %s", target, e)
 
         # Build dalfox command
-        if "dalfox" not in _skip and not _budget_exceeded():
+        if not _skip_for("dalfox", target) and not _budget_exceeded():
             _tool_count += 1
             dalfox_cmd = ["url", target, "--json"]
             dalfox_timeout = TOOL_TIMEOUT_LONG
@@ -819,7 +859,7 @@ def execute_scan_tools(
             scan_jobs.append(("dalfox", dalfox_cmd, dalfox_timeout))
 
         # Build sqlmap command
-        if "sqlmap" not in _skip and not _budget_exceeded():
+        if not _skip_for("sqlmap", target) and not _budget_exceeded():
             _tool_count += 1
             if _sqlmap_supports_json():
                 # Upstream sqlmap (git) supports JSON output.
@@ -878,7 +918,7 @@ def execute_scan_tools(
 
         # Build jwt_tool command
         if (
-            "jwt_tool" not in _skip
+            not _skip_for("jwt_tool", target)
             and not _budget_exceeded()
             and _should_run_tool(
                 "jwt_tool", recon_context=recon_context, tech_stack=tech_stack
@@ -889,7 +929,7 @@ def execute_scan_tools(
 
         # Build commix command
         if (
-            "commix" not in _skip
+            not _skip_for("commix", target)
             and not _budget_exceeded()
             and _should_run_tool(
                 "commix", recon_context=recon_context, tech_stack=tech_stack
@@ -927,7 +967,7 @@ def execute_scan_tools(
 
         # Build testssl command
         if (
-            "testssl" not in _skip
+            not _skip_for("testssl", target)
             and not _budget_exceeded()
             and _should_run_tool("testssl", target=target)
         ):

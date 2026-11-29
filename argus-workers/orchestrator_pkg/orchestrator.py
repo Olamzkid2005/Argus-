@@ -508,7 +508,10 @@ class Orchestrator:
         db_conn = os.getenv("DATABASE_URL")
         decision_repo = AgentDecisionRepository(db_conn) if db_conn else None
         all_findings = []
-        per_target_tools = []
+        # Successful agent tool executions, kept per target. A single global
+        # union would make the safety net skip e.g. nuclei for target B just
+        # because the agent ran it against target A (partial coverage loss).
+        per_target_tools: dict[str, set[str]] = {}
         # Targets whose agent attempt raised and were already covered by the
         # per-target deterministic fallback below. The safety net in
         # _run_scan_with_fallback must exclude them, otherwise the same
@@ -634,7 +637,7 @@ class Orchestrator:
 
                 agent_ran_tools = {r.tool for r in results if r.success}
                 logger.info("Agent ran tools for %s: %s", target, agent_ran_tools)
-                per_target_tools.append(agent_ran_tools)
+                per_target_tools[target] = agent_ran_tools
 
                 for r in results:
                     # Finding-ingestion fix: structured findings travel on the
@@ -676,7 +679,7 @@ class Orchestrator:
                     e,
                     exc_info=True,
                 )
-                per_target_tools.append(set())
+                per_target_tools[target] = set()
                 agent_fallback_targets.add(target)
                 fallback = execute_scan_pipeline(
                     self,
@@ -693,14 +696,20 @@ class Orchestrator:
                     if norm:
                         all_findings.append(norm)
 
-        union_set = set.union(*per_target_tools) if per_target_tools else set()
+        union_set = (
+            set().union(*per_target_tools.values()) if per_target_tools else set()
+        )
         from feature_flags import is_enabled as _ff_enabled
 
         if _ff_enabled("ENGAGEMENT_STATE", default=False) and hasattr(self, "state"):
             self.state.record_tried_tools(union_set)
-        # Always store tried tools on the orchestrator instance so
-        # _run_scan_with_fallback can use them for safety-net filtering
-        # even when ENGAGEMENT_STATE feature flag is disabled.
+        # Per-target tried tools: the safety net applies these as per-target
+        # exclusions so a tool executed against one target does not suppress
+        # the same tool for the remaining targets.
+        self._agent_tried_tools_by_target = {
+            t: set(tools) for t, tools in per_target_tools.items()
+        }
+        # Engagement-wide union, kept for state/metrics consumers.
         self._agent_tried_tools = union_set
         # Targets already covered by the per-target fallback above: the
         # safety net must not rescan them (double execution) and the
@@ -1105,7 +1114,22 @@ class Orchestrator:
                 getattr(self, "_agent_fallback_targets", set()) or ()
             )
             safety_targets = [t for t in targets if t not in fallback_targets]
-            agent_success_count = len(safety_targets)
+            # Per-target agent tool history. ``None`` means the agent path did
+            # not report per-target detail (stubbed/legacy runners), so fall
+            # back to the engagement-wide exclusion set.
+            tried_by_target = getattr(self, "_agent_tried_tools_by_target", None)
+            skip_tools_by_target: dict[str, set[str]] | None = None
+            if tried_by_target is not None:
+                skip_tools_by_target = {
+                    t: set(tried_by_target.get(t) or ()) for t in safety_targets
+                }
+                # A non-throwing agent run is not a success: count only the
+                # targets where the agent actually executed at least one tool.
+                agent_success_count = sum(
+                    1 for t in safety_targets if tried_by_target.get(t)
+                )
+            else:
+                agent_success_count = len(safety_targets)
             agent_findings_count = len(findings)
             from feature_flags import is_enabled as _ff_enabled
 
@@ -1121,9 +1145,16 @@ class Orchestrator:
             if hasattr(self, "_agent_tried_tools") and self._agent_tried_tools:
                 agent_tried = agent_tried | self._agent_tried_tools
             agent_tried_tools_count = len(agent_tried)
-            logger.info(
-                "Agent scan complete — safety net skipping agent tools: %s", agent_tried
-            )
+            if skip_tools_by_target is not None:
+                logger.info(
+                    "Agent scan complete — safety net per-target exclusions: %s",
+                    skip_tools_by_target,
+                )
+            else:
+                logger.info(
+                    "Agent scan complete — safety net skipping agent tools: %s",
+                    agent_tried,
+                )
             tech_stack: list[str] | None = getattr(recon_context, "tech_stack", None) if recon_context else None
             deterministic_findings = (
                 execute_scan_pipeline(
@@ -1134,7 +1165,13 @@ class Orchestrator:
                     auth_config,
                     dual_auth_config=dual_auth_config,
                     tech_stack=tech_stack,
-                    skip_tools=agent_tried,
+                    # Per-target exclusions supersede the global union: the
+                    # global set is exactly the partial-coverage bug this
+                    # safety net must avoid.
+                    skip_tools=(
+                        None if skip_tools_by_target is not None else agent_tried
+                    ),
+                    skip_tools_by_target=skip_tools_by_target,
                     recon_context=recon_context,
                     cache_mode=cache_mode,
                 )
