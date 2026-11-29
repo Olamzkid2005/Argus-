@@ -456,16 +456,22 @@ export function resetTargetValidator(): void {
  */
 export function scopeEnvironment(): Record<string, string> {
   const { scope } = getTargetValidator().load()
-  if (scope?.mode !== "allowlist") return {}
+  if (!scope?.mode) return {}
+  const mode = scope.mode
   const allowed = scope.allowed_targets ?? []
   const blocked = scope.blocked_targets ?? []
-  // Forward even an empty allowlist: the worker must see the operator's
-  // declared boundary (fail-closed on empty) rather than an absent scope.
-  // Blocked targets ride along so both enforcement layers agree.
-  const env: Record<string, string> = { [SCOPE_MODE_ENV_VAR]: "allowlist" }
-  // An empty join would read as "unset" downstream; a single space preserves
-  // "configured but empty" so an empty allowlist still fails closed.
-  env[ALLOWED_TARGETS_ENV_VAR] = allowed.length > 0 ? allowed.join(",") : " "
+  // Forward the configured mode in every mode, not just allowlist: the
+  // worker's tool-level guards run in a subprocess with no access to this
+  // config, and default to fail-closed allowlist. Forwarding only allowlist
+  // let a run the runner authorized under warn/open be denied tool-by-tool
+  // (web_scanner M-25) — the two enforcement layers must agree.
+  const env: Record<string, string> = { [SCOPE_MODE_ENV_VAR]: mode }
+  if (allowed.length > 0) env[ALLOWED_TARGETS_ENV_VAR] = allowed.join(",")
+  else if (mode === "allowlist") {
+    // An empty join would read as "unset" downstream; a single space preserves
+    // "configured but empty" so an empty allowlist still fails closed.
+    env[ALLOWED_TARGETS_ENV_VAR] = " "
+  }
   if (blocked.length > 0) env[BLOCKED_TARGETS_ENV_VAR] = blocked.join(",")
   return env
 }

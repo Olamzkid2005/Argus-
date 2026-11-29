@@ -100,3 +100,37 @@ describe("scope configuration resolution", () => {
     expect(denied.reason).toBe("not_in_allowed_targets")
   })
 })
+
+describe("scopeEnvironment worker forwarding", () => {
+  // Regression: only allowlist mode was forwarded, so a run authorized as
+  // warn/open at the phase level was denied tool-by-tool in the worker
+  // (web_scanner M-25) under the allowlist default. Every configured mode
+  // must travel to the worker so both layers agree.
+  async function forwardedEnv() {
+    const mod = await import("../../../../src/argus/shared/target-validator")
+    mod.resetTargetValidator()
+    return mod.scopeEnvironment()
+  }
+
+  test("warn mode is forwarded even with an empty allowlist", async () => {
+    process.chdir(PROJECT_ROOT)
+    const env = await forwardedEnv()
+    expect(env[ENV_MODE]).toBe("warn")
+    expect(ENV_TARGETS in env).toBe(false)
+  })
+
+  test("allowlist with targets forwards mode and targets", async () => {
+    process.env[ENV_MODE] = "allowlist"
+    process.env[ENV_TARGETS] = "example.com, 127.0.0.1"
+    const env = await forwardedEnv()
+    expect(env[ENV_MODE]).toBe("allowlist")
+    expect(env[ENV_TARGETS]).toBe("example.com,127.0.0.1")
+  })
+
+  test("allowlist with no targets stays fail-closed via the sentinel", async () => {
+    process.env[ENV_MODE] = "allowlist"
+    const env = await forwardedEnv()
+    expect(env[ENV_MODE]).toBe("allowlist")
+    expect(env[ENV_TARGETS]).toBe(" ")
+  })
+})

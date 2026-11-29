@@ -1124,12 +1124,17 @@ def validate_target_scope(
             # tool that authorizes its own target (web_scanner) denies a target
             # the run-level guard already allowed.
             env_scope = ScopeValidator._scope_from_environment()
+            env_mode = (os.environ.get("ARGUS_SCOPE_MODE") or "").strip().lower()
+            # The runner forwards its configured mode (allowlist/warn/open) via
+            # the environment; honor it even when no allowlist entries travel
+            # with it. Otherwise a run authorized as warn/open at the phase
+            # level is denied tool-by-tool here under the allowlist default
+            # (web_scanner M-25), and the two enforcement layers disagree.
+            if env_mode == "enforce":
+                mode = "allowlist"
+            elif env_mode in ("allowlist", "warn", "open"):
+                mode = env_mode
             if env_scope["domains"] or env_scope["ipRanges"]:
-                env_mode = (os.environ.get("ARGUS_SCOPE_MODE") or "").strip().lower()
-                if env_mode == "enforce":
-                    mode = "allowlist"
-                elif env_mode in ("allowlist", "warn"):
-                    mode = env_mode
                 allowed_targets = env_scope["domains"] + env_scope["ipRanges"]
 
     # A target that cannot be parsed cannot be authorized, in any mode: the
