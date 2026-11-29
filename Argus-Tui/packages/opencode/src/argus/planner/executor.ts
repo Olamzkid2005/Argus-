@@ -429,6 +429,11 @@ const RECOVERY_LABELS: Record<ErrorRecovery, string> = {
  */
 const EXPECTED_ABSENCE_PATTERNS: Array<{ pattern: RegExp; note: string }> = [
   {
+    // NETWORK_UNREACHABLE must never match here: it means every probe raised
+    // a connection error (Cloudflare edge refusing, DNS flake), not that the
+    // target has no auth surface. It stays a failure so the phase retries
+    // instead of skipping auth testing. The negative lookahead guards a
+    // message that contains both tokens.
     pattern: /FORM_NOT_FOUND|No registration\/login form discovered/i,
     note: "no registration or login form on this target — no auth surface to test",
   },
@@ -456,6 +461,9 @@ const EXPECTED_ABSENCE_PATTERNS: Array<{ pattern: RegExp; note: string }> = [
  *          rather than a broken run.
  */
 function classifyExpectedAbsence(message: string): string | null {
+  // Network outage is never an absence: a connection-refused storm means the
+  // probes never got HTTP responses, not that the target lacks auth surface.
+  if (/NETWORK_UNREACHABLE|all probes failed with connection errors/i.test(message)) return null
   for (const { pattern, note } of EXPECTED_ABSENCE_PATTERNS) {
     if (pattern.test(message)) return note
   }
