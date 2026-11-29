@@ -90,6 +90,38 @@ class TestPlaywrightXss:
         assert hasattr(mod, "check_stored_xss")
         assert hasattr(mod, "_check_auth_success")
 
+    @pytest.mark.skipif(
+        not _check_import_available("playwright_xss.py"),
+        reason="playwright not installed",
+    )
+    def test_unrelated_dialog_is_not_execution_proof(self):
+        """The page may alert for its own reasons; only our nonce or the
+        window marker proves our payload ran."""
+        mod = _import_module("playwright_xss", f"{SCRIPTS_DIR}/playwright_xss.py")
+
+        class _Page:
+            def evaluate(self, _script):
+                return False
+
+        nonce = "argus-xss-abc123"
+        assert not mod._executed(_Page(), ["Welcome back!"])
+        assert not mod._executed(_Page(), [])
+        assert mod._executed(_Page(), [nonce], nonce)
+        assert mod._executed(_Page(), [f"alert:{nonce}"], nonce)
+
+    @pytest.mark.skipif(
+        not _check_import_available("playwright_xss.py"),
+        reason="playwright not installed",
+    )
+    def test_window_marker_alone_is_execution_proof(self):
+        mod = _import_module("playwright_xss", f"{SCRIPTS_DIR}/playwright_xss.py")
+
+        class _Page:
+            def evaluate(self, _script):
+                return True
+
+        assert mod._executed(_Page(), [])
+
 
 class TestPlaywrightPrivesc:
     def test_syntax_valid(self):

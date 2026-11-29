@@ -14,6 +14,7 @@ Two distinct proof paths, because they answer different questions:
 import argparse
 import json
 import os
+import secrets
 import urllib.parse
 from typing import Any
 
@@ -25,14 +26,28 @@ XSS_PAYLOAD = "<script>alert('XSS')</script>"
 REFLECTED_PAYLOAD = '\"><img src=x onerror="window.__ARGUS_XSS_EXECUTED=1">'
 
 
-def _executed(page, dialogs: list[str]) -> bool:
-    """True only when the page actually ran our injected JavaScript."""
-    if dialogs:
-        return True
+def _executed(page, dialogs: list[str], nonce: str = "") -> bool:
+    """True only when the page ran *our* injected JavaScript.
+
+    Dialog boxes are not proof on their own: a page may already alert for
+    its own reasons, and any dialog used to count as a hit. The only accepted
+    evidence is the window marker our payload sets, or a dialog carrying the
+    per-run nonce that our payload embeds.
+    """
     try:
-        return bool(page.evaluate("() => window.__ARGUS_XSS_EXECUTED || false"))
+        if page.evaluate("() => window.__ARGUS_XSS_EXECUTED || false"):
+            return True
     except Exception:
-        return False
+        pass
+    return bool(nonce) and any(nonce in message for message in dialogs)
+
+
+def _proof_payload(nonce: str) -> str:
+    """Execution-only payload carrying this run's unique nonce."""
+    return (
+        '\"><img src=x onerror="window.__ARGUS_XSS_EXECUTED=1;'
+        f"alert('{nonce}')\">"
+    )
 
 
 def _auth_from_env() -> tuple[dict[str, str], dict[str, str]]:
@@ -162,11 +177,15 @@ def check_reflected_xss(
             })
         )
         return findings
+    dialogs: list[str] = []
+    nonce = f"argus-xss-{secrets.token_hex(8)}"
+    # Only the default verification payload is swapped for the nonce-bearing
+    # one; a caller-supplied payload is replayed as given.
+    if payload == REFLECTED_PAYLOAD:
+        payload = _proof_payload(nonce)
     replay = [(name, payload if name == param else value)
               for name, value in query]
     replay_url = urllib.parse.urlunsplit(split._replace(query=urllib.parse.urlencode(replay)))
-
-    dialogs: list[str] = []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
         context = browser.new_context()
@@ -198,7 +217,7 @@ def check_reflected_xss(
             browser.close()
             return findings
 
-        if _executed(page, dialogs):
+        if _executed(page, dialogs, nonce):
             findings.append({
                 "title": "Reflected XSS: JavaScript executed in browser",
                 "severity": 4,
@@ -254,6 +273,11 @@ def check_stored_xss(
     submit_selector: str = "button[type=submit]",
 ) -> list[dict]:
     findings: list[dict] = []
+    nonce = f"argus-xss-{secrets.token_hex(8)}"
+    if payload == XSS_PAYLOAD:
+        # Same rule as reflected replay: the default payload is swapped for
+        # one that proves *our* code ran, not just that a dialog appeared.
+        payload = _proof_payload(nonce)
     dialogs: list[str] = []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
@@ -289,7 +313,7 @@ def check_stored_xss(
 
         # Execution, not reflection, is the proof. A stored string can be
         # HTML-escaped or land in a context the browser never runs.
-        if _executed(page, dialogs):
+        if _executed(page, dialogs, nonce):
             findings.append(
                 {
                     "title": "Stored XSS: JavaScript executed after injection",
