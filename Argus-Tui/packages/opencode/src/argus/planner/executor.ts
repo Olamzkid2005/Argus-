@@ -1253,6 +1253,34 @@ export class InProcessExecutor implements PhaseExecutor {
         continue
       }
 
+      // 2.5: the worker may have reported this tool as unrunnable after the
+      // phase's pipeline was resolved — disabled worker-side, or its binary is
+      // missing from the worker PATH. `getToolsByCapability` filters those out
+      // when the pipeline is built, but the agent can still name one by tool
+      // id. Dispatching it would manufacture a "failure" that consumes the
+      // recovery budget and, under `fail_fast`, stopped the whole phase for a
+      // tool that was never runnable. The deterministic path skips exactly the
+      // same case; this keeps both modes consistent and records it as a
+      // deliberate skip rather than a failed action.
+      const workerBlock = this.toolRegistry.getWorkerBlockReason?.(next.tool)
+      if (workerBlock) {
+        const reason = `Tool ${next.tool} skipped: worker cannot run it (${workerBlock})`
+        console.log(`[executor]  ◦ ${reason}`)
+        nextTrigger = "stuck"
+        recordHybridOutcome({ actionId: next.action_id, tool: next.tool, capability: selectedCap, outcome: "blocked", detail: reason })
+        await this.bridge.agentObserve({
+          session_id: session.session_id,
+          action_id: next.action_id,
+          tool: next.tool,
+          arguments: { ...(next.arguments ?? {}), target: phase.target },
+          reasoning: next.reasoning,
+          identity: workerAction.identity || undefined,
+          success: false,
+          summary: reason,
+        }).catch(() => {})
+        continue
+      }
+
       // 2.2: the driver-authorized target wins. The worker echoes the
       // session target it was initialized with; if it ever disagrees with
       // the phase target, the phase target is used and the normalization is

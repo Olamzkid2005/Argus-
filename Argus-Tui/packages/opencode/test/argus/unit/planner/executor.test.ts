@@ -660,6 +660,89 @@ describe("InProcessExecutor", () => {
       })
     })
 
+    // ── 2.5: worker-blocked tools never reach dispatch in hybrid mode ──
+    // `getToolsByCapability` filters tools the worker reported it cannot run,
+    // so the deterministic path never plans them. The agent can still name one
+    // by tool id, and dispatching it used to manufacture a failure that spent
+    // the recovery budget — or, under fail_fast, stopped the whole phase for a
+    // tool that was never runnable.
+    describe("2.5 worker-blocked actions", () => {
+      function blockedBridge(tools: string[]) {
+        let i = 0
+        const calls: string[] = []
+        const observed: any[] = []
+        const bridge = {
+          ...mockBridge,
+          callTool: async (name: string) => {
+            calls.push(name)
+            return { success: true, data: {}, durationMs: 5 }
+          },
+          agentInit: async () => ({ session_id: "sess-1", plan: [], reasoning: "", phase: "phase-0" }),
+          agentNext: async () => {
+            if (i >= tools.length) return { session_id: "sess-1", done: true, reasoning: "done" }
+            const tool = tools[i]
+            i++
+            return { session_id: "sess-1", action_id: `act-${i}`, tool, reasoning: "r", done: false }
+          },
+          agentObserve: async (params: any) => {
+            observed.push(params)
+            return { session_id: "sess-1", recorded: true, done: false, reasoning: "ack" }
+          },
+        }
+        return { bridge, calls, observed }
+      }
+
+      const hybridPhase = (overrides?: Partial<PhaseExecutionRequest>) =>
+        makePhase({ toolExecution: "llm_driven" as const, ...overrides })
+
+      const blockedRegistry = {
+        ...mockToolRegistry,
+        getWorkerBlockReason: (name: string) =>
+          name === "test-tool" ? "binary not installed on the worker PATH" : undefined,
+        isWorkerBlocked: (name: string) => name === "test-tool",
+      }
+
+      test("a registry-known but worker-blocked tool is never dispatched", async () => {
+        const { bridge, calls, observed } = blockedBridge(["test-tool"])
+        const exec = new InProcessExecutor(blockedRegistry as any, bridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+        exec.loadGates("test")
+        const result = await exec.execute(hybridPhase())
+
+        expect(calls).toEqual([])
+        const observeCall = observed.find(o => o.tool === "test-tool")
+        expect(observeCall?.summary).toContain("worker cannot run it")
+        expect(result.errors.join(" ")).not.toContain("failed")
+      })
+
+      test("a worker-blocked action does not consume the recovery budget", async () => {
+        // The agent offers the blocked tool twice, then a runnable one. With
+        // the old behaviour the second offer would already be "budget
+        // exhausted"; the runnable tool must still run.
+        const { bridge, calls } = blockedBridge([
+          "test-tool",
+          "test-tool",
+          "high-sig-tool",
+        ])
+        const exec = new InProcessExecutor(blockedRegistry as any, bridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+        exec.loadGates("test")
+        const result = await exec.execute(hybridPhase({ errorRecovery: "skip_and_continue" }))
+
+        expect(calls).toEqual(["high-sig-tool"])
+        expect(result.errors.join(" ")).not.toContain("recovery budget exhausted")
+      })
+
+      test("fail_fast does not stop the phase for a tool that never ran", async () => {
+        // fail_fast would previously abort on the manufactured failure.
+        const { bridge, calls } = blockedBridge(["test-tool", "high-sig-tool"])
+        const exec = new InProcessExecutor(blockedRegistry as any, bridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+        exec.loadGates("test")
+        const result = await exec.execute(hybridPhase({ errorRecovery: "fail_fast" }))
+
+        expect(calls).toEqual(["high-sig-tool"])
+        expect(result.status).not.toBe("failed")
+      })
+    })
+
     // ── 2.3: the per-action ledger and coverage accounting ─────────────
     // Each of these drives the real hybrid loop through `execute()` and asserts
   // the phase status, so a regression in accounting shows up here rather than
