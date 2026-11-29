@@ -172,6 +172,36 @@ def _endpoint_host(value: str) -> str:
     return split.hostname or ""
 
 
+def _normalize_endpoint(value: str) -> tuple[str, str, int, str]:
+    """Comparable (scheme, host, port, path) for an endpoint or URL.
+
+    Host equality alone is not endpoint equality: ``/api/users`` and
+    ``/api/admin`` share a host but are different endpoints. Query strings and
+    fragments are excluded (they select a representation, not the endpoint),
+    default ports are made explicit, and a trailing slash is normalised.
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return ("", "", 0, "")
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        split = urllib.parse.urlsplit(text)
+        port = split.port
+    except ValueError:
+        return ("", "", 0, "")
+    scheme = (split.scheme or "http").lower()
+    host = (split.hostname or "").lower()
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    path = urllib.parse.unquote(split.path or "/")
+    if not path.startswith("/"):
+        path = "/" + path
+    if len(path) > 1:
+        path = path.rstrip("/")
+    return (scheme, host, port, path)
+
+
 def _mentioned_host(text: str) -> str:
     """First hostname-looking token in free text ('' when there is none)."""
     match = re.search(r"\b([a-z0-9][a-z0-9.\-]*\.[a-z]{2,})\b", str(text or "").lower())
@@ -231,12 +261,11 @@ def _finding_supports_hypothesis(finding: dict, hypothesis: dict) -> bool:
         same_family = bool(found_family) and found_family.lower() == family
         return bool(host) and host == match.group(1) and same_family
 
-    # shared_endpoint:<url> — same endpoint (host and path), not same family.
+    # shared_endpoint:<url> — the exact same endpoint (scheme, host, port and
+    # path), not merely the same host and not a parent path.
     if root.startswith("shared_endpoint:"):
         target = root.split(":", 1)[1]
-        return bool(endpoint) and (
-            endpoint.startswith(target) or _endpoint_host(target) == host
-        )
+        return bool(endpoint) and _normalize_endpoint(endpoint) == _normalize_endpoint(target)
 
     # shared_param:<name> — the parameter is the shared component; if the
     # description names the host, the finding must be there too.

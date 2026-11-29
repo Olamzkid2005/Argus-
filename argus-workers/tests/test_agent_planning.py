@@ -644,6 +644,34 @@ class TestUpdateHypothesesFromResult:
             {**other_host, "parameter": "id"}, param_hyp
         )
 
+    def test_shared_endpoint_requires_the_same_path_not_just_host(self):
+        """Hostname equality alone must not match a different endpoint.
+
+        ``shared_endpoint:https://app.example/api/users`` is about /api/users;
+        a finding on /api/admin shares only the host and is a different root
+        cause.
+        """
+        from agent.react_agent import _finding_supports_hypothesis
+
+        hyp = {
+            "root_cause_key": "shared_endpoint:https://app.example/api/users",
+            "description": "2 findings on the same endpoint",
+        }
+        assert not _finding_supports_hypothesis(
+            {"endpoint": "https://app.example/api/admin", "type": "IDOR"}, hyp
+        )
+        assert not _finding_supports_hypothesis(
+            {"endpoint": "http://app.example/api/users", "type": "IDOR"}, hyp
+        )
+        # Same endpoint despite query string, trailing slash and default port.
+        assert _finding_supports_hypothesis(
+            {"endpoint": "https://APP.example:443/api/users/?id=1", "type": "IDOR"},
+            hyp,
+        )
+        assert not _finding_supports_hypothesis(
+            {"endpoint": "https://app.example/api/users/5", "type": "IDOR"}, hyp
+        )
+
     @patch("database.repositories.hypothesis_repository.HypothesisRepository.update")
     def test_transport_failure_is_inconclusive_not_refuting(
         self, mock_update, agent, engagement_state
