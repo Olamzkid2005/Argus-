@@ -158,9 +158,10 @@ export type PlannerModelResolution =
 function buildWorkerLlmConfig(
   model: Provider.Model,
   apiKey: string | undefined,
+  baseURL?: string,
 ): DirectWorkerLlmConfig | undefined {
   const npm = model.api.npm
-  const url = model.api.url
+  const url = baseURL || model.api.url
   if (!apiKey || !url) return undefined
   if (npm !== "@ai-sdk/openai" && npm !== "@ai-sdk/openai-compatible") return undefined
   return {
@@ -175,7 +176,10 @@ function buildWorkerLlmConfig(
 /** Snapshot of the registry needed by both the resolver and the TUI list. */
 interface RegistrySnapshot {
   readonly configured: string[]
-  readonly available: Record<string, { models: Record<string, unknown> }>
+  readonly available: Record<
+    string,
+    { models: Record<string, unknown>; options?: { apiKey?: unknown; baseURL?: unknown }; key?: unknown }
+  >
   readonly defaultModel: ModelRef | undefined
   /** OpenCode project id — required by `opencode*` gateways. */
   readonly projectID: string | undefined
@@ -290,15 +294,22 @@ function routeFor(snapshot: RegistrySnapshot, ref: ModelRef) {
       .pipe(Effect.option)
     if (modelOption._tag === "None") return undefined
 
-    const info = snapshot.available[ref.providerID] as
-      | { key?: string; options?: { apiKey?: unknown } }
-      | undefined
+    const info = snapshot.available[ref.providerID]
     const apiKey =
       typeof info?.options?.apiKey === "string"
         ? info.options.apiKey
         : typeof info?.key === "string"
           ? info.key
           : undefined
+    // Config-defined `@ai-sdk/openai-compatible` providers (e.g. Argus
+    // custom local models) carry their endpoint in provider options, not in
+    // `model.api.url` — the session layer reads `provider.options.baseURL`
+    // while `LLMNative.model()` reads `model.api.url`. Pass it explicitly so
+    // the planner route reaches the same endpoint the session layer would.
+    const baseURL =
+      typeof info?.options?.baseURL === "string" && info.options.baseURL.length > 0
+        ? info.options.baseURL
+        : undefined
 
     // `messages` is required by the shared adapter's input type but is not
     // read by `model()`; the session layer passes real messages here.
@@ -306,11 +317,12 @@ function routeFor(snapshot: RegistrySnapshot, ref: ModelRef) {
     // there is one definition of how a route is identified.
     return {
       route: LLMNative.model(
-        { model: modelOption.value, apiKey, messages: [] },
+        { model: modelOption.value, apiKey, baseURL, messages: [] },
         routeHeaders(ref.providerID, snapshot.projectID),
       ),
       model: modelOption.value,
       apiKey,
+      baseURL,
     }
   })
 }
@@ -437,8 +449,8 @@ async function resolvePlannerModelUncached(
           }
         }
 
-        const { route, model, apiKey } = resolved
-        const handoff = buildWorkerLlmConfig(model, apiKey)
+        const { route, model, apiKey, baseURL } = resolved
+        const handoff = buildWorkerLlmConfig(model, apiKey, baseURL)
 
         return {
           ok: true as const,
