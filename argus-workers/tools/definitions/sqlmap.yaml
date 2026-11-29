@@ -16,6 +16,7 @@ parameters:
     flag: "--target"
 capabilities:
   - sqli_detection
+  - database_exfiltration
 signal_quality: CONFIRMED
 risk_level: high
 priority: 70

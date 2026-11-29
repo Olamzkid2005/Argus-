@@ -14,7 +14,6 @@ parameters:
 phases:
   - scan
 capabilities:
-  - web_recon
   - vulnerability_scanning
 requires:
   tech_contains:

@@ -32,6 +32,7 @@ CAPABILITY_TO_PHASES: dict[str, list[str]] = {
     "template_scanning": ["scan", "deep_scan"],
     "browser_verification": ["scan", "deep_scan"],
     "sqli_detection": ["scan", "deep_scan"],
+    "xss_detection": ["scan", "deep_scan"],
     "database_exfiltration": ["deep_scan"],
     "http_probe": ["recon"],
     "graphql_assessment": ["scan"],

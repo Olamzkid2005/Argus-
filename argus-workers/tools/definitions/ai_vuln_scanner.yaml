@@ -16,6 +16,7 @@ parameters:
     required: false
     flag: "--extra"
 capabilities:
+  - ai_vulnerability_testing
   - security_analysis
 signal_quality: PROBABLE
 risk_level: low
