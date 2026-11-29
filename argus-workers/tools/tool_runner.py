@@ -421,13 +421,15 @@ class ToolRunner:
         go_bin = os.path.expanduser("~/go/bin")
 
         # Engagement-scoped pass-through: the dispatcher sets these per run
-        # (auth session after login, coverage ledger path, local LLM route).
-        # The locked env otherwise drops them and subprocess shims silently
-        # run unauthenticated, unlogged and unreachable from Ollama.
+        # (coverage ledger path, local LLM route). The locked env otherwise
+        # drops them and subprocess shims silently run unlogged and
+        # unreachable from Ollama.
+        #
+        # Auth is deliberately NOT in this list. Credentials are process state
+        # that belongs to one identity, so they arrive only as a per-invocation
+        # `env_overlay` built from that identity's session — never from the
+        # parent environment, which every tool would share.
         _passthrough = (
-            "ARGUS_AUTH_HEADERS",
-            "ARGUS_AUTH_COOKIES",
-            "ARGUS_AUTH_BEARER",
             "ARGUS_API_AUTH_HEADER",
             "ARGUS_COVERAGE_FILE",
             "ARGUS_COVERAGE_BUDGET",
@@ -594,6 +596,7 @@ class ToolRunner:
         args: list[str],
         timeout: int = 180,
         cache_mode: CacheMode = CacheMode.NORMAL,
+        env_overlay: dict[str, str] | None = None,
     ) -> UnifiedToolResult:
         """
         Execute tool with safety validation
@@ -605,6 +608,9 @@ class ToolRunner:
             cache_mode: Cache execution mode (default: NORMAL).
                         NO_CACHE skips both reads and writes.
                         REFRESH skips reads but still writes results.
+            env_overlay: Extra environment for this child only, e.g. the
+                        resolved identity's ARGUS_AUTH_* values. Never
+                        inherited from the parent environment.
 
         Returns:
             UnifiedToolResult with stdout, stderr, exit_code, status
@@ -693,6 +699,8 @@ class ToolRunner:
         tmp_dir.mkdir(exist_ok=True)
 
         env = self._locked_env(tool)
+        if env_overlay:
+            env.update(env_overlay)
 
         # Detect and redact sensitive arguments (API tokens, passwords) that would
         # otherwise be visible in /proc/<pid>/cmdline. Instead of passing them as

@@ -300,7 +300,12 @@ class TestHypothesisPipeline:
     def test_failed_result_may_decrease_confidence(
         self, mock_update, mock_is_enabled
     ):
-        """When a verification tool fails, confidence should decrease."""
+        """A completed test with an explicit negative result decreases confidence.
+
+        Only CLEAN is evidence. A failed execution (timeout, missing binary,
+        bad arguments) is recorded and leaves confidence untouched, so this
+        case is a tool that ran successfully and stated the negative itself.
+        """
         engine = HypothesisEngine()
         hypotheses = engine.generate(SQLI_FINDINGS, "eng-pipeline-6")
         sql_hyp = next(
@@ -327,11 +332,11 @@ class TestHypothesisPipeline:
             engagement_id="eng-pipeline-6",
         )
 
-        # Failed sqlmap run that executed cleanly but found nothing (a valid
-        # negative test). A timeout here would be inconclusive, not refuting.
+        # sqlmap ran to completion and reported no injection point: a valid
+        # negative. A failed execution would be FAILED/INCONCLUSIVE instead.
         result = AgentResult(
             tool="sqlmap",
-            success=False,
+            success=True,
             error="",
             output="sqlmap completed: parameter id tested, not injectable",
             findings=[],

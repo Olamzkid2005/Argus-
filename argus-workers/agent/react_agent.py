@@ -114,6 +114,49 @@ def _is_explicit_negative(output: str) -> bool:
     return any(m in (output or "").lower() for m in _EXPLICIT_NEGATIVE_MARKERS)
 
 
+#: Output text that means the tool never got to test anything, even when the
+#: process exited 0: missing binary, rejected arguments, a crash dump.
+_EXECUTION_FAILURE_MARKERS = (
+    "not installed",
+    "not found in path",
+    "no such file",
+    "invalid argument",
+    "invalid arguments",
+    "unrecognized arguments",
+    "usage:",
+    "traceback (most recent call last)",
+    "tool_error",
+    "invocation rejected",
+)
+
+
+def classify_experiment(result) -> str:
+    """Authoritative outcome of one tool invocation.
+
+    HIT          — the tool succeeded and produced findings.
+    CLEAN        — the tool ran and stated an explicit negative result.
+    INCONCLUSIVE — the test could not establish an outcome.
+    FAILED       — the tool or the execution failed before testing.
+
+    Only HIT and CLEAN are evidence. A FAILED run (missing binary, invalid
+    arguments, parser crash, rejected invocation) must never be read as "the
+    vulnerability is absent": those are exactly the cases where the test never
+    happened. Structured fields decide; output text is only the last-resort
+    signal for CLEAN, and an execution-failure marker always wins over it.
+    """
+    output = str(getattr(result, "output", "") or "")
+    if not getattr(result, "success", False):
+        return "INCONCLUSIVE" if _failure_is_inconclusive(result) else "FAILED"
+    lowered = output.lower()
+    if any(m in lowered for m in _EXECUTION_FAILURE_MARKERS):
+        return "FAILED"
+    if getattr(result, "findings", None):
+        return "HIT"
+    if _is_explicit_negative(output):
+        return "CLEAN"
+    return "INCONCLUSIVE"
+
+
 def _finding_supports_hypothesis(finding: dict, hypothesis: dict) -> bool:
     """True when a new finding is actually about this hypothesis.
 
@@ -422,23 +465,71 @@ class ReActAgent:
         self._auth_context = ctx
         if self.engagement_id:
             self.auth_sessions.store(self.engagement_id, identity, ctx)
-        # Export the identity-scoped session for subprocess shims: the
-        # worker's locked env passes ARGUS_AUTH_* through, so request_surface
-        # probes run as this authenticated user instead of anonymously.
+        # Register the identity-scoped session for subprocess shims. This
+        # deliberately does NOT write os.environ: the environment is shared by
+        # the whole process, so a second login would overwrite the first
+        # user's exported credentials and an action taken as Alice could run
+        # with Bob's session. Instead each identity keeps its own entry, and
+        # run_tool hands the matching one to the child process only.
         try:
-            import json as _json
-            import os as _os
+            from agent import auth_env as _auth_env
 
             headers: dict[str, str] = {}
-            if getattr(ctx, "cookie_string", ""):
-                headers["Cookie"] = ctx.cookie_string
-            if getattr(ctx, "authorization", ""):
-                headers["Authorization"] = ctx.authorization
-            if headers:
-                _os.environ["ARGUS_AUTH_HEADERS"] = _json.dumps(headers)
+            cookies: dict[str, str] = {}
+            bearer = ""
+            authorization = getattr(ctx, "authorization", "") or ""
+            cookie_string = getattr(ctx, "cookie_string", "") or ""
+            if authorization.lower().startswith("bearer "):
+                bearer = authorization[7:].strip()
+            else:
+                if authorization:
+                    headers["Authorization"] = authorization
+            if cookie_string:
+                headers["Cookie"] = cookie_string
+                for part in cookie_string.split(";"):
+                    name, _, value = part.strip().partition("=")
+                    if name and value:
+                        cookies[name] = value
+            # Cookies may live only on the live requests.Session (e.g. set by
+            # the login POST) rather than in cookie_string.
+            session = getattr(ctx, "session", None)
+            if session is not None:
+                try:
+                    for name, value in session.cookies.items():
+                        cookies.setdefault(name, value)
+                except Exception:
+                    logger.debug("Could not read session cookies", exc_info=True)
+                try:
+                    auth_header = session.headers.get("Authorization", "")
+                    if auth_header and "Authorization" not in headers:
+                        headers["Authorization"] = auth_header
+                        if auth_header.lower().startswith("bearer "):
+                            bearer = bearer or auth_header[7:].strip()
+                except Exception:
+                    logger.debug("Could not read session headers", exc_info=True)
+            _auth_env.register_identity(
+                identity,
+                headers=headers,
+                cookies=cookies,
+                bearer=bearer,
+                csrf_token=getattr(ctx, "csrf_token", "") or "",
+            )
         except Exception:
-            logger.debug("Auth env export failed — shims run unauthenticated",
+            logger.debug("Auth env registration failed — shims run unauthenticated",
                          exc_info=True)
+
+    def current_auth_identity(self, identity: str | None = None) -> str:
+        """The identity whose session this action may use ('' when untagged).
+
+        Mirrors ``auth_context_for`` resolution so the auth environment handed
+        to a subprocess always belongs to the same user the tool is acting as.
+        """
+        return (
+            identity
+            or getattr(self, "_active_identity", "")
+            or self._current_identity
+            or ""
+        )
 
     def auth_context_for(self, identity: str | None = None) -> AuthContext | None:
         """The AuthContext of exactly this identity (Stage 5.2 item 4).
@@ -765,12 +856,26 @@ class ReActAgent:
                     # Inject auth context for tools that support it.
                     # Identity-scoped: the session injected is the one the
                     # current action names, never simply the last login.
-                    auth_context = self.auth_context_for()
+                    scope_identity = self.current_auth_identity(
+                        self._identity_for_action(kwargs)
+                    )
+                    auth_context = self.auth_context_for(scope_identity)
                     if auth_context:
                         from agent.auth_injectors import inject_auth
 
                         args = inject_auth(tn, args, auth_context)
-                    return tool_runner.run(tn, args, timeout=timeout)
+                    # Credentials go to this child only, and only when the
+                    # tool's implementation reads them. Identity is resolved
+                    # per invocation, so two sessions can never cross.
+                    from agent import auth_env as _auth_env
+
+                    overlay = (
+                        _auth_env.env_for(scope_identity)
+                        if auth_context and _auth_env.tool_accepts_auth(tn)
+                        else {}
+                    )
+                    return tool_runner.run(tn, args, timeout=timeout,
+                                           env_overlay=overlay)
 
                 run_tool.__name__ = tn
                 return run_tool
@@ -1770,57 +1875,55 @@ Based on these findings, what capabilities should the next phase use?
                     }
                     if updates["confidence"] >= 0.85:
                         updates["status"] = "CONFIRMED"
-                elif result.success is False:
-                    if _failure_is_inconclusive(result):
-                        # The test never ran cleanly (timeout, refused
-                        # connection, DNS failure, scope block): no evidence
-                        # either way. Record the attempt as INCONCLUSIVE so the
-                        # next experiment retries it instead of assuming it ran.
-                        updates = {
-                            "experiments": prior_experiments + [{
-                                "tool": tool_name, "outcome": "INCONCLUSIVE",
-                            }],
-                        }
-                        try:
-                            from database.repositories.hypothesis_repository import (
-                                HypothesisRepository,
-                            )
-
-                            HypothesisRepository().update(hyp_id, updates)
-                        except Exception as e:
-                            raise HypothesisPersistenceError(
-                                f"Postgres update failed for {hyp_id}",
-                            ) from e
-                        self.engagement_state.update_hypothesis(hyp_id, updates)
-                        logger.debug(
-                            "Hypothesis %s: inconclusive %s result (%s) — confidence unchanged",
-                            hyp_id,
-                            tool_name,
-                            (getattr(result, "error", "") or "")[:120],
-                        )
-                        continue
+                elif not result.success:
+                    # No decay here, ever. A failed execution — timeout, missing
+                    # binary, bad arguments, crash, rejected invocation — is not
+                    # a negative result. It is recorded (FAILED / INCONCLUSIVE)
+                    # so the next experiment retries it, and confidence is left
+                    # exactly where it was.
+                    outcome = classify_experiment(result)
                     updates = {
-                        "confidence": max(
-                            0.0, h.get("confidence", 0.5) - 0.1
-                        ),
-                        "refuting_finding_ids": h.get(
-                            "refuting_finding_ids", []
-                        ) + [tool_name],
                         "experiments": prior_experiments + [{
-                            "tool": tool_name, "outcome": "FAILED",
+                            "tool": tool_name, "outcome": outcome,
                         }],
                     }
-                    if updates["confidence"] <= 0.2:
-                        updates["status"] = "REJECTED"
+                    try:
+                        from database.repositories.hypothesis_repository import (
+                            HypothesisRepository,
+                        )
+
+                        HypothesisRepository().update(hyp_id, updates)
+                    except Exception as e:
+                        raise HypothesisPersistenceError(
+                            f"Postgres update failed for {hyp_id}",
+                        ) from e
+                    self.engagement_state.update_hypothesis(hyp_id, updates)
+                    logger.debug(
+                        "Hypothesis %s: %s %s result (%s) — confidence unchanged",
+                        hyp_id,
+                        outcome.lower(),
+                        tool_name,
+                        (getattr(result, "error", "") or "")[:120],
+                    )
+                    continue
                 else:
                     # Tool succeeded but no findings: ONLY a structured,
                     # explicit negative counts as refuting evidence. A bare
                     # "no ..." sentence or empty output may mean the test
                     # never ran (parser miss, crash mid-run) — treating that
                     # as CLEAN would falsify real hypotheses on noise.
-                    output = str(getattr(result, "output", "") or "")
-                    clean_run = _is_explicit_negative(output)
-                    if not clean_run:
+                    outcome = classify_experiment(result)
+                    if outcome != "CLEAN":
+                        # FAILED (e.g. "tool not installed" on a nominally
+                        # successful process), INCONCLUSIVE or an unrelated
+                        # HIT: record the attempt, change no belief.
+                        if outcome in ("FAILED", "INCONCLUSIVE"):
+                            self.engagement_state.update_hypothesis(
+                                hyp_id,
+                                {"experiments": prior_experiments + [{
+                                    "tool": tool_name, "outcome": outcome,
+                                }]},
+                            )
                         continue
                     clean_tools = {e["tool"] for e in prior_experiments
                                    if e.get("outcome") == "CLEAN"} | {tool_name}
