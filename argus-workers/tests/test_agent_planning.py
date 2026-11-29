@@ -541,7 +541,7 @@ class TestUpdateHypothesesFromResult:
             tool="sqlmap",
             success=True,
             output="sqlmap found: parameter id injectable",
-            findings=[{"id": "f-finding-001"}],
+            findings=[{"id": "f-finding-001", "endpoint": "/api/search"}],
         )
 
         agent._update_hypotheses_from_result("sqlmap", result)
@@ -569,7 +569,7 @@ class TestUpdateHypothesesFromResult:
             tool="sqlmap",
             success=True,
             output="no obvious SQLi detected",
-            findings=[{"id": "f-finding-002"}],
+            findings=[{"id": "f-finding-002", "endpoint": "/api/search"}],
         )
 
         agent._update_hypotheses_from_result("sqlmap", result)
@@ -577,6 +577,32 @@ class TestUpdateHypothesesFromResult:
         updated = engagement_state.hypotheses[0]
         assert updated["confidence"] == pytest.approx(0.8)  # 0.7 + 0.1
         assert updated["status"] == "UNVERIFIED"  # 0.8 < 0.85
+
+    @patch("database.repositories.hypothesis_repository.HypothesisRepository.update")
+    def test_unrelated_findings_do_not_boost_hypothesis(
+        self, mock_update, agent, engagement_state
+    ):
+        """Findings about a different endpoint/parameter must not raise
+        confidence: a HIT elsewhere is not evidence for this hypothesis."""
+        agent.engagement_state = engagement_state
+
+        result = AgentResult(
+            tool="nuclei",
+            success=True,
+            output="nuclei found: CVE-2024-1234",
+            findings=[{"id": "f-other-001", "endpoint": "/unrelated",
+                        "type": "CVE", "parameter": "other"}],
+        )
+        # nuclei must be suggested for the update path to evaluate it
+        engagement_state.hypotheses[0]["suggested_tools"] = ["nuclei"]
+
+        agent._update_hypotheses_from_result("nuclei", result)
+
+        mock_update.assert_not_called()
+        updated = engagement_state.hypotheses[0]
+        assert updated["confidence"] == pytest.approx(0.9)
+        assert updated["status"] == "UNVERIFIED"
+        assert updated["supporting_finding_ids"] == []
 
     @patch("database.repositories.hypothesis_repository.HypothesisRepository.update")
     def test_transport_failure_is_inconclusive_not_refuting(

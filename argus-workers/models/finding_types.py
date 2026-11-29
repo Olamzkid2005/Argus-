@@ -17,14 +17,23 @@ TYPE_TO_FAMILY: dict[str, str] = {
     "TIME_BASED_SQL_INJECTION": "SQLI",
     "ERROR_SQLI": "SQLI",
     "DATA_EXFILTRATION": "SQLI",
+    # SQL Injection (polyglot shim differentials + exploit sampler tiers)
+    "SQL_INJECTION_ERROR": "SQLI",
+    "SQL_INJECTION_BOOLEAN_BLIND": "SQLI",
+    "SQL_INJECTION_TIME_BLIND": "SQLI",
+    "SQLI_CONFIRMED_REPLAY": "SQLI",
+    "SQLI_IMPACT_DEMONSTRATED": "SQLI",
     # Cross-Site Scripting
     "REFLECTED_XSS": "XSS",
+    "XSS_REFLECTED": "XSS",
+    "XSS_REFLECTION_ONLY": "XSS",
     "STORED_XSS": "XSS",
     "DOM_XSS": "XSS",
     "BLIND_XSS": "XSS",
     "CROSS_SITE_SCRIPTING": "XSS",
     # Remote Code Execution
     "COMMAND_INJECTION": "RCE",
+    "CMDI_REFLECTION_ONLY": "RCE",
     "SSTI": "RCE",
     # Local File Inclusion
     "PATH_TRAVERSAL": "LFI",
@@ -49,7 +58,7 @@ TYPE_TO_FAMILY: dict[str, str] = {
 # The first tool is the primary verifier; additional tools are fallbacks.
 VERIFICATION_TOOL_MAP: dict[str, list[str]] = {
     "SQLI": ["sqlmap", "verification_agent"],
-    "XSS": ["finding_verifier", "verification_agent"],
+    "XSS": ["playwright-xss", "finding_verifier", "verification_agent"],
     "SSRF": ["finding_verifier", "verification_agent"],
     "RCE": ["finding_verifier", "verification_agent"],
     "OPEN_REDIRECT": ["finding_verifier", "verification_agent"],

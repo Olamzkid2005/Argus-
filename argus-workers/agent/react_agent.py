@@ -89,6 +89,63 @@ def _failure_is_inconclusive(result) -> bool:
     return any(m in text for m in _INCONCLUSIVE_ERROR_MARKERS)
 
 
+# Markers of a STRUCTURED, explicit negative: the tool ran its tests and
+# states the outcome. Anything else (empty output, a stray "no ..."
+# sentence, a crash dump) is NEUTRAL — it must not falsify a hypothesis.
+# Our shims print "Clean negative." / "does not seem to be injectable"
+# only after executing their differentials; other scanners use the rest.
+_EXPLICIT_NEGATIVE_MARKERS = (
+    "clean negative",
+    "does not seem to be injectable",
+    "does not appear to be injectable",
+    "no injection point",
+    "not injectable",
+    "not vulnerable",
+    "no vulnerabilit",
+    "no vulnerability",
+    "0 injection point",
+    "no findings",
+    "nothing found",
+)
+
+
+def _is_explicit_negative(output: str) -> bool:
+    """True only when the tool states an explicit negative result."""
+    return any(m in (output or "").lower() for m in _EXPLICIT_NEGATIVE_MARKERS)
+
+
+def _finding_supports_hypothesis(finding: dict, hypothesis: dict) -> bool:
+    """True when a new finding is actually about this hypothesis.
+
+    A HIT must not boost an unrelated hypothesis just because both exist:
+    require endpoint, parameter, finding-id, or type-family overlap with
+    what the hypothesis describes.
+    """
+    if not isinstance(finding, dict) or not isinstance(hypothesis, dict):
+        return False
+    if finding.get("id") in (hypothesis.get("finding_ids") or []):
+        return True
+    desc = str(hypothesis.get("description") or "").lower()
+    endpoint = str(finding.get("endpoint") or finding.get("url") or "").lower()
+    if endpoint and endpoint in desc:
+        return True
+    param = str(finding.get("parameter") or finding.get("param") or "").lower()
+    if param and param in desc:
+        return True
+    root = str(hypothesis.get("root_cause_key") or "").lower()
+    family = str(finding.get("type") or finding.get("family") or "").upper()
+    if family:
+        try:
+            from models.finding_types import normalize_finding_type  # type: ignore
+
+            family = normalize_finding_type(family)
+        except Exception:
+            pass
+        if root and (family.lower() in root or root in family.lower()):
+            return True
+    return False
+
+
 class _DoneSentinel:
     """Sentinel value returned when LLM signals __done__."""
 
@@ -365,6 +422,23 @@ class ReActAgent:
         self._auth_context = ctx
         if self.engagement_id:
             self.auth_sessions.store(self.engagement_id, identity, ctx)
+        # Export the identity-scoped session for subprocess shims: the
+        # worker's locked env passes ARGUS_AUTH_* through, so request_surface
+        # probes run as this authenticated user instead of anonymously.
+        try:
+            import json as _json
+            import os as _os
+
+            headers: dict[str, str] = {}
+            if getattr(ctx, "cookie_string", ""):
+                headers["Cookie"] = ctx.cookie_string
+            if getattr(ctx, "authorization", ""):
+                headers["Authorization"] = ctx.authorization
+            if headers:
+                _os.environ["ARGUS_AUTH_HEADERS"] = _json.dumps(headers)
+        except Exception:
+            logger.debug("Auth env export failed — shims run unauthenticated",
+                         exc_info=True)
 
     def auth_context_for(self, identity: str | None = None) -> AuthContext | None:
         """The AuthContext of exactly this identity (Stage 5.2 item 4).
@@ -1667,6 +1741,21 @@ Based on these findings, what capabilities should the next phase use?
                 prior_experiments = [e for e in (h.get("experiments") or [])
                                      if isinstance(e, dict)][-20:]
                 if result.success and getattr(result, "findings", None):
+                    # Relevance gate: only findings actually about THIS
+                    # hypothesis boost it. An unrelated HIT elsewhere is not
+                    # evidence for this belief.
+                    relevant = [
+                        f for f in (getattr(result, "findings", []) or [])
+                        if isinstance(f, dict) and f.get("id")
+                        and _finding_supports_hypothesis(f, h)
+                    ]
+                    if not relevant:
+                        logger.debug(
+                            "Hypothesis %s: %d finding(s) from %s are unrelated — no boost",
+                            hyp_id, len(getattr(result, "findings", []) or []),
+                            tool_name,
+                        )
+                        continue
                     updates = {
                         "confidence": min(
                             1.0, h.get("confidence", 0.5) + 0.1
@@ -1674,11 +1763,7 @@ Based on these findings, what capabilities should the next phase use?
                         "supporting_finding_ids": h.get(
                             "supporting_finding_ids", []
                         )
-                        + [
-                            f.get("id")
-                            for f in (getattr(result, "findings", []) or [])
-                            if isinstance(f, dict) and f.get("id")
-                        ],
+                        + [f.get("id") for f in relevant],
                         "experiments": prior_experiments + [{
                             "tool": tool_name, "outcome": "HIT",
                         }],
@@ -1728,15 +1813,13 @@ Based on these findings, what capabilities should the next phase use?
                     if updates["confidence"] <= 0.2:
                         updates["status"] = "REJECTED"
                 else:
-                    # Tool succeeded but no findings: if the tool ran cleanly
-                    # and explicitly reports a negative, that is refuting
-                    # evidence for this hypothesis — a falsification, not a
-                    # neutral non-event. When every suggested tool has come
-                    # back clean, the hypothesis is REJECTED (falsified).
+                    # Tool succeeded but no findings: ONLY a structured,
+                    # explicit negative counts as refuting evidence. A bare
+                    # "no ..." sentence or empty output may mean the test
+                    # never ran (parser miss, crash mid-run) — treating that
+                    # as CLEAN would falsify real hypotheses on noise.
                     output = str(getattr(result, "output", "") or "")
-                    clean_run = ("clean" in output.lower()
-                                 or "no " in output.lower()[:400]
-                                 or not output.strip())
+                    clean_run = _is_explicit_negative(output)
                     if not clean_run:
                         continue
                     clean_tools = {e["tool"] for e in prior_experiments
