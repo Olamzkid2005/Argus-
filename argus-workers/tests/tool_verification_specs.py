@@ -334,6 +334,10 @@ class ToolSpec:
     sample_output: str | None = None
     structured_sample: bool = False
     notes: str = ""
+    #: Live-run cap for this tool. SAST delegates run several semgrep scans
+    #: (canary packs plus target, ~27s each on CPU) inside one invocation, so
+    #: they get 240s; everything else must answer inside the default 90s.
+    live_timeout: float = 90
 
     @property
     def live(self) -> bool:
@@ -364,6 +368,7 @@ class _Live:
     json_keys: tuple[str, ...] = ()
     returncodes: tuple[int, ...] = (0,)
     notes: str = ""
+    live_timeout: float = 90
 
 
 def _web(path: str = "/", **kwargs: Any) -> _Live:
@@ -443,12 +448,12 @@ _LIVE: dict[str, _Live] = {
     ),
     # SAST/SCA shims delegate to installed engines where present and emit an
     # explicit coverage-gap finding (attributed to the tool) where they are not.
-    "bandit": _file(),
-    "brakeman": _file(),
-    "eslint": _file(),
-    "gosec": _file(),
-    "phpcs": _file(),
-    "spotbugs": _file(),
+    "bandit": _file(live_timeout=240),
+    "brakeman": _file(live_timeout=240),
+    "eslint": _file(live_timeout=240),
+    "gosec": _file(live_timeout=240),
+    "phpcs": _file(live_timeout=240),
+    "spotbugs": _file(live_timeout=240),
     "pip-audit": _file(),
 }
 
@@ -603,6 +608,7 @@ def build_specs() -> dict[str, ToolSpec]:
             sample_output=sample[0] if sample else None,
             structured_sample=bool(sample) and parser_for(name) is None,
             notes=live.notes or _NO_OFFLINE.get(name, ""),
+            live_timeout=live.live_timeout,
         )
     return specs
 
@@ -638,7 +644,7 @@ def _run_live(spec: ToolSpec) -> tuple[int, str] | None:
         *_target_argv(tool),
         spec.target(),
         *spec.extra_args,
-        timeout=90,
+        timeout=spec.live_timeout,
     )
     if result is None:
         return None

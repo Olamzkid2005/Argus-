@@ -86,11 +86,16 @@ _OLLAMA_MODEL = os.environ.get(
     "ARGUS_LOCAL_MODEL", os.environ.get("OLLAMA_MODEL", "qwen3-8b-nothink")
 )
 
-#: How long to wait for the local model. A probe must not spend a minute on a
-#: model that is loading, not pulled, or not running: the built-in payloads are
+#: How long to wait for the local model. A probe must not spend minutes on a
+#: model that is not pulled or not running: the built-in payloads are
 #: a complete detector on their own, so a slow model is a latency problem, never
 #: a reason for the scan to stall (or to blow a caller's per-tool timeout).
-_LLM_TIMEOUT = float(os.environ.get("ARGUS_LOCAL_LLM_TIMEOUT", "20"))
+#:
+#: Measured on CPU (8B Q4_K_M, cold load ~17s, ~400 tokens ~60s+ warm): the old
+#: 20s default meant the live model could never answer and every run silently
+#: used built-ins. 60s covers a warm generation with margin; override with
+#: ARGUS_LOCAL_LLM_TIMEOUT where the hardware differs.
+_LLM_TIMEOUT = float(os.environ.get("ARGUS_LOCAL_LLM_TIMEOUT", "60"))
 
 
 def _llm_payloads(stack_hint: str, count: int = 12) -> list[tuple[str, str]]:

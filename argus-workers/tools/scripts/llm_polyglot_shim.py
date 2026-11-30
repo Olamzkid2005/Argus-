@@ -36,13 +36,18 @@ _OLLAMA_MODEL = os.environ.get(
 #: Bound on the local-model wait, shared with sqli_polyglot. One vector per
 #: call: the built-in payload set is the fallback, so waiting on a slow or
 #: absent model only delays an answer the probe can reach on its own.
-_LLM_TIMEOUT = float(os.environ.get("ARGUS_LOCAL_LLM_TIMEOUT", "20"))
+#:
+#: Measured on CPU (8B Q4_K_M, cold load ~17s, ~350 tokens ~40s warm): a 20s
+#: default meant the live model could never answer in time and every run
+#: silently became a built-in-payload run. 60s covers a warm generation with
+#: margin; a cold model may still fall back, honestly, via the stderr line.
+_LLM_TIMEOUT = float(os.environ.get("ARGUS_LOCAL_LLM_TIMEOUT", "60"))
 
 #: Total time the tool may spend waiting on the local model across all vectors.
-#: Four vectors times a 20s read timeout is 80s of pure waiting: the probe has a
+#: Four vectors times a 60s read timeout is 240s of pure waiting: the probe has a
 #: complete built-in payload set for every vector, so once this budget is spent
 #: the remaining vectors go straight to those payloads instead of stalling.
-_LLM_BUDGET = float(os.environ.get("ARGUS_LOCAL_LLM_BUDGET", "25"))
+_LLM_BUDGET = float(os.environ.get("ARGUS_LOCAL_LLM_BUDGET", "120"))
 _llm_spent = 0.0
 
 _FALLBACK: dict[str, list[tuple[str, str]]] = {
