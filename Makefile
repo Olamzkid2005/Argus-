@@ -20,7 +20,16 @@ dev-flower: ## Start Flower (Celery monitoring)
 
 # ── Testing ──
 
-test: test-v5 test-backend ## Run all tests (V5 TUI tests + Python backend tests)
+test: test-v5 test-backend test-tool-verification ## Run all tests (V5 TUI tests + Python backend tests + tool verification)
+
+VERIFICATION_TESTS := tests/test_generated_tool_verification.py \
+	tests/test_login_tool_verification.py \
+	tests/test_register_tool_verification.py \
+	tests/test_tool_verification_generic.py \
+	tests/test_all_tool_verification.py
+
+test-tool-verification: ## Run Generated Tool Verification Suite (proves generated tools perform their security operations)
+	cd argus-workers && test -f venv/bin/activate || { echo "venv not found - run 'make install-backend' first"; exit 1; } && . venv/bin/activate && python -m pytest $(VERIFICATION_TESTS) -v --timeout=180
 
 test-backend: ## Run backend tests (exclude pre-existing collection-error tests)
 	cd argus-workers && test -f venv/bin/activate || { echo "venv not found — run 'make install-backend' first"; exit 1; } && . venv/bin/activate && pytest tests/ -q --tb=short --ignore=tests/test_fixture_comprehensive.py  # markers added but fixture file may have additional issues
