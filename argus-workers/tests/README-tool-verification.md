@@ -152,6 +152,24 @@ explicit reason because their engine cannot be installed in this environment
 browsers) — their end-to-end proof still passes. Add a `target_literal` entry
 for a tool as soon as it can run offline.
 
+### Why four tools are in both lists
+
+`sqlmap`, `wpscan`, `bandit` and `pip-audit` have *both* a live target and a
+documented sample — 25 live specs + 33 sample specs overlap on these 4, which
+is how "44 live / 29 skip" reconciles to 73 (44 = 25 live + 17 agent +
+`login` and `register`, whose bespoke verifiers also run live).
+
+The two halves prove opposite directions, and that is the point. The live run
+proves the real binary executes against a controlled target: `sqlmap` against
+the non-DB-backed fixture must emit its explicit clean negative (never a
+fabricated hit), `wpscan` must return `WPSCAN_NEGATIVE`, and `bandit` /
+`pip-audit` must run their detection path over a real repository file. The
+sample then proves the positive direction the fixture cannot produce:
+documented output for a real hit (`SQL_INJECTION`, `WP_DB_BACKUP`,
+`BANDIT_B608`, `DEPENDENCY_VULNERABILITY`) must parse into exactly that
+finding type. A tool with only the live half could never prove its hits
+parse; a tool with only the sample half could never prove it runs.
+
 **`CapabilityVerifier`** (Protocol) — Tool-specific verification logic:
 ```python
 class LoginCapabilityVerifier(CapabilityVerifier):
@@ -253,13 +271,52 @@ Every definition must have a spec, enforced by
    bespoke `CapabilityVerifier` next to their tests and are wired through
    `build_verifier`.
 
+## Keeping this suite honest
+
+This suite's value is directional: **a red run must mean a tool is broken,
+never that the suite is strict.** The precedent is already in the git history
+— making the suite green once meant fixing a dnsx false positive, arjun
+reporting its own JSON keys as discovered parameters, polyglot shims printing
+unproven "injection point" blocks, and unbounded local-model waits. In every
+case the tool changed and the assertion did not.
+
+Rules for keeping it that way:
+
+1. **Fix the tool, never the probe.** A red level means the shim, parser,
+   fixture or spec is wrong until proven otherwise. Editing framework
+   pass/fail logic (or an `expected_finding_type`) to accept whatever the
+   tool happens to emit converts this suite from verification into
+   decoration: green output that proves nothing.
+2. **Skips stay environmental.** A skip means "could not run here" (engine
+   not installed, binary name collision, documented non-zero `--help`) with
+   the reason recorded — never "does not work". A tool that is broken on
+   this machine is a fail, not a skip.
+3. **Allowlists need citations.** Entries in `_HELP_EXITS_NON_ZERO` (and any
+   future equivalent) must cite the upstream behavior they encode. A listing
+   without a citation is a guess and should be rejected in review.
+4. **Parsers drop the unproven.** New parsers follow the `llm_polyglot`
+   precedent: a reflection without executable context is an observation, not a
+   finding. When in doubt, the narrower attribution wins.
+
+For reviewers: any diff that touches pass/fail logic in
+`test_generated_tool_verification.py`, weakens an `expected_finding_type`, or
+moves a tool from `_LIVE` to `_SAMPLES` must answer one question — *did the
+tool get better, or did the test get easier?* If the answer is the test, the
+run may be green but the suite is worth less than before.
+
 ## CI Integration
 
-The verification suite is part of the test suite:
+The verification suite (~7 min, spawns local fixture apps) is intentionally
+*not* part of the fast inner loop:
 
 ```bash
-make test  # Runs V5 tests + backend tests + tool verification
+make test                    # Fast: V5 TUI tests + backend unit tests
+make test-tool-verification  # Full suite: run after touching tools, shims, parsers or specs
 ```
+
+CI still gates on everything: `make ci-backend` runs the whole tree, and the
+weekly `python-full-suite` workflow (`pytest tests/`) includes all five
+verification files.
 
 ## References
 

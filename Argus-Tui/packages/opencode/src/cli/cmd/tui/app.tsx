@@ -224,6 +224,12 @@ export function tui(input: TuiInput): TuiHandle {
     unguard,
     cleanup: async () => {
       unregisterKeymap()
+      // Argus sessions keep a CPU-bound local model resident in Ollama; unload
+      // it here so every exit path (`/exit`, `/quit`, signal) returns the
+      // machine to idle. Best-effort, Argus-gated, never throws.
+      await import("@/argus/ollama")
+        .then((m) => m.unloadLocalModelOnExit())
+        .catch(() => {})
       await TuiPluginRuntime.dispose()
       TuiAudio.dispose()
     },

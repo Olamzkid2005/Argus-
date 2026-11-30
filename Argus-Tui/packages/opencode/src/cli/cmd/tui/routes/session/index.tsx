@@ -81,6 +81,7 @@ import { DialogExportOptions } from "../../ui/dialog-export-options"
 import * as Model from "../../util/model"
 import { formatTranscript } from "../../util/transcript"
 import { UI } from "@/cli/ui.ts"
+import { logo as argusLogo } from "@/argus/logo"
 import { useTuiConfig } from "../../context/tui-config"
 import { nextThinkingMode, reasoningSummary, useThinkingMode, type ThinkingMode } from "../../context/thinking"
 import { getScrollAcceleration } from "../../util/scroll"
@@ -347,16 +348,20 @@ export function Session() {
     const title = Locale.truncate(session()?.title ?? "", 50)
     const pad = (text: string) => text.padEnd(10, " ")
     const weak = (text: string) => UI.Style.TEXT_DIM + pad(text) + UI.Style.TEXT_NORMAL
-    const logo = UI.logo("  ").split(/\r?\n/)
+    // The exit message becomes immutable terminal scrollback, so it must carry
+    // the same brand as the session that produced it. Without this, exiting an
+    // Argus session leaves an opencode banner and an `opencode -s` resume hint.
+    const isArgus = process.env.ARGUS_MODE === "1"
+    const banner = isArgus
+      ? argusLogo.left.map((line, i) => `  ${line} ${argusLogo.right[i] ?? ""}`.trimEnd())
+      : UI.logo("  ").split(/\r?\n/).slice(0, 4)
+    const resume = isArgus ? `argus resume ${session()?.id}` : `opencode -s ${session()?.id}`
     return exit.message.set(
       [
-        `${logo[0] ?? ""}`,
-        `${logo[1] ?? ""}`,
-        `${logo[2] ?? ""}`,
-        `${logo[3] ?? ""}`,
+        ...banner,
         ``,
-        `  ${weak("Session")}${UI.Style.TEXT_NORMAL_BOLD}${title}${UI.Style.TEXT_NORMAL}`,
-        `  ${weak("Continue")}${UI.Style.TEXT_NORMAL_BOLD}opencode -s ${session()?.id}${UI.Style.TEXT_NORMAL}`,
+        `  ${weak(isArgus ? "Engagement" : "Session")}${UI.Style.TEXT_NORMAL_BOLD}${title}${UI.Style.TEXT_NORMAL}`,
+        `  ${weak("Continue")}${UI.Style.TEXT_NORMAL_BOLD}${resume}${UI.Style.TEXT_NORMAL}`,
         ``,
       ].join("\n"),
     )

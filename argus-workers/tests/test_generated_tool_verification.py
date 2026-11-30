@@ -389,6 +389,13 @@ class CapabilityVerifier(Protocol):
 #: tools return 0, many scanners return 1), not a statement about whether the
 #: binary runs. These tools are listed explicitly instead of trusting a fuzzy
 #: "looks like help text" heuristic: everything not listed must still exit 0.
+#:
+#: To add a tool here, cite the upstream behavior in the value string (man
+#: page, --help text, or project docs showing the non-zero exit is
+#: intentional). The probe still requires non-empty output and no traceback,
+#: so a listing proves the binary runs — it never excuses a crash. Prefer
+#: this list over touching the probe: the day this becomes a fuzzy heuristic,
+#: the execution level stops proving anything.
 _HELP_EXITS_NON_ZERO: dict[str, str] = {
     "masscan": "masscan prints its usage for --help and exits 1",
 }
@@ -638,7 +645,13 @@ class GenericVerificationSteps:
                 "execution_test",
                 VerificationLevel.EXECUTION,
                 f"entrypoint exited {proc.returncode}"
-                + (" with a traceback" if traceback_seen else ""),
+                + (" with a traceback" if traceback_seen else "")
+                + (
+                    "; if this is the tool's documented --help behavior, cite "
+                    "it in _HELP_EXITS_NON_ZERO instead of loosening this probe"
+                    if output.strip() and not traceback_seen
+                    else ""
+                ),
                 returncode=proc.returncode,
                 output_head=output[:800],
             )

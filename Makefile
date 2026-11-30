@@ -20,7 +20,12 @@ dev-flower: ## Start Flower (Celery monitoring)
 
 # ── Testing ──
 
-test: test-v5 test-backend test-tool-verification ## Run all tests (V5 TUI tests + Python backend tests + tool verification)
+# `make test` is the fast inner loop (V5 + backend unit tests). The Generated
+# Tool Verification Suite (~7 min, spawns fixture apps) is NOT part of it: run
+# it explicitly with `make test-tool-verification` after touching tool
+# definitions, shims, parsers or specs. CI still gates on everything
+# (`ci-backend`, plus the weekly `python-full-suite` workflow).
+test: test-v5 test-backend ## Run fast tests (V5 TUI tests + Python backend unit tests)
 
 VERIFICATION_TESTS := tests/test_generated_tool_verification.py \
 	tests/test_login_tool_verification.py \
@@ -31,8 +36,8 @@ VERIFICATION_TESTS := tests/test_generated_tool_verification.py \
 test-tool-verification: ## Run Generated Tool Verification Suite (proves generated tools perform their security operations)
 	cd argus-workers && test -f venv/bin/activate || { echo "venv not found - run 'make install-backend' first"; exit 1; } && . venv/bin/activate && python -m pytest $(VERIFICATION_TESTS) -v --timeout=180
 
-test-backend: ## Run backend tests (exclude pre-existing collection-error tests)
-	cd argus-workers && test -f venv/bin/activate || { echo "venv not found — run 'make install-backend' first"; exit 1; } && . venv/bin/activate && pytest tests/ -q --tb=short --ignore=tests/test_fixture_comprehensive.py  # markers added but fixture file may have additional issues
+test-backend: ## Run backend unit tests (excludes the heavyweight tool-verification suite + pre-existing collection-error tests)
+	cd argus-workers && test -f venv/bin/activate || { echo "venv not found — run 'make install-backend' first"; exit 1; } && . venv/bin/activate && pytest tests/ -q --tb=short --ignore=tests/test_fixture_comprehensive.py $(patsubst %,--ignore=%,$(VERIFICATION_TESTS))  # markers added but fixture file may have additional issues
 
 ci-backend: ## Full CI validation: lint + test (read-only, no modifications)
 	cd argus-workers && test -f venv/bin/activate || { echo "venv not found — run 'make install-backend' first"; exit 1; } && . venv/bin/activate && set -e && echo "=== LINT ===" && ruff check . && echo "=== TEST ===" && pytest tests/ -q --tb=short --ignore=tests/test_fixture_comprehensive.py && echo "=== ALL PASSED ==="
