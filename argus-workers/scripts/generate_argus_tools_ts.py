@@ -72,7 +72,7 @@ def _schema_expr(param) -> str:
 def _findings_codes(tool) -> list[int]:
     """Canonical findings-exit codes from registry metadata (tool_definitions)."""
     codes = getattr(tool, "findings_exit_codes", ()) or ()
-    return sorted(set(int(c) for c in codes))
+    return sorted({int(c) for c in codes})
 
 
 def _is_launcher(tool) -> bool:

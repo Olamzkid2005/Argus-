@@ -18,6 +18,7 @@ import logging
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -119,6 +120,23 @@ def _stop_all() -> None:
 atexit.register(_stop_all)
 
 
+def _drain(stream) -> None:
+    """Consume a fixture's output forever so it can never block on a full pipe.
+
+    The Flask dev server logs one line per request to stderr. With
+    ``subprocess.PIPE`` and nobody reading, the ~64 KiB OS buffer fills after a
+    few hundred requests and the fixture blocks inside ``write()`` — every later
+    request then hangs until the client's socket timeout, which is exactly how
+    tools late in the session started failing with 90s timeouts against a
+    fixture that had been healthy for the first 90% of the run.
+    """
+    try:
+        for _ in stream:
+            pass
+    except Exception:
+        pass
+
+
 def fixture_url(name: str) -> str:
     """Start (once per session) and return a fixture app's base URL."""
     if name in _FIXTURES:
@@ -150,6 +168,12 @@ def fixture_url(name: str) -> str:
             url = f"http://{match.group(1).rstrip('/')}"
         else:
             time.sleep(0.05)
+
+    if url:
+        # Start draining now: the URL is known, so nothing else needs the text.
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                threading.Thread(target=_drain, args=(stream,), daemon=True).start()
 
     if not url or not _health_ok(url):
         raise RuntimeError(f"Fixture '{name}' did not become healthy")

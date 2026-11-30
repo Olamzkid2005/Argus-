@@ -70,16 +70,45 @@ def run_arjun(binary: str, target: str, budget: int) -> dict[str, list[str]]:
 
     results: dict[str, list[str]] = {}
     if isinstance(data, dict):
-        for url, params in data.items():
-            if isinstance(params, dict):
-                names = list(params.keys())
-            elif isinstance(params, list):
-                names = [p if isinstance(p, str) else str(p.get("name", p)) for p in params]
-            else:
-                continue
+        for url, entry in data.items():
+            names = _parameter_names(entry)
+            # arjun reports the parameters the URL already carries (it echoes
+            # `?id=1` back as a discovered "id"). Re-reporting them is not
+            # parameter *discovery*: only parameters the URL did not already
+            # name are new information.
+            if names:
+                existing = {
+                    key for key, _ in urllib.parse.parse_qsl(
+                        urllib.parse.urlsplit(url).query, keep_blank_values=True
+                    )
+                }
+                names = [name for name in names if name not in existing]
             if names:
                 results[url] = names
     return results
+
+
+def _parameter_names(entry: object) -> list[str]:
+    """Parameter names from one arjun result entry.
+
+    arjun's JSON is ``{url: {"headers": {...}, "method": "GET", "params": [...]}}``.
+    Reading the entry's *keys* as parameter names — the previous behaviour —
+    reported "headers", "method" and "params" as discovered parameters on every
+    target, a fabricated finding that also turned every clean negative into a
+    hit.
+    """
+    if isinstance(entry, list):
+        return [p if isinstance(p, str) else str(p.get("name", p)) for p in entry]
+    if not isinstance(entry, dict):
+        return []
+    declared = entry.get("params")
+    if isinstance(declared, list):
+        return [p if isinstance(p, str) else str(p.get("name", p)) for p in declared]
+    if isinstance(declared, dict):
+        return [str(name) for name in declared]
+    # Older arjun builds wrote {url: {"paramName": {...}}} with no "params" key.
+    metadata = {"headers", "method", "status", "url", "params", "data"}
+    return [str(name) for name in entry if name not in metadata]
 
 
 def native_probe(target: str, baseline: tuple[int, int]) -> list[str]:
@@ -155,7 +184,7 @@ def main() -> int:
         "confidence": "medium",
         "description": (
             f"{mode} tested the parameter wordlist against {target} and found no "
-            "accepted parameter. Clean negative."
+            "hidden parameter beyond those already present in the URL. Clean negative."
         ),
         "endpoint": target,
         "tool": "arjun",

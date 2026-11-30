@@ -33,6 +33,18 @@ _OLLAMA_MODEL = os.environ.get(
     "ARGUS_LOCAL_MODEL", os.environ.get("OLLAMA_MODEL", "qwen3-8b-nothink")
 )
 
+#: Bound on the local-model wait, shared with sqli_polyglot. One vector per
+#: call: the built-in payload set is the fallback, so waiting on a slow or
+#: absent model only delays an answer the probe can reach on its own.
+_LLM_TIMEOUT = float(os.environ.get("ARGUS_LOCAL_LLM_TIMEOUT", "20"))
+
+#: Total time the tool may spend waiting on the local model across all vectors.
+#: Four vectors times a 20s read timeout is 80s of pure waiting: the probe has a
+#: complete built-in payload set for every vector, so once this budget is spent
+#: the remaining vectors go straight to those payloads instead of stalling.
+_LLM_BUDGET = float(os.environ.get("ARGUS_LOCAL_LLM_BUDGET", "25"))
+_llm_spent = 0.0
+
 _FALLBACK: dict[str, list[tuple[str, str]]] = {
     "xss": [
         ("reflected", "{V}<mark>{TOKEN}</mark>"),
@@ -97,14 +109,23 @@ def _llm_vector_payloads(vector: str, stack_hint: str, count: int = 8) -> list[t
         f"{_OLLAMA_URL.rstrip('/')}/api/generate", data=body,
         headers={"Content-Type": "application/json"}, method="POST",
     )
+    global _llm_spent
+    remaining = _LLM_BUDGET - _llm_spent
+    if remaining <= 0:
+        print(f"llm_polyglot[{vector}]: LLM budget spent — built-in payloads",
+              file=sys.stderr)
+        return []
+    started = time.monotonic()
     try:
         import urllib.request as _r
-        with _r.urlopen(req, timeout=60) as resp:
+        with _r.urlopen(req, timeout=min(_LLM_TIMEOUT, remaining)) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except Exception as exc:
+        _llm_spent += time.monotonic() - started
         print(f"llm_polyglot[{vector}]: LLM unavailable ({exc}) — built-in payloads",
               file=sys.stderr)
         return []
+    _llm_spent += time.monotonic() - started
     out: list[tuple[str, str]] = []
     blocked = _BLOCKED_EXTRA[vector]
     for line in str(data.get("response", "")).splitlines():
@@ -498,6 +519,15 @@ def main() -> int:
             confirmed.extend([{**c, "vector": vector} for c in tester(tpl, payloads)])
 
     if confirmed:
+        # Mark reflections without an executable context *before* printing the
+        # block. Consumers (the parser, an analyst reading the transcript) must
+        # never see a bare "injection point" header for a probe that was not
+        # proven: a token the target echoes back is not command execution.
+        hits = [c for c in confirmed if c.get("evidence") != "WEAK"]
+        weak = len(confirmed) - len(hits)
+        for c in confirmed:
+            if c.get("evidence") == "WEAK":
+                c["title"] = "UNCONFIRMED: " + c["title"]
         print("sqlmap identified the following injection point(s):")
         for c in confirmed:
             print(f"URL: {c['url']}")
@@ -505,11 +535,6 @@ def main() -> int:
             print(f"Type: {c.get('technique', c.get('vector', ''))}")
             print(f"Title: [{c.get('vector', '')}] {c['title']}")
             print(f"Payload: {c['payload']}")
-        hits = [c for c in confirmed if c.get("evidence") != "WEAK"]
-        weak = len(confirmed) - len(hits)
-        for c in confirmed:
-            if c.get("evidence") == "WEAK":
-                c["title"] = "UNCONFIRMED: " + c["title"]
         print(f"llm_polyglot: {len(hits)} LLM-probed injection point(s) "
               f"across {len(templates)} request template(s) [{','.join(vectors)}] "
               f"(kinds: {','.join(kinds)}; {weak} unconfirmed reflection(s) excluded).")

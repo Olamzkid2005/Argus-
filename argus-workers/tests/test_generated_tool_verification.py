@@ -383,6 +383,17 @@ class CapabilityVerifier(Protocol):
         ...
 
 
+#: Entrypoints whose own ``--help`` path exits non-zero by design.
+#:
+#: ``--help`` is the execution probe, and its exit code is a CLI convention (GNU
+#: tools return 0, many scanners return 1), not a statement about whether the
+#: binary runs. These tools are listed explicitly instead of trusting a fuzzy
+#: "looks like help text" heuristic: everything not listed must still exit 0.
+_HELP_EXITS_NON_ZERO: dict[str, str] = {
+    "masscan": "masscan prints its usage for --help and exits 1",
+}
+
+
 def _missing_python_module(output: str) -> str | None:
     """The module named by a ModuleNotFoundError in tool output, if any."""
     match = re.search(r"ModuleNotFoundError: No module named '([^']+)'", output)
@@ -573,6 +584,15 @@ class GenericVerificationSteps:
         output = f"{proc.stdout}\n{proc.stderr}".strip()
         traceback_seen = "Traceback (most recent call last)" in output
         started_ok = proc.returncode == 0 and not traceback_seen
+        # A documented non-zero ``--help`` exit still proves the entrypoint
+        # starts and runs its own help path.
+        help_exit_note = _HELP_EXITS_NON_ZERO.get(self.tool_name)
+        help_exit = (
+            not started_ok
+            and help_exit_note is not None
+            and bool(output.strip())
+            and not traceback_seen
+        )
         missing_module = _missing_python_module(output)
         unavailable_dependency = (
             "required dependencies were not installed" in output.lower()
@@ -598,6 +618,7 @@ class GenericVerificationSteps:
                 reason,
                 entrypoint=self.tool.entrypoint_argv(),
             )
+        started_ok = started_ok or help_exit
         result = (
             VerificationResult.ok(
                 self.tool_name,
@@ -605,6 +626,11 @@ class GenericVerificationSteps:
                 VerificationLevel.EXECUTION,
                 returncode=proc.returncode,
                 output_head=output[:200],
+                **(
+                    {"help_exit": help_exit_note}
+                    if help_exit and help_exit_note
+                    else {}
+                ),
             )
             if started_ok
             else VerificationResult.fail(

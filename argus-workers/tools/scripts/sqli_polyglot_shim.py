@@ -86,6 +86,12 @@ _OLLAMA_MODEL = os.environ.get(
     "ARGUS_LOCAL_MODEL", os.environ.get("OLLAMA_MODEL", "qwen3-8b-nothink")
 )
 
+#: How long to wait for the local model. A probe must not spend a minute on a
+#: model that is loading, not pulled, or not running: the built-in payloads are
+#: a complete detector on their own, so a slow model is a latency problem, never
+#: a reason for the scan to stall (or to blow a caller's per-tool timeout).
+_LLM_TIMEOUT = float(os.environ.get("ARGUS_LOCAL_LLM_TIMEOUT", "20"))
+
 
 def _llm_payloads(stack_hint: str, count: int = 12) -> list[tuple[str, str]]:
     """Ask the local abliterated model for WAF-aware detection payloads.
@@ -120,7 +126,7 @@ def _llm_payloads(stack_hint: str, count: int = 12) -> list[tuple[str, str]]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=75) as resp:
+        with urllib.request.urlopen(req, timeout=_LLM_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except Exception as exc:
         print(f"sqli_polyglot: LLM unavailable ({exc}) — using built-in payloads",

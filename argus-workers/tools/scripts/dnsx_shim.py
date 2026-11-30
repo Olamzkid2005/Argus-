@@ -112,6 +112,7 @@ def main() -> int:
 
     ok, output = run_dnsx(binary, hosts, args.budget)
     findings: list[dict] = []
+    unresolved: list[str] = []
     for line in output.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -123,8 +124,15 @@ def main() -> int:
         name = item.get("host") or host
         addresses = item.get("a") or item.get("aaaa") or []
         cnames = item.get("cname") or []
+        # dnsx emits a JSON record per *input* domain, including the ones that
+        # did not resolve (empty a/aaaa/cname). Reporting those as
+        # "Host resolves" was a false positive: a DNS_RESOLUTION finding must
+        # mean a record exists, which is what the finding type claims.
+        if not addresses and not cnames:
+            unresolved.append(name)
+            continue
         findings.append({
-            "title": f"Host resolves: {name} -> {', '.join(addresses) if addresses else 'no A record'}",
+            "title": f"Host resolves: {name} -> {', '.join(addresses) or 'CNAME ' + ', '.join(cnames)}",
             "type": "DNS_RESOLUTION",
             "severity": "info",
             "confidence": "high",
@@ -148,7 +156,9 @@ def main() -> int:
         "confidence": "medium" if ok else "low",
         "description": (
             f"dnsx queried {', '.join(hosts)} against resolvers {RESOLVERS} and returned no "
-            "address records. Clean negative."
+            "address records"
+            + (f" ({len(unresolved)} queried name(s) did not resolve)" if unresolved else "")
+            + ". Clean negative."
         ),
         "endpoint": host,
         "tool": "dnsx",
