@@ -307,6 +307,7 @@ class TestGapSchedulingToggle:
         assert calls == ["scheduled"]
 
 
+@pytest.mark.skipif(not DB_AVAILABLE, reason="DATABASE_URL not reachable in this environment")
 class TestReconIngestionPersistence:
     def test_recon_outcomes_persist_to_the_canonical_graph(self):
         from database.graph_repository import ExplorationGraphRepository

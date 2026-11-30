@@ -483,6 +483,50 @@ class ToolRunner:
             raise SecurityError(f"Invalid tool name blocked (path traversal): {tool!r}")
         return tool
 
+    @staticmethod
+    def _shim_runner(tool: str) -> str | None:
+        """The interpreter a shim-provisioned definition declares, if any.
+
+        A shim definition carries ``binary: python3`` and a repository shim
+        script among its args (``argus-workers/tools/scripts/wpscan_shim.py``).
+        An ordinary tool carries neither, and returns ``None``.
+        """
+        try:
+            from tool_definitions import TOOLS as _TOOLS
+        except Exception:  # pragma: no cover - definitions always importable
+            return None
+        declared = _TOOLS.get(tool)
+        if declared is None:
+            return None
+        runner = getattr(declared, "binary", None)
+        if not runner or runner == tool:
+            return None
+        if not any(str(arg).endswith(".py") for arg in declared.default_args):
+            return None
+        return runner
+
+    @staticmethod
+    def _absolutize_shim_args(args: list[str]) -> list[str]:
+        """Resolve repo-relative shim paths in ``args`` against the repository.
+
+        The MCP dispatcher does this for definition args, but the in-process
+        agent builds its argv with ``build_tool_argv`` and the child runs with
+        ``cwd=sandbox_dir``, where ``argus-workers/…`` does not exist.
+        """
+        worker_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        project_root = os.path.dirname(worker_root)  # parent of argus-workers/
+        resolved: list[str] = []
+        for arg in args:
+            text = str(arg)
+            if (
+                text.endswith(".py")
+                and not os.path.isabs(text)
+                and (text.startswith("argus-workers/") or text.startswith("tools/"))
+            ):
+                text = os.path.join(project_root, text)
+            resolved.append(text)
+        return resolved
+
     def _resolve_tool_path(self, tool: str) -> str | None:
         """
         Resolve the full path to a tool binary.
@@ -500,6 +544,21 @@ class ToolRunner:
             every candidate is a non-tool shadow (a pip console script).
         """
         self._validate_tool_name(tool)
+
+        # 0. A definition provisioned as a shim runs through another binary —
+        # ``binary: python3`` plus a ``scripts/*.py`` path in its args. Resolving
+        # the tool's own name here hands the upstream engine the shim script as
+        # an argument (``arjun /…/arjun_shim.py --target …``), and reports the
+        # tool as unavailable on a worker where the upstream engine was never
+        # installed even though the shim is runnable. The interpreter is the
+        # entrypoint; the shim path stays in the args.
+        shim_runner = self._shim_runner(tool)
+        if shim_runner:
+            from tools.tool_utils import resolve_tool_binary
+
+            resolved_runner = resolve_tool_binary(shim_runner)
+            if resolved_runner:
+                return resolved_runner
 
         # 1. Check ToolCache first (cached/pre-installed tools)
         try:
@@ -768,7 +827,7 @@ class ToolRunner:
                 _sem = HIGH_COST_SEMAPHORE if tool in HIGH_COST_TOOLS else SUBPROCESS_SEMAPHORE
                 with _sem:
                     proc_result: subprocess.CompletedProcess[str] = self._run_bounded(
-                        [tool_path] + args,
+                        [tool_path] + self._absolutize_shim_args(args),
                         timeout=timeout,
                         cwd=str(self.sandbox_dir),
                         env=env,

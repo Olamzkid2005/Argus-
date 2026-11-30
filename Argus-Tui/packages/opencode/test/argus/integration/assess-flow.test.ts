@@ -6,6 +6,7 @@ import { EngagementStore } from "../../../src/argus/engagement/store"
 import { WorkflowRegistry } from "../../../src/argus/workflows/registry"
 import { ToolRegistry } from "../../../src/argus/workflows/tool-registry"
 import { WorkflowPlanner } from "../../../src/argus/planner/planner"
+import { LLMPlannerService } from "../../../src/argus/planner/llm-service"
 
 let dbDir: string
 
@@ -23,11 +24,20 @@ const mockBridge = {
   restartWorker: async () => {},
 } as any
 
+// This suite pins pipeline orchestration. Producing a replan suggestion is a
+// live-model concern: without a model — and without an `opencode` server to
+// borrow one from — the service either falls back to a direct HTTP call that
+// hangs on a network-less runner or throws. The stub below is restored in
+// afterAll because bun shares one process across test files.
+const realSuggestReplan = LLMPlannerService.prototype.suggestReplan
+
 beforeAll(() => {
   dbDir = mkdtempSync(join(tmpdir(), "argus-flow-test-"))
+  LLMPlannerService.prototype.suggestReplan = async () => null
 })
 
 afterAll(() => {
+  LLMPlannerService.prototype.suggestReplan = realSuggestReplan
   try { rmSync(dbDir, { recursive: true, force: true }) } catch {}
 })
 

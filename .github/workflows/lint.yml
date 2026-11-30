@@ -212,9 +212,16 @@ jobs:
 
       - name: Run existing test suite (excluding DB/Redis/E2E)
         run: |
-          python -m pytest tests/ -m "not requires_db and not requires_redis and not e2e and not docker" -v --timeout=120 --tb=long --junit-xml=python-test-results.xml 2>&1 | tee /tmp/pytest-output.txt; exit_code=${PIPESTATUS[0]}
+          python -m pytest tests/ -m "not requires_db and not requires_redis and not e2e and not docker" -v --timeout=120 --tb=short --junit-xml=python-test-results.xml 2>&1 | tee /tmp/pytest-output.txt; exit_code=${PIPESTATUS[0]}
           echo "---PYTEST EXIT CODE: $exit_code---"
           tail -100 /tmp/pytest-output.txt
+          # Surface the failing ids as annotations: the job log needs an
+          # authenticated session, the annotations do not.
+          if [ "$exit_code" -ne 0 ]; then
+            grep -E '^(FAILED|ERROR) ' /tmp/pytest-output.txt | head -15 | while read -r line; do
+              echo "::error title=python-tests::${line}"
+            done
+          fi
           exit $exit_code
 
       - name: Upload python test results
@@ -464,7 +471,14 @@ jobs:
           python scripts/randomize_test_order.py \
             --iterations 3 \
             -- -m "not requires_db and not requires_redis and not e2e and not docker" \
-            --timeout=120 -q
+            --timeout=120 -q 2>&1 | tee /tmp/random-order.txt; exit_code=${PIPESTATUS[0]}
+          tail -40 /tmp/random-order.txt
+          if [ "$exit_code" -ne 0 ]; then
+            grep -E '^(FAILED|ERROR) ' /tmp/random-order.txt | head -15 | while read -r line; do
+              echo "::error title=collection-order::${line}"
+            done
+          fi
+          exit $exit_code
 
   python-tests-full:
     name: Python Workers (DB/Redis/E2E full suite)
@@ -587,7 +601,14 @@ jobs:
       - name: Run fixture smoke tests (excluding those requiring the full argus CLI)
         run: |
           python -m pytest tests/test_fixture_e2e_smoke.py \
-            -m smoke -v --timeout=120 --log-cli-level=INFO
+            -m smoke -v --timeout=120 --log-cli-level=INFO 2>&1 | tee /tmp/fixture-smoke.txt; exit_code=${PIPESTATUS[0]}
+          tail -60 /tmp/fixture-smoke.txt
+          if [ "$exit_code" -ne 0 ]; then
+            grep -E '^(FAILED|ERROR) ' /tmp/fixture-smoke.txt | head -15 | while read -r line; do
+              echo "::error title=fixture-smoke::${line}"
+            done
+          fi
+          exit $exit_code
 
   fixture-full:
     name: Python Workers (fixture full matrix)
@@ -622,7 +643,14 @@ jobs:
           python -m pytest tests/test_fixture_comprehensive.py \
             tests/test_fixture_pipeline.py \
             tests/test_fixture_e2e_smoke.py \
-            -m "full or smoke" -v --timeout=120 --log-cli-level=INFO
+            -m "full or smoke" -v --timeout=120 --log-cli-level=INFO 2>&1 | tee /tmp/fixture-full.txt; exit_code=${PIPESTATUS[0]}
+          tail -60 /tmp/fixture-full.txt
+          if [ "$exit_code" -ne 0 ]; then
+            grep -E '^(FAILED|ERROR) ' /tmp/fixture-full.txt | head -15 | while read -r line; do
+              echo "::error title=fixture-full::${line}"
+            done
+          fi
+          exit $exit_code
 
       - name: Upload fixture test report
         if: always()

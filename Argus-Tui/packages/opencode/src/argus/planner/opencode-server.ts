@@ -202,6 +202,15 @@ export async function acquireServer(input: {
     { cwd: input.directory, stdio: ["ignore", "pipe", "pipe"] },
   )
 
+  // A failed spawn (no `opencode` on PATH) emits 'error' on the child. Without
+  // a listener that becomes an *uncaught* exception, so the awaited
+  // OpencodeServerError every caller handles never arrives and the process dies
+  // instead of falling back to a direct call. Record it and surface it below.
+  let spawnError: Error | undefined
+  child.on("error", (error) => {
+    spawnError = error
+  })
+
   let stderr = ""
   child.stderr?.on("data", (chunk) => {
     stderr = (stderr + chunk.toString()).slice(-2000)
@@ -211,6 +220,12 @@ export async function acquireServer(input: {
   const baseUrl = `http://127.0.0.1:${port}`
   const deadline = Date.now() + SERVER_START_TIMEOUT_MS
   while (Date.now() < deadline) {
+    if (spawnError) {
+      throw new OpencodeServerError(
+        "spawn",
+        `\`${binary} serve\` could not start: ${spawnError.message}. Install it, set ARGUS_OPENCODE_BIN, or set ${LLM_TRANSPORT_ENV_VAR}=direct.`,
+      )
+    }
     if (child.exitCode !== null) {
       throw new OpencodeServerError(
         "spawn",

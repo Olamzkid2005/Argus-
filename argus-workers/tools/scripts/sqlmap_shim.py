@@ -27,6 +27,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# Local imports below reach into the ``tools`` package, so the repository root
+# has to be importable when this file is executed directly — the verification
+# suite and the MCP worker invoke it as a script, without PYTHONPATH.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+
 _SQL_ERROR_SIGNATURES = [
     "you have an error in your sql syntax",
     "unclosed quotation mark",

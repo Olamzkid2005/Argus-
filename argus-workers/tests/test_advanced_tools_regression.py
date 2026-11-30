@@ -182,5 +182,8 @@ class TestReActAgentUnaffected:
         from agent.react_agent import ReActAgent
 
         ReActAgent._ensure_phase_tools()
-        assert "recon" in ReActAgent.PHASE_TOOLS
-        assert "scan" in ReActAgent.PHASE_TOOLS
+        # Every phase is keyed, whatever this machine has installed: PHASE_TOOLS
+        # is filtered by binary availability, so asserting a non-empty list made
+        # this test pass only on a workstation with the scanners present.
+        for phase in ("recon", "scan", "deep_scan", "repo_scan", "analyze", "report"):
+            assert phase in ReActAgent.PHASE_TOOLS, phase

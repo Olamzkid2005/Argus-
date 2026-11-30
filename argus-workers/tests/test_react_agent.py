@@ -422,7 +422,7 @@ class _RecordingRunner:
     def __init__(self):
         self.calls: list[tuple[str, list[str]]] = []
 
-    def run(self, tool, args, timeout=180, cache_mode=None):
+    def run(self, tool, args, timeout=180, cache_mode=None, env_overlay=None):
         self.calls.append((tool, list(args)))
         from agent.agent_result import AgentResult
 
@@ -461,23 +461,36 @@ class TestPhaseFactoryDispatch:
         assert agent.registry.get_tool("register") is not None
         assert agent.registry.get_tool("arjun") is not None
 
-    def test_named_parameters_reach_the_runner_as_declared_flags(
+    def test_declared_parameters_reach_the_runner_as_declared_flags(
         self, _arjun_stub_on_path
     ):
-        """`threads` used to be validated and then dropped before execution."""
+        """The target reaches the shim as its declared flag, not as a bare word.
+
+        arjun is provisioned as a Python shim, so its argv starts with the shim
+        path (the tool runner resolves the interpreter) and ends with the
+        declared ``--target`` flag. A parameter the definition does not declare
+        is not forwarded.
+        """
         runner = _RecordingRunner()
         agent = ReActAgent.create_for_phase("scan", tool_runner=runner)
 
         result = agent._execute_with_recovery(
             AgentAction(
                 tool="arjun",
-                arguments={"target": "http://lab.local/login", "threads": 20},
+                arguments={"target": "http://lab.local/login"},
             )
         )
 
         assert result.success is True
         assert runner.calls == [
-            ("arjun", ["-m", "GET", "-u", "http://lab.local/login", "-t", "20"])
+            (
+                "arjun",
+                [
+                    "argus-workers/tools/scripts/arjun_shim.py",
+                    "--target",
+                    "http://lab.local/login",
+                ],
+            )
         ]
 
 

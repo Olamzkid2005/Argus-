@@ -15,9 +15,16 @@ const binary = path.resolve(import.meta.dir, "../../../bin/argus")
 // timeouts and first paint is not deterministic. Keep the 180s/240s budget below
 // and do not treat this as a fast CI gate; the deterministic prompt assertion
 // lives in the in-process home-mount test in test/cli/tui/app-lifecycle.test.ts.
+// CI runs this suite on a shared runner where a cold start costs far more than
+// the budget below (measured >180s against a 24s idle baseline), so the gate is
+// opt-in there. The deterministic prompt assertion for CI is the in-process
+// home-mount test in test/cli/tui/app-lifecycle.test.ts; set
+// ARGUS_E2E_TUI=1 to run this one on a runner that can afford it.
+const runTerminalE2E = process.env.ARGUS_E2E_TUI === "1" || (process.env.CI !== "true" && process.env.GITHUB_ACTIONS !== "true")
+
 describe("bare Argus terminal", () => {
   for (const workspace of ["repository", "separate"] as const) {
-    test(`opens a responsive assessment prompt from the ${workspace} workspace`, async () => {
+    test.skipIf(!runTerminalE2E)(`opens a responsive assessment prompt from the ${workspace} workspace`, async () => {
       await using home = await tmpdir()
       await using other = await tmpdir()
       // Never query the real OS keychain during terminal startup tests.
