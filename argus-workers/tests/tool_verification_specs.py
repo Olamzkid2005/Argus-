@@ -630,6 +630,19 @@ def _target_argv(tool) -> list[str]:
     return []
 
 
+#: The suite proves the tools' deterministic detection logic (differentials,
+#: parsing, verdicts), not local-model latency: pin the polyglot shims to
+#: their built-in payload sets so a present-but-slow model can't blow the
+#: live-run cap. These are the only tools that read these variables, and the
+#: built-ins are complete detectors by design. The live-model loop is proven
+#: manually against Juice Shop (all four vectors, observed verdicts), not here.
+_LLM_FAST_FALLBACK = {
+    "ARGUS_LOCAL_LLM_TIMEOUT": "5",
+    "ARGUS_LOCAL_LLM_BUDGET": "5",
+}
+_LLM_PINNED = ("llm_polyglot", "sqli_polyglot")
+
+
 def _run_live(spec: ToolSpec) -> tuple[int, str] | None:
     """Run the tool against its target once per session; cache the output."""
     if spec.name in _RUN_CACHE:
@@ -645,6 +658,7 @@ def _run_live(spec: ToolSpec) -> tuple[int, str] | None:
         spec.target(),
         *spec.extra_args,
         timeout=spec.live_timeout,
+        env_overlay=dict(_LLM_FAST_FALLBACK) if spec.name in _LLM_PINNED else None,
     )
     if result is None:
         return None

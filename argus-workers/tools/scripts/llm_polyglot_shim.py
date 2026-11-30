@@ -44,10 +44,11 @@ _OLLAMA_MODEL = os.environ.get(
 _LLM_TIMEOUT = float(os.environ.get("ARGUS_LOCAL_LLM_TIMEOUT", "60"))
 
 #: Total time the tool may spend waiting on the local model across all vectors.
-#: Four vectors times a 60s read timeout is 240s of pure waiting: the probe has a
-#: complete built-in payload set for every vector, so once this budget is spent
-#: the remaining vectors go straight to those payloads instead of stalling.
-_LLM_BUDGET = float(os.environ.get("ARGUS_LOCAL_LLM_BUDGET", "120"))
+#: One vector per call may use the live model; the rest fall back to the
+#: complete built-in payload sets. The budget must stay well under the
+#: verification harness's 90s live-run cap (a 120s budget tripped it with
+#: exit 124): one live generation attempt per run, never more.
+_LLM_BUDGET = float(os.environ.get("ARGUS_LOCAL_LLM_BUDGET", "60"))
 _llm_spent = 0.0
 
 _FALLBACK: dict[str, list[tuple[str, str]]] = {

@@ -288,13 +288,18 @@ class ToolUnderTest:
         return False, f"binary '{self.command}' not installed on PATH"
 
     def run(
-        self, *extra: str, timeout: float = 30.0
+        self,
+        *extra: str,
+        timeout: float = 30.0,
+        env_overlay: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str] | None:
         """Run the entrypoint with ``extra`` args, capturing output.
 
         Returns ``None`` if the entrypoint is unavailable. ``PYTHONPATH`` is
         set to the worker root so shims can import the ``tools`` package the
-        same way the orchestrator does.
+        same way the orchestrator does. ``env_overlay`` adds child-only
+        variables (mirrors the orchestrator's own ``env_overlay`` convention)
+        without touching the parent environment.
         """
         argv = self.entrypoint_argv(*extra)
         if argv is None:
@@ -303,6 +308,8 @@ class ToolUnderTest:
         env["PYTHONPATH"] = os.pathsep.join(
             filter(None, [str(WORKER_ROOT), env.get("PYTHONPATH", "")])
         )
+        if env_overlay:
+            env.update(env_overlay)
         try:
             return subprocess.run(
                 argv,
