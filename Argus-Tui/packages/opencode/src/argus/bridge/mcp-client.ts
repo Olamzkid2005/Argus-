@@ -45,7 +45,30 @@ type LLMStatus = (typeof LLM_STATUS)[number]
  * clears the worker's own `ARGUS_PLAN_BUDGET_SECONDS` (90s) plus the slowest
  * call that budget can still be waiting on.
  */
-const AGENT_PLANNING_TIMEOUT_MS = 600_000
+/**
+ * How long the client waits for an `agent_*` RPC.
+ *
+ * The worker bounds this work itself: `ARGUS_PLAN_BUDGET_SECONDS` (90s) caps the
+ * whole planning loop and `ARGUS_PLAN_CALL_TIMEOUT_SECONDS` (20s) caps a single
+ * LLM call, and it abandons a wedged call rather than joining it. Waiting ten
+ * minutes for an answer the worker is designed to produce within 90 seconds
+ * adds nothing but latency: in ENG-mx4emgog-27 a response that never arrived
+ * cost 600s, then the retry cost another 600s.
+ *
+ * The deadline is therefore the worker's own budget plus a margin, overridable
+ * with `ARGUS_AGENT_PLANNING_TIMEOUT_MS` when a deployment raises the worker's
+ * budget.
+ */
+export function resolveAgentPlanningTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.ARGUS_AGENT_PLANNING_TIMEOUT_MS
+  if (raw !== undefined && raw !== "") {
+    const n = Number(raw)
+    if (Number.isFinite(n) && n > 0) return n
+  }
+  const budget = Number(env.ARGUS_PLAN_BUDGET_SECONDS ?? 90)
+  const seconds = Number.isFinite(budget) && budget > 0 ? budget : 90
+  return seconds * 1000 + 60_000
+}
 
 /**
  * Timeout for the RPCs whose work is one long call to the worker's LLM — and
@@ -962,7 +985,7 @@ export class WorkersBridge {
       step_index?: number
     } | null
   }> {
-    return this.sendRequest("agent_init", params, AGENT_PLANNING_TIMEOUT_MS) as Promise<{
+    return this.sendRequest("agent_init", params, resolveAgentPlanningTimeoutMs()) as Promise<{
       session_id: string
       plan: string[]
       reasoning: string
@@ -1014,7 +1037,7 @@ export class WorkersBridge {
     replayed?: boolean
     error?: string
   }> {
-    return this.sendRequest("agent_next", params, AGENT_PLANNING_TIMEOUT_MS) as Promise<{
+    return this.sendRequest("agent_next", params, resolveAgentPlanningTimeoutMs()) as Promise<{
       action_id?: string
       tool?: string
       arguments?: Record<string, string>
@@ -1046,7 +1069,7 @@ export class WorkersBridge {
     findingCount?: number
     summary?: string
   }): Promise<{ recorded?: boolean; session_id: string; engagement_id?: string; action_id?: string; iteration?: number; done: boolean; error?: string }> {
-    return this.sendRequest("agent_observe", params, AGENT_PLANNING_TIMEOUT_MS) as Promise<{ recorded?: boolean; session_id: string; engagement_id?: string; action_id?: string; iteration?: number; done: boolean; error?: string }>
+    return this.sendRequest("agent_observe", params, resolveAgentPlanningTimeoutMs()) as Promise<{ recorded?: boolean; session_id: string; engagement_id?: string; action_id?: string; iteration?: number; done: boolean; error?: string }>
   }
 
   /**

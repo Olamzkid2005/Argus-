@@ -974,3 +974,31 @@ describe("callTool response mapping", () => {
     expect(result.structured).toBeUndefined()
   })
 })
+
+describe("agent RPC deadline follows the worker's own plan budget", () => {
+  test("defaults to the worker budget (90s) plus a margin, not ten minutes", async () => {
+    const { resolveAgentPlanningTimeoutMs } = await import("../../../../src/argus/bridge/mcp-client")
+    const ms = resolveAgentPlanningTimeoutMs({} as NodeJS.ProcessEnv)
+    // The worker caps its planning loop at ARGUS_PLAN_BUDGET_SECONDS (90s) and
+    // abandons a wedged call, so a longer client deadline only delays the
+    // failure. ENG-mx4emgog-27 burned 600s twice on a response that never came.
+    expect(ms).toBe(90_000 + 60_000)
+    expect(ms).toBeLessThan(600_000)
+  })
+
+  test("tracks a raised worker budget", async () => {
+    const { resolveAgentPlanningTimeoutMs } = await import("../../../../src/argus/bridge/mcp-client")
+    const ms = resolveAgentPlanningTimeoutMs({ ARGUS_PLAN_BUDGET_SECONDS: "300" } as NodeJS.ProcessEnv)
+    expect(ms).toBe(300_000 + 60_000)
+  })
+
+  test("an explicit override wins", async () => {
+    const { resolveAgentPlanningTimeoutMs } = await import("../../../../src/argus/bridge/mcp-client")
+    expect(
+      resolveAgentPlanningTimeoutMs({
+        ARGUS_AGENT_PLANNING_TIMEOUT_MS: "20000",
+        ARGUS_PLAN_BUDGET_SECONDS: "300",
+      } as NodeJS.ProcessEnv),
+    ).toBe(20_000)
+  })
+})
