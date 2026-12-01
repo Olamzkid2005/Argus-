@@ -1,0 +1,146 @@
+import { describe, expect, test } from "bun:test"
+import {
+  GOAL_PROOF_SEVERITY,
+  goalConclusionForFinding,
+  verificationAccounting,
+} from "@argus/engagement/goal-conclusion"
+import { Confidence, Severity } from "@argus/planner/types"
+import { ProofStatus } from "@argus/shared/types"
+import type { EvidencePackage, VerificationResult } from "@argus/shared/types"
+import type { NormalizedFinding } from "@argus/planner/types"
+
+function makeFinding(overrides?: Partial<NormalizedFinding>): NormalizedFinding {
+  return {
+    id: "f-1",
+    title: "Reflected XSS in search",
+    severity: Severity.HIGH,
+    confidence: Confidence.HIGH,
+    status: "PENDING",
+    description: "payload reflected",
+    tool: "nuclei",
+    phase: "scan",
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    ...overrides,
+  }
+}
+
+function verification(overrides?: Partial<VerificationResult>): VerificationResult {
+  return {
+    passed: true,
+    proofStatus: ProofStatus.REPRODUCED,
+    confidence: 0.95,
+    summary: "alert fired",
+    verifier: "xss-browser",
+    verifiedAt: new Date().toISOString(),
+    controls: [
+      { kind: "baseline-request", description: "same request without payload", outcome: "no execution" },
+    ],
+    ...overrides,
+  }
+}
+
+function evidence(): EvidencePackage[] {
+  return [
+    {
+      packageId: "pkg-1",
+      findingId: "f-1",
+      artifacts: [{ path: "evidence/xss.png", type: "screenshot" as never }],
+      packageHash: "hash",
+      createdAt: new Date().toISOString(),
+    } as EvidencePackage,
+  ]
+}
+
+describe("goal conclusion requires proof, not a passing verifier", () => {
+  test("a bare passed=true (suspected) never concludes a goal", () => {
+    // The exact regression the independent review found: the run's goal loop
+    // tested `passed === true`, so an HTTP probe concluded an objective while
+    // the report refused to call the finding confirmed.
+    const finding = makeFinding({
+      severity: Severity.HIGH,
+      verificationResult: verification({
+        passed: true,
+        proofStatus: ProofStatus.SUSPECTED,
+        controls: [],
+      }),
+    })
+    expect(goalConclusionForFinding(finding)).toBeNull()
+  })
+
+  test("a reproduced verification with a control concludes the goal", () => {
+    const conclusion = goalConclusionForFinding(
+      makeFinding({ verificationResult: verification() }),
+    )
+    expect(conclusion).not.toBeNull()
+    expect(conclusion!.state).toBe("proven")
+    expect(conclusion!.provenBy).toEqual(["f-1"])
+    expect(conclusion!.id).toBe("goal-f-1")
+  })
+
+  test("a reproduced verification with captured evidence (no controls) concludes it", () => {
+    const conclusion = goalConclusionForFinding(
+      makeFinding({
+        verificationResult: verification({ controls: [] }),
+        evidence: evidence(),
+      }),
+    )
+    expect(conclusion).not.toBeNull()
+  })
+
+  test("reproduced with neither controls nor evidence does not conclude it", () => {
+    const conclusion = goalConclusionForFinding(
+      makeFinding({ verificationResult: verification({ controls: [] }) }),
+    )
+    expect(conclusion).toBeNull()
+  })
+
+  test("a failed or unsupported verification never concludes it", () => {
+    for (const proofStatus of [
+      ProofStatus.NOT_REPRODUCED,
+      ProofStatus.INCONCLUSIVE,
+      ProofStatus.UNSUPPORTED,
+    ]) {
+      const finding = makeFinding({
+        verificationResult: verification({ passed: false, proofStatus }),
+      })
+      expect(goalConclusionForFinding(finding)).toBeNull()
+    }
+  })
+
+  test("full proof of a low-severity finding is a finding, not a goal", () => {
+    const finding = makeFinding({
+      severity: GOAL_PROOF_SEVERITY - 1,
+      verificationResult: verification(),
+    })
+    expect(goalConclusionForFinding(finding)).toBeNull()
+  })
+})
+
+describe("verification accounting", () => {
+  test("counts only findings a verifier actually ran against", () => {
+    const { attempted, confirmed } = verificationAccounting([
+      makeFinding({ id: "a", verificationResult: verification() }),
+      // No verifier ran on this one: previously it inflated the ratio.
+      makeFinding({ id: "b" }),
+      makeFinding({ id: "c", verificationResult: verification({ passed: false, proofStatus: ProofStatus.NOT_REPRODUCED }) }),
+    ])
+    expect(attempted).toBe(2)
+    expect(confirmed).toBe(1)
+  })
+
+  test("a bare pass is attempted but not confirmed", () => {
+    const { attempted, confirmed } = verificationAccounting([
+      makeFinding({ verificationResult: verification({ proofStatus: ProofStatus.SUSPECTED, controls: [] }) }),
+    ])
+    expect(attempted).toBe(1)
+    expect(confirmed).toBe(0)
+  })
+
+  test("agrees with the confidence engine's proof predicate", () => {
+    const finding = makeFinding({ verificationResult: verification({ controls: [] }) })
+    // Not proof by either measure, despite passed=true.
+    expect(verificationAccounting([finding]).confirmed).toBe(0)
+    expect(goalConclusionForFinding(finding)).toBeNull()
+  })
+})

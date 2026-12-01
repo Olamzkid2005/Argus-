@@ -11,7 +11,7 @@ import { proofSupportsVerifiedClaim } from "../browser/proof"
  * `suspected`, and a failed/inconclusive/unsupported verification can never be
  * promoted — which is what makes repeated promotion calls harmless.
  */
-function hasProofForVerifiedClaim(finding: NormalizedFinding): boolean {
+export function findingHasProof(finding: NormalizedFinding): boolean {
   const artifacts = (finding.evidence ?? []).reduce(
     (count, pkg) => count + (pkg.artifacts?.length ?? 0),
     0,
@@ -47,7 +47,7 @@ const PROMOTION_RULES: Array<{ from: Confidence; to: Confidence; condition: (fin
     // verifier's bare pass.
     from: Confidence.HIGH,
     to: Confidence.VERIFIED,
-    condition: (f) => hasProofForVerifiedClaim(f),
+    condition: (f) => findingHasProof(f),
   },
   {
     // CONFIRMED needs the same proof, reached from VERIFIED. A failed,
@@ -55,7 +55,7 @@ const PROMOTION_RULES: Array<{ from: Confidence; to: Confidence; condition: (fin
     // caller's cascading promote() loop stops at HIGH.
     from: Confidence.VERIFIED,
     to: Confidence.CONFIRMED,
-    condition: (f) => hasProofForVerifiedClaim(f),
+    condition: (f) => findingHasProof(f),
   },
 ]
 

@@ -17,6 +17,7 @@ import { EngagementStore } from "./engagement/store"
 import type { IEngagementStore } from "./engagement/types"
 import { CredentialStore, type CredentialEntry } from "./engagement/credentials"
 import { ConfidenceEngine } from "./engagement/confidence"
+import { goalConclusionForFinding, verificationAccounting } from "./engagement/goal-conclusion"
 import { mergeFinding } from "./engagement/finding-identity"
 import { FeatureFlags, Feature } from "./config/feature-flags"
 import { detectTargetType, detectAuthState } from "./planner/strategy"
@@ -1748,22 +1749,24 @@ export class WorkflowRunner {
 
           // ── Phase 0 accounting + Phase 1.2 goal conclusion ──
           // Count what verification actually did, then conclude goals DURING
-          // the run as evidence lands — not post-hoc. Only a verifier-passed
-          // HIGH+ finding concludes a goal; everything else stays open. A
-          // finished assessment with zero proven goals reports exactly that.
-          intel.verificationsAttempted += phaseFindings.length
+          // the run as evidence lands — not post-hoc. A goal is concluded only
+          // when the finding carries the same proof the confidence engine needs
+          // to call it CONFIRMED (reproduced + control or evidence artifact).
+          // A bare `passed: true` is `suspected`: it counts as an attempt and
+          // never as proof, so a probe cannot silently conclude an objective.
+          const accounting = verificationAccounting(phaseFindings)
+          intel.verificationsAttempted += accounting.attempted
+          intel.verificationsConfirmed += accounting.confirmed
           for (const f of phaseFindings) {
-            if (f.verificationResult?.passed === true) intel.verificationsConfirmed++
-            if (f.verificationResult?.passed === true && f.severity >= 3) {
-              const gid = `goal-${f.id}`
-              if (!runGoals.some((g) => g.id === gid)) {
-                runGoals.push({ id: gid, objective: `prove: ${f.title}`, state: "proven", provenBy: [f.id] })
-                intel.goalsCreated++
-                intel.goalsProven++
-                store.appendAuditLog(engagementId, "GOAL_PROVEN",
-                  `${gid} proven by verifier-passed finding ${f.id} (${f.subtype ?? "unknown subtype"}, severity ${f.severity})`)
-                emit(`✓ Security goal proven: ${f.title}`)
-              }
+            const conclusion = goalConclusionForFinding(f)
+            if (!conclusion) continue
+            if (!runGoals.some((g) => g.id === conclusion.id)) {
+              runGoals.push(conclusion)
+              intel.goalsCreated++
+              intel.goalsProven++
+              store.appendAuditLog(engagementId, "GOAL_PROVEN",
+                `${conclusion.id} proven by finding ${f.id} (${f.subtype ?? "unknown subtype"}, severity ${f.severity}, proof ${f.verificationResult?.proofStatus ?? "unknown"})`)
+              emit(`✓ Security goal proven: ${f.title}`)
             }
           }
         }
