@@ -6,34 +6,36 @@ import type { WorkflowRunResult } from "../../../../src/argus/workflow-runner"
 // Use prototype-level mocking instead of mock.module to avoid cross-file leakage
 
 const mockRun = mock<(opts: any) => Promise<WorkflowRunResult>>()
-const mockGenerateMarkdown = mock<(findings: any[], engagementId: string, target: string, type: string) => string>()
+// The report is generated from the persisted store (generateFromEngagement),
+// never from the in-memory accumulation — mock that seam, not generateMarkdown.
+const mockGenerateFromEngagement = mock<(engagementId: string, format: string, store: any, options: any) => string>()
 const mockWriteArtifact = mock<(engagementId: string, content: string, format?: string) => string>()
 
 let originalRun: any
-let originalGenerateMarkdown: any
+let originalGenerateFromEngagement: any
 let originalWriteArtifact: any
 
 beforeEach(() => {
   // Save originals and patch prototype methods
   originalRun = WorkflowRunner.prototype.run
-  originalGenerateMarkdown = ReportGenerator.prototype.generateMarkdown
+  originalGenerateFromEngagement = ReportGenerator.prototype.generateFromEngagement
   originalWriteArtifact = ReportGenerator.prototype.writeArtifact
 
   WorkflowRunner.prototype.run = mockRun as any
-  ReportGenerator.prototype.generateMarkdown = mockGenerateMarkdown as any
+  ReportGenerator.prototype.generateFromEngagement = mockGenerateFromEngagement as any
   ReportGenerator.prototype.writeArtifact = mockWriteArtifact as any
 
   mockRun.mockReset()
-  mockGenerateMarkdown.mockReset()
+  mockGenerateFromEngagement.mockReset()
   mockWriteArtifact.mockReset()
-  mockGenerateMarkdown.mockReturnValue("# Report content")
+  mockGenerateFromEngagement.mockReturnValue("# Report content")
   mockWriteArtifact.mockReturnValue("/tmp/argus/engagements/eng-1/report.md")
 })
 
 // Restore prototypes after each test to prevent leaking
 afterEach(() => {
   if (originalRun) WorkflowRunner.prototype.run = originalRun
-  if (originalGenerateMarkdown) ReportGenerator.prototype.generateMarkdown = originalGenerateMarkdown
+  if (originalGenerateFromEngagement) ReportGenerator.prototype.generateFromEngagement = originalGenerateFromEngagement
   if (originalWriteArtifact) ReportGenerator.prototype.writeArtifact = originalWriteArtifact
 })
 
@@ -151,18 +153,17 @@ describe("assessCommand", () => {
   test("writes markdown report by default when findings exist", async () => {
     const findings: any[] = [{ id: "f-1", title: "Test", severity: "HIGH" }]
     mockRun.mockResolvedValue(makeEmptyResult({ allFindings: findings }))
-    mockGenerateMarkdown.mockReturnValue("# Report content")
+    mockGenerateFromEngagement.mockReturnValue("# Report content")
     const { assessCommand } = await import("../../../../src/argus/commands/assess")
 
     await assessCommand("https://example.com")
 
-    expect(mockGenerateMarkdown).toHaveBeenCalledWith(
-      findings,
-      "eng-1",
-      "https://example.com",
-      "assessment",
-      { coverageGaps: [], evidenceByFinding: {} },
-    )
+    // Reconciliation rule: the report comes from the persisted store, never
+    // from the in-memory accumulation — raw outputs cannot inflate counts.
+    expect(mockGenerateFromEngagement).toHaveBeenCalled()
+    const [engagementId, format] = mockGenerateFromEngagement.mock.calls[0]
+    expect(engagementId).toBe("eng-1")
+    expect(format).toBe("markdown")
   })
 
   test("calls onProgress callback for string events", async () => {

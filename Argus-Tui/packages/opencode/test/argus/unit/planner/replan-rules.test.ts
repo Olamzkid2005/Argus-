@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { determineNewCapabilities } from "@argus/planner/replan-rules"
+import { determineNewCapabilities, synthesizeHypotheses, capabilitiesFromHypotheses } from "@argus/planner/replan-rules"
 import { Capability } from "@argus/planner/capabilities"
-import type { PlannerContext, NormalizedFinding } from "@argus/planner/types"
+import type { PlannerContext, NormalizedFinding, Hypothesis } from "@argus/planner/types"
 
 function makeContext(overrides?: Partial<PlannerContext>): PlannerContext {
   return {
@@ -111,5 +111,57 @@ describe("determineNewCapabilities", () => {
     })
     const result = determineNewCapabilities(ctx)
     expect(result.size).toBe(0)
+  })
+})
+
+describe("synthesizeHypotheses", () => {
+  function actionable(overrides?: Partial<NormalizedFinding>): NormalizedFinding {
+    return { ...makeFinding("graphql"), severity: 3 as any, url: "https://example.com/graphql", ...overrides }
+  }
+  test("synthesizes an UNVERIFIED hypothesis naming the follow-up capability", () => {
+    const hyps = synthesizeHypotheses([actionable()], new Set())
+    expect(hyps).toHaveLength(1)
+    expect(hyps[0].status).toBe("UNVERIFIED")
+    expect(hyps[0].confidence).toBeGreaterThanOrEqual(0.6)
+    expect(hyps[0].suggestedCapability).toBe(Capability.GRAPHQL_ASSESSMENT)
+  })
+  test("skips findings whose follow-up capability already executed", () => {
+    const hyps = synthesizeHypotheses([actionable()], new Set([Capability.GRAPHQL_ASSESSMENT]))
+    expect(hyps).toHaveLength(0)
+  })
+  test("skips informational and negative findings", () => {
+    const info = { ...actionable(), subtype: "technology_detection" }
+    const neg = { ...actionable(), negative: true } as NormalizedFinding
+    expect(synthesizeHypotheses([info, neg], new Set())).toHaveLength(0)
+  })
+  test("dedupes per subtype+endpoint and bounds the set", () => {
+    const dupes = Array.from({ length: 40 }, (_, i) =>
+      actionable({ id: `f-${i}`, url: i % 2 === 0 ? "https://example.com/a" : "https://example.com/b" }))
+    const hyps = synthesizeHypotheses(dupes, new Set())
+    expect(hyps.length).toBeLessThanOrEqual(25)
+    // two distinct endpoints → two hypotheses, not forty
+    expect(hyps).toHaveLength(2)
+  })
+})
+
+describe("capabilitiesFromHypotheses", () => {
+  function hyp(overrides?: Partial<Hypothesis>): Hypothesis {
+    return { id: "hyp-1", description: "possible sql injection", confidence: 0.7, status: "UNVERIFIED", ...overrides }
+  }
+  test("honors an explicit suggestedCapability without keyword matching", () => {
+    const caps = capabilitiesFromHypotheses([hyp({ description: "something odd", suggestedCapability: Capability.JWT_ANALYSIS })])
+    expect(caps.has(Capability.JWT_ANALYSIS)).toBe(true)
+  })
+  test("ignores below-threshold and non-UNVERIFIED hypotheses", () => {
+    const low = hyp({ confidence: 0.5 })
+    const done = hyp({ status: "CONFIRMED" })
+    expect(capabilitiesFromHypotheses([low, done]).size).toBe(0)
+  })
+  test("synthesized hypotheses feed the decision loop", () => {
+    const finding = { ...makeFinding("jwt"), severity: 3 as any, url: "https://example.com/api" }
+    const hyps = synthesizeHypotheses([finding], new Set())
+    expect(hyps).toHaveLength(1)
+    const caps = capabilitiesFromHypotheses(hyps)
+    expect(caps.has(Capability.JWT_ANALYSIS)).toBe(true)
   })
 })

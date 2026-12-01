@@ -733,3 +733,42 @@ describe("ReportGenerator", () => {
     })
   })
 })
+
+describe("proven-vs-finished goal section", () => {
+  test("renders proven and open goals with counts", () => {
+    const generator = new ReportGenerator()
+    const md = generator.generateMarkdown([makeFinding()], "eng-1", "https://test.com", "assessment", {
+      goalStatus: [
+        { id: "goal-eng-1", objective: "substantiate assessment", state: "open" },
+        { id: "goal-f-9", objective: "prove: SQLi", state: "proven", provenBy: ["f-9"] },
+      ],
+    })
+    expect(md).toContain("## Security goals")
+    expect(md).toContain("Goals proven: 1 of 2")
+    expect(md).toContain("PROVEN goal-f-9")
+    expect(md).toContain("OPEN goal-eng-1")
+  })
+  test("omits the section when no goals are present", () => {
+    const generator = new ReportGenerator()
+    const md = generator.generateMarkdown([makeFinding()], "eng-1", "https://test.com", "assessment", {})
+    expect(md).not.toContain("## Security goals")
+  })
+})
+
+describe("generateFromEngagement reconciliation", () => {
+  function mockStore(findings: NormalizedFinding[]): IEngagementStore {
+    return {
+      getEngagement: () => ({ id: "eng-1", target: "https://test.com", workflow: "assessment" }) as any,
+      getFindings: () => findings,
+      getEvidenceByEngagement: () => [],
+      getPhases: () => [],
+      getLatestCheckpoint: () => null,
+    } as unknown as IEngagementStore
+  }
+  test("counts only persisted findings, never the caller's in-memory list", () => {
+    const generator = new ReportGenerator()
+    const persisted = [makeFinding({ id: "p-1" }), makeFinding({ id: "p-2" })]
+    const md = generator.generateFromEngagement("eng-1", "markdown", mockStore(persisted) as any, {})
+    expect(md).toContain("Total Findings: 2")
+  })
+})

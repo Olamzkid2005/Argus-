@@ -571,6 +571,21 @@ export class ReportGenerator {
       lines.push(...this.executionContextMarkdown(report.execution))
       lines.push("")
     }
+    // Proven vs finished: goals conclude only on verifier-proven findings.
+    // A run that finished every phase but proved nothing says so here.
+    if (options.goalStatus && options.goalStatus.length > 0) {
+      const proven = options.goalStatus.filter((g) => g.state === "proven")
+      const open = options.goalStatus.filter((g) => g.state !== "proven")
+      lines.push("## Security goals")
+      lines.push(`- Goals proven: ${proven.length} of ${options.goalStatus.length}`)
+      for (const g of proven) {
+        lines.push(`  - PROVEN ${escapeMarkdown(g.id)}: ${escapeMarkdown(g.objective)} (by ${(g.provenBy ?? []).map(escapeMarkdown).join(", ")})`)
+      }
+      for (const g of open) {
+        lines.push(`  - OPEN ${escapeMarkdown(g.id)}: ${escapeMarkdown(g.objective)}`)
+      }
+      lines.push("")
+    }
     lines.push("## Proof ledger")
     const proof = report.summary.proof
     lines.push(`- Verified outcomes: ${proof.verifiedOutcomes} of ${proof.totalFindings}`)

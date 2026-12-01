@@ -20,6 +20,7 @@ import { ConfidenceEngine } from "./engagement/confidence"
 import { mergeFinding } from "./engagement/finding-identity"
 import { FeatureFlags, Feature } from "./config/feature-flags"
 import { detectTargetType, detectAuthState } from "./planner/strategy"
+import { synthesizeHypotheses } from "./planner/replan-rules"
 /**
  * One cheap HEAD/GET to prove the target answers before a probe-heavy phase.
  * Any response (even 4xx/5xx) counts as alive — only transport failure fails.
@@ -107,7 +108,7 @@ function plannedPhaseProvenance(
   const replan = phase.config.replan as Partial<PlannedPhaseProvenance> | undefined
   if (
     replan &&
-    (replan.source === "replan-rule" || replan.source === "replan-llm" || replan.source === "replan-chain") &&
+    (replan.source === "replan-rule" || replan.source === "replan-llm" || replan.source === "replan-chain" || replan.source === "replan-hypothesis") &&
     typeof replan.reason === "string" &&
     replan.reason.length > 0 &&
     typeof replan.by === "string" &&
@@ -355,6 +356,26 @@ export interface WorkflowRunResult {
   error?: string
   /** All findings with promoted confidence, for rendering summaries */
   allFindings: NormalizedFinding[]
+  /**
+   * Phase 0 intelligence accounting: what the run's intelligence did —
+   * hypotheses received/synthesized/fired, chains fetched/applied,
+   * verifications attempted/confirmed, goals created/proven. Checkpoints
+   * assert on these counts; a run that reports tools but no intelligence
+   * influence fails review.
+   */
+  intel?: {
+    hypothesesReceived: number
+    hypothesesSynthesized: number
+    hypothesesFired: number
+    chainPlansFetched: number
+    chainPlansApplied: number
+    verificationsAttempted: number
+    verificationsConfirmed: number
+    goalsCreated: number
+    goalsProven: number
+  }
+  /** Security goals: the assessment goal plus one per verifier-proven HIGH+ finding. */
+  goals?: Array<{ id: string; objective: string; state: "open" | "proven"; provenBy?: string[] }>
 }
 
 /**
@@ -1407,6 +1428,27 @@ export class WorkflowRunner {
     let approvalAuditExecutor: InProcessExecutor | undefined
     const phaseProvenance = new Map<string, PlannedPhaseProvenance>()
     const actionDetails: Record<string, CheckpointActionDetail> = {}
+    // ── Phase 0: intelligence accounting (run scope, not try scope) ──
+    // Every checkpoint must state what the intelligence did, not just what
+    // the tools did. Counts accumulate here; INTEL_SUMMARY + audit-bundle.json
+    // close the loop at the end of the run. Declared here so the return
+    // below can read them even when the try block exits early.
+    const intel = {
+      hypothesesReceived: 0,
+      hypothesesSynthesized: 0,
+      hypothesesFired: 0,
+      chainPlansFetched: 0,
+      chainPlansApplied: 0,
+      verificationsAttempted: 0,
+      verificationsConfirmed: 0,
+      goalsCreated: 0,
+      goalsProven: 0,
+    }
+    interface RunGoal { id: string; objective: string; state: "open" | "proven"; provenBy?: string[] }
+    const runGoals: RunGoal[] = [
+      { id: `goal-${engagementId}`, objective: `substantiate assessment of ${target}`, state: "open" },
+    ]
+    intel.goalsCreated = 1
     // Carry the run target into the worker spawn env: a scope-authorized
     // loopback target needs ARGUS_ALLOW_INTERNAL_TARGETS=1 past the worker's
     // default-deny SSRF guard. Injected bridges (tests) keep their own env.
@@ -1489,7 +1531,7 @@ export class WorkflowRunner {
       })
       const executedCapabilities = new Set<Capability>()
       const insertedPhaseIds = new Set<string>()
-      const allHypotheses: Array<{ id: string; description: string; confidence: number; status: string }> = []
+      const allHypotheses: Array<{ id: string; description: string; confidence: number; status: string; suggestedCapability?: string }> = []
       // Diagnostics the findings list alone cannot show: why phases skipped,
       // what tools errored. Accumulated across phases and fed to the replan
       // LLM so it can diagnose thin coverage instead of guessing blind.
@@ -1703,6 +1745,27 @@ export class WorkflowRunner {
             engagementId,
             emit,
           )
+
+          // ── Phase 0 accounting + Phase 1.2 goal conclusion ──
+          // Count what verification actually did, then conclude goals DURING
+          // the run as evidence lands — not post-hoc. Only a verifier-passed
+          // HIGH+ finding concludes a goal; everything else stays open. A
+          // finished assessment with zero proven goals reports exactly that.
+          intel.verificationsAttempted += phaseFindings.length
+          for (const f of phaseFindings) {
+            if (f.verificationResult?.passed === true) intel.verificationsConfirmed++
+            if (f.verificationResult?.passed === true && f.severity >= 3) {
+              const gid = `goal-${f.id}`
+              if (!runGoals.some((g) => g.id === gid)) {
+                runGoals.push({ id: gid, objective: `prove: ${f.title}`, state: "proven", provenBy: [f.id] })
+                intel.goalsCreated++
+                intel.goalsProven++
+                store.appendAuditLog(engagementId, "GOAL_PROVEN",
+                  `${gid} proven by verifier-passed finding ${f.id} (${f.subtype ?? "unknown subtype"}, severity ${f.severity})`)
+                emit(`✓ Security goal proven: ${f.title}`)
+              }
+            }
+          }
         }
 
         for (const finding of phaseFindings) {
@@ -1801,10 +1864,34 @@ export class WorkflowRunner {
 
         // Accumulate hypotheses from hybrid phases for replan decisions
         if (result.hypotheses && result.hypotheses.length > 0) {
+          let fresh = 0
           for (const h of result.hypotheses) {
             if (!allHypotheses.some((existing) => existing.id === h.id)) {
               allHypotheses.push(h)
+              fresh++
             }
+          }
+          intel.hypothesesReceived += fresh
+        }
+        // Deterministic synthesis: the worker loads hypotheses from Postgres
+        // (absent in CLI runs) and nothing ever wrote any, so the consumer
+        // sat idle. Synthesize falsifiable hypotheses from actionable
+        // findings here so the decision loop always has something to act on.
+        // Runs BEFORE the replan block below so fresh hypotheses steer it.
+        {
+          const fresh = synthesizeHypotheses(allFindings, executedCapabilities)
+          let added = 0
+          for (const h of fresh) {
+            if (!allHypotheses.some((existing) => existing.id === h.id)) {
+              allHypotheses.push(h)
+              added++
+            }
+          }
+          if (added > 0) {
+            intel.hypothesesSynthesized += added
+            store.appendAuditLog(engagementId, "HYPOTHESIS_SYNTHESIZED",
+              `${added} hypothese(s) synthesized from ${phaseName} findings: ` +
+              fresh.slice(0, 5).map((h) => `${h.id}(${h.suggestedCapability})`).join("; "))
           }
         }
 
@@ -1886,6 +1973,7 @@ export class WorkflowRunner {
               })),
             })
             if (agResult.chain_plans && agResult.chain_plans.length > 0) {
+              intel.chainPlansFetched += agResult.chain_plans.length
               chainPlans = agResult.chain_plans
               emit(`⠋ Attack graph: ${agResult.chains.length} chain(s) detected, ${agResult.chain_plans.length} exploitation phase(s) available`)
               store.appendAuditLog(engagementId, "ATTACK_GRAPH",
@@ -1976,7 +2064,20 @@ export class WorkflowRunner {
               insertOffset++
               plan.errorRecovery[rp.phaseId] = rp.errorRecovery ?? "retry_once_then_skip"
               rp.errorRecovery = plan.errorRecovery[rp.phaseId]
-              phaseProvenance.set(rp.phaseId, plannedPhaseProvenance(rp, "replan"))
+              const prov = plannedPhaseProvenance(rp, "replan")
+              phaseProvenance.set(rp.phaseId, prov)
+              // Phase 0 accounting: which intelligence source actually caused
+              // work. hypothesesFired counts inserted phases that exist
+              // because of a hypothesis (honest attribution is tagged in the
+              // planner); chainPlansApplied counts attack-graph children.
+              if (prov.source === "replan-hypothesis") {
+                intel.hypothesesFired++
+                store.appendAuditLog(engagementId, "HYPOTHESIS_FIRED",
+                  `Phase ${rp.name} inserted because of unverified hypothese(s): ${prov.reason}`)
+                emit(`✓ Hypothesis fired: ${rp.name} — ${prov.reason}`)
+              } else if (prov.source === "replan-chain") {
+                intel.chainPlansApplied++
+              }
               phaseRecords.set(rp.phaseId, {
                 id: rp.phaseId,
                 engagementId,
@@ -2099,6 +2200,22 @@ export class WorkflowRunner {
           `⚠ Assessment ran degraded: ${degradations.length} step(s) skipped or failed — ${degradations.join(" | ")}`,
         )
       }
+      // ── Phase 0 checkpoint: state what the intelligence did ──
+      // Hypotheses received/synthesized/fired, chains fetched/applied,
+      // verifications attempted/confirmed, goals created/proven. A checkpoint
+      // fails unless these counts are present and non-vacuous where the run
+      // had the evidence to produce them.
+      try {
+        store.appendAuditLog(engagementId, "INTEL_SUMMARY",
+          `hypotheses received=${intel.hypothesesReceived} synthesized=${intel.hypothesesSynthesized} fired=${intel.hypothesesFired}; ` +
+          `chains fetched=${intel.chainPlansFetched} applied=${intel.chainPlansApplied}; ` +
+          `verifications attempted=${intel.verificationsAttempted} confirmed=${intel.verificationsConfirmed}; ` +
+          `goals created=${intel.goalsCreated} proven=${intel.goalsProven}`)
+      } catch { /* best-effort */ }
+      emit(`◆ Intelligence: ${intel.hypothesesReceived + intel.hypothesesSynthesized} hypothese(s) (${intel.hypothesesFired} fired), ` +
+        `${intel.chainPlansFetched} chain(s) fetched (${intel.chainPlansApplied} applied), ` +
+        `${intel.verificationsConfirmed}/${intel.verificationsAttempted} verified, ` +
+        `${intel.goalsProven}/${intel.goalsCreated} goal(s) proven`)
       emit(`✓ Assessment ${executionError ? "failed" : stopped ? "stopped" : "complete"}`)
     }
 
@@ -2117,6 +2234,8 @@ export class WorkflowRunner {
       ...(degradations.length > 0 ? { degradations } : {}),
       error: executionError?.message,
       allFindings,
+      intel: { ...intel },
+      goals: runGoals.map((g) => ({ ...g })),
     }
   }
 

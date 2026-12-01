@@ -551,14 +551,15 @@ export async function resumeCommand(
         degradations.map((degradation) => `- ${degradation}`).join("\n")
       : ""
 
-  // Generate report
+  // Generate report from the persisted store, not the in-memory accumulation
+  // (same reconciliation rule as `assess`: raw outputs must never inflate
+  // confirmed counts). Goals re-render when Phase 2 persists the ledger.
   if (!executionError) {
     const reportGen = new ReportGenerator()
-    const report = reportGen.generateMarkdown(
-      allFindings,
+    const report = reportGen.generateFromEngagement(
       engagementId,
-      engagement.target,
-      engagement.workflow,
+      "markdown",
+      store,
       persistedReportOptions(store, engagementId),
     )
     // Same reason as `assess`: a resumed run must leave its report on disk, not

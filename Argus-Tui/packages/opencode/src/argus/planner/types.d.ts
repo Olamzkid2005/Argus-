@@ -54,6 +54,7 @@ export interface Hypothesis {
     description: string;
     confidence: number;
     status: string;
+    suggestedCapability?: string;
 }
 /** An attack chain detected by the Python AttackGraph engine. */
 export interface AttackChain {

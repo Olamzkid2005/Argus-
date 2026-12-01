@@ -4,7 +4,7 @@ import { Capability, guessCapability } from "./capabilities"
 import { WorkflowRegistry } from "../workflows/registry"
 import { ToolRegistry } from "../workflows/tool-registry"
 import { detectTargetType, detectAuthState, determineRequiredCapabilities } from "./strategy"
-import { determineNewCapabilities, REPLAN_INSERTABLE } from "./replan-rules"
+import { determineNewCapabilities, capabilitiesFromHypotheses, REPLAN_INSERTABLE } from "./replan-rules"
 import { planDeterministic } from "./planDeterministic"
 import { resolvePipeline, formatPipelineGaps } from "./pipeline"
 import { LLMPlannerService } from "./llm-service"
@@ -435,12 +435,24 @@ export class WorkflowPlanner {
 
     // ── Build capability set from rule-based sources (findings, hypotheses) ──
     const newCapabilities = new Set<Capability>()
-    const capabilityProvenance = new Map<Capability, { source: "replan-rule" | "replan-llm" | "replan-chain"; by: string }>()
+    const capabilityProvenance = new Map<Capability, { source: "replan-rule" | "replan-llm" | "replan-chain" | "replan-hypothesis"; by: string }>()
     if (!ruleBudgetExhausted) {
       const ruleCaps = determineNewCapabilities(context)
       for (const cap of ruleCaps) {
         newCapabilities.add(cap)
         capabilityProvenance.set(cap, { source: "replan-rule", by: "local-planner" })
+      }
+      // ── Honest hypothesis attribution ──
+      // A capability suggested by BOTH findings and hypotheses keeps its
+      // rule provenance; only capabilities the findings alone would NOT have
+      // produced are tagged replan-hypothesis. That tag is the measurable
+      // claim "this phase exists because of a hypothesis" — anything looser
+      // would let rule-driven replans masquerade as hypothesis-driven ones.
+      const findingOnlyCaps = determineNewCapabilities({ ...context, hypotheses: [] })
+      for (const cap of capabilitiesFromHypotheses(context.hypotheses ?? [])) {
+        if (newCapabilities.has(cap) && !findingOnlyCaps.has(cap)) {
+          capabilityProvenance.set(cap, { source: "replan-hypothesis", by: "hypothesis-engine" })
+        }
       }
       // ── Chain-Plan-Driven Capabilities (rule-based, no LLM needed) ──
       // Attack-graph chains detected in prior phases already name the
@@ -689,14 +701,16 @@ export class WorkflowPlanner {
         target: context.target,
         requiredCapabilities: [cap],
         ...(gated ? { approvalGateName: "destructive_tools" } : {}),
-        config: {
-          replan: {
-            ...provenance,
-            reason:
-              provenance.source === "replan-rule"
-                ? `Rule-based replan for newly observed ${cap}`
-                : `Model suggested ${cap} after ${context.findings.length} accumulated finding(s)`,
-          },
+                  config: {
+            replan: {
+              ...provenance,
+              reason:
+                provenance.source === "replan-hypothesis"
+                  ? `Hypothesis-driven replan: unverified hypothese(s) call for ${cap}`
+                  : provenance.source === "replan-rule"
+                    ? `Rule-based replan for newly observed ${cap}`
+                    : `Model suggested ${cap} after ${context.findings.length} accumulated finding(s)`,
+            },
           ...(exploitPinned.length > 0 ? { preferredTools: exploitPinned } : {}),
         },
         previousPhaseResults: [],

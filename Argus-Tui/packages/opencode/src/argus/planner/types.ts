@@ -96,6 +96,12 @@ export interface Hypothesis {
   description: string
   confidence: number
   status: string
+  /**
+   * Capability that would verify or refute this hypothesis, set by
+   * deterministic synthesis or an attributing worker. Honored directly by
+   * `capabilitiesFromHypotheses` alongside the keyword fallback.
+   */
+  suggestedCapability?: string
 }
 
 /** An attack chain detected by the Python AttackGraph engine. */

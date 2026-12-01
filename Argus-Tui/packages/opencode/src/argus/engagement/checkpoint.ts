@@ -22,7 +22,7 @@
 import type { EngagementState, PhaseRecord } from "./types"
 import type { AssessmentPlan } from "../planner/types"
 
-export type CheckpointActionSource = "plan" | "replan-rule" | "replan-llm" | "replan-chain" | "retry" | "resume"
+  export type CheckpointActionSource = "plan" | "replan-rule" | "replan-llm" | "replan-chain" | "replan-hypothesis" | "retry" | "resume"
 
 export interface CheckpointProvenanceAction {
   tool: string

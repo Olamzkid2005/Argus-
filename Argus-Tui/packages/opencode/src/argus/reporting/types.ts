@@ -46,7 +46,7 @@ export interface ReportExecutionAction {
   error?: string
   /** Why this action was selected; never a secret value. */
   reason?: string
-  source?: "plan" | "replan-rule" | "replan-llm" | "replan-chain" | "retry" | "resume"
+  source?: "plan" | "replan-rule" | "replan-llm" | "replan-chain" | "replan-hypothesis" | "retry" | "resume"
   /** Operator, role reference, or worker identity label that chose it. */
   by?: string
   /** Tool-level actions actually issued inside this phase/action. */
@@ -125,6 +125,12 @@ export interface ReportContentOptions {
   coverageGaps?: string[]
   evidenceByFinding?: Record<string, ProofEvidencePackage[]>
   execution?: ReportExecutionSnapshot
+  /**
+   * Security goals for the proven-vs-finished distinction: a completed
+   * assessment with zero proven goals reports exactly that — finished is
+   * not proven. Only verifier-proven findings may conclude a goal.
+   */
+  goalStatus?: Array<{ id: string; objective: string; state: "open" | "proven"; provenBy?: string[] }>
 }
 
 export interface ReportSummary {

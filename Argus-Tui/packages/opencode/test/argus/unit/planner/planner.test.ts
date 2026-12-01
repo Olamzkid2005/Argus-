@@ -181,6 +181,35 @@ describe("WorkflowPlanner", () => {
       expect(result).toBeNull()
     })
 
+    test("tags replan-hypothesis only when findings alone would not produce the capability", async () => {
+      const planner = new WorkflowPlanner({} as any, {} as any, plannerDeps)
+      // Hypothesis names JWT_ANALYSIS; no finding suggests it → honest tag.
+      const hypOnly = makeContext({
+        hypotheses: [{ id: "hyp-1", description: "auth looks weak", confidence: 0.7, status: "UNVERIFIED", suggestedCapability: Capability.JWT_ANALYSIS }],
+      })
+      const hypResult = await planner.replan(hypOnly)
+      expect(hypResult).not.toBeNull()
+      expect(hypResult!.map((p: any) => p.requiredCapabilities[0])).toContain(Capability.JWT_ANALYSIS)
+      const hypPhase = hypResult!.find((p: any) => p.requiredCapabilities[0] === Capability.JWT_ANALYSIS)
+      expect((hypPhase as any).config.replan.source).toBe("replan-hypothesis")
+
+      // Same hypothesis, but a jwt finding ALSO suggests the capability →
+      // the phase exists because of the rule, not the hypothesis.
+      const finding = {
+        id: "f-1", title: "JWT", severity: 2 as any, confidence: 1 as any,
+        status: "PENDING", description: "jwt", subtype: "jwt",
+        tool: "scanner", phase: "recon",
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      }
+      const both = makeContext({
+        findings: [finding as any],
+        hypotheses: [{ id: "hyp-1", description: "auth looks weak", confidence: 0.7, status: "UNVERIFIED", suggestedCapability: Capability.JWT_ANALYSIS }],
+      })
+      const bothResult = await planner.replan(both)
+      const bothPhase = bothResult!.find((p: any) => p.requiredCapabilities[0] === Capability.JWT_ANALYSIS)
+      expect((bothPhase as any).config.replan.source).toBe("replan-rule")
+    })
+
     test("returns new phases for unhandled capabilities", async () => {
       const planner = new WorkflowPlanner({} as any, {} as any, plannerDeps)
       const ctx = makeContext({

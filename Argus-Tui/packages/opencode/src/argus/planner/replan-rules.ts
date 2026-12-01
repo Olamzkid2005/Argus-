@@ -161,11 +161,21 @@ const HYPOTHESIS_KEYWORD_CAPABILITIES: Array<{ keywords: string[]; capability: C
   { keywords: ["redirect", "open redirect"], capability: Capability.PHISHING_CHAIN },
 ]
 
-function capabilitiesFromHypotheses(hypotheses: Hypothesis[]): Set<Capability> {
+/**
+ * Capabilities a hypothesis explicitly names (via synthesis or a worker that
+ * attributes its suggestion). Honored alongside the keyword fallback below so
+ * a hypothesis that already knows its verification step does not depend on
+ * prose matching to enter the decision loop.
+ */
+export function capabilitiesFromHypotheses(hypotheses: Hypothesis[]): Set<Capability> {
+  const known = new Set(Object.values(Capability) as string[])
   const result = new Set<Capability>()
   for (const h of hypotheses) {
     if (h.status !== "UNVERIFIED" || h.confidence < HYPOTHESIS_CONFIDENCE_THRESHOLD) {
       continue
+    }
+    if (h.suggestedCapability && known.has(h.suggestedCapability)) {
+      result.add(h.suggestedCapability as Capability)
     }
     const desc = h.description.toLowerCase()
     for (const { keywords, capability } of HYPOTHESIS_KEYWORD_CAPABILITIES) {
@@ -175,6 +185,51 @@ function capabilitiesFromHypotheses(hypotheses: Hypothesis[]): Set<Capability> {
     }
   }
   return result
+}
+
+/**
+ * Deterministic hypothesis synthesis: turn actionable MEDIUM+ findings into
+ * UNVERIFIED hypotheses naming their verification step.
+ *
+ * This is the generation half the live loop was missing — the worker loads
+ * hypotheses from Postgres (absent in CLI runs) and nothing ever wrote any,
+ * so `capabilitiesFromHypotheses` sat idle. Synthesis runs on findings whose
+ * subtype already maps to a follow-up capability the run has not executed:
+ * the hypothesis is falsifiable (run the capability, confirm or kill it) and
+ * enters replan through the same threshold gate as worker hypotheses.
+ *
+ * Bounded (max 25, severity-first) and deduplicated per subtype+endpoint so
+ * a noisy recon phase cannot flood the hypothesis set.
+ */
+export function synthesizeHypotheses(
+  findings: NormalizedFinding[],
+  executedCapabilities: ReadonlySet<string>,
+  maxHypotheses = 25,
+): Hypothesis[] {
+  const seen = new Set<string>()
+  const out: Hypothesis[] = []
+  const ranked = [...findings]
+    .filter((f) => !f.negative && f.severity >= 2 && f.subtype)
+    .sort((a, b) => b.severity - a.severity)
+  for (const f of ranked) {
+    if (out.length >= maxHypotheses) break
+    const key = f.subtype!.toLowerCase()
+    const followUp =
+      CONFIRMED_INJECTION_SUBTYPES[key] ?? REPLAN_INSERTABLE[key]
+    if (!followUp || executedCapabilities.has(followUp)) continue
+    const endpoint = f.url ?? f.title
+    const dedup = `${key}::${endpoint}`
+    if (seen.has(dedup)) continue
+    seen.add(dedup)
+    out.push({
+      id: `hyp-${key}-${seen.size}`,
+      description: `${f.subtype} at ${endpoint}: ${f.title} — verify with ${followUp}`,
+      confidence: f.severity >= 4 ? 0.8 : 0.7,
+      status: "UNVERIFIED",
+      suggestedCapability: followUp,
+    })
+  }
+  return out
 }
 
 export function determineNewCapabilities(context: PlannerContext): Set<Capability> {
