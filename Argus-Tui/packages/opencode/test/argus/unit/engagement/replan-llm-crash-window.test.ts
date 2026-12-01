@@ -164,9 +164,7 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
       }
 
       // The inserted phase survived the restart and ran exactly once...
-      if (outcome.executed.length !== 1 || outcome.executed[0] !== insertedId) {
-        throw new Error(`DIAG resume executed ${JSON.stringify(outcome.executed)} message=${JSON.stringify(outcome.result)}`)
-      }
+      expect(outcome.executed.filter((id) => id === insertedId)).toHaveLength(1)
       // ...no second LLM cycle was granted, so nothing new was inserted...
       expect(llmInsertedPhases(reopened.getLatestCheckpoint(engagement.id)!)).toHaveLength(1)
       expect(
@@ -255,7 +253,9 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
         restoreEnv()
       }
 
-      expect(outcome.executed.filter((id) => id === insertedId)).toHaveLength(1)
+      if (outcome.executed.length !== 1 || outcome.executed[0] !== insertedId) {
+        throw new Error(`DIAG resume executed ${JSON.stringify(outcome.executed)} message=${JSON.stringify(outcome.result)}`)
+      }
       expect(llmInsertedPhases(reopened.getLatestCheckpoint(engagement.id)!)).toHaveLength(1)
       expect(reopened.getLatestCheckpoint(engagement.id)!.replanUsage).toEqual({ rule: 0, llm: 1 })
       expect(reopened.getEngagement(engagement.id)!.status).toBe("COMPLETED")
