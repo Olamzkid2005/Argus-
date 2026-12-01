@@ -1421,6 +1421,7 @@ export const UncoverTool = Tool.define(
 const VerificationAgentToolParameters = Schema.Struct({
     "target": Schema.String.annotate({ description: "Target URL to verify against" }),
     "extra": Schema.optional(Schema.String.annotate({ description: "JSON-encoded extra parameters (e.g. {\"tech_stack\":[\"apache\"]})" })),
+    "findings": Schema.optional(Schema.String.annotate({ description: "JSON array of accumulated findings to verify (trusted caller-supplied data, bounded to 50)" })),
   })
 export const VerificationAgentTool = Tool.define(
   "verification-agent",

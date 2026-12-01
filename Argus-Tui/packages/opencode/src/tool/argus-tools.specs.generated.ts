@@ -834,7 +834,7 @@ export const VerificationAgentToolSpec: RegistryToolSpec = {
     toolName: "verification_agent",
     command: "python3",
     args: ["argus-workers/tools/run_agent_tool.py", "verification_agent"],
-    params: [{ name: "target", flag: "--target" }, { name: "extra", flag: "--extra" }],
+    params: [{ name: "target", flag: "--target" }, { name: "extra", flag: "--extra" }, { name: "findings", flag: "--findings" }],
     timeoutMs: 300000,
     requiredEnv: [],
     phases: ["deep_scan", "analyze"],
