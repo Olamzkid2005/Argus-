@@ -1390,7 +1390,18 @@ class ReActAgent:
         return None
 
     def _validate_arguments(self, action: AgentAction) -> bool:
-        """Validate tool arguments against schema, including target scope."""
+        """Validate tool arguments against schema, including target scope.
+
+        Authorization is fail-closed (D7). An action whose engagement, scope or
+        validator cannot be established is refused rather than allowed: the
+        previous behaviour returned ``True`` for an unregistered tool and
+        skipped the scope check entirely when ``load_authorized_scope`` raised
+        or returned nothing, which turned a database outage into unrestricted
+        execution. ``ScopeValidator.validate_target`` is the same gate the tool
+        runner and swarm use, including the documented
+        ``ARGUS_ALLOW_UNSCOPED=1`` development opt-in and the
+        ``ARGUS_ALLOWED_TARGETS`` fallback for local (SQLite) engagements.
+        """
         tool_meta = None
         for t in self.registry.list_tools():
             if t.get("name") == action.tool:
@@ -1398,7 +1409,12 @@ class ReActAgent:
                 break
 
         if not tool_meta:
-            return True
+            logger.warning(
+                "Blocked action for unregistered tool '%s': no schema and no "
+                "authorization can be established",
+                action.tool,
+            )
+            return False
 
         params = tool_meta.get("parameters", [])
         for param in params:
@@ -1415,90 +1431,114 @@ class ReActAgent:
         # that was duplicated from tools/scope_validator.py into this method.
         from urllib.parse import urlparse
 
-        # Lazily load ScopeValidator with engagement scope for full validation
-        _scope_validator = None
         _target_params = ["target", "url", "host", "hostname", "domain", "endpoint"]
+        _requested_targets = [
+            (param_name, action.arguments.get(param_name))
+            for param_name in _target_params
+            if action.arguments.get(param_name)
+        ]
+        # A tool that reaches no target has no scope decision to make; its
+        # authorization is the permission/action-policy layer's job. Every
+        # action that does name a target must be authorized before execution.
+        if not _requested_targets:
+            return True
 
-        # Try to create a ScopeValidator with the engagement's authorized scope
-        if self.engagement_id:
+        # An autonomous action has to name the engagement it is authorized for;
+        # without it no scope can be resolved and nothing may execute.
+        if not self.engagement_id:
+            logger.warning(
+                "Blocked tool '%s': no engagement identity, so no authorized "
+                "scope can be established for target '%s'",
+                action.tool,
+                _requested_targets[0][1],
+            )
+            return False
+
+        # Build the validator once per action. A scope that cannot be loaded is
+        # a denial, not a reason to skip validation: the validator itself is
+        # what applies the ARGUS_ALLOW_UNSCOPED / ARGUS_ALLOWED_TARGETS policy.
+        from tools.scope_validator import ScopeValidator, ScopeViolationError
+
+        try:
+            from orchestrator_pkg.engagement import EngagementService
+
+            _authorized_scope = EngagementService.load_authorized_scope(
+                self.engagement_id
+            )
+        except Exception as e:
+            logger.warning(
+                "Blocked tool '%s': could not load the authorized scope for "
+                "engagement %s (%s) — failing closed",
+                action.tool,
+                self.engagement_id,
+                e,
+            )
+            return False
+
+        try:
+            _scope_validator = ScopeValidator(self.engagement_id, _authorized_scope)
+        except Exception as e:
+            logger.warning(
+                "Blocked tool '%s': scope validator unavailable for engagement %s "
+                "(%s) — failing closed",
+                action.tool,
+                self.engagement_id,
+                e,
+            )
+            return False
+
+        for param_name, target in _requested_targets:
+            # Step 1: SSRF / internal target check
+            hostname = urlparse(target).hostname
+            if not hostname:
+                # urlparse treats scheme-less targets (e.g. "169.254.169.254")
+                # as paths — .hostname is None. Use raw split instead.
+                hostname = target.split("/")[0].split(":")[0]
+
+            # Internal targets are permitted only with BOTH the operator's
+            # explicit opt-in (ARGUS_ALLOW_INTERNAL_TARGETS) and an explicit
+            # scope entry; cloud metadata/link-local stay blocked regardless.
+            # Opt-in alone is not authorization, and the decision travels the
+            # same way as for any other target (the engagement validator).
             try:
-                from orchestrator_pkg.engagement import EngagementService
-                from tools.scope_validator import ScopeValidator
-
-                _authorized_scope = EngagementService.load_authorized_scope(
-                    self.engagement_id
-                )
-                if _authorized_scope:
-                    _scope_validator = ScopeValidator(
-                        self.engagement_id, _authorized_scope
-                    )
+                _authorized_internal = _scope_validator.is_in_scope(target)
             except Exception:
-                logger.debug(
-                    "Could not create scope validator for engagement %s in agent",
-                    self.engagement_id,
-                    exc_info=True,
+                _authorized_internal = False
+            if ScopeValidator.is_blocked_internal_target(
+                hostname, authorized=_authorized_internal
+            ):
+                logger.warning(
+                    "Blocked internal target '%s' (param=%s) for tool '%s' — "
+                    "requires ARGUS_ALLOW_INTERNAL_TARGETS=1 and an explicit "
+                    "scope entry",
+                    target,
+                    param_name,
+                    action.tool,
                 )
+                return False
 
-        for param_name in _target_params:
-            target = action.arguments.get(param_name, "")
-            if target:
-                try:
-                    from tools.scope_validator import (
-                        ScopeValidator,
-                        ScopeViolationError,
-                    )
-
-                    # Step 1: SSRF / internal target check
-                    hostname = urlparse(target).hostname
-                    if not hostname:
-                        # urlparse treats scheme-less targets (e.g. "169.254.169.254")
-                        # as paths — .hostname is None. Use raw split instead.
-                        hostname = target.split("/")[0].split(":")[0]
-
-                    # Internal targets are permitted only with BOTH the operator's
-                    # explicit opt-in (ARGUS_ALLOW_INTERNAL_TARGETS) and an explicit
-                    # scope entry; cloud metadata/link-local stay blocked regardless.
-                    # Opt-in alone is not authorization, and the decision travels the
-                    # same way as for any other target (the engagement validator).
-                    _authorized_internal = False
-                    if _scope_validator is not None:
-                        try:
-                            _authorized_internal = _scope_validator.is_in_scope(target)
-                        except Exception:
-                            _authorized_internal = False
-                    if ScopeValidator.is_blocked_internal_target(
-                        hostname, authorized=_authorized_internal
-                    ):
-                        logger.warning(
-                            "Blocked internal target '%s' (param=%s) for tool '%s' — "
-                            "requires ARGUS_ALLOW_INTERNAL_TARGETS=1 and an explicit "
-                            "scope entry",
-                            target,
-                            param_name,
-                            action.tool,
-                        )
-                        return False
-
-                    # Step 2: Engagement scope validation
-                    if _scope_validator is not None:
-                        try:
-                            _scope_validator.validate_target(target)
-                        except ScopeViolationError as _e:
-                            logger.warning(
-                                "Blocked out-of-scope target '%s' (param=%s) for tool '%s': %s",
-                                target,
-                                param_name,
-                                action.tool,
-                                _e,
-                            )
-                            return False
-                except Exception as e:
-                    logger.debug(
-                        "Target validation failed for '%s' (param=%s): %s",
-                        target,
-                        param_name,
-                        e,
-                    )
+            # Step 2: Engagement scope validation (fail closed)
+            try:
+                _scope_validator.validate_target(target)
+            except ScopeViolationError as _e:
+                logger.warning(
+                    "Blocked out-of-scope target '%s' (param=%s) for tool '%s': %s",
+                    target,
+                    param_name,
+                    action.tool,
+                    _e,
+                )
+                return False
+            except Exception as e:
+                logger.warning(
+                    "Blocked tool '%s': scope validation failed for '%s' "
+                    "(param=%s): %s — failing closed",
+                    action.tool,
+                    target,
+                    param_name,
+                    e,
+                )
+                return False
 
         return True
 

@@ -134,13 +134,29 @@ class TestReactAgentScope:
         action = self._make_action(target="http://metadata.google.internal")
         assert agent._validate_arguments(action) is False
 
-    def test_allows_public_target(self):
-        """Safe: public hostname passes SSRF check."""
+    def test_allows_public_target(self, monkeypatch):
+        """Safe: a public hostname the engagement authorizes passes."""
         from agent.react_agent import ReActAgent
+        from orchestrator_pkg.engagement import EngagementService
+
+        monkeypatch.setattr(
+            EngagementService,
+            "load_authorized_scope",
+            staticmethod(lambda _id: {"domains": ["example.com"], "ipRanges": []}),
+        )
+        registry = self._make_registry()
+        agent = ReActAgent(registry, engagement_id="eng-scope-test")
+        action = self._make_action(target="https://example.com/api")
+        assert agent._validate_arguments(action) is True
+
+    def test_public_target_without_an_engagement_is_denied(self):
+        """No engagement identity: no authorization can be established (D7)."""
+        from agent.react_agent import ReActAgent
+
         registry = self._make_registry()
         agent = ReActAgent(registry)
         action = self._make_action(target="https://example.com/api")
-        assert agent._validate_arguments(action) is True
+        assert agent._validate_arguments(action) is False
 
     def test_allows_non_target_param(self):
         """Tool args without target-related params pass SSRF check."""

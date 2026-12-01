@@ -101,6 +101,23 @@ def tool_registry():
     return registry
 
 
+@pytest.fixture(autouse=True)
+def authorized_agent_environment(monkeypatch):
+    """Run these orchestration tests under the documented unrestricted mode.
+
+    This module exercises agent orchestration (tool selection, ordering,
+    fallback), not authorization. Since D7, an action that names a target must
+    resolve an authorized scope, and the deterministic fallback still carries
+    the phase-prefixed task as its target until D3 lands — which no scope can
+    authorize. The documented ``ARGUS_ALLOW_UNSCOPED=1`` development opt-in is
+    the explicit operator decision for exactly that case; authorization itself
+    is covered by ``tests/test_scope_fail_closed.py``.
+    """
+    monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+    monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
+    yield
+
+
 class TestFullAgentScan:
     """Integration tests for full agent-driven scan pipeline."""
 
@@ -260,7 +277,7 @@ class TestAgentFallbackRegression:
                 name, make_fn(name), {"name": name, "description": "", "parameters": []}
             )
 
-        agent = ReActAgent(registry, max_iterations=10)
+        agent = ReActAgent(registry, max_iterations=10, engagement_id="eng-order")
         original = ReActAgent.PHASE_TOOLS
         ReActAgent.PHASE_TOOLS = {"scan": ["z_tool", "a_tool", "m_tool"]}
         agent._phase = "scan"

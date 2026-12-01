@@ -1,0 +1,121 @@
+# Argus Autonomy Reliability — Baseline (Batch 0)
+
+**Baseline commit:** `de4e2f1567630e85a4a8802651edcd77eb8a9540` (`fix(ci): green Python and unit jobs`)
+**Audited:** current HEAD, verified identical to the requested baseline (`git rev-list --count baseline..HEAD` = 0)
+**Scope:** `argus-workers` (Python autonomy substrate) with the TypeScript path checked for the same defects.
+
+## Method
+
+1. Each defect was re-verified against HEAD — nothing was carried over from an earlier audit.
+2. Each defect was reproduced by executing the real code path (script: the checks in section *Reproduction* below), not by reading alone.
+3. Defects that need persistence were reproduced against a dedicated, isolated PostgreSQL database, not the deployment database.
+4. Existing test suites were run before any change to establish the real baseline.
+
+### Verification environment
+
+| Item | Value |
+|---|---|
+| PostgreSQL | 15.17 (`/opt/local/lib/postgresql15`), superuser `mac` available on localhost |
+| Audit database | `argus_audit`, owned by `argus_user`, isolated from the deployment database `argus_pentest` |
+| Migrations applied | 43 (001 → 042), fresh database, all succeeded |
+| Tables | 58 in `public` |
+| Python | `argus-workers/venv` (3.11) |
+| Redis | not required for the checks below |
+
+> **Working-tree note.** `database/migrations/042_agent_continuity_journal.sql`,
+> `agent/continuity_repository.py` and `tests/test_agent_continuity_journal.py`
+> are untracked files present in the working tree but **not** in the baseline
+> commit. They were not authored in this audit and are not relied on by any fix.
+> The audit database was migrated with them present; that is recorded here so a
+> later reader is not surprised by the extra table.
+
+### Test baseline (before any change)
+
+| Suite | Result |
+|---|---|
+| `tests/test_orchestrator*.py` (8 files, non-DB) | 127 passed |
+| `tests/test_react_agent.py`, hypothesis suites | 115 passed, 8 deselected |
+| `tests/test_graph_*.py` (non-DB) | 166 passed |
+| swarm/delegation/control-plane without DB | 143 passed, 77 skipped |
+| `tests/test_control_plane*.py` **with the audit DB** | 42 passed (previously 32/32 skipped) |
+| `tests/test_graph_repository.py`, `tests/test_graph_ingestion.py` **with DB** | 95 passed |
+
+The control-plane and graph-repository suites are only meaningful with a
+database. On a machine without PostgreSQL they skip, which is why their runtime
+behaviour was previously unverified rather than proven broken.
+
+## Defect register (all reproduced at HEAD)
+
+| ID | Exists | Reproduced | Root cause (file:line at baseline) | Path | Batch |
+|---|---|---|---|---|---|
+| D1 | Yes | Yes | `tools/verification_agent.py:104-118` emits `verification_status`, drops `status`; `finding_repository.py:736,767` persists `status` (`COALESCE(...,'PENDING')`); `goal_proof.py:78` filters on `status` | Python | 3 |
+| D2 | Yes | Yes | `tools/verification_agent.py:30` reads `ctx._verification_input`; only tests ever set it; `run_agent_tool.py`/`mcp_server.py:1297-1315` forward engagement/goal/intent but no findings | Python | 3 |
+| D3 | Yes | Yes | `agent/react_agent.py:1360` `_deterministic_plan` uses the raw `task` as `target`; `run()` parses `initial_target` (`2343-2354`) but `plan_next_action` (`2479`) never receives it | Python | 2 |
+| D4 | Yes | Yes | `orchestrator.py:2018-2057` `_check_timeout` uses `min(start_time, engagements.created_at)`; nothing resets `created_at`; `get_remaining_time()` (`2074`) uses a different clock | Python | 2 |
+| D5 | Yes | Yes (DB) | `control_plane/store.py:626` and `:830` set `state='concluded'` from a self-declared fact; `goal_proof.py:3` claims the opposite invariant | Python | 5 |
+| D6 | Yes | Yes | `orchestrator.py:1034` passes `getattr(self, "decision_repo", None)`; the repository is only a local at `:509`, never an attribute | Python | 6 |
+| D7 | Yes | Yes | `react_agent.py:1392` returned `True` for unregistered tools and skipped scope validation when the scope could not be loaded | Python | **1 (done)** |
+| D8 | Yes | Yes | `orchestrator.py:928` saves findings, then `:941` runs verification that only mutates in-memory dicts; nothing re-persists | Python | 4 |
+| D9 | Yes | Yes | `orchestrator.py:_run_scan_with_fallback` passes the full `targets` list to `DeterministicRuntime` and ignores `_agent_fallback_targets` | Python | 6 |
+
+### Reproduction evidence (executed)
+
+```
+D1: promoter says CONFIRMED; normalized has status=None; persisted row status=PENDING;
+    proof_status kept in evidence='reproduced'
+D2: no _verification_input in production ctx -> status=success_empty, findings=0
+D3: fallback action tool=api-spec target='scan: http://127.0.0.1:8080/app' host=None
+D4: 3h-old engagement raised EngagementTimeoutError at first _check_timeout
+    (HARD_TIMEOUT_SECONDS=7200)
+D5: goal state=concluded with 0 finding node(s) — bootstrap concluded it from a
+    self-declared fact, bypassing prove_goal_from_findings
+D6: SwarmOrchestrator received decision_repo=None
+D7: scope load raised, yet out-of-scope target allowed=True; unknown tool allowed=True
+D8: verifier marked in-memory _verified=True, finding status=None, persistence calls=0
+D9: outer fallback ran DeterministicRuntime on ['http://t1','http://t2'] while both were
+    already covered by the inner per-target fallback
+```
+
+### TypeScript path
+
+| Defect | TypeScript equivalent? | Evidence |
+|---|---|---|
+| D1, D2, D5, D6, D8, D9 | No | TS has its own SQLite store and verifier pipeline; it does not write the PostgreSQL graph or use the Python verification agent |
+| D3 | No | `planner/planDeterministic.ts:15-31` threads the resolved `target` into every phase request |
+| D4 | No | No engagement-creation-based timeout in `workflow-runner.ts` |
+| D7 | No (separate, already strict) | `browser/scope-guard.ts:60-80` throws `BrowserScopeError` on unparseable targets — fail closed |
+
+## Batch 1 — D7 implemented
+
+**Root cause.** Authorization failure was indistinguishable from "no scope
+configuration": `_validate_arguments` skipped the scope check when
+`load_authorized_scope` returned nothing (which is also what it returns when the
+database is unavailable, because the loader swallows the error), and returned
+`True` for any tool it could not find in the registry.
+
+**Change.** `agent/react_agent.py::_validate_arguments` now:
+
+1. requires an engagement identity;
+2. treats a scope-load failure as a denial;
+3. always constructs the engagement's `ScopeValidator` (the same gate the tool
+   runner and swarm use) and validates every target-bearing parameter;
+4. denies unregistered tools;
+5. keeps the documented `ARGUS_ALLOW_UNSCOPED=1` development opt-in and the
+   `ARGUS_ALLOWED_TARGETS` fallback, because those are explicit operator
+   decisions, not failure paths;
+6. keeps the internal/cloud-metadata policy unchanged.
+
+**Tests.** `tests/test_scope_fail_closed.py` — 15 tests: missing engagement,
+scope-load failure, no scope, malformed scope, validator-init failure, unknown
+tool, out-of-scope, in-scope, wildcard semantics, per-engagement isolation,
+documented opt-in, metadata endpoint blocked under opt-in, authorized internal
+lab target, deterministic-fallback action gated, shared gate denies without
+scope.
+
+**Verification.** 15/15 new tests pass; 107 related agent/swarm tests pass.
+
+## Rollback
+
+Batch 1 is a single commit touching `agent/react_agent.py` plus one new test
+file and this document. Revert with `git revert <batch-1-sha>`; no migration,
+no data change, no configuration change is involved.
