@@ -341,6 +341,25 @@ export async function resumeCommand(
     insertedPhaseIds.add(ep.id)
   }
 
+  // Replan budgets are engagement-lifetime, not process-lifetime. The
+  // checkpoint records the cycles already consumed, because the phase count
+  // above only approximates the rule counter and says nothing at all about the
+  // independent LLM counter: restoring it as 0 gave every restart a fresh LLM
+  // budget, so a resumed run inserted phases the approved limits never allowed.
+  // A checkpoint written before this snapshot keeps the conservative count.
+  let llmReplanCount = 0
+  const storedReplanUsage = checkpoint.replanUsage
+  if (storedReplanUsage) {
+    replanCount = storedReplanUsage.rule
+    llmReplanCount = storedReplanUsage.llm
+    store.appendAuditLog(
+      engagementId,
+      "RESUME_REPLAN_BUDGET",
+      `Restored replan usage from checkpoint: rule=${replanCount}/${storedLimitNumber("maxReplans") ?? "default"} ` +
+        `llm=${llmReplanCount}/${storedLimitNumber("llmMaxReplans") ?? "default"}`,
+    )
+  }
+
   // Execute phases with replan support
   const allFindings: NormalizedFinding[] = [...existingFindings]
   let executionError: Error | null = null
@@ -474,9 +493,11 @@ export async function resumeCommand(
           // whatever the environment happens to say after the restart.
           maxReplans: storedLimitNumber("maxReplans"),
           llmMaxReplans: storedLimitNumber("llmMaxReplans"),
+          llmReplanCount,
         }
         const replanPhases = await planner.replan(replanCtx)
         replanCount = replanCtx.replanCount
+        llmReplanCount = replanCtx.llmReplanCount ?? llmReplanCount
 
         if (replanPhases && replanPhases.length > 0) {
           emit({ type: "phase_replan", count: replanPhases.length })
@@ -529,6 +550,7 @@ export async function resumeCommand(
         scope: checkpoint.scope,
         model: checkpoint.model,
         limits: checkpoint.limits,
+        replanUsage: { rule: replanCount, llm: llmReplanCount },
         secretRefs: checkpoint.secretRefs,
         proofStatus: checkpoint.proofStatus,
         budgetUsage,

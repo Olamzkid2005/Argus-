@@ -154,7 +154,11 @@ describe("resume validation", () => {
 describe("resumeCommand degradation reporting", () => {
   async function seedResume(
     storeName: string,
-    options: { planDegradations?: string[] } = {},
+    options: {
+      planDegradations?: string[]
+      limits?: Record<string, number | string | null>
+      replanUsage?: { rule: number; llm: number }
+    } = {},
   ) {
     const { buildCheckpoint } = await import("../../../../src/argus/engagement/checkpoint")
     const { scopeEntriesFor } = await import("../../../../src/argus/browser/scope-guard")
@@ -223,6 +227,8 @@ describe("resumeCommand degradation reporting", () => {
         plan: plan as never,
         phases,
         scope: scopeEntriesFor(engagement.target),
+        limits: options.limits,
+        replanUsage: options.replanUsage,
         budgetUsage: {
           llmCalls: 0,
           llmFailures: 0,
@@ -258,6 +264,30 @@ describe("resumeCommand degradation reporting", () => {
       },
     }
   }
+
+  test("carries consumed replan cycles across a restart instead of granting a fresh LLM budget", async () => {
+    const { store, engagement } = await seedResume("resume-replan-budget", {
+      limits: { maxReplans: 2, llmMaxReplans: 2 },
+      replanUsage: { rule: 2, llm: 2 },
+    })
+    const { resumeCommand } = await import("../../../../src/argus/commands/resume")
+
+    await resumeCommand(engagement.id, {
+      storeOverride: store,
+      bridgeOverride: bridge,
+      executorOverride: executorReturning({ status: "completed" }),
+    })
+
+    // The budget bounds the engagement, not the process: a restart must inherit
+    // the cycles already spent, or the LLM gets a second allowance and inserts
+    // phases the approved limits never permitted.
+    const restored = store
+      .getAuditLog(engagement.id)
+      .find((entry) => entry.eventType === "RESUME_REPLAN_BUDGET")
+    expect(restored?.message).toContain("rule=2/2")
+    expect(restored?.message).toContain("llm=2/2")
+    expect(store.getLatestCheckpoint(engagement.id)?.replanUsage).toEqual({ rule: 2, llm: 2 })
+  })
 
   test("emits degradation lines for skipped coverage and failed phases", async () => {
     const { store, engagement } = await seedResume("resume-degraded", {

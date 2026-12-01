@@ -198,6 +198,7 @@ async function saveRunCheckpoint(params: {
   startedAt: string
   completedAt?: string
   limits?: Record<string, number | string | null>
+  replanUsage?: { rule: number; llm: number }
   actionDetails?: Record<string, CheckpointActionDetail>
 }): Promise<void> {
   const store = params.store as IEngagementStore & {
@@ -242,6 +243,7 @@ async function saveRunCheckpoint(params: {
     secretRefs: params.roles.map((role) => `credential:${role}`),
     authIdentities,
     limits: params.limits,
+    replanUsage: params.replanUsage,
     proofStatus,
     observations: params.findings.map(
       (finding) => `${finding.tool ?? "unknown"}: ${finding.url ?? finding.title}`,
@@ -1435,6 +1437,12 @@ export class WorkflowRunner {
     let approvalAuditExecutor: InProcessExecutor | undefined
     const phaseProvenance = new Map<string, PlannedPhaseProvenance>()
     const actionDetails: Record<string, CheckpointActionDetail> = {}
+    // Replan cycles consumed by this run. Declared outside the execution `try`
+    // so the finally-block checkpoint can record them: the budget bounds the
+    // engagement, and a restart must inherit what was already spent instead of
+    // receiving a fresh allowance.
+    let replanCount = 0
+    let llmReplanCount = 0
     // ── Phase 0: intelligence accounting (run scope, not try scope) ──
     // Every checkpoint must state what the intelligence did, not just what
     // the tools did. Counts accumulate here; INTEL_SUMMARY + audit-bundle.json
@@ -1548,8 +1556,6 @@ export class WorkflowRunner {
         const t = s.trim().replace(/\s+/g, " ").slice(0, 300)
         if (t && !arr.includes(t) && arr.length < 30) arr.push(t)
       }
-      let replanCount = 0
-      let llmReplanCount = 0
       const targetType = detectTargetType(target)
       const authState = detectAuthState(target)
       for (const initialPhase of plan.phases) {
@@ -1835,6 +1841,7 @@ export class WorkflowRunner {
             llmMaxReplans: configLlmMaxReplans ?? null,
             deadlineAt: process.env.ARGUS_DEADLINE_AT ?? null,
           },
+          replanUsage: { rule: replanCount, llm: llmReplanCount },
           actionDetails: { ...actionDetails },
         })
 
@@ -2183,6 +2190,7 @@ export class WorkflowRunner {
             llmMaxReplans: configLlmMaxReplans ?? null,
             deadlineAt: process.env.ARGUS_DEADLINE_AT ?? null,
           },
+          replanUsage: { rule: replanCount, llm: llmReplanCount },
           actionDetails: { ...actionDetails },
         })
         store.saveFindings(engagementId, allFindings)
