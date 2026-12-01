@@ -31,6 +31,7 @@ must not depend on a model being reachable.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import sqlite3
@@ -125,8 +126,21 @@ class EngagementMemory:
 
     @classmethod
     def from_dict(cls, data: dict) -> EngagementMemory:
+        """Build a memory from stored data, owning its mutable values.
+
+        The deep copy is not cosmetic: replaying a journal tail onto a restored
+        memory mutates lists in place, and a shallow copy would write those
+        mutations back into the snapshot that was restored from — quietly
+        turning a snapshot of sequence 20 into a snapshot that contains 21.
+        """
         known = set(cls.__dataclass_fields__)
-        return cls(**{key: value for key, value in (data or {}).items() if key in known})
+        return cls(
+            **{
+                key: copy.deepcopy(value)
+                for key, value in (data or {}).items()
+                if key in known
+            }
+        )
 
 
 # --- Event reduction --------------------------------------------------------
@@ -231,6 +245,12 @@ def _reduce_tool_completed(memory: EngagementMemory, event: ContinuityEvent) -> 
     completed = {
         **action,
         "success": bool(event.payload.get("success", True)),
+        # Whether the tool actually reported an outcome. Missing is not success:
+        # an interrupted execution must stay distinguishable from a clean one.
+        "success_recorded": "success" in event.payload,
+        # Explicit experiment classification, when the tool/report supplied one.
+        # Compaction reads it and never reclassifies an inconclusive result.
+        "outcome": str(event.payload.get("outcome", "") or ""),
         "summary": event.payload.get("summary", ""),
         "finding_count": event.payload.get("finding_count", 0),
     }
@@ -684,15 +704,35 @@ class ContinuityMemory:
         # cursor, so a newer writer's events are surfaced instead of skipped.
         self.allow_unknown_events = allow_unknown_events
 
-    def reconstruct(self, engagement_id: str) -> ReconstructionResult:
-        """Apply every journal event not yet incorporated into the memory."""
+    def reconstruct(
+        self,
+        engagement_id: str,
+        *,
+        up_to_sequence: int | None = None,
+        start_memory: EngagementMemory | None = None,
+    ) -> ReconstructionResult:
+        """Apply every journal event not yet incorporated into the memory.
+
+        Args:
+            engagement_id: Engagement whose journal is replayed.
+            up_to_sequence: Stop at this sequence even if the journal is longer.
+                Compaction uses it to rebuild exactly the state its snapshot
+                covers, without absorbing events written after the boundary it
+                captured.
+            start_memory: Begin from this state instead of the stored snapshot.
+                Restoring a compaction snapshot supplies it, which keeps
+                reconstruction one implementation rather than a second copy of
+                the reducer loop.
+        """
         if not engagement_id:
             raise ValueError("reconstruction needs an engagement")
 
         # Capture the boundary before reading: events appended while this pass
         # runs belong to the next one, and the result can say so honestly.
         high_water_mark = self.journal.last_sequence(engagement_id)
-        memory = self._load(engagement_id)
+        if up_to_sequence is not None:
+            high_water_mark = min(high_water_mark, int(up_to_sequence))
+        memory = start_memory if start_memory is not None else self._load(engagement_id)
         from_sequence = memory.covered_through_sequence
         problems: list[str] = []
 

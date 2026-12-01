@@ -172,6 +172,10 @@ def cleanup_continuity_engagements(dsn: str, prefix: str = TEST_ENGAGEMENT_PREFI
                 "DELETE FROM agent_continuity_memory WHERE engagement_id LIKE %s",
                 (f"{prefix}%",),
             )
+            cursor.execute(
+                "DELETE FROM agent_continuity_compactions WHERE engagement_id LIKE %s",
+                (f"{prefix}%",),
+            )
             conn.commit()
     except Exception:  # pragma: no cover - cleanup must not fail a test
         pass
