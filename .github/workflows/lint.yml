@@ -417,7 +417,14 @@ jobs:
             tests/test_control_plane.py \
             tests/test_control_plane_bridge.py \
             tests/test_stage4_integration.py \
-            -v --timeout=180 --tb=long --junit-xml=graph-repository-results.xml
+            -v --timeout=180 --tb=short --junit-xml=graph-repository-results.xml 2>&1 | tee /tmp/graph-db.txt; exit_code=${PIPESTATUS[0]}
+          tail -60 /tmp/graph-db.txt
+          if [ "$exit_code" -ne 0 ]; then
+            grep -E '^(FAILED|ERROR) ' /tmp/graph-db.txt | head -15 | while read -r line; do
+              echo "::error title=graph-db::${line}"
+            done
+          fi
+          exit $exit_code
 
       - name: Confirm graph tests did not skip
         run: |

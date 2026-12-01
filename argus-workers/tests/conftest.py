@@ -214,6 +214,19 @@ def run_scan_against_fixture(base_url: str, timeout: int = 120) -> dict:
     try:
         return json.loads(result.stdout)
     except json.JSONDecodeError:
+        # The CLI writes its JSON report to stdout, but a warning or a coloured
+        # log line can precede it (the runpy warning, a missing REDIS_URL, a
+        # scope block). Parse the first JSON object in the stream instead of
+        # failing on the one prefix line that differs between environments.
+        ansi = re.compile(r"\x1b\[[0-9;]*m")
+        text = ansi.sub("", result.stdout)
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                return json.loads(text[start : end + 1])
+            except json.JSONDecodeError:
+                pass
         pytest.fail(
             f"Could not parse scan output as JSON.\n"
             f"stdout (first 1000 chars):\n{result.stdout[:1000]}\n"
