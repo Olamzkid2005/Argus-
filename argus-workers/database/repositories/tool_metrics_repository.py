@@ -4,11 +4,15 @@ Tool Metrics Repository - Records and queries tool performance metrics
 Requirements: 22.1, 22.2
 """
 
+import logging
 import uuid
 
 from psycopg2.extras import RealDictCursor
 
 from database.repositories.base import BaseRepository
+from utils.validation import is_uuid
+
+logger = logging.getLogger(__name__)
 
 
 class ToolMetricsRepository(BaseRepository):
@@ -21,6 +25,32 @@ class ToolMetricsRepository(BaseRepository):
     table_name = "tool_metrics"
     id_column = "id"
 
+    @staticmethod
+    def _engagement_fk(engagement_id: str | uuid.UUID | None) -> str | None:
+        """Map an engagement identifier onto ``tool_metrics.engagement_id``.
+
+        That column is UUID-typed, while the CLI mints local engagement ids such
+        as ``ENG-mx4emgog-27`` that live in the TypeScript SQLite store and have
+        no PostgreSQL row. Passing one through made every metric insert fail with
+        ``invalid input syntax for type uuid``, and the caller only logged it —
+        so a local run silently lost its entire tool execution history.
+
+        A metric is worth keeping whether or not it can be attributed to a
+        PostgreSQL engagement, so a non-UUID id is recorded as NULL instead of
+        being dropped or forced into the column. A real UUID is preserved
+        verbatim, and a missing id stays missing.
+        """
+        if engagement_id is None:
+            return None
+        if is_uuid(engagement_id):
+            return str(engagement_id)
+        logger.debug(
+            "tool_metrics: engagement %r is a local id, not a UUID; recording the "
+            "metric without an engagement association",
+            engagement_id,
+        )
+        return None
+
     def record_metric(
         self, tool_name: str, duration_ms: int, success: bool, engagement_id: str = None
     ) -> str:
@@ -31,11 +61,15 @@ class ToolMetricsRepository(BaseRepository):
             tool_name: Name of the tool (e.g., 'nuclei', 'httpx')
             duration_ms: Execution duration in milliseconds
             success: Whether the execution succeeded
-            engagement_id: Optional engagement ID for org-scoped metrics
+            engagement_id: Optional engagement ID for org-scoped metrics. A
+                local (non-UUID) id is stored as NULL so the metric survives
+                without an invalid UUID insert; see ``_engagement_fk``.
 
         Returns:
             The ID of the created metric record
         """
+        stored_engagement_id = self._engagement_fk(engagement_id)
+
         with self.db_operation(commit=True) as (conn, cursor):
             metric_id = str(uuid.uuid4())
 
@@ -45,7 +79,7 @@ class ToolMetricsRepository(BaseRepository):
                 VALUES (%s, %s, %s, %s, %s, NOW())
                 RETURNING id
                 """,
-                (metric_id, tool_name, duration_ms, success, engagement_id),
+                (metric_id, tool_name, duration_ms, success, stored_engagement_id),
             )
 
             result = cursor.fetchone()

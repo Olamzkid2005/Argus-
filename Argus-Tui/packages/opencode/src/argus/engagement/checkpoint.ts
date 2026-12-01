@@ -71,6 +71,13 @@ export interface CheckpointWorkerBudget {
   sessions: number
 }
 
+export interface CheckpointReplanUsage {
+  /** Rule/chain replan cycles already consumed (bounded by maxReplans). */
+  rule: number
+  /** LLM replan cycles already consumed (bounded by llmMaxReplans). */
+  llm: number
+}
+
 export interface CheckpointBudgetUsage {
   deadlineAt?: string
   llmCalls: number
@@ -94,6 +101,12 @@ export interface EngagementCheckpoint {
   scope: string[]
   model?: string
   limits?: Record<string, number | string | null>
+  /**
+   * Replan cycles consumed so far. The limits above bound an engagement, not a
+   * single process: without this snapshot a restart handed the planner a fresh
+   * budget and inserted phases the approved limits never allowed.
+   */
+  replanUsage?: CheckpointReplanUsage
   actions: CheckpointAction[]
   actionSignatures: Record<string, string>
   observations: string[]
@@ -291,6 +304,19 @@ export function validateCheckpoint(
     }
   }
 
+  if (checkpoint.replanUsage !== undefined) {
+    const usage = checkpoint.replanUsage
+    const validUsage =
+      usage != null &&
+      Number.isInteger(usage.rule) &&
+      usage.rule >= 0 &&
+      Number.isInteger(usage.llm) &&
+      usage.llm >= 0
+    if (!validUsage) {
+      reasons.push("checkpoint has an invalid replan usage record")
+    }
+  }
+
   if (checkpoint.workerBudget !== undefined) {
     const workerBudget = checkpoint.workerBudget
     const validToolCalls = Number.isInteger(workerBudget.toolCalls) && workerBudget.toolCalls >= 0
@@ -332,6 +358,7 @@ export function buildCheckpoint(params: {
   scope: string[]
   model?: string
   limits?: Record<string, number | string | null>
+  replanUsage?: CheckpointReplanUsage
   secretRefs?: string[]
   authIdentities?: string[]
   observations?: string[]
@@ -382,6 +409,7 @@ export function buildCheckpoint(params: {
     scope: params.scope,
     model: params.model,
     limits: params.limits,
+    replanUsage: params.replanUsage ? { ...params.replanUsage } : undefined,
     actions,
     actionSignatures,
     observations: params.observations ?? [],

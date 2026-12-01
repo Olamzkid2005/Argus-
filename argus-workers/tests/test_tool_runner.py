@@ -104,6 +104,16 @@ class TestToolRunnerStreamingScopeValidation:
     returning SCOPE_ERROR immediately for out-of-scope targets.
     """
 
+    @pytest.fixture(autouse=True)
+    def _pin_scope_environment(self, monkeypatch):
+        # These cases ask a scope question and answer it with a stubbed
+        # _load_authorized_scope; the ambient policy must not answer it instead.
+        # ARGUS_ALLOW_UNSCOPED is set in the developer's .env, and inheriting it
+        # turned "no scope blocks everything" into "no scope allows everything".
+        monkeypatch.delenv("ARGUS_ALLOW_UNSCOPED", raising=False)
+        monkeypatch.delenv("ARGUS_SCOPE_MODE", raising=False)
+        monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
+
     def setup_method(self):
         self.sandbox_dir = tempfile.mkdtemp(prefix="test_sandbox_stream_")
         self.runner = ToolRunner(sandbox_dir=self.sandbox_dir)
@@ -194,6 +204,14 @@ class TestToolRunnerScopeValidation:
     preventing stale-cached results from bypassing scope enforcement
     when the authorized scope changes.
     """
+
+    @pytest.fixture(autouse=True)
+    def _pin_scope_environment(self, monkeypatch):
+        # The scope policy is supplied by each test through _load_authorized_scope;
+        # pin the ambient allowlist so .env cannot decide these assertions.
+        monkeypatch.delenv("ARGUS_ALLOW_UNSCOPED", raising=False)
+        monkeypatch.delenv("ARGUS_SCOPE_MODE", raising=False)
+        monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
 
     def setup_method(self):
         self.sandbox_dir = tempfile.mkdtemp(prefix="test_sandbox_scope_")

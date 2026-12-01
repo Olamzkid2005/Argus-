@@ -349,37 +349,39 @@ class TestCheckLLMConfig:
 
 
 class TestCheckDatabaseURL:
-    """Test _check_database_url()."""
+    """Test _check_database_url().
 
-    def test_url_set_returns_ok(self):
+    Every case mutates ``DATABASE_URL`` through ``monkeypatch`` so the previous
+    value is restored when the test ends. Writing to ``os.environ`` directly and
+    then deleting the key erased the session's real DSN, which turned every
+    later database test into ``KeyError: 'DATABASE_URL'`` — 110 spurious
+    failures in a full run, and the reason the same suite failed or passed
+    depending on ordering.
+    """
+
+    def test_url_set_returns_ok(self, monkeypatch):
         """When DATABASE_URL is set, returns OK."""
         from runtime.preflight import CheckSeverity, _check_database_url
 
-        os.environ["DATABASE_URL"] = "postgresql://user:pass@localhost:5432/db"
-        try:
-            result = _check_database_url()
-            assert result.severity == CheckSeverity.OK
-            assert "is set" in result.message
-        finally:
-            del os.environ["DATABASE_URL"]
+        monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@localhost:5432/db")
+        result = _check_database_url()
+        assert result.severity == CheckSeverity.OK
+        assert "is set" in result.message
 
-    def test_url_set_masks_credentials(self):
+    def test_url_set_masks_credentials(self, monkeypatch):
         """DATABASE_URL message masks credentials."""
         from runtime.preflight import _check_database_url
 
-        os.environ["DATABASE_URL"] = "postgresql://user:secret123@localhost:5432/db"
-        try:
-            result = _check_database_url()
-            assert "secret123" not in result.message
-            assert "***" in result.message
-        finally:
-            del os.environ["DATABASE_URL"]
+        monkeypatch.setenv("DATABASE_URL", "postgresql://user:secret123@localhost:5432/db")
+        result = _check_database_url()
+        assert "secret123" not in result.message
+        assert "***" in result.message
 
-    def test_url_missing_returns_warning(self):
+    def test_url_missing_returns_warning(self, monkeypatch):
         """When DATABASE_URL is not set, returns WARNING."""
         from runtime.preflight import CheckSeverity, _check_database_url
 
-        os.environ.pop("DATABASE_URL", None)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
         result = _check_database_url()
         assert result.severity == CheckSeverity.WARNING
         assert "not set" in result.message

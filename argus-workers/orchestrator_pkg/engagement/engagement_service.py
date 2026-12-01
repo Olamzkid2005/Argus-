@@ -23,6 +23,13 @@ class EngagementService:
     @staticmethod
     def load_priority_vuln_classes(engagement_id: str) -> list[str]:
         """Load priority_vuln_classes from the engagement record."""
+        from utils.validation import is_uuid
+
+        # A local id has no PostgreSQL row: an empty priority list is the true
+        # answer, and querying would log a failure for every local run.
+        if not is_uuid(engagement_id):
+            return []
+
         from database.connection import db_cursor
 
         try:
@@ -46,6 +53,13 @@ class EngagementService:
     @staticmethod
     def get_scan_state(engagement_id: str) -> str:
         """Return the current status of the engagement."""
+        from utils.validation import is_uuid
+
+        # No PostgreSQL row exists for a local id; defaulting is the same answer
+        # an absent row gives, without a failed query.
+        if not is_uuid(engagement_id):
+            return "recon"
+
         from database.connection import db_cursor
 
         try:
@@ -74,7 +88,19 @@ class EngagementService:
 
         Returns the parsed scope dict or ``None`` if the engagement
         has no explicit scope configured.
+
+        A local engagement id (``ENG-mx4emgog-27``, minted by the CLI and stored
+        in the TypeScript SQLite database) cannot name a PostgreSQL row, so the
+        query is not attempted: it was 61 failed round-trips per run, each one
+        logged as a scope-load failure. Returning ``None`` is the same answer a
+        missing row gives, and every caller already falls back to the published
+        run scope / environment allowlist — scope enforcement is unchanged.
         """
+        from utils.validation import is_uuid
+
+        if not is_uuid(engagement_id):
+            return None
+
         from database.connection import db_cursor
 
         try:

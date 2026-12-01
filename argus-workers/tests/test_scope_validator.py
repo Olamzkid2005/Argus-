@@ -216,8 +216,13 @@ class TestValidateTargetScope:
         )
         assert result is False
 
-    def test_empty_authorized_scope_blocks_all(self):
+    def test_empty_authorized_scope_blocks_all(self, monkeypatch):
         """Empty authorized_scope dict blocks all targets (fail-closed by default)"""
+        # "By default" has to be pinned: ARGUS_ALLOW_UNSCOPED is set in the
+        # developer's .env, and inheriting it would test the opposite claim.
+        monkeypatch.delenv("ARGUS_ALLOW_UNSCOPED", raising=False)
+        monkeypatch.delenv("ARGUS_SCOPE_MODE", raising=False)
+        monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
         result = validate_target_scope(
             target="https://anything.com",
             authorized_scope={},

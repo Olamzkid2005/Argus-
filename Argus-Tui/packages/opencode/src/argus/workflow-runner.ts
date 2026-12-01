@@ -10,7 +10,7 @@
 
 import { WorkflowRegistry } from "./workflows/registry"
 import { ToolRegistry } from "./workflows/tool-registry"
-import { WorkflowPlanner } from "./planner/planner"
+import { WorkflowPlanner, MAX_REPLANS, LLM_MAX_REPLANS } from "./planner/planner"
 import { InProcessExecutor } from "./planner/executor"
 import { WorkersBridge } from "./bridge/mcp-client"
 import { EngagementStore } from "./engagement/store"
@@ -177,18 +177,10 @@ async function workerBudgetFor(
   }
 }
 
-/**
- * Persist one restart checkpoint (Stage 6.2). Storage failures are raised, not
- * swallowed: a run whose checkpoint could not be written must not report that
- * it is resumable. Test doubles without checkpoint support are skipped only
- * because the concrete store always implements it. The worker ledger is
- * best-effort: it enriches reconciliation when available but never blocks
- * checkpoint persistence.
- */
-async function saveRunCheckpoint(params: {
+/** Fields shared by both checkpoint writers. */
+interface RunCheckpointParams {
   store: IEngagementStore
   engagement: ReturnType<IEngagementStore["getEngagement"]> & object
-  bridge?: BudgetStatusBridge
   plan: import("./planner/types").AssessmentPlan
   phases: PhaseRecord[]
   target: string
@@ -198,8 +190,22 @@ async function saveRunCheckpoint(params: {
   startedAt: string
   completedAt?: string
   limits?: Record<string, number | string | null>
+  replanUsage?: { rule: number; llm: number }
   actionDetails?: Record<string, CheckpointActionDetail>
-}): Promise<void> {
+}
+
+/**
+ * Persist one restart checkpoint from state already in memory. Deliberately
+ * synchronous: the post-replan snapshot must be durable before the next phase
+ * executes, and awaiting a worker RPC at that point would widen the crash
+ * window this write exists to close. Storage failures are raised, not
+ * swallowed: a run whose checkpoint could not be written must not continue as
+ * if it were resumable. Test doubles without checkpoint support are skipped
+ * only because the concrete store always implements it.
+ */
+function writeRunCheckpoint(
+  params: RunCheckpointParams & { workerBudget?: CheckpointWorkerBudget },
+): void {
   const store = params.store as IEngagementStore & {
     saveCheckpoint?: (checkpoint: ReturnType<typeof buildCheckpoint>) => void
   }
@@ -210,10 +216,7 @@ async function saveRunCheckpoint(params: {
     proofStatus[finding.id] = finding.verificationResult?.proofStatus ?? "suspected"
   }
 
-  const engagementId = (params.engagement as { id?: unknown }).id
-  const workerBudget = typeof engagementId === "string"
-    ? await workerBudgetFor(params.bridge, engagementId)
-    : undefined
+  const workerBudget = params.workerBudget
   const workerIdentities = (workerBudget?.identities ?? []).map((identity) => `worker:${identity}`)
   const authIdentities = [...new Set([
     ...params.roles.map((role) => `credential:${role}`),
@@ -242,6 +245,7 @@ async function saveRunCheckpoint(params: {
     secretRefs: params.roles.map((role) => `credential:${role}`),
     authIdentities,
     limits: params.limits,
+    replanUsage: params.replanUsage,
     proofStatus,
     observations: params.findings.map(
       (finding) => `${finding.tool ?? "unknown"}: ${finding.url ?? finding.title}`,
@@ -252,6 +256,23 @@ async function saveRunCheckpoint(params: {
     startedAt: params.startedAt,
     completedAt: params.completedAt,
   }))
+}
+
+/**
+ * Persist one restart checkpoint (Stage 6.2), refreshing the worker ledger
+ * snapshot first. The ledger is best-effort: it enriches reconciliation when
+ * available and its absence never blocks the checkpoint. Returns the snapshot
+ * it used so the caller can reuse it when no RPC is affordable.
+ */
+async function saveRunCheckpoint(
+  params: RunCheckpointParams & { bridge?: BudgetStatusBridge },
+): Promise<CheckpointWorkerBudget | undefined> {
+  const engagementId = (params.engagement as { id?: unknown }).id
+  const workerBudget = typeof engagementId === "string"
+    ? await workerBudgetFor(params.bridge, engagementId)
+    : undefined
+  writeRunCheckpoint({ ...params, workerBudget })
+  return workerBudget
 }
 
 export interface WorkflowRunOptions {
@@ -1294,6 +1315,27 @@ export class WorkflowRunner {
       /* config file missing or invalid — use defaults */
     }
 
+    // The limits that actually bound this run, resolved once. Persisting the
+    // numbers (not the config-or-null) is what stops a restart from re-reading
+    // a different environment and granting an allowance this run never had.
+    const envLimit = (name: string): number | undefined => {
+      const raw = process.env[name]
+      if (raw === undefined || raw === "") return undefined
+      const parsed = Number(raw)
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined
+    }
+    const effectiveMaxReplans = configMaxReplans ?? envLimit("ARGUS_MAX_REPLANS") ?? MAX_REPLANS
+    const effectiveLlmMaxReplans = configLlmMaxReplans ?? envLimit("ARGUS_LLM_MAX_REPLANS") ?? LLM_MAX_REPLANS
+    const runLimits = {
+      maxReplans: effectiveMaxReplans,
+      llmMaxReplans: effectiveLlmMaxReplans,
+      deadlineAt: process.env.ARGUS_DEADLINE_AT ?? null,
+    }
+    // Last worker-ledger snapshot written to a checkpoint. The post-replan
+    // checkpoint reuses it instead of issuing an RPC, so a slow or dead worker
+    // cannot delay the durable record of work that was already decided.
+    let lastWorkerBudget: CheckpointWorkerBudget | undefined
+
     // Autonomous mode requires scope to be explicitly configured so out-of-scope
     // targets are rejected instead of warned (blocker 36 fix). This runs OUTSIDE
     // the try above — otherwise its own error is swallowed and re-reported as a
@@ -1435,6 +1477,12 @@ export class WorkflowRunner {
     let approvalAuditExecutor: InProcessExecutor | undefined
     const phaseProvenance = new Map<string, PlannedPhaseProvenance>()
     const actionDetails: Record<string, CheckpointActionDetail> = {}
+    // Replan cycles consumed by this run. Declared outside the execution `try`
+    // so the finally-block checkpoint can record them: the budget bounds the
+    // engagement, and a restart must inherit what was already spent instead of
+    // receiving a fresh allowance.
+    let replanCount = 0
+    let llmReplanCount = 0
     // ── Phase 0: intelligence accounting (run scope, not try scope) ──
     // Every checkpoint must state what the intelligence did, not just what
     // the tools did. Counts accumulate here; INTEL_SUMMARY + audit-bundle.json
@@ -1548,8 +1596,6 @@ export class WorkflowRunner {
         const t = s.trim().replace(/\s+/g, " ").slice(0, 300)
         if (t && !arr.includes(t) && arr.length < 30) arr.push(t)
       }
-      let replanCount = 0
-      let llmReplanCount = 0
       const targetType = detectTargetType(target)
       const authState = detectAuthState(target)
       for (const initialPhase of plan.phases) {
@@ -1819,7 +1865,7 @@ export class WorkflowRunner {
           phaseStatus,
           result.actionRecords ?? [],
         )
-        await saveRunCheckpoint({
+        lastWorkerBudget = (await saveRunCheckpoint({
           store,
           engagement: store.getEngagement(engagementId)!,
           bridge,
@@ -1830,13 +1876,10 @@ export class WorkflowRunner {
           findings: allFindings,
           toolCalls: i + 1,
           startedAt: runStartedAt,
-          limits: {
-            maxReplans: configMaxReplans ?? null,
-            llmMaxReplans: configLlmMaxReplans ?? null,
-            deadlineAt: process.env.ARGUS_DEADLINE_AT ?? null,
-          },
+          limits: runLimits,
+          replanUsage: { rule: replanCount, llm: llmReplanCount },
           actionDetails: { ...actionDetails },
-        })
+        })) ?? lastWorkerBudget
 
         // Durable progress. Findings used to be written once, after the last
         // phase, so a restart mid-run resumed with an empty database and the
@@ -2039,15 +2082,10 @@ export class WorkflowRunner {
             executedCapabilities,
             insertedPhases: insertedPhaseIds,
             replanCount,
-            maxReplans: configMaxReplans,
-            llmMaxReplans: (() => {
-              // Config file takes precedence over env var
-              if (configLlmMaxReplans !== undefined) return configLlmMaxReplans
-              const raw = process.env.ARGUS_LLM_MAX_REPLANS
-              if (!raw) return undefined  // unset → planner default
-              const n = Number(raw)
-              return Number.isFinite(n) && n >= 0 ? n : undefined
-            })(),
+            // The same effective numbers the checkpoint records: the planner
+            // must spend exactly the allowance a restart will inherit.
+            maxReplans: effectiveMaxReplans,
+            llmMaxReplans: effectiveLlmMaxReplans,
             llmReplanCount,
             hypotheses: allHypotheses.length > 0 ? allHypotheses : undefined,
             chainPlans,
@@ -2109,6 +2147,32 @@ export class WorkflowRunner {
               })
             }
             store.savePhases(engagementId, Array.from(phaseRecords.values()))
+
+            // The crash window: a hard termination between this replan and the
+            // next phase boundary used to leave the previous checkpoint on
+            // disk — stale counters, no inserted phases — so a restart forgot
+            // the work and re-spent the allowance. Write the complete
+            // post-replan state now, synchronously, from the worker ledger the
+            // run already has: no RPC may sit between the decision and its
+            // durable record. A storage failure is raised, not swallowed, so
+            // the run fails instead of continuing unrecorded.
+            writeRunCheckpoint({
+              store,
+              engagement: store.getEngagement(engagementId)!,
+              plan,
+              phases: Array.from(phaseRecords.values()),
+              target,
+              roles: credStore.listRoles(),
+              findings: allFindings,
+              toolCalls: i + 1,
+              startedAt: runStartedAt,
+              limits: runLimits,
+              replanUsage: { rule: replanCount, llm: llmReplanCount },
+              actionDetails: { ...actionDetails },
+              workerBudget: lastWorkerBudget,
+            })
+            store.appendAuditLog(engagementId, "REPLAN_CHECKPOINT",
+              `Persisted ${replanPhases.length} inserted phase(s) with usage rule=${replanCount} llm=${llmReplanCount} before executing them`)
             emit({ type: "phase_replan", count: replanPhases.length })
           }
         }
@@ -2166,7 +2230,7 @@ export class WorkflowRunner {
               ? "COMPLETED"
               : "PARTIAL"
         store.updateStatus(engagementId, finalStatus)
-        await saveRunCheckpoint({
+        lastWorkerBudget = (await saveRunCheckpoint({
           store,
           engagement: store.getEngagement(engagementId)!,
           bridge,
@@ -2178,13 +2242,10 @@ export class WorkflowRunner {
           toolCalls: records.length,
           startedAt: runStartedAt,
           completedAt: new Date().toISOString(),
-          limits: {
-            maxReplans: configMaxReplans ?? null,
-            llmMaxReplans: configLlmMaxReplans ?? null,
-            deadlineAt: process.env.ARGUS_DEADLINE_AT ?? null,
-          },
+          limits: runLimits,
+          replanUsage: { rule: replanCount, llm: llmReplanCount },
           actionDetails: { ...actionDetails },
-        })
+        })) ?? lastWorkerBudget
         store.saveFindings(engagementId, allFindings)
       } catch (err) {
         persistError = err as Error

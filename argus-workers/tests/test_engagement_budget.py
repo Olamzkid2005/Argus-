@@ -150,3 +150,80 @@ class TestPersistence:
         assert status["engagement_id"] == "eng-1"
         assert status["remaining_seconds"] is not None
         assert status["stop_reason"] is None
+
+
+class TestPersistenceNeverDiscardsReasoning:
+    """Accounting must not destroy what it accounts for.
+
+    In ENG-mx4emgog-27 the ledger's save raised ``invalid input syntax for type
+    uuid: "ENG-mx4emgog-27"`` (a local, non-PostgreSQL id). The exception escaped
+    ``record_llm_call`` into the phase planner's error path, so 18 successful LLM
+    planning calls were thrown away and replaced by the deterministic fallback —
+    a storage detail silently masquerading as an LLM failure.
+    """
+
+    def test_a_local_id_is_not_persisted_and_does_not_raise(self):
+        from runtime.engagement_budget import PostgresBudgetLedgerStore
+
+        ledger = EngagementBudgetLedger("ENG-mx4emgog-27", store=PostgresBudgetLedgerStore())
+
+        # Recording a call is the point at which the old code raised.
+        ledger.record_llm_call(success=True, input_tokens=10, output_tokens=5, cost_usd=0.001)
+
+        assert ledger.usage.llm_calls == 1
+        assert ledger.persist_issue == "local"
+        status = ledger.status()
+        assert status["persisted"] is False
+        assert status["persist_issue"] == "local"
+        assert status["llm_calls"] == 1
+
+    def test_a_storage_fault_is_reported_but_never_raised(self):
+        class BrokenStore:
+            def save(self, usage):
+                raise RuntimeError("connection refused")
+
+            def load(self, engagement_id):
+                raise RuntimeError("connection refused")
+
+        ledger = EngagementBudgetLedger(
+            "11111111-2222-4333-8444-555555555555", store=BrokenStore()
+        )
+        ledger.record_llm_call(success=True, input_tokens=1, output_tokens=1, cost_usd=None)
+
+        assert ledger.usage.llm_calls == 1
+        assert ledger.persist_issue == "error"
+        assert "connection refused" in ledger.persist_error
+        assert ledger.status()["persisted"] is False
+
+    def test_a_successful_save_clears_a_previous_issue(self):
+        class FlakyStore:
+            def __init__(self):
+                self.fail = True
+
+            def save(self, usage):
+                if self.fail:
+                    raise RuntimeError("transient")
+                return None
+
+            def load(self, engagement_id):
+                return None
+
+        store = FlakyStore()
+        ledger = EngagementBudgetLedger(
+            "11111111-2222-4333-8444-555555555555", store=store
+        )
+        ledger.record_llm_call(success=True)
+        assert ledger.persist_issue == "error"
+
+        store.fail = False
+        ledger.record_tool_call()
+        assert ledger.persist_issue is None
+        assert ledger.status()["persisted"] is True
+
+    def test_status_reports_durability_for_a_working_store(self):
+        ledger = EngagementBudgetLedger(
+            "11111111-2222-4333-8444-555555555555", store=InMemoryBudgetLedgerStore()
+        )
+        ledger.record_llm_call(success=True)
+        assert ledger.status()["persisted"] is True
+        assert ledger.status()["persist_issue"] is None

@@ -24,11 +24,14 @@ loads the same record, so usage accumulates rather than resets.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
 
 STOP_DEADLINE = "deadline"
 STOP_CANCELLED = "cancelled"
@@ -100,6 +103,16 @@ class BudgetUsage:
         return cls(**known)
 
 
+class LedgerNotPersisted(Exception):
+    """The ledger has no durable home for this engagement.
+
+    Distinct from a storage fault: a local engagement id (``ENG-mx4emgog-27``,
+    minted by the CLI and stored in the TypeScript SQLite database) cannot name a
+    PostgreSQL row, and there is nothing wrong with the database. Callers keep
+    the usage in memory and say so; they must not treat this as an LLM failure.
+    """
+
+
 class BudgetLedgerStore(Protocol):
     """Persistence boundary for the ledger."""
 
@@ -131,7 +144,17 @@ class PostgresBudgetLedgerStore:
     persistence error rather than something to swallow.
     """
 
+    def _require_postgres_engagement(self, engagement_id: str) -> None:
+        from utils.validation import is_uuid
+
+        if not is_uuid(engagement_id):
+            raise LedgerNotPersisted(
+                f"engagement {engagement_id} is a local id; its budget lives in memory"
+            )
+
     def save(self, usage: BudgetUsage) -> None:
+        self._require_postgres_engagement(usage.engagement_id)
+
         from database.connection import db_cursor
 
         with db_cursor() as cursor:
@@ -179,6 +202,8 @@ class PostgresBudgetLedgerStore:
             )
 
     def load(self, engagement_id: str) -> dict[str, Any] | None:
+        self._require_postgres_engagement(engagement_id)
+
         from database.connection import db_cursor
 
         with db_cursor() as cursor:
@@ -246,13 +271,26 @@ class EngagementBudgetLedger:
         self._started_monotonic = clock()
         self._lock = threading.Lock()
 
+        # Why the ledger is not durable, if it is not: ``local`` when the
+        # engagement id cannot name a PostgreSQL row, ``error`` for a storage
+        # fault. ``None`` means usage is being persisted.
+        self.persist_issue: str | None = None
+        self.persist_error: str = ""
+        self.persist_failures = 0
+        self._issue_logged = False
+
         loaded = usage
         if loaded is None and store is not None and engagement_id:
             try:
                 loaded = BudgetUsage.from_dict(store.load(engagement_id))
-            except Exception:
+            except LedgerNotPersisted as exc:
+                # Expected for a local run. Recorded, not raised: losing the
+                # ledger must not fail the engagement it belongs to.
+                self._note_persist_issue("local", str(exc))
+            except Exception as exc:
                 # A broken store must not erase the in-memory record; the
                 # caller sees the persistence error on save instead.
+                self._note_persist_issue("error", str(exc))
                 loaded = None
 
         if loaded is not None:
@@ -346,10 +384,45 @@ class EngagementBudgetLedger:
             self.usage.updated_at = _utc_now()
         self.persist()
 
+    def _note_persist_issue(self, kind: str, message: str) -> None:
+        """Remember, and say once, why usage is not durable.
+
+        Never raises. The ledger exists to account for reasoning calls; a
+        storage failure that propagated out of ``persist()`` once made a
+        successful LLM plan look like a failed one — 18 planning calls in
+        ENG-mx4emgog-27 were thrown away and replaced by the deterministic
+        fallback because the budget row could not be written. A caller must be
+        able to trust that accounting cannot destroy what it accounts for.
+        """
+        self.persist_issue = kind
+        self.persist_error = message
+        self.persist_failures += 1
+        if self._issue_logged:
+            return
+        self._issue_logged = True
+        if kind == "local":
+            logger.info(
+                "Budget ledger not persisted: %s (usage stays in memory for this run)",
+                message,
+            )
+        else:
+            logger.error(
+                "Budget ledger persistence failing: %s (usage stays in memory; "
+                "spend is not durable for this engagement)",
+                message,
+            )
+
     def persist(self) -> None:
         if self.store is None:
             return
-        self.store.save(self.usage)
+        try:
+            self.store.save(self.usage)
+            self.persist_issue = None
+            self.persist_error = ""
+        except LedgerNotPersisted as exc:
+            self._note_persist_issue("local", str(exc))
+        except Exception as exc:  # noqa: BLE001 — accounting never breaks a run
+            self._note_persist_issue("error", str(exc))
 
     def status(self) -> dict[str, Any]:
         remaining = self.remaining_seconds()
@@ -357,4 +430,9 @@ class EngagementBudgetLedger:
             **self.usage.to_dict(),
             "remaining_seconds": None if remaining is None else round(remaining, 2),
             "stop_reason": self.stop_reason(),
+            # Durability of this record, so "not stored" is never mistaken for
+            # "stored successfully".
+            "persisted": self.persist_issue is None,
+            "persist_issue": self.persist_issue,
+            "persist_error": self.persist_error or None,
         }

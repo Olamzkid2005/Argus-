@@ -59,6 +59,24 @@ def validate_uuid(value: str, field_name: str = "engagement_id") -> str:
         ) from None
 
 
+def is_uuid(value: object) -> bool:
+    """Whether ``value`` is a UUID — i.e. could name a PostgreSQL row.
+
+    The CLI mints local engagement ids (``ENG-mx4emgog-27``); those live in the
+    TypeScript SQLite store and have no PostgreSQL row. Every worker-side query
+    that passes one to a ``uuid`` column is an invalid-input error, not an
+    outage, so call sites check this first instead of asking Postgres and
+    logging a failure for a normal local run.
+    """
+    if value is None:
+        return False
+    try:
+        uuid.UUID(str(value))
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return True
+
+
 def is_private_ip(ip: str) -> bool:
     """
     Check if an IP address is private, loopback, link-local, or otherwise
