@@ -161,3 +161,32 @@ def test_normalize_scope_ignores_junk_input():
         "domains": [],
         "ipRanges": [],
     }
+
+
+# ── address forms and the port contract ────────────────────────────────
+
+
+def test_a_bracketed_ipv6_with_a_port_is_an_ip_range(env):
+    """The bracket form is the only unambiguous way to write IPv6 and a port."""
+    env(ARGUS_SCOPE_MODE="allowlist", ARGUS_ALLOWED_TARGETS="[2001:db8::1]:443")
+    parsed = parse_environment_allowlist()
+    assert parsed["ipRanges"] == ["2001:db8::1/128"]
+    assert parsed["domains"] == []
+
+
+def test_an_ipv6_network_is_normalized(env):
+    env(ARGUS_SCOPE_MODE="allowlist", ARGUS_ALLOWED_TARGETS="2001:db8::/32")
+    assert parse_environment_allowlist()["ipRanges"] == ["2001:db8::/32"]
+
+
+def test_a_port_is_ignored_because_the_allowlist_authorizes_hosts(env):
+    """Documented contract: an entry authorizes the host, on every port.
+
+    ``example.com:8443`` must not become either ``example.com:8443`` (which the
+    validator cannot match) or a silently different host. It declares the host.
+    """
+    env(ARGUS_SCOPE_MODE="allowlist", ARGUS_ALLOWED_TARGETS="example.com:8443")
+    parsed = parse_environment_allowlist()
+
+    assert parsed["domains"] == ["example.com"]
+    assert parsed["ipRanges"] == []

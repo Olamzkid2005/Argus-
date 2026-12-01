@@ -72,6 +72,13 @@ def parse_environment_allowlist() -> dict:
     is a domain, and a leading ``*.`` wildcard is preserved because the validator
     understands it.
 
+    **Ports are intentionally ignored.** An entry authorizes a host, not a
+    ``host:port`` pair: ``example.com:8443`` declares ``example.com`` and every
+    port on it. This is the existing contract of the allowlist and of the
+    engagement scope it mirrors; it is documented here so an entry cannot be
+    mistaken for port-level authorization. A port is stripped deliberately, not
+    as a side effect of parsing.
+
     Hostnames are never resolved: DNS would turn an entry the operator wrote
     (``app.example.com``) into an address the operator never authorized, and it
     would make the result depend on which resolver answered.
