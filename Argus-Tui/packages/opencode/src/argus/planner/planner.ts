@@ -597,7 +597,11 @@ export class WorkflowPlanner {
     // survives without a duplicate phase.
     const chainPhases: PhaseExecutionRequest[] = []
     const chainPhaseByCapability = new Map<Capability, PhaseExecutionRequest>()
-    if (context.chainPlans && context.chainPlans.length > 0) {
+    // Attack-chain exploitation is rule-budget work. It sits behind the same
+    // guard as every other rule-driven path: a remaining LLM allowance buys
+    // LLM suggestions only, and must never authorize an extra chain cycle the
+    // approved rule budget no longer covers.
+    if (!ruleBudgetExhausted && context.chainPlans && context.chainPlans.length > 0) {
       const nextReplanCount = context.replanCount + 1
       for (const plan of context.chainPlans) {
         // Map chain suggested capabilities to actual registered capabilities.
@@ -745,8 +749,9 @@ export class WorkflowPlanner {
     }
     // Rule counter only increments for actual rule/chain content.
     // When ruleBudgetExhausted is true, regularPhases came entirely from
-    // LLM suggestions (determineNewCapabilities was skipped).
-    const hasRuleContent = (!ruleBudgetExhausted && regularPhases.length > 0) || chainPhases.length > 0
+    // LLM suggestions (determineNewCapabilities was skipped) and chain phases
+    // were never generated, so nothing here can spend the rule budget again.
+    const hasRuleContent = !ruleBudgetExhausted && (regularPhases.length > 0 || chainPhases.length > 0)
     if (hasRuleContent) {
       context.replanCount++
     }
