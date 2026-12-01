@@ -271,7 +271,6 @@ def test_reports_distinguish_finished_work_from_proven_objectives(engagement):
 def test_completed_work_is_not_redispatch_or_replanned(engagement):
     from orchestrator_pkg.planning.exploration_planner import ExplorationPlanner
 
-    goal = _goal(engagement)
     store, _ = _finish_bootstrap(engagement)
     store.record_reason_checkpoint(engagement, "complete")
 

@@ -130,7 +130,13 @@ export class EvidenceCollector {
     const engDir = join(this.baseDir, engagementId, "artifacts")
     if (!existsSync(engDir)) return 0
 
-    const cutoff = Date.now() - (retentionDays ?? this.config.retention_days) * 86400000
+    const days = retentionDays ?? this.config.retention_days
+    // Zero days of retention means "keep nothing". Comparing against
+    // `Date.now()` for that case made the result depend on filesystem clock
+    // granularity — a file written microseconds earlier can carry an mtime
+    // ahead of the process clock, so a 0-day prune deleted nothing on the CI
+    // runner. An infinite cutoff states the intent instead.
+    const cutoff = days <= 0 ? Number.POSITIVE_INFINITY : Date.now() - days * 86400000
     let pruned = 0
 
     try {
