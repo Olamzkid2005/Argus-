@@ -2,6 +2,7 @@ import { runAssessment } from "../assessment/service"
 import type { WorkflowRunResult } from "../workflow-runner"
 import { ReportGenerator, persistedReportOptions } from "../reporting/generator"
 import { EngagementStore } from "../engagement/store"
+import { reconcileFindings } from "../engagement/reconciliation"
 import type { Feature } from "../config/feature-flags"
 import type { ProgressEvent } from "../shared/progress"
 import { cliProgress } from "./progress"
@@ -78,7 +79,9 @@ export async function assessCommand(target: string, options?: {
       findings: {
         inMemoryReported: result.findings,
         persisted: persisted.length,
-        reconciled: persisted.length,
+        // Measured, not asserted: identity-by-identity comparison of what the
+        // run reported against what the store holds (engagement/reconciliation.ts).
+        reconciliation: reconcileFindings(result.allFindings ?? [], persisted),
         bySeverityPersisted: bySeverity,
       },
       phases: store.getPhases(result.engagementId).map((p) => ({ name: p.name, status: p.status })),
