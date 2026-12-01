@@ -35,6 +35,11 @@ export function goalConclusionForFinding(
   finding: NormalizedFinding,
   severityFloor: number = GOAL_PROOF_SEVERITY,
 ): GoalConclusion | null {
+  // A rejected or dismissed finding is a closed decision, not proof — even when
+  // it still carries the reproduction evidence that once supported it. The
+  // confidence engine refuses to finalize those states; concluding a goal from
+  // them would contradict that decision.
+  if (finding.status === "REJECTED" || finding.status === "DISMISSED") return null
   if (!findingHasProof(finding)) return null
   if (finding.severity < severityFloor) return null
   return {

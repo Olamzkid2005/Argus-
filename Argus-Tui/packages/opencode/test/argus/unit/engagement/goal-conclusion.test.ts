@@ -144,3 +144,28 @@ describe("verification accounting", () => {
     expect(goalConclusionForFinding(finding)).toBeNull()
   })
 })
+
+describe("a closed decision is not proof", () => {
+  test("a REJECTED finding never concludes a goal, even with reproduction evidence", () => {
+    // The finding still carries the reproduction that once supported it; the
+    // rejection is the later, authoritative decision.
+    const finding = makeFinding({
+      status: "REJECTED",
+      verificationResult: verification(),
+    })
+    expect(goalConclusionForFinding(finding)).toBeNull()
+  })
+
+  test("a DISMISSED finding never concludes a goal", () => {
+    const finding = makeFinding({
+      status: "DISMISSED",
+      verificationResult: verification(),
+    })
+    expect(goalConclusionForFinding(finding)).toBeNull()
+  })
+
+  test("a CONFIRMED finding with proof does conclude it", () => {
+    const finding = makeFinding({ status: "CONFIRMED", verificationResult: verification() })
+    expect(goalConclusionForFinding(finding)).not.toBeNull()
+  })
+})
