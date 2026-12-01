@@ -107,7 +107,7 @@ argus                         # CLI + TUI entry point
 
 argus-workers/               # Python MCP server
   ├── mcp_server.py           # MCP protocol server
-  ├── tools/definitions/      # 65 YAML tool definitions
+  ├── tools/definitions/      # 73 YAML tool definitions
   │   ├── nuclei.yaml         #  with capabilities,
   │   ├── sqlmap.yaml         #  signal_quality,
   │   ├── nmap.yaml           #  requires gates,
@@ -144,7 +144,7 @@ argus-workers/               # Python MCP server
 │
 ├── argus-workers/            # Python MCP server
 │   ├── mcp_server.py              # Tool execution server
-│   └── tools/definitions/         # 65 tool YAML definitions
+│   └── tools/definitions/         # 73 tool YAML definitions
 │
 ├── start-argus.sh             # Interactive TUI/CLI launcher
 ├── stop-argus.sh              # Cleanup script
@@ -155,8 +155,13 @@ argus-workers/               # Python MCP server
 ## Development
 
 ```bash
-# Run all Argus tests (~4,000 tests: 3,284 Python + 689 TypeScript)
+# TypeScript: the Argus CLI/TUI suites (~1,900 tests)
 make test-v5
+
+# Python: the worker and MCP server suite (~7,400 tests)
+# Expects the DATABASE_URL / REDIS_URL from .env; without them the tests that
+# need PostgreSQL skip themselves rather than fail.
+cd argus-workers && ./venv/bin/python -m pytest tests -q
 
 # Type check
 make typecheck-v5
@@ -247,6 +252,55 @@ worker tool runs. A tool that sets its own attribution always wins. With several
 open goals an unattributed finding proves none, so the stamp is what makes a
 multi-goal engagement deterministic instead of guessed.
 
+## Recovery, Budgets and Authorization
+
+An engagement survives a restart with its identity, plan, history and
+authorization intact, and a restart does not replay work or reopen a budget
+that was already spent.
+
+**Checkpointed replanning.** A replan is written to the engagement checkpoint —
+plan, phase records, both replan counters and the effective limits —
+synchronously, before any phase it inserted executes. A process that dies in
+that window resumes with exactly the phases the plan held and with the cycles
+already spent, rather than re-deriving them. Checkpoint persistence failures are
+raised: a run whose checkpoint could not be written reports an error instead of
+continuing as if it were resumable.
+
+**Effective limits are frozen at run start.** The numeric limits that bound a run
+are resolved once — engagement config, then `ARGUS_MAX_REPLANS` /
+`ARGUS_LLM_MAX_REPLANS`, then the built-in defaults — and stored in the
+checkpoint. A resume restores those values, so a later change to the environment
+cannot widen the allowance of an engagement that has already run.
+
+**Independent budgets.** Rule-driven replanning and LLM-driven replanning are
+counted separately. Every inserted phase carries the provenance of the
+invocation that produced it, so one replan that inserts several phases is
+charged once, to the counter that paid for it, and neither counter can spend the
+other's allowance.
+
+**Replan recovery.** After a hard process termination in the middle of an
+inserted phase, the next run restores the plan, re-executes the phase that never
+finished, and keeps the consumed cycle recorded — the same contract for
+rule-driven and LLM-driven replanning.
+
+**Engagement budget ledger.** LLM usage accumulates in a ledger
+(`argus-workers/runtime/engagement_budget.py`) that persists across runs for
+database engagements and stays in memory for CLI-local engagements, whose ids
+name the TypeScript SQLite store rather than a PostgreSQL row. Accounting
+records usage without ever discarding the plan it accounts for.
+
+**Authorization.** Scope is resolved through `tools/effective_scope`, which reads
+the engagement's persisted `authorized_scope` together with the operator's
+declared allowlist (`ARGUS_SCOPE_MODE=allowlist` with `ARGUS_ALLOWED_TARGETS`).
+An authority that is unreadable or unavailable resolves to deny-all, and a
+resolved denial is enforced as resolved: `ARGUS_ALLOW_UNSCOPED` cannot reopen it.
+The resolved reference travels with the engagement and is restored and validated
+when it resumes.
+
+**Tool metrics.** Every tool execution records its duration and outcome. A
+CLI-local engagement id is stored without a PostgreSQL association — the column
+is nullable — so the metric is kept either way.
+
 ## Air-Gap / Offline Build
 
 The `argus-workers/Dockerfile` supports air-gapped (offline) builds via the `AIRGAP` build argument.
@@ -284,8 +338,8 @@ The `vendor/` directory is `COPY`ed into the image and its contents should inclu
   (`./scripts/argus-setup.sh` installs them; on Windows the ones written as
   scripts — nikto, testssl, whatweb, wpscan, phpcs — come from
   `python scripts/windows/install-portable-tools.py`, which adds the Perl/bash/
-  Ruby/PHP runtime and a launcher `.exe` per tool. sn1per needs root and
-  PostgreSQL, so it stays on WSL or a Kali container.)
+  Ruby/PHP runtime and a launcher `.exe` per tool. sn1per runs with root and a
+  PostgreSQL backend, i.e. from WSL or a Kali container.)
 - **Playwright** — Browser verification (`npx playwright install chromium`)
 - **Docker** — Containerized deployment (optional, for docker-compose)
 - **PostgreSQL** — Database for engagement/finding storage (docker-compose or local)
