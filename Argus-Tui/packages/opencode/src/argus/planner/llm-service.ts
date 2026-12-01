@@ -177,6 +177,37 @@ export class LLMPlannerService {
 
   /** Directory the OpenCode server is asked to work in. */
   private readonly directory: string = process.cwd()
+  /**
+   * Planner/replan calls share one local model with probe generation, and on
+   * CPU that model saturates (184% llama-server, HTTP transport failures).
+   * Without a bound, one slow call stalls every phase boundary; with it, the
+   * call degrades fast to the deterministic fallback and the run continues.
+   * A 1-deep queue: a second concurrent planning call means the model is
+   * busy, so skip immediately rather than pile up behind it.
+   */
+  private plannerCallInFlight = false
+  private plannerTimeoutMs(): number {
+    const raw = Number(process.env.ARGUS_PLANNER_LLM_TIMEOUT_MS)
+    return Number.isFinite(raw) && raw > 0 ? raw : 120_000
+  }
+  private async boundedPlannerCall<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
+    if (this.plannerCallInFlight) {
+      console.warn(`[LLMPlanner] ${label}: planner-LLM busy, deterministic fallback`)
+      return null
+    }
+    this.plannerCallInFlight = true
+    const timeoutMs = this.plannerTimeoutMs()
+    try {
+      return await Promise.race([
+        fn(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`planner-LLM ${label} timed out after ${timeoutMs}ms`)), timeoutMs),
+        ),
+      ])
+    } finally {
+      this.plannerCallInFlight = false
+    }
+  }
 
   // Private constructor — use LLMPlannerService.lazy()
   private constructor() {}
@@ -414,7 +445,8 @@ export class LLMPlannerService {
 
     try {
       const raw = this.server
-        ? await this.callThroughServer(systemPrompt, userPrompt, PHASE_SUGGESTION_JSON_SCHEMA)
+        ? await this.boundedPlannerCall("phase-suggestion", () =>
+            this.callThroughServer(systemPrompt, userPrompt, PHASE_SUGGESTION_JSON_SCHEMA))
         : (
             await Effect.runPromise(
               LLM.generateObject({
@@ -602,7 +634,8 @@ export class LLMPlannerService {
 
     try {
       const raw = this.server
-        ? await this.callThroughServer(systemPrompt, userPrompt, REPLAN_JSON_SCHEMA)
+        ? await this.boundedPlannerCall("replan", () =>
+            this.callThroughServer(systemPrompt, userPrompt, REPLAN_JSON_SCHEMA))
         : (
             await Effect.runPromise(
               LLM.generateObject({

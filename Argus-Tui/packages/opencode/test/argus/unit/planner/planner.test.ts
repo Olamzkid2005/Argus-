@@ -690,6 +690,7 @@ describe("WorkflowPlanner plan() degradation reporting", () => {
         caps.includes(Capability.REPORT_GENERATION)
           ? []
           : [{ name: "recon-tool", capabilities: ["web_recon"] }],
+      listCapabilityProviders: () => [],
     }
     const planner = new WorkflowPlanner(registry as any, toolRegistry as any, plannerDeps)
 
@@ -700,6 +701,64 @@ describe("WorkflowPlanner plan() degradation reporting", () => {
     expect(plan.phases.map((p) => p.name)).toEqual(["recon"])
     expect(plan.degradations).toEqual([
       "reporting (no installed tool for report_generation)",
+    ])
+  })
+
+  test("dropped phase with target-ineligible providers names the repo blocker", async () => {
+    const workflow: WorkflowDefinition = {
+      name: "repo-workflow",
+      label: "Repo Workflow",
+      version: 1,
+      phases: [
+        {
+          name: "code_analysis",
+          required_capabilities: [Capability.SAST],
+          execution: "parallel",
+          error_recovery: "skip_and_continue",
+        },
+      ],
+    }
+    const registry = { findByCapabilities: () => workflow }
+    // selectBest finds nothing for a URL target, but providers exist and are
+    // target-ineligible — the message must say so, not "no installed tool".
+    const toolRegistry = {
+      selectBest: () => [],
+      listCapabilityProviders: () => [
+        { name: "semgrep", usable: false, reason: "supports_web: false" },
+      ],
+    }
+    const planner = new WorkflowPlanner(registry as any, toolRegistry as any, plannerDeps)
+    const plan = await planner.plan("https://example.com", undefined, { useLLM: true })
+    expect(plan.phases).toHaveLength(0)
+    expect(plan.degradations).toEqual([
+      "code_analysis (semgrep need a repository target (supports_web: false); attach one for source-code analysis)",
+    ])
+  })
+
+  test("dropped phase with no providers keeps the no-installed-tool message", async () => {
+    const workflow: WorkflowDefinition = {
+      name: "empty-workflow",
+      label: "Empty Workflow",
+      version: 1,
+      phases: [
+        {
+          name: "code_analysis",
+          required_capabilities: [Capability.SAST],
+          execution: "parallel",
+          error_recovery: "skip_and_continue",
+        },
+      ],
+    }
+    const registry = { findByCapabilities: () => workflow }
+    const toolRegistry = {
+      selectBest: () => [],
+      listCapabilityProviders: () => [],
+    }
+    const planner = new WorkflowPlanner(registry as any, toolRegistry as any, plannerDeps)
+    const plan = await planner.plan("https://example.com", undefined, { useLLM: true })
+    expect(plan.phases).toHaveLength(0)
+    expect(plan.degradations).toEqual([
+      "code_analysis (no installed tool for sast)",
     ])
   })
 

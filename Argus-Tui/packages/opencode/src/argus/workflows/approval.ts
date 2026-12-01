@@ -201,7 +201,10 @@ export class ApprovalService {
     if (!process.stdout.isTTY || tui) {
       const where = tui ? "TUI" : "non-TTY"
       if (gate.destructive) {
-        process.stderr.write(` (${where} — auto-skip destructive gate)\n\n`)
+        // The skip is correct headless behavior, but the old one-liner left
+        // operators with no path forward — three phases silently never ran.
+        // Name the exact override: --autonomous (allowlist scope + auto-approve).
+        process.stderr.write(` (${where} — auto-skip destructive gate; to authorize: argus assess --autonomous <target> with scope.mode allowlist + allowed_targets in argus.config.yaml)\n\n`)
         return this.record({
           ...base,
           approved: false,

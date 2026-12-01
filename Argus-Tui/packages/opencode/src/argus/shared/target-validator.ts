@@ -372,6 +372,17 @@ export class TargetValidator {
     return false
   }
 
+  /**
+   * True when the operator explicitly authorized this target via the
+   * allowlist (non-empty list containing a matching pattern). Used to carry
+   * scope intent to layers that cannot read it (the Python SSRF guard).
+   */
+  isScopeAuthorized(target: string): boolean {
+    this.load()
+    const allowed = this.config.scope?.allowed_targets ?? []
+    return allowed.length > 0 && allowed.some((pattern) => this.matchesTargetOrHost(target, pattern))
+  }
+
   /* ── Helpers ─────────────────────────────────────────────────────── */
 
   /**
@@ -427,6 +438,33 @@ export class TargetValidator {
   }
 }
 
+/**
+ * True when `target` resolves to this machine or a private network address.
+ * Such targets trip the Python workers' SSRF guard (`web_scanner.py`), which
+ * is default-deny and knows nothing of the operator's scope decision — so the
+ * runner must carry explicit intent for them (see `workerEnvForTarget`).
+ */
+export function isInternalTarget(target: string): boolean {
+  const host = target.replace(/^https?:\/\//, "").replace(/^ftp:\/\//, "").split("/")[0].split(":")[0].toLowerCase()
+  if (host === "localhost" || host === "::1") return true
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (!v4) return false
+  const [a, b] = [Number(v4[1]), Number(v4[2])]
+  return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+}
+
+/**
+ * Worker environment carrying the operator's scope decision to the Python
+ * side. The SSRF guard stays default-deny: the allow flag is set ONLY when
+ * the target is internal AND scope-authorized (explicitly allowlisted),
+ * never for arbitrary external targets. Returns {} when no flag is needed.
+ */
+export function workerEnvForTarget(validator: TargetValidator, target: string): Record<string, string> {
+  if (!isInternalTarget(target)) return {}
+  if (!validator.isScopeAuthorized(target)) return {}
+  return { ARGUS_ALLOW_INTERNAL_TARGETS: "1" }
+}
+
 /** Singleton instance for app-wide use */
 let _instance: TargetValidator | null = null
 
@@ -454,7 +492,7 @@ export function resetTargetValidator(): void {
  * Only an actual allowlist is forwarded: leaving the variables unset keeps the
  * worker's fail-closed default for an unconfigured environment.
  */
-export function scopeEnvironment(): Record<string, string> {
+export function scopeEnvironment(target?: string): Record<string, string> {
   const { scope } = getTargetValidator().load()
   if (!scope?.mode) return {}
   const mode = scope.mode
@@ -473,5 +511,12 @@ export function scopeEnvironment(): Record<string, string> {
     env[ALLOWED_TARGETS_ENV_VAR] = " "
   }
   if (blocked.length > 0) env[BLOCKED_TARGETS_ENV_VAR] = blocked.join(",")
+  // The SSRF guard is default-deny and cannot read the scope decision: for
+  // an internal target the operator explicitly allowlisted, carry that intent
+  // so a correctly scoped run is not refused tool-by-tool. External targets
+  // never receive this flag.
+  if (target && isInternalTarget(target) && getTargetValidator().isScopeAuthorized(target)) {
+    env["ARGUS_ALLOW_INTERNAL_TARGETS"] = "1"
+  }
   return env
 }

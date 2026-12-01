@@ -343,10 +343,18 @@ export class WorkflowPlanner {
 
       if (tools.length === 0) {
         if (def.error_recovery !== "fail_fast") {
-          droppedPhases.push(
-            `${def.name} (no installed tool for ${def.required_capabilities.join(", ")})`,
+          // "No installed tool" sent operators down a pointless install path:
+          // SAST/SCA tools exist on PATH but declare supports_web: false, so a
+          // URL-only run correctly selects none. Name the actual blocker.
+          const providers = def.required_capabilities.flatMap((cap) =>
+            this.toolRegistry.listCapabilityProviders(cap as any),
           )
-          process.stderr.write(`Warning: Skipping phase "${def.name}" — zero available tools\n`)
+          const blockedByTarget = providers.filter((p) => !p.usable)
+          const reason = blockedByTarget.length > 0 && providers.length > 0
+            ? `${blockedByTarget.map((p) => p.name).join(", ")} need a repository target (supports_web: false); attach one for source-code analysis`
+            : `no installed tool for ${def.required_capabilities.join(", ")}`
+          droppedPhases.push(`${def.name} (${reason})`)
+          process.stderr.write(`Warning: Skipping phase "${def.name}" — ${reason}\n`)
           continue
         }
         process.stderr.write(`Warning: Adding fail_fast phase "${def.name}" with zero available tools\n`)

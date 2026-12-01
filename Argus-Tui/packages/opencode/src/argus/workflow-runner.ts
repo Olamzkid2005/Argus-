@@ -20,6 +20,28 @@ import { ConfidenceEngine } from "./engagement/confidence"
 import { mergeFinding } from "./engagement/finding-identity"
 import { FeatureFlags, Feature } from "./config/feature-flags"
 import { detectTargetType, detectAuthState } from "./planner/strategy"
+/**
+ * One cheap HEAD/GET to prove the target answers before a probe-heavy phase.
+ * Any response (even 4xx/5xx) counts as alive — only transport failure fails.
+ * Bounded by `timeoutMs`; never throws.
+ */
+async function targetResponds(target: string, timeoutMs: number): Promise<boolean> {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    await fetch(target, { method: "HEAD", redirect: "manual", signal: ctrl.signal })
+    return true
+  } catch {
+    try {
+      await fetch(target, { redirect: "manual", signal: ctrl.signal })
+      return true
+    } catch {
+      return false
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
 import { join, resolve } from "path"
 import { Capability, guessCapability } from "./planner/capabilities"
 import type { NormalizedFinding, VerificationResult, EvidencePackage } from "./shared/types"
@@ -1290,7 +1312,18 @@ export class WorkflowRunner {
     toolRegistry.load(toolsPath)
 
     // ── 4. Plan ──
-    emit(`⠋ Planning assessment...`)
+    // A silent death here used to leave a cold log and a bare RUNNING row: the
+    // LLM planning call can take ~15 min on CPU with zero output, so an
+    // external kill in that window was indistinguishable from a hang. The
+    // heartbeat below proves liveness; the audit lines prove position.
+    const heartbeat = (step: string) => {
+      const at = new Date().toISOString()
+      emit(`⠋ Planning assessment... (${step}, ${at})`)
+      try {
+        store.appendAuditLog(engagementId, "PLANNING_HEARTBEAT", `${step} at ${at}`)
+      } catch { /* audit is best-effort; the stderr line is the record */ }
+    }
+    heartbeat("registries loaded")
     const planner = this.deps?.planner ?? new WorkflowPlanner(workflowRegistry, toolRegistry)
     // Determine whether to use LLM: explicit option > DETERMINISTIC_FALLBACK flag > default (true)
     // When DETERMINISTIC_FALLBACK is enabled, default to deterministic mode (no LLM),
@@ -1298,10 +1331,12 @@ export class WorkflowRunner {
     const useLLM = options.useLLM !== undefined
       ? options.useLLM
       : !featureFlags.isEnabled(Feature.DETERMINISTIC_FALLBACK)
+    heartbeat(useLLM ? "LLM planning call started" : "deterministic planning started")
     const plan = await planner.plan(target, defaultCreds ? { authState: "basic" } : undefined, {
       useLLM,
       onProgress: (event) => { if (typeof event !== "string") emit(event) },
     })
+    heartbeat(`plan ready: ${plan.phases.length} phase(s)`)
     emit(`✓ Plan created: ${plan.phases.length} phase(s)`)
 
     // ── Self-healing degradation ──
@@ -1372,7 +1407,10 @@ export class WorkflowRunner {
     let approvalAuditExecutor: InProcessExecutor | undefined
     const phaseProvenance = new Map<string, PlannedPhaseProvenance>()
     const actionDetails: Record<string, CheckpointActionDetail> = {}
-    const bridge = this.deps?.bridge ?? new WorkersBridge(workersPath)
+    // Carry the run target into the worker spawn env: a scope-authorized
+    // loopback target needs ARGUS_ALLOW_INTERNAL_TARGETS=1 past the worker's
+    // default-deny SSRF guard. Injected bridges (tests) keep their own env.
+    const bridge = this.deps?.bridge ?? new WorkersBridge(workersPath, undefined, { target })
     // Store bridge reference for mcpVerifyFindings() to access
     this.executorBridge = bridge
 
@@ -1493,6 +1531,31 @@ export class WorkflowRunner {
         }
 
         emit({ type: "phase_start", phaseId: phase.phaseId, name: phaseName, total: plan.phases.length, phaseIndex: i })
+        // A dead target used to burn every tool's full timeout in auth_detection
+        // before reporting NETWORK_UNREACHABLE per tool. One cheap preflight
+        // fails the phase in seconds; the tools never run, so nothing they
+        // report can be misread as "no auth surface".
+        if (phaseName === "auth_detection") {
+          const alive = await targetResponds(target, 8000)
+          if (!alive) {
+            const msg = `Target ${target} unreachable (preflight: no HTTP response) — pausing dispatch, will not record negatives`
+            emit(`⚠ Phase auth_detection: ${msg}`)
+            pushDiag(diagErrors, msg)
+            try {
+              store.appendAuditLog(engagementId, "TARGET_UNREACHABLE", msg)
+            } catch { /* best-effort */ }
+            const rec = phaseRecords.get(phase.phaseId)
+            if (rec) {
+              rec.status = "FAILED"
+              rec.completedAt = new Date().toISOString()
+              rec.error = msg
+              store.savePhase(engagementId, rec)
+            }
+            recordDegradation("phase_failed", `auth_detection: target unreachable (preflight)`)
+            i++
+            continue
+          }
+        }
         // Phase 4.2.3: In degraded mode, skip LLM-driven phases but continue
         // with deterministic phases using cached tool results.
         if (bridge.supervisor.degraded && phase.toolExecution === "llm_driven") {

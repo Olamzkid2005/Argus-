@@ -24,7 +24,7 @@ export const ArgusAssessCommand = {
       .option("refresh-cache", { describe: "Skip cache reads but still write results (refresh stale data)", type: "boolean", default: false })
       .option("verbose", { describe: "Enable verbose executor logging with detailed tool execution info", type: "boolean", default: false })
       // Autonomous mode: single flag to enable all autonomy features
-      .option("autonomous", { describe: "Enable full autonomous mode (implies --enable-approval-gates, --enable-workflow-registry, --enable-engagement-store, ARGUS_AUTO_APPROVE=1)", type: "boolean", default: undefined })
+      .option("autonomous", { describe: "Enable full autonomous mode: fires destructive phases headless (implies ARGUS_AUTO_APPROVE=1). Requires scope.mode allowlist + scope.allowed_targets in argus.config.yaml", type: "boolean", default: undefined })
       // Task 4.1: Feature flags — all opt-in
       .option("enable-workflow-registry", { describe: "Enable workflow registry for capability-based planning", type: "boolean", default: undefined })
       .option("enable-engagement-store", { describe: "Enable SQLite engagement persistence", type: "boolean", default: undefined })
@@ -327,6 +327,11 @@ export const ArgusEngagementsCommand = {
   handler: async (argv: Record<string, unknown>) => {
     const { EngagementStore } = await import("./engagement/store")
     const store = new EngagementStore()
+    // A run killed before its first phase lingers as RUNNING; surface that
+    // here so the row self-describes instead of reading as active.
+    for (const id of store.reapStaleRunning()) {
+      process.stderr.write(`[Argus] ${id} was RUNNING with no phases — marked INTERRUPTED (resumable)\n`)
+    }
     const engagements = store.listEngagements()
 
     if (engagements.length === 0) {

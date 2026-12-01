@@ -1224,6 +1224,35 @@ export class EngagementStore implements IEngagementStore {
     return rows.map(toEngagementState)
   }
 
+  /**
+   * A run killed mid-planning (SIGKILL, OOM, box death) never reaches its own
+   * status update, so the row lingers as RUNNING with zero phases — exactly
+   * the silent-death signature. Reap those rows as INTERRUPTED (resumable)
+   * instead of leaving them to read as active. A row counts as stale only
+   * when it is RUNNING, older than `olderThanMs`, and has no phases recorded:
+   * a long-running healthy assessment always has phases by then.
+   * Returns the reaped engagement ids.
+   */
+  reapStaleRunning(olderThanMs = 30 * 60 * 1000): string[] {
+    const reaped: string[] = []
+    const cutoff = Date.now() - olderThanMs
+    for (const eng of this.listEngagements()) {
+      const touched = eng.updatedAt ? Date.parse(eng.updatedAt) : 0
+      if (eng.status !== "RUNNING" || touched >= cutoff) continue
+      let phaseCount = 0
+      try {
+        phaseCount = this.getPhases(eng.id).length
+      } catch { continue }
+      if (phaseCount > 0) continue
+      try {
+        this.updateStatus(eng.id, "INTERRUPTED")
+        this.appendAuditLog(eng.id, "STALE_REAPED", `No phases and no heartbeat within ${Math.round(olderThanMs / 60000)}m; marked INTERRUPTED (resumable) instead of lingering as RUNNING`)
+        reaped.push(eng.id)
+      } catch { /* best-effort; a locked row stays for the next pass */ }
+    }
+    return reaped
+  }
+
   // ── Phases (per-engagement DB with fallback) ──
 
   savePhases(id: string, records: PhaseRecord[]): void {

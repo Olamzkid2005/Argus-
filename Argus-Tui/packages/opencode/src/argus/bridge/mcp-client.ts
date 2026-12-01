@@ -121,6 +121,7 @@ export function resolveDefaultPython(): string {
 
 export class WorkersBridge {
   private process: ChildProcess | null = null
+  private target: string | undefined
   /** Set when the worker exits before it ever answered — surfaced by waitForReady. */
   private startupExit?: { code: number | null; stderr: string }
   private rl: ReturnType<typeof createInterface> | null = null
@@ -191,9 +192,10 @@ export class WorkersBridge {
   constructor(
     private workersPath: string,
     private pythonPath: string = resolveDefaultPython(),
-    options?: { maxPending?: number },
+    options?: { maxPending?: number; target?: string },
   ) {
     this.maxPending = options?.maxPending ?? 10
+    this.target = options?.target
     this.supervisor = new WorkerSupervisor({
       killChild: () => this.killChild(),
       connect: () => this.connect(),
@@ -317,7 +319,7 @@ export class WorkersBridge {
       // created here lives in this process's SQLite store rather than the
       // worker's table. Forward the operator's allowlist so a correctly scoped
       // run is not rejected tool-by-tool with "no authorized_scope configured".
-      env: { ...process.env, ...scopeEnvironment() },
+      env: { ...process.env, ...scopeEnvironment(this.target) },
     })
     this.process = child
 
