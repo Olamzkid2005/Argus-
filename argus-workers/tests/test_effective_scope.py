@@ -18,8 +18,8 @@ from tools.effective_scope import (
     SOURCE_DENY_ALL,
     SOURCE_ENVIRONMENT,
     SOURCE_POSTGRES,
-    SOURCE_UNSCOPED,
     SOURCE_UNAVAILABLE,
+    SOURCE_UNSCOPED,
     ScopeAuthorityUnavailable,
     compare_scope_reference,
     normalize_scope,
@@ -214,6 +214,54 @@ def test_compare_refuses_when_the_authority_disappears():
 
     assert same is False
     assert "authority unavailable" in reason
+
+
+def test_unscoped_override_does_not_open_an_unavailable_authority(monkeypatch):
+    """The reviewer's case: ARGUS_ALLOW_UNSCOPED=1 must not widen a deny-all."""
+    from exceptions import ScopeViolationError
+    from tools.effective_scope import POLICY_DENY_ALL
+    from tools.scope_validator import ScopeValidator
+
+    monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+
+    def broken(_engagement_id):
+        raise ScopeAuthorityUnavailable("connection refused")
+
+    effective = resolve_effective_scope("eng-1", loader=broken)
+    assert effective.source == SOURCE_UNAVAILABLE
+
+    validator = ScopeValidator(
+        "eng-1", effective.scope, scope_resolved=True, policy=effective.policy
+    )
+    with pytest.raises(ScopeViolationError):
+        validator.validate_target("https://api.test/login")
+    # With nothing recorded, the flag is exactly what it says: an explicit
+    # override. It allows by design -- but only as its own resolved source.
+    override = resolve_effective_scope("ENG-local", loader=lambda _id: None)
+    assert override.source == SOURCE_UNSCOPED
+    assert override.authorized is True
+    # A deny-all resolution (flag off) stays closed even when the environment
+    # would otherwise accept anything.
+    monkeypatch.delenv("ARGUS_ALLOW_UNSCOPED", raising=False)
+    deny_all = resolve_effective_scope("ENG-local", loader=lambda _id: None)
+    assert deny_all.policy == POLICY_DENY_ALL
+    with pytest.raises(ScopeViolationError):
+        ScopeValidator(
+            "ENG-local", deny_all.scope, scope_resolved=True, policy=deny_all.policy
+        ).validate_target("https://api.test/login")
+
+
+def test_authorization_entry_point_refuses_without_a_scope(monkeypatch):
+    """scope_validator_for_engagement must not run tools unscoped."""
+    from exceptions import ScopeViolationError
+    from mcp_server import scope_validator_for_engagement
+
+    monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
+    monkeypatch.delenv("ARGUS_ALLOW_UNSCOPED", raising=False)
+
+    validator = scope_validator_for_engagement("ENG-unscoped")
+    with pytest.raises(ScopeViolationError):
+        validator.validate_target("https://api.test/login")
 
 
 def test_scope_validator_shares_the_environment_parser(monkeypatch):

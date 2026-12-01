@@ -40,6 +40,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from agent.continuity_repository import (
+    ACTION_AMBIGUOUS,
     AGENT_PAUSED,
     AGENT_RESUMED,
     AGENT_STARTED,
@@ -114,6 +115,9 @@ class EngagementMemory:
     active_hypotheses: list[dict] = field(default_factory=list)
     rejected_hypotheses: list[dict] = field(default_factory=list)
     failed_approaches: list[dict] = field(default_factory=list)
+    # Actions dispatched without a recorded outcome. They stay in
+    # incomplete_actions: ambiguous is not failed, and not clean.
+    ambiguous_actions: list[dict] = field(default_factory=list)
     verification_results: list[dict] = field(default_factory=list)
     unresolved_questions: list[str] = field(default_factory=list)
     compaction_summaries: list[dict] = field(default_factory=list)
@@ -524,6 +528,27 @@ def _reduce_budget_recorded(memory: EngagementMemory, event: ContinuityEvent) ->
         memory.budget[key] = value
 
 
+def _reduce_action_ambiguous(memory: EngagementMemory, event: ContinuityEvent) -> None:
+    record = {
+        "action_id": event.action_id,
+        "tool": event.tool,
+        "reason": str(event.payload.get("reason", "")),
+        "sequence": event.sequence,
+    }
+    if not any(
+        item.get("action_id") == record["action_id"]
+        for item in memory.ambiguous_actions
+    ):
+        _append_capped(memory.ambiguous_actions, record, MAX_FAILURES)
+    # The action stays unfinished: its outcome is unknown, so it must not be
+    # removed from the state that blocks re-execution.
+    for action in memory.incomplete_actions:
+        if action.get("action_id") == event.action_id:
+            action["ambiguous"] = True
+    if memory.plan:
+        _advance_plan_position(memory, event)
+
+
 def _reduce_agent_paused(memory: EngagementMemory, event: ContinuityEvent) -> None:
     memory.paused = {
         "reason": str(event.payload.get("reason", "")),
@@ -566,6 +591,7 @@ _REDUCERS = {
     CONTEXT_COMPACTED: _reduce_context_compacted,
     HYPOTHESIS_RECORDED: _reduce_hypothesis_recorded,
     BUDGET_RECORDED: _reduce_budget_recorded,
+    ACTION_AMBIGUOUS: _reduce_action_ambiguous,
     PLAN_RECORDED: _reduce_plan_recorded,
     PLAN_STEP_SKIPPED: _reduce_plan_step_skipped,
     CONTEXT_RECORDED: _reduce_context_recorded,

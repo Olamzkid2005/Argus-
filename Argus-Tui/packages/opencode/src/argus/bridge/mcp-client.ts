@@ -215,6 +215,25 @@ export class WorkersBridge {
   private static readonly HEALTH_PROBE_FAILURE_THRESHOLD = 3
   /** Failed probes in a row; reset by any successful probe. */
   private _consecutiveProbeFailures = 0
+  /**
+   * What the worker is doing, as observed from this side.
+   *
+   * `pendingCount` answered "is the client waiting?", which is not the same
+   * question: a worker can be busy on work nobody is blocked on (serialising a
+   * response, persisting findings) and look idle. This state distinguishes
+   * alive / busy / idle / unresponsive independently, and `lastOutputAt` is the
+   * evidence behind it — any line the worker writes proves it is alive, whoever
+   * is (or is not) waiting for it.
+   */
+  private _activity: "stopped" | "starting" | "idle" | "busy" = "stopped"
+  /** RPC in flight, for the "busy" reason (does not include worker-internal work). */
+  private _activeOperation: string | null = null
+  /** Last time the worker wrote anything at all, in ms since epoch. */
+  private _lastWorkerOutputAt = 0
+  /** Last time the worker answered a health probe. */
+  private _lastHeartbeatAt = 0
+  /** Probes currently awaiting an answer (excluded from the busy check). */
+  private _probesInFlight = 0
 
   constructor(
     private workersPath: string,
@@ -349,6 +368,9 @@ export class WorkersBridge {
       env: { ...process.env, ...scopeEnvironment(this.target) },
     })
     this.process = child
+    // The worker imports the whole tool stack before it answers anything; a
+    // probe during that window says "starting", never "dead".
+    this._activity = "starting"
 
     this.rl = createInterface({
       input: child.stdout!,
@@ -369,6 +391,8 @@ export class WorkersBridge {
 
     let malformedLineCount = 0
     this.rl.on("line", (line: string) => {
+      // Any output is proof of life, independent of who is waiting for it.
+      if (line.trim().length > 0) this._lastWorkerOutputAt = Date.now()
       try {
         const response: RPCResponse = JSON.parse(line)
         const pending = this.pending.get(response.id)
@@ -404,6 +428,9 @@ export class WorkersBridge {
     // definition; a stale failure streak from the previous worker must not
     // count toward the next restart decision.
     this._consecutiveProbeFailures = 0
+    this._activity = "idle"
+    this._lastHeartbeatAt = Date.now()
+    this._lastWorkerOutputAt = Date.now()
   }
 
   /**
@@ -431,6 +458,8 @@ export class WorkersBridge {
     }
     this.pending.clear()
     this.pendingCount = 0
+    this._activeOperation = null
+    this._activity = "stopped"
     this.rl?.removeAllListeners()
     this.rl?.close()
     child.stderr?.removeAllListeners()
@@ -545,10 +574,13 @@ export class WorkersBridge {
 
   /** Periodic health probe — returns true if worker is responsive. */
   async probeHealth(): Promise<boolean> {
+    this._probesInFlight++
     try {
       return await this.isHealthy(WorkersBridge.HEALTH_PROBE_TIMEOUT_MS)
     } catch {
       return false
+    } finally {
+      this._probesInFlight--
     }
   }
 
@@ -576,14 +608,57 @@ export class WorkersBridge {
    * running". A worker that actually died is handled by its exit event, which
    * restarts it regardless of this probe.
    */
+  /**
+   * A snapshot of worker activity for logs, diagnostics and the restart policy.
+   *
+   * `state` is `unresponsive` only when repeated probes failed *and* the worker
+   * has produced no output for longer than the probe timeout — being busy is not
+   * being dead, and neither is being quiet while our own call is in flight.
+   */
+  activityState(): {
+    state: "stopped" | "starting" | "idle" | "busy" | "unresponsive"
+    activeOperation: string | null
+    lastOutputAt: number
+    lastHeartbeatAt: number
+    pending: number
+    failedProbes: number
+  } {
+    const stalled = this._consecutiveProbeFailures >= WorkersBridge.HEALTH_PROBE_FAILURE_THRESHOLD
+    const silentFor = Date.now() - this._lastWorkerOutputAt
+    const state =
+      this.process === null
+        ? "stopped"
+        : this._activity === "starting"
+          ? "starting"
+          : this.pendingCount > 0 || this._activeOperation !== null
+            ? "busy"
+            : stalled && silentFor > WorkersBridge.HEALTH_PROBE_TIMEOUT_MS
+              ? "unresponsive"
+              : "idle"
+    return {
+      state,
+      activeOperation: this._activeOperation,
+      lastOutputAt: this._lastWorkerOutputAt,
+      lastHeartbeatAt: this._lastHeartbeatAt,
+      pending: this.pendingCount,
+      failedProbes: this._consecutiveProbeFailures,
+    }
+  }
+
   private shouldRestartAfterFailedProbe(): boolean {
     if (this._disconnecting) return false
     // Supervisor is handling recovery autonomously via _scheduleRecovery after
     // the degraded cooldown — no need to trigger restarts from here.
     if (this.supervisor.degraded) return false
-    // A request of ours is in flight: the worker is busy by construction, and a
-    // queued ping proves nothing about its health.
-    if (this.pendingCount > 0) return false
+    // Busy: a real call of ours is in flight. A queued ping proves nothing
+    // about health while the worker is working — but the probe's own request
+    // must not count, or it can never conclude anything.
+    if (this._activeOperation !== null) return false
+    if (this.pendingCount - this._probesInFlight > 0) return false
+    // Alive: the worker produced output within the probe window. A worker that
+    // is talking is not a worker to kill, even if our pings are backing up
+    // behind its work.
+    if (Date.now() - this._lastWorkerOutputAt < WorkersBridge.HEALTH_PROBE_TIMEOUT_MS) return false
     // One slow ping is not a dead worker. Require a sustained outage — three
     // consecutive misses, each up to HEALTH_PROBE_TIMEOUT_MS long — before
     // killing a worker that may simply be finishing a large response.
@@ -601,12 +676,24 @@ export class WorkersBridge {
       const healthy = await this.probeHealth()
       if (healthy) {
         this._consecutiveProbeFailures = 0
+        this._lastHeartbeatAt = Date.now()
         return
       }
       this._consecutiveProbeFailures++
-      if (!this.shouldRestartAfterFailedProbe()) return
+      if (!this.shouldRestartAfterFailedProbe()) {
+        const activity = this.activityState()
+        if (this._consecutiveProbeFailures === WorkersBridge.HEALTH_PROBE_FAILURE_THRESHOLD) {
+          console.warn(
+            `[MCP] Health probe missed ${this._consecutiveProbeFailures}x — worker still ${activity.state}` +
+              (activity.activeOperation ? ` (${activity.activeOperation})` : "") +
+              `, last output ${Math.round((Date.now() - activity.lastOutputAt) / 1000)}s ago; not restarting`,
+          )
+        }
+        return
+      }
       console.warn(
-        `[MCP] Health probe failed ${this._consecutiveProbeFailures}x in a row — worker unresponsive, initiating restart`,
+        `[MCP] Health probe failed ${this._consecutiveProbeFailures}x in a row and the worker has been silent for ` +
+          `${Math.round((Date.now() - this._lastWorkerOutputAt) / 1000)}s — restarting`,
       )
       this.setLLMStatus("UNAVAILABLE")
       this.restartWorker().catch((err) => {
@@ -628,6 +715,11 @@ export class WorkersBridge {
       throw new Error(`Too many pending requests (max ${this.maxPending})`)
     }
     this.pendingCount++
+    // A health probe is our own liveness question, not evidence that the worker
+    // is doing work: counting it as "busy" made every probe evaluate its own
+    // in-flight request and conclude the worker was occupied (observed live:
+    // "worker still busy (ping)"), so the busy check could never clear.
+    if (method !== "ping") this._activeOperation = method
 
     const id = String(++this.requestId)
     const request: RPCRequest = {
@@ -663,6 +755,7 @@ export class WorkersBridge {
       })
     } finally {
       this.pendingCount--
+      if (this.pendingCount === 0) this._activeOperation = null
     }
   }
 
@@ -1068,8 +1161,41 @@ export class WorkersBridge {
     durationMs?: number
     findingCount?: number
     summary?: string
-  }): Promise<{ recorded?: boolean; session_id: string; engagement_id?: string; action_id?: string; iteration?: number; done: boolean; error?: string }> {
-    return this.sendRequest("agent_observe", params, resolveAgentPlanningTimeoutMs()) as Promise<{ recorded?: boolean; session_id: string; engagement_id?: string; action_id?: string; iteration?: number; done: boolean; error?: string }>
+    /**
+     * Structured tool output. The worker extracts endpoint/finding observations
+     * from it, so without this the continuity journal only records a summary.
+     */
+    result?: unknown
+    /**
+     * The action ran but its outcome was never recorded (worker restarted mid
+     * dispatch). Recorded as ambiguous rather than failed: nothing about the
+     * target was proven, and the action stays unresolved until reconciled.
+     */
+    ambiguous?: boolean
+  }): Promise<{
+    recorded?: boolean
+    ambiguous?: boolean
+    reconciled?: boolean
+    continuity_sequence?: number
+    session_id: string
+    engagement_id?: string
+    action_id?: string
+    iteration?: number
+    done: boolean
+    error?: string
+  }> {
+    return this.sendRequest("agent_observe", params, resolveAgentPlanningTimeoutMs()) as Promise<{
+      recorded?: boolean
+      ambiguous?: boolean
+      reconciled?: boolean
+      continuity_sequence?: number
+      session_id: string
+      engagement_id?: string
+      action_id?: string
+      iteration?: number
+      done: boolean
+      error?: string
+    }>
   }
 
   /**

@@ -289,6 +289,49 @@ describe("EngagementStore — phase CRUD", () => {
     cleanup()
   })
 
+  test("the continuity id survives closing and reopening the store", () => {
+    // `argus resume` builds a new store against the same database and must hand
+    // the worker the identity the original run recorded. If the column is dropped
+    // on write (or not read back), the resumed worker starts a second logical
+    // execution instead of recovering the first.
+    const directory = mkdtempSync(join(tmpdir(), "argus-continuity-store-"))
+    const dbPath = join(directory, "engagement.db")
+    const engagementId = (() => {
+      const first = new EngagementStore(dbPath)
+      const eng = first.createEngagement("https://api.test", "assessment")
+      first.savePhases(eng.id, [
+        {
+          id: "phase-continuity",
+          engagementId: eng.id,
+          name: "recon",
+          status: "PENDING",
+          capabilities: ["web_recon"],
+          executionMode: "sequential",
+          replanCycle: false,
+          continuityId: "RUN-abc123",
+        },
+      ])
+      first.close()
+      return eng.id
+    })()
+
+    const reopened = new EngagementStore(dbPath)
+    try {
+      const phases = reopened.getPhases(engagementId)
+      expect(phases).toHaveLength(1)
+      expect(phases[0].continuityId).toBe("RUN-abc123")
+
+      // A later phase update must not drop it either.
+      const phase = phases[0]
+      phase.status = "RUNNING"
+      reopened.savePhase(engagementId, phase)
+      expect(reopened.getPhases(engagementId)[0].continuityId).toBe("RUN-abc123")
+    } finally {
+      reopened.close()
+      try { rmSync(directory, { recursive: true }) } catch {}
+    }
+  })
+
   test("getPhases returns empty for engagement with no phases", () => {
     const { store, cleanup } = makeStore()
     const eng = store.createEngagement("https://test.com", "assessment")

@@ -77,6 +77,9 @@ PLAN_STEP_SKIPPED = "plan_step_skipped"
 # same context (digest + provider/model identity; the packet itself lives in the
 # continuity archive, outside the journal's text cap).
 CONTEXT_RECORDED = "context_recorded"
+# Stage 3: an action whose outcome nobody recorded. Distinct from failed: the
+# tool may have run, and nothing about the target was proven either way.
+ACTION_AMBIGUOUS = "action_ambiguous"
 
 EVENT_TYPES: tuple[str, ...] = (
     AGENT_STARTED,
@@ -93,10 +96,11 @@ EVENT_TYPES: tuple[str, ...] = (
     PLAN_RECORDED,
     PLAN_STEP_SKIPPED,
     CONTEXT_RECORDED,
+    ACTION_AMBIGUOUS,
 )
 
 #: Event types that must name the tool they concern.
-_TOOL_EVENTS = frozenset({LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED})
+_TOOL_EVENTS = frozenset({LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED, ACTION_AMBIGUOUS})
 
 #: Payload keys every event of a type must carry to be useful for recovery.
 _REQUIRED_PAYLOAD_KEYS: dict[str, tuple[str, ...]] = {
@@ -108,6 +112,7 @@ _REQUIRED_PAYLOAD_KEYS: dict[str, tuple[str, ...]] = {
     PLAN_RECORDED: ("plan_id", "steps"),
     PLAN_STEP_SKIPPED: ("plan_id", "step_index", "reason"),
     CONTEXT_RECORDED: ("context_digest",),
+    ACTION_AMBIGUOUS: ("reason",),
 }
 
 #: Longest text field kept verbatim. Tool output can be megabytes; a journal

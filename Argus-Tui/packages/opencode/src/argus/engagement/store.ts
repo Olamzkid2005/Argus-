@@ -103,6 +103,12 @@ const ADD_VERSION_COLUMN_SQL = `ALTER TABLE engagements ADD COLUMN version INTEG
  *  if the column already exists. */
 const ADD_STORAGE_VERSION_COLUMN_SQL = `ALTER TABLE engagements ADD COLUMN storage_version INTEGER NOT NULL DEFAULT ${STORAGE_VERSION_LEGACY}`
 
+/** Migration: persist the continuity id that a resumed phase must reuse.
+ *  Without the column a resumed run reaches the worker without a continuity id,
+ *  and the worker (which treats continuity as opt-in) starts a fresh session
+ *  instead of recovering the recorded one. Ran in try/catch like the others. */
+const ADD_PHASE_CONTINUITY_COLUMN_SQL = `ALTER TABLE phases ADD COLUMN continuity_id TEXT`
+
 /** Migration: persist the discovered endpoint of a finding (Stage 4.2).
  *  Object-access verification needs the URL the scanner actually observed, and
  *  a finding reloaded from storage must not lose it. ALTER TABLE is run in a
@@ -135,7 +141,7 @@ const PER_ENGAGEMENT_TABLE_SQL = [
     id TEXT PRIMARY KEY, engagement_id TEXT NOT NULL,
     name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', capabilities TEXT DEFAULT '[]',
     execution_mode TEXT, started_at INTEGER, completed_at INTEGER, error TEXT,
-    replan_cycle INTEGER NOT NULL DEFAULT 0
+    replan_cycle INTEGER NOT NULL DEFAULT 0, continuity_id TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_phases_engagement ON phases(engagement_id)`,
   `CREATE INDEX IF NOT EXISTS idx_phases_engagement_replan ON phases(engagement_id, replan_cycle)`,
@@ -219,6 +225,7 @@ function toPhaseRecord(row: typeof phasesTable.$inferSelect): PhaseRecord {
     completedAt: row.completed_at ? new Date(row.completed_at).toISOString() : undefined,
     error: row.error ?? undefined,
     replanCycle: row.replan_cycle > 0,
+    continuityId: row.continuity_id ?? undefined,
   }
 }
 
@@ -1113,6 +1120,12 @@ export class EngagementStore implements IEngagementStore {
     } catch {
       // Column already exists — safe to ignore
     }
+    // Migration for engagement DBs created before the continuity id was kept.
+    try {
+      sqlite.exec(ADD_PHASE_CONTINUITY_COLUMN_SQL)
+    } catch {
+      // Column already exists — safe to ignore
+    }
   }
 
   private _seedCounters(): void {
@@ -1265,6 +1278,7 @@ export class EngagementStore implements IEngagementStore {
           started_at: record.startedAt ? new Date(record.startedAt).getTime() : null,
           completed_at: record.completedAt ? new Date(record.completedAt).getTime() : null,
           error: record.error ?? null, replan_cycle: record.replanCycle ? 1 : 0,
+          continuity_id: record.continuityId ?? null,
         }).onConflictDoUpdate({
           target: phasesTable.id,
           set: {
@@ -1276,6 +1290,7 @@ export class EngagementStore implements IEngagementStore {
             completed_at: record.completedAt ? new Date(record.completedAt).getTime() : null,
             error: record.error ?? null,
             replan_cycle: record.replanCycle ? 1 : 0,
+            continuity_id: record.continuityId ?? null,
           },
         }).run()
       }
@@ -1290,6 +1305,7 @@ export class EngagementStore implements IEngagementStore {
       started_at: record.startedAt ? new Date(record.startedAt).getTime() : null,
       completed_at: record.completedAt ? new Date(record.completedAt).getTime() : null,
       error: record.error ?? null, replan_cycle: record.replanCycle ? 1 : 0,
+      continuity_id: record.continuityId ?? null,
     }).onConflictDoUpdate({
       target: phasesTable.id,
       set: {
@@ -1301,6 +1317,7 @@ export class EngagementStore implements IEngagementStore {
         completed_at: record.completedAt ? new Date(record.completedAt).getTime() : null,
         error: record.error ?? null,
         replan_cycle: record.replanCycle ? 1 : 0,
+        continuity_id: record.continuityId ?? null,
       },
     }).run()
   }

@@ -534,10 +534,18 @@ class TestOrchestratorScanFlow:
         assert hasattr(orch, "stream")
 
     @patch("subprocess.run")
-    def test_mcp_tool_execution_via_orchestrator(self, mock_run):
-        """Test executing a tool through MCP via orchestrator."""
+    def test_mcp_tool_execution_via_orchestrator(self, mock_run, monkeypatch):
+        """Test executing a tool through MCP via orchestrator.
+
+        The bridge now refuses an engagement-scoped call whose authorization
+        cannot be resolved, so this test declares the allowlist the operator
+        would have configured. Execution is still what is being exercised.
+        """
         from mcp_server import ToolDefinition, ToolSchema
         from orchestrator_pkg import Orchestrator
+
+        monkeypatch.setenv("ARGUS_SCOPE_MODE", "allowlist")
+        monkeypatch.setenv("ARGUS_ALLOWED_TARGETS", "test")
 
         mock_run.return_value = MagicMock(
             returncode=0, stdout='{"vulnerabilities": []}', stderr=""

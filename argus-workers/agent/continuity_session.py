@@ -40,6 +40,7 @@ from agent.continuity_memory import (
     ReconstructionResult,
 )
 from agent.continuity_repository import (
+    ACTION_AMBIGUOUS,
     AGENT_STARTED,
     CONTEXT_RECORDED,
     LLM_DECISION,
@@ -464,6 +465,28 @@ class ContinuitySession:
             payload=payload,
             secrets=secrets,
             idempotency_key=f"completed:{action_id}",
+        )
+
+    def record_ambiguous(
+        self, *, action_id: str, tool: str, reason: str, phase: str = ""
+    ) -> ContinuityEvent:
+        """Record an action whose outcome is unknown.
+
+        Deliberately not `tool_completed`: a completion means the tool ran and
+        produced an outcome. This says nobody recorded what happened, so the
+        action stays unresolved instead of becoming a "failed" attempt.
+        """
+        return self.journal.append(
+            self.identity.engagement_id,
+            ACTION_AMBIGUOUS,
+            phase=phase,
+            action_id=action_id,
+            tool=tool,
+            payload={
+                "reason": reason,
+                "continuity_id": self.identity.continuity_id,
+            },
+            idempotency_key=f"ambiguous:{action_id}",
         )
 
     def record_observations(

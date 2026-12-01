@@ -23,6 +23,30 @@ class TestMCPToolBridge:
             MCPToolBridge()
 
 
+class TestMCPToolBridgeAuthorization:
+    """The bridge must not run a tool it cannot authorize.
+
+    A resumed run reaches tools through the bridge, so a resolver that cannot
+    answer (no scope configured, unreadable authority) has to stop the call
+    instead of passing it through unvalidated.
+    """
+
+    def test_call_is_refused_without_a_resolvable_scope(self, monkeypatch):
+        from tools.mcp_bridge import MCPToolBridge
+        from tools.tool_runner import ToolRunner
+
+        monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
+        monkeypatch.delenv("ARGUS_SCOPE_MODE", raising=False)
+        monkeypatch.delenv("ARGUS_ALLOW_UNSCOPED", raising=False)
+
+        bridge = MCPToolBridge(ToolRunner(), engagement_id="ENG-unscoped")
+
+        result = bridge.call_via_mcp("nuclei", {"target": "https://api.test"})
+
+        assert result.get("isError") is True
+        assert "Scope" in str(result.get("content"))
+
+
 class TestMCPToolBridgeRegistration:
     """What the bridge actually exposes over MCP.
 

@@ -1204,6 +1204,11 @@ export class InProcessExecutor implements PhaseExecutor {
     // same workflow behaved differently depending on execution mode.
     const toolFailures = new Map<string, number>()
 
+    // The last action id handed out but not yet acknowledged. Sent on the next
+    // `agent_next` request so a lost RPC response resolves to the same action
+    // instead of consuming another plan step. Cleared once the dispatch returns
+    // (the action is no longer "uncertain"), and by an observation.
+    let pendingActionId: string | undefined
     while (!done) {
       if (++iterations >= maxIterations) {
         errors.push(`Hybrid executor exceeded maximum iterations (${maxIterations}) — stopping`)
@@ -1214,12 +1219,14 @@ export class InProcessExecutor implements PhaseExecutor {
       const next = await this.bridge.agentNext({
         session_id: session.session_id,
         max_iterations: maxIterations,
+        ...(pendingActionId ? { last_action_id: pendingActionId } : {}),
         ...(nextTrigger ? { trigger: nextTrigger } : {}),
       })
       if (next.done || !next.tool) {
         done = true
         break
       }
+      pendingActionId = next.action_id
       // Stage 3: an action that was dispatched by a previous worker and never
       // observed has an unknown outcome. Re-running it could repeat a security
       // action; acknowledge the ambiguity and stop this phase for a human or a
@@ -1248,15 +1255,18 @@ export class InProcessExecutor implements PhaseExecutor {
           outcome: "ambiguous",
           detail: reason,
         })
-        await this.bridge.agentObserve({
+        const ambiguousAck = await this.bridge.agentObserve({
           session_id: session.session_id,
           action_id: next.action_id,
           tool: next.tool,
           arguments: next.arguments ?? {},
           reasoning: next.reasoning,
           success: false,
+          ambiguous: true,
           summary: reason,
         })
+        if (ambiguousAck.error) errors.push(`Observe rejected (ambiguous): ${ambiguousAck.error}`)
+        else pendingActionId = undefined
         done = true
         break
       }
@@ -1523,6 +1533,19 @@ export class InProcessExecutor implements PhaseExecutor {
             continuityId: phase.config?.continuityId as string | undefined,
           },
         )
+        // Dispatch returned: the action is no longer "uncertain" for a retry.
+        pendingActionId = undefined
+        if ((result as { meta?: { durability_uncertain?: boolean } }).meta?.durability_uncertain) {
+          // The worker ran the tool but could not record the completion. Say so
+          // rather than reporting a clean result the journal cannot back up.
+          recordHybridOutcome({
+            actionId: next.action_id,
+            tool: next.tool,
+            capability: this.actionCapability(next.tool, phase, pipeline),
+            outcome: "ambiguous",
+            detail: "tool ran but its completion could not be persisted durably",
+          })
+        }
         const durationMs = Date.now() - toolStartTime
 
         // Hybrid path: check for rate-limit responses (blocker 45)
@@ -1578,6 +1601,7 @@ export class InProcessExecutor implements PhaseExecutor {
             success: true,
             durationMs,
             findingCount: findings.length,
+            result: result.data,
             summary: `${next.tool}: ${findings.length} findings`
               + (unstructuredBytes > 0 ? " (unstructured output recorded as an observation)" : "")
               + normalizedTargetNote,

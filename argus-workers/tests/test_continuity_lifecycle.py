@@ -338,6 +338,138 @@ def test_unavailable_journal_is_not_reported_as_a_fresh_engagement(continuity_en
     assert "refusing" in refused["error"]
 
 
+# --- incomplete reconstruction, ambiguity, replan identity -----------------
+
+
+def test_incomplete_reconstruction_refuses_to_resume(continuity_env):
+    """A corrupt or newer event must stop the resume, not yield a stale plan."""
+    import sqlite3
+
+    eid, cid = engagement_id(), "RUN-incomplete"
+    start(new_worker(), engagement_id=eid, continuity_id=cid)
+    with sqlite3.connect(str(continuity_env)) as conn:
+        sequence = conn.execute(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM agent_continuity_events"
+            " WHERE engagement_id = ?",
+            (eid,),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO agent_continuity_events (engagement_id, sequence, event_type,"
+            " phase, session_id, action_id, tool, payload, recorded_at)"
+            " VALUES (?, ?, 'quantum_decision', '', '', '', '', '{}',"
+            " '2026-01-01T00:00:00+00:00')",
+            (eid, sequence),
+        )
+
+    refused = start(new_worker(), engagement_id=eid, continuity_id=cid)
+
+    assert refused["done"] is True
+    assert refused.get("continuity_incomplete") is True
+    assert any("quantum_decision" in problem for problem in refused["problems"])
+    # No session was restored to issue actions from a stale plan.
+    assert "plan" not in refused
+
+
+def test_ambiguous_action_stays_unresolved_and_is_not_a_failure(continuity_env):
+    eid, cid = engagement_id(), "RUN-ambiguous"
+    worker = new_worker()
+    init = start(worker, engagement_id=eid, continuity_id=cid)
+    issued = worker.handle_agent_next({"session_id": init["session_id"]})
+    _record_dispatch_started_only(eid, cid, issued)
+
+    resumed = new_worker()
+    init2 = start(resumed, engagement_id=eid, continuity_id=cid)
+    nxt = resumed.handle_agent_next({"session_id": init2["session_id"]})
+    assert nxt["requires_reconciliation"] is True
+
+    ack = resumed.handle_agent_observe(
+        {
+            "session_id": init2["session_id"],
+            "action_id": issued["action_id"],
+            "tool": issued["tool"],
+            "arguments": issued["arguments"],
+            "success": False,
+            "ambiguous": True,
+            "summary": "worker restarted before the result was recorded",
+        }
+    )
+
+    memory = ContinuityMemory(get_continuity_journal(), None).reconstruct(eid).memory
+    assert ack["recorded"] is True and ack["ambiguous"] is True
+    # Still unfinished, flagged ambiguous, and NOT counted as a failed approach.
+    assert [a["action_id"] for a in memory.incomplete_actions] == [issued["action_id"]]
+    assert memory.incomplete_actions[0].get("ambiguous") is True
+    assert [a["action_id"] for a in memory.ambiguous_actions] == [issued["action_id"]]
+    assert memory.failed_approaches == []
+    assert journal_events(eid, TOOL_COMPLETED) == []
+    # And it is still not re-executed.
+    again = resumed.handle_agent_next({"session_id": init2["session_id"]})
+    assert again.get("requires_reconciliation") is True
+    assert again["action_id"] == issued["action_id"]
+
+
+def _record_dispatch_started_only(eid, cid, issued):
+    from agent.continuity_session import ContinuitySession, IssuedAction
+
+    continuity = ContinuitySession(
+        resolve_identity(eid, cid), get_continuity_journal(), get_snapshot_store()
+    )
+    continuity.record_tool_started(
+        IssuedAction(
+            action_id=issued["action_id"],
+            tool=issued["tool"],
+            arguments=issued["arguments"],
+            plan_id=issued["plan_id"],
+            step_index=issued["step_index"],
+            provenance="dispatch",
+        )
+    )
+
+
+def test_replan_is_recorded_as_a_new_plan_and_survives_restart(continuity_env, monkeypatch):
+    eid, cid = engagement_id(), "RUN-replan"
+    worker = new_worker()
+    init = start(worker, engagement_id=eid, continuity_id=cid, tools=["recon_tool"])
+    first = worker.handle_agent_next({"session_id": init["session_id"]})
+    worker.handle_agent_observe(
+        {
+            "session_id": init["session_id"],
+            "action_id": first["action_id"],
+            "tool": first["tool"],
+            "arguments": first["arguments"],
+            "success": True,
+            "summary": "clean",
+        }
+    )
+    assert worker.handle_agent_next({"session_id": init["session_id"]})["done"] is True
+
+    # Exhausted plan + a replan trigger: the replacement plan gets its own identity.
+    monkeypatch.setattr(
+        worker,
+        "_replan",
+        lambda session: {
+            "tool_order": ["scan_tool", "extra_tool"],
+            "source": "deterministic",
+            "arguments": [{}, {}],
+            "reasoning": "replanned after recon",
+        },
+    )
+    replanned = worker.handle_agent_next(
+        {"session_id": init["session_id"], "trigger": "stuck"}
+    )
+    assert replanned["plan_id"] != first["plan_id"]
+    assert replanned["step_index"] == 0
+    assert replanned["action_id"] != first["action_id"]
+
+    plans = journal_events(eid, PLAN_RECORDED)
+    assert [p.payload["plan_id"] for p in plans] == [first["plan_id"], replanned["plan_id"]]
+    assert [step["tool"] for step in plans[-1].payload["steps"]] == ["scan_tool", "extra_tool"]
+
+    restored = start(new_worker(), engagement_id=eid, continuity_id=cid)
+    assert restored["restored_plan"] is True
+    assert restored["plan"] == ["scan_tool", "extra_tool"]
+
+
 # --- 10/11. identity boundaries --------------------------------------------
 
 

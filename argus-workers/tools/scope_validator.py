@@ -92,6 +92,7 @@ class ScopeValidator:
         engagement_id: str,
         authorized_scope: dict | None = None,
         scope_resolved: bool = False,
+        policy: str | None = None,
     ):
         """
         Args:
@@ -103,10 +104,15 @@ class ScopeValidator:
                 environment fallback again: a resolved deny-all or an unavailable
                 authority must stay fail-closed, and re-resolving here could
                 silently pick a different (wider) source.
+            policy: The resolved policy. When ``scope_resolved`` is set this is
+                authoritative for unscoped acceptance, so a resolved deny-all is
+                not reopened by an ``ARGUS_ALLOW_UNSCOPED`` the resolver did not
+                choose.
         """
         self.engagement_id = engagement_id
         self._scope = self._parse_scope(authorized_scope)
         self._scope_resolved = scope_resolved
+        self._resolved_policy = policy
         if (
             not self._scope["domains"]
             and not self._scope["ipRanges"]
@@ -121,7 +127,18 @@ class ScopeValidator:
             self._scope = self._scope_from_environment()
             if self._scope["domains"] or self._scope["ipRanges"]:
                 self._scope_source = "ARGUS_ALLOWED_TARGETS"
-        self._unscoped_allowed = os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in ("1", "true")
+        if scope_resolved:
+            # A resolved answer is enforced as resolved. Reloading the env flag
+            # here would let a deny-all or an unreadable authority turn into an
+            # unscoped run.
+            from tools.effective_scope import POLICY_UNSCOPED
+
+            self._unscoped_allowed = policy == POLICY_UNSCOPED
+        else:
+            self._unscoped_allowed = os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in (
+                "1",
+                "true",
+            )
         self._slog = ScanLogger("scope_validator", engagement_id=engagement_id)
         if self._scope["domains"] or self._scope["ipRanges"]:
             self._slog.info(

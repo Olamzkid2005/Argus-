@@ -1811,6 +1811,12 @@ class TestIntentClaimAttribution:
     @staticmethod
     def _server_with_claim(monkeypatch, *, goal_node_id="goal-1"):
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        # These tests are about claim attribution, not authorization. The
+        # execution boundary now refuses an engagement-scoped call whose
+        # authorization cannot be resolved, so declare the allowlist an operator
+        # would have configured for this engagement.
+        monkeypatch.setenv("ARGUS_SCOPE_MODE", "allowlist")
+        monkeypatch.setenv("ARGUS_ALLOWED_TARGETS", "t.example.com")
 
         class FakeRpc:
             def claim_intent(self, engagement_id, worker_id, **_kwargs):

@@ -32,6 +32,7 @@ from agent.continuity_repository import (
     EVENT_TYPES,
     HYPOTHESIS_RECORDED,
     LLM_DECISION,
+    ACTION_AMBIGUOUS,
     PLAN_RECORDED,
     PLAN_STEP_SKIPPED,
     CONTEXT_RECORDED,
@@ -214,12 +215,15 @@ def test_all_declared_event_types_are_recordable(journal):
         },
         PLAN_STEP_SKIPPED: {"plan_id": "plan-1", "step_index": 0, "reason": "duplicate"},
         CONTEXT_RECORDED: {"context_digest": "sha256:abc", "context_chars": 120},
+        ACTION_AMBIGUOUS: {"reason": "worker restarted before the result was recorded"},
     }
     for event_type in EVENT_TYPES:
         journal.append(
             "ENG-1",
             event_type,
-            tool="nuclei" if event_type in (LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED) else "",
+            tool="nuclei"
+            if event_type in (LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED, ACTION_AMBIGUOUS)
+            else "",
             action_id="a-1"
             if event_type in (TOOL_STARTED, TOOL_COMPLETED, OBSERVATION_RECORDED)
             else "",

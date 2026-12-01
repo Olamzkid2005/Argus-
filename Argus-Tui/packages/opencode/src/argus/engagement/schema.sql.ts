@@ -121,6 +121,12 @@ export const phases = sqliteTable("phases", {
   completed_at: integer(),
   error: text(),
   replan_cycle: integer().notNull().default(0),
+  /**
+   * Stable logical ReAct execution id for this engagement run. Persisted before
+   * the phase executes so `argus resume` can hand the same id back to a fresh
+   * worker instead of opening a second execution.
+   */
+  continuity_id: text(),
 }, (table) => [
   index("idx_phases_engagement").on(table.engagement_id),
   index("idx_phases_engagement_replan").on(table.engagement_id, table.replan_cycle),

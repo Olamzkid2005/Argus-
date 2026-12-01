@@ -109,61 +109,73 @@ def _unscoped_allowed() -> bool:
     return os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in ("1", "true")
 
 
-def _engagement_row_exists(engagement_id: str) -> bool:
-    """Whether the engagement record is readable (used only to disambiguate).
+def _read_recorded_scope(engagement_id: str) -> dict | None:
+    """Read ``metadata->>'authorized_scope'`` directly, raising when unreadable.
 
-    `EngagementService.load_authorized_scope` returns None both when a scope is
-    absent and when the read failed. Only the ambiguous case pays for this probe,
-    and a probe failure means the authority is unreachable — not that the scope
-    is empty.
+    Returns the parsed scope, or None when the engagement genuinely has no scope
+    recorded. A failed query or unparseable value raises
+    :class:`ScopeAuthorityUnavailable`: a read failure must not be mistaken for
+    "no scope configured", because the caller would then substitute a different
+    (possibly wider) source.
+
+    A local engagement id is not a PostgreSQL UUID, so no row can exist for it;
+    that is a known absence, not an outage.
     """
+    import json
+    import uuid
+
     from database.connection import LocalModeError, db_cursor, local_mode_active
 
     if local_mode_active() or not os.getenv("DATABASE_URL"):
-        return False
+        return None
     try:
-        # A local engagement id ("ENG-muofqp0u-1m") cannot be a PostgreSQL UUID;
-        # asking Postgres about it is an invalid-input error, not an outage.
-        import uuid
-
         uuid.UUID(str(engagement_id))
     except (ValueError, AttributeError, TypeError):
-        return False
+        return None
     try:
         with db_cursor() as cursor:
             cursor.execute(
-                "SELECT 1 FROM engagements WHERE id = %s", (engagement_id,)
+                "SELECT metadata->>'authorized_scope' FROM engagements WHERE id = %s",
+                (engagement_id,),
             )
-            return cursor.fetchone() is not None
+            row = cursor.fetchone()
     except LocalModeError:
-        return False
+        return None
     except Exception as exc:
         if getattr(exc, "pgcode", "") == "22P02":
             # invalid_text_representation: the id is not a UUID, so there is no
             # PostgreSQL engagement to read. Local record, not an outage.
-            return False
+            return None
         raise ScopeAuthorityUnavailable(
             f"could not read the authorization record for {engagement_id}: {exc}"
+        ) from exc
+    if not row or row[0] in (None, ""):
+        return None
+    value = row[0]
+    if isinstance(value, dict):
+        return dict(value)
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError) as exc:
+        raise ScopeAuthorityUnavailable(
+            f"recorded authorized scope for {engagement_id} is not valid JSON"
         ) from exc
 
 
 def _load_recorded_scope(engagement_id: str) -> dict | None:
     """Read the engagement's recorded scope through the existing authority.
 
-    Uses ``EngagementService.load_authorized_scope`` — the same call the tool
-    execution path uses — and only distinguishes "absent" from "unreadable" when
-    the answer is None. An unreadable authority raises; it never falls through to
-    the environment allowlist.
+    ``EngagementService.load_authorized_scope`` stays the primary call so every
+    caller sees one implementation of the lookup. It swallows database errors,
+    though, so when it returns None the scope column is read directly: a failure
+    there raises, while a genuinely empty value returns None.
     """
     from orchestrator_pkg.engagement.engagement_service import EngagementService
 
     scope = EngagementService.load_authorized_scope(engagement_id)
     if scope is not None:
         return scope
-    if _engagement_row_exists(engagement_id):
-        # The row is there, so the scope is genuinely unset for this engagement.
-        return None
-    return None
+    return _read_recorded_scope(engagement_id)
 
 
 @dataclass(frozen=True)

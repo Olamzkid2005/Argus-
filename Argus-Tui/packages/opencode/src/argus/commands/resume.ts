@@ -392,6 +392,21 @@ export async function resumeCommand(
       }
 
       emit({ type: "phase_start", phaseId: phase.phaseId, name: phase.name, total: plan.phases.length, phaseIndex: i })
+      // Stage 3: the worker only recovers a durable session when it is told which
+      // logical execution this is. The id comes from the phase record (written
+      // before the original run started); the derived fallback matches the one
+      // workflow-runner uses, so a phase recorded before this column existed
+      // still resumes the same execution instead of opening a new one.
+      const continuityId =
+        phaseRecord.continuityId ??
+        (phase.config?.continuityId as string | undefined) ??
+        `RUN-${engagementId}`.slice(0, 128)
+      phase.config = {
+        ...(phase.config ?? {}),
+        engagementId,
+        continuityId,
+      }
+      phaseRecord.continuityId = continuityId
       phaseRecord.status = "RUNNING"
       phaseRecord.startedAt = new Date().toISOString()
       store.savePhase(engagementId, phaseRecord)

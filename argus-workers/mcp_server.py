@@ -70,7 +70,12 @@ def scope_validator_for_engagement(engagement_id: str):
     from tools.scope_validator import ScopeValidator
 
     effective = resolve_effective_scope(engagement_id)
-    return ScopeValidator(engagement_id, effective.scope, scope_resolved=True)
+    return ScopeValidator(
+        engagement_id,
+        effective.scope,
+        scope_resolved=True,
+        policy=effective.policy,
+    )
 
 # ── Signal quality tiers for planner intelligence ──
 
@@ -1242,6 +1247,30 @@ class MCPServer:
         claim = self._claim_for_tool_call(engagement_id, worker_id)
 
         # ── Scope validation: reject out-of-scope targets before any I/O ──
+        # An engagement-scoped call must carry an enforcement decision. Resolving
+        # authorization here if the caller passed none means a caller cannot
+        # reach execution by simply omitting the validator.
+        if engagement_id and scope_validator is None:
+            try:
+                scope_validator = scope_validator_for_engagement(engagement_id)
+            except Exception as exc:
+                logger.error(
+                    "Refusing tool '%s': authorization for engagement %s could not "
+                    "be resolved (%s)",
+                    name,
+                    engagement_id,
+                    exc,
+                )
+                return MCPToolResult(
+                    success=False,
+                    error=(
+                        "Authorization could not be resolved for engagement "
+                        f"{engagement_id}: {exc}"
+                    ),
+                    tool=name,
+                    signal_quality=tool_signal_quality,
+                ).to_dict()
+
         # Extract the target URL/domain from the raw arguments before argument
         # mapping (which may strip the scheme). Use the original value for
         # scope validation.
@@ -1873,6 +1902,29 @@ class MCPServer:
                 return {
                     "error": recovery.reason,
                     "continuity_unavailable": True,
+                    "session_id": session_id,
+                    "continuity_id": continuity.identity.continuity_id,
+                    "done": True,
+                }
+            if (
+                recovery.recovered
+                and not recovery.identity_conflict
+                and (recovery.incomplete or recovery.problems)
+            ):
+                logger.warning(
+                    "Session %s: refusing to resume %s from an incomplete journal: %s",
+                    session_id,
+                    continuity.identity.continuity_id,
+                    recovery.problems,
+                )
+                return {
+                    "error": (
+                        "continuity reconstruction is incomplete; refusing to resume "
+                        "from partial state"
+                    ),
+                    "continuity_incomplete": True,
+                    "problems": list(recovery.problems),
+                    "covered_through_sequence": recovery.memory.covered_through_sequence,
                     "session_id": session_id,
                     "continuity_id": continuity.identity.continuity_id,
                     "done": True,
@@ -2611,6 +2663,67 @@ class MCPServer:
                 argument_map=new_plan.get("arguments"),
             )
             self.session_store.set_plan_provenance(session_id, replan_source)
+            continuity = self._continuity(session_id)
+            if continuity is not None:
+                # The replan is a different plan, so it needs a different id: the
+                # action id is derived from (continuity, plan, step), and reusing
+                # the old id would make the new action's idempotency keys match
+                # the old action's — a recovery would then "repair" the new run
+                # with the previous run's history. The id includes a digest of
+                # the chosen steps so the same replan retried is the same plan.
+                import hashlib as _hashlib
+
+                step_list = [
+                    {
+                        "tool": tool,
+                        "arguments": dict(
+                            (new_plan.get("arguments") or [{}] * len(new_plan["tool_order"]))[index]
+                            or {}
+                        ),
+                        "source": replan_source,
+                    }
+                    for index, tool in enumerate(new_plan["tool_order"])
+                ]
+                digest = _hashlib.sha1(
+                    ("|".join(
+                        f"{step['tool']}:{sorted(step['arguments'].items())}"
+                        for step in step_list
+                    )).encode()
+                ).hexdigest()[:8]
+                from agent.continuity_repository import PLAN_RECORDED as _PLAN_EVENT
+
+                plan_ordinal = len(
+                    continuity.journal.events(
+                        continuity.identity.engagement_id, event_types=[_PLAN_EVENT]
+                    )
+                )
+                replan_plan_id = (
+                    f"plan-{continuity.identity.continuity_id[:20]}-"
+                    f"{getattr(session, 'phase', '')}-r{plan_ordinal + 1}-{digest}"
+                )
+                try:
+                    continuity.record_plan(
+                        plan_id=replan_plan_id,
+                        steps=step_list,
+                        step_index=0,
+                        provenance=replan_source,
+                        phase=getattr(session, "phase", "") or "",
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "Session %s: could not durably record the replanned plan: %s",
+                        session_id,
+                        exc,
+                    )
+                    return {
+                        "error": f"could not durably record the replanned plan: {exc}",
+                        "done": True,
+                        "session_id": session_id,
+                    }
+                self.session_store.set_continuity(
+                    session_id, continuity.identity.continuity_id, plan_id=replan_plan_id
+                )
+                session = self.session_store.get(session_id)
             issued = self._bounded_plan_step(session, session_id, current_iteration)
             if issued:
                 if new_plan.get("reasoning"):
@@ -2841,6 +2954,46 @@ class MCPServer:
         continuity = self._continuity(session_id)
         durable_sequence = 0
         reconciled = False
+        if continuity is not None and params.get("ambiguous") is True:
+            action_id = params.get("action_id", "") or getattr(
+                session, "last_action_id", ""
+            )
+            reason = str(
+                params.get("summary")
+                or "outcome unknown: the worker that dispatched this action stopped "
+                "before recording a result"
+            )
+            try:
+                ambiguous_event = continuity.record_ambiguous(
+                    action_id=action_id,
+                    tool=params.get("tool", ""),
+                    reason=reason,
+                    phase=getattr(session, "phase", "") or "",
+                )
+            except Exception as exc:
+                logger.error(
+                    "Session %s: could not record ambiguous action %s: %s",
+                    session_id,
+                    action_id,
+                    exc,
+                )
+                return {
+                    "error": f"could not durably record the ambiguity: {exc}",
+                    "recorded": False,
+                    "session_id": session_id,
+                    "done": False,
+                }
+            # The action stays outstanding; resolving it needs a human or an
+            # authoritative reconciliation, not another guess.
+            return {
+                "recorded": True,
+                "ambiguous": True,
+                "continuity_sequence": ambiguous_event.sequence,
+                "session_id": session_id,
+                "engagement_id": getattr(session, "engagement_id", "") or "",
+                "action_id": action_id,
+                "done": True,
+            }
         if continuity is not None:
             action_id = params.get("action_id", "") or getattr(
                 session, "last_action_id", ""
@@ -3745,10 +3898,27 @@ def main():
                 )
                 continuity.record_tool_started(dispatched)
             except Exception as exc:
-                logger.warning(
-                    "Could not record dispatch of action %s: %s", action_id, exc
+                # "Persist before dispatch" is a guarantee, not a preference: if
+                # the start cannot be written, a recovery could not tell whether
+                # this tool ran at all. Refuse to run it.
+                logger.error(
+                    "Refusing dispatch of action %s: could not record tool_started: %s",
+                    action_id,
+                    exc,
                 )
-                continuity = None
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Could not durably record the start of action "
+                                f"{action_id}: {exc}. The tool was not executed."
+                            ),
+                        }
+                    ],
+                    "isError": True,
+                    "meta": {"tool": name, "success": False, "not_dispatched": True},
+                }
 
         # Create ScopeValidator when engagement_id is provided
         # This ensures target validation against authorized scope even
@@ -3757,12 +3927,30 @@ def main():
         if engagement_id:
             try:
                 _scope_validator = scope_validator_for_engagement(engagement_id)
-            except Exception:
-                logger.debug(
-                    "Could not create scope validator for engagement %s in MCP call_tool",
+            except Exception as exc:
+                # The authorization boundary failed. Running the tool anyway
+                # would be an unvalidated scan, which is the one outcome this
+                # path must never produce.
+                logger.error(
+                    "Refusing tool '%s': could not resolve authorization for "
+                    "engagement %s: %s",
+                    name,
                     engagement_id,
-                    exc_info=True,
+                    exc,
                 )
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Authorization could not be resolved for engagement "
+                                f"{engagement_id}: {exc}"
+                            ),
+                        }
+                    ],
+                    "isError": True,
+                    "meta": {"tool": name, "success": False},
+                }
 
         result = server.call_tool(
             name,
@@ -3791,9 +3979,16 @@ def main():
                     outcome="failed" if failed else "",
                 )
             except Exception as exc:
-                logger.warning(
-                    "Could not record completion of action %s: %s", action_id, exc
+                logger.error(
+                    "Action %s ran but its completion could not be recorded: %s",
+                    action_id,
+                    exc,
                 )
+                if isinstance(result, dict):
+                    meta = dict(result.get("meta") or {})
+                    meta["durability_uncertain"] = True
+                    meta["durability_error"] = str(exc)[:300]
+                    result["meta"] = meta
         return result
 
     transport.register("list_tools", handle_list_tools)
