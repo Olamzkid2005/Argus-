@@ -89,9 +89,9 @@ def test_sequence_starts_at_one_and_increments_per_event(journal):
 
 
 def test_each_engagement_has_its_own_sequence_stream(journal):
-    journal.append("ENG-A", TOOL_STARTED, tool="nuclei")
-    journal.append("ENG-A", TOOL_COMPLETED, tool="nuclei")
-    journal.append("ENG-B", TOOL_STARTED, tool="zap")
+    journal.append("ENG-A", TOOL_STARTED, action_id="a-92", tool="nuclei")
+    journal.append("ENG-A", TOOL_COMPLETED, action_id="a-93", tool="nuclei")
+    journal.append("ENG-B", TOOL_STARTED, action_id="a-94", tool="zap")
 
     assert journal.last_sequence("ENG-A") == 2
     assert journal.last_sequence("ENG-B") == 1
@@ -111,7 +111,7 @@ def test_concurrent_appends_never_share_a_sequence(journal):
     def worker(index: int):
         try:
             for _ in range(5):
-                journal.append("ENG-RACE", TOOL_STARTED, tool=f"tool-{index}")
+                journal.append("ENG-RACE", TOOL_STARTED, action_id="a-114", tool=f"tool-{index}")
         except BaseException as exc:  # pragma: no cover - surfaced by assertion
             errors.append(exc)
 
@@ -133,7 +133,7 @@ def test_concurrent_appends_never_share_a_sequence(journal):
 def test_events_filter_by_sequence_type_and_limit(journal):
     journal.append("ENG-1", AGENT_STARTED, payload={"objective": "assess api"})
     _record_tool_call(journal)
-    journal.append("ENG-1", OBSERVATION_RECORDED, payload={"kind": "endpoint", "value": "/api/users"})
+    journal.append("ENG-1", OBSERVATION_RECORDED, action_id="a-136", payload={"kind": "endpoint", "value": "/api/users"})
 
     after = journal.events("ENG-1", after_sequence=2)
     assert [e.sequence for e in after] == [3, 4]
@@ -170,7 +170,7 @@ def test_unknown_event_types_are_rejected(journal, event_type):
 
 def test_events_require_an_engagement(journal):
     with pytest.raises(ValueError, match="must belong to an engagement"):
-        journal.append("", TOOL_STARTED, tool="nuclei")
+        journal.append("", TOOL_STARTED, action_id="a-173", tool="nuclei")
 
 
 @pytest.mark.parametrize("event_type", [LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED])
@@ -185,7 +185,7 @@ def test_required_payload_fields_are_enforced(journal):
     with pytest.raises(ValueError, match="'reason'"):
         journal.append("ENG-1", AGENT_PAUSED)
     with pytest.raises(ValueError, match="'kind'"):
-        journal.append("ENG-1", OBSERVATION_RECORDED, payload={"value": "/api"})
+        journal.append("ENG-1", OBSERVATION_RECORDED, action_id="a-188", payload={"value": "/api"})
 
 
 def test_compaction_must_name_the_sequence_it_covers(journal):
@@ -220,6 +220,9 @@ def test_all_declared_event_types_are_recordable(journal):
             "ENG-1",
             event_type,
             tool="nuclei" if event_type in (LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED) else "",
+            action_id="a-1"
+            if event_type in (TOOL_STARTED, TOOL_COMPLETED, OBSERVATION_RECORDED)
+            else "",
             payload=payloads.get(event_type, {"kind": "endpoint", "value": "/api"}),
         )
     assert journal.count("ENG-1") == len(EVENT_TYPES)
@@ -232,7 +235,7 @@ def test_all_declared_event_types_are_recordable(journal):
 def test_secret_looking_payload_keys_are_redacted(journal):
     event = journal.append(
         "ENG-1",
-        TOOL_STARTED,
+        TOOL_STARTED, action_id="a-235",
         tool="browser_security_operator",
         payload={
             "arguments": {
@@ -257,7 +260,7 @@ def test_known_secret_values_are_scrubbed_from_free_text(journal):
     token = "s3cr3t-session-token"
     event = journal.append(
         "ENG-1",
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-260",
         payload={"kind": "failure", "value": f"request failed with cookie {token}"},
         secrets=[token],
     )
@@ -284,7 +287,7 @@ def test_payload_round_trips_nested_structures(journal):
 def test_oversized_text_is_truncated_but_kept_readable(journal):
     event = journal.append(
         "ENG-1",
-        TOOL_COMPLETED,
+        TOOL_COMPLETED, action_id="a-287",
         tool="nuclei",
         payload={"success": True, "summary": "x" * 20000},
     )
@@ -315,7 +318,7 @@ def test_journal_survives_a_fresh_repository_instance(tmp_path):
         assert [e.event_type for e in events] == [TOOL_STARTED, TOOL_COMPLETED]
         assert second.last_sequence("ENG-1") == 2
         # Appending continues the same stream instead of restarting at 1.
-        assert second.append("ENG-1", TOOL_STARTED, tool="zap").sequence == 3
+        assert second.append("ENG-1", TOOL_STARTED, action_id="a-318", tool="zap").sequence == 3
     finally:
         second.close()
 
@@ -334,7 +337,8 @@ def test_journal_survives_a_completely_new_python_process(tmp_path):
         "print(json.dumps({\n"
         "    'types': [e.event_type for e in events],\n"
         "    'tool': events[0].tool,\n"
-        "    'next_sequence': journal.append('ENG-1', TOOL_STARTED, tool='sqlmap').sequence,\n"
+        "    'next_sequence': journal.append("
+        "'ENG-1', TOOL_STARTED, tool='sqlmap', action_id='a-2').sequence,\n"
         "}))\n"
     )
     result = subprocess.run(
@@ -425,7 +429,7 @@ def test_postgres_concurrent_appends_never_share_a_sequence(pg_dsn):
             journal = PostgresContinuityJournal()
             try:
                 for _ in range(5):
-                    journal.append(engagement_id, TOOL_STARTED, tool=f"tool-{index}")
+                    journal.append(engagement_id, TOOL_STARTED, action_id="a-428", tool=f"tool-{index}")
             except BaseException as exc:  # pragma: no cover - surfaced by assertion
                 errors.append(exc)
 
@@ -465,7 +469,7 @@ def test_postgres_redaction_happens_before_the_row_is_written(pg_journal):
 
     pg_journal.append(
         engagement_id,
-        TOOL_STARTED,
+        TOOL_STARTED, action_id="a-468",
         tool="browser_security_operator",
         payload={
             "arguments": {"password": "hunter2", "headers": {"Cookie": "sid=xyz"}},
@@ -492,10 +496,10 @@ def test_postgres_redaction_happens_before_the_row_is_written(pg_journal):
 def test_postgres_events_filter_by_sequence_type_and_limit(pg_journal):
     engagement_id = _new_engagement()
     pg_journal.append(engagement_id, AGENT_STARTED, payload={"objective": "assess api"})
-    pg_journal.append(engagement_id, TOOL_STARTED, tool="nuclei")
-    pg_journal.append(engagement_id, TOOL_COMPLETED, tool="nuclei", payload={"success": True})
+    pg_journal.append(engagement_id, TOOL_STARTED, action_id="a-495", tool="nuclei")
+    pg_journal.append(engagement_id, TOOL_COMPLETED, action_id="a-496", tool="nuclei", payload={"success": True})
     pg_journal.append(
-        engagement_id, OBSERVATION_RECORDED, payload={"kind": "endpoint", "value": "/api/users"}
+        engagement_id, OBSERVATION_RECORDED, action_id="a-498", payload={"kind": "endpoint", "value": "/api/users"}
     )
 
     assert [e.sequence for e in pg_journal.events(engagement_id, after_sequence=2)] == [3, 4]
@@ -510,9 +514,9 @@ def test_postgres_engagements_do_not_leak_into_each_other(pg_journal):
     first = _new_engagement()
     second = _new_engagement()
 
-    pg_journal.append(first, TOOL_STARTED, tool="nuclei")
-    pg_journal.append(first, TOOL_COMPLETED, tool="nuclei", payload={"success": True})
-    pg_journal.append(second, TOOL_STARTED, tool="zap")
+    pg_journal.append(first, TOOL_STARTED, action_id="a-513", tool="nuclei")
+    pg_journal.append(first, TOOL_COMPLETED, action_id="a-514", tool="nuclei", payload={"success": True})
+    pg_journal.append(second, TOOL_STARTED, action_id="a-515", tool="zap")
 
     assert [e.sequence for e in pg_journal.events(first)] == [1, 2]
     assert [e.sequence for e in pg_journal.events(second)] == [1]
@@ -523,7 +527,7 @@ def test_postgres_engagements_do_not_leak_into_each_other(pg_journal):
 def test_postgres_compaction_never_deletes_history(pg_journal):
     engagement_id = _new_engagement()
     for _ in range(3):
-        pg_journal.append(engagement_id, TOOL_STARTED, tool="nuclei")
+        pg_journal.append(engagement_id, TOOL_STARTED, action_id="a-526", tool="nuclei")
     pg_journal.append(
         engagement_id,
         CONTEXT_COMPACTED,
@@ -543,7 +547,7 @@ def test_postgres_missing_table_fails_clearly(pg_dsn):
     with active_dsn(empty_dsn):
         journal = PostgresContinuityJournal()
         with pytest.raises(ContinuityUnavailable) as append_error:
-            journal.append(_new_engagement(), TOOL_STARTED, tool="nuclei")
+            journal.append(_new_engagement(), TOOL_STARTED, action_id="a-546", tool="nuclei")
         assert "042_agent_continuity_journal.sql" in str(append_error.value)
         assert "does not exist" in str(append_error.value)
 
@@ -561,7 +565,7 @@ def test_postgres_unreachable_server_fails_clearly():
     with active_dsn(unreachable):
         journal = PostgresContinuityJournal()
         with pytest.raises(ContinuityUnavailable, match="continuity journal"):
-            journal.append(_new_engagement(), TOOL_STARTED, tool="nuclei")
+            journal.append(_new_engagement(), TOOL_STARTED, action_id="a-564", tool="nuclei")
 
 
 # --- Backend selection ------------------------------------------------------
@@ -573,7 +577,7 @@ def test_factory_prefers_sqlite_in_local_mode(tmp_path, monkeypatch):
     journal = get_continuity_journal(str(tmp_path / "local.db"))
     try:
         assert journal.backend == "sqlite"
-        assert journal.append("ENG-1", TOOL_STARTED, tool="nuclei").sequence == 1
+        assert journal.append("ENG-1", TOOL_STARTED, action_id="a-576", tool="nuclei").sequence == 1
     finally:
         journal.close()
         reset_continuity_journal()

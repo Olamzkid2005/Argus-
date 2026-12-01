@@ -197,8 +197,18 @@ class ContinuityEvent:
         }
 
 
+#: Events that describe one execution of one action. They are useless for
+#: recovery without the action identity: a start and its completion have
+#: different journal sequences, so `tool@sequence` cannot pair them.
+_ACTION_EVENTS = frozenset({TOOL_STARTED, TOOL_COMPLETED, OBSERVATION_RECORDED})
+
+
 def _validate(
-    engagement_id: str, event_type: str, tool: str, payload: dict
+    engagement_id: str,
+    event_type: str,
+    tool: str,
+    payload: dict,
+    action_id: str = "",
 ) -> None:
     """Reject events that could not be used to recover the interaction."""
     if not engagement_id:
@@ -210,6 +220,11 @@ def _validate(
         )
     if event_type in _TOOL_EVENTS and not tool:
         raise ValueError(f"'{event_type}' events must name the tool they concern")
+    if event_type in _ACTION_EVENTS and not action_id:
+        raise ValueError(
+            f"'{event_type}' events must carry the action_id they belong to; "
+            "without it an interrupted execution cannot be matched to its start"
+        )
     for key in _REQUIRED_PAYLOAD_KEYS.get(event_type, ()):
         if payload.get(key) in (None, ""):
             raise ValueError(
@@ -257,7 +272,7 @@ class ContinuityJournal:
         already exists instead of journaling the same event twice.
         """
         clean_payload = sanitize_payload(payload, secrets)
-        _validate(engagement_id, event_type, tool, clean_payload)
+        _validate(engagement_id, event_type, tool, clean_payload, action_id)
         event = ContinuityEvent(
             engagement_id=engagement_id,
             sequence=0,

@@ -129,13 +129,13 @@ def seed_long_engagement(journal, engagement_id: str = ENGAGEMENT) -> None:
     )
     journal.append(
         engagement_id,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-132",
         phase="recon",
         payload={"kind": "endpoint", "value": "https://api.test/api/users"},
     )
     journal.append(
         engagement_id,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-138",
         phase="recon",
         payload={"kind": "parameter", "value": "account_id"},
     )
@@ -159,9 +159,9 @@ def seed_long_engagement(journal, engagement_id: str = ENGAGEMENT) -> None:
     )
     journal.append(
         engagement_id,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-162",
         phase="scan",
-        payload={"kind": "finding", "value": "BOLA on /api/accounts/{id}", "verified": True},
+        payload={"kind": "finding", "value": "BOLA on /api/accounts/{id}", "verification_status": "CONFIRMED", "proof_status": "REPRODUCED", "verifier": "finding_verifier"},
     )
     # Action 3: failed.
     journal.append(
@@ -236,13 +236,13 @@ def seed_long_engagement(journal, engagement_id: str = ENGAGEMENT) -> None:
     )
     journal.append(
         engagement_id,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-239",
         phase="api_testing",
         payload={"kind": "auth", "value": "analyst@test", "source_tool": "login"},
     )
     journal.append(
         engagement_id,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-245",
         phase="api_testing",
         payload={"kind": "finding", "value": "Verbose error page", "verified": False},
     )
@@ -425,7 +425,7 @@ class _LateWriterJournal:
         if self.late_sequence is None:
             self.late_sequence = self._journal.append(
                 engagement_id,
-                OBSERVATION_RECORDED,
+                OBSERVATION_RECORDED, action_id="a-428",
                 phase="api_testing",
                 payload={"kind": "finding", "value": "late observation from another worker"},
             ).sequence
@@ -551,7 +551,7 @@ def test_new_events_after_a_compaction_are_compacted_on_the_next_pass(journal, s
 
     journal.append(
         ENGAGEMENT,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-554",
         phase="scan",
         payload={"kind": "endpoint", "value": "https://api.test/new"},
     )
@@ -667,9 +667,9 @@ def test_snapshot_plus_tail_equals_full_journal(compactor, journal, memory_store
     )
     journal.append(
         ENGAGEMENT,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-670",
         phase="api_testing",
-        payload={"kind": "finding", "value": "GraphQL introspection enabled", "verified": True},
+        payload={"kind": "finding", "value": "GraphQL introspection enabled", "verification_status": "CONFIRMED", "proof_status": "REPRODUCED", "verifier": "finding_verifier"},
     )
 
     full = ContinuityMemory(journal, None).reconstruct(ENGAGEMENT)
@@ -697,7 +697,7 @@ def test_replaying_a_tail_never_mutates_the_snapshot(journal, snapshot_store):
 
     journal.append(
         ENGAGEMENT,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-700",
         phase="scan",
         payload={"kind": "endpoint", "value": "https://api.test/after-snapshot"},
     )
@@ -716,7 +716,7 @@ def test_compaction_repeatedly_keeps_equivalence(compactor, journal, snapshot_st
         for step in range(3):
             journal.append(
                 ENGAGEMENT,
-                OBSERVATION_RECORDED,
+                OBSERVATION_RECORDED, action_id="a-719",
                 phase="scan",
                 payload={"kind": "endpoint", "value": f"https://api.test/v{index}/{step}"},
             )
@@ -786,7 +786,7 @@ def test_fresh_python_process_restores_equivalent_state(tmp_path):
         # One event after the snapshot, to force a real tail replay.
         journal.append(
             ENGAGEMENT,
-            OBSERVATION_RECORDED,
+            OBSERVATION_RECORDED, action_id="a-789",
             phase="api_testing",
             payload={"kind": "endpoint", "value": "https://api.test/after-snapshot"},
         )

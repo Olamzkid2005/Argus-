@@ -78,9 +78,9 @@ def seed(journal, *, failures: int = 0) -> None:
     )
     journal.append(
         ENGAGEMENT,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-81",
         phase="recon",
-        payload={"kind": "finding", "value": "Authentication bypass via header", "verified": True},
+        payload={"kind": "finding", "value": "Authentication bypass via header", "verification_status": "CONFIRMED", "proof_status": "REPRODUCED", "verifier": "finding_verifier"},
     )
     journal.append(
         ENGAGEMENT,
@@ -119,7 +119,7 @@ def seed(journal, *, failures: int = 0) -> None:
     for index in range(failures):
         journal.append(
             ENGAGEMENT,
-            OBSERVATION_RECORDED,
+            OBSERVATION_RECORDED, action_id="a-122",
             phase="api_testing",
             payload={"kind": "failure", "value": f"request {index} timed out: session expired"},
         )

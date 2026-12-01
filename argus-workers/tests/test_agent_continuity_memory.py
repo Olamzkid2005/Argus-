@@ -108,7 +108,7 @@ def seed_engagement(journal, engagement_id: str = ENGAGEMENT) -> None:
     )
     journal.append(
         engagement_id,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-111",
         phase="recon",
         payload={
             "kind": "endpoint",
@@ -118,7 +118,7 @@ def seed_engagement(journal, engagement_id: str = ENGAGEMENT) -> None:
     )
     journal.append(
         engagement_id,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-121",
         phase="recon",
         payload={
             "kind": "endpoint",
@@ -128,7 +128,7 @@ def seed_engagement(journal, engagement_id: str = ENGAGEMENT) -> None:
     )
     journal.append(
         engagement_id,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-131",
         phase="recon",
         payload={"kind": "finding", "value": "Missing rate limit on login", "source_tool": "nuclei"},
     )
@@ -224,9 +224,9 @@ def test_incremental_reconstruction_only_applies_new_events(memory, journal):
     )
     journal.append(
         ENGAGEMENT,
-        OBSERVATION_RECORDED,
+        OBSERVATION_RECORDED, action_id="a-227",
         phase="api_testing",
-        payload={"kind": "finding", "value": "Broken object level authorization", "verified": True},
+        payload={"kind": "finding", "value": "Broken object level authorization", "verification_status": "CONFIRMED", "proof_status": "REPRODUCED", "verifier": "finding_verifier"},
     )
 
     second = memory.reconstruct(ENGAGEMENT)
@@ -282,7 +282,7 @@ class _LateWriter:
             self.appended = True
             self._journal.append(
                 engagement_id,
-                OBSERVATION_RECORDED,
+                OBSERVATION_RECORDED, action_id="a-285",
                 payload={"kind": "failure", "value": "late write during reconstruction"},
             )
             self._late_event = self._journal.events(engagement_id)[-1]
@@ -358,10 +358,10 @@ def test_events_are_never_skipped_when_one_cannot_be_reduced(tmp_path):
     memory_store = get_memory_store(str(tmp_path / "corrupt-memory.db"), force_backend="sqlite")
     try:
         journal.append(ENGAGEMENT, AGENT_STARTED, payload={"objective": "assess"})
-        journal.append(ENGAGEMENT, TOOL_STARTED, tool="nuclei")
-        journal.append(ENGAGEMENT, TOOL_COMPLETED, tool="nuclei", payload={"success": True})
+        journal.append(ENGAGEMENT, TOOL_STARTED, action_id="a-361", tool="nuclei")
+        journal.append(ENGAGEMENT, TOOL_COMPLETED, action_id="a-362", tool="nuclei", payload={"success": True})
         _insert_raw_event(db_path, ENGAGEMENT, 4, "quantum_decision")
-        journal.append(ENGAGEMENT, TOOL_STARTED, tool="zap")
+        journal.append(ENGAGEMENT, TOOL_STARTED, action_id="a-364", tool="zap")
 
         strict = ContinuityMemory(journal, memory_store).reconstruct(ENGAGEMENT)
 
@@ -489,13 +489,13 @@ def test_apply_event_reports_reduction_problems():
 
 def test_idempotency_key_makes_retries_one_logical_event(journal):
     first = journal.append(
-        ENGAGEMENT, TOOL_STARTED, tool="nuclei", idempotency_key="attempt-1"
+        ENGAGEMENT, TOOL_STARTED, action_id="a-492", tool="nuclei", idempotency_key="attempt-1"
     )
     retry = journal.append(
-        ENGAGEMENT, TOOL_STARTED, tool="nuclei", idempotency_key="attempt-1"
+        ENGAGEMENT, TOOL_STARTED, action_id="a-495", tool="nuclei", idempotency_key="attempt-1"
     )
     other = journal.append(
-        ENGAGEMENT, TOOL_STARTED, tool="zap", idempotency_key="attempt-2"
+        ENGAGEMENT, TOOL_STARTED, action_id="a-498", tool="zap", idempotency_key="attempt-2"
     )
 
     assert retry.sequence == first.sequence == 1
@@ -504,8 +504,8 @@ def test_idempotency_key_makes_retries_one_logical_event(journal):
 
 
 def test_idempotency_key_does_not_apply_across_engagements(journal):
-    journal.append("ENG-A", TOOL_STARTED, tool="nuclei", idempotency_key="shared")
-    journal.append("ENG-B", TOOL_STARTED, tool="nuclei", idempotency_key="shared")
+    journal.append("ENG-A", TOOL_STARTED, action_id="a-507", tool="nuclei", idempotency_key="shared")
+    journal.append("ENG-B", TOOL_STARTED, action_id="a-508", tool="nuclei", idempotency_key="shared")
 
     assert journal.count("ENG-A") == 1
     assert journal.count("ENG-B") == 1
@@ -583,10 +583,10 @@ def test_postgres_idempotency_key_survives_a_lost_response(pg_dsn, pg_memory):
     engagement_id = f"{TEST_ENGAGEMENT_PREFIX}{uuid4().hex}"
 
     committed = journal.append(
-        engagement_id, TOOL_STARTED, tool="nuclei", idempotency_key="retry-me"
+        engagement_id, TOOL_STARTED, action_id="a-586", tool="nuclei", idempotency_key="retry-me"
     )
     retried = journal.append(
-        engagement_id, TOOL_STARTED, tool="nuclei", idempotency_key="retry-me"
+        engagement_id, TOOL_STARTED, action_id="a-589", tool="nuclei", idempotency_key="retry-me"
     )
 
     assert retried.sequence == committed.sequence

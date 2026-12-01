@@ -174,14 +174,86 @@ def _append_capped(items: list, item: Any, cap: int) -> None:
         del items[0 : len(items) - cap]
 
 
+def _finding_key(finding: dict) -> tuple:
+    """Identity of a finding in memory.
+
+    The canonical finding id when the event carries one. Title and endpoint are
+    *not* an identity: two different vulnerabilities can share both while
+    differing in parameter, type or authorization condition, and merging them
+    would let one report's proof stand for the other's.
+
+    Events with no id fall back to the structured facts a finding actually
+    differs by, and are flagged as unidentified rather than silently merged.
+    """
+    finding_id = str(finding.get("finding_id") or finding.get("id") or "").strip()
+    if finding_id:
+        return ("id", finding_id)
+    return (
+        "unidentified",
+        str(finding.get("type") or finding.get("title") or "").strip().lower(),
+        str(finding.get("endpoint") or "").strip().lower(),
+        str(finding.get("parameter") or "").strip().lower(),
+        str(finding.get("source_tool") or "").strip().lower(),
+    )
+
+
+def _finding_proof_fields(payload: dict) -> dict:
+    """The proof a finding event may carry, and what counts as confirmed.
+
+    An observation is a report, not a proof. `verified: true` used to be enough
+    to store a finding as confirmed, which made the journal a second, weaker
+    proof authority than the finding records. Confirmation now requires the
+    verification contract itself: an explicit CONFIRMED status, a reproduced
+    proof status and a named verifier. Anything less is carried as reported and
+    stays unconfirmed.
+    """
+    verification = payload.get("verification")
+    if not isinstance(verification, dict):
+        verification = {}
+    status = str(
+        payload.get("verification_status") or verification.get("status") or ""
+    ).strip().upper()
+    proof = str(
+        payload.get("proof_status") or verification.get("proof_status") or ""
+    ).strip().upper()
+    verifier = str(
+        payload.get("verifier") or verification.get("verifier") or ""
+    ).strip()
+    evidence_refs = payload.get("evidence_refs") or verification.get("evidence_refs") or []
+    if not isinstance(evidence_refs, list):
+        evidence_refs = [evidence_refs]
+    confirmed = status == "CONFIRMED" and proof == "REPRODUCED" and bool(verifier)
+    return {
+        "finding_id": str(payload.get("finding_id") or payload.get("id") or ""),
+        "type": str(payload.get("type") or ""),
+        "parameter": str(payload.get("parameter") or ""),
+        "verification_status": status,
+        "proof_status": proof,
+        "verifier": verifier,
+        "evidence_refs": [str(ref) for ref in evidence_refs if str(ref)],
+        "confirmed": confirmed,
+    }
+
+
 def _record_finding(memory: EngagementMemory, finding: dict) -> None:
-    key = (finding.get("title"), finding.get("endpoint"))
+    key = _finding_key(finding)
     for existing in memory.findings:
-        if (existing.get("title"), existing.get("endpoint")) == key:
+        if _finding_key(existing) == key:
             # Replay or a second report of the same finding: keep the first
             # sighting (and its evidence) instead of duplicating the entry.
             existing["reports"] = int(existing.get("reports", 1)) + 1
-            existing["confirmed"] = bool(existing.get("confirmed") or finding.get("confirmed"))
+            # A later report may carry the verification the first one lacked;
+            # never let it clear a confirmation that is already established.
+            if finding.get("confirmed") and not existing.get("confirmed"):
+                for field in (
+                    "confirmed",
+                    "verification_status",
+                    "proof_status",
+                    "verifier",
+                    "evidence_refs",
+                ):
+                    if finding.get(field):
+                        existing[field] = finding[field]
             return
     _append_capped(memory.findings, finding, MAX_FINDINGS)
 
@@ -326,12 +398,17 @@ def _reduce_tool_completed(memory: EngagementMemory, event: ContinuityEvent) -> 
     memory.incomplete_actions[:] = [
         item for item in memory.incomplete_actions if _action_key(item) != key
     ]
+    # Three states, not two. `success: null` and a missing `success` both mean
+    # the outcome is unknown — a killed worker, a crashed driver, a completion
+    # the tool never reported. Coercing those to False or True turned an
+    # unfinished execution into a clean result, and compaction then summarised
+    # it as one. Only a real boolean is an outcome.
+    raw_success = event.payload.get("success")
+    success_recorded = isinstance(raw_success, bool)
     completed = {
         **action,
-        "success": bool(event.payload.get("success", True)),
-        # Whether the tool actually reported an outcome. Missing is not success:
-        # an interrupted execution must stay distinguishable from a clean one.
-        "success_recorded": "success" in event.payload,
+        "success": raw_success if success_recorded else None,
+        "success_recorded": success_recorded,
         # Explicit experiment classification, when the tool/report supplied one.
         # Compaction reads it and never reclassifies an inconclusive result.
         "outcome": str(event.payload.get("outcome", "") or ""),
@@ -342,7 +419,7 @@ def _reduce_tool_completed(memory: EngagementMemory, event: ContinuityEvent) -> 
         _append_capped(memory.completed_actions, completed, MAX_COMPLETED_ACTIONS)
     if event.tool and event.tool not in memory.executed_tools:
         _append_capped(memory.executed_tools, event.tool, MAX_COMPLETED_ACTIONS)
-    if not completed["success"]:
+    if success_recorded and completed["success"] is False:
         _append_capped(
             memory.failed_approaches,
             {
@@ -402,8 +479,7 @@ def _reduce_observation_recorded(memory: EngagementMemory, event: ContinuityEven
                 "source_tool": event.payload.get("source_tool", event.tool),
                 "action_id": event.action_id,
                 "sequence": event.sequence,
-                # An observation is a report, not a proof.
-                "confirmed": bool(event.payload.get("verified", False)),
+                **_finding_proof_fields(event.payload),
             },
         )
     elif kind == "failure":
