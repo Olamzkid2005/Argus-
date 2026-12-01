@@ -218,7 +218,7 @@ async function runResumeFinal() {
   if (!executedOutPath) throw new Error("resume-final needs an output path")
   const store = new EngagementStore(dbPath)
   const executed: string[] = []
-  await resumeCommand(engagementId, {
+  const result = await resumeCommand(engagementId, {
     storeOverride: store,
     bridgeOverride: { connect: async () => {}, disconnect: async () => {} } as never,
     executorOverride: {
@@ -231,7 +231,14 @@ async function runResumeFinal() {
     } as never,
     onProgress: () => {},
   })
-  writeFileSync(executedOutPath, JSON.stringify(executed), "utf8")
+  // The returned message names the reason a resume ran nothing (an early
+  // return for a rejected checkpoint, a pause, or an all-completed plan), so a
+  // failing test can report it instead of only showing an empty list.
+  writeFileSync(
+    executedOutPath,
+    JSON.stringify({ executed, result: String(result ?? "").slice(0, 500) }),
+    "utf8",
+  )
   process.exit(0)
 }
 

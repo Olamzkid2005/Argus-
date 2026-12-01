@@ -77,9 +77,23 @@ function expectCleanExit(child: ReturnType<typeof runChild>): void {
   }
 }
 
-/** The phases the post-crash process actually executed, in order. */
-function executedBy(path: string): string[] {
-  return JSON.parse(readFileSync(path, "utf8")) as string[]
+/**
+ * What the post-crash process actually executed, plus the message resume
+ * returned. The message names why a resume ran nothing, which an empty list
+ * alone cannot show.
+ */
+function resumeOutcome(path: string): { executed: string[]; result: string } {
+  return JSON.parse(readFileSync(path, "utf8")) as { executed: string[]; result: string }
+}
+
+/** Fail with the resume message attached when the expected phases did not run. */
+function expectExecuted(outcome: { executed: string[]; result: string }, expected: string[]): void {
+  if (JSON.stringify(outcome.executed) !== JSON.stringify(expected)) {
+    throw new Error(
+      `resume executed ${JSON.stringify(outcome.executed)}, expected ${JSON.stringify(expected)}; ` +
+        `message=${JSON.stringify(outcome.result)}`,
+    )
+  }
 }
 
 function expectCrashExit(child: ReturnType<typeof runChild>): void {
@@ -143,10 +157,10 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
         executedOut,
       )
       expectCleanExit(resumed)
-      const executed = executedBy(executedOut)
+      const outcome = resumeOutcome(executedOut)
 
       // The inserted phase survived the restart and ran exactly once...
-      expect(executed.filter((id) => id === insertedId)).toHaveLength(1)
+      expectExecuted(outcome, [insertedId, "phase-2"])
       // ...no second LLM cycle was granted, so nothing new was inserted...
       expect(llmInsertedPhases(reopened.getLatestCheckpoint(engagement.id)!)).toHaveLength(1)
       expect(
@@ -239,7 +253,7 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
         executedOut,
       )
       expectCleanExit(resumed)
-      expect(executedBy(executedOut)).toEqual([insertedId])
+      expectExecuted(resumeOutcome(executedOut), [insertedId])
       expect(llmInsertedPhases(reopened.getLatestCheckpoint(engagement.id)!)).toHaveLength(1)
       expect(reopened.getLatestCheckpoint(engagement.id)!.replanUsage).toEqual({ rule: 0, llm: 1 })
       expect(reopened.getEngagement(engagement.id)!.status).toBe("COMPLETED")

@@ -81,9 +81,23 @@ function expectCleanExit(child: ReturnType<typeof runChild>): void {
   }
 }
 
-/** The phases the post-crash process actually executed, in order. */
-function executedBy(path: string): string[] {
-  return JSON.parse(readFileSync(path, "utf8")) as string[]
+/**
+ * What the post-crash process actually executed, plus the message resume
+ * returned. The message names why a resume ran nothing, which an empty list
+ * alone cannot show.
+ */
+function resumeOutcome(path: string): { executed: string[]; result: string } {
+  return JSON.parse(readFileSync(path, "utf8")) as { executed: string[]; result: string }
+}
+
+/** Fail with the resume message attached when the expected phases did not run. */
+function expectExecuted(outcome: { executed: string[]; result: string }, expected: string[]): void {
+  if (JSON.stringify(outcome.executed) !== JSON.stringify(expected)) {
+    throw new Error(
+      `resume executed ${JSON.stringify(outcome.executed)}, expected ${JSON.stringify(expected)}; ` +
+        `message=${JSON.stringify(outcome.result)}`,
+    )
+  }
 }
 
 function expectCrashExit(child: ReturnType<typeof runChild>): void {
@@ -137,11 +151,10 @@ describe("replan crash window (hard process termination)", () => {
         executedOut,
       )
       expectCleanExit(resumed)
-      const executed = executedBy(executedOut)
+      const outcome = resumeOutcome(executedOut)
 
       // The inserted phase survived, ran exactly once, and did not reappear.
-      expect(executed[0]).toBe("replan-1-manual")
-      expect(executed.filter((id) => id === "replan-1-manual")).toHaveLength(1)
+      expectExecuted(outcome, ["replan-1-manual", "phase-2"])
       expect(
         reopened.getAuditLog(engagement.id).filter((entry) => entry.eventType === "REPLAN_INSERT"),
       ).toHaveLength(1)
@@ -252,7 +265,7 @@ describe("replan crash window (hard process termination)", () => {
       )
       expectCleanExit(resumed)
       // Nothing disappeared, and nothing ran twice.
-      expect(executedBy(executedOut)).toEqual([insertedId])
+      expectExecuted(resumeOutcome(executedOut), [insertedId])
       expect(
         reopened.getAuditLog(engagement.id).filter((entry) => entry.eventType === "REPLAN_INSERT"),
       ).toHaveLength(1)
