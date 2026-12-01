@@ -30,6 +30,11 @@ class TestLlmCostTracker:
 
     def test_exceeded_matches_the_cost_tracker_it_aliases(self):
         ours = LlmCostTracker("eng-1", max_cost=1.0)
+        # Compare the arithmetic, not shared spend. This tracker reads its total
+        # from Redis, so any earlier test that recorded cost for the same
+        # engagement id decides the result — which is why this passed on a
+        # machine without Redis and failed in CI, where the service is running.
+        ours._redis = None
         theirs = CostTracker(max_cost_usd=1.0)
 
         for estimate in (0.0, 0.5, 1.0, 1.5):
