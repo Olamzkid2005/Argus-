@@ -56,6 +56,12 @@ export async function resumeCommand(
       "loadGates" | "setOnProgress" | "execute"
     >
     bridgeOverride?: Pick<WorkersBridge, "connect" | "disconnect">
+    /**
+     * Test seam: replace the planner so a resumed run can be exercised without
+     * an ambient LLM. Mirrors the `planner` seam `WorkflowRunner` already takes;
+     * the real planner is the default in production.
+     */
+    plannerOverride?: Pick<WorkflowPlanner, "replan">
   },
 ): Promise<string> {
   const store = options?.storeOverride ?? new EngagementStore()
@@ -155,7 +161,7 @@ export async function resumeCommand(
 
   const plan = checkpoint.plan
   // Replanning may still happen mid-run, but the base plan is never re-derived.
-  const planner = new WorkflowPlanner(workflowRegistry, toolRegistry)
+  const planner = options?.plannerOverride ?? new WorkflowPlanner(workflowRegistry, toolRegistry)
 
   const storedLimitNumber = (name: string): number | undefined => {
     const stored = checkpoint.limits?.[name]
@@ -339,10 +345,8 @@ export async function resumeCommand(
   const authState = detectAuthState(engagement.target)
   const executedCapabilities = new Set<Capability>()
   const insertedPhaseIds = new Set<string>()
-  let replanCount = 0
 
   for (const ep of existingPhases) {
-    if (ep.replanCycle) replanCount++
     if (ep.status === "COMPLETED" || ep.status === "PARTIAL") {
       for (const cap of ep.capabilities) {
         executedCapabilities.add(cap as Capability)
@@ -352,35 +356,71 @@ export async function resumeCommand(
   }
 
   // Replan budgets are engagement-lifetime, not process-lifetime. The
-  // checkpoint records the cycles already consumed, because the phase count
-  // above only approximates the rule counter and says nothing at all about the
-  // independent LLM counter: restoring it as 0 gave every restart a fresh LLM
-  // budget, so a resumed run inserted phases the approved limits never allowed.
-  // A checkpoint written before this snapshot keeps the conservative count.
-  let llmReplanCount = 0
+  // checkpoint records the cycles already consumed, because a phase count says
+  // nothing at all about the independent LLM counter: restoring it as 0 gave
+  // every restart a fresh LLM budget, so a resumed run inserted phases the
+  // approved limits never allowed. A checkpoint written before the snapshot
+  // existed keeps the conservative count below.
   const storedReplanUsage = checkpoint.replanUsage
-  // Cycles are attributed by the provenance the planner stamped on each
-  // inserted phase, so a rule cycle is never charged to the LLM budget. The
-  // audit log records one REPLAN_INSERT per cycle; if it records more than the
-  // approved plan still holds, the plan itself is stale (a checkpoint from
-  // before inserted phases were persisted). The shortfall cannot be attributed
-  // to either budget, so it is charged to both: that errs toward refusing a
-  // replan, never toward spending the same allowance twice.
+  // The audit log records one REPLAN_INSERT per planner invocation; if it
+  // records more cycles than the approved plan can attribute, the plan itself
+  // is stale (a checkpoint from before inserted phases were persisted). The
+  // shortfall cannot be charged to either budget alone, so it is charged to
+  // both: that errs toward refusing a replan, never toward spending the same
+  // allowance twice.
   const auditReplanCycles = store
     .getAuditLog(engagementId)
     .filter((entry) => entry.eventType === "REPLAN_INSERT").length
-  const planReplanUsage = (() => {
-    let rule = 0
-    let llm = 0
+  // A replan cycle is one planner invocation, not one phase:`replan()` can
+  // insert several phases while incrementing a source's counter only once.
+  // Counting replan phases therefore overcharged the allowance — one call that
+  // inserted three phases restored the counter as three and exhausted a budget
+  // the approved limit still allowed. Cycles are counted by the invocation id
+  // the planner stamps on every inserted phase, and a source is charged at most
+  // once per invocation; an invocation that produced both rule-driven and
+  // LLM-driven phases charged both, so both are restored.
+  const replanAttribution = (() => {
+    const byCycle = new Map<string, { rule: boolean; llm: boolean }>()
+    let legacyPhases = 0
     for (const phase of plan.phases) {
       if (!phase.replanCycle) continue
-      const source = (phase.config as { replan?: { source?: string } } | undefined)?.replan?.source
-      if (source === "replan-llm") llm++
-      else rule++
+      const replan = (phase.config as { replan?: { source?: string; cycleId?: string } } | undefined)?.replan
+      const cycleId = typeof replan?.cycleId === "string" && replan.cycleId.length > 0 ? replan.cycleId : undefined
+      const isLlm = replan?.source === "replan-llm"
+      if (!cycleId) {
+        // Written by a planner that recorded no invocation identity. One phase
+        // is the only evidence of one cycle, and which source spent it is
+        // unknowable, so it is counted as its own unattributed cycle.
+        legacyPhases++
+        continue
+      }
+      const entry = byCycle.get(cycleId) ?? { rule: false, llm: false }
+      if (isLlm) entry.llm = true
+      else entry.rule = true
+      byCycle.set(cycleId, entry)
     }
-    return { rule, llm }
+    // A stored replan phase the plan no longer holds is evidence of a cycle too
+    // (the checkpoint saw the phase before the plan did). It gets the same
+    // conservative treatment as any other unattributable cycle.
+    const planPhaseIds = new Set(plan.phases.map((phase) => phase.phaseId))
+    for (const ep of existingPhases) {
+      if (ep.replanCycle && !planPhaseIds.has(ep.id)) legacyPhases++
+    }
+    let rule = 0
+    let llm = 0
+    for (const entry of byCycle.values()) {
+      if (entry.rule) rule++
+      if (entry.llm) llm++
+    }
+    return { rule, llm, attributedCycles: byCycle.size, legacyPhases }
   })()
-  const unattributedCycles = Math.max(0, auditReplanCycles - planReplanUsage.rule - planReplanUsage.llm)
+  const planReplanUsage = { rule: replanAttribution.rule, llm: replanAttribution.llm }
+  const unattributedCycles = Math.max(
+    replanAttribution.legacyPhases,
+    Math.max(0, auditReplanCycles - replanAttribution.attributedCycles),
+  )
+  let replanCount = 0
+  let llmReplanCount = 0
   if (storedReplanUsage) {
     replanCount = Math.max(storedReplanUsage.rule, planReplanUsage.rule + unattributedCycles)
     llmReplanCount = Math.max(storedReplanUsage.llm, planReplanUsage.llm + unattributedCycles)
@@ -390,7 +430,7 @@ export async function resumeCommand(
       `Restored replan usage from checkpoint: rule=${replanCount}/${effectiveLimits.maxReplans ?? "default"} ` +
         `llm=${llmReplanCount}/${effectiveLimits.llmMaxReplans ?? "default"}` +
         (unattributedCycles > 0
-          ? ` (checkpoint snapshot was stale; the audit log records ${unattributedCycles} cycle(s) the approved plan does not)`
+          ? ` (${unattributedCycles} cycle(s) could not be attributed to a recorded invocation — the plan is stale or predates cycle identity; charged to both budgets)`
           : ""),
     )
   } else {
@@ -399,7 +439,8 @@ export async function resumeCommand(
     // so such a run cannot silently regain its whole allowance on the next
     // restart. Every cycle is counted, rule-driven ones included: that errs
     // toward suppressing a replan, never toward exceeding the approved limit.
-    llmReplanCount = auditReplanCycles
+    replanCount = planReplanUsage.rule + replanAttribution.legacyPhases
+    llmReplanCount = Math.max(planReplanUsage.llm + replanAttribution.legacyPhases, auditReplanCycles)
     if (llmReplanCount > 0) {
       store.appendAuditLog(
         engagementId,

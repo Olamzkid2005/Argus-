@@ -81,11 +81,16 @@ async function runFresh() {
         errorRecovery: {},
         planCreatedAt: new Date().toISOString(),
       }),
+      // Mirrors the real planner's contract: one invocation identity plus a
+      // source on every phase it inserts, so recovery counts the invocation
+      // once instead of counting its phases.
       replan: (ctx: { replanCount?: number }) => {
         ctx.replanCount = (ctx.replanCount ?? 0) + 1
         return [{
           phaseId: INSERTED_ID, name: "replan-manual", workflowName: "replan", target: TARGET,
-          requiredCapabilities: [], config: {}, previousPhaseResults: [],
+          requiredCapabilities: [],
+          config: { replan: { source: "replan-rule", cycleId: "cycle-crash-window", reason: "crash-window fixture", by: "fixture" } },
+          previousPhaseResults: [],
           toolExecution: "sequential", replanCycle: true,
         }]
       },

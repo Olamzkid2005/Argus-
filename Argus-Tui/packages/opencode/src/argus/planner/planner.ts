@@ -426,6 +426,13 @@ export class WorkflowPlanner {
 
   async replan(context: PlannerContext): Promise<PhaseExecutionRequest[] | null> {
     const emitProgress = context.onProgress
+    // ── One durable identity per planner invocation ──
+    // A replan cycle is an *invocation*, not a phase: one call can insert
+    // several phases while consuming a single cycle of one source's budget.
+    // Stamping this id (with the source) on every inserted phase is what lets
+    // recovery count invocations instead of phases — otherwise a restart
+    // charged three cycles for one decision and exhausted the allowance early.
+    const cycleId = `cycle-${crypto.randomUUID()}`
     // ── Independent budgets for LLM and rule-based replanning ──
     // LLM suggestions and rule-based capabilities each have their own counter
     // and max. This prevents LLM replanning from starving rule-based replanning
@@ -645,6 +652,7 @@ export class WorkflowPlanner {
             chainDescription: plan.description,
             replan: {
               source: "replan-chain",
+              cycleId,
               reason: plan.description || `Attack graph correlated ${unclaimedCaps.join(", ")} into an exploitation phase`,
               by: "worker-attack-graph",
             },
@@ -720,6 +728,7 @@ export class WorkflowPlanner {
                   config: {
             replan: {
               ...provenance,
+              cycleId,
               reason:
                 provenance.source === "replan-hypothesis"
                   ? `Hypothesis-driven replan: unverified hypothese(s) call for ${cap}`
