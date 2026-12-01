@@ -9,7 +9,6 @@ CONFIRMED), and a failure is reported instead of swallowed.
 
 from __future__ import annotations
 
-import json
 import os
 import uuid
 
