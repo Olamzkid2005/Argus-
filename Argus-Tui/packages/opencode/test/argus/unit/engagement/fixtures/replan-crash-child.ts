@@ -10,17 +10,69 @@
  *   0 = died at the crash point, as intended.
  *   2 = reached the end without dying (the replan never inserted).
  *   5 = threw before the crash point.
+ *
+ * Modes:
+ *   fresh       rule-driven replan (stub planner) then die at the inserted phase
+ *   resume      resume a rule-driven plan, die at the inserted phase
+ *   fresh-llm   LLM-driven replan through the *real* planner, die at its phase
+ *   resume-llm  resume and let the real planner spend one LLM cycle, die at it
  */
 import { EngagementStore } from "../../../../../src/argus/engagement/store"
 import { WorkflowRunner } from "../../../../../src/argus/workflow-runner"
 import { resumeCommand } from "../../../../../src/argus/commands/resume"
+import { WorkflowPlanner } from "../../../../../src/argus/planner/planner"
 
 const [mode, dbPath, engagementId] = process.argv.slice(2)
 const TARGET = "https://example.com"
 const INSERTED_ID = "replan-1-manual"
 
+/**
+ * Stands in for a configured model at the planner's LLM seam. It is the real
+ * `WorkflowPlanner` that counts the cycle: this stub only answers the call.
+ */
+const llmStub = {
+  suggestPhases: async () => ({ targetAnalysis: "", suggestedPhases: [] }),
+  suggestReplan: async () => ({
+    reasoning: "GraphQL introspection is exposed; assess it",
+    nextCapabilities: ["graphql_assessment"],
+    nextTools: [],
+    stopAssessment: false,
+  }),
+  getModelId: () => "crash-window-stub",
+}
+
+function realPlanner() {
+  return new WorkflowPlanner({} as never, {} as never, { llm: llmStub } as never)
+}
+
+/** Killed only by a phase the LLM cycle produced, never by rule work. */
+function isLlmInserted(phase: { phaseId: string; config?: Record<string, unknown> }) {
+  const replan = phase.config?.replan as { source?: string } | undefined
+  return replan?.source === "replan-llm"
+}
+
 function completed(phaseId: string) {
   return { phaseId, status: "completed", findings: [], artifacts: [], errors: [], durationMs: 1 }
+}
+
+/** The finding that makes the planner's LLM replan path eligible. */
+function llmFinding() {
+  const at = new Date().toISOString()
+  return {
+    id: "finding-graphql-llm-crash",
+    title: "GraphQL endpoint exposed",
+    severity: "MEDIUM",
+    confidence: "MEDIUM",
+    status: "PENDING",
+    description: "GraphQL introspection is enabled",
+    subtype: "graphql",
+    negative: false,
+    tool: "web_scanner",
+    phase: "phase-1",
+    created_at: at,
+    updated_at: at,
+    url: "https://example.com/graphql",
+  }
 }
 
 const registries = {
@@ -140,7 +192,97 @@ async function runResume() {
   process.exit(2)
 }
 
-const run = mode === "fresh" ? runFresh() : mode === "resume" ? runResume() : Promise.reject(new Error(`unknown mode ${mode}`))
+const run = mode === "fresh"
+  ? runFresh()
+  : mode === "resume"
+    ? runResume()
+    : mode === "fresh-llm"
+      ? runFreshLlm()
+      : mode === "resume-llm"
+        ? runResumeLlm()
+        : Promise.reject(new Error(`unknown mode ${mode}`))
+
+/**
+ * Fresh run whose cycle is spent by the real planner on an LLM suggestion.
+ * The rule budget is zero, so nothing else can account for the inserted phase.
+ */
+async function runFreshLlm() {
+  const store = new EngagementStore(dbPath)
+  const planner = realPlanner()
+  const runner = new WorkflowRunner({
+    store,
+    workflowRegistry: registries,
+    toolRegistry: registries,
+    planner: {
+      plan: () => ({
+        workflow: "test-workflow",
+        phases: [
+          {
+            phaseId: "phase-1", name: "recon", workflowName: "test-workflow", target: TARGET,
+            requiredCapabilities: [], config: {}, previousPhaseResults: [],
+            toolExecution: "sequential", replanCycle: false,
+          },
+          {
+            phaseId: "phase-2", name: "verify", workflowName: "test-workflow", target: TARGET,
+            requiredCapabilities: [], config: {}, previousPhaseResults: [],
+            toolExecution: "sequential", replanCycle: false,
+          },
+        ],
+        errorRecovery: {},
+        planCreatedAt: new Date().toISOString(),
+      }),
+      replan: (ctx: never) => planner.replan(ctx),
+    },
+    executor: {
+      loadGates() {},
+      setOnProgress() {},
+      setToolConfig() {},
+      setFeatureFlags() {},
+      setExecutionOptions() {},
+      getToolHealth() { return [] },
+      getApprovalDecisions() { return [] },
+      async execute(phase: { phaseId: string; config?: Record<string, unknown> }) {
+        if (isLlmInserted(phase)) process.exit(0)
+        return { ...completed(phase.phaseId), findings: [llmFinding()] } as never
+      },
+    },
+    bridge,
+    confidenceEngine: { promote: (f: { confidence?: number }) => f.confidence ?? 0, shouldFinalize: () => false },
+    credStore: {
+      load() {},
+      listRoles: () => [],
+      getDefaultCredentials: () => null,
+      getAllCredentials: () => ({}),
+    },
+  } as never)
+
+  await runner.run({ target: TARGET, engagementId })
+  process.exit(2)
+}
+
+/**
+ * Resumed run: the real planner spends one LLM cycle and the process dies at
+ * the inserted phase, immediately after the replan checkpoint was written.
+ */
+async function runResumeLlm() {
+  const store = new EngagementStore(dbPath)
+  const planner = realPlanner()
+  await resumeCommand(engagementId, {
+    storeOverride: store,
+    bridgeOverride: { connect: async () => {}, disconnect: async () => {} } as never,
+    plannerOverride: { replan: (ctx: never) => planner.replan(ctx) } as never,
+    executorOverride: {
+      loadGates() {},
+      setOnProgress() {},
+      async execute(phase: { phaseId: string; config?: Record<string, unknown> }) {
+        if (isLlmInserted(phase)) process.exit(0)
+        return { ...completed(phase.phaseId), findings: [llmFinding()] } as never
+      },
+    } as never,
+    onProgress: () => {},
+  })
+  process.exit(2)
+}
 run.catch((err) => {
   console.error(err)
   process.exit(5)

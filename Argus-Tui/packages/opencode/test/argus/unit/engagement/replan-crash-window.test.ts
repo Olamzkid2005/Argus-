@@ -22,6 +22,26 @@ const TARGET = "https://example.com"
 const FIXTURE = join(import.meta.dir, "fixtures", "replan-crash-child.ts")
 const PACKAGE_ROOT = join(import.meta.dir, "../../../..")
 
+/**
+ * Restore environment variables exactly, including the difference between
+ * "unset" and "set to an empty string". `delete` on a variable this test never
+ * set would erase a value inherited from `.env` or the developer's shell and
+ * contaminate every later test in the run, so ownership is explicit here.
+ */
+function captureEnv(names: string[]): () => void {
+  const saved = names.map((name) => ({
+    name,
+    wasSet: Object.prototype.hasOwnProperty.call(process.env, name),
+    value: process.env[name],
+  }))
+  return () => {
+    for (const { name, wasSet, value } of saved) {
+      if (wasSet) process.env[name] = value ?? ""
+      else delete process.env[name]
+    }
+  }
+}
+
 let workRoot: string
 const cleanup: string[] = []
 
@@ -128,14 +148,14 @@ describe("replan crash window (hard process termination)", () => {
 
       // Resume with an environment that asks for a much larger budget: the
       // recorded limit is the approval, not the current environment.
+      const restoreEnv = captureEnv(["ARGUS_MAX_REPLANS", "ARGUS_LLM_MAX_REPLANS"])
       process.env.ARGUS_MAX_REPLANS = "99"
       process.env.ARGUS_LLM_MAX_REPLANS = "99"
       let outcome: Awaited<ReturnType<typeof resumeInProcess>>
       try {
         outcome = await resumeInProcess(reopened, engagement.id)
       } finally {
-        delete process.env.ARGUS_MAX_REPLANS
-        delete process.env.ARGUS_LLM_MAX_REPLANS
+        restoreEnv()
       }
 
       // The inserted phase survived, ran exactly once, and did not reappear.
