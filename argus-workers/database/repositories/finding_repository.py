@@ -18,6 +18,36 @@ from exceptions import FindingCapExceededError
 
 logger = logging.getLogger(__name__)
 
+
+def _provenance_guard(status, evidence, *, source_tool: str = "") -> str | None:
+    """Refuse to persist a proof claim that no verifier can back (D1).
+
+    ``CONFIRMED``/``VERIFIED`` are only meaningful when the evidence records how
+    the issue was verified; the graph gate already refuses to conclude a goal
+    from a bare status, and writing one anyway leaves a row that lies to every
+    later reader. The status is downgraded to ``PENDING`` and the reason logged.
+    """
+    if not status:
+        return status
+    from database.verification_provenance import (
+        PROVEN_STATUSES,
+        verifier_provenance_error,
+    )
+
+    text = str(status).strip().upper()
+    if text not in PROVEN_STATUSES:
+        return status
+    error = verifier_provenance_error(evidence)
+    if error is None:
+        return text
+    logger.warning(
+        "Finding status %s downgraded to PENDING (source_tool=%r): %s",
+        text,
+        source_tool,
+        error,
+    )
+    return "PENDING"
+
 cache = WorkerCache()
 
 MAX_FINDINGS_PER_ENGAGEMENT = int(os.getenv("MAX_FINDINGS_PER_ENGAGEMENT", "50000"))
@@ -75,6 +105,7 @@ class FindingRepository(BaseRepository):
             The ID of the created finding
         """
         finding_id = str(uuid.uuid4())
+        status = _provenance_guard(status, evidence, source_tool=source_tool or "")
 
         with self.db_operation(commit=True) as (conn, cursor):
             # Soft limit check to prevent unbounded storage growth.
@@ -733,7 +764,9 @@ class FindingRepository(BaseRepository):
                 _ev_strength = f.get("evidence_strength")
                 _tool_agree = f.get("tool_agreement_level")
                 _fp_like = f.get("fp_likelihood")
-                _status = f.get("status")
+                _status = _provenance_guard(
+                    f.get("status"), _evidence, source_tool=_source_tool
+                )
                 try:
                     # Create a savepoint before each finding so individual
                     # failures can be rolled back without aborting the batch.

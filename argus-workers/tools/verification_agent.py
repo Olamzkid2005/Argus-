@@ -38,6 +38,7 @@ class VerificationAgent(AbstractTool):
         from .verification.confidence_scorer import score_confidence
         from .verification.evidence_collector import VerificationEvidenceCollector
         from .verification.finding_promoter import promote_finding
+        from .verification.finding_status import canonical_finding_status
         from .verification.proof_status import evidence_with_proof
         from .verification.reproduction_engine import ReproductionEngine
 
@@ -89,7 +90,16 @@ class VerificationAgent(AbstractTool):
                     attribution["goal_node_id"] = ctx_goal
 
             # Normalize promoted findings to standard FindingBuilder format (M3)
+            # The promoter's verdict is carried as the canonical ``status`` as
+            # well as ``verification_status`` (D1): persistence stores the
+            # status column, and downstream goal proof reads it back. Dropping
+            # it here is what made a CONFIRMED finding reload as PENDING.
+            promoted_status = canonical_finding_status(promoted.get("status"))
             normalized = {
+                # Identity and attribution survive promotion: the caller merges
+                # the verdict back onto its own finding by id, and a report that
+                # cannot name the finding it verified is not evidence.
+                "id": promoted.get("id") or finding.get("id"),
                 "type": promoted.get("type", finding.get("type", "UNKNOWN")),
                 "severity": promoted.get("severity", finding.get("severity", "INFO")),
                 "endpoint": promoted.get(
@@ -108,7 +118,8 @@ class VerificationAgent(AbstractTool):
                 ),
                 "confidence": promoted.get("confidence", confidence),
                 "source_tool": self.tool_name,
-                "verification_status": promoted.get("status", "PENDING"),
+                "status": promoted_status,
+                "verification_status": promoted_status,
                 "verification_reason": promoted.get("reason", ""),
                 # Carry the attribution at the top level as well, so any
                 # persistence path can read it without unwrapping evidence.
@@ -117,7 +128,7 @@ class VerificationAgent(AbstractTool):
             }
             verified_findings.append(normalized)
 
-            status = promoted.get("status", "PENDING")
+            status = promoted_status
             if status == "CONFIRMED":
                 confirmed += 1
             elif status == "REJECTED":

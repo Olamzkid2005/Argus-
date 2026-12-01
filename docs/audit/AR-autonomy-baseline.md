@@ -203,3 +203,88 @@ Batch 2 is one commit: `agent/react_agent.py`, `mcp_server.py`,
 `database/repositories/engagement_repository.py`, migration `043`, two test
 files. `git revert <batch-2-sha>` restores the old behaviour; migration 043 is
 additive (a new nullable column) and needs no down-migration to keep running.
+
+## Batch 3 — D1 + D2 implemented
+
+### D1 — one status contract from promoter to database
+
+**Root cause.** `tools/verification_agent.py` normalized the promoter's verdict
+into `verification_status` only. Persistence stores the `status` column
+(`finding_repository.py`), which defaulted to `PENDING`, and the save hook filters
+on `status` — so a confirmed finding reloaded as pending and could never prove a
+goal. The CLI local path passed `status=` explicitly, which is why the defect was
+invisible there.
+
+**Change.**
+- `tools/verification/finding_status.py` (new): the canonical vocabulary
+  (`PENDING`, `CONFIRMED`, `VERIFIED`, `REJECTED`) and
+  `canonical_finding_status()`; anything else maps to `PENDING` rather than being
+  persisted verbatim.
+- `tools/verification_agent.py`: the normalized finding now carries `status`
+  (canonical) alongside `verification_status`, and preserves the source
+  finding's `id` so a verdict can be merged back and reported against it.
+- `orchestrator_pkg/persistence/finding_persistence_service.py`: a verifier
+  verdict reported under either key is canonicalised onto `status` during
+  pre-processing.
+- `database/verification_provenance.py` (new): the verifier-provenance contract
+  extracted from `graph_repository.py` so persistence can apply it without
+  importing the graph write surface (C-18 boundary stays green; the graph module
+  re-exports the same functions for existing callers).
+- `database/repositories/finding_repository.py`: both write paths refuse to
+  store `CONFIRMED`/`VERIFIED` without verifier provenance — the status is
+  downgraded to `PENDING` and the reason logged. Confidence alone can no longer
+  become a confirmed row.
+
+### D2 — the verification agent receives the findings it verifies
+
+**Root cause.** `tools/verification_agent.py` verifies `ctx._verification_input`,
+and only tests ever set it. Every production invocation (`run_agent_tool.py
+verification_agent`) returned `SUCCESS_EMPTY`, so nothing was ever promoted.
+
+**Change.**
+- `tools/run_agent_tool.py`: a documented `--findings` input (JSON or `@file`);
+  validated as a bounded list of finding objects (max 50, max 256 KB, requires
+  type/endpoint/severity), reduced to the fields the pipeline reads, and stored
+  in the trusted `ToolContext` — never forwarded as scope or tool choice, never
+  logged. Empty or rejected input is explicit (`[]`), not a silent success.
+- `tools/definitions/verification_agent.yaml`: declares the `findings` parameter;
+  `_generated_tools.py` regenerated (`--check` and the alignment validator pass).
+- `orchestrator_pkg/orchestrator.py::run_verification`: dispatches
+  `verification_agent` through the normal MCP tool path with the engagement's own
+  selected findings, merges the returned verdicts back onto the in-memory
+  findings by id (then type+endpoint), and reports them as `promoted_findings`.
+  Failure is logged with its reason rather than being silently swallowed.
+
+**Known limitation (recorded, not fixed here).** Every
+`ReproductionEngine` strategy is still a placeholder returning
+`supported: False` (`tools/verification/reproduction_engine.py`), so the agent
+honestly produces `PENDING`, not `CONFIRMED`. D1/D2 make the pipeline capable and
+honest; a real reproduction engine is separate work.
+
+### Batch 3 tests
+
+`tests/test_verification_contract.py` (18): promotion only with a reproduction
+and captured refs; canonical vocabulary; the verification agent carrying status,
+proof and id; persistence canonicalisation; proof evidence retained; database
+downgrade of an unproven `CONFIRMED`, `CONFIRMED` surviving a reload with
+provenance, the batch path applying the same guard; input validation (accept,
+filter, malformed variants, size cap); a **real worker subprocess** proving the
+findings arrive (and empty/invalid input is explicit); orchestrator dispatch and
+verdict merge.
+
+| Suite | Result |
+|---|---|
+| Focused verification/finding/orchestrator set | 441 passed, 4 skipped |
+| Graph repository/planner/ingestion + control plane + contract | 201 passed |
+| TS `doctor.test.ts` (tool surface snapshot) | 25 passed |
+| `check_graph_import_boundary.py`, `generate_tool_defs.py --check`, `validate_tool_alignment.py --check` | pass |
+
+### Rollback
+
+One commit: two new modules, `tools/verification_agent.py`,
+`tools/run_agent_tool.py`, the tool definition plus regenerated
+`_generated_tools.py`, `orchestrator_pkg/orchestrator.py`,
+`orchestrator_pkg/persistence/finding_persistence_service.py`,
+`database/repositories/finding_repository.py`, `database/graph_repository.py`
+(re-export only), `database/verification_provenance.py`, one test file. No
+migration. `git revert <batch-3-sha>` restores the previous behaviour.

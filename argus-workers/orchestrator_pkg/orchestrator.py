@@ -1782,6 +1782,66 @@ class Orchestrator:
                         "verification": f_result.get("verification", {}),
                     })
 
+        # ── Phase 1b: verification agent (reproduce + promote) ──
+        # D2/D1: the HTTP verifiers above only annotate. Promotion to
+        # CONFIRMED/VERIFIED happens in the verification agent, which verifies
+        # the findings it is HANDED. Until now nothing handed it anything, so
+        # every production invocation returned SUCCESS_EMPTY and no finding was
+        # ever promoted. The findings selected above are the trusted input: they
+        # are this engagement's own rows, not model-composed arguments.
+        promoted_findings: list[dict] = []
+        if to_verify:
+            try:
+                import json as _json
+
+                _target = job.get("target") or (
+                    to_verify[0].get("endpoint") or to_verify[0].get("url") or ""
+                )
+                _payload = {
+                    "findings": [
+                        {
+                            key: finding[key]
+                            for key in (
+                                "id",
+                                "type",
+                                "severity",
+                                "endpoint",
+                                "url",
+                                "confidence",
+                                "evidence",
+                                "goal_node_id",
+                                "proves_goal_ids",
+                                "source_tool",
+                            )
+                            if finding.get(key)
+                        }
+                        for finding in to_verify
+                    ]
+                }
+                _mcp_result = self.mcp_run(
+                    "verification_agent",
+                    {"target": _target, "extra": _json.dumps(_payload)},
+                )
+                promoted_findings = self._promoted_findings_from_mcp(_mcp_result)
+                if promoted_findings:
+                    self._merge_promoted_findings(findings, promoted_findings)
+                    slog.info(
+                        "Verification agent promoted %d finding(s) "
+                        "(CONFIRMED/REJECTED/PENDING recorded on the finding)",
+                        len(promoted_findings),
+                    )
+                else:
+                    slog.info(
+                        "Verification agent returned no promoted findings for %d candidate(s)",
+                        len(to_verify),
+                    )
+            except Exception as e:
+                # Non-fatal: the HTTP pass already ran. The reason is recorded so
+                # an empty promotion is never mistaken for a clean "nothing found".
+                slog.warning(
+                    "Verification agent promotion failed (non-fatal): %s", e
+                )
+
         # ── Phase 2: Emit SSE event so TypeScript can run Playwright verifiers ──
         findings_to_verify = len(to_verify)
         try:
@@ -1830,12 +1890,82 @@ class Orchestrator:
             "findings_pending_playwright": findings_to_verify - verified_count,
             "verified_ids": verified_ids,
             "verification_details": verification_details,
+            "promoted_findings": promoted_findings,
             "recommendation": (
                 f"HTTP verification {'confirmed' if verified_count > 0 else 'no results'} "
                 f"for {verified_count}/{findings_to_verify} finding(s). "
                 f"{findings_to_verify - verified_count} pending Playwright browser verification."
             ),
         }
+
+    @staticmethod
+    def _promoted_findings_from_mcp(result: dict) -> list[dict]:
+        """Pull the verification agent's findings out of an MCP result.
+
+        The worker returns ``{"data": {...}, "meta": {"data": {...}}}`` for
+        direct tool calls and a JSON string/object for run_agent_tool runs; the
+        findings list can be at any of those levels.
+        """
+        candidates: list[object] = [result]
+        for key in ("data", "meta"):
+            value = result.get(key) if isinstance(result, dict) else None
+            if isinstance(value, dict):
+                candidates.append(value)
+                candidates.append(value.get("data"))
+        for container in candidates:
+            if isinstance(container, str):
+                try:
+                    import json as _json
+
+                    container = _json.loads(container)
+                except (ValueError, TypeError):
+                    continue
+            if not isinstance(container, dict):
+                continue
+            found = container.get("findings")
+            if isinstance(found, list):
+                return [f for f in found if isinstance(f, dict)]
+        return []
+
+    @staticmethod
+    def _merge_promoted_findings(
+        findings: list[dict], promoted: list[dict]
+    ) -> None:
+        """Apply promoted verdicts to the in-memory findings they came from.
+
+        Matching is on finding id first, then (type, endpoint): the verifier
+        rebuilds the finding dict rather than mutating the original. The
+        verdict keys are what the persistence save hook reads, so they must land
+        on the dict that is still in the caller's list.
+        """
+        by_id = {str(f.get("id")): f for f in findings if f.get("id")}
+        by_key = {
+            (str(f.get("type", "")).lower(), str(f.get("endpoint", "")).lower()): f
+            for f in findings
+        }
+        for promoted_finding in promoted:
+            target = by_id.get(str(promoted_finding.get("id") or ""))
+            if target is None:
+                target = by_key.get(
+                    (
+                        str(promoted_finding.get("type", "")).lower(),
+                        str(promoted_finding.get("endpoint", "")).lower(),
+                    )
+                )
+            if target is None:
+                findings.append(promoted_finding)
+                continue
+            for key in (
+                "status",
+                "verification_status",
+                "verification_reason",
+                "confidence",
+                "evidence",
+                "goal_node_id",
+                "proves_goal_ids",
+            ):
+                if key in promoted_finding and promoted_finding[key] not in (None, ""):
+                    target[key] = promoted_finding[key]
 
     def run_post_exploitation(self, job: dict) -> dict:
         """Execute the post-exploitation phase.

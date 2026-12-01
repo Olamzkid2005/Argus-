@@ -239,6 +239,22 @@ class FindingPersistenceService:
             # so the promoter's proof_status/refs are written with the row.
             finding["evidence"] = evidence_with_proof(finding)
 
+            # D1: one canonical status contract. A verifier reports its verdict
+            # as `status` and/or `verification_status`; persistence stores the
+            # `status` column. Without this, a normalized verification finding
+            # (which used to carry only `verification_status`) was written as the
+            # column default PENDING and its proof could never be used again.
+            if finding.get("verification_status"):
+                from tools.verification.finding_status import (
+                    canonical_finding_status,
+                )
+
+                verdict = canonical_finding_status(
+                    finding.get("status") or finding.get("verification_status")
+                )
+                finding["status"] = verdict
+                finding["verification_status"] = verdict
+
             processed.append(finding)
 
         return processed

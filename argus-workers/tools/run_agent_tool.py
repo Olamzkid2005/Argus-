@@ -109,6 +109,56 @@ def resolve_tool_class(tool_name: str):
     raise ValueError(f"No AbstractTool subclass found in tools.{tool_name}")
 
 
+MAX_VERIFICATION_FINDINGS = 50
+MAX_VERIFICATION_INPUT_BYTES = 256 * 1024
+_VERIFICATION_FIELDS = (
+    "id",
+    "type",
+    "severity",
+    "endpoint",
+    "url",
+    "confidence",
+    "evidence",
+    "verification",
+    "verification_status",
+    "proof_status",
+    "proof_evidence_refs",
+    "proof_control_refs",
+    "goal_node_id",
+    "proves_goal_ids",
+    "source_tool",
+)
+
+
+def _normalize_verification_input(payload):
+    """Validate the findings a verification run may inspect.
+
+    Rejects anything that is not a bounded list of finding objects and keeps
+    only the fields the verification pipeline reads. Raises ``ValueError`` with
+    a reason instead of silently verifying nothing.
+    """
+    if not isinstance(payload, list):
+        raise ValueError("findings must be a JSON array")
+    if len(payload) > MAX_VERIFICATION_FINDINGS:
+        raise ValueError(
+            f"{len(payload)} findings exceed the {MAX_VERIFICATION_FINDINGS}-finding cap"
+        )
+    normalized = []
+    for index, item in enumerate(payload):
+        if not isinstance(item, dict):
+            raise ValueError(f"finding {index} is not an object")
+        if not str(item.get("type") or "").strip():
+            raise ValueError(f"finding {index} has no type")
+        if not str(item.get("endpoint") or item.get("url") or "").strip():
+            raise ValueError(f"finding {index} has no endpoint")
+        if not str(item.get("severity") or "").strip():
+            raise ValueError(f"finding {index} has no severity")
+        normalized.append({key: item[key] for key in _VERIFICATION_FIELDS if key in item})
+    if len(json.dumps(normalized)) > MAX_VERIFICATION_INPUT_BYTES:
+        raise ValueError("findings payload is too large")
+    return normalized
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run an agent-internal tool")
     parser.add_argument("tool_name", help="Name of the tool to run")
@@ -128,6 +178,15 @@ def main():
         "--intent-node-id",
         default="",
         help="Intent this run works; stamped on every finding produced",
+    )
+    parser.add_argument(
+        "--findings",
+        default="",
+        help=(
+            "JSON array of findings to verify (or @path). The trusted caller "
+            "supplies this from the engagement's own findings; it is data, "
+            "never a tool choice."
+        ),
     )
     args = parser.parse_args()
 
@@ -182,6 +241,28 @@ def main():
             logger.warning("ignoring untrusted scope key %r from tool extra params", key)
             continue
         setattr(ctx, f"_{key}", value)
+
+    # The verification input contract (D2). ``tools/verification_agent.py``
+    # verifies accumulated findings, so the invocation has to carry them: the
+    # tool used to read ``ctx._verification_input`` and nothing ever set it,
+    # which made every production run return SUCCESS_EMPTY.
+    #
+    # The payload is data supplied by the worker that owns the engagement (the
+    # orchestrator's own findings, or an operator file). It is validated here —
+    # a list of finding objects, bounded in count and size — and it can never
+    # widen scope or choose a tool. Only shaped fields are forwarded.
+    _raw_findings = args.findings or extra.get("findings") or ""
+    if _raw_findings:
+        try:
+            if isinstance(_raw_findings, str):
+                if _raw_findings.startswith("@"):
+                    with open(_raw_findings[1:], encoding="utf-8") as _fh:
+                        _raw_findings = _fh.read()
+                _raw_findings = json.loads(_raw_findings)
+            ctx._verification_input = _normalize_verification_input(_raw_findings)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("verification input rejected: %s", exc)
+            ctx._verification_input = []
 
     tool_class = resolve_tool_class(args.tool_name)
     tool_instance = tool_class()

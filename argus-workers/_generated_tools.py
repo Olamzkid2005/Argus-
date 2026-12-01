@@ -1198,6 +1198,7 @@ _register(ToolDefinition(
     parameters=[
     ToolParameter(name="target", description="Target URL or scope", required=True, flag="--target"),
     ToolParameter(name="extra", description="JSON-encoded extra parameters (e.g. {\"tech_stack\":[\"apache\"]})", flag="--extra"),
+    ToolParameter(name="findings", description="JSON array of accumulated findings to verify (trusted caller-supplied data, bounded to 50)", flag="--findings"),
 ],
     timeout=300,
     signal_quality=SignalQuality.CONFIRMED,

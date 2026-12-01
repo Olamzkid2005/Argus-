@@ -15,6 +15,11 @@ parameters:
     description: 'JSON-encoded extra parameters (e.g. {"tech_stack":["apache"]})'
     required: false
     flag: "--extra"
+  - name: findings
+    type: string
+    description: 'JSON array of accumulated findings to verify (trusted caller-supplied data, bounded to 50)'
+    required: false
+    flag: "--findings"
 capabilities:
   - security_analysis
 signal_quality: CONFIRMED
