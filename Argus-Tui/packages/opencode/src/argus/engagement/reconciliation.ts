@@ -12,6 +12,10 @@ import { findingIdentity } from "../engagement/finding-identity"
  *
  * Identity is the canonical `findingIdentity` (what was found, where, by which
  * tool) — not the id, which is regenerated per phase for the same issue.
+ *
+ * Depth matters as much as presence: two findings that agree on counts can
+ * still disagree on what the evidence actually is, on the disposition, or on
+ * the verification that produced them. Those are compared by content.
  */
 export interface ReconciliationMismatch {
   identity: string
@@ -33,14 +37,44 @@ export interface Reconciliation {
   confidenceMismatches: ReconciliationMismatch[]
   /** Present on both sides with a different severity. */
   severityMismatches: ReconciliationMismatch[]
-  /** How many evidence packages each side holds, per matched identity. */
+  /** Evidence differs in package identity, package hash or artifact content. */
   evidenceMismatches: ReconciliationMismatch[]
+  /** The finding's disposition (PENDING/CONFIRMED/REJECTED/...) differs. */
+  statusMismatches: ReconciliationMismatch[]
+  /** The verification's authoritative outcome differs. */
+  proofStatusMismatches: ReconciliationMismatch[]
+  /** A different verifier, or a different verification time. */
+  verifierMismatches: ReconciliationMismatch[]
   /** True only when every reported finding is stored with the same outcome. */
   consistent: boolean
 }
 
 function describe(finding: NormalizedFinding): string {
-  return `severity=${finding.severity} confidence=${finding.confidence}`
+  return `severity=${finding.severity} confidence=${finding.confidence} status=${finding.status}`
+}
+
+/**
+ * A stable description of a finding's evidence: package identity, package hash
+ * and every artifact's path and hash.
+ *
+ * Comparing package *counts* called two completely different evidence sets a
+ * match — the same false agreement the old `reconciled: persisted.length` made,
+ * one level down. Evidence can only be checked if its content is.
+ */
+export function evidenceSignature(finding: NormalizedFinding): string[] {
+  return (finding.evidence ?? [])
+    .map((pkg) => {
+      const artifacts = (pkg.artifacts ?? [])
+        .map((artifact) => `${artifact.path}#${artifact.hash ?? ""}`)
+        .sort()
+        .join(",")
+      return `${pkg.packageId}:${pkg.packageHash ?? ""}:[${artifacts}]`
+    })
+    .sort()
+}
+
+function sameList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index])
 }
 
 export function reconcileFindings(
@@ -65,6 +99,9 @@ export function reconcileFindings(
   const confidenceMismatches: ReconciliationMismatch[] = []
   const severityMismatches: ReconciliationMismatch[] = []
   const evidenceMismatches: ReconciliationMismatch[] = []
+  const statusMismatches: ReconciliationMismatch[] = []
+  const proofStatusMismatches: ReconciliationMismatch[] = []
+  const verifierMismatches: ReconciliationMismatch[] = []
   let matched = 0
 
   for (const [identity, inMemory] of reportedByIdentity) {
@@ -95,15 +132,54 @@ export function reconcileFindings(
         detail: "severity differs between the run and the store",
       })
     }
-    const reportedEvidence = inMemory.evidence?.length ?? 0
-    const persistedEvidence = stored.evidence?.length ?? 0
-    if (reportedEvidence !== persistedEvidence) {
+
+    const reportedEvidence = evidenceSignature(inMemory)
+    const persistedEvidence = evidenceSignature(stored)
+    if (!sameList(reportedEvidence, persistedEvidence)) {
       evidenceMismatches.push({
         identity,
-        reported: `${reportedEvidence} package(s)`,
-        persisted: `${persistedEvidence} package(s)`,
-        detail: "evidence packages differ between the run and the store",
+        reported: `${reportedEvidence.length} package(s)`,
+        persisted: `${persistedEvidence.length} package(s)`,
+        detail:
+          reportedEvidence.length === persistedEvidence.length
+            ? "same package count, different package or artifact identities"
+            : "evidence packages differ between the run and the store",
       })
+    }
+
+    if (stored.status !== inMemory.status) {
+      statusMismatches.push({
+        identity,
+        reported: inMemory.status,
+        persisted: stored.status,
+        detail: "disposition differs between the run and the store",
+      })
+    }
+
+    const reportedProof = inMemory.verificationResult?.proofStatus ?? "none"
+    const persistedProof = stored.verificationResult?.proofStatus ?? "none"
+    if (reportedProof !== persistedProof) {
+      proofStatusMismatches.push({
+        identity,
+        reported: reportedProof,
+        persisted: persistedProof,
+        detail: "proof status differs between the run and the store",
+      })
+    }
+
+    const reportedVerifier = inMemory.verificationResult
+    const persistedVerifier = stored.verificationResult
+    if (reportedVerifier || persistedVerifier) {
+      const reportedBy = `${reportedVerifier?.verifier ?? "none"}@${reportedVerifier?.verifiedAt ?? "none"}`
+      const persistedBy = `${persistedVerifier?.verifier ?? "none"}@${persistedVerifier?.verifiedAt ?? "none"}`
+      if (reportedBy !== persistedBy) {
+        verifierMismatches.push({
+          identity,
+          reported: reportedBy,
+          persisted: persistedBy,
+          detail: "verifier identity or verification time differs",
+        })
+      }
     }
   }
 
@@ -123,7 +199,10 @@ export function reconcileFindings(
     unexpectedInDatabase.length === 0 &&
     confidenceMismatches.length === 0 &&
     severityMismatches.length === 0 &&
-    evidenceMismatches.length === 0
+    evidenceMismatches.length === 0 &&
+    statusMismatches.length === 0 &&
+    proofStatusMismatches.length === 0 &&
+    verifierMismatches.length === 0
 
   return {
     reported: reportedByIdentity.size,
@@ -134,6 +213,9 @@ export function reconcileFindings(
     confidenceMismatches,
     severityMismatches,
     evidenceMismatches,
+    statusMismatches,
+    proofStatusMismatches,
+    verifierMismatches,
     consistent,
   }
 }

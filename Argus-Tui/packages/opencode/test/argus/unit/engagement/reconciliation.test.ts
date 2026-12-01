@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { reconcileFindings } from "@argus/engagement/reconciliation"
 import { Confidence, Severity } from "@argus/planner/types"
-import type { EvidencePackage } from "@argus/shared/types"
+import { ProofStatus } from "@argus/shared/types"
+import type { EvidencePackage, VerificationResult } from "@argus/shared/types"
 import type { NormalizedFinding } from "@argus/planner/types"
 
 function finding(overrides?: Partial<NormalizedFinding>): NormalizedFinding {
@@ -83,5 +84,86 @@ describe("audit bundle reconciliation is measured, not asserted", () => {
   test("an empty run against an empty store is consistent", () => {
     const r = reconcileFindings([], [])
     expect(r).toMatchObject({ reported: 0, persisted: 0, matched: 0, consistent: true })
+  })
+})
+
+describe("reconciliation compares evidence content, not just counts", () => {
+  function pkg(id: string, hash: string, artifactPath = "evidence/a.png", artifactHash = "h1"): EvidencePackage[] {
+    return [
+      {
+        packageId: id,
+        findingId: "f-1",
+        artifacts: [{ path: artifactPath, hash: artifactHash, type: "screenshot" as never }],
+        packageHash: hash,
+        createdAt: new Date().toISOString(),
+      } as EvidencePackage,
+    ]
+  }
+
+  test("two different packages with the same count are a mismatch", () => {
+    const r = reconcileFindings(
+      [finding({ evidence: pkg("pkg-run", "aaa") })],
+      [finding({ evidence: pkg("pkg-db", "bbb") })],
+    )
+    expect(r.evidenceMismatches).toHaveLength(1)
+    expect(r.evidenceMismatches[0].detail).toContain("same package count")
+    expect(r.consistent).toBe(false)
+  })
+
+  test("identical packages are not a mismatch", () => {
+    const r = reconcileFindings(
+      [finding({ evidence: pkg("pkg-1", "aaa") })],
+      [finding({ evidence: pkg("pkg-1", "aaa") })],
+    )
+    expect(r.evidenceMismatches).toHaveLength(0)
+    expect(r.consistent).toBe(true)
+  })
+
+  test("an artifact whose hash changed is a mismatch", () => {
+    const r = reconcileFindings(
+      [finding({ evidence: pkg("pkg-1", "aaa", "evidence/a.png", "run-hash") })],
+      [finding({ evidence: pkg("pkg-1", "aaa", "evidence/a.png", "db-hash") })],
+    )
+    expect(r.evidenceMismatches).toHaveLength(1)
+  })
+})
+
+describe("reconciliation compares proof and disposition", () => {
+  const proof = (overrides: Partial<VerificationResult>): VerificationResult => ({
+    passed: true,
+    proofStatus: ProofStatus.REPRODUCED,
+    confidence: 0.95,
+    summary: "reproduced",
+    verifier: "xss-browser",
+    verifiedAt: "2026-12-01T00:00:00.000Z",
+    controls: [{ kind: "baseline-request", description: "no payload" }],
+    ...overrides,
+  })
+
+  test("a proof downgrade between run and store is a mismatch", () => {
+    const r = reconcileFindings(
+      [finding({ verificationResult: proof({}) })],
+      [finding({ verificationResult: proof({ proofStatus: ProofStatus.SUSPECTED }) })],
+    )
+    expect(r.proofStatusMismatches).toHaveLength(1)
+    expect(r.consistent).toBe(false)
+  })
+
+  test("a different verifier is a mismatch", () => {
+    const r = reconcileFindings(
+      [finding({ verificationResult: proof({}) })],
+      [finding({ verificationResult: proof({ verifier: "mcp-http-probe" }) })],
+    )
+    expect(r.verifierMismatches).toHaveLength(1)
+    expect(r.consistent).toBe(false)
+  })
+
+  test("a disposition change (CONFIRMED to REJECTED) is a mismatch", () => {
+    const r = reconcileFindings(
+      [finding({ status: "CONFIRMED" })],
+      [finding({ status: "REJECTED" })],
+    )
+    expect(r.statusMismatches).toHaveLength(1)
+    expect(r.consistent).toBe(false)
   })
 })
