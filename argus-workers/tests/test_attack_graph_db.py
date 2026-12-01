@@ -17,7 +17,7 @@ class TestAttackGraphRepository:
     def setup_method(self):
         """Setup test fixtures"""
         self.repo = AttackGraphRepository("postgresql://localhost/test")
-        self.graph = AttackGraph("eng-123")
+        self.graph = AttackGraph("11111111-2222-4333-8444-555555555555")
         finding = VulnerabilityFinding(
             type="SQL_INJECTION",
             severity=Severity.HIGH,
@@ -45,7 +45,7 @@ class TestAttackGraphRepository:
         mock_cursor.fetchall.return_value = []
 
         with patch.object(self.repo, "_get_connection", return_value=mock_conn):
-            saved = self.repo.save_paths("eng-123", self.graph)
+            saved = self.repo.save_paths("11111111-2222-4333-8444-555555555555", self.graph)
 
         # Verify DELETE — occurs after the SELECT for chain_exploit_script preservation
         delete_calls = [
@@ -91,7 +91,7 @@ class TestAttackGraphRepository:
 
         with patch.object(self.repo, "_get_connection", return_value=mock_conn):
             with pytest.raises(Exception):
-                self.repo.save_paths("eng-123", self.graph)
+                self.repo.save_paths("11111111-2222-4333-8444-555555555555", self.graph)
 
         assert mock_conn.rollback.called
 
@@ -145,10 +145,10 @@ class TestAttackGraphRepository:
         ]
 
         with patch.object(self.repo, "_get_connection", return_value=mock_conn):
-            loaded = self.repo.load_graph("eng-123")
+            loaded = self.repo.load_graph("11111111-2222-4333-8444-555555555555")
 
         assert loaded is not None
-        assert loaded.engagement_id == "eng-123"
+        assert loaded.engagement_id == "11111111-2222-4333-8444-555555555555"
         assert len(loaded.nodes) >= 2
         assert len(loaded.edges) >= 1
 
@@ -171,7 +171,7 @@ class TestAttackGraphRepository:
         mock_cursor.fetchall.return_value = []
 
         with patch.object(self.repo, "_get_connection", return_value=mock_conn):
-            loaded = self.repo.load_graph("eng-missing")
+            loaded = self.repo.load_graph("22222222-3333-4444-8555-666666666666")
 
         assert loaded is None
 
@@ -183,7 +183,7 @@ class TestAttackGraphRepository:
         mock_cursor.fetchall.side_effect = Exception("DB error")
 
         with patch.object(self.repo, "_get_connection", return_value=mock_conn):
-            loaded = self.repo.load_graph("eng-123")
+            loaded = self.repo.load_graph("11111111-2222-4333-8444-555555555555")
 
         assert loaded is None
 
@@ -195,7 +195,7 @@ class TestAttackGraphRepository:
         mock_cursor.rowcount = 3
 
         with patch.object(self.repo, "_get_connection", return_value=mock_conn):
-            result = self.repo.delete_for_engagement("eng-123")
+            result = self.repo.delete_for_engagement("11111111-2222-4333-8444-555555555555")
 
         assert result is True
         delete_call = mock_cursor.execute.call_args[0][0]
@@ -210,7 +210,7 @@ class TestAttackGraphRepository:
         mock_cursor.rowcount = 0
 
         with patch.object(self.repo, "_get_connection", return_value=mock_conn):
-            result = self.repo.delete_for_engagement("eng-123")
+            result = self.repo.delete_for_engagement("11111111-2222-4333-8444-555555555555")
 
         assert result is False
 
@@ -222,7 +222,7 @@ class TestAttackGraphRepository:
         mock_cursor.execute.side_effect = Exception("DB error")
 
         with patch.object(self.repo, "_get_connection", return_value=mock_conn):
-            result = self.repo.delete_for_engagement("eng-123")
+            result = self.repo.delete_for_engagement("11111111-2222-4333-8444-555555555555")
 
         assert result is False
 
@@ -234,7 +234,7 @@ class TestAttackGraphRepository:
         mock_cursor.fetchone.return_value = [5]
 
         with patch.object(self.repo, "_get_connection", return_value=mock_conn):
-            count = self.repo.count_paths("eng-123")
+            count = self.repo.count_paths("11111111-2222-4333-8444-555555555555")
 
         assert count == 5
 
@@ -246,7 +246,7 @@ class TestAttackGraphRepository:
         mock_cursor.execute.side_effect = Exception("DB error")
 
         with patch.object(self.repo, "_get_connection", return_value=mock_conn):
-            count = self.repo.count_paths("eng-123")
+            count = self.repo.count_paths("11111111-2222-4333-8444-555555555555")
 
         assert count == 0
 

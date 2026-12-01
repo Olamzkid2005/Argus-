@@ -53,12 +53,12 @@ class TestEngagementService:
         """Happy path: DB returns a list of priority vuln classes."""
         mock_db_cursor.fetchone.return_value = (["SQL_INJECTION", "XSS", "RCE"],)
 
-        result = EngagementService.load_priority_vuln_classes("eng-123")
+        result = EngagementService.load_priority_vuln_classes("11111111-2222-4333-8444-555555555555")
 
         assert result == ["SQL_INJECTION", "XSS", "RCE"]
         mock_db_cursor.execute.assert_called_once_with(
             "SELECT priority_vuln_classes FROM engagements WHERE id = %s",
-            ("eng-123",),
+            ("11111111-2222-4333-8444-555555555555",),
         )
 
     def test_load_priority_vuln_classes_empty_when_null(self, mock_db_cursor):
@@ -81,28 +81,36 @@ class TestEngagementService:
             mock_db.return_value.__enter__.side_effect = RuntimeError(
                 "Connection refused"
             )
-            result = EngagementService.load_priority_vuln_classes("eng-bad")
+            # A UUID: a local id never reaches the query (see
+            # TestLocalEngagementSkipsPostgres), so it cannot exercise a
+            # connection failure.
+            result = EngagementService.load_priority_vuln_classes(
+                "11111111-2222-4333-8444-555555555555"
+            )
 
         assert result == []
-        assert "Failed to load priority_vuln_classes for eng-bad" in caplog.text
+        assert (
+            "Failed to load priority_vuln_classes for "
+            "11111111-2222-4333-8444-555555555555" in caplog.text
+        )
 
     # ── get_scan_state ──────────────────────────────────────────
 
     def test_get_scan_state_returns_status(self, mock_db_cursor):
         """Happy path: DB returns a status string."""
         mock_db_cursor.fetchone.return_value = ("scanning",)
-        result = EngagementService.get_scan_state("eng-123")
+        result = EngagementService.get_scan_state("11111111-2222-4333-8444-555555555555")
 
         assert result == "scanning"
         mock_db_cursor.execute.assert_called_once_with(
             "SELECT status FROM engagements WHERE id = %s",
-            ("eng-123",),
+            ("11111111-2222-4333-8444-555555555555",),
         )
 
     def test_get_scan_state_defaults_to_recon_when_no_row(self, mock_db_cursor):
         """When no engagement row exists, returns 'recon'."""
         mock_db_cursor.fetchone.return_value = None
-        result = EngagementService.get_scan_state("eng-new")
+        result = EngagementService.get_scan_state("11111111-2222-4333-8444-555555555555")
 
         assert result == "recon"
 
@@ -110,10 +118,15 @@ class TestEngagementService:
         """ValueError is caught, logged, and returns 'failed'."""
         with patch("database.connection.db_cursor") as mock_db:
             mock_db.return_value.__enter__.side_effect = KeyError("bad key")
-            result = EngagementService.get_scan_state("eng-bad")
+            result = EngagementService.get_scan_state(
+                "11111111-2222-4333-8444-555555555555"
+            )
 
         assert result == "failed"
-        assert "State check failed for engagement eng-bad" in caplog.text
+        assert (
+            "State check failed for engagement "
+            "11111111-2222-4333-8444-555555555555" in caplog.text
+        )
         assert "defaulting to 'failed'" in caplog.text
 
     def test_get_scan_state_lets_unexpected_exception_propagate(self):
@@ -121,7 +134,9 @@ class TestEngagementService:
         with patch("database.connection.db_cursor") as mock_db:
             mock_db.return_value.__enter__.side_effect = TypeError("unexpected")
             with pytest.raises(TypeError, match="unexpected"):
-                EngagementService.get_scan_state("eng-bad")
+                EngagementService.get_scan_state(
+                    "11111111-2222-4333-8444-555555555555"
+                )
 
     # ── log_timeout_event ───────────────────────────────────────
 
@@ -161,7 +176,7 @@ class TestEngagementService:
             "allowed_targets": ["127.0.0.1:3001"],
             "blocked_targets": ["*"],
         }
-        EngagementService.store_scope_config("eng-123", scope)
+        EngagementService.store_scope_config("11111111-2222-4333-8444-555555555555", scope)
 
         mock_db_cursor.execute.assert_called_once()
         call_args = mock_db_cursor.execute.call_args[0]
@@ -171,24 +186,24 @@ class TestEngagementService:
         assert "jsonb_set" in sql
         assert "scope_config" in sql
         assert params[0] == json.dumps(scope)
-        assert params[1] == "eng-123"
+        assert params[1] == "11111111-2222-4333-8444-555555555555"
 
     def test_store_scope_config_returns_early_for_none(self, mock_db_cursor):
         """None scope is silently ignored, no DB write."""
-        EngagementService.store_scope_config("eng-123", None)
+        EngagementService.store_scope_config("11111111-2222-4333-8444-555555555555", None)
         mock_db_cursor.execute.assert_not_called()
 
     def test_store_scope_config_returns_early_for_non_dict(self, mock_db_cursor):
         """Non-dict scope (e.g. string) is silently ignored."""
-        EngagementService.store_scope_config("eng-123", "not-a-dict")
+        EngagementService.store_scope_config("11111111-2222-4333-8444-555555555555", "not-a-dict")
         mock_db_cursor.execute.assert_not_called()
 
-        EngagementService.store_scope_config("eng-123", [])
+        EngagementService.store_scope_config("11111111-2222-4333-8444-555555555555", [])
         mock_db_cursor.execute.assert_not_called()
 
     def test_store_scope_config_returns_early_for_empty_dict(self, mock_db_cursor):
         """Empty dict () passes 'not scope_config' guard, no DB write."""
-        EngagementService.store_scope_config("eng-123", {})
+        EngagementService.store_scope_config("11111111-2222-4333-8444-555555555555", {})
         mock_db_cursor.execute.assert_not_called()
 
     def test_store_scope_config_logs_warning_on_exception(self, caplog):
@@ -206,19 +221,19 @@ class TestEngagementService:
         mock_db_cursor.fetchone.return_value = (
             '{"mode": "allowlist", "allowed_targets": ["127.0.0.1:3001"]}',
         )
-        result = EngagementService.load_scope_config("eng-123")
+        result = EngagementService.load_scope_config("11111111-2222-4333-8444-555555555555")
 
         assert result == {"mode": "allowlist", "allowed_targets": ["127.0.0.1:3001"]}
         mock_db_cursor.execute.assert_called_once_with(
             "SELECT metadata->'scope_config' FROM engagements WHERE id = %s",
-            ("eng-123",),
+            ("11111111-2222-4333-8444-555555555555",),
         )
 
     def test_load_scope_config_returns_dict_when_dict(self, mock_db_cursor):
         """psycopg2 may return a dict directly; method copies and returns it."""
         scope_dict = {"mode": "allowlist", "allowed_targets": []}
         mock_db_cursor.fetchone.return_value = (scope_dict,)
-        result = EngagementService.load_scope_config("eng-123")
+        result = EngagementService.load_scope_config("11111111-2222-4333-8444-555555555555")
 
         assert result == scope_dict
         # Should be a copy, not the same object
@@ -234,7 +249,7 @@ class TestEngagementService:
     def test_load_scope_config_returns_none_when_null(self, mock_db_cursor):
         """NULL scope_config in DB returns None."""
         mock_db_cursor.fetchone.return_value = (None,)
-        result = EngagementService.load_scope_config("eng-123")
+        result = EngagementService.load_scope_config("11111111-2222-4333-8444-555555555555")
 
         assert result is None
 
@@ -269,7 +284,7 @@ class TestEngagementService:
 
         # Simulate load: DB returns the JSON string
         mock_db_cursor.fetchone.return_value = (stored_json,)
-        loaded = EngagementService.load_scope_config("eng-123")
+        loaded = EngagementService.load_scope_config("11111111-2222-4333-8444-555555555555")
 
         assert loaded == original_scope
         assert loaded["mode"] == "allowlist"
@@ -293,8 +308,37 @@ class TestEngagementService:
 
         # Simulate load: psycopg2 returns the JSONB column as a pre-parsed dict
         mock_db_cursor.fetchone.return_value = (original_scope,)
-        loaded = EngagementService.load_scope_config("eng-123")
+        loaded = EngagementService.load_scope_config("11111111-2222-4333-8444-555555555555")
 
         assert loaded == original_scope
         # Also verify store_scope_config would serialize correctly
         assert json.loads(json.dumps(original_scope)) == original_scope
+
+
+class TestLocalEngagementSkipsPostgres:
+    """A CLI-minted engagement id is not a PostgreSQL UUID.
+
+    ``ENG-mx4emgog-27`` lives in the TypeScript SQLite store, so no PostgreSQL
+    row can exist for it. Querying anyway produced 61 ``invalid input syntax for
+    type uuid`` failures per run — each logged as a scope/state failure for a
+    perfectly normal local run. The guards return the same answer an absent row
+    gives (None / [] / "recon"), without touching the database.
+
+    Scope enforcement is unaffected: every caller already falls back to the
+    published run scope or the operator's environment allowlist.
+    """
+
+    def test_authorized_scope_is_not_queried_for_a_local_id(self):
+        with patch("database.connection.db_cursor") as mock_db:
+            mock_db.side_effect = AssertionError("Postgres must not be asked")
+            assert EngagementService.load_authorized_scope("ENG-mx4emgog-27") is None
+
+    def test_priority_classes_are_empty_without_a_query(self):
+        with patch("database.connection.db_cursor") as mock_db:
+            mock_db.side_effect = AssertionError("Postgres must not be asked")
+            assert EngagementService.load_priority_vuln_classes("ENG-mx4emgog-27") == []
+
+    def test_scan_state_defaults_without_a_query(self):
+        with patch("database.connection.db_cursor") as mock_db:
+            mock_db.side_effect = AssertionError("Postgres must not be asked")
+            assert EngagementService.get_scan_state("ENG-mx4emgog-27") == "recon"

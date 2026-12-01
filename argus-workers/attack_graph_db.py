@@ -264,6 +264,14 @@ class AttackGraphRepository:
             AttackGraph instance with restored nodes/edges, or None if no paths exist
         """
         from attack_graph import AttackGraph, Edge, Node
+        from utils.validation import is_uuid
+
+        if not is_uuid(engagement_id):
+            # Local engagement (CLI SQLite id): no PostgreSQL paths can exist for
+            # it. Returning None is the caller's documented "no stored graph"
+            # answer; asking Postgres logged this as a load failure three times
+            # per run.
+            return None
 
         conn = None
         cursor = None

@@ -1002,3 +1002,56 @@ describe("agent RPC deadline follows the worker's own plan budget", () => {
     ).toBe(20_000)
   })
 })
+
+describe("worker activity state is independent of pendingCount", () => {
+  test("a worker that produced output within the probe window is never restarted", async () => {
+    const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
+    const bridge = new WorkersBridge("/path/to/mcp_server.py") as any
+    bridge.process = { killed: false, exitCode: null }
+    bridge.pendingCount = 0
+    bridge._activeOperation = null
+    bridge._consecutiveProbeFailures = 5
+    // The worker wrote a line a moment ago: it is doing work we are not waiting
+    // on. Killing it here is exactly the ENG-mx4emgog-27 failure.
+    bridge._lastWorkerOutputAt = Date.now() - 1000
+    expect(bridge.shouldRestartAfterFailedProbe()).toBe(false)
+  })
+
+  test("an in-flight operation blocks restart even with zero pending at this instant", async () => {
+    const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
+    const bridge = new WorkersBridge("/path/to/mcp_server.py") as any
+    bridge.process = { killed: false, exitCode: null }
+    bridge.pendingCount = 0
+    bridge._activeOperation = "agent_init"
+    bridge._consecutiveProbeFailures = 9
+    bridge._lastWorkerOutputAt = 0
+    expect(bridge.shouldRestartAfterFailedProbe()).toBe(false)
+  })
+
+  test("silent and repeatedly unanswered is unresponsive, and reported as such", async () => {
+    const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
+    const bridge = new WorkersBridge("/path/to/mcp_server.py") as any
+    bridge.process = { killed: false, exitCode: null }
+    bridge.pendingCount = 0
+    bridge._activeOperation = null
+    bridge._consecutiveProbeFailures = 3
+    bridge._lastWorkerOutputAt = Date.now() - 120_000
+    bridge._activity = "idle"
+
+    const state = bridge.activityState()
+    expect(state.state).toBe("unresponsive")
+    expect(state.failedProbes).toBe(3)
+    expect(bridge.shouldRestartAfterFailedProbe()).toBe(true)
+  })
+
+  test("activityState names the in-flight RPC while busy", async () => {
+    const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
+    const bridge = new WorkersBridge("/path/to/mcp_server.py") as any
+    bridge.process = { killed: false, exitCode: null }
+    bridge.pendingCount = 1
+    bridge._activeOperation = "call_tool"
+    const state = bridge.activityState()
+    expect(state.state).toBe("busy")
+    expect(state.activeOperation).toBe("call_tool")
+  })
+})
