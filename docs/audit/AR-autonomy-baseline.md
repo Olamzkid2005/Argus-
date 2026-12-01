@@ -288,3 +288,39 @@ One commit: two new modules, `tools/verification_agent.py`,
 `database/repositories/finding_repository.py`, `database/graph_repository.py`
 (re-export only), `database/verification_provenance.py`, one test file. No
 migration. `git revert <batch-3-sha>` restores the previous behaviour.
+
+## Batch 4 — D8 implemented (durable verification results)
+
+**Root cause.** `run_scan` saves at `orchestrator.py:928` and only then calls
+`run_verification` (`:941`), which mutated in-memory dicts. A verdict therefore
+died with the process, and the save hook that proves goals never saw it.
+
+**Change** (`orchestrator_pkg/orchestrator.py`):
+- `_merge_promoted_findings` now returns the findings it updated and deliberately
+  keeps the original finding's `source_tool`, so the persistence upsert
+  `(engagement_id, endpoint, type, source_tool)` updates the scanner's row
+  instead of inserting a detached duplicate.
+- `run_verification` persists those findings through
+  `FindingPersistenceService` (via `_save_findings`) after merging, reports
+  `persistence_failures` in its result, and logs a partial failure rather than
+  swallowing it. Repeated verification is idempotent because
+  `batch_create_or_update_findings` never downgrades a `CONFIRMED`/`VERIFIED`
+  row, and Batch 3's provenance guard stops an unproven claim from being written
+  in the first place.
+
+**Tests.** `tests/test_verification_persistence.py` (4): the verdict is
+persisted against the original finding with its provenance; a persistence
+failure is reported in the result; database round-trip — reload is
+`CONFIRMED`, there is exactly one row, and the stored proof lets
+`prove_goal_from_findings` conclude the goal; a repeated verification stays
+idempotent. Database tests clean up their rows.
+
+| Suite | Result |
+|---|---|
+| Non-DB orchestrator/verification/agent set | 161 passed, 6 skipped |
+| DB verification + graph + control plane + repository set | 233 passed |
+
+### Rollback
+
+One commit, one source file (`orchestrator_pkg/orchestrator.py`) plus one test
+file and this document. No migration. `git revert <batch-4-sha>`.

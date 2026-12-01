@@ -1790,6 +1790,7 @@ class Orchestrator:
         # ever promoted. The findings selected above are the trusted input: they
         # are this engagement's own rows, not model-composed arguments.
         promoted_findings: list[dict] = []
+        persistence_failures = 0
         if to_verify:
             try:
                 import json as _json
@@ -1824,11 +1825,20 @@ class Orchestrator:
                 )
                 promoted_findings = self._promoted_findings_from_mcp(_mcp_result)
                 if promoted_findings:
-                    self._merge_promoted_findings(findings, promoted_findings)
+                    updated_findings = self._merge_promoted_findings(
+                        findings, promoted_findings
+                    )
                     slog.info(
                         "Verification agent promoted %d finding(s) "
                         "(CONFIRMED/REJECTED/PENDING recorded on the finding)",
                         len(promoted_findings),
+                    )
+                    # D8: the verdict must outlive this process. Persistence is
+                    # owned by FindingPersistenceService — the same upsert the
+                    # scan uses, so the original row gains the proof instead of
+                    # a detached duplicate.
+                    persistence_failures = self._persist_verification_results(
+                        updated_findings, slog
                     )
                 else:
                     slog.info(
@@ -1891,6 +1901,7 @@ class Orchestrator:
             "verified_ids": verified_ids,
             "verification_details": verification_details,
             "promoted_findings": promoted_findings,
+            "persistence_failures": persistence_failures,
             "recommendation": (
                 f"HTTP verification {'confirmed' if verified_count > 0 else 'no results'} "
                 f"for {verified_count}/{findings_to_verify} finding(s). "
@@ -1930,7 +1941,7 @@ class Orchestrator:
     @staticmethod
     def _merge_promoted_findings(
         findings: list[dict], promoted: list[dict]
-    ) -> None:
+    ) -> list[dict]:
         """Apply promoted verdicts to the in-memory findings they came from.
 
         Matching is on finding id first, then (type, endpoint): the verifier
@@ -1943,6 +1954,7 @@ class Orchestrator:
             (str(f.get("type", "")).lower(), str(f.get("endpoint", "")).lower()): f
             for f in findings
         }
+        updated: list[dict] = []
         for promoted_finding in promoted:
             target = by_id.get(str(promoted_finding.get("id") or ""))
             if target is None:
@@ -1954,6 +1966,7 @@ class Orchestrator:
                 )
             if target is None:
                 findings.append(promoted_finding)
+                updated.append(promoted_finding)
                 continue
             for key in (
                 "status",
@@ -1966,6 +1979,49 @@ class Orchestrator:
             ):
                 if key in promoted_finding and promoted_finding[key] not in (None, ""):
                     target[key] = promoted_finding[key]
+            # The verdict is applied to the scanner's own finding, so the
+            # persistence upsert (engagement, endpoint, type, source_tool)
+            # updates that row instead of creating a second, unrelated one.
+            updated.append(target)
+        return updated
+
+    def _persist_verification_results(
+        self, updated_findings: list[dict], slog
+    ) -> int:
+        """Save the findings whose verification verdict just changed (D8).
+
+        The verdict lived only in memory: ``run_scan`` saves before it verifies,
+        so a confirmation vanished with the process and the graph save hook
+        never saw it. The upsert is the same one the scan uses, which makes a
+        repeated verification call idempotent (a CONFIRMED row is never
+        downgraded by a re-report).
+
+        Returns the number of findings that failed to persist; the caller
+        records it, so a partial failure is visible rather than swallowed.
+        """
+        if not updated_findings:
+            return 0
+        try:
+            failed = self._save_findings(updated_findings)
+        except Exception as e:
+            slog.warning(
+                "Verification result persistence failed for %d finding(s): %s",
+                len(updated_findings),
+                e,
+            )
+            return len(updated_findings)
+        if failed:
+            slog.warning(
+                "%d/%d verification result(s) failed to persist",
+                failed,
+                len(updated_findings),
+            )
+        else:
+            slog.info(
+                "Persisted verification results for %d finding(s)",
+                len(updated_findings),
+            )
+        return failed
 
     def run_post_exploitation(self, job: dict) -> dict:
         """Execute the post-exploitation phase.
