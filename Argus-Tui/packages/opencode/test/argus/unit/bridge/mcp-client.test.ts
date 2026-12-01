@@ -843,10 +843,29 @@ describe("health probe restart policy", () => {
     expect(bridge.shouldRestartAfterFailedProbe()).toBe(false)
   })
 
-  test("restarts an idle worker that did not answer", async () => {
+  test("one missed ping does not restart an idle worker", async () => {
+    // A single 30s miss is not death. The worker is single-threaded and can be
+    // finishing a large response; killing it there is what took out a live
+    // worker at the end of recon in ENG-mx4emgog-27 (it then served requests
+    // for another 70 minutes).
     const bridge = await makeBridge()
     bridge.pendingCount = 0
+    bridge._consecutiveProbeFailures = 1
+    expect(bridge.shouldRestartAfterFailedProbe()).toBe(false)
+  })
+
+  test("restarts an idle worker after three consecutive misses", async () => {
+    const bridge = await makeBridge()
+    bridge.pendingCount = 0
+    bridge._consecutiveProbeFailures = 3
     expect(bridge.shouldRestartAfterFailedProbe()).toBe(true)
+  })
+
+  test("a busy worker is never restarted, even after a sustained outage", async () => {
+    const bridge = await makeBridge()
+    bridge.pendingCount = 1
+    bridge._consecutiveProbeFailures = 10
+    expect(bridge.shouldRestartAfterFailedProbe()).toBe(false)
   })
 
   test("does not restart while degraded or disconnecting", async () => {

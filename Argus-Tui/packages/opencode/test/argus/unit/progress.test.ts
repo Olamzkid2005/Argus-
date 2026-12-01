@@ -81,3 +81,37 @@ describe("ProgressEvent types", () => {
     cb({ type: "scan_complete", totalFindings: 10 })
   })
 })
+
+describe("scan_complete reports retained findings, not raw observations", () => {
+  test("the CLI line names both numbers when they differ", async () => {
+    const { cliProgress } = await import("../../../src/argus/commands/progress")
+    const written: string[] = []
+    const original = process.stderr.write.bind(process.stderr)
+    ;(process.stderr as any).write = (chunk: string) => { written.push(String(chunk)); return true }
+    try {
+      cliProgress({ type: "scan_complete", totalFindings: 92, observations: 27132 })
+    } finally {
+      ;(process.stderr as any).write = original
+    }
+    const text = written.join("")
+    // A run that kept 92 findings out of 27,132 observations must not announce
+    // 27,132 as its finding count.
+    expect(text).toContain("92 total finding(s)")
+    expect(text).toContain("27132 observation(s)")
+  })
+
+  test("a run with no rollup prints one number", async () => {
+    const { cliProgress } = await import("../../../src/argus/commands/progress")
+    const written: string[] = []
+    const original = process.stderr.write.bind(process.stderr)
+    ;(process.stderr as any).write = (chunk: string) => { written.push(String(chunk)); return true }
+    try {
+      cliProgress({ type: "scan_complete", totalFindings: 7, observations: 7 })
+    } finally {
+      ;(process.stderr as any).write = original
+    }
+    const text = written.join("")
+    expect(text).toContain("7 total finding(s)")
+    expect(text).not.toContain("observation(s)")
+  })
+})

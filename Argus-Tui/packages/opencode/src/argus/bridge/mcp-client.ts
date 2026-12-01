@@ -188,6 +188,10 @@ export class WorkersBridge {
   private _healthProbeTimer: ReturnType<typeof setInterval> | null = null
   /** Default health probe interval in ms (30s). */
   private static readonly HEALTH_PROBE_INTERVAL_MS = 30_000
+  /** Consecutive failed probes required before a restart is justified. */
+  private static readonly HEALTH_PROBE_FAILURE_THRESHOLD = 3
+  /** Failed probes in a row; reset by any successful probe. */
+  private _consecutiveProbeFailures = 0
 
   constructor(
     private workersPath: string,
@@ -373,6 +377,10 @@ export class WorkersBridge {
 
     await this.waitForReady()
     await this.getTools()
+    // A worker that just answered ``ping`` and listed its tools is healthy by
+    // definition; a stale failure streak from the previous worker must not
+    // count toward the next restart decision.
+    this._consecutiveProbeFailures = 0
   }
 
   /**
@@ -521,10 +529,18 @@ export class WorkersBridge {
     }
   }
 
-  /** Probe ping timeout. A healthy *idle* worker answers in milliseconds, so a
-   *  short timeout keeps a probe from overlapping the next interval when the
-   *  worker is busy. */
-  private static readonly HEALTH_PROBE_TIMEOUT_MS = 5_000
+  /** Probe ping timeout.
+   *
+   * The worker is a single-threaded in-process server: a `ping` waits behind
+   * whatever it is already doing, including serialising a phase's findings.
+   * Measured on the recon phase of ENG-mx4emgog-27: one tool result carried
+   * 27,132 findings as a 4.66 MB JSON line (TypeScript parse 37ms, merge 53ms),
+   * so the client is not the slow side — the worker can legitimately be busy
+   * for seconds while it writes that response. A 5s ping then reads as death:
+   * it killed a worker that was alive and served requests for another 70
+   * minutes. The probe must outlast real work, and a single miss must never
+   * restart anything. */
+  private static readonly HEALTH_PROBE_TIMEOUT_MS = 30_000
 
   /**
    * Whether a failed probe justifies restarting the worker.
@@ -542,7 +558,13 @@ export class WorkersBridge {
     // Supervisor is handling recovery autonomously via _scheduleRecovery after
     // the degraded cooldown — no need to trigger restarts from here.
     if (this.supervisor.degraded) return false
+    // A request of ours is in flight: the worker is busy by construction, and a
+    // queued ping proves nothing about its health.
     if (this.pendingCount > 0) return false
+    // One slow ping is not a dead worker. Require a sustained outage — three
+    // consecutive misses, each up to HEALTH_PROBE_TIMEOUT_MS long — before
+    // killing a worker that may simply be finishing a large response.
+    if (this._consecutiveProbeFailures < WorkersBridge.HEALTH_PROBE_FAILURE_THRESHOLD) return false
     return true
   }
 
@@ -554,9 +576,15 @@ export class WorkersBridge {
     this._stopHealthProbes()
     this._healthProbeTimer = setInterval(async () => {
       const healthy = await this.probeHealth()
-      if (healthy) return
+      if (healthy) {
+        this._consecutiveProbeFailures = 0
+        return
+      }
+      this._consecutiveProbeFailures++
       if (!this.shouldRestartAfterFailedProbe()) return
-      console.warn(`[MCP] Health probe failed — worker unresponsive, initiating restart`)
+      console.warn(
+        `[MCP] Health probe failed ${this._consecutiveProbeFailures}x in a row — worker unresponsive, initiating restart`,
+      )
       this.setLLMStatus("UNAVAILABLE")
       this.restartWorker().catch((err) => {
         console.error(`[MCP] Worker restart from health probe failed:`, err)

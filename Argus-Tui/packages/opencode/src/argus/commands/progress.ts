@@ -35,7 +35,13 @@ export function cliProgress(event: ProgressEvent | string): void {
       break
     case "scan_complete":
       process.stderr.write(`
-✓ Assessment complete — ${event.totalFindings} total finding(s)\n`)
+✓ Assessment complete — ${event.totalFindings} total finding(s)` +
+        // The two numbers diverge when a crawl's raw observations are rolled up
+        // into deduplicated findings. Printing only the observation count made
+        // a 92-finding run look like a 27,188-finding run.
+        (event.observations !== undefined && event.observations !== event.totalFindings
+          ? ` from ${event.observations} observation(s)\n`
+          : "\n"))
       break
     default:
       break

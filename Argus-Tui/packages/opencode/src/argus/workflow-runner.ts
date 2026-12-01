@@ -1777,6 +1777,11 @@ export class WorkflowRunner {
           }
         }
 
+        // How many of this phase's observations were findings the run had not
+        // already seen. The phase line reports both: "27,132 finding(s)" was a
+        // raw observation count standing in for a store that held 92 unique
+        // findings, which reads as 300x more work than was actually retained.
+        let newFindingCount = 0
         for (const finding of phaseFindings) {
           // recon crawls a page and api_discovery crawls it again, so the same
           // finding arrives once per phase with its own id and the report (and
@@ -1796,7 +1801,7 @@ export class WorkflowRunner {
           // One entry per distinct finding, with the promoted confidence — the
           // same identity the resume path uses, so a resumed phase cannot report
           // what was already collected a second time.
-          mergeFinding(allFindings, { ...finding, confidence: promoted })
+          if (mergeFinding(allFindings, { ...finding, confidence: promoted })) newFindingCount++
         }
 
         const phaseStatus = result.status === "failed" ? "FAILED" : result.status === "partial" ? "PARTIAL" : result.status === "skipped" ? "SKIPPED" : "COMPLETED"
@@ -1845,6 +1850,12 @@ export class WorkflowRunner {
 
         const findingCount = phaseFindings.length
         const errorCount = result.errors.length
+        // Raw observations and retained findings are different numbers; say so
+        // instead of letting one masquerade as the other.
+        const findingLabel =
+          newFindingCount === findingCount
+            ? `${findingCount} finding(s)`
+            : `${newFindingCount} new finding(s) from ${findingCount} observation(s)`
         for (const e of result.errors.slice(0, 5)) {
           if (phaseStatus === "SKIPPED") pushDiag(diagSkipped, `${phaseName}: ${e}`)
           else pushDiag(diagErrors, `${phaseName}: ${e}`)
@@ -1856,14 +1867,14 @@ export class WorkflowRunner {
           emit(`○ Phase ${phaseName} skipped — ${result.errors.join("; ") || "no work to do"}`)
         } else if (phaseStatus === "FAILED") {
           emit({ type: "phase_error", phaseId: phase.phaseId, name: phaseName, error: result.errors.join("; ") })
-          emit(`⚠ Phase ${phaseName}: ${findingCount} finding(s), ${errorCount} error(s)`)
+          emit(`⚠ Phase ${phaseName}: ${findingLabel}, ${errorCount} error(s)`)
         } else if (phaseStatus === "PARTIAL") {
           emit({ type: "phase_complete", phaseId: phase.phaseId, name: phaseName, findings: findingCount, status: phaseStatus })
           emit({ type: "phase_error", phaseId: phase.phaseId, name: phaseName, error: result.errors.join("; ") })
-          emit(`⚠ Phase ${phaseName}: ${findingCount} finding(s), ${errorCount} error(s)`)
+          emit(`⚠ Phase ${phaseName}: ${findingLabel}, ${errorCount} error(s)`)
         } else {
           emit({ type: "phase_complete", phaseId: phase.phaseId, name: phaseName, findings: findingCount, status: phaseStatus })
-          emit(`✓ Phase ${phaseName}: ${findingCount} finding(s)`)
+          emit(`✓ Phase ${phaseName}: ${findingLabel}`)
         }
 
         for (const cap of phase.requiredCapabilities) {
@@ -2202,7 +2213,18 @@ export class WorkflowRunner {
         executionError = persistError
       }
       if (!executionError && !stopped) {
-        emit({ type: "scan_complete", totalFindings: allFindings.length })
+        // Report what was retained, not only what was observed: the store rolls
+        // inventory noise up (a 782-URL crawl is one row), so the in-memory list
+        // and the persisted findings are different numbers. The operator's
+        // number is the one the report and the database agree on.
+        let retained = allFindings.length
+        try {
+          retained = store.getFindings(engagementId).length
+        } catch {
+          // Store unavailable — fall back to the in-memory count rather than
+          // claiming a number the database cannot back.
+        }
+        emit({ type: "scan_complete", totalFindings: retained, observations: allFindings.length })
       }
       if (degradations.length > 0) {
         emit(

@@ -17,7 +17,9 @@ export type ProgressEvent =
   | { type: "tool_complete"; phaseId: string; tool: string; findings: number }
   | { type: "finding"; phaseId: string; severity: string; title: string }
   | { type: "analysis_progress"; current: number; total: number }
-  | { type: "scan_complete"; totalFindings: number }
+  // `observations` is the in-memory count before the store's rollup. Reporting
+  // only one number let a run announce 27,188 findings over a store of 92.
+  | { type: "scan_complete"; totalFindings: number; observations?: number }
   | { type: "error_hint"; tool: string; summary: string; detail: string; remediation?: string; hintCommand?: string; docsUrl?: string; errorId?: string }
   // Verification progress events — wired through the pipeline for TUI display
   | { type: "verification_start"; phaseId: string; total: number }

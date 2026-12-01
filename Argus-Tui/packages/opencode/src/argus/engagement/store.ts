@@ -36,7 +36,7 @@ function _loadDrizzle(): DrizzleFunction {
   }
   return _drizzle
 }
-import { eq, and, isNull, desc, asc, sql, SQL, type AnyColumn, type SQLWrapper, inArray } from "drizzle-orm"
+import { eq, desc, asc, sql, SQL, type AnyColumn, type SQLWrapper, inArray } from "drizzle-orm"
 import { join, dirname } from "path"
 import { homedir } from "os"
 import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync, rmSync } from "fs"
@@ -1404,30 +1404,42 @@ export class EngagementStore implements IEngagementStore {
         }
       }
 
+      // Identity index, built once per save. This replaces a SELECT per record:
+      // the recon phase of ENG-mx4emgog-27 fed 27,132 observations through the
+      // per-record query in 15s, and 25s on the next save once the table had
+      // rows to scan — a cost every phase boundary paid again. Same semantics,
+      // one pass over the stored rows.
+      const byIdentity = new Map<string, { id: string; severity: number }>()
+      const identityKey = (title: string, tool: string, url: string | null | undefined): string =>
+        `${title}\u0000${tool}\u0000${url === undefined || url === null ? "\u0000null" : url}`
+      for (const stored of storedRows) {
+        byIdentity.set(identityKey(stored.title, stored.tool ?? "", stored.url), {
+          id: stored.id,
+          severity: stored.severity,
+        })
+      }
+
+      // Collapse the batch by identity before touching the database. A crawl
+      // hands the same endpoint in thousands of times; writing each one as an
+      // upsert was 9.5s of the 10s this save took for 27,132 observations that
+      // resolved to 18 rows. Last write wins per identity, which is exactly what
+      // the per-record upsert did.
+      const batch = new Map<string, (typeof records)[number]>()
       for (const record of records) {
+        batch.set(identityKey(record.title, record.tool ?? "", record.url), record)
+      }
+
+      for (const record of batch.values()) {
         // The same thing found twice is one finding. recon crawls a page and
         // api_discovery crawls it again, and each phase hands its finding in
         // with a fresh id, so the report used to list "Endpoint: /x.jsp" twice.
         // Identity is what was found where by which tool, not the id.
-        const urlMatch =
-          record.url === undefined || record.url === null
-            ? isNull(findingsTable.url)
-            : eq(findingsTable.url, record.url)
-        const existing = tx
-          .select({ id: findingsTable.id })
-          .from(findingsTable)
-          .where(
-            and(
-              eq(findingsTable.engagement_id, engagementId),
-              eq(findingsTable.title, record.title),
-              eq(findingsTable.tool, record.tool ?? ""),
-              urlMatch,
-            ),
-          )
-          .all()
+        const existing = byIdentity.get(
+          identityKey(record.title, record.tool ?? "", record.url),
+        )
         // Same problem already stored under a different title or tool?
         let merged: { id: string; severity: number } | undefined
-        if (existing.length === 0) {
+        if (!existing) {
           const problem = duplicateRootCauseProblem(record)
           if (problem) {
             const host = hostFromFinding(record)
@@ -1436,8 +1448,8 @@ export class EngagementStore implements IEngagementStore {
               (host ? storedByProblem.get(`${problem}::*`) : undefined)
           }
         }
-        const target = existing.length > 0
-          ? { ...record, id: existing[0]!.id }
+        const target = existing
+          ? { ...record, id: existing.id }
           : merged
             ? { ...record, id: merged.id, severity: Math.max(record.severity, merged.severity) }
             : record
@@ -1447,6 +1459,12 @@ export class EngagementStore implements IEngagementStore {
           target: findingsTable.id,
           set: updateFields,
         }).run()
+        // Register what this record now owns so a duplicate later in the same
+        // batch resolves to the same row instead of inserting a second one.
+        byIdentity.set(identityKey(row.title, row.tool ?? "", row.url), {
+          id: row.id,
+          severity: row.severity,
+        })
       }
     })
   }
