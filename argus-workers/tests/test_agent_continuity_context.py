@@ -242,3 +242,53 @@ def test_recent_events_section_is_bounded(journal, memory_store):
     packet = ContextReconstructor(recent_event_limit=3).render(result)
 
     assert packet.count("\n| - seq ") <= 3
+
+
+def test_unknown_execution_outcome_is_never_rendered_as_success(journal, memory_store):
+    """A tool that finished without a recorded result has an unknown outcome.
+
+    Rendering used to be `success=bool(action.get("success", True))`, so a
+    completion event that carried no outcome printed "success=True" — a resumed
+    agent read an unfinished execution as a clean success, the one reading a
+    recovery must never produce.
+    """
+    journal.append(ENGAGEMENT, AGENT_STARTED, payload={"objective": "assess the API"})
+    journal.append(ENGAGEMENT, TOOL_STARTED, action_id="a-1", tool="nuclei")
+    journal.append(ENGAGEMENT, TOOL_COMPLETED, action_id="a-1", tool="nuclei", payload={"summary": "no result"})
+
+    packet = ContextReconstructor().render(reconstruct(journal, memory_store))
+
+    assert "outcome=unknown" in packet
+    assert "success=True" not in packet
+    assert "outcome=success" not in packet
+
+
+def test_recorded_outcomes_are_rendered_exactly(journal, memory_store):
+    journal.append(ENGAGEMENT, AGENT_STARTED, payload={"objective": "assess the API"})
+    journal.append(ENGAGEMENT, TOOL_STARTED, action_id="a-1", tool="nuclei")
+    journal.append(ENGAGEMENT, TOOL_COMPLETED, action_id="a-1", tool="nuclei", payload={"success": True})
+    journal.append(ENGAGEMENT, TOOL_STARTED, action_id="a-2", tool="sqlmap")
+    journal.append(ENGAGEMENT, TOOL_COMPLETED, action_id="a-2", tool="sqlmap", payload={"success": False})
+
+    packet = ContextReconstructor().render(reconstruct(journal, memory_store))
+
+    assert "outcome=success" in packet
+    assert "outcome=failure" in packet
+
+
+def test_omission_notice_cannot_push_the_packet_over_budget(journal, memory_store):
+    """The notice itself is part of the budget.
+
+    When sections are dropped, appending the omission notice afterwards could
+    exceed the limit by the notice's length, and the final fallback then cut the
+    mandatory rules block to fit — hiding recovery instructions to make room
+    for a sentence about what was hidden.
+    """
+    seed(journal, failures=40)
+    result = reconstruct(journal, memory_store)
+    limit = 1300
+
+    packet = ContextReconstructor(max_chars=limit).render(result)
+
+    assert len(packet) <= limit
+    assert packet.rstrip().endswith(RULES.strip())

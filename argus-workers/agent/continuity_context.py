@@ -167,7 +167,7 @@ class ContextReconstructor:
                         f"- {_clip(action.get('tool'))} "
                         f"(action_id={action.get('action_id') or 'unknown'}, "
                         f"sequence {action.get('sequence')}, "
-                        f"success={bool(action.get('success', True))})"
+                        f"outcome={_outcome_label(action)})"
                         for action in memory.completed_actions[-25:]
                     ],
                 )
@@ -204,8 +204,12 @@ class ContextReconstructor:
         used = len(mandatory)
         omitted = 0
         for section in sections:
-            # `used` already counts the rules block, so this is the whole packet.
-            if used + len(section) + 1 <= self.max_chars:
+            # `used` already counts the rules block. Reserve room for the
+            # omission notice when this section would be dropped, otherwise the
+            # notice itself can push the packet past the budget and the final
+            # assembly would cut the mandatory rules block to fit.
+            reserve = len(omission_notice(omitted + 1)) + 2 if omitted == 0 else 0
+            if used + len(section) + 1 + reserve <= self.max_chars:
                 body.append(section)
                 used += len(section) + 1
             else:
@@ -213,12 +217,14 @@ class ContextReconstructor:
 
         parts = [header, *mandatory_sections, *body]
         if omitted:
-            parts.append(f"[{omitted} further section(s) omitted to stay within budget]")
+            parts.append(omission_notice(omitted))
         parts.append(RULES)
         packet = "\n\n".join(parts)
 
         if len(packet) > self.max_chars:
-            packet = packet[: self.max_chars - 14] + "\n[truncated]"
+            # Unreachable by construction; if it ever happens, the packet hides
+            # mandatory state and must fail loudly instead of being truncated.
+            raise ContextBudgetExceeded(len(packet), self.max_chars)
         return packet
 
     # -- sections --
@@ -258,6 +264,24 @@ class ContextReconstructor:
             for event in events
         ]
         return _section("RECENT EVENTS", lines, untrusted=True)
+
+
+def omission_notice(omitted: int) -> str:
+    return f"[{omitted} further section(s) omitted to stay within budget]"
+
+
+def _outcome_label(action: dict) -> str:
+    """Render an execution outcome without inventing one.
+
+    The memory records `success: null` when a tool finished without a result (a
+    crash, a killed worker, a driver that never reported) and flags it with
+    `success_recorded: False`. Rendering that as `success=True` told a resumed
+    agent an unfinished execution had succeeded, which is the one reading a
+    recovery must never produce.
+    """
+    if not action.get("success_recorded", True) or action.get("success") is None:
+        return "unknown"
+    return "success" if action.get("success") else "failure"
 
 
 def _section(title: str, lines: list[str], *, untrusted: bool = False) -> str:
