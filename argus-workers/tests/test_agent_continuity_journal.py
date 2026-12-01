@@ -17,10 +17,7 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import threading
-from contextlib import contextmanager
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -29,9 +26,11 @@ from agent.continuity_repository import (
     AGENT_PAUSED,
     AGENT_RESUMED,
     AGENT_STARTED,
+    BUDGET_RECORDED,
     CONTEXT_COMPACTED,
     CONTEXT_SUBMITTED,
     EVENT_TYPES,
+    HYPOTHESIS_RECORDED,
     LLM_DECISION,
     OBSERVATION_RECORDED,
     TOOL_COMPLETED,
@@ -204,6 +203,8 @@ def test_all_declared_event_types_are_recordable(journal):
         CONTEXT_COMPACTED: {"summary": "recon done", "covered_through_sequence": 1},
         AGENT_PAUSED: {"reason": "worker lost"},
         AGENT_RESUMED: {"restored_from_sequence": 1},
+        HYPOTHESIS_RECORDED: {"hypothesis": "BOLA on /api/accounts/{id}"},
+        BUDGET_RECORDED: {"spent_usd": 0.4, "remaining_usd": 9.6},
     }
     for event_type in EVENT_TYPES:
         journal.append(
@@ -360,184 +361,32 @@ def test_compaction_never_deletes_history(journal):
 #
 # These tests run against a real PostgreSQL server: the sequence allocation,
 # the advisory lock and the JSONB column are exactly what a mock cannot prove.
-# The connection string is resolved from ARGUS_TEST_DATABASE_URL, then
-# DATABASE_URL (environment, then the repo's .env), preferring an isolated
-# database; if no server is reachable, an ephemeral pgserver cluster is started
-# and migrated. Skipping is the last resort and says why.
+# `pg_dsn` (tests/conftest.py) resolves a migrated database, prefers an isolated
+# one, reads back the connected database name and refuses anything outside the
+# explicit test allowlist. If no server is reachable it starts an ephemeral
+# pgserver cluster instead; skipping is the last resort and says why.
 
-TEST_ENGAGEMENT_PREFIX = "ENG-continuity-test-"
-EMPTY_SCHEMA = "argus_continuity_empty"
+from tests.continuity_support import (  # noqa: E402 - shared test helpers
+    CONTINUITY_EMPTY_SCHEMA,
+    TEST_ENGAGEMENT_PREFIX,
+    active_dsn,
+    cleanup_continuity_engagements,
+    with_options,
+)
 
 
 def _new_engagement() -> str:
     return f"{TEST_ENGAGEMENT_PREFIX}{uuid4().hex}"
 
 
-def _dotenv_value(name: str) -> str:
-    """Read one key from the repo's .env without importing the whole file."""
-    candidates = [Path(WORKERS_DIR).parent / ".env", Path(WORKERS_DIR) / ".env"]
-    for path in candidates:
-        if not path.is_file():
-            continue
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            if key.strip() == name:
-                return value.strip().strip('"').strip("'")
-    return ""
-
-
-def _dsn_candidates() -> list[str]:
-    """Explicit test DSN first, then the app's own, isolated copies preferred.
-
-    The app's DATABASE_URL may point at a database that holds real engagement
-    rows; the dedicated audit database is tried before that one so test rows
-    never land beside production data.
-    """
-    found: list[str] = []
-    for dsn in (
-        os.getenv("ARGUS_TEST_DATABASE_URL"),
-        os.getenv("DATABASE_URL"),
-        _dotenv_value("DATABASE_URL"),
-    ):
-        if not dsn or dsn in found:
-            continue
-        if "argus_audit" not in dsn and "_test" not in dsn:
-            isolated = _with_database(dsn, "argus_audit")
-            if isolated not in found:
-                found.append(isolated)
-        if dsn not in found:
-            found.append(dsn)
-    return found
-
-
-def _with_database(dsn: str, database: str) -> str:
-    """Return the same connection string pointed at another database."""
-    if "://" in dsn:
-        head, _, tail = dsn.partition("://")
-        authority, slash, rest = tail.partition("/")
-        rest = rest.split("?", 1)[1] if "?" in rest else ""
-        rebuilt = f"{head}://{authority}/{database}"
-        return f"{rebuilt}?{rest}" if rest else rebuilt
-    return dsn
-
-
-def _with_options(dsn: str, options: str) -> str:
-    """Append a libpq `options` parameter to a connection string."""
-    separator = "&" if "?" in dsn else "?"
-    return f"{dsn}{separator}options={options}"
-
-
-def _has_journal_table(dsn: str) -> bool:
-    import psycopg2
-
-    try:
-        with psycopg2.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cursor:
-            cursor.execute("SELECT to_regclass('public.agent_continuity_events')")
-            return cursor.fetchone()[0] is not None
-    except Exception:
-        return False
-
-
-def _resolve_dsn() -> str:
-    for dsn in _dsn_candidates():
-        if _has_journal_table(dsn):
-            return dsn
-    # Nothing reachable and migrated: start a throwaway server and migrate it,
-    # so the real backend is still exercised instead of skipped.
-    try:
-        import pgserver
-    except ImportError as exc:  # pragma: no cover - environment dependent
-        pytest.skip(
-            f"no reachable PostgreSQL with the continuity journal ({exc}); "
-            "set ARGUS_TEST_DATABASE_URL or pip install pgserver"
-        )
-    from database.migrations.runner import run_migrations
-
-    pgdata = os.path.join(tempfile.mkdtemp(prefix="argus-continuity-pg-"), "pgdata")
-    server = pgserver.get_server(pgdata)
-    dsn = server.get_uri()
-    run_migrations(dsn)
-    return dsn
-
-
-def _reset_connection_pool() -> None:
-    """Drop the process-wide pool so a new DATABASE_URL takes effect."""
-    import database.connection as connection
-
-    previous = connection._db
-    connection._db = None
-    connection.ConnectionManager._instance = None
-    if previous is not None:
-        try:
-            previous.close()
-        except Exception:  # pragma: no cover - best-effort teardown
-            pass
-
-
-@contextmanager
-def _active_dsn(dsn: str):
-    previous_url = os.environ.get("DATABASE_URL")
-    previous_local = os.environ.pop("ARGUS_LOCAL_MODE", None)
-    os.environ["DATABASE_URL"] = dsn
-    _reset_connection_pool()
-    try:
-        yield
-    finally:
-        _reset_connection_pool()
-        if previous_url is None:
-            os.environ.pop("DATABASE_URL", None)
-        else:
-            os.environ["DATABASE_URL"] = previous_url
-        if previous_local is not None:
-            os.environ["ARGUS_LOCAL_MODE"] = previous_local
-
-
-def _cleanup_engagement(dsn: str) -> None:
-    import psycopg2
-
-    try:
-        with psycopg2.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cursor:
-            cursor.execute(
-                "DELETE FROM agent_continuity_events WHERE engagement_id LIKE %s",
-                (f"{TEST_ENGAGEMENT_PREFIX}%",),
-            )
-            conn.commit()
-    except Exception:  # pragma: no cover - cleanup must not fail a test
-        pass
-
-
-@pytest.fixture(scope="module")
-def pg_dsn():
-    dsn = _resolve_dsn()
-
-    import psycopg2
-
-    # An empty schema gives the "table is missing" case a real database to be
-    # missing it in, without needing CREATEDB or touching another database.
-    with psycopg2.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cursor:
-        cursor.execute(f"DROP SCHEMA IF EXISTS {EMPTY_SCHEMA} CASCADE")
-        cursor.execute(f"CREATE SCHEMA {EMPTY_SCHEMA}")
-        conn.commit()
-
-    yield dsn
-
-    _cleanup_engagement(dsn)
-    with psycopg2.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cursor:
-        cursor.execute(f"DROP SCHEMA IF EXISTS {EMPTY_SCHEMA} CASCADE")
-        conn.commit()
-
-
 @pytest.fixture()
 def pg_journal(pg_dsn):
-    with _active_dsn(pg_dsn):
+    with active_dsn(pg_dsn):
         journal = PostgresContinuityJournal()
         try:
             yield journal
         finally:
-            _cleanup_engagement(pg_dsn)
+            cleanup_continuity_engagements(pg_dsn)
 
 
 def test_postgres_append_assigns_a_monotonic_sequence(pg_journal):
@@ -562,7 +411,7 @@ def test_postgres_concurrent_appends_never_share_a_sequence(pg_dsn):
     engagement_id = _new_engagement()
     errors: list[BaseException] = []
 
-    with _active_dsn(pg_dsn):
+    with active_dsn(pg_dsn):
         def worker(index: int):
             journal = PostgresContinuityJournal()
             try:
@@ -680,9 +529,9 @@ def test_postgres_compaction_never_deletes_history(pg_journal):
 def test_postgres_missing_table_fails_clearly(pg_dsn):
     # A real database in which the table genuinely does not exist: the
     # connection's search_path points at an empty schema.
-    empty_dsn = _with_options(pg_dsn, f"-csearch_path%3D{EMPTY_SCHEMA}")
+    empty_dsn = with_options(pg_dsn, f"-csearch_path%3D{CONTINUITY_EMPTY_SCHEMA}")
 
-    with _active_dsn(empty_dsn):
+    with active_dsn(empty_dsn):
         journal = PostgresContinuityJournal()
         with pytest.raises(ContinuityUnavailable) as append_error:
             journal.append(_new_engagement(), TOOL_STARTED, tool="nuclei")
@@ -700,7 +549,7 @@ def test_postgres_missing_table_fails_clearly(pg_dsn):
 def test_postgres_unreachable_server_fails_clearly():
     unreachable = "postgresql://argus:argus@127.0.0.1:1/argus?connect_timeout=2"
 
-    with _active_dsn(unreachable):
+    with active_dsn(unreachable):
         journal = PostgresContinuityJournal()
         with pytest.raises(ContinuityUnavailable, match="continuity journal"):
             journal.append(_new_engagement(), TOOL_STARTED, tool="nuclei")

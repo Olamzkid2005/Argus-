@@ -272,3 +272,34 @@ def sample_authorized_scope():
 def mock_db_connection_string():
     """Mock database connection string"""
     return "postgresql://test:test@localhost:5432/test_db"
+
+
+# --- Real PostgreSQL fixtures for durability tests --------------------------
+
+from tests.continuity_support import (  # noqa: E402 - package import
+    CONTINUITY_EMPTY_SCHEMA,
+    assert_isolated,
+    cleanup_continuity_engagements,
+    resolve_test_dsn,
+)
+
+
+@pytest.fixture(scope="session")
+def pg_dsn():
+    """An isolated, migrated PostgreSQL database for durability-focused tests."""
+    dsn, started_here = resolve_test_dsn()
+    assert_isolated(dsn, started_here=started_here)
+
+    import psycopg2
+
+    with psycopg2.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cursor:
+        cursor.execute(f"DROP SCHEMA IF EXISTS {CONTINUITY_EMPTY_SCHEMA} CASCADE")
+        cursor.execute(f"CREATE SCHEMA {CONTINUITY_EMPTY_SCHEMA}")
+        conn.commit()
+
+    yield dsn
+
+    cleanup_continuity_engagements(dsn)
+    with psycopg2.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cursor:
+        cursor.execute(f"DROP SCHEMA IF EXISTS {CONTINUITY_EMPTY_SCHEMA} CASCADE")
+        conn.commit()

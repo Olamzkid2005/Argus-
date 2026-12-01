@@ -68,6 +68,8 @@ OBSERVATION_RECORDED = "observation_recorded"
 AGENT_PAUSED = "agent_paused"
 CONTEXT_COMPACTED = "context_compacted"
 AGENT_RESUMED = "agent_resumed"
+HYPOTHESIS_RECORDED = "hypothesis_recorded"
+BUDGET_RECORDED = "budget_recorded"
 
 EVENT_TYPES: tuple[str, ...] = (
     AGENT_STARTED,
@@ -79,6 +81,8 @@ EVENT_TYPES: tuple[str, ...] = (
     AGENT_PAUSED,
     CONTEXT_COMPACTED,
     AGENT_RESUMED,
+    HYPOTHESIS_RECORDED,
+    BUDGET_RECORDED,
 )
 
 #: Event types that must name the tool they concern.
@@ -90,6 +94,7 @@ _REQUIRED_PAYLOAD_KEYS: dict[str, tuple[str, ...]] = {
     OBSERVATION_RECORDED: ("kind", "value"),
     AGENT_PAUSED: ("reason",),
     CONTEXT_COMPACTED: ("covered_through_sequence", "summary"),
+    HYPOTHESIS_RECORDED: ("hypothesis",),
 }
 
 #: Longest text field kept verbatim. Tool output can be megabytes; a journal
@@ -160,6 +165,9 @@ class ContinuityEvent:
     action_id: str = ""
     tool: str = ""
     payload: dict = field(default_factory=dict)
+    # Retry key the caller supplied, if any. Two appends with the same key in
+    # one engagement are one logical event (see migration 043).
+    idempotency_key: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -172,6 +180,7 @@ class ContinuityEvent:
             "action_id": self.action_id,
             "tool": self.tool,
             "payload": self.payload,
+            "idempotency_key": self.idempotency_key,
         }
 
 
@@ -223,11 +232,16 @@ class ContinuityJournal:
         tool: str = "",
         payload: dict | None = None,
         secrets: list[str] | tuple[str, ...] | None = None,
+        idempotency_key: str = "",
     ) -> ContinuityEvent:
         """Record one event and return it with its assigned sequence.
 
         The sequence is assigned by the backend inside a transaction, so
         concurrent appends to one engagement never share a position.
+
+        `idempotency_key` makes the append retry-safe: a commit whose response
+        was lost can be retried with the same key and returns the row that
+        already exists instead of journaling the same event twice.
         """
         clean_payload = sanitize_payload(payload, secrets)
         _validate(engagement_id, event_type, tool, clean_payload)
@@ -240,6 +254,7 @@ class ContinuityJournal:
             action_id=action_id or "",
             tool=tool or "",
             payload=clean_payload,
+            idempotency_key=idempotency_key or "",
         )
         return self._insert(event)
 
@@ -287,7 +302,8 @@ def _unavailable(operation: str, exc: BaseException) -> ContinuityUnavailable:
     if pgcode in ("42P01", "3F000", "42703"):
         return ContinuityUnavailable(
             "the agent continuity journal table is missing or out of date; "
-            "apply database/migrations/042_agent_continuity_journal.sql "
+            "apply database/migrations/042_agent_continuity_journal.sql and "
+            "045_agent_continuity_memory.sql "
             f"({operation} failed: {exc})"
         )
     return ContinuityUnavailable(
@@ -316,12 +332,13 @@ class PostgresContinuityJournal(ContinuityJournal):
                     """
                     INSERT INTO agent_continuity_events
                         (engagement_id, sequence, event_type, phase, session_id,
-                         action_id, tool, payload)
+                         action_id, tool, payload, idempotency_key)
                     SELECT %s,
                            COALESCE(MAX(sequence), 0) + 1,
-                           %s, %s, %s, %s, %s, %s::jsonb
+                           %s, %s, %s, %s, %s, %s::jsonb, NULLIF(%s, '')
                     FROM agent_continuity_events
                     WHERE engagement_id = %s
+                    ON CONFLICT DO NOTHING
                     RETURNING sequence, recorded_at
                     """,
                     (
@@ -332,10 +349,26 @@ class PostgresContinuityJournal(ContinuityJournal):
                         event.action_id,
                         event.tool,
                         json.dumps(event.payload),
+                        event.idempotency_key,
                         event.engagement_id,
                     ),
                 )
                 row = cursor.fetchone()
+                if not row and event.idempotency_key:
+                    # A retry of an append that already committed: return that
+                    # row rather than journaling a second copy of the event.
+                    cursor.execute(
+                        """
+                        SELECT engagement_id, sequence, event_type, phase,
+                               session_id, action_id, tool, payload, recorded_at
+                        FROM agent_continuity_events
+                        WHERE engagement_id = %s AND idempotency_key = %s
+                        """,
+                        (event.engagement_id, event.idempotency_key),
+                    )
+                    existing = cursor.fetchone()
+                    if existing:
+                        return self._from_row(existing)
         except ContinuityUnavailable:
             raise
         except Exception as exc:
@@ -356,6 +389,7 @@ class PostgresContinuityJournal(ContinuityJournal):
             action_id=event.action_id,
             tool=event.tool,
             payload=event.payload,
+            idempotency_key=event.idempotency_key,
         )
 
     def events(
@@ -452,6 +486,39 @@ _SQLITE_SCHEMA = f"""
         ON {_TABLE}(engagement_id, event_type, sequence);
 """
 
+#: Columns added after the journal table first shipped. `CREATE TABLE IF NOT
+#: EXISTS` cannot add a column to a local database created before it existed, so
+#: every new column needs an explicit ALTER here or old local databases keep the
+#: old shape (and any index naming the new column fails to build).
+_SQLITE_ADDED_COLUMNS: dict[str, str] = {
+    "idempotency_key": "TEXT",
+}
+
+#: Built after the column upgrades above, so it can name the new column.
+_SQLITE_POST_UPGRADE_SCHEMA = f"""
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_{_TABLE}_idempotency
+        ON {_TABLE}(engagement_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+"""
+
+
+def _ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
+    """Create the journal table in a local database and add new columns.
+
+    Local databases are built by whichever component touches them first (the
+    migration files are PostgreSQL-only), so an older local database has to be
+    upgraded in place instead of recreated.
+    """
+    conn.executescript(_SQLITE_SCHEMA)
+    existing = {
+        row[1] for row in conn.execute(f"PRAGMA table_info({_TABLE})").fetchall()
+    }
+    for column, column_type in _SQLITE_ADDED_COLUMNS.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {_TABLE} ADD COLUMN {column} {column_type}")
+    conn.executescript(_SQLITE_POST_UPGRADE_SCHEMA)
+
+
 
 class SQLiteContinuityJournal(ContinuityJournal):
     """Journal stored in the local SQLite database.
@@ -478,7 +545,7 @@ class SQLiteContinuityJournal(ContinuityJournal):
             ) from exc
         try:
             with self._lock:
-                self._conn.executescript(_SQLITE_SCHEMA)
+                _ensure_sqlite_schema(self._conn)
         except sqlite3.Error as exc:
             self._conn.close()
             raise ContinuityUnavailable(
@@ -499,10 +566,13 @@ class SQLiteContinuityJournal(ContinuityJournal):
                     (event.engagement_id,),
                 ).fetchone()
                 sequence = int(row[0])
-                self._conn.execute(
-                    f"INSERT INTO {_TABLE} (engagement_id, sequence, event_type,"
-                    " phase, session_id, action_id, tool, payload, recorded_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                # OR IGNORE only ever fires on the idempotency index here: the
+                # sequence was just computed under the write lock.
+                inserted = self._conn.execute(
+                    f"INSERT OR IGNORE INTO {_TABLE} (engagement_id, sequence,"
+                    " event_type, phase, session_id, action_id, tool, payload,"
+                    " recorded_at, idempotency_key)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         event.engagement_id,
                         sequence,
@@ -513,8 +583,21 @@ class SQLiteContinuityJournal(ContinuityJournal):
                         event.tool,
                         json.dumps(event.payload),
                         recorded_at,
+                        event.idempotency_key or None,
                     ),
                 )
+                if inserted.rowcount == 0 and event.idempotency_key:
+                    # Retry of an append that already committed: return that row.
+                    existing = self._conn.execute(
+                        f"SELECT engagement_id, sequence, event_type, phase,"
+                        f" session_id, action_id, tool, payload, recorded_at"
+                        f" FROM {_TABLE} WHERE engagement_id = ?"
+                        " AND idempotency_key = ?",
+                        (event.engagement_id, event.idempotency_key),
+                    ).fetchone()
+                    self._conn.execute("COMMIT")
+                    if existing:
+                        return self._from_row(existing)
                 self._conn.execute("COMMIT")
             except sqlite3.Error as exc:
                 try:
@@ -535,6 +618,7 @@ class SQLiteContinuityJournal(ContinuityJournal):
             action_id=event.action_id,
             tool=event.tool,
             payload=event.payload,
+            idempotency_key=event.idempotency_key,
         )
 
     def events(
