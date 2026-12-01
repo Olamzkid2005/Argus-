@@ -274,3 +274,54 @@ describe("ConfidenceEngine", () => {
     })
   })
 })
+
+describe("closed findings are not promoted", () => {
+  test("a REJECTED finding keeps its confidence even with reproduction proof", () => {
+    const engine = new ConfidenceEngine()
+    const finding = makeFinding({
+      status: "REJECTED",
+      confidence: Confidence.HIGH,
+      severity: Severity.HIGH,
+      verificationResult: {
+        passed: true,
+        proofStatus: ProofStatus.REPRODUCED,
+        confidence: 0.95,
+        summary: "reproduced",
+        verifier: "xss-browser",
+        verifiedAt: new Date().toISOString(),
+        controls: [{ kind: "baseline-request", description: "no payload" }],
+      } as VerificationResult,
+    })
+    expect(engine.promote(finding)).toBe(Confidence.HIGH)
+  })
+
+  test("a DISMISSED finding keeps its confidence even with reproduction proof", () => {
+    const engine = new ConfidenceEngine()
+    const finding = makeFinding({
+      status: "DISMISSED",
+      confidence: Confidence.MEDIUM,
+      severity: Severity.HIGH,
+      verificationResult: {
+        passed: true,
+        proofStatus: ProofStatus.REPRODUCED,
+        confidence: 0.95,
+        summary: "reproduced",
+        verifier: "xss-browser",
+        verifiedAt: new Date().toISOString(),
+        controls: [{ kind: "baseline-request", description: "no payload" }],
+      } as VerificationResult,
+    })
+    expect(engine.promote(finding)).toBe(Confidence.MEDIUM)
+  })
+
+  test("a closed finding without verification evidence is also not promoted", () => {
+    const engine = new ConfidenceEngine()
+    expect(engine.promote(makeFinding({ status: "REJECTED", confidence: Confidence.LOW }))).toBe(Confidence.LOW)
+    expect(engine.promote(makeFinding({ status: "DISMISSED", confidence: Confidence.LOW }))).toBe(Confidence.LOW)
+  })
+
+  test("an open finding is still promoted normally", () => {
+    const engine = new ConfidenceEngine()
+    expect(engine.promote(makeFinding({ status: "PENDING", confidence: Confidence.LOW, severity: Severity.MEDIUM }))).toBe(Confidence.MEDIUM)
+  })
+})

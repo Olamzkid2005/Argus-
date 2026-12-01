@@ -74,6 +74,10 @@ export function isClosedDisposition(finding: Pick<NormalizedFinding, "status">):
 
 export class ConfidenceEngine {
   promote(finding: NormalizedFinding): Confidence {
+    // A closed finding keeps the confidence it was closed with. Promoting it on
+    // historical proof would leave its disposition and its confidence
+    // contradicting each other, and the report reads both.
+    if (isClosedDisposition(finding)) return finding.confidence
     // Only promote one tier per call — prevents cascade from e.g.
     // INFORMATIONAL to VERIFIED in a single pass based on metadata alone.
     // The executor or workflow runner should call promote() again after

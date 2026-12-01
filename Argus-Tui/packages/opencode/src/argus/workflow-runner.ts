@@ -17,6 +17,7 @@ import { EngagementStore } from "./engagement/store"
 import type { IEngagementStore } from "./engagement/types"
 import { CredentialStore, type CredentialEntry } from "./engagement/credentials"
 import { ConfidenceEngine } from "./engagement/confidence"
+import { selectVerificationCandidates } from "./engagement/verification-candidates"
 import { goalConclusionForFinding, verificationAccounting } from "./engagement/goal-conclusion"
 import { mergeFinding } from "./engagement/finding-identity"
 import { FeatureFlags, Feature } from "./config/feature-flags"
@@ -529,13 +530,11 @@ export class WorkflowRunner {
       "secrets", "exposed_secrets", "exposed_credentials",
     ])
 
-    const toVerify = !creds
-      ? findings.filter(
-          (f) => f.subtype && noAuthSubtypes.has(f.subtype) && f.severity >= threshold && !f.verificationResult,
-        )
-      : findings.filter(
-          (f) => f.severity >= threshold && !f.verificationResult,
-        )
+    const toVerify = selectVerificationCandidates(findings, {
+      threshold,
+      requiresAuth: Boolean(creds),
+      noAuthSubtypes,
+    })
     if (toVerify.length === 0) return findings
 
     // Emit verification_start event for TUI display
@@ -919,13 +918,10 @@ export class WorkflowRunner {
       "open-redirect", "open_redirect",
     ])
 
-    const toVerify = findings.filter(
-      (f) =>
-        f.severity >= 3 &&  // HIGH+
-        f.subtype &&
-        mcpVerifiableTypes.has(f.subtype) &&
-        !f.verificationResult,  // Skip already-verified findings
-    )
+    const toVerify = selectVerificationCandidates(findings, {
+      threshold: 3,  // HIGH+
+      subtypes: mcpVerifiableTypes,
+    })
 
     if (toVerify.length === 0) return findings
 
