@@ -157,7 +157,19 @@ def _recon():
 # ── Workflow A: autonomous execution ────────────────────────────────────
 
 
-def test_workflow_a_autonomous_execution_records_decisions_and_findings(engagement):
+def test_workflow_a_autonomous_execution_records_decisions_and_findings(engagement, monkeypatch):
+    # This workflow exercises planning/execution, not scope. The agent below is
+    # built with an engagement id but no explicit scope, and its scope resolution
+    # does not pick up the fixture's persisted authorized_scope row, so it falls
+    # back to the environment policy and blocks the tool. State the policy the
+    # test needs instead of inheriting it from the developer's .env — otherwise
+    # this test passes or fails depending on whether ARGUS_ALLOW_UNSCOPED happens
+    # to be set, which is how it appeared as a "load flake".
+    #
+    # Follow-up (not fixed here): the agent should honour the engagement's own
+    # authorized_scope instead of requiring a permissive environment.
+    monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+
     from database.repositories.agent_decision_repository import (
         AgentDecisionRepository,
     )

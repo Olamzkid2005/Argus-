@@ -157,6 +157,12 @@ class TestReactAgentInternalPolicy:
         from agent.react_agent import ReActAgent
         from orchestrator_pkg.engagement import EngagementService
 
+        # The scope answer is stubbed below, so the ambient policy must not
+        # answer instead: with ARGUS_ALLOW_UNSCOPED set (it is set in .env),
+        # "no scope" became "allow everything" and these assertions inverted.
+        monkeypatch.delenv("ARGUS_ALLOW_UNSCOPED", raising=False)
+        monkeypatch.delenv("ARGUS_SCOPE_MODE", raising=False)
+        monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
         monkeypatch.setattr(
             EngagementService,
             "load_authorized_scope",
