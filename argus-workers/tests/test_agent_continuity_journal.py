@@ -37,6 +37,7 @@ from agent.continuity_repository import (
     HYPOTHESIS_RECORDED,
     LLM_DECISION,
     OBSERVATION_RECORDED,
+    ACTION_AMBIGUOUS,
     PLAN_RECORDED,
     PLAN_STEP_SKIPPED,
     REDACTED,
