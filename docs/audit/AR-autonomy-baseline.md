@@ -421,3 +421,81 @@ Two existing suites were updated to the new contract
 
 One commit across the graph-status module, control-plane store, planner,
 reporting and two test expectation updates. No migration.
+
+## Batch 7 — Stage Six workflows A–E (integration, real PostgreSQL)
+
+`tests/test_autonomy_workflows_integration.py` (module-gated on a reachable
+`DATABASE_URL`) exercises the five Stage Six workflows end to end. Only the LLM
+and network I/O are doubled; every database interaction is real, and each test
+creates and deletes its own engagement.
+
+| Workflow | What it proves |
+|---|---|
+| A — autonomous | A planned action executes, findings are produced, and the decision is persisted against the engagement (`agent_decisions`), not just held in memory. |
+| B — offline | With no LLM, the deterministic fallback scans the canonical target (never the `scan: …` task string, D3) and a report is still generated with `goal_status` present. |
+| C — verification | A discovered finding is verified through `run_verification`, promoted to `CONFIRMED`, persisted, and reloads with `proof_status`/`proof_evidence_refs` intact. |
+| D — goal conclusion | An unverified finding cannot conclude a goal; a verifier-proven finding concludes it, and a fresh `planner_overview` read reports `concluded` (not in-memory state). |
+| E — pause/restart/resume | Completed tools are checkpointed, the decision checkpoint survives process death and is reloaded, finished tools are not repeated after restart, and the execution clock is not reset. |
+
+### Defects found by Workflow E (and fixed)
+
+1. **`checkpoints` table never existed on PostgreSQL.** `CheckpointManager`
+   wrote per-phase and per-tool checkpoints and read them back for resume, but
+   no migration created the table. On PostgreSQL every `save_tool_checkpoint`
+   logged `relation "checkpoints" does not exist` and returned `""`, so
+   `get_completed_tools` was always empty and a restarted worker repeated all
+   work. Only SQLite had a schema.
+   Fixed by `database/migrations/044_checkpoints.sql`
+   (`id, engagement_id TEXT, phase TEXT, data JSONB, created_at`) with indexes
+   on `(engagement_id, created_at DESC)` and `(engagement_id, phase)`.
+2. **Decision checkpoints could not be deserialized.** Both loaders selected
+   no timestamp, so `DecisionCheckpoint.from_dict` raised
+   `missing 1 required positional argument: 'timestamp'` and
+   `get_by_action_id` silently returned `None` — the replay store was write-only.
+   Fixed in `runtime/decision_checkpoint.py`: both loaders select
+   `EXTRACT(EPOCH FROM created_at) AS timestamp`, and `from_dict` falls back to
+   `created_at`/now for rows that lack it.
+
+**Tests.** 5 passed against the audit database (A–E). Regression re-run of the
+touched suites: 296 DB-backed passed; 237 non-DB passed, 2 skipped.
+
+### Rollback
+
+`git revert <batch 7 commit>`; the new migration is additive and leaves
+existing tables untouched (drop `checkpoints` manually only if desired).
+
+## Independent verification (rule 5)
+
+The Batch-0 reproduction script was **stale**: it rebuilt the old dictionaries
+by hand instead of calling the fixed code, so it still printed D1/D2/D6/D8 as
+"present" after the fixes. Rewritten as `/tmp/final_verify.py`, which calls the
+real APIs (agent tool, worker subprocess, `Orchestrator`, control-plane store,
+graph dispatcher) and asserts the intended behaviour:
+
+```
+D1 PASS  agent emits a canonical status and persistence preserves it
+D2 PASS  worker subprocess verifies an injected finding (status present)
+D3 PASS  fallback scans the canonical target, not the task string
+D4 PASS  a 3h-old engagement with a fresh execution start does not time out
+D5 PASS  bootstrap leaves the goal open + records operational completion;
+         only a verifier-proven finding concludes it
+D6 PASS  orchestrator owns decision_repo; the swarm receives the same instance
+D7 PASS  scope-load failure and unknown tool both deny
+D8 PASS  verdict is persisted (failures=0), not only held in memory
+D9 PASS  outer fallback runs only on uncovered targets
+9/9 checks passed
+```
+
+### Known limitations (unchanged, stated plainly)
+
+- `tools/verification/reproduction_engine.py` strategies are placeholders that
+  return `supported: False`. The verifier therefore reports `PENDING` rather
+  than `CONFIRMED` for real targets; promotion in these tests uses a controlled
+  verdict with real verifier provenance. The proof gate itself is real.
+- `tests/test_stage4_real_boundary.py` (3) fails without an eslint toolchain;
+  reproduced at baseline. One MCP test is order-dependent under
+  `pytest-randomly`; reproduced at baseline.
+- Untracked `agent/continuity_repository.py`,
+  `database/migrations/042_agent_continuity_journal.sql` and
+  `tests/test_agent_continuity_journal.py` pre-date this work and are untouched
+  and uncommitted.

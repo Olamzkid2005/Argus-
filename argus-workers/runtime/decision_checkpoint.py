@@ -74,10 +74,20 @@ class DecisionCheckpoint:
 
     @classmethod
     def from_dict(cls, d: dict) -> "DecisionCheckpoint":
-        """Deserialize from a DB row dict."""
+        """Deserialize from a DB row dict.
+
+        The loaders select ``created_at`` as ``timestamp``; a row written before
+        that column existed (or any caller that omits it) must still deserialize
+        — the checkpoint's purpose is replay after a restart, and refusing to
+        load one is worse than falling back to now.
+        """
         data = dict(d)
-        # Remove DB-only columns not present in the dataclass
-        data.pop("created_at", None)
+        created_at = data.pop("created_at", None)
+        if data.get("timestamp") is None:
+            if hasattr(created_at, "timestamp"):
+                data["timestamp"] = float(created_at.timestamp())
+            else:
+                data["timestamp"] = time.time()
         if isinstance(data.get("arguments"), str):
             try:
                 data["arguments"] = json.loads(data["arguments"])
@@ -135,7 +145,8 @@ class DecisionCheckpointRepository:
                     SELECT id AS checkpoint_id, engagement_id, action_id,
                            observation_hash, reasoning_hash, selected_tool,
                            arguments, tool_cost_usd, state_version,
-                           execution_success, execution_error
+                           execution_success, execution_error,
+                           EXTRACT(EPOCH FROM created_at) AS timestamp
                     FROM agent_decision_log
                     WHERE action_id = %s
                     ORDER BY created_at DESC
@@ -157,6 +168,7 @@ class DecisionCheckpointRepository:
                         "state_version",
                         "execution_success",
                         "execution_error",
+                        "timestamp",
                     ]
                     return DecisionCheckpoint.from_dict(
                         dict(zip(cols, row, strict=False))
@@ -178,7 +190,8 @@ class DecisionCheckpointRepository:
                     SELECT id AS checkpoint_id, engagement_id, action_id,
                            observation_hash, reasoning_hash, selected_tool,
                            arguments, tool_cost_usd, state_version,
-                           execution_success, execution_error
+                           execution_success, execution_error,
+                           EXTRACT(EPOCH FROM created_at) AS timestamp
                     FROM agent_decision_log
                     WHERE engagement_id = %s
                     ORDER BY created_at DESC
@@ -198,6 +211,7 @@ class DecisionCheckpointRepository:
                     "state_version",
                     "execution_success",
                     "execution_error",
+                    "timestamp",
                 ]
                 return [
                     DecisionCheckpoint.from_dict(dict(zip(cols, row, strict=False)))
