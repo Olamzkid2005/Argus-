@@ -54,6 +54,14 @@ flask>=3.1.0
 #   - python-dotenv       (env loading — celery_app, mcp_server)
 #   - defusedxml, jinja2, structlog, beautifulsoup4, lxml, websockets
 #
+# Optional, not installed here: pgserver ships its own PostgreSQL binaries and
+# lets tests/test_agent_continuity_journal.py exercise the real journal backend
+# when no server is reachable. CI with a live PostgreSQL (or with
+# ARGUS_TEST_DATABASE_URL set) does not need it, and the test skips with a
+# reason when neither is available.
+#
+#   pip install pgserver
+#
 # Python 3.10 note: typing.NotRequired is imported via tool_core._compat
 # which falls back to typing_extensions if needed (automatically installed
 # as a dependency of playwright).
