@@ -302,6 +302,118 @@ describe("formatFindingsSummary", () => {
     })
   })
 
+  // ── Post-replan durability (crash window) ──
+  // A hard termination between replanning and the next phase boundary used to
+  // leave the previous checkpoint on disk: stale counters, no inserted phases.
+  function depsWithReplanInsert() {
+    const made = makeDeps()
+    const saved: any[] = []
+    made.deps.store.saveCheckpoint = mock((checkpoint: any) => {
+      saved.push(JSON.parse(JSON.stringify(checkpoint)))
+    })
+    made.deps.planner.plan = mock(() => ({
+      workflow: "test-workflow",
+      phases: [
+        {
+          phaseId: "phase-1", name: "recon", workflowName: "test-workflow", target: "https://example.com",
+          requiredCapabilities: [], config: {}, previousPhaseResults: [], toolExecution: "sequential", replanCycle: false,
+        },
+        {
+          phaseId: "phase-2", name: "verify", workflowName: "test-workflow", target: "https://example.com",
+          requiredCapabilities: [], config: {}, previousPhaseResults: [], toolExecution: "sequential", replanCycle: false,
+        },
+      ],
+      errorRecovery: {},
+      planCreatedAt: new Date().toISOString(),
+    }))
+    let cycles = 0
+    made.deps.planner.replan = mock((ctx: any) => {
+      if (cycles++ > 0) return null
+      ctx.replanCount = (ctx.replanCount ?? 0) + 1
+      return [{
+        phaseId: "replan-1-manual", name: "replan-manual", workflowName: "replan", target: "https://example.com",
+        requiredCapabilities: [], config: {}, previousPhaseResults: [], toolExecution: "sequential", replanCycle: true,
+      }]
+    })
+    return { ...made, saved }
+  }
+
+  test("writes the post-replan checkpoint before the inserted phase executes", async () => {
+    const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
+    const { deps, saved } = depsWithReplanInsert()
+
+    let checkpointAtInsertedPhase: any
+    deps.executor.execute = mock((phase: any) => {
+      if (phase.phaseId === "replan-1-manual") checkpointAtInsertedPhase = saved.at(-1)
+      return {
+        phaseId: phase.phaseId, status: "completed", findings: [], artifacts: [], errors: [], durationMs: 1,
+      }
+    })
+
+    process.env.ARGUS_MAX_REPLANS = "1"
+    process.env.ARGUS_LLM_MAX_REPLANS = "0"
+    try {
+      const runner = new WorkflowRunner(deps)
+      await runner.run({ target: "https://example.com" })
+    } finally {
+      delete process.env.ARGUS_MAX_REPLANS
+      delete process.env.ARGUS_LLM_MAX_REPLANS
+    }
+
+    expect(checkpointAtInsertedPhase).toBeDefined()
+    expect(checkpointAtInsertedPhase.completedAt).toBeUndefined()
+    expect(checkpointAtInsertedPhase.plan.phases.map((p: any) => p.phaseId)).toContain("replan-1-manual")
+    expect(checkpointAtInsertedPhase.actions.some((a: any) => a.id === "replan-1-manual")).toBe(true)
+    expect(checkpointAtInsertedPhase.replanUsage).toEqual({ rule: 1, llm: 0 })
+    // Limit provenance: the run recorded the numbers that actually bound it,
+    // not `null` with a plan to re-read the environment after a restart.
+    expect(checkpointAtInsertedPhase.limits).toMatchObject({ maxReplans: 1, llmMaxReplans: 0 })
+  })
+
+  test("does not wait on the worker ledger before committing the post-replan checkpoint", async () => {
+    const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
+    const { deps, saved } = depsWithReplanInsert()
+
+    const snapshot = { toolCalls: 3, executedTools: ["nuclei"], identities: ["attacker"], sessions: 1 }
+    let budgetCalls = 0
+    deps.bridge.budgetStatus = mock(() => {
+      budgetCalls++
+      if (budgetCalls === 1) {
+        return Promise.resolve({ engagementId: "ENG-test-001", ...snapshot })
+      }
+      // Any further RPC never answers. If the post-replan checkpoint awaited
+      // it, the inserted phase would never run and this test would time out.
+      return new Promise(() => {})
+    })
+
+    let insertedPhaseRan!: () => void
+    const ran = new Promise<void>((resolve) => { insertedPhaseRan = resolve })
+    deps.executor.execute = mock((phase: any) => {
+      if (phase.phaseId === "replan-1-manual") insertedPhaseRan()
+      return {
+        phaseId: phase.phaseId, status: "completed", findings: [], artifacts: [], errors: [], durationMs: 1,
+      }
+    })
+
+    const runner = new WorkflowRunner(deps)
+    void runner.run({ target: "https://example.com" })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        ran,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("inserted phase never ran: the checkpoint waited on the worker ledger")), 2000)
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+
+    // The durable record reuses the last ledger snapshot instead of an RPC.
+    expect(saved.at(-1).workerBudget).toEqual(snapshot)
+    expect(saved.at(-1).plan.phases.map((p: any) => p.phaseId)).toContain("replan-1-manual")
+  })
+
   test("a cooperative stop skips remaining phases and reports stopped", async () => {
     const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
     const { mockEngagementStore, mockExecutor, deps } = makeDeps()
@@ -1465,8 +1577,9 @@ describe("formatFindingsSummary", () => {
       }
     })
 
-    test("llmMaxReplans is undefined when env var is not set", async () => {
+    test("falls back to the planner's effective default when the env var is not set", async () => {
       const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
+      const { LLM_MAX_REPLANS } = await import("../../../src/argus/planner/planner")
       const { deps } = makeDeps()
       let capturedLlmmax: number | undefined = -999  // sentinel
       deps.planner.replan = mock((ctx: any) => {
@@ -1478,11 +1591,16 @@ describe("formatFindingsSummary", () => {
       const runner = new WorkflowRunner(deps)
       await runner.run({ target: "https://example.com" })
 
-      expect(capturedLlmmax).toBeUndefined()
+      // The planner used to receive `undefined` and resolve its own default,
+      // which the checkpoint could not record (so a restart re-read the
+      // environment). It now receives — and the checkpoint records — the
+      // number that actually applies.
+      expect(capturedLlmmax).toBe(LLM_MAX_REPLANS)
     })
 
-    test("non-numeric ARGUS_LLM_MAX_REPLANS results in undefined", async () => {
+    test("non-numeric ARGUS_LLM_MAX_REPLANS falls back to the effective default", async () => {
       const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
+      const { LLM_MAX_REPLANS } = await import("../../../src/argus/planner/planner")
       const { deps } = makeDeps()
       let capturedLlmmax: number | undefined
       deps.planner.replan = mock((ctx: any) => {
@@ -1495,14 +1613,15 @@ describe("formatFindingsSummary", () => {
         const runner = new WorkflowRunner(deps)
         await runner.run({ target: "https://example.com" })
 
-        expect(capturedLlmmax).toBeUndefined()
+        expect(capturedLlmmax).toBe(LLM_MAX_REPLANS)
       } finally {
         delete process.env.ARGUS_LLM_MAX_REPLANS
       }
     })
 
-    test("negative ARGUS_LLM_MAX_REPLANS results in undefined", async () => {
+    test("negative ARGUS_LLM_MAX_REPLANS falls back to the effective default", async () => {
       const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
+      const { LLM_MAX_REPLANS } = await import("../../../src/argus/planner/planner")
       const { deps } = makeDeps()
       let capturedLlmmax: number | undefined
       deps.planner.replan = mock((ctx: any) => {
@@ -1515,7 +1634,7 @@ describe("formatFindingsSummary", () => {
         const runner = new WorkflowRunner(deps)
         await runner.run({ target: "https://example.com" })
 
-        expect(capturedLlmmax).toBeUndefined()
+        expect(capturedLlmmax).toBe(LLM_MAX_REPLANS)
       } finally {
         delete process.env.ARGUS_LLM_MAX_REPLANS
       }
