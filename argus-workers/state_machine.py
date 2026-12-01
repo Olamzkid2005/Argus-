@@ -313,6 +313,37 @@ class EngagementStateMachine:
         # Update current state
         self.current_state = new_state
 
+        # D4: leaving a suspended/terminal state starts a new execution clock.
+        # Without this a resumed engagement inherits its original started_at and
+        # the hard timeout terminates it immediately. Best-effort: the
+        # transition is already durable, and a clock reset failure must not undo
+        # it (the next phase retries on its own).
+        if old_state in ("paused", "failed") and new_state not in (
+            "paused",
+            "failed",
+            "complete",
+        ):
+            try:
+                from database.repositories.engagement_repository import (
+                    EngagementRepository,
+                )
+
+                EngagementRepository().resume_execution(self.engagement_id)
+                logger.info(
+                    "Execution clock restarted for %s (%s → %s)",
+                    self.engagement_id,
+                    old_state,
+                    new_state,
+                )
+            except Exception:
+                logger.debug(
+                    "Could not restart the execution clock for %s after %s → %s",
+                    self.engagement_id,
+                    old_state,
+                    new_state,
+                    exc_info=True,
+                )
+
         # Emit state change event via SSE (replaces removed WebSocket publisher)
         try:
             from streaming import emit_state_change

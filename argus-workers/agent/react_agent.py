@@ -288,6 +288,39 @@ class _DoneSentinel:
 
 _DONE = _DoneSentinel()
 
+#: Phase names a task string may be prefixed with (``"scan: https://…"``).
+#: Only these are treated as a prefix: ``"https://host:8080"`` and
+#: ``"host:8080"`` are targets, not phases whose colon starts a target.
+TASK_PHASES = frozenset(
+    {"recon", "scan", "deep_scan", "auth_focused_scan", "repo_scan", "analyze", "report"}
+)
+
+
+def parse_task_target(task: str) -> tuple[str, str]:
+    """Split a task string into ``(phase, canonical_target)``.
+
+    This is the one parse every planning path uses (D3): the deterministic
+    fallback previously received the whole ``"scan: https://host"`` string as
+    the tool's ``target``, so an offline or degraded run fed every scanner an
+    invalid URL. The original task string is still what identifies the phase
+    and what the model reasons about; only the target travels to the tool.
+
+    Returns ``("", "")`` when the task names no target, so a caller refuses to
+    plan rather than scanning the literal word ``"scan"``.
+    """
+    text = (task or "").strip()
+    if not text:
+        return "", ""
+    if ":" in text:
+        prefix, remainder = text.split(":", 1)
+        if prefix.strip().lower() in TASK_PHASES:
+            target = remainder.strip()
+            # "scan:" with nothing after it is a phase, not a target.
+            return prefix.strip().lower(), target
+    if text.lower() in TASK_PHASES:
+        return text.lower(), ""
+    return "", text
+
 
 class ReActAgent:
     """
@@ -1357,8 +1390,15 @@ class ReActAgent:
         """
         return getattr(action, "source", "") != "llm"
 
-    def _deterministic_plan(self, task: str, tried_tools: set) -> AgentAction | None:
-        """Fallback: deterministic phase-based tool planning when LLM is unavailable."""
+    def _deterministic_plan(
+        self, task: str, tried_tools: set, target: str | None = None
+    ) -> AgentAction | None:
+        """Fallback: deterministic phase-based tool planning when LLM is unavailable.
+
+        ``task`` identifies the phase and is preserved for reasoning; the tool
+        receives ``target`` — the canonical parsed target — never the
+        phase-prefixed task string (D3).
+        """
         self._ensure_phase_tools()
         phase_tools = None
 
@@ -1367,24 +1407,34 @@ class ReActAgent:
                 phase_tools = tools
                 break
 
+        # One canonical target: callers pass what they parsed, this method
+        # parses only when nothing was handed to it.
+        plan_target = target if target is not None else parse_task_target(task)[1]
+        if not plan_target:
+            logger.warning(
+                "Deterministic fallback refused: task %r names no target to authorize",
+                task,
+            )
+            return None
+
         if not phase_tools:
             available = [t["name"] for t in self.registry.list_tools()]
             for tool in available:
                 if tool not in tried_tools:
-                    return AgentAction(tool, {}, f"Trying {tool}")
+                    return AgentAction(tool, {"target": plan_target}, f"Trying {tool}")
             return None
 
         for tool_name in phase_tools:
             if tool_name not in tried_tools and self.registry.get_tool(tool_name):
                 return AgentAction(
-                    tool_name, {"target": task}, f"Phase tool: {tool_name}"
+                    tool_name, {"target": plan_target}, f"Phase tool: {tool_name}"
                 )
 
         for tool_meta in self.registry.list_tools():
             tool_name = tool_meta.get("name", "")
             if tool_name not in tried_tools and tool_name not in phase_tools:
                 return AgentAction(
-                    tool_name, {"target": task}, f"Registered tool: {tool_name}"
+                    tool_name, {"target": plan_target}, f"Registered tool: {tool_name}"
                 )
 
         return None
@@ -1747,6 +1797,7 @@ Based on these findings, what capabilities should the next phase use?
         recon_context: Any = None,
         llm_client: Any = None,
         hypotheses: list[dict] | None = None,
+        target: str | None = None,
     ) -> AgentAction | None:
         """
         Decide the next action.
@@ -1754,12 +1805,15 @@ Based on these findings, what capabilities should the next phase use?
         Fallback: deterministic phase-based iteration (zero regression).
 
         Args:
-            task: Task description
-            context: Observation context string
-            tried_tools: Set of tool names already tried
-            recon_context: ReconContext for LLM tool selection
-            llm_client: Optional LLM client override
-            hypotheses: Optional list of active hypotheses to guide tool selection
+            task: Task description, e.g. ``"scan: https://example.com"``.
+            context: Observation context string.
+            tried_tools: Set of tool names already tried.
+            recon_context: ReconContext for LLM tool selection.
+            llm_client: Optional LLM client override.
+            hypotheses: Optional list of active hypotheses to guide tool selection.
+            target: Canonical parsed target. When omitted it is parsed from
+                *task* with :func:`parse_task_target`, so the deterministic
+                fallback never receives the phase-prefixed task (D3).
         """
         tried_tools = tried_tools or set()
         llm_client = llm_client or self.llm_client
@@ -1919,7 +1973,7 @@ Based on these findings, what capabilities should the next phase use?
             except Exception:
                 logger.debug("Failed to emit fallback error hint", exc_info=True)
 
-        fallback = self._deterministic_plan(task, tried_tools)
+        fallback = self._deterministic_plan(task, tried_tools, target=target)
         if fallback is None:
             return None
         fallback_decision = self.action_policy.check(
@@ -1929,7 +1983,9 @@ Based on these findings, what capabilities should the next phase use?
             return fallback
         # The next-best deterministic tool may still be fresh; otherwise stop
         # rather than replay a refused action.
-        alternate = self._deterministic_plan(task, tried_tools | {fallback.tool})
+        alternate = self._deterministic_plan(
+            task, tried_tools | {fallback.tool}, target=target
+        )
         if alternate is not None and self.action_policy.check(
             alternate.tool, alternate.arguments
         ).allowed:
@@ -2383,15 +2439,8 @@ Based on these findings, what capabilities should the next phase use?
         # Parse initial_target robustly: only split on first colon if the prefix
         # is a known phase name. Otherwise treat the whole task as the target,
         # avoiding mangling URLs like "https://example.com:8080" → "//example.com:8080".
-        _known_phases = {"recon", "scan", "deep_scan", "repo_scan", "analyze", "report"}
-        if ":" in task:
-            phase_part = task.split(":", 1)[0].strip().lower()
-            if phase_part in _known_phases:
-                initial_target = task.split(":", 1)[-1].strip()
-            else:
-                initial_target = task
-        else:
-            initial_target = task
+        _task_phase, _parsed_target = parse_task_target(task)
+        initial_target = _parsed_target or task
 
         # Restore AuthContext from checkpoint if available (Celery retry resilience)
         if self._auth_context is None and self.engagement_id:
@@ -2520,6 +2569,9 @@ Based on these findings, what capabilities should the next phase use?
             action = self.plan_next_action(
                 task,
                 self.get_context(),
+                # The canonical target, parsed once at the top of run(). The
+                # fallback planner must never receive "scan: <url>" (D3).
+                target=initial_target,
                 **plan_kwargs,
             )
 

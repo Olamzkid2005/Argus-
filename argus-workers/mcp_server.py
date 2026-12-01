@@ -2010,6 +2010,9 @@ class MCPServer:
                         context="Choosing this phase's tools and the order to run them.",
                         tried_tools=set(tried),
                         recon_context=recon_context,
+                        # The session's target is already the canonical value;
+                        # never let the phase-prefixed task reach a tool (D3).
+                        target=session.target,
                     ),
                     # The budget is checked between calls, so a single call has
                     # to be bounded too: an unreachable LLM provider made one
@@ -2437,6 +2440,7 @@ class MCPServer:
                     context=context,
                     tried_tools={ex.tool for ex in session.tool_history},
                     recon_context=recon_context,
+                    target=session.target,
                 ),
                 timeout=_PLAN_CALL_TIMEOUT_SECONDS,
                 label="replan_next_action",

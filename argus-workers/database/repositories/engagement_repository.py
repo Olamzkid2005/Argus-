@@ -167,6 +167,65 @@ class EngagementRepository(BaseRepository):
         """
         return self.update_by_id(engagement_id, {"status": status})
 
+    def claim_execution_start(self, engagement_id: str) -> dict | None:
+        """Return the engagement's execution clock, claiming it on first use.
+
+        ``created_at`` is the age of the record; execution time is
+        ``started_at`` (set once, preserved across phases and worker restarts)
+        and ``resumed_at`` (set by an explicit resume). D4: the hard timeout
+        used ``created_at``, so any engagement older than the timeout was
+        terminated on its first phase.
+
+        The claim is a single UPDATE so two workers starting the same
+        engagement concurrently agree on one start time instead of each
+        writing its own.
+        """
+        if not engagement_id:
+            return None
+        with self.db_operation(commit=True, cursor_factory=RealDictCursor) as (
+            conn,
+            cursor,
+        ):
+            cursor.execute(
+                """
+                UPDATE engagements
+                   SET started_at = COALESCE(started_at, NOW()),
+                       updated_at = NOW()
+                 WHERE id = %s
+                RETURNING created_at, started_at, resumed_at, status
+                """,
+                (engagement_id,),
+            )
+            row = cursor.fetchone()
+        return dict(row) if row else None
+
+    def resume_execution(self, engagement_id: str) -> dict | None:
+        """Restart the execution clock after an explicit resume.
+
+        Used when an engagement leaves ``paused``/``failed`` and starts running
+        again: without it, a resume would inherit the original execution start
+        and be terminated by the hard timeout immediately.
+        """
+        if not engagement_id:
+            return None
+        with self.db_operation(commit=True, cursor_factory=RealDictCursor) as (
+            conn,
+            cursor,
+        ):
+            cursor.execute(
+                """
+                UPDATE engagements
+                   SET started_at = NOW(),
+                       resumed_at = NOW(),
+                       updated_at = NOW()
+                 WHERE id = %s
+                RETURNING created_at, started_at, resumed_at, status
+                """,
+                (engagement_id,),
+            )
+            row = cursor.fetchone()
+        return dict(row) if row else None
+
     def find_by_status(
         self, status: str, org_id: str, limit: int = 100, offset: int = 0
     ) -> list[dict]:

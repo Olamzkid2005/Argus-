@@ -119,3 +119,87 @@ scope.
 Batch 1 is a single commit touching `agent/react_agent.py` plus one new test
 file and this document. Revert with `git revert <batch-1-sha>`; no migration,
 no data change, no configuration change is involved.
+
+## Batch 2 — D3 + D4 implemented
+
+*(committed after Batch 1; defect numbers refer to the register above)*
+
+### D3 — deterministic fallback target propagation
+
+**Root cause.** `_deterministic_plan` built `{"target": task}`, and
+`plan_next_action` was called with the phase-prefixed task, so an offline,
+degraded or refused LLM handed every scanner `"scan: https://host"`.
+
+**Change.**
+- `agent/react_agent.py`: one canonical parser, `parse_task_target()`, returns
+  `(phase, target)`; a leading known phase is a prefix, `host:port` and full URLs
+  are not. `plan_next_action(..., target=...)` and
+  `_deterministic_plan(task, tried, target=...)` receive the canonical target;
+  `run()` passes the value it already parsed. A task that names no target
+  produces no fallback action instead of scanning the word `"scan"`.
+- `mcp_server.py`: both `agent_init`/`agent_next` planning calls pass
+  `target=session.target`.
+- The original task string is still what identifies the phase and what the model
+  reasons about; only the target reaches the tool. Authorization is unchanged —
+  the corrected target goes through the same `_validate_arguments` gate.
+
+**Tests.** `tests/test_fallback_target_propagation.py` (25): parser table
+(domain, IP, port, path, https, host:port without a phase, empty/malformed),
+fallback action target per target shape, refusal when no target is named,
+LLM unavailable / invalid response / timeout, multiple targets, `run()` hand-off,
+and the same-gate authorization assertion.
+
+### D4 — engagement lifecycle vs. execution lifecycle
+
+**Root cause.** `_check_timeout` used `min(task start, engagements.created_at)`;
+`get_remaining_time` used a third clock. Records older than
+`HARD_TIMEOUT_SECONDS` (7200) were terminated on their first phase, including
+resumed runs.
+
+**Change.**
+- Migration `043_engagement_execution_clock.sql`: adds `resumed_at`, documents
+  `started_at`, backfills started-but-unfinished engagements from `updated_at`.
+  `created_at` is never rewritten.
+- `database/repositories/engagement_repository.py`:
+  `claim_execution_start()` (single `UPDATE … COALESCE(started_at, NOW())`, so
+  concurrent workers agree on one start time) and `resume_execution()`.
+- `orchestrator_pkg/orchestrator.py`: `_resolve_timeout_reference()` uses
+  `GREATEST(started_at, resumed_at)`, caches it, and falls back to the task's own
+  start when no database is available. `_check_timeout`, `get_elapsed_time` and
+  `get_remaining_time` all use that one clock.
+- `state_machine.py`: leaving `paused`/`failed` for an active state restarts the
+  execution clock (best effort; the transition is already durable).
+
+**Decision recorded.** Timeout accounting is wall-clock execution time. Argus
+has no pause lifecycle (`docs/ARCHITECTURE_NOTES.md` §1: resume is
+checkpoint-based, not process suspension), so there is no suspended interval to
+exclude; an explicit resume is what resets the clock.
+
+**Tests.** `tests/test_execution_timeout.py` (12): old record with fresh
+execution start, execution past the limit, resume, `created_at` never the
+reference, no-database fallback, claim failure, one shared clock between timeout
+and remaining time, claim resolved once, plus database tests for claim-once,
+survival across a new worker/phase, timeout after the limit, and explicit resume.
+The database tests delete the rows they create so the shared database stays clean.
+
+### Batch 2 verification
+
+| Suite | Result |
+|---|---|
+| Non-DB agent/orchestrator/state-machine/mcp set (fixed order) | 336 passed, 6 skipped |
+| DB: control plane, graph repository/ingestion/planner, delegation, execution clock | 250 passed |
+| Focused: D3 + D7 + D4 + MCP server | 161 passed, 4 skipped |
+
+One pre-existing order-dependent failure (`pytest-randomly` is installed) was
+investigated: the same combination passes three consecutive random-order runs
+both at the baseline commit (clean worktree) and with this batch. A separate
+failure was caused by the new database tests leaving rows behind; they now clean
+up and the combined run is green.
+
+### Rollback
+
+Batch 2 is one commit: `agent/react_agent.py`, `mcp_server.py`,
+`orchestrator_pkg/orchestrator.py`, `state_machine.py`,
+`database/repositories/engagement_repository.py`, migration `043`, two test
+files. `git revert <batch-2-sha>` restores the old behaviour; migration 043 is
+additive (a new nullable column) and needs no down-migration to keep running.

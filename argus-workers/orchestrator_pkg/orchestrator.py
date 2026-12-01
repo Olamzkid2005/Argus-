@@ -2015,40 +2015,74 @@ class Orchestrator:
                 )
         return None
 
+    @staticmethod
+    def _to_epoch(value: object) -> float | None:
+        """Convert a DB timestamp (datetime, ISO string, epoch) to seconds.
+
+        Only real types are accepted. Duck-typing (``hasattr(value, "timestamp")``)
+        treated a test double — and anything else exposing that attribute — as a
+        timestamp, which produced a near-zero reference and an instant timeout.
+        """
+        from datetime import datetime
+
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, datetime):
+            try:
+                return float(value.timestamp())
+            except (OverflowError, OSError, ValueError):
+                return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str) and value:
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+        return None
+
+    def _resolve_timeout_reference(self) -> float | None:
+        """The execution clock the hard timeout measures against (D4).
+
+        Execution time is ``started_at`` (claimed once, shared by every phase
+        and worker) and ``resumed_at`` (set by an explicit resume). The
+        engagement's ``created_at`` is deliberately not used: an engagement
+        created hours before it runs — or resumed days later — was otherwise
+        terminated on its first ``_check_timeout``.
+
+        When no engagement repository is available the process start time of
+        this task is the reference, so a run without a database still has a
+        bounded duration.
+        """
+        if self._timeout_reference is not None:
+            return self._timeout_reference
+
+        reference = self.start_time
+        if self.engagement_repo and self.engagement_id:
+            try:
+                stamps = self.engagement_repo.claim_execution_start(self.engagement_id)
+            except Exception:
+                stamps = None
+                logger.debug(
+                    "Could not claim execution start for %s — using this task's start time",
+                    self.engagement_id,
+                    exc_info=True,
+                )
+            if stamps:
+                started = self._to_epoch(stamps.get("started_at"))
+                resumed = self._to_epoch(stamps.get("resumed_at"))
+                candidates = [ts for ts in (started, resumed) if ts is not None]
+                if candidates:
+                    reference = max(candidates)
+
+        self._timeout_reference = reference
+        return self._timeout_reference
+
     def _check_timeout(self):
-        if self._timeout_reference is None:
-            # Lazily resolve the engagement-level start time from the DB.
-            # This ensures the timeout spans ALL phases (recon, scan,
-            # analyze, report) rather than resetting per Celery task.
-            ref = self.start_time
-            if self.engagement_repo:
-                try:
-                    eng = self.engagement_repo.find_by_id(self.engagement_id)
-                    if eng and eng.get("created_at"):
-                        created_ts = eng["created_at"]
-                        if hasattr(created_ts, "timestamp"):
-                            created_ts = created_ts.timestamp()
-                        elif isinstance(created_ts, str):
-                            from datetime import datetime
-
-                            created_ts = datetime.fromisoformat(
-                                created_ts
-                            ).timestamp()
-                        ref = (
-                            min(ref, created_ts)
-                            if ref is not None
-                            else created_ts
-                        )
-                except Exception:
-                    logger.debug(
-                        "Failed to load engagement created_at for timeout",
-                        exc_info=True,
-                    )
-            self._timeout_reference = ref
-
-        if self._timeout_reference is None:
+        reference = self._resolve_timeout_reference()
+        if reference is None:
             return
-        elapsed = time.time() - self._timeout_reference
+        elapsed = time.time() - reference
         if elapsed > HARD_TIMEOUT_SECONDS:
             self._log_timeout_event(elapsed)
             raise EngagementTimeoutError(
@@ -2067,13 +2101,14 @@ class Orchestrator:
         EngagementService.log_timeout_event(self.engagement_id, elapsed_seconds)
 
     def get_elapsed_time(self) -> float:
-        if self.start_time is None:
+        """Execution time so far, on the same clock the timeout enforces."""
+        reference = self._resolve_timeout_reference()
+        if reference is None:
             return 0.0
-        return time.time() - self.start_time
+        return max(0.0, time.time() - reference)
 
     def get_remaining_time(self) -> float:
-        elapsed = self.get_elapsed_time()
-        return max(0.0, HARD_TIMEOUT_SECONDS - elapsed)
+        return max(0.0, HARD_TIMEOUT_SECONDS - self.get_elapsed_time())
 
 
 # ── Module-level helpers ───────────────────────────────────────────────
