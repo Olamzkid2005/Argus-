@@ -49,14 +49,21 @@ class ReportGenerationService:
         Returns:
             The report_data dict (may be empty if generation failed).
         """
+        # D5: the goal-status block is part of the report regardless of the
+        # LLM, so a reader always sees whether the objective was proven, merely
+        # finished, or still in progress.
+        from orchestrator_pkg.reporting.goal_status import goal_report
+
+        goal_status = goal_report(self.engagement_id)
+
         if not self.llm_client or not self.llm_client.is_available():
             logger.debug(
                 "LLM client not available — skipping report generation for %s",
                 self.engagement_id,
             )
-            return {}
+            return {"goal_status": goal_status}
 
-        report_data: dict = {}
+        report_data: dict = {"goal_status": goal_status}
         try:
             from database.repositories.report_repository import ReportRepository
             from llm_report_generator import LLMReportGenerator
@@ -78,6 +85,9 @@ class ReportGenerationService:
                 engagement=engagement_info,
                 recon_context=recon_ctx,
             )
+            # generate_report returns its own dict; the goal status is ours and
+            # must survive it (D5).
+            report_data["goal_status"] = goal_status
 
             # ── SBOM generation (non-fatal) ──
             sbom_json = self._generate_sbom(job)
@@ -99,6 +109,8 @@ class ReportGenerationService:
                 e,
                 exc_info=True,
             )
+            # Do not lose the operational/proof distinction when the LLM fails.
+            report_data.setdefault("goal_status", goal_status)
 
         return report_data
 

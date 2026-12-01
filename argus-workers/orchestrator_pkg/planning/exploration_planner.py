@@ -54,10 +54,14 @@ class ExplorationPlanner:
         self.max_intents = int(max_intents)
 
     def plan(self, overview: dict[str, Any]) -> list[IntentProposal]:
+        # D5: operationally complete work is finished work. Only an
+        # evidence-backed conclusion removes a goal from scheduling as *proven*;
+        # completion removes it from scheduling as *outstanding*. Without this a
+        # completed engagement kept proposing new intents forever.
         unmet_goals = [
             goal
             for goal in overview.get("goals", [])
-            if goal.get("state") != "concluded"
+            if goal.get("state") != "concluded" and not goal.get("operational_complete")
         ]
         if not unmet_goals:
             # Every operator goal is proven; planning has no work to add.

@@ -92,6 +92,10 @@ _ALLOWED_REFERENCES = frozenset(
         # Coverage-gap planner: claims/dispatches/completes recon work through
         # DispatcherGraph rather than committing graph state itself.
         "tasks/graph_planner.py",
+        # Read-only reporting surface: classifies each goal as concluded,
+        # operationally complete or in progress (D5). It reads through
+        # DispatcherGraph.planner_overview and never mutates the graph.
+        "orchestrator_pkg/reporting/goal_status.py",
         # Read-only operator reporting surface (no mutations).
         "cli/cmd/graph_coverage.py",
         # A5 shadow gate harness: builds one scenario through DispatcherGraph and

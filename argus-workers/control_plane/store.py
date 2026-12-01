@@ -601,6 +601,63 @@ class PostgresControlPlaneStore:
             engagement_id, "fact", payload=payload, state="open", origin="dispatcher"
         )
 
+    def operational_completion(
+        self, engagement_id: str, goal_id: str
+    ) -> dict[str, Any] | None:
+        """The completion fact already recorded for a goal, if any."""
+        with _cursor(False) as cur:
+            cur.execute(
+                """
+                SELECT * FROM graph_nodes
+                 WHERE engagement_id = %s AND kind = 'fact'
+                   AND payload->>'operational_complete' = 'true'
+                   AND payload->>'goal_node_id' = %s
+                 ORDER BY created_at ASC LIMIT 1
+                """,
+                (engagement_id, str(goal_id)),
+            )
+            row = cur.fetchone()
+        return dict(row) if row else None
+
+    def record_operational_completion(
+        self,
+        engagement_id: str,
+        goal_id: str,
+        *,
+        source: str,
+        summary: str,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record that the assigned work finished — never that the goal is proven.
+
+        D5 (Option B): operational completion is a fact linked to the goal, not
+        ``goal.state = concluded``. Only
+        ``DispatcherGraph.prove_goal_from_findings`` may conclude a goal. The
+        write is idempotent: a repeated completion returns the same fact.
+        """
+        existing = self.operational_completion(engagement_id, goal_id)
+        if existing is not None:
+            return existing
+
+        from datetime import UTC, datetime
+
+        payload = {
+            "operational_complete": True,
+            "goal_node_id": str(goal_id),
+            "source": str(source),
+            "completed_at": datetime.now(UTC).isoformat(),
+            "summary": str(summary or "")[:1000],
+            "context": context or {},
+        }
+        fact = self._graph.create_node(
+            engagement_id, "fact", payload=payload, state="open", origin="dispatcher"
+        )
+        self._graph.attach_edge(
+            engagement_id, str(goal_id), fact["id"], edge_type="derives"
+        )
+        self._last_operational_completion = fact["id"]
+        return fact
+
     def bootstrap_execute_result(
         self,
         engagement_id: str,
@@ -623,9 +680,21 @@ class PostgresControlPlaneStore:
             },
         )
         self._graph.attach_edge(engagement_id, goal_id, fact["id"], edge_type="derives")
-        self._graph.update_node_state(goal_id, "concluded")
+        completion = self.record_operational_completion(
+            engagement_id,
+            str(goal_id),
+            source="bootstrap",
+            summary=complete_description,
+            context={"fact_id": str(fact["id"]), "task_id": task_id},
+        )
         self.mark_bootstrap(engagement_id, "completed")
-        return {"fact": fact, "goal_node_id": goal_id, "complete": complete_description}
+        return {
+            "fact": fact,
+            "goal_node_id": goal_id,
+            "complete": complete_description,
+            # The goal is NOT concluded here: finishing the work is not proof.
+            "operational_completion_id": str(completion["id"]),
+        }
 
     def bootstrap_conclude_result(
         self, engagement_id: str, fact_description: str, *, task_id: str
@@ -827,8 +896,26 @@ class PostgresControlPlaneStore:
             self._graph.attach_edge(
                 engagement_id, goal["id"], fact["id"], edge_type="derives"
             )
-            self._graph.update_node_state(goal["id"], "concluded")
-            return {"kind": "complete", "fact": fact, "goal": goal, "created": []}
+            completion = self.record_operational_completion(
+                engagement_id,
+                str(goal["id"]),
+                source="reason_complete",
+                summary=decision.description,
+                context={
+                    "fact_id": str(fact["id"]),
+                    "from_fact_ids": sorted(decision.from_fact_ids),
+                    "task_id": task_id,
+                },
+            )
+            return {
+                "kind": "complete",
+                "fact": fact,
+                "goal": goal,
+                "created": [],
+                # Operational completion only. The goal stays open until a
+                # verifier-proven finding concludes it.
+                "operational_completion_id": str(completion["id"]),
+            }
         if decision.kind != "intents":
             raise ProtocolError(f"unknown reason decision {decision.kind!r}")
         created: list[dict[str, Any]] = []

@@ -14,6 +14,7 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
+from database.graph_goals import enrich_goals
 from database.graph_identity import (
     ASSET_TYPES,
     asset_in_scope,
@@ -1838,6 +1839,24 @@ class ExplorationGraphRepository(BaseRepository):
                 (engagement_id,),
             )
             facts = [dict(row) for row in cursor.fetchall()]
+
+            # Operational-completion facts are few and may predate the bounded
+            # evidence window above, so read them separately: a finished goal
+            # must not silently look unfinished because 100 newer facts exist.
+            cursor.execute(
+                """
+                SELECT * FROM graph_nodes
+                WHERE engagement_id = %s AND kind = 'fact'
+                  AND payload->>'operational_complete' = 'true'
+                ORDER BY created_at ASC
+                """,
+                (engagement_id,),
+            )
+            completion_facts = [dict(row) for row in cursor.fetchall()]
+            # D5: a goal carries its operational status next to its proof state,
+            # so scheduling, reporting and recovery can tell "work finished"
+            # from "objective proven" without inferring one from the other.
+            goals = enrich_goals(goals, completion_facts)
 
             cursor.execute(
                 """

@@ -315,8 +315,13 @@ def run_planner_turn(
             applied = dispatcher.apply_intent_proposals(engagement_id, proposals)
 
         after = dispatcher.planner_overview(engagement_id)
+        # D5: a goal whose operational work is complete is not a planning
+        # failure, even though only verifier proof may mark it concluded.
         unmet_goals = [
-            goal for goal in after["goals"] if goal.get("state") != "concluded"
+            goal
+            for goal in after["goals"]
+            if goal.get("state") != "concluded"
+            and not goal.get("operational_complete")
         ]
         if (
             not shadow

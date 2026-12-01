@@ -368,3 +368,56 @@ covered.
 
 One commit: `orchestrator_pkg/orchestrator.py` and one test file plus this
 document. No migration.
+
+## Batch 5 — D5 implemented (Option B: two states)
+
+**Decision.** Finishing an assessment is not proving its objective. Operational
+completion and evidence-backed conclusion are now separate, independently
+observable facts.
+
+**Change.**
+- `database/graph_goals.py` (new): the status contract. `concluded` only from
+  `goal.state`; otherwise `operationally_complete` when an
+  `operational_complete` fact exists for the goal, else `in_progress`, plus
+  `enrich_goals()` and a report-ready `summarise()`.
+- `database/graph_repository.py::planner_overview`: loads operational-completion
+  facts separately from the bounded evidence window and annotates every goal
+  with `operational_complete`, `operational_completed_at`,
+  `operational_completed_by` and `status`.
+- `control_plane/store.py`: `record_operational_completion()` writes one fact
+  (`goal_node_id`, `source`, `completed_at`, `summary`, `context`) and a
+  `derives` edge, idempotently. Bootstrap completion and reason → complete call
+  it and **no longer write `goal.state = concluded`**. Bootstrap *row* states
+  (`completed`/`concluded`) are lifecycle metadata and are unchanged.
+- `prove_goal_from_findings` is untouched: persisted finding, CONFIRMED/VERIFIED
+  status, verifier provenance, goal attribution and the single transaction all
+  still required.
+- Scheduling: `ExplorationPlanner` and the planner hard floor treat
+  operationally complete goals as finished work, so a completed engagement is
+  not re-planned forever, while only proof removes a goal as *proven*.
+- Reporting: `orchestrator_pkg/reporting/goal_status.py` classifies goals for
+  reports; `ReportGenerationService` always includes `goal_status` (even when
+  the LLM is unavailable); `reporting/html_report.py` renders an
+  “Objective Status” section with “Concluded — proof-backed”,
+  “Operationally complete — objective unproven” and “In progress”.
+- `database/graph_ownership.py`: the read-only report surface is allowlisted
+  (it reads through `DispatcherGraph`, never mutates).
+
+**Tests.** `tests/test_goal_semantics.py` (10) — exactly the required cases:
+bootstrap completion leaves the goal open; reason → complete leaves it open;
+self-declared facts cannot conclude; a verifier-backed finding concludes; an
+unverified finding cannot; completion survives reload; conclusion survives
+reload; reports distinguish all three states (payload + HTML); completed work is
+not re-dispatched or re-planned; repeated completion is idempotent.
+Two existing suites were updated to the new contract
+(`test_control_plane.py::test_c02`, the four report-service expectations).
+
+| Suite | Result |
+|---|---|
+| DB: control plane, graph planner/repository/ingestion, delegation, goal semantics, verification persistence, stage4 integration | 260 passed (3 `test_stage4_real_boundary` failures are pre-existing, reproduced at baseline — missing eslint toolchain) |
+| Non-DB: planning, reporting, orchestrator, MCP, verification | 472 passed, 5 skipped (one pre-existing order-dependent MCP failure, reproduced at baseline) |
+
+### Rollback
+
+One commit across the graph-status module, control-plane store, planner,
+reporting and two test expectation updates. No migration.

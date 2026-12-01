@@ -174,16 +174,24 @@ def test_c01_bootstrap_requires_compatible_worker_or_reservation(store):
     assert store.bootstrap_row(engagement_id)["status"] == "completed"
 
 
-def test_c02_execute_writes_one_fact_then_completes_goal(store):
+def test_c02_execute_writes_a_fact_and_records_operational_completion(store):
+    """D5: finishing the work records completion; it never concludes the goal."""
     engagement_id = _engage()
     goal = _goal(store, engagement_id)
     store.register_worker("w", ["bootstrap"])
     dispatcher = ControlPlaneDispatcher(store, FakeRunner(bootstrap=SUCCESS_EXECUTE))
     dispatcher.run_bootstrap(engagement_id, "w")
-    assert _counts(store, engagement_id)["facts"] == 1
-    assert store.graph.find_node_by_id(goal["id"])["state"] == "concluded"
+
+    # The bootstrap fact and the operational-completion fact.
+    assert _counts(store, engagement_id)["facts"] == 2
+    completion = store.operational_completion(engagement_id, str(goal["id"]))
+    assert completion is not None
+    assert completion["payload"]["source"] == "bootstrap"
+    # Only verifier-backed proof may conclude a goal.
+    assert store.graph.find_node_by_id(goal["id"])["state"] == "open"
+
     dispatcher.run_bootstrap(engagement_id, "w")
-    assert _counts(store, engagement_id)["facts"] == 1
+    assert _counts(store, engagement_id)["facts"] == 2
 
 
 def test_c03_execute_timeout_conclude_writes_fact_only(store):

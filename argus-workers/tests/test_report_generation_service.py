@@ -63,9 +63,11 @@ class TestReportGenerationServiceGenerate:
             llm_model="gpt-4",
         )
         result = svc.generate(job)
-        assert result == {}
+        # D5: even without an LLM the report states goal status.
+        assert set(result) == {"goal_status"}
+        assert "summary" in result["goal_status"]
 
-    def test_llm_client_not_available_returns_empty(self, job):
+    def test_llm_client_not_available_still_reports_goal_status(self, job):
         from orchestrator_pkg.reporting.report_generation_service import (
             ReportGenerationService,
         )
@@ -78,7 +80,8 @@ class TestReportGenerationServiceGenerate:
             llm_model="gpt-4",
         )
         result = svc.generate(job)
-        assert result == {}
+        assert set(result) == {"goal_status"}
+        assert "summary" in result["goal_status"]
 
     @patch("streaming.emit_thinking")
     @patch("tasks.utils.load_recon_context")
@@ -119,10 +122,11 @@ class TestReportGenerationServiceGenerate:
         with patch.object(svc, "_generate_sbom", return_value={"sbom": "data"}):
             result = svc.generate(job)
 
-        assert result == {"report": "content"}
+        assert result["report"] == "content"
+        assert "goal_status" in result
         repo_instance.upsert_report.assert_called_once_with(
             engagement_id="eng-001",
-            report_data={"report": "content"},
+            report_data=result,
             model_used="gpt-4",
             sbom_json={"sbom": "data"},
         )
@@ -160,7 +164,8 @@ class TestReportGenerationServiceGenerate:
 
         result = svc.generate(job)
 
-        assert result == {}
+        # The LLM failed, but the operational/proof distinction survives.
+        assert set(result) == {"goal_status"}
 
 
 class TestReportGenerationServiceGenerateSbom:

@@ -85,20 +85,19 @@ def _orchestrator(finding_repo, engagement_id="eng-d8"):
 
 @pytest.fixture(autouse=True)
 def _verified_http_phase(monkeypatch):
-    """Keep the HTTP verifier phase deterministic and offline."""
+    """Keep the HTTP verifier phase deterministic and offline.
 
+    Uses monkeypatch so the real verifier and registry are restored exactly;
+    assigning the module attribute directly leaked ``verify_finding = None``
+    into later tests in the same session.
+    """
     import tools.finding_verifier as fv
 
     async def fake_verify(finding, engagement_id=""):
         return {"id": finding.get("id"), "verification": {"verified": True}}
 
-    originals = dict(getattr(fv, "VERIFIERS", {}))
-    fv.verify_finding = fake_verify
-    fv.VERIFIERS.setdefault("xss", lambda *a, **k: None)
-    yield
-    fv.verify_finding = None  # replaced by monkeypatch teardown below
-    fv.VERIFIERS.clear()
-    fv.VERIFIERS.update(originals)
+    monkeypatch.setattr(fv, "verify_finding", fake_verify)
+    monkeypatch.setitem(fv.VERIFIERS, "xss", lambda *a, **k: None)
 
 
 def test_the_verdict_is_persisted_against_the_original_finding():

@@ -543,6 +543,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
 {executive_summary_html}
 
+{goal_status_html}
+
 {cwe_section}
 
 {compliance_section}
@@ -599,6 +601,50 @@ function copyFix(cmd, btn) {{
 </html>"""
 
 
+def _goal_status_section(goal_status: dict | None) -> str:
+    """Render the operational-completion vs. proof distinction (D5).
+
+    A finished goal that no verifier proved must not read as achieved. The
+    three states are shown with their own wording so a reader cannot mistake
+    "we finished the work" for "we proved the objective".
+    """
+    if not isinstance(goal_status, dict):
+        return ""
+    goals = goal_status.get("goals") or []
+    summary = _escape(str(goal_status.get("summary") or ""))
+    if not goals:
+        return (
+            '<h2>🎯 Objective Status</h2>'
+            f'<div class="summary">{summary or "No goals recorded for this engagement."}</div>'
+        )
+
+    labels = {
+        "concluded": ("#3fb950", "Concluded — proof-backed"),
+        "operationally_complete": ("#d29922", "Operationally complete — objective unproven"),
+        "in_progress": ("#8b949e", "In progress"),
+    }
+    rows = ""
+    for goal in goals:
+        payload = goal.get("payload") or {}
+        objective = _escape(
+            str(payload.get("objective") or payload.get("description") or goal.get("id") or "")
+        )
+        status = str(goal.get("status") or "in_progress")
+        color, label = labels.get(status, ("#8b949e", status))
+        rows += (
+            "<tr>"
+            f'<td><span style="color:{color};font-weight:600">{_escape(label)}</span></td>'
+            f"<td>{objective}</td>"
+            "</tr>"
+        )
+    return (
+        '<h2>🎯 Objective Status</h2>'
+        f'<div class="summary">{summary}</div>'
+        "<table><thead><tr><th>Status</th><th>Objective</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>"
+    )
+
+
 def render_html_report(
     title: str = "Security Assessment Report",
     target: str = "",
@@ -606,6 +652,7 @@ def render_html_report(
     scan_date: str | None = None,
     severity_breakdown: dict | None = None,
     executive_summary: str = "",
+    goal_status: dict | None = None,
 ) -> str:
     """Generate a self-contained HTML report — single file, zero external deps.
 
@@ -655,6 +702,8 @@ def render_html_report(
             f'<div class="summary">{_escape(executive_summary)}</div>'
         )
 
+    goal_status_html = _goal_status_section(goal_status)
+
     return _HTML_TEMPLATE.format(
         title=_escape(title),
         target=_escape(target),
@@ -664,5 +713,6 @@ def render_html_report(
         cwe_section=cwe_html,
         compliance_section=compliance_html,
         executive_summary_html=executive_summary_html,
+        goal_status_html=goal_status_html,
         findings_rows=findings_html,
     )
