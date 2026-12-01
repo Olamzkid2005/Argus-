@@ -59,6 +59,19 @@ const PROMOTION_RULES: Array<{ from: Confidence; to: Confidence; condition: (fin
   },
 ]
 
+/**
+ * Whether a finding's disposition is closed: the decision has been made against
+ * it and later evidence cannot reopen it.
+ *
+ * REJECTED and DISMISSED both mean "do not act on this". They are kept in one
+ * predicate because the three places that consume it — finalisation, goal
+ * conclusion and verification accounting — must never disagree about whether a
+ * closed finding counts as a success.
+ */
+export function isClosedDisposition(finding: Pick<NormalizedFinding, "status">): boolean {
+  return finding.status === "REJECTED" || finding.status === "DISMISSED"
+}
+
 export class ConfidenceEngine {
   promote(finding: NormalizedFinding): Confidence {
     // Only promote one tier per call — prevents cascade from e.g.
@@ -76,7 +89,7 @@ export class ConfidenceEngine {
   }
 
   shouldFinalize(finding: NormalizedFinding): boolean {
-    if (finding.status === "REJECTED") return false
+    if (isClosedDisposition(finding)) return false
     return finding.status === "CONFIRMED" || finding.confidence >= Confidence.VERIFIED
   }
 }

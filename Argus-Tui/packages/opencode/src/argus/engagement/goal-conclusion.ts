@@ -1,5 +1,5 @@
 import type { NormalizedFinding } from "../shared/types"
-import { findingHasProof } from "./confidence"
+import { findingHasProof, isClosedDisposition } from "./confidence"
 
 /**
  * Goal conclusion — the one place where a finding is allowed to prove a goal.
@@ -38,8 +38,8 @@ export function goalConclusionForFinding(
   // A rejected or dismissed finding is a closed decision, not proof — even when
   // it still carries the reproduction evidence that once supported it. The
   // confidence engine refuses to finalize those states; concluding a goal from
-  // them would contradict that decision.
-  if (finding.status === "REJECTED" || finding.status === "DISMISSED") return null
+  // them would contradict that decision. Same predicate, so they cannot drift.
+  if (isClosedDisposition(finding)) return null
   if (!findingHasProof(finding)) return null
   if (finding.severity < severityFloor) return null
   return {
@@ -55,8 +55,13 @@ export function goalConclusionForFinding(
  *
  * `attempted` counts findings a verifier actually ran against — the previous
  * implementation added every finding in the phase, so phases with no verifier
- * for their subtype inflated the "verified" ratio. `confirmed` counts only
- * proof-backed outcomes, for the same reason as above.
+ * for their subtype inflated the "verified" ratio.
+ *
+ * `confirmed` means *currently confirmed*, not "was ever proven": a REJECTED or
+ * DISMISSED finding that still carries historical reproduction evidence is not
+ * a confirmed outcome, and reporting it as one would revive a decision the
+ * operator has closed. The attempt is still counted, because the verifier did
+ * run.
  */
 export function verificationAccounting(findings: NormalizedFinding[]): {
   attempted: number
@@ -67,7 +72,7 @@ export function verificationAccounting(findings: NormalizedFinding[]): {
   for (const finding of findings) {
     if (!finding.verificationResult) continue
     attempted++
-    if (findingHasProof(finding)) confirmed++
+    if (findingHasProof(finding) && !isClosedDisposition(finding)) confirmed++
   }
   return { attempted, confirmed }
 }

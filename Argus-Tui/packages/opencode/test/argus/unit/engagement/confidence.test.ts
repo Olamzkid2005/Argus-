@@ -264,5 +264,13 @@ describe("ConfidenceEngine", () => {
       const engine = new ConfidenceEngine()
       expect(engine.shouldFinalize(makeFinding({ confidence: Confidence.HIGH, status: "REJECTED" }))).toBe(false)
     })
+
+    test("returns false for DISMISSED findings even if high confidence", () => {
+      // The gap the review found: only REJECTED was refused, so a dismissed
+      // finding at VERIFIED confidence was still finalisable.
+      const engine = new ConfidenceEngine()
+      expect(engine.shouldFinalize(makeFinding({ confidence: Confidence.VERIFIED, status: "DISMISSED" }))).toBe(false)
+      expect(engine.shouldFinalize(makeFinding({ confidence: Confidence.CONFIRMED, status: "DISMISSED" }))).toBe(false)
+    })
   })
 })

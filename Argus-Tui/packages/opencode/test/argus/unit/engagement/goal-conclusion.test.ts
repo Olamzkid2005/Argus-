@@ -169,3 +169,39 @@ describe("a closed decision is not proof", () => {
     expect(goalConclusionForFinding(finding)).not.toBeNull()
   })
 })
+
+describe("confirmed reflects the current disposition, not past proof", () => {
+  test("a proof-backed REJECTED finding is an attempt, not a confirmation", () => {
+    const { attempted, confirmed } = verificationAccounting([
+      makeFinding({ status: "REJECTED", verificationResult: verification() }),
+    ])
+    // The verifier did run, so the attempt counts; the operator's rejection
+    // decides the outcome.
+    expect(attempted).toBe(1)
+    expect(confirmed).toBe(0)
+  })
+
+  test("a proof-backed DISMISSED finding is an attempt, not a confirmation", () => {
+    const { attempted, confirmed } = verificationAccounting([
+      makeFinding({ status: "DISMISSED", verificationResult: verification() }),
+    ])
+    expect(attempted).toBe(1)
+    expect(confirmed).toBe(0)
+  })
+
+  test("a proof-backed PENDING finding still counts as confirmed", () => {
+    const { attempted, confirmed } = verificationAccounting([
+      makeFinding({ status: "PENDING", verificationResult: verification() }),
+    ])
+    expect(attempted).toBe(1)
+    expect(confirmed).toBe(1)
+  })
+
+  test("goal conclusion and accounting agree on closed findings", () => {
+    for (const status of ["REJECTED", "DISMISSED"] as const) {
+      const finding = makeFinding({ status, verificationResult: verification() })
+      expect(goalConclusionForFinding(finding)).toBeNull()
+      expect(verificationAccounting([finding]).confirmed).toBe(0)
+    }
+  })
+})
