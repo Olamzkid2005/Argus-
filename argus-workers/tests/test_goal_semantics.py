@@ -271,6 +271,10 @@ def test_reports_distinguish_finished_work_from_proven_objectives(engagement):
 def test_completed_work_is_not_redispatch_or_replanned(engagement):
     from orchestrator_pkg.planning.exploration_planner import ExplorationPlanner
 
+    # Bootstrap needs an open goal to reserve; creating it is the reason this
+    # call exists, so it cannot be dropped as an "unused" local (86907734 did,
+    # and the test then failed on "bootstrap is not reserved").
+    _goal(engagement)
     store, _ = _finish_bootstrap(engagement)
     store.record_reason_checkpoint(engagement, "complete")
 
