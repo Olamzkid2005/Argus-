@@ -1844,11 +1844,15 @@ class MCPServer:
         # starting a second engagement: plan, position and outstanding action
         # come back, and authorization must still match what was recorded.
         engagement_id = params.get("engagementId") or ""
+        requested_continuity_id = str(params.get("continuityId") or "")
         continuity = None
         recovery = None
-        if engagement_id:
+        # Continuity is opt-in: a caller that sends no continuity id gets the
+        # pre-Stage-3 behavior (no journal, no restore). Only the driver, which
+        # persists the id in its checkpoint, can ask for a durable session.
+        if engagement_id and requested_continuity_id:
             continuity = self._open_continuity(
-                engagement_id, str(params.get("continuityId") or ""), session_id
+                engagement_id, requested_continuity_id, session_id
             )
             if continuity is None:
                 return {

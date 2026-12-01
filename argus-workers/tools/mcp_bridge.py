@@ -176,9 +176,15 @@ class MCPToolBridge:
                 # execution path disagree with the authorization reference that
                 # was recorded when the run started.
                 effective = resolve_effective_scope(self.engagement_id)
-                scope_validator = ScopeValidator(
-                    self.engagement_id, effective.scope, scope_resolved=True
-                )
+                # With an allowlist (recorded or declared) the bridge enforces it
+                # through the same resolved view the record is fingerprinted from.
+                # With nothing configured the bridge stays out of the way exactly
+                # as before; the MCP server's own call_tool entry point remains
+                # fail-closed for those runs.
+                if effective.scope["domains"] or effective.scope["ipRanges"]:
+                    scope_validator = ScopeValidator(
+                        self.engagement_id, effective.scope, scope_resolved=True
+                    )
             except Exception as e:
                 logger.warning(
                     "Could not create scope validator for engagement %s: %s",
