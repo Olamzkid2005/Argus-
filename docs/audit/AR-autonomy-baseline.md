@@ -22,12 +22,13 @@
 | Python | `argus-workers/venv` (3.11) |
 | Redis | not required for the checks below |
 
-> **Working-tree note.** `database/migrations/042_agent_continuity_journal.sql`,
+> **Working-tree note (historical).** At the time of the baseline,
+> `database/migrations/042_agent_continuity_journal.sql`,
 > `agent/continuity_repository.py` and `tests/test_agent_continuity_journal.py`
-> are untracked files present in the working tree but **not** in the baseline
-> commit. They were not authored in this audit and are not relied on by any fix.
-> The audit database was migrated with them present; that is recorded here so a
-> later reader is not surprised by the extra table.
+> were untracked and not relied on by any fix. They have since been committed as
+> the continuity journal (Stage 1) and extended by Stages 2 and 2.5; see
+> *Post-baseline stages* below. The audit database was migrated with them
+> present.
 
 ### Test baseline (before any change)
 
@@ -495,7 +496,46 @@ D9 PASS  outer fallback runs only on uncovered targets
 - `tests/test_stage4_real_boundary.py` (3) fails without an eslint toolchain;
   reproduced at baseline. One MCP test is order-dependent under
   `pytest-randomly`; reproduced at baseline.
-- Untracked `agent/continuity_repository.py`,
-  `database/migrations/042_agent_continuity_journal.sql` and
-  `tests/test_agent_continuity_journal.py` pre-date this work and are untouched
-  and uncommitted.
+- The continuity journal, reconstruction, context packet and compactor
+  (`agent/continuity_*.py`, migration 042) landed after this remediation as
+  Stages 1, 2 and 2.5. They are committed and tested, but the live agent
+  lifecycle does not yet write or read them — see *Post-baseline stages*.
+
+## Post-baseline stages (context for a reviewer)
+
+After this remediation, master gained: the durable continuity journal (Stage 1),
+memory reconstruction from the journal (Stage 2), verified compaction with
+snapshot-plus-tail equivalence (Stage 2.5), an evidence/hypothesis intelligence
+pass, and a planner skip-message fix.
+
+**The continuity system is not yet wired into the live lifecycle.** No runtime
+file (`agent/react_agent.py`, `mcp_server.py`, `orchestrator_pkg/orchestrator.py`,
+`Argus-Tui/.../workflow-runner.ts`) writes or reads continuity events, and the
+MCP session store remains in-memory. Workflow E in this document proves the
+older checkpoint/decision-checkpoint path, not the journal. That integration is
+Stage 3 and is in progress in the working tree.
+
+## Phase 0 corrections from the independent engineering review
+
+Findings raised against `ba414a3b` and their state. Every fix below was
+reproduced in the code first, then covered by a regression test.
+
+| Finding | State | Where |
+|---|---|---|
+| Goal conclusion accepted a bare `passed: true` (proof bypass) | **Fixed** `bd194cfb` | `engagement/goal-conclusion.ts`, used by `workflow-runner.ts`; 9 tests |
+| `verificationsAttempted` counted unverified phase findings | **Fixed** same commit | counts only findings a verifier ran against |
+| Audit bundle set `reconciled: persisted.length` | **Fixed** `9f4859fb` | `engagement/reconciliation.ts`; 7 tests |
+| Context packet rendered unknown execution outcome as success | **Fixed (renderer half)** `49894d44` | `continuity_context._outcome_label` |
+| Omission notice could exceed the budget and truncate the rules block | **Fixed** `49894d44` | reserve-before-drop; over-budget now raises |
+| Reducer coerces `success: null` to `False` and defaults missing to `True` | **Open** | `continuity_memory._reduce_tool_completed` — file held by the Stage 3 batch |
+| Continuity memory promotes findings from `verified: true`; identity is (title, endpoint) | **Open** | `continuity_memory._record_finding` / `_reduce_observation` — same file |
+| Tool events do not require `action_id` | **Open** | `continuity_repository` validation — same batch |
+| Continuity is not connected to the live agent | **Open (Stage 3)** | in progress in the working tree, not in this audit |
+
+The open items are not deferred for convenience: `continuity_memory.py`,
+`continuity_repository.py`, `mcp_server.py` and `session_store.py` carry
+uncommitted Stage 3 work at the time of writing, so editing them here would have
+entangled two changes. They must land with that batch, with the same rules: the
+canonical finding id (not title+endpoint) as identity, verification status and
+prover provenance carried explicitly, never promoted from a payload flag, and a
+required `action_id` on every action lifecycle event.
