@@ -324,3 +324,47 @@ idempotent. Database tests clean up their rows.
 
 One commit, one source file (`orchestrator_pkg/orchestrator.py`) plus one test
 file and this document. No migration. `git revert <batch-4-sha>`.
+
+## Batch 6 — D6 + D9 implemented
+
+### D6 — specialist decisions persist
+
+**Root cause.** `run_scan_with_agent` kept its `AgentDecisionRepository` in a
+local variable, while `_run_swarm_specialists` read
+`getattr(self, "decision_repo", None)` — always `None`, so every specialist
+decision was dropped.
+
+**Change.** The orchestrator owns `self.decision_repo` (resolved in `__init__`
+and refreshed by the scan phase); the swarm receives that instance. A missing
+repository remains safe (the swarm logs nothing rather than failing).
+
+**Tests.** `tests/test_swarm_decisions_and_fallback.py`: the swarm receives the
+orchestrator's repository; a missing repository is safe; database test — a
+specialist decision logged through the real repository is retrievable by
+engagement id.
+
+### D9 — covered targets are not rescanned
+
+**Root cause.** When the agent raised, the outer handler ran
+`DeterministicRuntime` over the full `targets` list, ignoring
+`_agent_fallback_targets`, so targets the inner per-target fallback had already
+scanned were executed again (budget and time spent twice).
+
+**Change.** The outer fallback computes `remaining_targets` and runs the
+deterministic pipeline only for those; when nothing remains it skips the
+deterministic pass but still runs the specialist swarm (that is part of the scan
+contract, not a reward for the agent succeeding) and emits the same metrics.
+
+**Tests.** same file: only the uncovered target is rescanned; nothing is
+rescanned when all targets were covered; all targets are scanned when none were
+covered.
+
+| Suite | Result |
+|---|---|
+| Non-DB orchestrator/swarm/agent set | 159 passed, 2 skipped |
+| DB decision-repository/control-plane/planner/delegation set | 160 passed |
+
+### Rollback
+
+One commit: `orchestrator_pkg/orchestrator.py` and one test file plus this
+document. No migration.

@@ -115,6 +115,17 @@ class Orchestrator:
         self.finding_repo = FindingRepository(db_conn) if db_conn else None
         self.engagement_repo = EngagementRepository(db_conn) if db_conn else None
         self.rate_limit_repo = RateLimitRepository(db_conn) if db_conn else None
+        # D6: the decision repository is part of the orchestrator's state, not
+        # a local of one phase. The swarm reads it from here; holding it in a
+        # local meant specialist decisions were never persisted.
+        try:
+            from database.repositories.agent_decision_repository import (
+                AgentDecisionRepository,
+            )
+
+            self.decision_repo = AgentDecisionRepository(db_conn) if db_conn else None
+        except Exception:
+            self.decision_repo = None
 
         self.llm_client = None
         self.llm_payload_generator = None
@@ -507,6 +518,8 @@ class Orchestrator:
 
         db_conn = os.getenv("DATABASE_URL")
         decision_repo = AgentDecisionRepository(db_conn) if db_conn else None
+        # Keep the attribute in sync: _run_swarm_specialists reads it from self.
+        self.decision_repo = decision_repo
         all_findings = []
         # Successful agent tool executions, kept per target. A single global
         # union would make the safety net skip e.g. nuclei for target B just
@@ -1224,26 +1237,42 @@ class Orchestrator:
                 self.engagement_id,
                 agent_err,
             )
-            agent_full_fallback_count = total_targets
-            # Full deterministic fallback via DeterministicRuntime
-            from runtime import DeterministicRuntime
+            # D9: targets the inner per-target fallback already covered must
+            # not be scanned again just because the agent raised. Without this
+            # a multi-target engagement redid completed targets (and spent the
+            # budget twice) whenever one target failed.
+            already_covered = set(
+                getattr(self, "_agent_fallback_targets", set()) or ()
+            )
+            remaining_targets = [t for t in targets if t not in already_covered]
+            agent_full_fallback_count = len(remaining_targets)
+            result: list[dict] = []
+            if remaining_targets:
+                # Deterministic fallback via DeterministicRuntime
+                from runtime import DeterministicRuntime
 
-            dr = DeterministicRuntime(
-                self,
-                execution_engine=self._execution_engine
-                if hasattr(self, "_execution_engine")
-                else None,
-            )
-            tech_stack_dr: list[str] | None = getattr(recon_context, "tech_stack", None) if recon_context else None
-            result = dr.run(
-                targets=targets,
-                budget=budget,
-                aggressiveness=aggressiveness,
-                auth_config=auth_config,
-                tech_stack=tech_stack_dr,
-                skip_tools=None,
-                recon_context=recon_context,
-            )
+                dr = DeterministicRuntime(
+                    self,
+                    execution_engine=self._execution_engine
+                    if hasattr(self, "_execution_engine")
+                    else None,
+                )
+                tech_stack_dr: list[str] | None = getattr(recon_context, "tech_stack", None) if recon_context else None
+                result = dr.run(
+                    targets=remaining_targets,
+                    budget=budget,
+                    aggressiveness=aggressiveness,
+                    auth_config=auth_config,
+                    tech_stack=tech_stack_dr,
+                    skip_tools=None,
+                    recon_context=recon_context,
+                )
+            else:
+                slog.info(
+                    "Outer fallback skipped deterministic re-scan: all %d target(s) "
+                    "were already covered by the per-target fallback",
+                    total_targets,
+                )
             # No shadow_compare here — the agent already failed, so there is
             # no meaningful "old" result to compare against. Running the
             # pipeline a second time for comparison would waste resources.
