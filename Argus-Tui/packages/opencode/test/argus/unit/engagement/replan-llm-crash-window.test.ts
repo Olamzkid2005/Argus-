@@ -169,7 +169,12 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
     store.updateStatus(engagement.id, "INTERRUPTED")
     forgetEngagement(engagement.id)
 
-    const startedAt = new Date(Date.parse(engagement.createdAt) + 1000).toISOString()
+    // Same past-anchored timeline as the rule-driven resumed case: the child
+    // writes its crash checkpoint with the real clock, so a startedAt one second
+    // in the future is refused as "checkpointAt precedes startedAt" on a runner
+    // fast enough to resume within that second (Linux CI), and the resumed run
+    // then executes nothing.
+    const startedAt = new Date(Date.parse(engagement.createdAt)).toISOString()
     const plan = {
       workflow: "full_assessment",
       phases: [
@@ -202,7 +207,7 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
         costUsd: 0, costKnown: true, toolCalls: 0, requestCount: 0,
       },
       startedAt,
-      now: new Date(Date.parse(startedAt) + 2000),
+      now: new Date(Date.parse(startedAt) + 1),
     }))
     store.close()
 
