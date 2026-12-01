@@ -6,23 +6,27 @@
  * disk is the one written while the inserted phase was still unexecuted.
  * The parent test then reopens the engagement from storage.
  *
- * argv: <mode> <rootDbPath> <engagementId>
+ * argv: <mode> <rootDbPath> <engagementId> [executedOutPath]
  *   0 = died at the crash point, as intended.
  *   2 = reached the end without dying (the replan never inserted).
  *   5 = threw before the crash point.
  *
  * Modes:
- *   fresh       rule-driven replan (stub planner) then die at the inserted phase
- *   resume      resume a rule-driven plan, die at the inserted phase
- *   fresh-llm   LLM-driven replan through the *real* planner, die at its phase
- *   resume-llm  resume and let the real planner spend one LLM cycle, die at it
+ *   fresh         rule-driven replan (stub planner) then die at the inserted phase
+ *   resume        resume a rule-driven plan, die at the inserted phase
+ *   fresh-llm     LLM-driven replan through the *real* planner, die at its phase
+ *   resume-llm    resume and let the real planner spend one LLM cycle, die at it
+ *   resume-final  resume to the end in a *new process*, writing the executed
+ *                 phase ids to <executedOutPath>. Used as the post-crash stage
+ *                 so the parent test never mutates its own environment.
  */
+import { writeFileSync } from "fs"
 import { EngagementStore } from "../../../../../src/argus/engagement/store"
 import { WorkflowRunner } from "../../../../../src/argus/workflow-runner"
 import { resumeCommand } from "../../../../../src/argus/commands/resume"
 import { WorkflowPlanner } from "../../../../../src/argus/planner/planner"
 
-const [mode, dbPath, engagementId] = process.argv.slice(2)
+const [mode, dbPath, engagementId, executedOutPath] = process.argv.slice(2)
 const TARGET = "https://example.com"
 const INSERTED_ID = "replan-1-manual"
 
@@ -200,7 +204,36 @@ const run = mode === "fresh"
       ? runFreshLlm()
       : mode === "resume-llm"
         ? runResumeLlm()
-        : Promise.reject(new Error(`unknown mode ${mode}`))
+        : mode === "resume-final"
+          ? runResumeFinal()
+          : Promise.reject(new Error(`unknown mode ${mode}`))
+
+/**
+ * The post-crash stage: a genuinely new process opens the persisted checkpoint
+ * and resumes it to the end, recording exactly which phases ran. The parent
+ * reads that list instead of resuming in-process, so the parent's own
+ * environment is never mutated and cannot leak into another test.
+ */
+async function runResumeFinal() {
+  if (!executedOutPath) throw new Error("resume-final needs an output path")
+  const store = new EngagementStore(dbPath)
+  const executed: string[] = []
+  await resumeCommand(engagementId, {
+    storeOverride: store,
+    bridgeOverride: { connect: async () => {}, disconnect: async () => {} } as never,
+    executorOverride: {
+      loadGates() {},
+      setOnProgress() {},
+      async execute(phase: { phaseId: string }) {
+        executed.push(phase.phaseId)
+        return completed(phase.phaseId) as never
+      },
+    } as never,
+    onProgress: () => {},
+  })
+  writeFileSync(executedOutPath, JSON.stringify(executed), "utf8")
+  process.exit(0)
+}
 
 /**
  * Fresh run whose cycle is spent by the real planner on an LLM suggestion.

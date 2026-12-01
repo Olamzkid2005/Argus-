@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "fs"
+import { mkdtempSync, readFileSync, rmSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { spawnSync } from "child_process"
@@ -38,24 +38,10 @@ afterAll(() => {
 })
 
 /**
- * Restore environment variables exactly, including the difference between
- * "unset" and "set to an empty string". `delete` on a variable that was
- * inherited (from `.env` or the developer's shell) silently changes the rest of
- * the session, so ownership is checked with `hasOwnProperty`.
+ * The post-crash stages run in genuinely new processes (`resume-final`) with the
+ * larger budget in *their* environment, so this file never mutates its own
+ * `process.env` and cannot mask or erase a value inherited from `.env`.
  */
-function captureEnv(names: string[]): () => void {
-  const saved = names.map((name) => ({
-    name,
-    wasSet: Object.prototype.hasOwnProperty.call(process.env, name),
-    value: process.env[name],
-  }))
-  return () => {
-    for (const { name, wasSet, value } of saved) {
-      if (wasSet) process.env[name] = value ?? ""
-      else delete process.env[name]
-    }
-  }
-}
 
 function forgetEngagement(engagementId: string): void {
   try {
@@ -67,17 +53,33 @@ function forgetEngagement(engagementId: string): void {
 }
 
 function runChild(
-  mode: "fresh-llm" | "resume-llm",
+  mode: "fresh-llm" | "resume-llm" | "resume-final",
   dbPath: string,
   engagementId: string,
   env: Record<string, string>,
+  executedOutPath?: string,
 ) {
-  return spawnSync(process.execPath, ["run", FIXTURE, mode, dbPath, engagementId], {
+  const args = ["run", FIXTURE, mode, dbPath, engagementId]
+  if (executedOutPath) args.push(executedOutPath)
+  return spawnSync(process.execPath, args, {
     cwd: PACKAGE_ROOT,
     env: { ...process.env, ...env },
     encoding: "utf8",
     timeout: 120_000,
   })
+}
+
+function expectCleanExit(child: ReturnType<typeof runChild>): void {
+  if (child.status !== 0) {
+    throw new Error(
+      `resume fixture exited ${child.status}\nstdout:\n${child.stdout}\nstderr:\n${child.stderr}`,
+    )
+  }
+}
+
+/** The phases the post-crash process actually executed, in order. */
+function executedBy(path: string): string[] {
+  return JSON.parse(readFileSync(path, "utf8")) as string[]
 }
 
 function expectCrashExit(child: ReturnType<typeof runChild>): void {
@@ -87,28 +89,6 @@ function expectCrashExit(child: ReturnType<typeof runChild>): void {
         `stdout:\n${child.stdout}\nstderr:\n${child.stderr}`,
     )
   }
-}
-
-/** Execute the remaining plan with a stub, recording exactly what runs. */
-async function resumeInProcess(store: EngagementStore, engagementId: string) {
-  const { resumeCommand } = await import("@argus/commands/resume")
-  const executed: string[] = []
-  const result = await resumeCommand(engagementId, {
-    storeOverride: store,
-    bridgeOverride: { connect: async () => {}, disconnect: async () => {} } as never,
-    executorOverride: {
-      loadGates() {},
-      setOnProgress() {},
-      async execute(phase: { phaseId: string }) {
-        executed.push(phase.phaseId)
-        return {
-          phaseId: phase.phaseId, status: "completed", findings: [], artifacts: [], errors: [], durationMs: 0,
-        } as never
-      },
-    } as never,
-    onProgress: () => {},
-  })
-  return { executed, result }
 }
 
 function llmInsertedPhases(checkpoint: { plan: { phases: Array<{ config: Record<string, unknown> }> } }) {
@@ -152,19 +132,21 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
       expect(reopened.getPhases(engagement.id).find((phase) => phase.id === insertedId)?.status)
         .toBe("RUNNING")
 
-      // A changed environment asks for far more allowance than was approved.
-      const restoreEnv = captureEnv(["ARGUS_MAX_REPLANS", "ARGUS_LLM_MAX_REPLANS", "ARGUS_PLANNER_LLM"])
-      process.env.ARGUS_MAX_REPLANS = "99"
-      process.env.ARGUS_LLM_MAX_REPLANS = "99"
-      let outcome: Awaited<ReturnType<typeof resumeInProcess>>
-      try {
-        outcome = await resumeInProcess(reopened, engagement.id)
-      } finally {
-        restoreEnv()
-      }
+      // A new process resumes with an environment that asks for far more
+      // allowance than was approved.
+      const executedOut = join(workRoot, "fresh-llm-executed.json")
+      const resumed = runChild(
+        "resume-final",
+        dbPath,
+        engagement.id,
+        { ARGUS_MAX_REPLANS: "99", ARGUS_LLM_MAX_REPLANS: "99" },
+        executedOut,
+      )
+      expectCleanExit(resumed)
+      const executed = executedBy(executedOut)
 
       // The inserted phase survived the restart and ran exactly once...
-      expect(outcome.executed.filter((id) => id === insertedId)).toHaveLength(1)
+      expect(executed.filter((id) => id === insertedId)).toHaveLength(1)
       // ...no second LLM cycle was granted, so nothing new was inserted...
       expect(llmInsertedPhases(reopened.getLatestCheckpoint(engagement.id)!)).toHaveLength(1)
       expect(
@@ -243,19 +225,16 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
       expect(reopened.getPhases(engagement.id).find((phase) => phase.id === insertedId)?.status)
         .toBe("RUNNING")
 
-      const restoreEnv = captureEnv(["ARGUS_MAX_REPLANS", "ARGUS_LLM_MAX_REPLANS"])
-      process.env.ARGUS_MAX_REPLANS = "99"
-      process.env.ARGUS_LLM_MAX_REPLANS = "99"
-      let outcome: Awaited<ReturnType<typeof resumeInProcess>>
-      try {
-        outcome = await resumeInProcess(reopened, engagement.id)
-      } finally {
-        restoreEnv()
-      }
-
-      if (outcome.executed.length !== 1 || outcome.executed[0] !== insertedId) {
-        throw new Error(`DIAG resume executed ${JSON.stringify(outcome.executed)} message=${JSON.stringify(outcome.result)}`)
-      }
+      const executedOut = join(workRoot, "resume-llm-executed.json")
+      const resumed = runChild(
+        "resume-final",
+        dbPath,
+        engagement.id,
+        { ARGUS_MAX_REPLANS: "99", ARGUS_LLM_MAX_REPLANS: "99" },
+        executedOut,
+      )
+      expectCleanExit(resumed)
+      expect(executedBy(executedOut)).toEqual([insertedId])
       expect(llmInsertedPhases(reopened.getLatestCheckpoint(engagement.id)!)).toHaveLength(1)
       expect(reopened.getLatestCheckpoint(engagement.id)!.replanUsage).toEqual({ rule: 0, llm: 1 })
       expect(reopened.getEngagement(engagement.id)!.status).toBe("COMPLETED")

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "fs"
+import { mkdtempSync, readFileSync, rmSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { spawnSync } from "child_process"
@@ -23,24 +23,10 @@ const FIXTURE = join(import.meta.dir, "fixtures", "replan-crash-child.ts")
 const PACKAGE_ROOT = join(import.meta.dir, "../../../..")
 
 /**
- * Restore environment variables exactly, including the difference between
- * "unset" and "set to an empty string". `delete` on a variable this test never
- * set would erase a value inherited from `.env` or the developer's shell and
- * contaminate every later test in the run, so ownership is explicit here.
+ * The post-crash stages run in genuinely new processes (`resume-final`), so this
+ * file never mutates its own `process.env`: a value inherited from `.env` or the
+ * developer's shell cannot be erased or masked by these tests.
  */
-function captureEnv(names: string[]): () => void {
-  const saved = names.map((name) => ({
-    name,
-    wasSet: Object.prototype.hasOwnProperty.call(process.env, name),
-    value: process.env[name],
-  }))
-  return () => {
-    for (const { name, wasSet, value } of saved) {
-      if (wasSet) process.env[name] = value ?? ""
-      else delete process.env[name]
-    }
-  }
-}
 
 let workRoot: string
 const cleanup: string[] = []
@@ -71,17 +57,33 @@ function forgetEngagement(engagementId: string): void {
 }
 
 function runChild(
-  mode: "fresh" | "resume",
+  mode: "fresh" | "resume" | "resume-final",
   dbPath: string,
   engagementId: string,
   env: Record<string, string>,
+  executedOutPath?: string,
 ) {
-  return spawnSync(process.execPath, ["run", FIXTURE, mode, dbPath, engagementId], {
+  const args = ["run", FIXTURE, mode, dbPath, engagementId]
+  if (executedOutPath) args.push(executedOutPath)
+  return spawnSync(process.execPath, args, {
     cwd: PACKAGE_ROOT,
     env: { ...process.env, ARGUS_LLM_MAX_REPLANS: "0", ...env },
     encoding: "utf8",
     timeout: 120_000,
   })
+}
+
+function expectCleanExit(child: ReturnType<typeof runChild>): void {
+  if (child.status !== 0) {
+    throw new Error(
+      `resume fixture exited ${child.status}\nstdout:\n${child.stdout}\nstderr:\n${child.stderr}`,
+    )
+  }
+}
+
+/** The phases the post-crash process actually executed, in order. */
+function executedBy(path: string): string[] {
+  return JSON.parse(readFileSync(path, "utf8")) as string[]
 }
 
 function expectCrashExit(child: ReturnType<typeof runChild>): void {
@@ -91,28 +93,6 @@ function expectCrashExit(child: ReturnType<typeof runChild>): void {
         `stdout:\n${child.stdout}\nstderr:\n${child.stderr}`,
     )
   }
-}
-
-/** Execute the remaining plan with a stub, recording exactly what runs. */
-async function resumeInProcess(store: EngagementStore, engagementId: string) {
-  const { resumeCommand } = await import("@argus/commands/resume")
-  const executed: string[] = []
-  const result = await resumeCommand(engagementId, {
-    storeOverride: store,
-    bridgeOverride: { connect: async () => {}, disconnect: async () => {} } as never,
-    executorOverride: {
-      loadGates() {},
-      setOnProgress() {},
-      async execute(phase: { phaseId: string }) {
-        executed.push(phase.phaseId)
-        return {
-          phaseId: phase.phaseId, status: "completed", findings: [], artifacts: [], errors: [], durationMs: 0,
-        } as never
-      },
-    } as never,
-    onProgress: () => {},
-  })
-  return { executed, result }
 }
 
 describe("replan crash window (hard process termination)", () => {
@@ -146,21 +126,22 @@ describe("replan crash window (hard process termination)", () => {
       const storedPhases = reopened.getPhases(engagement.id)
       expect(storedPhases.find((phase) => phase.id === "replan-1-manual")?.status).toBe("RUNNING")
 
-      // Resume with an environment that asks for a much larger budget: the
-      // recorded limit is the approval, not the current environment.
-      const restoreEnv = captureEnv(["ARGUS_MAX_REPLANS", "ARGUS_LLM_MAX_REPLANS"])
-      process.env.ARGUS_MAX_REPLANS = "99"
-      process.env.ARGUS_LLM_MAX_REPLANS = "99"
-      let outcome: Awaited<ReturnType<typeof resumeInProcess>>
-      try {
-        outcome = await resumeInProcess(reopened, engagement.id)
-      } finally {
-        restoreEnv()
-      }
+      // A new process resumes with an environment that asks for a much larger
+      // budget: the recorded limit is the approval, not the current environment.
+      const executedOut = join(workRoot, "fresh-executed.json")
+      const resumed = runChild(
+        "resume-final",
+        dbPath,
+        engagement.id,
+        { ARGUS_MAX_REPLANS: "99", ARGUS_LLM_MAX_REPLANS: "99" },
+        executedOut,
+      )
+      expectCleanExit(resumed)
+      const executed = executedBy(executedOut)
 
       // The inserted phase survived, ran exactly once, and did not reappear.
-      expect(outcome.executed[0]).toBe("replan-1-manual")
-      expect(outcome.executed.filter((id) => id === "replan-1-manual")).toHaveLength(1)
+      expect(executed[0]).toBe("replan-1-manual")
+      expect(executed.filter((id) => id === "replan-1-manual")).toHaveLength(1)
       expect(
         reopened.getAuditLog(engagement.id).filter((entry) => entry.eventType === "REPLAN_INSERT"),
       ).toHaveLength(1)
@@ -178,7 +159,15 @@ describe("replan crash window (hard process termination)", () => {
     store.updateStatus(engagement.id, "INTERRUPTED")
     forgetEngagement(engagement.id)
 
-    const startedAt = new Date(Date.parse(engagement.createdAt) + 1000).toISOString()
+    // The fabricated timeline must sit in the *past*. The child process writes
+    // its own crash checkpoint with the real clock, and validateCheckpoint
+    // correctly refuses a checkpoint older than the run's start
+    // ("checkpointAt precedes startedAt"). Anchoring startedAt one second after
+    // creation put the run's start in the future on a fast runner — Linux CI
+    // resumed the engagement in well under a second — so the resumed run was
+    // rejected and executed nothing, while macOS took over a second to boot the
+    // child and passed. Creation time is in the past by construction.
+    const startedAt = new Date(Date.parse(engagement.createdAt)).toISOString()
     const plan = {
       workflow: "full_assessment",
       phases: [
@@ -200,7 +189,7 @@ describe("replan crash window (hard process termination)", () => {
       {
         id: "phase-recon", engagementId: engagement.id, name: "recon", status: "COMPLETED" as const,
         capabilities: [], executionMode: "sequential" as const, replanCycle: false,
-        startedAt, completedAt: new Date(Date.parse(startedAt) + 1000).toISOString(),
+        startedAt, completedAt: new Date(Date.parse(startedAt) + 1).toISOString(),
       },
       {
         id: "phase-sqlmap", engagementId: engagement.id, name: "sqlmap", status: "PENDING" as const,
@@ -227,7 +216,7 @@ describe("replan crash window (hard process termination)", () => {
         costUsd: 0, costKnown: true, toolCalls: 1, requestCount: 0,
       },
       startedAt,
-      now: new Date(Date.parse(startedAt) + 2000),
+      now: new Date(Date.parse(startedAt) + 1),
     }))
     store.close()
 
@@ -252,12 +241,18 @@ describe("replan crash window (hard process termination)", () => {
       expect(reopened.getPhases(engagement.id).find((phase) => phase.id === inserted[0].phaseId)?.status)
         .toBe("RUNNING")
 
-      const outcome = await resumeInProcess(reopened, engagement.id)
       const insertedId = inserted[0].phaseId
+      const executedOut = join(workRoot, "resumed-executed.json")
+      const resumed = runChild(
+        "resume-final",
+        dbPath,
+        engagement.id,
+        { ARGUS_MAX_REPLANS: "99", ARGUS_LLM_MAX_REPLANS: "99" },
+        executedOut,
+      )
+      expectCleanExit(resumed)
       // Nothing disappeared, and nothing ran twice.
-      if (JSON.stringify(outcome.executed) !== JSON.stringify([insertedId])) {
-        throw new Error(`DIAG resume executed ${JSON.stringify(outcome.executed)} message=${JSON.stringify(outcome.result)}`)
-      }
+      expect(executedBy(executedOut)).toEqual([insertedId])
       expect(
         reopened.getAuditLog(engagement.id).filter((entry) => entry.eventType === "REPLAN_INSERT"),
       ).toHaveLength(1)
