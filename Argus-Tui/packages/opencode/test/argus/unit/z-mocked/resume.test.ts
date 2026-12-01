@@ -158,6 +158,8 @@ describe("resumeCommand degradation reporting", () => {
       planDegradations?: string[]
       limits?: Record<string, number | string | null>
       replanUsage?: { rule: number; llm: number }
+      replanCycle?: boolean
+      findings?: Array<Record<string, unknown>>
     } = {},
   ) {
     const { buildCheckpoint } = await import("../../../../src/argus/engagement/checkpoint")
@@ -180,7 +182,7 @@ describe("resumeCommand degradation reporting", () => {
           config: {},
           previousPhaseResults: [],
           toolExecution: "sequential" as const,
-          replanCycle: true,
+          replanCycle: options.replanCycle ?? true,
         },
         {
           phaseId: "phase-scan",
@@ -191,7 +193,7 @@ describe("resumeCommand degradation reporting", () => {
           config: {},
           previousPhaseResults: [],
           toolExecution: "sequential" as const,
-          replanCycle: true,
+          replanCycle: options.replanCycle ?? true,
         },
       ],
       errorRecovery: {},
@@ -206,7 +208,7 @@ describe("resumeCommand degradation reporting", () => {
         status: "COMPLETED" as const,
         capabilities: [],
         executionMode: "sequential" as const,
-        replanCycle: true,
+        replanCycle: options.replanCycle ?? true,
         startedAt: started,
         completedAt: new Date(Date.parse(started) + 1000).toISOString(),
       },
@@ -217,10 +219,13 @@ describe("resumeCommand degradation reporting", () => {
         status: "PENDING" as const,
         capabilities: [],
         executionMode: "sequential" as const,
-        replanCycle: true,
+        replanCycle: options.replanCycle ?? true,
       },
     ]
     store.savePhases(engagement.id, phases)
+    if (options.findings?.length) {
+      store.saveFindings(engagement.id, options.findings as never)
+    }
     store.saveCheckpoint(
       buildCheckpoint({
         engagement,
@@ -310,6 +315,61 @@ describe("resumeCommand degradation reporting", () => {
       .find((entry) => entry.message.includes("reconstructed 2 prior replan cycle(s)"))
     expect(reconstructed).toBeDefined()
     expect(store.getLatestCheckpoint(engagement.id)?.replanUsage).toEqual({ rule: 2, llm: 2 })
+  })
+
+  test("a legacy checkpoint with recorded replan cycles gets no fresh LLM allowance", async () => {
+    const now = new Date().toISOString()
+    const { store, engagement } = await seedResume("resume-replan-budget-legacy-enforced", {
+      limits: { maxReplans: 2, llmMaxReplans: 2 },
+      // No rule cycles spent, so the rule budget is still available: replanning
+      // is genuinely reachable and the test cannot pass by never replanning.
+      replanCycle: false,
+      // A subtype that maps to a capability no phase has executed.
+      findings: [{
+        id: "finding-graphql-1",
+        title: "GraphQL endpoint exposed",
+        severity: "MEDIUM",
+        confidence: "MEDIUM",
+        status: "PENDING",
+        description: "GraphQL endpoint accepts introspective queries",
+        subtype: "graphql",
+        tool: "web_scanner",
+        phase: "recon",
+        created_at: now,
+        updated_at: now,
+        url: "https://example.com/graphql",
+      }],
+    })
+    store.appendAuditLog(engagement.id, "REPLAN_INSERT", "Inserting 4 replan phase(s) at position 1")
+    store.appendAuditLog(engagement.id, "REPLAN_INSERT", "Inserting 2 replan phase(s) at position 6")
+    const { resumeCommand } = await import("../../../../src/argus/commands/resume")
+    const events: string[] = []
+
+    await resumeCommand(engagement.id, {
+      storeOverride: store,
+      bridgeOverride: bridge,
+      executorOverride: executorReturning({ status: "completed" }),
+      onProgress: (event) => { events.push(JSON.stringify(event)) },
+    })
+
+    // The prior cycles were reconstructed from the audit log...
+    expect(
+      store.getAuditLog(engagement.id).some((entry) =>
+        entry.message.includes("reconstructed 2 prior replan cycle(s)")),
+    ).toBe(true)
+
+    // ...replanning actually ran (the rule path inserted one phase)...
+    const inserts = store.getAuditLog(engagement.id).filter((entry) => entry.eventType === "REPLAN_INSERT")
+    expect(inserts.length).toBe(3)
+
+    // ...but the LLM was never consulted, because its allowance was already
+    // spent. Emitting either event means the local LLM replan path ran.
+    const emitted = events.join("\n")
+    expect(emitted).not.toContain("llm_replan_analysis")
+    expect(emitted).not.toContain("llm_planning_error")
+
+    // The spent allowance is carried forward, not reset to zero.
+    expect(store.getLatestCheckpoint(engagement.id)?.replanUsage).toEqual({ rule: 1, llm: 2 })
   })
 
   test("emits degradation lines for skipped coverage and failed phases", async () => {
