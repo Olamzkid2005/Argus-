@@ -358,6 +358,22 @@ export async function resumeCommand(
       `Restored replan usage from checkpoint: rule=${replanCount}/${storedLimitNumber("maxReplans") ?? "default"} ` +
         `llm=${llmReplanCount}/${storedLimitNumber("llmMaxReplans") ?? "default"}`,
     )
+  } else {
+    // Checkpoints written before replanUsage existed carry no LLM counter. The
+    // audit log still records one REPLAN_INSERT per cycle that inserted phases,
+    // so such a run cannot silently regain its whole allowance on the next
+    // restart. Every cycle is counted, rule-driven ones included: that errs
+    // toward suppressing a replan, never toward exceeding the approved limit.
+    llmReplanCount = store
+      .getAuditLog(engagementId)
+      .filter((entry) => entry.eventType === "REPLAN_INSERT").length
+    if (llmReplanCount > 0) {
+      store.appendAuditLog(
+        engagementId,
+        "RESUME_REPLAN_BUDGET",
+        `No replan usage snapshot in the checkpoint; reconstructed ${llmReplanCount} prior replan cycle(s) from the audit log`,
+      )
+    }
   }
 
   // Execute phases with replan support

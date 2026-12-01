@@ -289,6 +289,29 @@ describe("resumeCommand degradation reporting", () => {
     expect(store.getLatestCheckpoint(engagement.id)?.replanUsage).toEqual({ rule: 2, llm: 2 })
   })
 
+  test("reconstructs prior replan cycles from the audit log when the checkpoint has no snapshot", async () => {
+    const { store, engagement } = await seedResume("resume-replan-budget-legacy", {
+      limits: { maxReplans: 2, llmMaxReplans: 2 },
+    })
+    // A checkpoint written before replanUsage existed: the only record of the
+    // cycles already spent is the audit log itself.
+    store.appendAuditLog(engagement.id, "REPLAN_INSERT", "Inserting 4 replan phase(s) at position 1")
+    store.appendAuditLog(engagement.id, "REPLAN_INSERT", "Inserting 2 replan phase(s) at position 6")
+    const { resumeCommand } = await import("../../../../src/argus/commands/resume")
+
+    await resumeCommand(engagement.id, {
+      storeOverride: store,
+      bridgeOverride: bridge,
+      executorOverride: executorReturning({ status: "completed" }),
+    })
+
+    const reconstructed = store
+      .getAuditLog(engagement.id)
+      .find((entry) => entry.message.includes("reconstructed 2 prior replan cycle(s)"))
+    expect(reconstructed).toBeDefined()
+    expect(store.getLatestCheckpoint(engagement.id)?.replanUsage).toEqual({ rule: 2, llm: 2 })
+  })
+
   test("emits degradation lines for skipped coverage and failed phases", async () => {
     const { store, engagement } = await seedResume("resume-degraded", {
       planDegradations: ["reporting (no installed tool for report_generation)"],
