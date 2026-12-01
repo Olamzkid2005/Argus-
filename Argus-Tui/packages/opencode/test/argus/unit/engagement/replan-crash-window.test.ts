@@ -255,7 +255,9 @@ describe("replan crash window (hard process termination)", () => {
       const outcome = await resumeInProcess(reopened, engagement.id)
       const insertedId = inserted[0].phaseId
       // Nothing disappeared, and nothing ran twice.
-      expect(outcome.executed).toEqual([insertedId])
+      if (JSON.stringify(outcome.executed) !== JSON.stringify([insertedId])) {
+        throw new Error(`DIAG resume executed ${JSON.stringify(outcome.executed)} message=${JSON.stringify(outcome.result)}`)
+      }
       expect(
         reopened.getAuditLog(engagement.id).filter((entry) => entry.eventType === "REPLAN_INSERT"),
       ).toHaveLength(1)
