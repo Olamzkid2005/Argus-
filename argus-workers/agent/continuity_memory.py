@@ -45,10 +45,13 @@ from agent.continuity_repository import (
     AGENT_STARTED,
     BUDGET_RECORDED,
     CONTEXT_COMPACTED,
+    CONTEXT_RECORDED,
     CONTEXT_SUBMITTED,
     HYPOTHESIS_RECORDED,
     LLM_DECISION,
     OBSERVATION_RECORDED,
+    PLAN_RECORDED,
+    PLAN_STEP_SKIPPED,
     TOOL_COMPLETED,
     TOOL_STARTED,
     ContinuityEvent,
@@ -89,6 +92,13 @@ class EngagementMemory:
     covered_through_sequence: int = 0
     objective: str = ""
     current_phase: str = ""
+    # The logical ReAct execution this memory belongs to. It survives worker
+    # restarts; the worker's session id does not.
+    continuity_id: str = ""
+    # Authorization reference recorded when the run started. A resumed run
+    # compares this with its own resolved scope; it is a reference, not the
+    # authorization itself.
+    scope_reference: dict = field(default_factory=dict)
     session_id: str = ""
     executions: int = 0
     executed_tools: list[str] = field(default_factory=list)
@@ -109,6 +119,13 @@ class EngagementMemory:
     compaction_summaries: list[dict] = field(default_factory=list)
     budget: dict = field(default_factory=dict)
     paused: dict | None = None
+    # Durable plan: {plan_id, steps: [{tool, arguments, source, action_id}],
+    # next_index, provenance}. Restoring it is what makes a resumed run continue
+    # the original plan instead of replanning over it.
+    plan: dict | None = None
+    plan_history: list[dict] = field(default_factory=list)
+    # Digests of the context packets the model was given, in order.
+    context_references: list[dict] = field(default_factory=list)
     last_event_sequence: int = 0
 
     # -- derived views used by the context reconstructor --
@@ -186,8 +203,56 @@ def _reduce_agent_started(memory: EngagementMemory, event: ContinuityEvent) -> N
     memory.objective = str(event.payload.get("objective", "")) or memory.objective
     memory.current_phase = event.phase or memory.current_phase
     memory.session_id = event.session_id or memory.session_id
+    memory.continuity_id = str(event.payload.get("continuity_id", "")) or memory.continuity_id
+    reference = event.payload.get("scope_reference")
+    if isinstance(reference, dict) and reference:
+        memory.scope_reference = dict(reference)
     if event.payload.get("engagement_id"):
         memory.engagement_id = str(event.payload["engagement_id"])
+
+
+def _reduce_plan_recorded(memory: EngagementMemory, event: ContinuityEvent) -> None:
+    plan = {
+        "plan_id": str(event.payload.get("plan_id", "")),
+        "steps": list(event.payload.get("steps") or []),
+        "next_index": int(event.payload.get("step_index", 0) or 0),
+        "provenance": str(event.payload.get("provenance", "")),
+        "phase": event.phase or "",
+        "sequence": event.sequence,
+    }
+    if memory.plan and memory.plan.get("plan_id") != plan["plan_id"]:
+        # A replan is a new recorded plan; the previous one stays in history so a
+        # recovery can explain why the plan changed.
+        _append_capped(memory.plan_history, memory.plan, MAX_SUMMARIES)
+    memory.plan = plan
+
+
+def _reduce_plan_step_skipped(memory: EngagementMemory, event: ContinuityEvent) -> None:
+    if not memory.plan or memory.plan.get("plan_id") != event.payload.get("plan_id"):
+        return
+    index = int(event.payload.get("step_index", 0) or 0)
+    memory.plan["next_index"] = max(memory.plan.get("next_index", 0), index + 1)
+    _append_capped(
+        memory.plan.setdefault("skipped", []),
+        {"step_index": index, "reason": event.payload.get("reason", "")},
+        MAX_FAILURES,
+    )
+
+
+def _reduce_context_recorded(memory: EngagementMemory, event: ContinuityEvent) -> None:
+    reference = {
+        "context_digest": str(event.payload.get("context_digest", "")),
+        "context_chars": event.payload.get("context_chars", 0),
+        "model": event.payload.get("model", ""),
+        "provider": event.payload.get("provider", ""),
+        "prompt_version": event.payload.get("prompt_version", ""),
+        "sequence": event.sequence,
+    }
+    if not any(
+        item.get("context_digest") == reference["context_digest"]
+        for item in memory.context_references
+    ):
+        _append_capped(memory.context_references, reference, MAX_OBSERVATIONS)
 
 
 def _reduce_context_submitted(memory: EngagementMemory, event: ContinuityEvent) -> None:
@@ -214,7 +279,25 @@ def _reduce_llm_decision(memory: EngagementMemory, event: ContinuityEvent) -> No
     memory.current_phase = event.phase or memory.current_phase
 
 
+def _advance_plan_position(memory: EngagementMemory, event: ContinuityEvent) -> None:
+    """Move the durable plan cursor past a step that was dispatched or completed.
+
+    Only steps belonging to the recorded plan move it: a decision from another
+    plan (a replan, or the next phase) must not advance this one.
+    """
+    plan = memory.plan
+    if not plan:
+        return
+    if str(event.payload.get("plan_id", "")) not in ("", plan.get("plan_id")):
+        return
+    step_index = event.payload.get("step_index")
+    if not isinstance(step_index, int) or isinstance(step_index, bool):
+        return
+    plan["next_index"] = max(int(plan.get("next_index", 0)), step_index + 1)
+
+
 def _reduce_tool_started(memory: EngagementMemory, event: ContinuityEvent) -> None:
+    _advance_plan_position(memory, event)
     action = {
         "action_id": event.action_id,
         "tool": event.tool,
@@ -232,6 +315,7 @@ def _reduce_tool_started(memory: EngagementMemory, event: ContinuityEvent) -> No
 
 
 def _reduce_tool_completed(memory: EngagementMemory, event: ContinuityEvent) -> None:
+    _advance_plan_position(memory, event)
     action = {
         "action_id": event.action_id,
         "tool": event.tool,
@@ -328,6 +412,20 @@ def _reduce_observation_recorded(memory: EngagementMemory, event: ContinuityEven
             {"tool": event.payload.get("source_tool", event.tool), "reason": value, "sequence": event.sequence},
             MAX_FAILURES,
         )
+    elif kind == "verification":
+        # The driver's verdict on an execution arrives after dispatch; it is
+        # state, so it must survive a restart even though the completion event
+        # was written earlier.
+        _append_capped(
+            memory.verification_results,
+            {
+                "tool": event.payload.get("source_tool", event.tool),
+                "action_id": event.action_id,
+                "value": value,
+                "sequence": event.sequence,
+            },
+            MAX_FAILURES,
+        )
 
 
 def _reduce_hypothesis_recorded(memory: EngagementMemory, event: ContinuityEvent) -> None:
@@ -392,6 +490,9 @@ _REDUCERS = {
     CONTEXT_COMPACTED: _reduce_context_compacted,
     HYPOTHESIS_RECORDED: _reduce_hypothesis_recorded,
     BUDGET_RECORDED: _reduce_budget_recorded,
+    PLAN_RECORDED: _reduce_plan_recorded,
+    PLAN_STEP_SKIPPED: _reduce_plan_step_skipped,
+    CONTEXT_RECORDED: _reduce_context_recorded,
 }
 
 

@@ -1028,12 +1028,16 @@ class ContinuityCompactor:
         scope_reference: dict | None,
     ) -> CompactionSnapshot:
         memory = full.memory
+        recorded_reference = scope_reference or memory.scope_reference
         authorization = {
-            # Verbatim from the caller: compaction records authorization, it
-            # does not derive or widen it.
-            "reference": dict(scope_reference or {}),
-            "source": "caller" if scope_reference else "unrecorded",
-            "recorded_sequence": covered if scope_reference else None,
+            # Verbatim from the caller (or from the run's own agent_started
+            # event): compaction records authorization, it never derives,
+            # widens or re-infers it.
+            "reference": dict(recorded_reference or {}),
+            "source": "caller" if scope_reference else (
+                "agent_started" if recorded_reference else "unrecorded"
+            ),
+            "recorded_sequence": covered if recorded_reference else None,
         }
         return CompactionSnapshot(
             engagement_id=engagement_id,

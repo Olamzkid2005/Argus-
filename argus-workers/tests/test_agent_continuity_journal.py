@@ -32,6 +32,9 @@ from agent.continuity_repository import (
     EVENT_TYPES,
     HYPOTHESIS_RECORDED,
     LLM_DECISION,
+    PLAN_RECORDED,
+    PLAN_STEP_SKIPPED,
+    CONTEXT_RECORDED,
     OBSERVATION_RECORDED,
     TOOL_COMPLETED,
     TOOL_STARTED,
@@ -205,6 +208,12 @@ def test_all_declared_event_types_are_recordable(journal):
         AGENT_RESUMED: {"restored_from_sequence": 1},
         HYPOTHESIS_RECORDED: {"hypothesis": "BOLA on /api/accounts/{id}"},
         BUDGET_RECORDED: {"spent_usd": 0.4, "remaining_usd": 9.6},
+        PLAN_RECORDED: {
+            "plan_id": "plan-1",
+            "steps": [{"tool": "nuclei", "arguments": {}, "source": "deterministic"}],
+        },
+        PLAN_STEP_SKIPPED: {"plan_id": "plan-1", "step_index": 0, "reason": "duplicate"},
+        CONTEXT_RECORDED: {"context_digest": "sha256:abc", "context_chars": 120},
     }
     for event_type in EVENT_TYPES:
         journal.append(

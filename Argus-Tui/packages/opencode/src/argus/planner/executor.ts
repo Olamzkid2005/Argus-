@@ -102,6 +102,12 @@ export type HybridActionOutcome =
   | "blocked"
   | "skipped"
   | "timed-out"
+  /**
+   * Dispatch happened but no outcome was recorded (worker restarted between
+   * execution and acknowledgement). Deliberately distinct from `failed` and
+   * from `succeeded-empty`: nothing about the target was proven either way.
+   */
+  | "ambiguous"
 
 export interface HybridActionRecord {
   actionId?: string
@@ -1173,6 +1179,7 @@ export class InProcessExecutor implements PhaseExecutor {
       pipeline,
       context: { previousFindings: phase.previousPhaseResults },
       engagementId: phase.config?.engagementId as string | undefined,
+      continuityId: phase.config?.continuityId as string | undefined,
       ...(await this.workerLlm()),
     })
     const hypotheses = session.hypotheses ?? []
@@ -1213,6 +1220,10 @@ export class InProcessExecutor implements PhaseExecutor {
         done = true
         break
       }
+      // Stage 3: an action that was dispatched by a previous worker and never
+      // observed has an unknown outcome. Re-running it could repeat a security
+      // action; acknowledge the ambiguity and stop this phase for a human or a
+      // fresh plan, rather than guessing.
       const workerAction = provenanceForAction({
         reasoning: next.reasoning,
         args: next.arguments,
@@ -1223,6 +1234,31 @@ export class InProcessExecutor implements PhaseExecutor {
       ): void => {
         const { source = workerAction.source, ...rest } = record
         recordOutcome({ ...rest, ...workerAction, source })
+      }
+      if (next.requires_reconciliation && next.action_id) {
+        const reason =
+          "Recovered action " +
+          next.action_id +
+          " was dispatched but never acknowledged; outcome unknown, not re-executed"
+        errors.push(reason)
+        recordHybridOutcome({
+          actionId: next.action_id,
+          tool: next.tool,
+          capability: this.actionCapability(next.tool, phase, pipeline),
+          outcome: "ambiguous",
+          detail: reason,
+        })
+        await this.bridge.agentObserve({
+          session_id: session.session_id,
+          action_id: next.action_id,
+          tool: next.tool,
+          arguments: next.arguments ?? {},
+          reasoning: next.reasoning,
+          success: false,
+          summary: reason,
+        })
+        done = true
+        break
       }
 
       // 2.2: validate the selected action before dispatch. Unknown tools
@@ -1482,6 +1518,10 @@ export class InProcessExecutor implements PhaseExecutor {
           toolTimeout,
           execOptions.cacheMode,
           phase.config?.engagementId as string | undefined,
+          {
+            actionId: next.action_id,
+            continuityId: phase.config?.continuityId as string | undefined,
+          },
         )
         const durationMs = Date.now() - toolStartTime
 

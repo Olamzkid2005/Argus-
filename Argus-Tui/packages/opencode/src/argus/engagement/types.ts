@@ -146,4 +146,12 @@ export interface PhaseRecord {
   completedAt?: string
   error?: string
   replanCycle: boolean
+  /**
+   * Stable identity of the logical ReAct execution for this engagement run.
+   *
+   * A restarted Python worker gets a new ephemeral `session_id`; this id is
+   * what lets it resume the same execution instead of starting another one.
+   * Persisted before the first tool runs, so a crash mid-phase can be resumed.
+   */
+  continuityId?: string
 }

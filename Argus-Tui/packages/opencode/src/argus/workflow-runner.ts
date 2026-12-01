@@ -1405,6 +1405,15 @@ export class WorkflowRunner {
       phase.config.engagementId = engagementId
     }
 
+    // One logical ReAct execution per engagement run, shared by that run's phase
+    // sessions. Written into the durable phase record before execution starts so
+    // a restarted worker resumes the same execution instead of opening a second
+    // one under the same engagement.
+    const continuityId = `RUN-${engagementId}`.slice(0, 128)
+    for (const phase of plan.phases) {
+      phase.config.continuityId = continuityId
+    }
+
     // ── 5. Create phase records ──
     const phaseRecords = new Map<string, PhaseRecord>()
     for (const p of plan.phases) {
@@ -1416,6 +1425,7 @@ export class WorkflowRunner {
         capabilities: p.requiredCapabilities,
         executionMode: p.toolExecution ?? "sequential",
         replanCycle: p.replanCycle ?? false,
+        continuityId,
       }
       phaseRecords.set(p.phaseId, record)
     }

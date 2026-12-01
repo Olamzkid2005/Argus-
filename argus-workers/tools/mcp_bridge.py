@@ -166,28 +166,19 @@ class MCPToolBridge:
         scope_validator = None
         if self.engagement_id:
             try:
-                from orchestrator_pkg.engagement import EngagementService
+                from tools.effective_scope import resolve_effective_scope
                 from tools.scope_validator import ScopeValidator
 
-                authorized_scope = EngagementService.load_authorized_scope(
-                    self.engagement_id
+                # One resolver decides the effective scope (engagement record,
+                # declared allowlist, explicit unscoped override, deny-all or an
+                # unreachable authority) and the validator enforces exactly that
+                # answer. Re-deriving the environment fallback here would let the
+                # execution path disagree with the authorization reference that
+                # was recorded when the run started.
+                effective = resolve_effective_scope(self.engagement_id)
+                scope_validator = ScopeValidator(
+                    self.engagement_id, effective.scope, scope_resolved=True
                 )
-                # A TUI engagement lives in its own SQLite store, so the worker
-                # finds no PostgreSQL scope row for it. The declared allowlist
-                # (ARGUS_SCOPE_MODE=allowlist + ARGUS_ALLOWED_TARGETS) is still a
-                # real scope: validate against it rather than running with the
-                # guard switched off. Without either, behavior is unchanged
-                # (no validator, which ScopeValidator treats as fail-closed).
-                _env_scope = os.environ.get(
-                    "ARGUS_ALLOWED_TARGETS", ""
-                ).strip() and os.environ.get("ARGUS_SCOPE_MODE", "").lower() in (
-                    "allowlist",
-                    "enforce",
-                )
-                if authorized_scope or _env_scope:
-                    scope_validator = ScopeValidator(
-                        self.engagement_id, authorized_scope
-                    )
             except Exception as e:
                 logger.warning(
                     "Could not create scope validator for engagement %s: %s",

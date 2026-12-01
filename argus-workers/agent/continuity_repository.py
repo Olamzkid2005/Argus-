@@ -70,6 +70,13 @@ CONTEXT_COMPACTED = "context_compacted"
 AGENT_RESUMED = "agent_resumed"
 HYPOTHESIS_RECORDED = "hypothesis_recorded"
 BUDGET_RECORDED = "budget_recorded"
+# Stage 3: the ordered plan is durable state, not a per-process cache.
+PLAN_RECORDED = "plan_recorded"
+PLAN_STEP_SKIPPED = "plan_step_skipped"
+# Stage 3: what the model was actually given, so a recovery can prove it saw the
+# same context (digest + provider/model identity; the packet itself lives in the
+# continuity archive, outside the journal's text cap).
+CONTEXT_RECORDED = "context_recorded"
 
 EVENT_TYPES: tuple[str, ...] = (
     AGENT_STARTED,
@@ -83,6 +90,9 @@ EVENT_TYPES: tuple[str, ...] = (
     AGENT_RESUMED,
     HYPOTHESIS_RECORDED,
     BUDGET_RECORDED,
+    PLAN_RECORDED,
+    PLAN_STEP_SKIPPED,
+    CONTEXT_RECORDED,
 )
 
 #: Event types that must name the tool they concern.
@@ -95,6 +105,9 @@ _REQUIRED_PAYLOAD_KEYS: dict[str, tuple[str, ...]] = {
     AGENT_PAUSED: ("reason",),
     CONTEXT_COMPACTED: ("covered_through_sequence", "summary"),
     HYPOTHESIS_RECORDED: ("hypothesis",),
+    PLAN_RECORDED: ("plan_id", "steps"),
+    PLAN_STEP_SKIPPED: ("plan_id", "step_index", "reason"),
+    CONTEXT_RECORDED: ("context_digest",),
 }
 
 #: Longest text field kept verbatim. Tool output can be megabytes; a journal

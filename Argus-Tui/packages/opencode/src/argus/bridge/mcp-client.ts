@@ -615,7 +615,20 @@ export class WorkersBridge {
     }
   }
 
-  async callTool(name: string, args: unknown, timeoutMs?: number, cacheMode?: CacheMode, engagementId?: string): Promise<ToolResult> {
+  async callTool(
+    name: string,
+    args: unknown,
+    timeoutMs?: number,
+    cacheMode?: CacheMode,
+    engagementId?: string,
+    /**
+     * Stage 3 dispatch correlation. `actionId` is the id `agent_next` issued, so
+     * the worker records "this action actually started" against the same
+     * identity the driver will later acknowledge. `continuityId` keeps that
+     * record on the run's stable logical session across worker restarts.
+     */
+    actionContext?: { actionId?: string; continuityId?: string },
+  ): Promise<ToolResult> {
     const now = Date.now()
     // Circuit breaker check — only for LLM-related tools (Gap 9.2 fix)
     // Non-LLM tools (nmap, nuclei, gau, etc.) bypass this check entirely
@@ -631,7 +644,14 @@ export class WorkersBridge {
       // resumed run has no alternate authorization path.
       const raw = await this.sendRequest(
         "call_tool",
-        { name, arguments: args, cache_mode: cacheMode, ...(engagementId ? { engagement_id: engagementId } : {}) },
+        {
+          name,
+          arguments: args,
+          cache_mode: cacheMode,
+          ...(engagementId ? { engagement_id: engagementId } : {}),
+          ...(actionContext?.actionId ? { action_id: actionContext.actionId } : {}),
+          ...(actionContext?.continuityId ? { continuity_id: actionContext.continuityId } : {}),
+        },
         timeoutMs ?? 600000,
       ) // default 10min for security tools
       // Success — reset circuit breaker
@@ -862,6 +882,12 @@ export class WorkersBridge {
     context?: Record<string, any>
     engagementId?: string
     /**
+     * Stable logical ReAct execution id (from the engagement checkpoint). Omitted
+     * only by callers that predate it; the worker then derives a deterministic id
+     * from the engagement, so a restart still resumes the same run.
+     */
+    continuityId?: string
+    /**
      * The model the Python worker should use. Supplied by the planner so one
      * run uses one model — the worker has no provider registry of its own.
      *
@@ -886,8 +912,49 @@ export class WorkersBridge {
           baseUrl: string
           directory: string
         }
-  }): Promise<{ session_id: string; plan: string[]; reasoning: string; phase: string; hypotheses?: Array<{ id: string; description: string; confidence: number; status: string }> }> {
-    return this.sendRequest("agent_init", params, AGENT_PLANNING_TIMEOUT_MS) as Promise<{ session_id: string; plan: string[]; reasoning: string; phase: string; hypotheses?: Array<{ id: string; description: string; confidence: number; status: string }> }>
+  }): Promise<{
+    session_id: string
+    plan: string[]
+    reasoning: string
+    phase: string
+    hypotheses?: Array<{ id: string; description: string; confidence: number; status: string }>
+    /** Stage 3 recovery state: whether this worker resumed a recorded execution. */
+    continuity_id?: string
+    recovered?: boolean
+    restored_plan?: boolean
+    plan_step?: number
+    authorization_changed?: boolean
+    continuity_unavailable?: boolean
+    outstanding_action?: {
+      action_id: string
+      tool: string
+      arguments?: Record<string, string>
+      status?: string
+      plan_id?: string
+      step_index?: number
+    } | null
+  }> {
+    return this.sendRequest("agent_init", params, AGENT_PLANNING_TIMEOUT_MS) as Promise<{
+      session_id: string
+      plan: string[]
+      reasoning: string
+      phase: string
+      hypotheses?: Array<{ id: string; description: string; confidence: number; status: string }>
+      continuity_id?: string
+      recovered?: boolean
+      restored_plan?: boolean
+      plan_step?: number
+      authorization_changed?: boolean
+      continuity_unavailable?: boolean
+      outstanding_action?: {
+        action_id: string
+        tool: string
+        arguments?: Record<string, string>
+        status?: string
+        plan_id?: string
+        step_index?: number
+      } | null
+    }>
   }
 
   async agentNext(params: {
@@ -895,8 +962,48 @@ export class WorkersBridge {
     trigger?: "stuck" | "new_finding" | "phase_complete"
     /** Max iterations for this agent session — TS caps the Python loop (blocker 32). */
     max_iterations?: number
-  }): Promise<{ action_id?: string; tool?: string; arguments?: Record<string, string>; session_id: string; engagement_id?: string; reasoning: string; provenance?: string; done: boolean; iteration?: number }> {
-    return this.sendRequest("agent_next", params, AGENT_PLANNING_TIMEOUT_MS) as Promise<{ action_id?: string; tool?: string; arguments?: Record<string, string>; session_id: string; engagement_id?: string; reasoning: string; provenance?: string; done: boolean; iteration?: number }>
+    /**
+     * The action the driver last received. Sending it on a retry makes the worker
+     * return that same action instead of consuming another plan step.
+     */
+    last_action_id?: string
+  }): Promise<{
+    action_id?: string
+    tool?: string
+    arguments?: Record<string, string>
+    session_id: string
+    engagement_id?: string
+    reasoning: string
+    provenance?: string
+    done: boolean
+    iteration?: number
+    step_index?: number
+    plan_id?: string
+    continuity_id?: string
+    /** "ambiguous" when a previous action was dispatched and never observed. */
+    status?: string
+    requires_reconciliation?: boolean
+    replayed?: boolean
+    error?: string
+  }> {
+    return this.sendRequest("agent_next", params, AGENT_PLANNING_TIMEOUT_MS) as Promise<{
+      action_id?: string
+      tool?: string
+      arguments?: Record<string, string>
+      session_id: string
+      engagement_id?: string
+      reasoning: string
+      provenance?: string
+      done: boolean
+      iteration?: number
+      step_index?: number
+      plan_id?: string
+      continuity_id?: string
+      status?: string
+      requires_reconciliation?: boolean
+      replayed?: boolean
+      error?: string
+    }>
   }
 
   async agentObserve(params: {

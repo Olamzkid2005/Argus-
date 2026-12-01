@@ -274,6 +274,32 @@ def mock_db_connection_string():
     return "postgresql://test:test@localhost:5432/test_db"
 
 
+# --- Continuity journal isolation -------------------------------------------
+#
+# The journal defaults to ~/.argus/assessments/assessments.db in local mode. Tests
+# that call agent_init with an engagement id would otherwise write into that
+# user database — and read state left behind by a previous test run, which makes
+# "fresh engagement" tests flaky for reasons that have nothing to do with the
+# code under test.
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_continuity_database(tmp_path_factory):
+    if os.environ.get("ARGUS_CONTINUITY_DB"):
+        yield
+        return
+    path = tmp_path_factory.mktemp("continuity") / "journal.db"
+    os.environ["ARGUS_CONTINUITY_DB"] = str(path)
+    try:
+        from agent.continuity_repository import reset_continuity_journal
+
+        reset_continuity_journal()
+    except Exception:  # pragma: no cover - import-time only
+        pass
+    yield
+    os.environ.pop("ARGUS_CONTINUITY_DB", None)
+
+
 # --- Real PostgreSQL fixtures for durability tests --------------------------
 
 from tests.continuity_support import (  # noqa: E402 - package import

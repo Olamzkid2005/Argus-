@@ -84,6 +84,14 @@ class AgentSession:
     last_action_id: str = ""
     last_action_tool: str = ""
     action_counter: int = 0
+    # Stage 3: the full response for the outstanding action, so a retried
+    # `agent_next` returns the same action instead of consuming another plan
+    # step. Runtime cache only — the journal is the durable record.
+    last_action_payload: dict = field(default_factory=dict)
+    # Stable logical execution identity for this session (survives restarts).
+    continuity_id: str = ""
+    # Plan identity of the plan currently being executed.
+    plan_id: str = ""
 
 
 class AgentSessionStore:
@@ -458,21 +466,65 @@ class AgentSessionStore:
                 added += 1
         return added
 
-    def record_issued_action(self, session_id: str, tool: str) -> str:
+    def record_issued_action(
+        self,
+        session_id: str,
+        tool: str,
+        *,
+        action_id: str = "",
+        payload: dict | None = None,
+    ) -> str:
         """Remember the action just issued by `agent_next` and return its id.
 
         The id is stable for the observation that follows: exactly one
         outstanding action exists per session, so a second `agent_next`
         without an intervening `agent_observe` replaces it and the older
         id becomes unknown.
+
+        Stage 3: when a durable continuity session is present the caller passes
+        the deterministic `action_id` (derived from continuity/plan/step) and the
+        full response as `payload`, so a retried request can return the same
+        action rather than issuing a different one.
         """
         with self._lock:
             session = self._get_and_touch(session_id)
             session.action_counter += 1
-            action_id = f"{session_id[:8]}-{session.action_counter:04d}"
-            session.last_action_id = action_id
+            issued = action_id or f"{session_id[:8]}-{session.action_counter:04d}"
+            session.last_action_id = issued
             session.last_action_tool = tool
-            return action_id
+            session.last_action_payload = dict(payload or {})
+            return issued
+
+    def issued_action_payload(self, session_id: str) -> dict:
+        """The outstanding action's full response, or {} when none is issued."""
+        with self._lock:
+            session = self._get_and_touch(session_id)
+            return dict(session.last_action_payload)
+
+    def set_last_issued_payload(self, session_id: str, payload: dict) -> None:
+        with self._lock:
+            session = self._get_and_touch(session_id)
+            session.last_action_payload = dict(payload or {})
+
+    def clear_issued_action(self, session_id: str) -> None:
+        """Mark the outstanding action consumed after a durable acknowledgement."""
+        with self._lock:
+            session = self._get_and_touch(session_id)
+            session.last_action_payload = {}
+
+    def set_plan_position(self, session_id: str, index: int) -> int:
+        """Restore the plan cursor after a restart (does not consume a step)."""
+        with self._lock:
+            session = self._get_and_touch(session_id)
+            session.plan_step = max(0, min(int(index), len(session.current_plan or [])))
+            return session.plan_step
+
+    def set_continuity(self, session_id: str, continuity_id: str, plan_id: str = "") -> None:
+        with self._lock:
+            session = self._get_and_touch(session_id)
+            session.continuity_id = continuity_id or ""
+            if plan_id:
+                session.plan_id = plan_id
 
     def validate_observed_action(
         self, session_id: str, action_id: str | None, tool: str | None

@@ -66,12 +66,11 @@ def scope_validator_for_engagement(engagement_id: str):
     validator still fails closed, so a resumed run cannot inherit a weaker
     check than the run that started it.
     """
-    from orchestrator_pkg.engagement import EngagementService
+    from tools.effective_scope import resolve_effective_scope
     from tools.scope_validator import ScopeValidator
 
-    return ScopeValidator(
-        engagement_id, EngagementService.load_authorized_scope(engagement_id)
-    )
+    effective = resolve_effective_scope(engagement_id)
+    return ScopeValidator(engagement_id, effective.scope, scope_resolved=True)
 
 # ── Signal quality tiers for planner intelligence ──
 
@@ -719,6 +718,10 @@ class MCPServer:
         # results become typed endpoint/parameter/auth/finding/failure records
         # that the next decision sees, instead of free-text history.
         self.observation_store = EngagementObservationStore()
+        # Stage 3: one durable continuity session per worker session, holding the
+        # stable logical identity and the journal writer. In-memory sessions stay
+        # a cache; the journal is the durable record.
+        self._continuity_sessions: dict[str, object] = {}
         # Proactive DNS check — warn at startup if DNS is broken.
         # DNS-reliant tools (subfinder, amass, dnsx, etc.) silently fail
         # without producing useful error messages when DNS is unavailable
@@ -1737,6 +1740,37 @@ class MCPServer:
 
     # ── Hybrid planning methods ──
 
+    def _open_continuity(self, engagement_id: str, continuity_id: str, session_id: str):
+        """Attach a durable continuity session to one worker session.
+
+        Returns None when continuity cannot be opened at all (missing schema,
+        unreadable journal): the caller then fails closed instead of pretending
+        this is a fresh engagement.
+        """
+        from agent.continuity_compactor import get_snapshot_store
+        from agent.continuity_repository import get_continuity_journal
+        from agent.continuity_session import ContinuitySession, resolve_identity
+
+        try:
+            identity = resolve_identity(engagement_id, continuity_id)
+        except ValueError as e:
+            logger.warning("Invalid continuity identity for %s: %s", engagement_id, e)
+            return None
+        try:
+            continuity = ContinuitySession(
+                identity,
+                get_continuity_journal(),
+                get_snapshot_store(),
+            )
+        except Exception as e:
+            logger.warning("Could not open continuity for %s: %s", engagement_id, e)
+            return None
+        self._continuity_sessions[session_id] = continuity
+        return continuity
+
+    def _continuity(self, session_id: str):
+        return self._continuity_sessions.get(session_id)
+
     def handle_agent_init(self, params: dict) -> dict:
         """Create session and generate hybrid plan (1 LLM call per phase)."""
         # Adopt the model the planner resolved from OpenCode's provider registry.
@@ -1805,6 +1839,129 @@ class MCPServer:
                 session_id,
             )
 
+        # ── Stage 3: durable continuity recovery ─────────────────────────────
+        # A restarted worker rebuilds this session from the journal instead of
+        # starting a second engagement: plan, position and outstanding action
+        # come back, and authorization must still match what was recorded.
+        engagement_id = params.get("engagementId") or ""
+        continuity = None
+        recovery = None
+        if engagement_id:
+            continuity = self._open_continuity(
+                engagement_id, str(params.get("continuityId") or ""), session_id
+            )
+            if continuity is None:
+                return {
+                    "error": (
+                        "continuity is unavailable for engagement "
+                        f"{engagement_id}; refusing to start a run that could not "
+                        "be recovered"
+                    ),
+                    "continuity_unavailable": True,
+                    "session_id": session_id,
+                    "done": True,
+                }
+            self.session_store.set_continuity(
+                session_id, continuity.identity.continuity_id
+            )
+            recovery = continuity.recover()
+            if recovery.reason.startswith("continuity unavailable"):
+                return {
+                    "error": recovery.reason,
+                    "continuity_unavailable": True,
+                    "session_id": session_id,
+                    "continuity_id": continuity.identity.continuity_id,
+                    "done": True,
+                }
+            if recovery.recovered and not recovery.authorization_ok:
+                logger.warning(
+                    "Session %s: refusing to resume %s — %s",
+                    session_id,
+                    continuity.identity.continuity_id,
+                    recovery.authorization_reason,
+                )
+                return {
+                    "error": (
+                        recovery.reason
+                        if recovery.identity_conflict
+                        else "authorization review required: "
+                        f"{recovery.authorization_reason}"
+                    ),
+                    "identity_conflict": recovery.identity_conflict,
+                    "authorization_changed": True,
+                    "recovered": True,
+                    "session_id": session_id,
+                    "continuity_id": continuity.identity.continuity_id,
+                    "authorization": recovery.scope.reference(),
+                    "done": True,
+                }
+
+        restored_plan = None
+        if (
+            recovery is not None
+            and recovery.recovered
+            and recovery.plan
+            # Plans are phase-scoped: a new phase of the same run needs its own
+            # plan, while the memory, identity and history carry over.
+            and recovery.plan.get("phase", "") == params.get("phase", "")
+        ):
+            restored_plan = recovery.plan
+            steps = list(restored_plan.get("steps") or [])
+            self.session_store.set_plan(
+                session_id,
+                [step.get("tool", "") for step in steps],
+                sources=[step.get("source", "deterministic") for step in steps],
+                argument_map=[dict(step.get("arguments") or {}) for step in steps],
+            )
+            self.session_store.set_plan_position(
+                session_id, restored_plan.get("next_index", 0)
+            )
+            self.session_store.set_plan_provenance(
+                session_id, restored_plan.get("provenance", "")
+            )
+            self.session_store.set_continuity(
+                session_id,
+                continuity.identity.continuity_id,
+                plan_id=restored_plan.get("plan_id", ""),
+            )
+            logger.info(
+                "Session %s: restored plan %s at step %d for continuity %s",
+                session_id,
+                restored_plan.get("plan_id"),
+                restored_plan.get("next_index", 0),
+                continuity.identity.continuity_id,
+            )
+
+        if recovery is not None and recovery.recovered and recovery.outstanding_action:
+            # An action was dispatched and never observed. It stays outstanding:
+            # the driver may reconcile it, but it must not be dispatched twice.
+            outstanding = dict(recovery.outstanding_action)
+            self.session_store.record_issued_action(
+                session_id,
+                outstanding.get("tool", ""),
+                action_id=outstanding.get("action_id", ""),
+                payload={
+                    "action_id": outstanding.get("action_id", ""),
+                    "tool": outstanding.get("tool", ""),
+                    "arguments": outstanding.get("arguments", {}),
+                    "session_id": session_id,
+                    "engagement_id": engagement_id,
+                    "continuity_id": continuity.identity.continuity_id,
+                    "reasoning": "outstanding action recovered from a previous worker",
+                    "provenance": "recovered",
+                    "status": "ambiguous",
+                    "done": False,
+                },
+            )
+
+        if continuity is not None:
+            continuity.record_start(
+                objective=str(params.get("objective") or context.get("objective") or "Continue the authorized engagement"),
+                phase=params.get("phase", ""),
+                target=params.get("target", ""),
+                session_id=session_id,
+            )
+
         # Ask the engine to choose this phase's tools, in order.
         #
         # This used to be a deterministic re-ordering of the driver's own
@@ -1815,23 +1972,59 @@ class MCPServer:
         # deterministic order is used and labelled as such, so a fallback is
         # never dressed up as an engine decision.
         session = self.session_store.get(session_id)
-        plan = self._agentic_plan(session, pipeline) or self._generate_plan(
-            session_id, pipeline, context
-        )
+        if restored_plan is not None:
+            # Resuming: the recorded plan is authoritative. Replanning here would
+            # silently replace a plan whose remaining steps were already chosen.
+            plan = {
+                "tool_order": [step.get("tool", "") for step in restored_plan.get("steps") or []],
+                "reasoning": "restored from the continuity journal",
+                "source": restored_plan.get("provenance", "deterministic") or "deterministic",
+                "sources": [step.get("source", "deterministic") for step in restored_plan.get("steps") or []],
+            }
+        else:
+            plan = self._agentic_plan(session, pipeline) or self._generate_plan(
+                session_id, pipeline, context
+            )
         sources = plan.get("sources") or ["deterministic"] * len(plan["tool_order"])
         engine_chosen = sum(1 for source in sources if source == "llm")
-        self.session_store.set_plan(
-            session_id,
-            plan["tool_order"],
-            sources=sources,
-            argument_map=plan.get("arguments"),
-        )
+        if restored_plan is None:
+            # A restored plan was already installed with its position; re-setting
+            # it here would silently reset the cursor to step 0 and re-issue an
+            # action that already ran.
+            self.session_store.set_plan(
+                session_id,
+                plan["tool_order"],
+                sources=sources,
+                argument_map=plan.get("arguments"),
+            )
         required_coverage = params.get("requiredCoverage")
         if required_coverage:
             self.session_store.set_required_coverage(session_id, list(required_coverage))
         self.session_store.set_plan_provenance(
             session_id, plan.get("source", "deterministic")
         )
+        if continuity is not None and restored_plan is None:
+            # Record the complete ordered plan before any step is issued, so a
+            # restart restores the remaining steps instead of replanning over them.
+            plan_id = f"plan-{continuity.identity.continuity_id[:20]}-{str(params.get('phase', ''))}-{hashlib.sha1(('|'.join(plan['tool_order'])).encode()).hexdigest()[:8]}"
+            steps = [
+                {
+                    "tool": tool,
+                    "arguments": dict((plan.get("arguments") or [{}] * len(plan["tool_order"]))[index] or {}),
+                    "source": sources[index] if index < len(sources) else "deterministic",
+                }
+                for index, tool in enumerate(plan["tool_order"])
+            ]
+            continuity.record_plan(
+                plan_id=plan_id,
+                steps=steps,
+                step_index=0,
+                provenance=plan.get("source", "deterministic"),
+                phase=params.get("phase", ""),
+            )
+            self.session_store.set_continuity(
+                session_id, continuity.identity.continuity_id, plan_id=plan_id
+            )
         if engine_chosen:
             logger.info(
                 "Session %s: engine chose %d of %d tool(s) for phase %s: %s",
@@ -1868,6 +2061,20 @@ class MCPServer:
 
         return {
             "session_id": session_id,
+            "continuity_id": (
+                continuity.identity.continuity_id if continuity is not None else ""
+            ),
+            "recovered": bool(recovery is not None and recovery.recovered),
+            "restored_plan": bool(restored_plan is not None),
+            "plan_step": (
+                restored_plan.get("next_index", 0) if restored_plan else 0
+            ),
+            "authorization": (
+                recovery.scope.reference() if recovery is not None else None
+            ),
+            "outstanding_action": (
+                recovery.outstanding_action if recovery is not None else None
+            ),
             "plan": plan["tool_order"],
             "reasoning": plan["reasoning"],
             "phase": params.get("phase", ""),
@@ -2175,9 +2382,14 @@ class MCPServer:
                 }
             logger.info("Session %s: %s", session_id, stop.reason)
 
+        continuity = self._continuity(session_id)
+        plan_id = getattr(session, "plan_id", "") or ""
         denied: list[str] = []
         plan_length = len(session.current_plan or [])
         for _ in range(max(plan_length, 1)):
+            # Capture the index before consuming it: the action id is derived
+            # from it, so a restarted worker names the same step the same way.
+            step_index = self.session_store.get(session_id).plan_step
             advanced = self.session_store.advance_plan_entry(session_id)
             if not advanced:
                 break
@@ -2201,6 +2413,19 @@ class MCPServer:
                     next_tool,
                     decision.reason,
                 )
+                if continuity is not None and plan_id:
+                    try:
+                        continuity.record_plan_step_skipped(
+                            plan_id=plan_id,
+                            step_index=step_index,
+                            reason=decision.reason,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Session %s: could not record skipped step: %s",
+                            session_id,
+                            exc,
+                        )
                 continue
 
             self.session_store.record_action_signature(
@@ -2209,20 +2434,49 @@ class MCPServer:
             self._record_plan_step(
                 session, next_tool, current_iteration, step_source, arguments
             )
-            action_id = self.session_store.record_issued_action(
-                session_id, next_tool
-            )
             reasoning = (
                 "Engine-chosen plan step"
                 if step_source == "llm"
                 else "Deterministic plan step"
             )
-            return {
-                "action_id": action_id,
+            issued = None
+            if continuity is not None and plan_id:
+                try:
+                    issued = continuity.issue_action(
+                        plan_id=plan_id,
+                        step_index=step_index,
+                        tool=next_tool,
+                        arguments=arguments,
+                        provenance=step_source,
+                        phase=getattr(session, "phase", "") or "",
+                        reasoning=reasoning,
+                    )
+                except Exception as exc:
+                    # The decision must be durable before the action is returned;
+                    # returning it anyway would create an action nobody can
+                    # reconcile after a restart.
+                    logger.error(
+                        "Session %s: could not persist action %s: %s",
+                        session_id,
+                        next_tool,
+                        exc,
+                    )
+                    return {
+                        "error": f"could not durably record the action: {exc}",
+                        "done": False,
+                        "session_id": session_id,
+                    }
+            response = {
+                "action_id": issued.action_id if issued else "",
                 "tool": next_tool,
                 "arguments": arguments,
                 "session_id": session_id,
                 "engagement_id": engagement_id,
+                "continuity_id": (
+                    continuity.identity.continuity_id if continuity is not None else ""
+                ),
+                "plan_id": plan_id,
+                "step_index": step_index,
                 "reasoning": reasoning,
                 "provenance": step_source,
                 "signature": decision.signature,
@@ -2230,9 +2484,18 @@ class MCPServer:
                 # Structured discoveries travel with the action, so the next
                 # decision sees the endpoint/parameter this run just found.
                 "observations": self.observation_store.prompt_section(engagement_id),
+                "decision_sequence": issued.sequence if issued else 0,
                 "done": False,
                 "iteration": current_iteration,
             }
+            action_id = self.session_store.record_issued_action(
+                session_id,
+                next_tool,
+                action_id=issued.action_id if issued else "",
+                payload=response,
+            )
+            response["action_id"] = action_id
+            return response
 
         if denied:
             return {
@@ -2297,6 +2560,29 @@ class MCPServer:
                 current_iteration,
             )
             return {"done": True, "session_id": session_id}
+
+        # Stage 3: a retried request (same last action id) or an action that was
+        # dispatched but never observed must not consume another plan step.
+        continuity = self._continuity(session_id)
+        outstanding = self.session_store.issued_action_payload(session_id)
+        if continuity is not None and outstanding:
+            retried_id = str(params.get("last_action_id") or "")
+            ambiguous = outstanding.get("status") == "ambiguous"
+            if retried_id and retried_id == outstanding.get("action_id"):
+                return {
+                    **outstanding,
+                    "session_id": session_id,
+                    "replayed": True,
+                    "done": False,
+                }
+            if ambiguous:
+                return {
+                    **outstanding,
+                    "session_id": session_id,
+                    "status": "ambiguous",
+                    "requires_reconciliation": True,
+                    "done": False,
+                }
 
         # Normal case: advance through the plan. This is the single
         # advancement owner (2.2): only `agent_next` consumes a plan step.
@@ -2518,6 +2804,79 @@ class MCPServer:
             }
         safe_arguments = redact_arguments(observed_arguments)
         identity = public_identity_label(params.get("identity")) or identity_from(safe_arguments)
+        success = bool(params.get("success", False))
+        summary = params.get("summary", "")
+        result_payload = params.get("result")
+        observations = extract_observations(
+            getattr(session, "engagement_id", "") or "",
+            params.get("tool", ""),
+            safe_arguments,
+            success=success,
+            summary=summary,
+            result=result_payload if isinstance(result_payload, (dict, list)) else None,
+            action_id=params.get("action_id", "") or "",
+        )
+        structured = [observation.to_dict() for observation in observations]
+        verification = params.get("verification")
+        if isinstance(verification, dict) and verification:
+            # The completion event is written at dispatch; verification arrives
+            # with the driver's acknowledgement and must still be durable.
+            structured.append(
+                {
+                    "kind": "verification",
+                    "value": json.dumps(verification, sort_keys=True),
+                    "source_tool": params.get("tool", ""),
+                    "action_id": params.get("action_id", "") or "",
+                }
+            )
+
+        # ── Stage 3: write before acknowledging ──────────────────────────────
+        # The completion and the observations are durable before the in-memory
+        # session is touched, so a crash after this point cannot lose an outcome
+        # the driver already saw acknowledged.
+        continuity = self._continuity(session_id)
+        durable_sequence = 0
+        reconciled = False
+        if continuity is not None:
+            action_id = params.get("action_id", "") or getattr(
+                session, "last_action_id", ""
+            )
+            try:
+                if action_id and action_id not in continuity.completed_action_ids():
+                    completed_event = continuity.record_tool_completed(
+                        action_id=action_id,
+                        tool=params.get("tool", ""),
+                        success=success,
+                        summary=summary,
+                        finding_count=int(params.get("findingCount", 0) or 0),
+                        outcome=str(params.get("outcome") or ""),
+                        phase=getattr(session, "phase", "") or "",
+                        verification=verification if isinstance(verification, dict) else None,
+                    )
+                    durable_sequence = completed_event.sequence
+                elif action_id:
+                    # A retried observation after a lost response: the completion
+                    # already exists, so acknowledge it without a second record.
+                    reconciled = True
+                if action_id and structured:
+                    continuity.record_observations(
+                        action_id,
+                        structured,
+                        phase=getattr(session, "phase", "") or "",
+                    )
+            except Exception as exc:
+                logger.error(
+                    "Session %s: could not durably record observation: %s",
+                    session_id,
+                    exc,
+                )
+                return {
+                    "error": f"could not durably record the observation: {exc}",
+                    "recorded": False,
+                    "session_id": session_id,
+                    "done": False,
+                }
+
         execution = ToolExecution(
             tool=params.get("tool", ""),
             arguments=safe_arguments,
@@ -2534,20 +2893,8 @@ class MCPServer:
         engagement_id = getattr(session, "engagement_id", "") or ""
         self.session_store.record_executed_tool(session_id, execution.tool)
 
-        # Stage 5.1 item 1: turn this execution into typed, engagement-keyed
-        # observations (endpoint, parameter, auth, finding, failure) so the next
-        # decision reasons over facts rather than free text.
-        result_payload = params.get("result")
-        observations = extract_observations(
-            engagement_id,
-            execution.tool,
-            safe_arguments,
-            success=execution.success,
-            summary=execution.summary,
-            result=result_payload if isinstance(result_payload, (dict, list)) else None,
-            action_id=params.get("action_id", "") or "",
-        )
-        structured = [observation.to_dict() for observation in observations]
+        # Stage 5.1 item 1: typed, engagement-keyed observations (extracted
+        # above, before the durable write) reach the in-memory session cache too.
         self.session_store.add_structured_observations(session_id, structured)
         self.observation_store.record_many(observations)
 
@@ -2556,11 +2903,17 @@ class MCPServer:
         if params.get("stop") is True:
             self.session_store.set_stop_requested(session_id, True)
 
+        # The action is durably acknowledged, so it is no longer outstanding.
+        if continuity is not None:
+            self.session_store.clear_issued_action(session_id)
+
         # Increment shared TS/Python iteration counter (blocker 32)
         iteration = self.session_store.increment_iteration(session_id)
 
         return {
             "recorded": True,
+            "reconciled": reconciled,
+            "continuity_sequence": durable_sequence,
             "session_id": session_id,
             "engagement_id": engagement_id,
             "action_id": params.get("action_id", ""),
@@ -3355,6 +3708,43 @@ def main():
         cache_mode = params.get("cache_mode")
         engagement_id = params.get("engagement_id", "")
         worker_id = params.get("worker_id", "")
+        # Stage 3 dispatch correlation: the driver passes the action id it was
+        # issued. Recording "this action actually started" here is what lets a
+        # recovery tell a selected-but-never-dispatched action from an
+        # interrupted one, which is the difference between "retry" and
+        # "reconcile before retry".
+        action_id = str(params.get("action_id") or "")
+        continuity_id = str(params.get("continuity_id") or params.get("continuityId") or "")
+        continuity = None
+        dispatched = None
+        if engagement_id and action_id:
+            try:
+                from agent.continuity_compactor import get_snapshot_store
+                from agent.continuity_repository import get_continuity_journal
+                from agent.continuity_session import (
+                    ContinuitySession,
+                    IssuedAction,
+                    resolve_identity,
+                )
+
+                identity = resolve_identity(engagement_id, continuity_id)
+                continuity = ContinuitySession(
+                    identity, get_continuity_journal(), get_snapshot_store()
+                )
+                dispatched = IssuedAction(
+                    action_id=action_id,
+                    tool=name,
+                    arguments=arguments if isinstance(arguments, dict) else {},
+                    plan_id=str(params.get("plan_id") or ""),
+                    step_index=int(params.get("step_index") or 0),
+                    provenance="dispatch",
+                )
+                continuity.record_tool_started(dispatched)
+            except Exception as exc:
+                logger.warning(
+                    "Could not record dispatch of action %s: %s", action_id, exc
+                )
+                continuity = None
 
         # Create ScopeValidator when engagement_id is provided
         # This ensures target validation against authorized scope even
@@ -3370,7 +3760,7 @@ def main():
                     exc_info=True,
                 )
 
-        return server.call_tool(
+        result = server.call_tool(
             name,
             arguments,
             timeout,
@@ -3379,6 +3769,28 @@ def main():
             scope_validator=_scope_validator,
             worker_id=worker_id or None,
         )
+        if continuity is not None and dispatched is not None:
+            try:
+                failed = bool(
+                    isinstance(result, dict)
+                    and (result.get("error") or result.get("isError"))
+                )
+                continuity.record_tool_completed(
+                    action_id=action_id,
+                    tool=name,
+                    success=not failed,
+                    summary=(
+                        str(result.get("error") or "")[:300]
+                        if failed
+                        else "dispatch completed"
+                    ),
+                    outcome="failed" if failed else "",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not record completion of action %s: %s", action_id, exc
+                )
+        return result
 
     transport.register("list_tools", handle_list_tools)
     transport.register("call_tool", handle_call_tool)
