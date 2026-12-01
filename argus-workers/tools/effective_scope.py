@@ -29,13 +29,26 @@ cannot be verified stops the run instead of being honoured.
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import logging
 import os
-import re
 from dataclasses import dataclass, field
 from typing import Any
+
+# One parser for the environment allowlist, shared with the scope validator, so
+# "what was declared" and "what a resumed run fingerprints" cannot diverge.
+# Re-exported because callers and tests legitimately import them from here.
+from tools.scope_config import normalize_scope, parse_environment_allowlist
+
+__all__ = [
+    "EffectiveScope",
+    "ScopeAuthorityUnavailable",
+    "compare_scope_reference",
+    "normalize_scope",
+    "parse_environment_allowlist",
+    "resolve_effective_scope",
+    "scope_fingerprint",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -71,66 +84,6 @@ class ScopeAuthorityUnavailable(RuntimeError):
     Distinct from "no scope configured": callers must fail closed on this and
     must not substitute another source.
     """
-
-
-def normalize_scope(scope: Any) -> dict:
-    """Canonical form of an authorized scope.
-
-    Lowercased, stripped, deduplicated and sorted, so the same authorization
-    always produces the same fingerprint regardless of how it was written.
-    """
-    if isinstance(scope, str):
-        try:
-            scope = json.loads(scope)
-        except (TypeError, ValueError):
-            scope = {}
-    if not isinstance(scope, dict):
-        scope = {}
-    domains = sorted(
-        {str(item).strip().lower() for item in scope.get("domains", []) or [] if str(item).strip()}
-    )
-    ip_ranges: list[str] = []
-    for item in scope.get("ipRanges", []) or []:
-        value = str(item).strip()
-        if not value:
-            continue
-        try:
-            ip_ranges.append(str(ipaddress.ip_network(value, strict=False)))
-        except ValueError:
-            ip_ranges.append(value)
-    return {"domains": domains, "ipRanges": sorted(set(ip_ranges))}
-
-
-def parse_environment_allowlist() -> dict:
-    """The declared ``ARGUS_ALLOWED_TARGETS`` allowlist, normalized.
-
-    Honored only in an allowlist/enforce mode, so an unconfigured environment
-    keeps fail-closed behavior. CIDR entries and bare IPs become ``ipRanges``;
-    everything else is a domain, with a leading ``*.`` wildcard preserved
-    (``ScopeValidator._matches_domain`` understands it).
-    """
-    mode = os.environ.get("ARGUS_SCOPE_MODE", "").lower()
-    if mode not in ("allowlist", "enforce"):
-        return {"domains": [], "ipRanges": []}
-    raw = os.environ.get("ARGUS_ALLOWED_TARGETS", "")
-    domains: list[str] = []
-    ip_ranges: list[str] = []
-    for entry in re.split(r"[,\s]+", raw):
-        entry = entry.strip()
-        if not entry:
-            continue
-        value = entry.split("://", 1)[-1]
-        host = value.split("/", 1)[0].split(":", 1)[0]
-        if "/" in value:  # CIDR
-            ip_ranges.append(value)
-            continue
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            domains.append(host)
-        else:
-            ip_ranges.append(host)
-    return normalize_scope({"domains": domains, "ipRanges": ip_ranges})
 
 
 def scope_fingerprint(policy: str, scope: dict) -> str:

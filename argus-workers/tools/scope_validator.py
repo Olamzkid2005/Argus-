@@ -97,11 +97,12 @@ class ScopeValidator:
         Args:
             engagement_id: Engagement UUID
             authorized_scope: Dict with 'domains' and 'ipRanges' lists, or JSON string
-            scope_resolved: The caller already resolved the effective scope through
-                ``tools.effective_scope``. When True this constructor does not
-                apply the environment fallback again: a resolved deny-all or an
-                unavailable authority must stay fail-closed, and re-resolving here
-                could silently pick a different (wider) source.
+            scope_resolved: The caller already resolved the effective scope (for
+                example from the engagement record and the environment allowlist
+                together). When True this constructor does not apply the
+                environment fallback again: a resolved deny-all or an unavailable
+                authority must stay fail-closed, and re-resolving here could
+                silently pick a different (wider) source.
         """
         self.engagement_id = engagement_id
         self._scope = self._parse_scope(authorized_scope)
@@ -144,11 +145,11 @@ class ScopeValidator:
     def _scope_from_environment() -> dict:
         """Scope declared by ARGUS_ALLOWED_TARGETS (the TUI's own allowlist).
 
-        Delegates to ``tools.effective_scope.parse_environment_allowlist`` so the
-        environment allowlist has exactly one parser: the same one whose
-        fingerprint a resumed run compares against.
+        Delegates to ``tools.scope_config.parse_environment_allowlist`` so the
+        environment allowlist has exactly one parser. Parsing only reports what
+        was declared; this validator still decides whether a target matches it.
         """
-        from tools.effective_scope import parse_environment_allowlist
+        from tools.scope_config import parse_environment_allowlist
 
         return parse_environment_allowlist()
 
