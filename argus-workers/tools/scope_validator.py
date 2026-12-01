@@ -7,7 +7,6 @@ import ipaddress
 import json
 import logging
 import os
-import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -88,15 +87,30 @@ class ScopeValidator:
         ScopeValidator.validate_url_scheme("file:///etc/passwd")  # raises ValueError
     """
 
-    def __init__(self, engagement_id: str, authorized_scope: dict | None = None):
+    def __init__(
+        self,
+        engagement_id: str,
+        authorized_scope: dict | None = None,
+        scope_resolved: bool = False,
+    ):
         """
         Args:
             engagement_id: Engagement UUID
             authorized_scope: Dict with 'domains' and 'ipRanges' lists, or JSON string
+            scope_resolved: The caller already resolved the effective scope through
+                ``tools.effective_scope``. When True this constructor does not
+                apply the environment fallback again: a resolved deny-all or an
+                unavailable authority must stay fail-closed, and re-resolving here
+                could silently pick a different (wider) source.
         """
         self.engagement_id = engagement_id
         self._scope = self._parse_scope(authorized_scope)
-        if not self._scope["domains"] and not self._scope["ipRanges"]:
+        self._scope_resolved = scope_resolved
+        if (
+            not self._scope["domains"]
+            and not self._scope["ipRanges"]
+            and not scope_resolved
+        ):
             # An engagement created by the TUI lives in its SQLite database, so
             # the worker finds no PostgreSQL row and would otherwise fall back to
             # "no scope → reject everything", which is why runs needed
@@ -130,33 +144,13 @@ class ScopeValidator:
     def _scope_from_environment() -> dict:
         """Scope declared by ARGUS_ALLOWED_TARGETS (the TUI's own allowlist).
 
-        Honored only in an allowlist/enforce mode, so an unconfigured
-        environment keeps the existing fail-closed behavior. CIDR entries and
-        bare IPs become ``ipRanges``; everything else is a domain, with a
-        leading ``*.`` wildcard preserved (``_matches_domain`` understands it).
+        Delegates to ``tools.effective_scope.parse_environment_allowlist`` so the
+        environment allowlist has exactly one parser: the same one whose
+        fingerprint a resumed run compares against.
         """
-        mode = os.environ.get("ARGUS_SCOPE_MODE", "").lower()
-        if mode not in ("allowlist", "enforce"):
-            return {"domains": [], "ipRanges": []}
-        raw = os.environ.get("ARGUS_ALLOWED_TARGETS", "")
-        domains: list[str] = []
-        ip_ranges: list[str] = []
-        for entry in re.split(r"[,\s]+", raw):
-            entry = entry.strip()
-            if not entry:
-                continue
-            value = entry.split("://", 1)[-1]
-            host = value.split("/", 1)[0].split(":", 1)[0]
-            if "/" in value:  # CIDR
-                ip_ranges.append(value)
-                continue
-            try:
-                ipaddress.ip_address(host)
-            except ValueError:
-                domains.append(host.lower())
-            else:
-                ip_ranges.append(host)
-        return {"domains": domains, "ipRanges": ip_ranges}
+        from tools.effective_scope import parse_environment_allowlist
+
+        return parse_environment_allowlist()
 
     def _parse_scope(self, scope) -> dict:
         """Parse authorized scope from dict or JSON string."""
@@ -246,7 +240,6 @@ class ScopeValidator:
         Returns:
             True if the IP is in a blocked range that ``ipaddress`` misses
         """
-        import ipaddress
 
         try:
             ip = ipaddress.ip_address(ip_str)
@@ -292,7 +285,6 @@ class ScopeValidator:
             return True
 
         # Link-local (169.254.0.0/16, fe80::/10) hosts the IMDS range too.
-        import ipaddress
 
         for candidate in (resolved_ip, host):
             if not candidate:
@@ -365,7 +357,6 @@ class ScopeValidator:
         Returns:
             True if the hostname is known internal, metadata, or resolves to a private IP
         """
-        import ipaddress
         import socket
 
         if not hostname:
@@ -541,7 +532,6 @@ class ScopeValidator:
 
     def _extract_hostname(self, target: str) -> str:
         """Extract hostname from URL or raw hostname."""
-        import ipaddress
 
         target = target.strip().lower()
 
@@ -594,7 +584,6 @@ class ScopeValidator:
 
     def _matches_ip_range(self, hostname: str) -> bool:
         """Check if hostname matches any authorized IP range (CIDR)."""
-        import ipaddress
 
         try:
             addr = ipaddress.ip_address(hostname)
@@ -926,10 +915,33 @@ def _target_authorized_by(pattern: str, target: str) -> bool:
 
     permission = parse_scope_entry(pattern)
     if permission is None:
+        # CIDR entries (emitted by normalize_scope for bare IPs, e.g. the
+        # TUI's ARGUS_ALLOWED_TARGETS=127.0.0.1 becomes 127.0.0.1/32) are not
+        # parseable scope entries and must not fall through to glob matching,
+        # where they can never match and the run is denied tool-by-tool. An
+        # IP-literal target inside the network is authorized (same port
+        # semantics as a bare-host entry: any port). Hostnames are never
+        # resolved here — resolving inside the matcher would turn the guard
+        # into an oracle.
+        if _match_cidr(pattern, parsed_target.hostname):
+            return True
         return _match_glob(pattern, target) or _match_glob(
             pattern, parsed_target.hostname
         )
     return permission_authorizes(permission, parsed_target)
+
+
+def _match_cidr(pattern: str, hostname: str) -> bool:
+    """Whether an IP-literal host falls inside a CIDR allowlist entry."""
+    try:
+        network = ipaddress.ip_network(str(pattern or "").strip(), strict=False)
+    except ValueError:
+        return False
+    try:
+        address = ipaddress.ip_address((hostname or "").strip())
+    except ValueError:
+        return False
+    return address in network
 
 
 def _check_allowed(target: str, allowed_targets: list[str] | None, mode: str) -> bool | None:

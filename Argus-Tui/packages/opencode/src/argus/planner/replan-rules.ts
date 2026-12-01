@@ -63,6 +63,16 @@ export const REPLAN_INSERTABLE: Record<string, Capability> = {
   reflected_origin_cors: Capability.API_PROBING,
   wildcard_cors: Capability.API_PROBING,
   exposed_secret: Capability.CREDENTIAL_REPLAY,
+  // Web-scanner breadth findings observed live against Juice Shop (run 25).
+  // Each maps to the capability that can verify it — without these, HIGH
+  // scanner output never entered the decision loop and synthesis had nothing
+  // falsifiable to work with. Subtypes with no verifier (NO_RATE_LIMITING,
+  // NO_HTTPS, RACE_CONDITION, HTTP_VERB_TAMPERING) stay unmapped by design:
+  // a hypothesis without a verification step is not a hypothesis.
+  graphql_depth_limit_missing: Capability.GRAPHQL_ASSESSMENT,
+  mass_assignment: Capability.API_PROBING,
+  exposed_sensitive_file: Capability.CONTENT_DISCOVERY,
+  exposed_debug_endpoint: Capability.SECURITY_ANALYSIS,
   // testssl emits TLS_VULNERABILITY for protocol/cipher weaknesses. There is no
   // dedicated TLS capability, so route it to the generic scan; the
   // executedCapabilities guard keeps a re-check from queuing a duplicate phase.

@@ -321,3 +321,36 @@ class TestWebScannerRedirectPolicy:
             )
             is False
         )
+
+
+class TestCidrAllowlistEntries:
+    """CIDR entries from the normalized env allowlist must match IP targets.
+
+    Regression: normalize_scope CIDR-izes bare IPs (127.0.0.1 -> 127.0.0.1/32)
+    but parse_scope_entry cannot parse CIDR, so the entry fell through to glob
+    matching where it could never match — and every tool denied an authorized
+    loopback target with "denied by scope allowlist". An IP-literal target
+    inside the network is authorized (any port, like a bare-host entry);
+    hostnames are never resolved in the matcher.
+    """
+
+    def test_cidr32_authorizes_same_host_any_port(self):
+        from tools.scope_validator import _target_authorized_by
+
+        assert _target_authorized_by("127.0.0.1/32", "http://127.0.0.1:3000/") is True
+
+    def test_cidr_denies_outside_host(self):
+        from tools.scope_validator import _target_authorized_by
+
+        assert _target_authorized_by("10.0.0.0/8", "http://127.0.0.1:3000/") is False
+
+    def test_cidr_never_resolves_hostnames(self):
+        from tools.scope_validator import _target_authorized_by
+
+        assert _target_authorized_by("127.0.0.0/8", "http://localhost:3000/") is False
+
+    def test_non_cidr_entries_unchanged(self):
+        from tools.scope_validator import _target_authorized_by
+
+        assert _target_authorized_by("localhost", "http://localhost:3000/") is True
+        assert _target_authorized_by("localhost", "http://127.0.0.1:3000/") is False

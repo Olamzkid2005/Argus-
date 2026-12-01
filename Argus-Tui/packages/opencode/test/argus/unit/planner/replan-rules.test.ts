@@ -125,6 +125,18 @@ describe("synthesizeHypotheses", () => {
     expect(hyps[0].confidence).toBeGreaterThanOrEqual(0.6)
     expect(hyps[0].suggestedCapability).toBe(Capability.GRAPHQL_ASSESSMENT)
   })
+  test("synthesizes Juice-observed scanner subtypes to their verifiers", () => {
+    const mk = (subtype: string) => ({ ...actionable(), subtype, url: `https://example.com/${subtype}` })
+    const hyps = synthesizeHypotheses([
+      mk("mass_assignment"), mk("graphql_depth_limit_missing"),
+      mk("exposed_sensitive_file"), mk("exposed_debug_endpoint"),
+    ], new Set())
+    const byCap = new Map(hyps.map((h) => [h.suggestedCapability, h]))
+    expect(byCap.get(Capability.API_PROBING)).toBeTruthy()
+    expect(byCap.get(Capability.GRAPHQL_ASSESSMENT)).toBeTruthy()
+    expect(byCap.get(Capability.CONTENT_DISCOVERY)).toBeTruthy()
+    expect(byCap.get(Capability.SECURITY_ANALYSIS)).toBeTruthy()
+  })
   test("skips findings whose follow-up capability already executed", () => {
     const hyps = synthesizeHypotheses([actionable()], new Set([Capability.GRAPHQL_ASSESSMENT]))
     expect(hyps).toHaveLength(0)
