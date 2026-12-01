@@ -9,8 +9,29 @@ import pytest
 from tasks.posture import _check_compliance_alerts
 from tasks.posture import recompute_posture as _recompute_posture_task
 
+
+def _unwrap(task):
+    """The plain function behind a Celery task wrapper.
+
+    The wrapper's ``_orig_run`` is only present on a real task object. Another
+    test module in the same session may already have replaced the attribute
+    with a mock (the randomised collection-order job does exactly that), so an
+    unconditional ``._orig_run`` failed at import there.
+    """
+    return getattr(task, "_orig_run", task)
+
+
 # Call the original unwrapped function to avoid Celery auto-retry wrapper
-recompute_posture = _recompute_posture_task._orig_run
+recompute_posture = _unwrap(_recompute_posture_task)
+
+
+def _bound_task(task):
+    """The Celery task instance the wrapper is bound to, or None.
+
+    Only a wrapped task carries ``_orig_run.__self__``; an unwrapped function
+    (a plain pytest import, or an attribute another test replaced) has none.
+    """
+    return getattr(getattr(task, "_orig_run", None), "__self__", None)
 
 
 class FakePostureSnapshot:
@@ -136,7 +157,9 @@ class TestRecomputePosture:
         # Patch retry on the bound task self
         from tasks.posture import recompute_posture as _task
 
-        bound_self = _task._orig_run.__self__
+        bound_self = _bound_task(_task)
+        if bound_self is None:
+            pytest.skip("recompute_posture is not wrapped by the Celery task here")
         orig_retry = bound_self.retry
         bound_self.retry = MagicMock(side_effect=Exception("Retry triggered"))
 
