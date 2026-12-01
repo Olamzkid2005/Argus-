@@ -13,7 +13,6 @@ import { canResume } from "../engagement/recovery"
 import {
   buildCheckpoint,
   validateCheckpoint,
-  type CheckpointBudgetUsage,
 } from "../engagement/checkpoint"
 import { scopeEntriesFor } from "../browser/scope-guard"
 import { detectTargetType, detectAuthState } from "../planner/strategy"
@@ -161,11 +160,22 @@ export async function resumeCommand(
   const storedLimitNumber = (name: string): number | undefined => {
     const stored = checkpoint.limits?.[name]
     if (typeof stored === "number" && Number.isFinite(stored) && stored >= 0) return stored
+    // Legacy checkpoints only: a run that recorded no numeric limit cannot say
+    // what bounded it, so the environment is the last known approval. New
+    // checkpoints record the effective numbers and never reach this branch.
     const envName = name === "maxReplans" ? "ARGUS_MAX_REPLANS" : "ARGUS_LLM_MAX_REPLANS"
     const raw = process.env[envName]
     if (!raw) return undefined
     const parsed = Number(raw)
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined
+  }
+
+  // Frozen for the whole resume: the limits that bound the plan must not move
+  // between the planner call and the checkpoint that records it.
+  const effectiveLimits: Record<string, number | string | null> = {
+    maxReplans: storedLimitNumber("maxReplans") ?? null,
+    llmMaxReplans: storedLimitNumber("llmMaxReplans") ?? null,
+    deadlineAt: (checkpoint.limits?.deadlineAt as string | undefined) ?? null,
   }
 
   // Restore the model and the protected credential references. Secret material
@@ -349,14 +359,39 @@ export async function resumeCommand(
   // A checkpoint written before this snapshot keeps the conservative count.
   let llmReplanCount = 0
   const storedReplanUsage = checkpoint.replanUsage
+  // Cycles are attributed by the provenance the planner stamped on each
+  // inserted phase, so a rule cycle is never charged to the LLM budget. The
+  // audit log records one REPLAN_INSERT per cycle; if it records more than the
+  // approved plan still holds, the plan itself is stale (a checkpoint from
+  // before inserted phases were persisted). The shortfall cannot be attributed
+  // to either budget, so it is charged to both: that errs toward refusing a
+  // replan, never toward spending the same allowance twice.
+  const auditReplanCycles = store
+    .getAuditLog(engagementId)
+    .filter((entry) => entry.eventType === "REPLAN_INSERT").length
+  const planReplanUsage = (() => {
+    let rule = 0
+    let llm = 0
+    for (const phase of plan.phases) {
+      if (!phase.replanCycle) continue
+      const source = (phase.config as { replan?: { source?: string } } | undefined)?.replan?.source
+      if (source === "replan-llm") llm++
+      else rule++
+    }
+    return { rule, llm }
+  })()
+  const unattributedCycles = Math.max(0, auditReplanCycles - planReplanUsage.rule - planReplanUsage.llm)
   if (storedReplanUsage) {
-    replanCount = storedReplanUsage.rule
-    llmReplanCount = storedReplanUsage.llm
+    replanCount = Math.max(storedReplanUsage.rule, planReplanUsage.rule + unattributedCycles)
+    llmReplanCount = Math.max(storedReplanUsage.llm, planReplanUsage.llm + unattributedCycles)
     store.appendAuditLog(
       engagementId,
       "RESUME_REPLAN_BUDGET",
-      `Restored replan usage from checkpoint: rule=${replanCount}/${storedLimitNumber("maxReplans") ?? "default"} ` +
-        `llm=${llmReplanCount}/${storedLimitNumber("llmMaxReplans") ?? "default"}`,
+      `Restored replan usage from checkpoint: rule=${replanCount}/${effectiveLimits.maxReplans ?? "default"} ` +
+        `llm=${llmReplanCount}/${effectiveLimits.llmMaxReplans ?? "default"}` +
+        (unattributedCycles > 0
+          ? ` (checkpoint snapshot was stale; the audit log records ${unattributedCycles} cycle(s) the approved plan does not)`
+          : ""),
     )
   } else {
     // Checkpoints written before replanUsage existed carry no LLM counter. The
@@ -364,9 +399,7 @@ export async function resumeCommand(
     // so such a run cannot silently regain its whole allowance on the next
     // restart. Every cycle is counted, rule-driven ones included: that errs
     // toward suppressing a replan, never toward exceeding the approved limit.
-    llmReplanCount = store
-      .getAuditLog(engagementId)
-      .filter((entry) => entry.eventType === "REPLAN_INSERT").length
+    llmReplanCount = auditReplanCycles
     if (llmReplanCount > 0) {
       store.appendAuditLog(
         engagementId,
@@ -374,6 +407,33 @@ export async function resumeCommand(
         `No replan usage snapshot in the checkpoint; reconstructed ${llmReplanCount} prior replan cycle(s) from the audit log`,
       )
     }
+  }
+
+  // One writer for every checkpoint this resume persists: the post-replan one
+  // and the final one. Writing from a single function keeps the inserted
+  // phases, both counters and the limits identical at both points.
+  const persistResumeCheckpoint = (completedAt?: string): void => {
+    const checkpointStore = store as IEngagementStore & {
+      saveCheckpoint?: (checkpoint: ReturnType<typeof buildCheckpoint>) => void
+    }
+    if (typeof checkpointStore.saveCheckpoint !== "function") return
+    checkpointStore.saveCheckpoint(buildCheckpoint({
+      engagement: store.getEngagement(engagementId)!,
+      plan,
+      phases: Array.from(allPhaseRecords.values()),
+      scope: checkpoint.scope,
+      model: checkpoint.model,
+      limits: effectiveLimits,
+      replanUsage: { rule: replanCount, llm: llmReplanCount },
+      secretRefs: checkpoint.secretRefs,
+      proofStatus: checkpoint.proofStatus,
+      budgetUsage: {
+        ...checkpoint.budgetUsage,
+        toolCalls: Math.max(checkpoint.budgetUsage.toolCalls, allPhaseRecords.size),
+      },
+      startedAt: checkpoint.startedAt,
+      ...(completedAt ? { completedAt } : {}),
+    }))
   }
 
   // Execute phases with replan support
@@ -507,8 +567,8 @@ export async function resumeCommand(
           replanCount,
           // Stage 6.2 item 2: restore the limits approved with the plan, not
           // whatever the environment happens to say after the restart.
-          maxReplans: storedLimitNumber("maxReplans"),
-          llmMaxReplans: storedLimitNumber("llmMaxReplans"),
+          maxReplans: typeof effectiveLimits.maxReplans === "number" ? effectiveLimits.maxReplans : undefined,
+          llmMaxReplans: typeof effectiveLimits.llmMaxReplans === "number" ? effectiveLimits.llmMaxReplans : undefined,
           llmReplanCount,
         }
         const replanPhases = await planner.replan(replanCtx)
@@ -539,6 +599,13 @@ export async function resumeCommand(
             })
           }
           store.savePhases(engagementId, Array.from(allPhaseRecords.values()))
+
+          // Same contract as the fresh run: the inserted phases and the
+          // cycles they consumed must be durable before the next phase runs,
+          // or a hard termination forgets them and re-grants the allowance.
+          persistResumeCheckpoint()
+          store.appendAuditLog(engagementId, "REPLAN_CHECKPOINT",
+            `Persisted ${replanPhases.length} inserted phase(s) with usage rule=${replanCount} llm=${llmReplanCount} before executing them`)
         }
       }
 
@@ -555,24 +622,7 @@ export async function resumeCommand(
     const finalStatus = executionError ? "FAILED" : allPhasesCompleted ? "COMPLETED" : "PARTIAL"
     store.updateStatus(engagementId, finalStatus)
     try {
-      const budgetUsage: CheckpointBudgetUsage = {
-        ...checkpoint.budgetUsage,
-        toolCalls: Math.max(checkpoint.budgetUsage.toolCalls, allPhaseRecords.size),
-      }
-      store.saveCheckpoint(buildCheckpoint({
-        engagement: store.getEngagement(engagementId)!,
-        plan,
-        phases: Array.from(allPhaseRecords.values()),
-        scope: checkpoint.scope,
-        model: checkpoint.model,
-        limits: checkpoint.limits,
-        replanUsage: { rule: replanCount, llm: llmReplanCount },
-        secretRefs: checkpoint.secretRefs,
-        proofStatus: checkpoint.proofStatus,
-        budgetUsage,
-        startedAt: checkpoint.startedAt,
-        completedAt: new Date().toISOString(),
-      }))
+      persistResumeCheckpoint(new Date().toISOString())
     } catch (checkpointErr) {
       // No false success: a run whose checkpoint could not be written is a
       // failure, because the next restart would have no trustworthy record.
