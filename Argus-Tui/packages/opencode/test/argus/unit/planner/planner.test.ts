@@ -748,12 +748,16 @@ describe("WorkflowPlanner plan() degradation reporting", () => {
       ],
     }
     const registry = { findByCapabilities: () => workflow }
-    // selectBest finds nothing for a URL target, but providers exist and are
-    // target-ineligible — the message must say so, not "no installed tool".
+    // selectBest finds nothing for a URL target, but a usable provider exists
+    // whose tool def declares supports_web: false — the message must name
+    // the target-type blocker, not "no installed tool".
     const toolRegistry = {
       selectBest: () => [],
       listCapabilityProviders: () => [
-        { name: "semgrep", usable: false, reason: "supports_web: false" },
+        { name: "semgrep", usable: true, reason: undefined },
+      ],
+      getToolsByCapability: () => [
+        { name: "semgrep", supports_web: false },
       ],
     }
     const planner = new WorkflowPlanner(registry as any, toolRegistry as any, plannerDeps)

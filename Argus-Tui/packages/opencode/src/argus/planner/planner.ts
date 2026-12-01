@@ -343,16 +343,28 @@ export class WorkflowPlanner {
 
       if (tools.length === 0) {
         if (def.error_recovery !== "fail_fast") {
-          // "No installed tool" sent operators down a pointless install path:
-          // SAST/SCA tools exist on PATH but declare supports_web: false, so a
-          // URL-only run correctly selects none. Name the actual blocker.
+          // "No installed tool" sent operators down a pointless install path.
+          // selectBest() filters on target type (supports_web/supports_api)
+          // and activation gates; listCapabilityProviders() does not — so
+          // usable providers + empty selection means the blocker is target
+          // eligibility, not missing software. SAST/SCA tools declare
+          // supports_web: false, so a URL-only run correctly selects none.
           const providers = def.required_capabilities.flatMap((cap) =>
             this.toolRegistry.listCapabilityProviders(cap as any),
           )
-          const blockedByTarget = providers.filter((p) => !p.usable)
-          const reason = blockedByTarget.length > 0 && providers.length > 0
-            ? `${blockedByTarget.map((p) => p.name).join(", ")} need a repository target (supports_web: false); attach one for source-code analysis`
-            : `no installed tool for ${def.required_capabilities.join(", ")}`
+          const usableProviders = providers.filter((p) => p.usable)
+          let reason: string
+          if (usableProviders.length > 0) {
+            const defs = def.required_capabilities.flatMap((cap) =>
+              (this.toolRegistry as Partial<ToolRegistry>).getToolsByCapability?.call(this.toolRegistry, cap as any) ?? [],
+            )
+            const webBlocked = defs.filter((t: { supports_web?: boolean }) => t.supports_web === false)
+            reason = webBlocked.length > 0
+              ? `${webBlocked.map((t: { name: string }) => t.name).join(", ")} need a repository target (supports_web: false); attach one for source-code analysis`
+              : `${usableProviders.map((p) => p.name).join(", ")} exist but are ineligible for this target — not a missing install`
+          } else {
+            reason = `no installed tool for ${def.required_capabilities.join(", ")}`
+          }
           droppedPhases.push(`${def.name} (${reason})`)
           process.stderr.write(`Warning: Skipping phase "${def.name}" — ${reason}\n`)
           continue
