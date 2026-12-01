@@ -11,6 +11,17 @@ from tasks.utils import LlmCostTracker
 class TestLlmCostTracker:
     """Tests for the LlmCostTracker class."""
 
+    @pytest.fixture(autouse=True)
+    def _local_spend_only(self, monkeypatch):
+        """Keep these tests off the shared Redis.
+
+        The tracker's total is global per engagement id, so on a runner with
+        Redis up (the full-suite job) whatever an earlier test recorded for
+        ``eng-1`` decides these assertions — that is how a sibling test made
+        ``exceeded()`` return True for a tracker that had spent nothing.
+        """
+        monkeypatch.setattr("tasks.utils._get_redis_client", lambda: None)
+
     def test_instantiation(self):
         """Class requires constructor args."""
         with pytest.raises(TypeError):
@@ -30,11 +41,6 @@ class TestLlmCostTracker:
 
     def test_exceeded_matches_the_cost_tracker_it_aliases(self):
         ours = LlmCostTracker("eng-1", max_cost=1.0)
-        # Compare the arithmetic, not shared spend. This tracker reads its total
-        # from Redis, so any earlier test that recorded cost for the same
-        # engagement id decides the result — which is why this passed on a
-        # machine without Redis and failed in CI, where the service is running.
-        ours._redis = None
         theirs = CostTracker(max_cost_usd=1.0)
 
         for estimate in (0.0, 0.5, 1.0, 1.5):
