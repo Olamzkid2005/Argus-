@@ -266,12 +266,12 @@ export function ScanDashboard() {
       }>
         {/* Progress bar */}
         <box flexDirection="row" gap={1} paddingBottom={1}>
-          <text fg={theme.primary}>{barFilled()}</text>
-          <text fg={theme.textMuted}>{barEmpty()}</text>
-          <text fg={theme.text}>{progressPct()}%</text>
-          <text fg={theme.textMuted}>({completedPhases()}/{totalPhases()} phases)</text>
+          <text fg={theme.primary}>{`${barFilled()}`}</text>
+          <text fg={theme.textMuted}>{`${barEmpty()}`}</text>
+          <text fg={theme.text}>{`${progressPct()}%`}</text>
+          <text fg={theme.textMuted}>{`(${completedPhases()}/${totalPhases()} phases)`}</text>
           <Show when={scanState.durationMs > 0}>
-            <text fg={theme.textMuted}>• {formatDuration(scanState.durationMs)}</text>
+            <text fg={theme.textMuted}>{`• ${formatDuration(scanState.durationMs)}`}</text>
           </Show>
         </box>
 
@@ -285,8 +285,10 @@ export function ScanDashboard() {
           marginBottom={1}
         >
           {/* One line, one text node: the nested centred column measured to no
-              width and the count never appeared. */}
-          <text fg={theme.text}><b>{`${scanState.totalFindings} findings`}</b></text>
+              width and the count never appeared. NOTE: <text> only accepts
+              string children (TextNodeRenderable) — never interpolate raw
+              numbers, undefined, or nested <text>/<b> inside it. */}
+          <text fg={theme.text}>{`${scanState.totalFindings} findings`}</text>
         </box>
 
         {/* Verification progress indicator */}
@@ -296,8 +298,8 @@ export function ScanDashboard() {
               when={scanState.verificationStatus === "completed"}
               fallback={
                 <box flexDirection="row" gap={1}>
-                  <text fg={theme.primary}>{spinner()}</text>
-                  <text fg={theme.text}>Verifying findings: {scanState.verificationCurrent}/{scanState.verificationTotal}</text>
+                  <text fg={theme.primary}>{`${spinner()}`}</text>
+                  <text fg={theme.text}>{`Verifying findings: ${scanState.verificationCurrent}/${scanState.verificationTotal}`}</text>
                 </box>
               }
             >
@@ -308,12 +310,7 @@ export function ScanDashboard() {
                 <Show when={scanState.verificationFailed > 0}>
                   <text fg={theme.warning}>⚠</text>
                 </Show>
-                <text fg={theme.text}>
-                  Verification complete: <text fg={theme.success}>{scanState.verificationPassed} passed</text>
-                  <Show when={scanState.verificationFailed > 0}>
-                    <text fg={theme.error}>, {scanState.verificationFailed} failed</text>
-                  </Show>
-                </text>
+                <text fg={theme.text}>{`Verification complete: ${scanState.verificationPassed} passed${scanState.verificationFailed > 0 ? `, ${scanState.verificationFailed} failed` : ""}`}</text>
               </box>
             </Show>
           </box>
@@ -325,10 +322,10 @@ export function ScanDashboard() {
             <Show
               when={scanState.analysisCurrent < scanState.analysisTotal}
               fallback={
-                <text fg={theme.success}>✓ AI analysis complete ({scanState.analysisTotal} findings)</text>
+                <text fg={theme.success}>{`✓ AI analysis complete (${scanState.analysisTotal} findings)`}</text>
               }
             >
-              <text fg={theme.primary}>{spinner()} Analyzing findings: {scanState.analysisCurrent}/{scanState.analysisTotal}</text>
+              <text fg={theme.primary}>{`${spinner()} Analyzing findings: ${scanState.analysisCurrent}/${scanState.analysisTotal}`}</text>
             </Show>
           </box>
         </Show>
@@ -346,7 +343,7 @@ export function ScanDashboard() {
             <box flexDirection="column" gap={1}>
               <box flexDirection="row" gap={1}>
                 <Show when={scanState.llmPlanningStatus === "running"}>
-                  <text fg={theme.primary}>{spinner()} LLM Analysis</text>
+                  <text fg={theme.primary}>{`${spinner()} LLM Analysis`}</text>
                 </Show>
                 <Show when={scanState.llmPlanningStatus === "completed"}>
                   <text fg={theme.success}>✓ LLM Analysis</text>
@@ -355,21 +352,23 @@ export function ScanDashboard() {
                   <text fg={theme.error}>✗ LLM Analysis failed</text>
                 </Show>
                 <Show when={scanState.llmPlanningSuggestions.length > 0}>
-                  <text fg={theme.textMuted}>({scanState.llmPlanningSuggestions.length} suggestions)</text>
+                  <text fg={theme.textMuted}>{`(${scanState.llmPlanningSuggestions.length} suggestions)`}</text>
                 </Show>
               </box>
               <Show when={scanState.llmPlanningTargetAnalysis && scanState.llmPlanningTargetAnalysis.length > 0}>
-                <text fg={theme.textMuted}>{scanState.llmPlanningTargetAnalysis}</text>
+                <text fg={theme.textMuted}>{`${scanState.llmPlanningTargetAnalysis ?? ""}`}</text>
               </Show>
               <Show when={scanState.llmPlanningError}>
-                <text fg={theme.error}>{scanState.llmPlanningError}</text>
+                <text fg={theme.error}>{`${scanState.llmPlanningError ?? ""}`}</text>
               </Show>
               <Show when={scanState.llmPlanningSuggestions.length > 0}>
                 <For each={scanState.llmPlanningSuggestions}>
                   {(suggestion) => (
-                    <box flexDirection="row" gap={1}>
-                      <text fg={theme.primary}>→</text>
-                      <text fg={theme.text}>{suggestion.capabilities.join(", ")}</text>
+                    <box flexDirection="column" gap={0} paddingLeft={1}>
+                      <text fg={theme.text}>{`${pad(`→ ${(suggestion.capabilities ?? []).join(", ")}`)}`}</text>
+                      <Show when={suggestion.reasoning && suggestion.reasoning.length > 0}>
+                        <text fg={theme.textMuted}>{`${pad(`  ${clip(suggestion.reasoning ?? "", 280)}`)}`}</text>
+                      </Show>
                     </box>
                   )}
                 </For>
@@ -390,23 +389,19 @@ export function ScanDashboard() {
           >
             <box flexDirection="column" gap={1}>
               <box flexDirection="row" gap={1}>
-                <text fg={theme.warning}>⟳ LLM Replan</text>
-                <text fg={theme.textMuted}>({scanState.llmReplanEntries.length} analysis)</text>
+                <text fg={theme.warning}>{"⟳ LLM Replan"}</text>
+                <text fg={theme.textMuted}>{`(${scanState.llmReplanEntries.length} analysis)`}</text>
               </box>
               <For each={scanState.llmReplanEntries}>
                 {(entry, idx) => (
-                  <box flexDirection="column" gap={1}>
+                  <box flexDirection="column" gap={0} paddingLeft={1}>
                     <Show when={entry.stopAssessment}>
-                      <box flexDirection="row" gap={1}>
-                        <text fg={theme.success}>■ Stop recommended</text>
-                        <text fg={theme.textMuted}>{entry.reasoning}</text>
-                      </box>
+                      <text fg={theme.success}>{`${pad(`■ Stop recommended`)}`}</text>
+                      <text fg={theme.textMuted}>{`${pad(`  ${clip(entry.reasoning, 280)}`)}`}</text>
                     </Show>
-                    <Show when={!entry.stopAssessment && entry.suggestedCapabilities.length > 0}>
-                      <box flexDirection="row" gap={1}>
-                        <text fg={theme.primary}>→ {entry.suggestedCapabilities.join(", ")}</text>
-                        <text fg={theme.textMuted}>{entry.reasoning}</text>
-                      </box>
+                    <Show when={!entry.stopAssessment && (entry.suggestedCapabilities ?? []).length > 0}>
+                      <text fg={theme.primary}>{`${pad(`→ ${(entry.suggestedCapabilities ?? []).join(", ")}`)}`}</text>
+                      <text fg={theme.textMuted}>{`${pad(`  ${clip(entry.reasoning, 280)}`)}`}</text>
                     </Show>
                   </box>
                 )}
@@ -439,10 +434,10 @@ export function ScanDashboard() {
                 border={["left"]}
                 borderColor={idx() === runningPhaseIndex() ? theme.primary : statusColor(phase.status.toUpperCase())}
               >
-                <text fg={theme.text}>{pad(phaseLine(phase, idx() === runningPhaseIndex(), spinner()))}</text>
-                <Show when={phase.errors.length > 0}>
+                <text fg={theme.text}>{`${pad(phaseLine(phase, idx() === runningPhaseIndex(), spinner()))}`}</text>
+                <Show when={(phase.errors ?? []).length > 0}>
                   <box flexDirection="row" gap={1} paddingLeft={3}>
-                    <text fg={theme.error}>{pad(`⚠ ${clip(phase.errors.join("; "), 130)}`)}</text>
+                    <text fg={theme.error}>{`${pad(`⚠ ${clip((phase.errors ?? []).join("; "), 130)}`)}`}</text>
                   </box>
                 </Show>
               </box>
@@ -463,7 +458,7 @@ export function ScanDashboard() {
             <scrollbox flexGrow={1} minHeight={6} stickyScroll stickyStart="bottom" viewportCulling>
               <For each={scanState.log}>
                 {(entry) => (
-                  <text fg={theme.textMuted}>{entry}</text>
+                  <text fg={theme.textMuted}>{`${entry ?? ""}`}</text>
                 )}
               </For>
             </scrollbox>
@@ -505,8 +500,8 @@ export function ScanDashboard() {
       {/* Error state */}
       <Show when={error() !== null}>
         <box flexDirection="row" gap={1}>
-          <text fg={theme.error}>✗</text>
-          <text fg={theme.text}>{error()}</text>
+          <text fg={theme.error}>{"✗"}</text>
+          <text fg={theme.text}>{`${error() ?? ""}`}</text>
         </box>
       </Show>
 
@@ -529,8 +524,9 @@ function pad(line: string): string {
 }
 
 /** Keep a phase's inline detail from drawing across the rest of the screen. */
-function clip(text: string, max: number): string {
-  return text.length > max ? text.slice(0, max - 1) + "…" : text
+function clip(text: string | undefined | null, max: number): string {
+  const s = text ?? ""
+  return s.length > max ? s.slice(0, max - 1) + "…" : s
 }
 
 export default ScanDashboard

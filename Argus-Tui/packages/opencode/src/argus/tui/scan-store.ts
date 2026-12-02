@@ -348,16 +348,30 @@ function processEventInner(event: ProgressEvent, engagementId?: string) {
       break
     case "llm_replan_analysis":
       setScanState("llmReplanStatus", "completed")
-      setScanState("llmReplanEntries", (prev) => [
-        ...prev,
-        {
-          phaseName: event.label,
-          reasoning: event.reasoning,
-          suggestedCapabilities: event.suggestedCapabilities,
-          stopAssessment: event.stopAssessment,
-          llmModel: event.llmModel,
-        },
-      ])
+      setScanState("llmReplanEntries", (prev) => {
+        const last = prev[prev.length - 1]
+        // Drop exact duplicate re-emits (same label + caps + reasoning) that
+        // otherwise render as stacked ghost rows in the Replan box.
+        if (
+          last &&
+          last.phaseName === event.label &&
+          last.reasoning === event.reasoning &&
+          last.stopAssessment === event.stopAssessment &&
+          last.suggestedCapabilities.join(",") === event.suggestedCapabilities.join(",")
+        ) {
+          return prev
+        }
+        return [
+          ...prev,
+          {
+            phaseName: event.label,
+            reasoning: event.reasoning,
+            suggestedCapabilities: event.suggestedCapabilities,
+            stopAssessment: event.stopAssessment,
+            llmModel: event.llmModel,
+          },
+        ]
+      })
       if (event.stopAssessment) {
         appendLog(`LLM suggests stopping assessment: ${event.reasoning}`)
       } else if (event.suggestedCapabilities.length > 0) {
