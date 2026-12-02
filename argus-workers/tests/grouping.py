@@ -11,6 +11,12 @@ Assignment is content-aware, not filename-only:
 3. If no path rule matched, the file's imports are mapped to groups.
 4. Anything left unclassified is a bug: ``tests/test_test_grouping.py`` fails.
 
+Groups are exposed to pytest as ``group_<name>`` markers (see
+``MARKER_PREFIX``), never as the bare names: ``integration`` and ``e2e`` are
+pre-existing markers with their own meaning and CI selects on them
+(``-m "... and not e2e"``), so the subsystem markers must not share those
+names.
+
 A file may belong to several groups; ``tests/test_test_grouping.py`` keeps the
 inventory honest. Do not delete a rule to make a file "fit" — add an explicit
 entry or a narrower rule instead.
@@ -41,6 +47,39 @@ GROUPS: Final[tuple[str, ...]] = (
     "e2e",
 )
 
+#: Markers that predate subsystem groups and keep their own meaning. CI selects
+#: on ``e2e`` (``pytest -m "... and not e2e"``), so these names are never
+#: reused as group markers and are never reported as "bare group names".
+SEMANTIC_MARKERS: Final[tuple[str, ...]] = ("integration", "e2e")
+
+#: Prefix of the pytest marker that exposes a group. Bare group names are the
+#: developer-facing vocabulary (``make test-orchestrator``, ``run_test_groups.py
+#: orchestrator``); the marker adds this prefix so grouping cannot change the
+#: meaning of the pre-existing ``integration``/``e2e`` markers.
+MARKER_PREFIX: Final[str] = "group_"
+
+
+def marker_for(group: str) -> str:
+    """Return the pytest marker name that selects *group*."""
+    return f"{MARKER_PREFIX}{group}"
+
+
+_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+
+
+def bare_group_names_in(expression: str) -> list[str]:
+    """Return group names used *unprefixed* in a pytest ``-m`` expression.
+
+    ``pytest -m orchestrator`` matches no marker at all and (as pytest behaves
+    for an unknown name) selects every test, so a stale habit silently turns a
+    targeted run into a full-suite run. The collection hook rejects these
+    instead. The pre-existing ``integration``/``e2e`` markers are exempt: they
+    are real markers with their own meaning.
+    """
+    names = {token for token in _IDENTIFIER.findall(expression) if token in GROUPS}
+    return sorted(names - set(SEMANTIC_MARKERS))
+
+
 #: Top-level packages and modules mapped to the groups they exercise.
 IMPORT_GROUPS: dict[str, tuple[str, ...]] = {
     "orchestrator_pkg": ("orchestrator",),
@@ -68,6 +107,9 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # The registry validation runs inside every group so membership is verified
     # automatically whichever group a developer executes.
     "test_test_grouping.py": GROUPS,
+    # Tests for the grouping tooling itself (runner selection, inventory
+    # freshness); runs in every group for the same reason.
+    "test_test_tooling.py": GROUPS,
     # Masked scanners and their parsers: tool wrappers plus the scan pipeline
     # that consumes their output.
     "test_benchmark_false_negatives.py": ("scanning",),
@@ -107,6 +149,9 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_tracing.py": ("workers",),
     "test_utils_retry.py": ("workers",),
     "test_preflight.py": ("workers",),
+    # Worker health/heartbeat/self-healing. Caught by the import fallback only
+    # because it imports tool_core._compat, which is not its subject.
+    "test_health_monitor.py": ("workers",),
     "test_loop_budget_manager.py": ("orchestrator",),
     # Agent / LLM runtime.
     "test_llm_client.py": ("agent",),
@@ -150,6 +195,11 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_engagement_budget.py": ("continuity", "orchestrator"),
     "test_engagement_state.py": ("continuity",),
     "test_engagement_state_obstacles.py": ("continuity",),
+    # Engagement state machine: continuity owns engagement state.
+    "test_state_machine.py": ("continuity",),
+    # CLI argument parsing and command dispatch: the orchestrator's command
+    # surface, not persistence (the import fallback put it in database).
+    "test_cli.py": ("orchestrator",),
     "test_runtime_logging_schema.py": ("database",),
     "test_health_monitor_db.py": ("database", "workers"),
     "test_docker_airgap.py": ("integration",),
@@ -307,19 +357,17 @@ def relative_path(path: str | Path, tests_root: Path) -> str:
     return rel.as_posix()
 
 
-def imports_in(path: Path) -> dict[str, tuple[str, ...]]:
+def imports_in(path: Path) -> set[str]:
     """Return the groups implied by the module's top-level imports."""
     try:
         source = path.read_text(encoding="utf-8", errors="replace")
     except OSError:  # pragma: no cover - unreadable file is reported elsewhere
-        return {}
-    found: list[str] = []
+        return set()
+    found: set[str] = set()
     for top_level, plain in _IMPORT_RE.findall(source):
         module = top_level or plain
-        for group in IMPORT_GROUPS.get(module, ()):
-            if group not in found:
-                found.append(group)
-    return {group: (group,) for group in found}
+        found.update(IMPORT_GROUPS.get(module, ()))
+    return found
 
 
 def classify(path: str | Path, tests_root: Path) -> tuple[str, ...]:
@@ -329,9 +377,11 @@ def classify(path: str | Path, tests_root: Path) -> tuple[str, ...]:
     file instead of silently dropping it from every group.
     """
     rel = relative_path(path, tests_root)
-    stem = Path(rel).name
 
-    explicit = EXPLICIT_GROUPS.get(rel) or EXPLICIT_GROUPS.get(stem)
+    # Keys are paths relative to tests/. Matching on the bare stem too would
+    # let one entry silently cover two files with the same name in different
+    # directories (tests/test_x.py and tests/sub/test_x.py).
+    explicit = EXPLICIT_GROUPS.get(rel)
     if explicit:
         return tuple(sorted(set(explicit)))
 

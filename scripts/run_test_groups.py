@@ -3,11 +3,17 @@
 
 Usage:
     python scripts/run_test_groups.py orchestrator swarm
-    python scripts/run_test_groups.py --make-pid 1234 orchestrator swarm
+    python scripts/run_test_groups.py orchestrator -- -q -x
+    python scripts/run_test_groups.py orchestrator -m "not requires_db"
 
-The Makefile passes every make goal, so ``make test-orchestrator test-swarm``
-selects the union once instead of running pytest twice. A test that belongs to
-both groups still runs exactly once, because a single ``-m`` expression is used.
+``make test-orchestrator test-swarm`` runs the union once, because every group
+target is built by one shared make target (see the Makefile), not because this
+script remembers anything: there is no lock file and no state on disk, so two
+consecutive runs always both run.
+
+A caller-supplied ``-m``/``--marker`` expression can only *narrow* the group
+selection: it is ANDed with the group expression, so a targeted command cannot
+silently turn into a full-suite run.
 """
 
 from __future__ import annotations
@@ -23,62 +29,71 @@ GROUPS_DOC = "docs/testing/TESTING.md"
 
 sys.path.insert(0, str(BACKEND))
 
-from tests.grouping import GROUPS  # noqa: E402
+from tests.grouping import GROUPS, marker_for  # noqa: E402
 
-
-def make_identity(make_pid: int) -> str:
-    """Return a per-make-process identity that survives PID reuse.
-
-    ``/proc/<pid>/stat`` field 22 is the process start time, which differs on
-    every make invocation even when the PID is recycled.
-    """
-    try:
-        stat = Path(f"/proc/{make_pid}/stat").read_text()
-        fields = stat[stat.rindex(")") + 2 :].split()
-        return f"{make_pid}-{fields[19]}"
-    except (OSError, IndexError, ValueError):  # pragma: no cover - non-Linux
-        return str(make_pid)
-
-
-def already_running(make_pid: int) -> bool:
-    """Atomically claim the run for this make process, else report a duplicate."""
-    lock_dir = Path("/tmp/argus-test-groups")
-    lock_dir.mkdir(exist_ok=True)
-    lock = lock_dir / make_identity(make_pid)
-    try:
-        lock.touch(exist_ok=False)
-    except FileExistsError:
-        return True
-    return False
+MARKER_FLAGS = ("-m", "--marker")
 
 
 def backend_python() -> str:
+    """Return the interpreter to run pytest with (the venv when it exists)."""
     venv_python = BACKEND / "venv" / "bin" / "python"
     return str(venv_python) if venv_python.exists() else sys.executable
 
 
+def split_marker_flags(extra: list[str]) -> tuple[list[str], list[str]]:
+    """Split forwarded pytest args into (marker expressions, everything else).
+
+    Raises ``ValueError`` when a marker flag has no value.
+    """
+    markers: list[str] = []
+    forwarded: list[str] = []
+    index = 0
+    while index < len(extra):
+        token = extra[index]
+        if token in MARKER_FLAGS:
+            if index + 1 >= len(extra):
+                raise ValueError(f"{token} needs a value")
+            markers.append(extra[index + 1])
+            index += 2
+            continue
+        if token.startswith("--marker=") or token.startswith("-m="):
+            markers.append(token.split("=", 1)[1])
+        else:
+            forwarded.append(token)
+        index += 1
+    return markers, forwarded
+
+
+def build_expression(groups: list[str], markers: list[str]) -> str:
+    """Return the pytest marker expression for *groups*, narrowed by *markers*."""
+    group_expression = " or ".join(
+        marker_for(name) for name in sorted(set(groups))
+    )
+    if not markers:
+        return group_expression
+    narrowed = " and ".join(f"({marker})" for marker in markers)
+    return f"({group_expression}) and {narrowed}"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--make-pid",
-        type=int,
-        help="make's PID; suppress a second run for the same make process",
-    )
     parser.add_argument("goals", nargs="*", help="group names or make goals")
-    parser.add_argument(
-        "pytest_args",
-        nargs=argparse.REMAINDER,
-        help="extra arguments forwarded to pytest after --",
-    )
-    args = parser.parse_args(argv)
+
+    raw = list(sys.argv[1:] if argv is None else argv)
+    # The first bare ``--`` separates this script's arguments from pytest's.
+    # argparse would treat everything after it as positionals (the reason the
+    # old ``nargs=argparse.REMAINDER`` form swallowed pytest flags as goals).
+    if "--" in raw:
+        raw.pop(raw.index("--"))
+
+    args, extra = parser.parse_known_args(raw)
 
     # ``make test-orchestrator`` passes the goal name; direct use passes the
-    # bare group name. Non-group goals (``test-all``, ``test-v5``, ``help``)
-    # are ignored when invoked through make.
+    # bare group name.
     requested = [goal.removeprefix("test-") for goal in args.goals]
     groups = [name for name in requested if name in GROUPS]
     unknown = [name for name in requested if name not in GROUPS]
-    if unknown and args.make_pid is None:
+    if unknown:
         print(
             f"unknown test group(s): {', '.join(unknown)}\n"
             f"valid groups: {', '.join(GROUPS)}\n"
@@ -94,29 +109,22 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    if args.make_pid is not None and already_running(args.make_pid):
-        # Another goal of the same make invocation already ran the union.
-        print(
-            f"test groups {', '.join(groups)} already run by this make invocation",
-            file=sys.stderr,
-        )
-        return 0
+    try:
+        markers, forwarded = split_marker_flags(extra)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
-    extra = list(args.pytest_args)
-    if extra and extra[0] == "--":
-        extra = extra[1:]
-
-    expression = " or ".join(sorted(set(groups)))
     command = [
         backend_python(),
         "-m",
         "pytest",
         "tests/",
         "-m",
-        expression,
-        *extra,
+        build_expression(groups, markers),
+        *forwarded,
     ]
-    print(f"$ {' '.join(command)}", flush=True)
+    print("$ " + " ".join(command), flush=True)
     return subprocess.call(command, cwd=BACKEND)
 
 

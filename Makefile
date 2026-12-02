@@ -1,5 +1,5 @@
 .PHONY: dev stop test lint build clean docker-up docker-down help \
-	test-python test-all test-groups \
+	test-python test-all test-groups test-groups-run \
 	test-orchestrator test-agent test-swarm test-workers test-tools test-mcp \
 	test-database test-intelligence test-recon test-scanning test-security \
 	test-reporting test-continuity test-integration test-e2e
@@ -52,15 +52,23 @@ test-backend: ## Run backend unit tests (excludes the heavyweight tool-verificat
 #
 #     make test-orchestrator test-swarm
 #
-# The runner deduplicates, so a test in both groups runs once. The group name
-# can also be passed to pytest directly: pytest tests/ -m orchestrator
+# Each group target depends on test-groups-run, and make builds a prerequisite
+# at most once per invocation: the union of the *group* goals runs in a single
+# pytest process, so a test in both groups runs once and there is no lock file
+# that could make a later run think it already happened. Non-group goals
+# (`test-python`, `test-all`) are left to their own targets. The group name can
+# also be passed to pytest directly: pytest tests/ -m group_orchestrator
 
 TEST_GROUPS := orchestrator agent swarm workers tools mcp database \
 	intelligence recon scanning security reporting continuity integration e2e
 
+test-groups-run:
+	@python3 scripts/run_test_groups.py $(or $(filter $(addprefix test-,$(TEST_GROUPS)),$(MAKECMDGOALS)),$(TEST_GROUP_FALLBACK))
+
 define TEST_GROUP_RULE
-test-$(1): ## Run backend tests for the $(1) subsystem group
-	@python3 scripts/run_test_groups.py --make-pid $$$$PPID $(MAKECMDGOALS)
+test-$(1): export TEST_GROUP_FALLBACK := test-$(1)
+test-$(1): test-groups-run ## Run backend tests for the $(1) subsystem group
+	@:
 endef
 $(foreach group,$(TEST_GROUPS),$(eval $(call TEST_GROUP_RULE,$(group))))
 

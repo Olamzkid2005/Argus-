@@ -333,42 +333,47 @@ def pg_dsn():
 
 # --- Subsystem test groups ------------------------------------------------
 # Every test module is assigned one or more subsystem groups (see
-# tests/grouping.py). The markers are applied here, at collection time, so
-# `pytest -m orchestrator` selects exactly the orchestrator tests. Without
-# `-m`, the full suite runs exactly as before.
+# tests/grouping.py), exposed as `group_<name>` markers applied here at
+# collection time, so `pytest -m group_orchestrator` selects exactly the
+# orchestrator tests. Without `-m`, the full suite runs exactly as before.
+#
+# The `group_` prefix matters: `integration` and `e2e` are pre-existing markers
+# with their own meaning and CI selects on them (`-m "... and not e2e"`), so a
+# subsystem marker must never reuse those names.
 
-from tests.grouping import GROUPS, classify  # noqa: E402 - after fixtures
+from tests.grouping import (  # noqa: E402 - after fixtures
+    bare_group_names_in,
+    classify,
+    marker_for,
+)
 
 TESTS_ROOT = Path(__file__).resolve().parent
 
 
 def pytest_collection_modifyitems(config, items):
-    """Mark each collected test with its groups and honour ARGUS_TEST_GROUPS."""
-    selected = {
-        group.strip()
-        for group in os.environ.get("ARGUS_TEST_GROUPS", "").split(",")
-        if group.strip()
-    }
-    unknown = sorted(selected - set(GROUPS))
-    if unknown:
+    """Mark each collected test with its subsystem groups.
+
+    Classification is cached per module: one call per file, not per test item.
+    Selection itself is left to pytest's own ``-m`` handling, which reads the
+    markers added here.
+    """
+    bare = bare_group_names_in(str(getattr(config.option, "markexpr", "") or ""))
+    if bare:
         raise pytest.UsageError(
-            f"ARGUS_TEST_GROUPS contains unknown groups: {', '.join(unknown)}; "
-            f"valid groups: {', '.join(GROUPS)}"
+            "bare subsystem names select nothing in -m (pytest then runs the "
+            "whole suite); use the prefixed markers: "
+            + ", ".join(f"{name} -> -m {marker_for(name)}" for name in bare)
         )
 
-    deselected = []
+    classified: dict[Path, tuple[str, ...]] = {}
     for item in items:
         path = Path(str(getattr(item, "path", item.fspath)))
-        try:
-            groups = classify(path, TESTS_ROOT)
-        except LookupError as exc:
-            raise pytest.UsageError(str(exc)) from exc
+        groups = classified.get(path)
+        if groups is None:
+            try:
+                groups = classify(path, TESTS_ROOT)
+            except LookupError as exc:
+                raise pytest.UsageError(str(exc)) from exc
+            classified[path] = groups
         for group in groups:
-            item.add_marker(getattr(pytest.mark, group))
-        if selected and not selected.intersection(groups):
-            deselected.append(item)
-
-    if deselected:
-        config.hook.pytest_deselected(items=deselected)
-        kept = [item for item in items if item not in set(deselected)]
-        items[:] = kept
+            item.add_marker(getattr(pytest.mark, marker_for(group)))
