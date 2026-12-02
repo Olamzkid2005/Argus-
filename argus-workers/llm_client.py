@@ -593,6 +593,21 @@ class LLMClient:
             + (output_tokens / 1000 * LLM_AGENT_COST_PER_1K_OUTPUT)
         )
 
+    @staticmethod
+    def _effective_max_tokens(requested: int) -> int:
+        """Apply the configured output floor.
+
+        Reasoning models spend completion tokens on hidden reasoning before
+        emitting content, so Argus's small per-call caps can produce an empty
+        response. ``LLM_MAX_TOKENS`` sets a floor; a caller asking for more
+        keeps its larger value.
+        """
+        try:
+            configured = int(os.getenv("LLM_MAX_TOKENS", "") or 0)
+        except (TypeError, ValueError):
+            configured = 0
+        return max(requested, configured) if configured > 0 else requested
+
     def _check_circuit_breaker(self) -> None:
         """Check circuit breaker state. Raises LLMUnavailableError if open."""
         with self._circuit_lock:
@@ -685,6 +700,8 @@ class LLMClient:
         slog = ScanLogger("llm_client")
         action_desc = messages[0].get("content", "")[:60] if messages else "chat"
         slog.llm_start(self.model, action_desc)
+
+        max_tokens = self._effective_max_tokens(max_tokens)
 
         if not self.is_available():
             raise LLMUnavailableError("LLM client not configured (no API key)")
@@ -818,6 +835,8 @@ class LLMClient:
         slog = ScanLogger("llm_client")
         action_desc = messages[0].get("content", "")[:60] if messages else "chat_sync"
         slog.llm_start(self.model, action_desc)
+
+        max_tokens = self._effective_max_tokens(max_tokens)
 
         if not self.is_available():
             raise LLMUnavailableError("LLM client not configured (no API key)")

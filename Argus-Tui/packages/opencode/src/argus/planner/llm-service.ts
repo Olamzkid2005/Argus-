@@ -116,6 +116,17 @@ const ENV_PLANNER_MODEL = PLANNER_MODEL_ENV_VAR
 const ENV_OPENCODE_MODEL = "OPENCODE_MODEL"
 
 /**
+ * Planner calls keep reasoning enabled, and reasoning tokens are spent before
+ * the visible answer. A 5k output budget leaves room for both; the old small
+ * caps could return an empty or truncated JSON response.
+ */
+const PLANNER_MAX_TOKENS = 5000
+function plannerMaxTokens(): number {
+  const raw = Number(process.env.LLM_MAX_TOKENS)
+  return Number.isFinite(raw) && raw > 0 ? Math.max(raw, PLANNER_MAX_TOKENS) : PLANNER_MAX_TOKENS
+}
+
+/**
  * JSON Schema for the phase-suggestion response — the wire form of
  * `PhaseSuggestionResponseSchema` below, which cannot be sent to a provider as
  * an Effect Schema. Keep the two in step.
@@ -454,6 +465,7 @@ export class LLMPlannerService {
                 system: systemPrompt,
                 prompt: userPrompt,
                 schema: PhaseSuggestionResponseSchema as ToolSchema<unknown>,
+                generation: { maxTokens: plannerMaxTokens() },
               }).pipe(
                 Effect.provide(LLMClient.layer),
                 Effect.provide(RequestExecutor.defaultLayer),
@@ -643,6 +655,7 @@ export class LLMPlannerService {
                 system: systemPrompt,
                 prompt: userPrompt,
                 schema: ReplanSuggestionSchema as ToolSchema<unknown>,
+                generation: { maxTokens: plannerMaxTokens() },
               }).pipe(
                 Effect.provide(LLMClient.layer),
                 Effect.provide(RequestExecutor.defaultLayer),
