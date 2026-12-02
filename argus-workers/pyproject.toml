@@ -110,6 +110,24 @@ markers = [
     "requires_redis: marks tests that require redis connection",
     "timeout: marks tests that verify timeout behavior",
     "docker: marks tests that require Docker daemon",
+    # Subsystem groups (see tests/grouping.py and docs/testing/TESTING.md).
+    # They are assigned automatically at collection time; run a group with
+    # `make test-<group>` or `pytest -m <group>`.
+    "orchestrator: orchestrator, workflow execution, phase management, scope handoff",
+    "agent: ReAct agent, initialization, execution, state and reasoning",
+    "swarm: swarm coordination, specialist agents, delegation, swarm wiring",
+    "workers: worker lifecycle, Celery tasks, dispatch, recovery and retries",
+    "tools: security tool wrappers, tool execution, registry, verification",
+    "mcp: MCP server, MCP bridge, RPC communication, tool protocol",
+    "database: repositories, persistence, migrations, transactions, PostgreSQL",
+    "intelligence: hypotheses, findings, attack graphs, evidence reasoning",
+    "recon: asset discovery, crawling, endpoint discovery, recon pipelines",
+    "scanning: scanner integrations, vulnerability detection, scan pipelines",
+    "security: authorization, scope validation, authentication, safety policies",
+    "reporting: report generation, export, compliance, snapshots",
+    "continuity: checkpoints, resume, engagement state, journal persistence",
+    "integration: cross-subsystem tests",
+    "e2e: full application workflows, real process-boundary tests",
 ]
 
 [tool.mypy]

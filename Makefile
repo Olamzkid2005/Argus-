@@ -1,4 +1,8 @@
-.PHONY: dev stop test lint build clean docker-up docker-down help
+.PHONY: dev stop test lint build clean docker-up docker-down help \
+	test-python test-all test-groups \
+	test-orchestrator test-agent test-swarm test-workers test-tools test-mcp \
+	test-database test-intelligence test-recon test-scanning test-security \
+	test-reporting test-continuity test-integration test-e2e
 
 # Default target
 help: ## Show this help
@@ -38,6 +42,35 @@ test-tool-verification: ## Run Generated Tool Verification Suite (proves generat
 
 test-backend: ## Run backend unit tests (excludes the heavyweight tool-verification suite + pre-existing collection-error tests)
 	cd argus-workers && test -f venv/bin/activate || { echo "venv not found — run 'make install-backend' first"; exit 1; } && . venv/bin/activate && pytest tests/ -q --tb=short --ignore=tests/test_fixture_comprehensive.py $(patsubst %,--ignore=%,$(VERIFICATION_TESTS))  # markers added but fixture file may have additional issues
+
+# ── Subsystem test groups (Python backend) ──
+#
+# Every backend test belongs to one or more subsystem groups; the mapping lives
+# in argus-workers/tests/grouping.py and is documented in
+# docs/testing/TESTING.md. A group selects a subset of tests/ — it never runs
+# the whole suite. Combine goals for a single run:
+#
+#     make test-orchestrator test-swarm
+#
+# The runner deduplicates, so a test in both groups runs once. The group name
+# can also be passed to pytest directly: pytest tests/ -m orchestrator
+
+TEST_GROUPS := orchestrator agent swarm workers tools mcp database \
+	intelligence recon scanning security reporting continuity integration e2e
+
+define TEST_GROUP_RULE
+test-$(1): ## Run backend tests for the $(1) subsystem group
+	@python3 scripts/run_test_groups.py --make-pid $$$$PPID $(MAKECMDGOALS)
+endef
+$(foreach group,$(TEST_GROUPS),$(eval $(call TEST_GROUP_RULE,$(group))))
+
+test-groups: ## Run backend groups in one invocation (GROUPS="orchestrator swarm"); groups: orchestrator agent swarm workers tools mcp database intelligence recon scanning security reporting continuity integration e2e
+	@python3 scripts/run_test_groups.py $(if $(GROUPS),$(GROUPS),$(error set GROUPS="orchestrator swarm"))
+
+test-python: ## Run the full Python backend suite (all tests, incl. tool verification)
+	cd argus-workers && test -f venv/bin/activate || { echo "venv not found — run 'make install-backend' first"; exit 1; } && . venv/bin/activate && pytest tests/ -q --tb=short --ignore=tests/test_fixture_comprehensive.py
+
+test-all: test-v5 test-python ## Run every suite (comprehensive regression command)
 
 ci-backend: ## Full CI validation: lint + test (read-only, no modifications)
 	cd argus-workers && test -f venv/bin/activate || { echo "venv not found — run 'make install-backend' first"; exit 1; } && . venv/bin/activate && set -e && echo "=== LINT ===" && ruff check . && echo "=== TEST ===" && pytest tests/ -q --tb=short --ignore=tests/test_fixture_comprehensive.py && echo "=== ALL PASSED ==="

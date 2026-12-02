@@ -329,3 +329,46 @@ def pg_dsn():
     with psycopg2.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cursor:
         cursor.execute(f"DROP SCHEMA IF EXISTS {CONTINUITY_EMPTY_SCHEMA} CASCADE")
         conn.commit()
+
+
+# --- Subsystem test groups ------------------------------------------------
+# Every test module is assigned one or more subsystem groups (see
+# tests/grouping.py). The markers are applied here, at collection time, so
+# `pytest -m orchestrator` selects exactly the orchestrator tests. Without
+# `-m`, the full suite runs exactly as before.
+
+from tests.grouping import GROUPS, classify  # noqa: E402 - after fixtures
+
+TESTS_ROOT = Path(__file__).resolve().parent
+
+
+def pytest_collection_modifyitems(config, items):
+    """Mark each collected test with its groups and honour ARGUS_TEST_GROUPS."""
+    selected = {
+        group.strip()
+        for group in os.environ.get("ARGUS_TEST_GROUPS", "").split(",")
+        if group.strip()
+    }
+    unknown = sorted(selected - set(GROUPS))
+    if unknown:
+        raise pytest.UsageError(
+            f"ARGUS_TEST_GROUPS contains unknown groups: {', '.join(unknown)}; "
+            f"valid groups: {', '.join(GROUPS)}"
+        )
+
+    deselected = []
+    for item in items:
+        path = Path(str(getattr(item, "path", item.fspath)))
+        try:
+            groups = classify(path, TESTS_ROOT)
+        except LookupError as exc:
+            raise pytest.UsageError(str(exc)) from exc
+        for group in groups:
+            item.add_marker(getattr(pytest.mark, group))
+        if selected and not selected.intersection(groups):
+            deselected.append(item)
+
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        kept = [item for item in items if item not in set(deselected)]
+        items[:] = kept
