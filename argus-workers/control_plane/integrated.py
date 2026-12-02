@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from agent.delegation.integration import IntentTaskRunner
+from agent.delegation.intelligence_context import IntelligencePacket
 from agent.delegation.models import DelegationError
 from agent.delegation.store import PostgresDelegationStore
 from control_plane.contracts import ProtocolError
@@ -89,6 +90,9 @@ class IntegratedWorkerRunner:
                 raise ProtocolError(str(exc)) from exc
             return {"accepted": True, "data": {"description": description}}
         try:
+            # P4: the dispatcher built this packet; the agent side only rebuilds
+            # the immutable DTO from it (no repository, no client, no token).
+            intelligence = IntelligencePacket.from_dict(job.get("intelligence"))
             result = self._intent_runner.run(
                 engagement_id,
                 intent,
@@ -96,6 +100,7 @@ class IntegratedWorkerRunner:
                 hints=list(job.get("hints") or []),
                 heartbeat=heartbeat,
                 operator_answers=operator_answers,
+                intelligence=intelligence,
             )
         except DelegationError as exc:
             # A delegation failure is a rejected result, not a fabricated fact.
@@ -111,6 +116,7 @@ class IntegratedWorkerRunner:
             "data": {
                 "description": str(result["description"]),
                 "findings": result.get("findings", []),
+                "observations": result.get("observations", []),
                 "anchors": result.get("anchors", []),
                 "todos": result.get("todos", []),
             },

@@ -109,6 +109,10 @@ _ALLOWED_REFERENCES = frozenset(
         # Fact-and-intent control plane: the dispatcher is the single writer.
         "control_plane/store.py",
         "control_plane/dispatcher.py",
+        # P4 shared intelligence: the dispatcher-owned submission path that
+        # persists a specialist's proposed facts. It is called only from
+        # control_plane/store.py and writes through DispatcherGraph.
+        "control_plane/intelligence_submission.py",
     }
 )
 

@@ -121,6 +121,38 @@ class DispatcherGraph:
             )
         return asset
 
+    @dispatcher_owned
+    def merge_asset_metadata(
+        self,
+        asset_id: str,
+        *,
+        scope_id: str,
+        tenant_id: str | None = None,
+        auth_context: dict[str, Any] | None = None,
+        tech: dict[str, Any] | None = None,
+        identities: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Merge authentication/technology/identity metadata into one asset."""
+        tenant = self._resolve_tenant(scope_id, tenant_id)
+        if not tenant:
+            raise GraphMutationError(
+                "a tenant is required to attach intelligence metadata to an asset"
+            )
+        return self._repo.merge_asset_metadata(
+            asset_id,
+            scope_id=scope_id,
+            tenant_id=tenant,
+            auth_context=auth_context,
+            tech=tech,
+            identities=identities,
+        )
+
+    def find_fact_for_intent(
+        self, engagement_id: str, intent_node_id: str
+    ) -> dict[str, Any] | None:
+        """Read the fact a concluded intent produced (conclusion recovery)."""
+        return self._repo.find_fact_for_intent(engagement_id, intent_node_id)
+
     def _resolve_tenant(
         self, scope_id: str | None, tenant_id: str | None
     ) -> str | None:

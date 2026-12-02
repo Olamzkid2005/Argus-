@@ -21,7 +21,12 @@ from control_plane.contracts import (
 )
 from control_plane.rollout_scope import v2_enabled_for_engagement
 from control_plane.scheduler import WorkerView, choose_worker, global_capacity_available
-from control_plane.store import LateResult, NotLeader, PostgresControlPlaneStore
+from control_plane.store import (
+    ConclusionDeferred,
+    LateResult,
+    NotLeader,
+    PostgresControlPlaneStore,
+)
 from database.graph_errors import GraphClaimLostError
 
 logger = logging.getLogger(__name__)
@@ -395,7 +400,12 @@ class ControlPlaneDispatcher:
                     findings=parsed.findings,
                     anchors=parsed.anchors,
                     todos=parsed.todos,
+                    observations=parsed.observations,
                 )
+            except ConclusionDeferred:
+                # The conclusion is durable but its intelligence submission is
+                # still leased: keep the task running and retry next tick.
+                return "deferred"
             except LateResult:
                 return "cancelled"
         except Exception as exc:  # crash without a usable session: no fallback
@@ -409,7 +419,10 @@ class ControlPlaneDispatcher:
                 findings=parsed.findings,
                 anchors=parsed.anchors,
                 todos=parsed.todos,
+                observations=parsed.observations,
             )
+        except ConclusionDeferred:
+            return "deferred"
         except LateResult:
             return "cancelled"
 

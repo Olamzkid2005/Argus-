@@ -647,6 +647,8 @@ def test_scenario8_hostile_evidence_stays_bounded(cp, delegation):
         "facts",
         "hints",
         "max_subtasks",
+        # P4: the generator plans against bounded shared intelligence.
+        "intelligence",
     }
     assert generator_request["objective"] == hostile
     assert generator_request["intent"]["id"] == str(hostile_intent["id"])
@@ -656,6 +658,8 @@ def test_scenario8_hostile_evidence_stays_bounded(cp, delegation):
         "subtask",
         "dependencies",
         "prior_actions",
+        # P4: bounded, classified shared intelligence for the specialist run.
+        "intelligence",
     }
     assert "claim_token" not in executor_request["subtask"]
     assert "database_url" not in executor_request["subtask"]

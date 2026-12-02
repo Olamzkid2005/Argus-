@@ -108,6 +108,9 @@ class GraphIngestor:
             parent_asset_id=parent_asset["id"] if parent_asset else None,
             parent_relationship="child_of" if parent_asset else None,
             tenant_id=tenant_id,
+            # Re-observing a known asset must not erase intelligence recorded on
+            # it (authentication posture, fingerprints, identity references).
+            merge_metadata=True,
         )
 
         observation = self._repo.record_asset_observation(

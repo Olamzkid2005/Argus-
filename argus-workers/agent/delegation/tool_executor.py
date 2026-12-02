@@ -193,6 +193,53 @@ def extract_tool_findings(
     return []
 
 
+def _asset_observations_from_result(
+    tool: str,
+    argv: list[str],
+    result: Any,
+    *,
+    source: str,
+) -> list[dict[str, Any]]:
+    """Structured discoveries a specialist genuinely made during this call.
+
+    Only canonical asset identities leave here: the existing engagement
+    observation extractor turns the tool's own targets and output into typed
+    records, and only ``endpoint`` records can become graph assets. Nothing is
+    inferred, and credentials never travel (the extractor ignores them).
+    """
+    from agent.engagement_observations import extract_observations
+
+    discovered: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    try:
+        records = extract_observations(
+            "",
+            tool,
+            {"argv": argv},
+            success=str(getattr(result, "status", "")) in ("success", "success_empty"),
+            summary=str(getattr(result, "stdout", "") or "")[:2000],
+            result=getattr(result, "findings", None),
+        )
+    except Exception as exc:  # discovery is additive; never fail the tool call
+        logger.warning("observation extraction failed for %s: %s", tool, exc)
+        return discovered
+    for record in records:
+        if record.kind != "endpoint" or record.value in seen:
+            continue
+        seen.add(record.value)
+        discovered.append(
+            {
+                "asset_type": "endpoint",
+                "value": record.value,
+                "source": source,
+                "confidence": None,
+            }
+        )
+        if len(discovered) >= 20:
+            break
+    return discovered
+
+
 def _stdout_head(text: Any, *, limit: int = 500) -> str:
     lines = str(text or "").strip().splitlines()
     head = lines[0].strip() if lines else ""
@@ -261,6 +308,9 @@ class ToolCallSpecialistRunner:
             "status": "ok" if status in ("success", "success_empty") else status,
             "summary": f"specialist {self._role}: {tool} -> {status}",
             "findings": findings,
+            "observations": _asset_observations_from_result(
+                tool, argv, result, source=f"specialist:{self._role}"
+            ),
             "evidence_refs": [f"specialist:{self._role}:{tool}"],
             "source_agent": f"specialist:{self._role}",
         }
@@ -374,6 +424,7 @@ class RealToolExecutor:
                 specialist_spec=specialist_spec,
                 facts=facts,
                 engagement_id=engagement_id,
+                intelligence=request.get("intelligence"),
             )
 
         approval_refusal = validate_approval(tool, arguments)
@@ -459,7 +510,13 @@ class RealToolExecutor:
         head = _stdout_head(getattr(result, "stdout", ""))
         if head:
             summary = f"{summary}: {head}"
-        output: dict[str, Any] = {"summary": summary, "actions": [action]}
+        output: dict[str, Any] = {
+            "summary": summary,
+            "actions": [action],
+            "observations": _asset_observations_from_result(
+                tool, [str(part) for part in argv], result, source=f"tool:{tool}"
+            ),
+        }
         if findings:
             for finding in findings:
                 if isinstance(finding, dict):
@@ -482,6 +539,7 @@ class RealToolExecutor:
         specialist_spec: Any,
         facts: list[Any],
         engagement_id: str,
+        intelligence: Any | None = None,
     ) -> dict[str, Any]:
         subtask = request.get("subtask") or {}
         if isinstance(specialist_spec, str):
@@ -507,6 +565,7 @@ class RealToolExecutor:
             ],
             allowed_tools=[tool],
             engagement_id=engagement_id,
+            intelligence=intelligence,
             extra={
                 "tool": tool,
                 "argv": [str(part) for part in (arguments.get("argv") or [])],
