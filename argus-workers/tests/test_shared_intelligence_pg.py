@@ -1324,9 +1324,11 @@ def _secret_strings() -> list[str]:
     ]
 
 
-def _assert_no_secret_anywhere(engagement_id: str) -> None:
+def _assert_no_secret_anywhere(
+    engagement_id: str, secrets: list[str] | None = None
+) -> None:
     """Scan every row a submission could have written for the secret strings."""
-    secrets = _secret_strings()
+    secrets = secrets or _secret_strings()
     with get_db().connection() as conn:
         cursor = conn.cursor()
         try:
@@ -1346,7 +1348,8 @@ def _assert_no_secret_anywhere(engagement_id: str) -> None:
                     "FROM engagement_intelligence_directions WHERE engagement_id = %s"
                 ),
                 "submissions.receipt": (
-                    "SELECT receipt::text FROM engagement_intelligence_submissions "
+                    "SELECT submission_key || ' ' || receipt::text "
+                    "FROM engagement_intelligence_submissions "
                     "WHERE engagement_id = %s"
                 ),
                 "graph_traces": (
@@ -1616,3 +1619,119 @@ def test_ordinary_planner_todo_creation_is_unchanged(store):
     rows = _todos(engagement_id)
     assert len(rows) == 2, "ordinary planner todos must still allow duplicates"
     assert all(row["dedupe_key"] is None for row in rows)
+
+
+# --- OAuth / OIDC query credentials (PR #37 follow-up) ---------------------
+
+_OAUTH_CODE = "OAUTHCODE4f3c2b1a9d"
+_OAUTH_ID_TOKEN = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.SIGIDTOKEN"
+_OAUTH_REFRESH = "REFRESH9z8y7x6w5v4u"
+_OAUTH_CLIENT_SECRET = "CLIENTSECRET0a1b2c3d"
+_OAUTH_ASSERTION = "SAMLASSERTIONabcdef123"
+_OAUTH_SIGNATURE = "SIGNATURE7y6x5w4v3u2t"
+
+
+def _oauth_secrets() -> list[str]:
+    return [
+        _OAUTH_CODE,
+        _OAUTH_ID_TOKEN,
+        _OAUTH_REFRESH,
+        _OAUTH_CLIENT_SECRET,
+        _OAUTH_ASSERTION,
+        _OAUTH_SIGNATURE,
+    ]
+
+
+def test_oauth_oidc_query_credentials_never_persist_or_render(store, delegation):
+    engagement_id = _engage(_org())
+    claim = _claim(store, engagement_id, "oauth credential probe")
+    intent_id = str(claim["task"]["intent_node_id"])
+
+    # A real subtask result carrying an OAuth code in a tool-supplied reference.
+    _record_subtask(
+        delegation,
+        engagement_id,
+        intent_id,
+        status="finished",
+        result={
+            "findings": [
+                {
+                    "title": "idp callback",
+                    "evidence_refs": [
+                        f"https://idp.example.com/cb?code={_OAUTH_CODE}",
+                        "artifact:/tmp/oauth-capture.json",
+                    ],
+                }
+            ]
+        },
+    )
+
+    result = store.conclude_explore(
+        claim["task"]["id"],
+        "oauth credential probe",
+        findings=[
+            ExploreFinding(
+                title="OAuth authorization code exposed in the callback URL",
+                severity="HIGH",
+                endpoint=f"https://app.example.com/cb?code={_OAUTH_CODE}&state=s1",
+                evidence={
+                    "idp_url": (
+                        f"https://idp.example.com/cb?id_token={_OAUTH_ID_TOKEN}"
+                        f"&refresh_token={_OAUTH_REFRESH}"
+                    ),
+                    "client_secret": _OAUTH_CLIENT_SECRET,
+                    "assertion": _OAUTH_ASSERTION,
+                    "signed": f"https://idp.example.com/cb?sig={_OAUTH_SIGNATURE}",
+                    "evidence_refs": [
+                        "artifact:/tmp/oauth-finding.json",
+                        f"https://idp.example.com/cb?refresh_token={_OAUTH_REFRESH}",
+                    ],
+                },
+                confidence=0.8,
+                source_tool="curl",
+                source_agent="specialist:auth",
+            )
+        ],
+        observations=[
+            ExploreObservation(
+                asset_type="endpoint",
+                value=f"https://idp.example.com/cb?code={_OAUTH_CODE}",
+                source="specialist:auth",
+            ),
+            ExploreObservation(
+                asset_type="endpoint",
+                value=f"https://idp.example.com/cb?id_token={_OAUTH_ID_TOKEN}",
+                source="specialist:auth",
+            ),
+        ],
+    )
+    assert result["status"] == "succeeded"
+
+    # Both credential-bearing observations were refused outright: a canonical
+    # asset key must never be a URL that contains a token.
+    rejected = result["result"]["submission"]["rejected_items"]
+    assert len(rejected) == 2
+
+    _assert_no_secret_anywhere(engagement_id, _oauth_secrets())
+
+    # The finding survives (its identity is useful) with a redacted endpoint,
+    # and its valid artifact reference is preserved.
+    rows = FindingRepository().find_by_engagement_with_details(engagement_id)
+    assert len(rows) == 1
+    endpoint = rows[0]["endpoint"]
+    assert _OAUTH_CODE not in endpoint
+    assert "code=[REDACTED]" in endpoint
+    assert endpoint.startswith("https://app.example.com/cb?")
+    evidence_text = str(rows[0]["evidence"])
+    assert "artifact:/tmp/oauth-finding.json" in evidence_text
+
+    # The next specialist's packet, its serialized form and its prompt carry
+    # none of the values.
+    _claim(store, engagement_id, "reuse oauth context")
+    packet = SharedIntelligenceReader(engagement_id).packet_for_intent(None)
+    serialized = str(packet.as_dict())
+    rendered = packet.render()
+    for secret in _oauth_secrets():
+        assert secret not in serialized
+        assert secret not in rendered
+    assert packet.items

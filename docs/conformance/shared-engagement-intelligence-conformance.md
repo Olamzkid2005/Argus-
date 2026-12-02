@@ -115,11 +115,27 @@ Rules enforced in code and in tests:
   identifier body are kept. URLs (including credential-bearing query strings),
   free-form notes and secret-looking values are dropped; valid
   `artifact:<path>` references survive, so provenance stays useful.
+- URL query credentials are found by **parsing the query string**, not by
+  enumerating parameter names in a regex (an enumeration is how OAuth/OIDC
+  `code`, `id_token`, `refresh_token`, `client_secret`, `assertion`, `jwt` and
+  `sig` slipped through). Parameter names are normalised (lower case, `-` → `_`)
+  and matched against `SENSITIVE_QUERY_PARAMETERS` plus `_token`/`_secret`/`_key`/
+  `_password`/`_sig` suffixes, so provider variants are covered. Sensitive values
+  become `[REDACTED]` while the rest of the URL and its non-sensitive parameters
+  (`state`, `page`, `client_id`, …) survive; `client_id` is a public identifier
+  and is deliberately not treated as a secret.
 - Finding evidence is sanitised at every nesting depth: proof-shaped keys are
-  dropped, reference-like keys are validated as evidence references, and every
-  other string is redacted for bearer values, cookies, private keys, URL query
-  credentials (`?token=`, `?access_token=`, `?session_id=`, …), API keys and
-  session identifiers.
+  dropped; keys whose name marks a secret (`*token*`, `*secret*`, …) are dropped;
+  ambiguous credential-named keys (`assertion`, `code`, `sig`, `samlresponse`)
+  keep their place with the value replaced; reference-like keys are validated as
+  evidence references; and every other string is redacted for bearer values,
+  cookies, private keys, JWT-shaped values, API keys and session identifiers.
+  `code` is only treated as a credential when its value is a non-trivial
+  non-numeric string, so HTTP status/rule codes stay useful.
+- A finding whose *endpoint* carries a query credential keeps the finding with a
+  redacted endpoint (a scanner legitimately reports URLs), while an
+  *observation* whose value carries one is refused outright — a canonical asset
+  identity must never be a URL that contains a token.
 - The packet carries no tenant id and no scope authority; the reader keeps the
   authority internally.
 
@@ -269,6 +285,10 @@ Additional review-driven coverage:
 | Secret-bearing specialist evidence references (kept useful, filtered) | `test_specialist_evidence_references_are_filtered_not_deleted` |
 | Secret-bearing direction references from persisted subtask results | `test_direction_references_from_subtask_results_are_filtered`, `test_persistence_path_never_stores_secret_material` |
 | Credential-bearing URL query parameters | `test_credential_bearing_url_query_parameters_are_refused` |
+| OAuth/OIDC query credentials found by query parsing (`code`, `id_token`, `refresh_token`, `client_secret`, `assertion`, `jwt`, `sig`, custom `*_token`) | `test_oauth_oidc_query_credentials_are_detected_and_redacted` (parametrised), `test_non_sensitive_query_parameters_are_untouched` |
+| OAuth/OIDC values refused for observations, redacted (not dropped) in finding endpoints | `test_oauth_query_credentials_are_refused_for_observations`, `test_oauth_query_credential_in_a_finding_endpoint_is_redacted_not_dropped` |
+| OAuth/OIDC values absent from persistence, receipts, packets and prompts | `test_oauth_oidc_query_credentials_never_persist_or_render` (real PostgreSQL), `test_oauth_query_credentials_never_reach_packet_fields_or_render` |
+| Credential-named evidence keys keep structure, lose the value | `test_credential_named_evidence_keys_keep_structure_but_lose_the_value` |
 | Secrets in label / source_id / provenance | `test_secrets_never_appear_in_label_source_id_or_provenance` |
 | Serialized packet and rendered prompt are secret-free | `test_secrets_never_appear_in_label_source_id_or_provenance`, `test_persistence_path_never_stores_secret_material`, `test_packet_redacts_legacy_secret_rows_on_read` |
 | Valid artifact references remain usable | `test_evidence_references_must_match_a_supported_format`, `test_persistence_path_never_stores_secret_material` |
@@ -286,7 +306,7 @@ Run on 2 December 2026, Python 3.11, ephemeral PostgreSQL (pgserver) in a dedica
 
 | Command | Result |
 |---|---|
-| `pytest tests/test_shared_intelligence.py tests/test_shared_intelligence_pg.py -q` | **65 passed, 0 skipped** (29 of them against real PostgreSQL) |
+| `pytest tests/test_shared_intelligence.py tests/test_shared_intelligence_pg.py -q` | **83 passed, 0 skipped** (30 of them against real PostgreSQL) |
 | `pytest tests/ -q -p no:randomly --timeout=240` with `DATABASE_URL`/`TEST_DATABASE_URL` set | **7406 passed, 44 skipped, 14 xfailed, 22 failed** — every failure reproduced on the untouched baseline (§10.4) |
 | `ruff check .` | All checks passed |
 | `python scripts/check_graph_import_boundary.py` | C-18 boundary OK |
@@ -371,6 +391,6 @@ Rollback:
 | Trust separation incl. verifier provenance | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
 | Swarm specialist retrieval/write-back | **NOT YET VERIFIED** (not integrated) |
 | ReAct agent shared-intelligence wiring | **NOT YET VERIFIED** (deliberately unchanged) |
-| Secret-leakage closure (all packet fields, evidence refs, persistence) | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
+| Secret-leakage closure (all packet fields, evidence refs, OAuth/OIDC query credentials, persistence) | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
 | Conclusion todo idempotency (stable identity, conflict refusal) | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
 | Live production engagement run | **NOT YET VERIFIED** (only dispatcher-level runs) |

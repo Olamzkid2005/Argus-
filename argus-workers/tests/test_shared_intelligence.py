@@ -642,3 +642,170 @@ def test_ordinary_identifiers_and_paths_survive_sanitisation():
     assert item.label.startswith("/private/var/folders/18")
     assert item.value["observed_value"] == "https://api.example.com/api/v2/users/1"
     assert item.observed_at == "2026-12-02T10:00:00+00:00"
+
+
+# --- 9. OAuth / OIDC query credentials (normalized parameter parsing) -------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://idp.example.com/authorize?response_type=code&client_id=app"
+        "&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&code=AUTHCODE123",
+        "https://idp.example.com/cb?code=AUTHCODE123&state=abc",
+        "https://idp.example.com/cb?access_token=AAA&token_type=bearer",
+        "https://idp.example.com/cb?id_token=HEADER.PAYLOAD.SIG",
+        "https://idp.example.com/cb?refresh_token=REFRESH123",
+        "https://idp.example.com/cb?client_secret=SHHH&client_id=app",
+        "https://idp.example.com/cb?assertion=SAMLASSERTION",
+        "https://idp.example.com/cb?jwt=HEADER.PAYLOAD.SIG",
+        "https://idp.example.com/cb?session_id=SESS123&page=2",
+        "https://idp.example.com/cb?sig=SIGNATURE&expires=1",
+        "https://idp.example.com/cb?x_custom_token=CUSTOM123",
+        "/login?code=AUTHCODE123",
+    ],
+)
+def test_oauth_oidc_query_credentials_are_detected_and_redacted(url):
+    from agent.delegation.intelligence_context import (
+        has_url_credentials,
+        redact_url_credentials,
+    )
+
+    assert has_url_credentials(url) is True
+    assert looks_secret(url) is True
+    redacted = redact_url_credentials(url)
+    # No parameter value survives; the URL structure does.
+    for value in (
+        "AUTHCODE123",
+        "AAA",
+        "HEADER.PAYLOAD.SIG",
+        "REFRESH123",
+        "SHHH",
+        "SAMLASSERTION",
+        "SESS123",
+        "SIGNATURE",
+        "CUSTOM123",
+    ):
+        assert value not in redacted
+    assert redacted.startswith(url.split("?")[0])
+    # Non-sensitive parameters are preserved so the URL stays useful.
+    for kept in ("state=abc", "page=2", "client_id=app", "token_type=bearer", "expires=1"):
+        if kept in url:
+            assert kept in redacted
+
+
+def test_non_sensitive_query_parameters_are_untouched():
+    from agent.delegation.intelligence_context import (
+        has_url_credentials,
+        redact_url_credentials,
+    )
+
+    url = "https://app.example.com/search?q=hello&page=2&keyword=code"
+    assert has_url_credentials(url) is False
+    assert redact_url_credentials(url) == url
+
+
+def test_oauth_query_credentials_are_refused_for_observations():
+    normalised, rejected = normalize_submission(
+        {
+            "observations": [
+                {
+                    "asset_type": "endpoint",
+                    "value": "https://idp.example.com/cb?code=AUTHCODE123",
+                    "source": "specialist:auth",
+                },
+                {
+                    "asset_type": "endpoint",
+                    "value": "https://idp.example.com/cb?id_token=H.P.S",
+                    "source": "specialist:auth",
+                },
+            ]
+        }
+    )
+    assert normalised["observations"] == []
+    assert len(rejected) == 2
+
+
+def test_oauth_query_credential_in_a_finding_endpoint_is_redacted_not_dropped():
+    normalised, rejected = normalize_submission(
+        {
+            "findings": [
+                {
+                    "title": "Open redirect on the OAuth callback",
+                    "severity": "high",
+                    "endpoint": "https://app.example.com/cb?code=AUTHCODE123",
+                    "evidence": {"payload": "redirect_uri=//evil.example"},
+                }
+            ]
+        }
+    )
+    assert rejected == []
+    finding = normalised["findings"][0]
+    assert finding["title"] == "Open redirect on the OAuth callback"
+    assert "AUTHCODE123" not in finding["endpoint"]
+    assert finding["endpoint"].startswith("https://app.example.com/cb?")
+
+
+def test_oauth_query_credentials_never_reach_packet_fields_or_render():
+    from agent.delegation.intelligence_context import sanitize_evidence_ref
+
+    assert (
+        sanitize_evidence_ref("https://idp/cb?code=AUTHCODE123") is None
+    )
+    item = IntelligenceItem(
+        kind=KnowledgeKind.TRACE,
+        evidence_status=EvidenceStatus.UNTRUSTED,
+        source_id="graph_traces:1",
+        label="GET https://idp/cb?code=AUTHCODE123",
+        value={
+            "tool": "curl",
+            "summary": "fetched https://idp/cb?access_token=AAA&state=s",
+        },
+        provenance="curl https://idp/cb?id_token=H.P.S",
+        evidence_refs=("artifact:/tmp/keep.json",),
+    )
+    packet = IntelligencePacket.build(
+        engagement_id="e1", intent_node_id="i1", items=[item]
+    )
+    serialized = str(packet.as_dict())
+    rendered = packet.render()
+    for secret in ("AUTHCODE123", "access_token=AAA", "H.P.S"):
+        assert secret not in serialized
+        assert secret not in rendered
+    assert "code=[REDACTED]" in packet.items[0].label
+    assert packet.items[0].evidence_refs == ("artifact:/tmp/keep.json",)
+
+
+def test_credential_named_evidence_keys_keep_structure_but_lose_the_value():
+    normalised, rejected = normalize_submission(
+        {
+            "findings": [
+                {
+                    "title": "OAuth callback leaks the authorization code",
+                    "severity": "high",
+                    "endpoint": "/cb",
+                    "evidence": {
+                        "assertion": "SAMLASSERTIONabcdef123",
+                        "client_secret": "CLIENTSECRET0a1b2c3d",
+                        "refresh_token": "REFRESH9z8y7x6w5v4u",
+                        "code": "AUTHCODE4f3c2b1a9d",
+                        "blob": "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.SIGIDTOKEN",
+                        "response": {"code": 302, "rule": "no-console"},
+                    },
+                }
+            ]
+        }
+    )
+    assert rejected == []
+    evidence = normalised["findings"][0]["evidence"]
+    # Two dispositions, both safe: keys whose *name* is a secret marker
+    # (``*token*``, ``*secret*``, ...) are dropped outright, while ambiguous
+    # credential-named keys keep their place with the value redacted, so the
+    # evidence still says what was observed.
+    for key in ("assertion", "code"):
+        assert evidence[key] == "[REDACTED]"
+    for key in ("client_secret", "refresh_token"):
+        assert key not in evidence
+    assert "eyJhbGci" not in str(evidence["blob"])
+    # Non-credential uses of the same names survive.
+    assert evidence["response"] == {"code": 302, "rule": "no-console"}

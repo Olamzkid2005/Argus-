@@ -42,6 +42,7 @@ from typing import Any
 
 from agent.delegation.intelligence_context import (
     EXECUTION_OUTCOMES,
+    REDACTED,
     ExecutionOutcome,
     IntelligenceContextError,
     KnowledgeKind,
@@ -65,6 +66,29 @@ DEFAULT_LEASE_SECONDS = 60
 #: WAITING subtask without one of these codes is *not* an attempted direction.
 BLOCKED_REASON_CODES = frozenset(
     {"credentials", "authorization", "test_fixture", "scope", "approval"}
+)
+
+#: Evidence keys whose *values* are credentials or OAuth/OIDC artefacts by
+#: definition. The key is kept (so the evidence still says what was observed)
+#: but the value is replaced, because no scanner output should ever persist an
+#: assertion, authorization code or client secret.
+CREDENTIAL_EVIDENCE_KEYS = frozenset(
+    {
+        "assertion",
+        "jwt",
+        "id_token",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization",
+        "samlresponse",
+        "ticket",
+        "credential",
+        "credentials",
+        "signature",
+        "sig",
+        "code",
+    }
 )
 
 #: Keys a specialist may never contribute to finding evidence. Each of them is
@@ -281,6 +305,19 @@ def _digest(payload: Mapping[str, Any], specialist: str, action_id: str) -> str:
     return hashlib.sha256(_canonical_json(material).encode("utf-8")).hexdigest()
 
 
+def _credential_key_value(name: str, item: Any) -> bool:
+    """True when a credential-named key holds an actual credential.
+
+    ``code`` is ambiguous in scanner output (HTTP status codes, rule codes), so
+    it is only treated as a credential when the value is a non-trivial string.
+    """
+    if name.lower() != "code":
+        return True
+    if not isinstance(item, str):
+        return False
+    return len(item.strip()) >= 8 and not item.strip().isdigit()
+
+
 def _sanitize_evidence(value: Any, *, depth: int = 0, key: str = "") -> Any:
     """Recursively redact and bound finding evidence.
 
@@ -303,6 +340,11 @@ def _sanitize_evidence(value: Any, *, depth: int = 0, key: str = "") -> Any:
         for item_key, item in value.items():
             name = str(item_key)
             if name.lower() in PROOF_SHAPED_EVIDENCE_KEYS or is_secret_key(name):
+                continue
+            if name.lower() in CREDENTIAL_EVIDENCE_KEYS and _credential_key_value(
+                name, item
+            ):
+                clean[name] = REDACTED
                 continue
             clean[name] = _sanitize_evidence(
                 item, depth=depth + 1, key=name
@@ -437,20 +479,25 @@ def normalize_submission(
                 {"index": index, "kind": "finding", "reason": "title is required"}
             )
             continue
-        if looks_secret(title) or looks_secret(endpoint):
+        clean_title = sanitize_text_field(title, max_chars=200)
+        if not clean_title or clean_title == REDACTED:
             rejected.append(
                 {
                     "index": index,
                     "kind": "finding",
-                    "reason": "title or endpoint carries secret material",
+                    "reason": "title is empty or entirely secret material",
                 }
             )
             continue
+        # A scanner legitimately reports URLs, so a credential in the endpoint
+        # is removed rather than the whole finding being discarded: the query
+        # parser keeps the URL usable while the value never reaches the row.
+        clean_endpoint = redact_text(endpoint, opaque=False)[:500]
         findings.append(
             {
-                "title": sanitize_text_field(title, max_chars=200),
+                "title": clean_title,
                 "severity": str(raw.get("severity") or "INFO")[:20].upper(),
-                "endpoint": sanitize_text_field(endpoint, max_chars=500),
+                "endpoint": clean_endpoint,
                 "type": sanitize_text_field(raw.get("type"), max_chars=80),
                 "confidence": raw.get("confidence"),
                 "source_tool": sanitize_text_field(

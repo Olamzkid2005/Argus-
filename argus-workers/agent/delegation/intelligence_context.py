@@ -45,6 +45,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 # --- Vocabulary -------------------------------------------------------------
 
@@ -215,6 +216,126 @@ ALLOWED_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType(
     }
 )
 
+#: Query parameters whose values are credentials, tokens or OAuth/OIDC artefacts.
+#: Compared against a *normalized* parameter name (lower case, ``-`` -> ``_``),
+#: plus a suffix rule so provider variants (``x_access_token``) are recognised.
+#: This replaces the previous ``[?&]token=`` style regex, which missed ``code``,
+#: ``id_token``, ``refresh_token``, ``client_secret``, ``assertion`` and ``jwt``.
+SENSITIVE_QUERY_PARAMETERS = frozenset(
+    {
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "token",
+        "bearer",
+        "authorization",
+        "auth",
+        "code",
+        "ticket",
+        "assertion",
+        "jwt",
+        "secret",
+        "client_secret",
+        "password",
+        "passwd",
+        "pwd",
+        "api_key",
+        "apikey",
+        "key",
+        "access_key",
+        "private_key",
+        "session",
+        "sessionid",
+        "session_id",
+        "sid",
+        "sig",
+        "signature",
+        "credential",
+        "credentials",
+        "samlresponse",
+    }
+)
+
+_SENSITIVE_PARAM_SUFFIXES = (
+    "_token",
+    "_secret",
+    "_key",
+    "_password",
+    "_sig",
+    "_signature",
+)
+
+
+def is_sensitive_query_parameter(name: object) -> bool:
+    """True when a query parameter name carries credential material."""
+    normalized = str(name or "").strip().lower().replace("-", "_")
+    if not normalized:
+        return False
+    if normalized in SENSITIVE_QUERY_PARAMETERS:
+        return True
+    return any(normalized.endswith(suffix) for suffix in _SENSITIVE_PARAM_SUFFIXES)
+
+
+#: An absolute URL inside arbitrary text (a log line, a tool summary).
+_URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>)\]}]+", re.IGNORECASE)
+
+
+def _redact_query(query: str) -> tuple[str, bool]:
+    """Redact sensitive parameters in one query string, preserving the rest."""
+    changed = False
+    rebuilt: list[str] = []
+    for name, value in parse_qsl(query, keep_blank_values=True):
+        if is_sensitive_query_parameter(name) and value:
+            rebuilt.append(f"{name}={REDACTED}")
+            changed = True
+            continue
+        rebuilt.append(f"{name}={value}")
+    return "&".join(rebuilt), changed
+
+
+def _redact_url(raw: str) -> str:
+    """Redact sensitive query parameters in one URL, keeping its structure."""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+    if not parts.query:
+        return raw
+    redacted_query, changed = _redact_query(parts.query)
+    if not changed:
+        return raw
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, redacted_query, parts.fragment)
+    )
+
+
+def redact_url_credentials(text: str) -> str:
+    """Redact credential-bearing query parameters in URLs inside *text*.
+
+    Absolute URLs anywhere in the string are parsed properly, so OAuth/OIDC
+    parameters (``code``, ``id_token``, ``refresh_token``, ``client_secret``,
+    ``assertion``, ``jwt``, …) are recognised even though no regex enumerates
+    them. A string that is itself a relative URL or path with a query (an
+    endpoint such as ``/login?code=...``) is parsed the same way.
+    """
+    if not text or "?" not in text:
+        return text
+    redacted = _URL_IN_TEXT.sub(lambda match: _redact_url(match.group(0)), text)
+    stripped = redacted.strip()
+    if stripped and stripped == redacted and " " not in stripped:
+        redacted = _redact_url(stripped)
+    return redacted
+
+
+def has_url_credentials(text: object) -> bool:
+    """True when *text* carries a credential-bearing URL query parameter."""
+    value = str(text or "")
+    if not value or "?" not in value:
+        return False
+    return redact_url_credentials(value) != value
+
+
 #: Keys that name secret material. A submission carrying one is rejected (not
 #: silently redacted): persisting it at all would be the defect.
 SECRET_KEY_MARKERS = (
@@ -240,21 +361,30 @@ SECRET_KEY_MARKERS = (
 #: Rendered values are redacted; a submission containing one is rejected.
 SECRET_VALUE_PATTERNS = (
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"(?i)\b(?:set-)?cookie\s*:\s*\S+"),
+    re.compile(r"(?i)\b(?:set-)?cookie\s*:\s*[^\s&]+"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"(?i)\b(authorization|token|secret|password)\b\s*[:=]\s*\S+"),
-    # Credentials carried in a URL query string.
+    # ``(?<![?&])`` leaves query parameters to the URL parser below, so the
+    # parameter name survives and the rest of the query is not swallowed.
     re.compile(
-        r"(?i)[?&](access_token|api[_-]?key|apikey|token|session|sessionid|"
-        r"session_id|password|passwd|secret|sig|signature|auth)=[^&\s#]+"
+        r"(?i)(?<![?&])\b(authorization|token|secret|password)\b"
+        r"\s*[:=]\s*[^\s&]+"
     ),
-    # Named API keys / access tokens / session identifiers.
+    # Named API keys / access tokens / session identifiers. The value stops at
+    # ``&`` so one credential in a query string does not swallow the rest of it
+    # (that would destroy the URL structure the next parser needs).
+    # (URL query credentials are handled by normalized parameter parsing, see
+    # ``redact_url_credentials``; a regex that enumerates parameter names is how
+    # OAuth/OIDC ``code``/``id_token``/``client_secret`` slipped through.)
     re.compile(
-        r"(?i)\b(api[_-]?key|apikey|access[_-]?token|session[_-]?id)\b"
-        r"\s*[:=]\s*\S+"
+        r"(?i)(?<![?&])\b(api[_-]?key|apikey|access[_-]?token|session[_-]?id)\b"
+        r"\s*[:=]\s*[^\s&]+"
     ),
     # Provider-shaped API key.
     re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"),
+    # A JSON Web Token: base64url header/payload/signature.
+    re.compile(
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b"
+    ),
 )
 
 #: An opaque high-entropy blob. This is only treated as secret inside a field
@@ -360,10 +490,14 @@ def sanitize_text_field(value: object, *, max_chars: int = 240) -> str:
     text = " ".join(str(value or "").split())
     if not text:
         return ""
-    if looks_secret(text) or is_opaque_token(text):
+    if is_opaque_token(text):
         return REDACTED
-    text = redact_text(text)
-    return text[:max_chars] + "…" if len(text) > max_chars else text
+    redacted = redact_text(text)
+    # A value that was *only* a secret collapses to the marker; a value with
+    # structure (a URL, a log line) keeps that structure with the secret gone.
+    if not redacted.strip() or (redacted.strip() == REDACTED and text != REDACTED):
+        return REDACTED
+    return redacted[:max_chars] + "…" if len(redacted) > max_chars else redacted
 
 
 def sanitize_observed_at(value: object) -> str:
@@ -411,6 +545,10 @@ def looks_secret(value: object, *, opaque: bool = False) -> bool:
         return False
     if any(pattern.search(value) for pattern in SECRET_VALUE_PATTERNS):
         return True
+    # Query credentials are found by parsing the URL, not by enumerating
+    # parameter names in a regex (that is how OAuth/OIDC parameters leaked).
+    if has_url_credentials(value):
+        return True
     return bool(opaque and OPAQUE_VALUE_PATTERN.search(value))
 
 
@@ -420,7 +558,9 @@ def redact_text(value: str, *, opaque: bool = False) -> str:
     ``opaque`` also redacts long high-entropy blobs; it is off for ordinary
     text (URLs, paths, titles) and on for reference-like fields.
     """
-    redacted = value
+    # URL query parameters are parsed first: a name-based regex applied before
+    # parsing would consume the rest of the query string and leave a mangled URL.
+    redacted = redact_url_credentials(value)
     for pattern in SECRET_VALUE_PATTERNS:
         redacted = pattern.sub(REDACTED, redacted)
     if opaque:
@@ -894,8 +1034,12 @@ __all__ = [
     "REDACTED",
     "REFERENCE_KEY_MARKERS",
     "SECRET_KEY_MARKERS",
+    "SENSITIVE_QUERY_PARAMETERS",
     "SecretMaterialRejected",
+    "has_url_credentials",
     "is_opaque_token",
+    "is_sensitive_query_parameter",
+    "redact_url_credentials",
     "is_reference_key",
     "is_secret_key",
     "looks_secret",
