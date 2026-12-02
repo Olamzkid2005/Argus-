@@ -121,6 +121,38 @@ class DispatcherGraph:
             )
         return asset
 
+    @dispatcher_owned
+    def merge_asset_metadata(
+        self,
+        asset_id: str,
+        *,
+        scope_id: str,
+        tenant_id: str | None = None,
+        auth_context: dict[str, Any] | None = None,
+        tech: dict[str, Any] | None = None,
+        identities: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Merge authentication/technology/identity metadata into one asset."""
+        tenant = self._resolve_tenant(scope_id, tenant_id)
+        if not tenant:
+            raise GraphMutationError(
+                "a tenant is required to attach intelligence metadata to an asset"
+            )
+        return self._repo.merge_asset_metadata(
+            asset_id,
+            scope_id=scope_id,
+            tenant_id=tenant,
+            auth_context=auth_context,
+            tech=tech,
+            identities=identities,
+        )
+
+    def find_fact_for_intent(
+        self, engagement_id: str, intent_node_id: str
+    ) -> dict[str, Any] | None:
+        """Read the fact a concluded intent produced (conclusion recovery)."""
+        return self._repo.find_fact_for_intent(engagement_id, intent_node_id)
+
     def _resolve_tenant(
         self, scope_id: str | None, tenant_id: str | None
     ) -> str | None:
@@ -378,12 +410,14 @@ class DispatcherGraph:
         payload: dict[str, Any] | None = None,
         depends_on: str | None = None,
         owner: str | None = None,
+        dedupe_key: str | None = None,
     ) -> dict[str, Any]:
         """
         Create a persistent planner todo through the dispatcher-owned path.
 
         Todos are the durable representation of planner work, not ephemeral
-        in-process state.
+        in-process state. ``dedupe_key`` makes a dispatcher-generated todo
+        idempotent (conclusion replays resolve to one logical todo).
         """
         if not engagement_id:
             raise GraphMutationError("engagement_id is required")
@@ -396,6 +430,7 @@ class DispatcherGraph:
             payload=payload,
             depends_on=depends_on,
             owner=owner,
+            dedupe_key=dedupe_key,
         )
 
     @dispatcher_owned

@@ -23,6 +23,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from agent.delegation.generator import validate_generated_plan
+from agent.delegation.intelligence_context import IntelligencePacket
 from agent.delegation.models import MAX_ACTIVE_SUBTASKS, DelegationError
 from agent.delegation.refiner import RefinerService
 from agent.delegation.reporter import Reporter
@@ -83,6 +84,7 @@ class IntentTaskRunner:
         intent: dict[str, Any],
         facts: list[dict[str, Any]],
         hints: list[Any],
+        intelligence: IntelligencePacket | None = None,
     ) -> None:
         request = {
             "task_id": str(task["id"]),
@@ -95,6 +97,11 @@ class IntentTaskRunner:
             "facts": list(facts),
             "hints": list(hints),
             "max_subtasks": MAX_ACTIVE_SUBTASKS,
+            # P4: the generator plans against what the engagement already knows
+            # (bounded, classified) instead of rediscovering it.
+            "intelligence": (
+                intelligence.as_dict() if intelligence is not None else {}
+            ),
         }
         raw = self._generator.generate(request)
         plan = validate_generated_plan(raw)
@@ -117,6 +124,7 @@ class IntentTaskRunner:
         heartbeat_every: int = 1,
         operator_answers: Mapping[str, str] | None = None,
         auto_reconcile: bool = True,
+        intelligence: IntelligencePacket | None = None,
     ) -> dict[str, Any]:
         """Execute one intent and return its task report plus conclusion text.
 
@@ -166,6 +174,7 @@ class IntentTaskRunner:
                 intent=intent,
                 facts=list(facts or []),
                 hints=list(hints or []),
+                intelligence=intelligence,
             )
 
         if auto_reconcile:
@@ -182,7 +191,7 @@ class IntentTaskRunner:
                 and step_index % heartbeat_every == 0
             ):
                 heartbeat()
-            outcome = self._worker.step(task_id)
+            outcome = self._worker.step(task_id, intelligence=intelligence)
             status = outcome.get("status")
             if status == "running_in_progress":
                 if auto_reconcile:
@@ -263,6 +272,7 @@ class IntentTaskRunner:
             "report": body,
             "subtasks": subtasks,
             "findings": self._merge_findings(subtasks),
+            "observations": self._merge_observations(subtasks),
             "anchors": self._merge_proposed(subtasks, "anchors"),
             "todos": self._merge_proposed(subtasks, "todos"),
         }
@@ -278,6 +288,34 @@ class IntentTaskRunner:
                     continue
                 entry = dict(finding)
                 entry.setdefault("source_agent", f"subtask:{row.get('id')}")
+                merged.append(entry)
+        return merged
+
+    @staticmethod
+    def _merge_observations(
+        subtasks: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Merge structured discoveries (assets/auth posture) with provenance.
+
+        These are proposed observations, not facts: the dispatcher validates,
+        scopes and deduplicates them before anything is persisted.
+        """
+        merged: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for row in subtasks:
+            result = row.get("result") or {}
+            for item in result.get("observations") or []:
+                if not isinstance(item, dict):
+                    continue
+                entry = dict(item)
+                entry.setdefault("source", f"subtask:{row.get('id')}")
+                key = (
+                    str(entry.get("asset_type") or ""),
+                    str(entry.get("value") or ""),
+                )
+                if key in seen or not key[1]:
+                    continue
+                seen.add(key)
                 merged.append(entry)
         return merged
 

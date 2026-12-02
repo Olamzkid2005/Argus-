@@ -42,6 +42,7 @@ from database.graph_errors import (  # noqa: F401  (re-export)
     GraphClaimLostError,
     GraphMutationError,
     GraphTenantViolation,
+    GraphTodoConflict,
 )
 
 
@@ -137,6 +138,7 @@ class ExplorationGraphRepository(BaseRepository):
         parent_asset_id: str | None = None,
         parent_relationship: str | None = None,
         tenant_id: str | None = None,
+        merge_metadata: bool = False,
     ) -> dict[str, Any]:
         """
         Insert or update a canonical asset by identity.
@@ -146,10 +148,22 @@ class ExplorationGraphRepository(BaseRepository):
         share one bucket. A write naming a different tenant than the asset's
         existing owner is rejected rather than silently re-owned. Returns the
         current asset row.
+
+        ``merge_metadata`` merges the supplied metadata into the stored object
+        (shallow JSONB ``||``) instead of replacing it, so an observation cannot
+        erase intelligence a previous submission recorded on the asset.
         """
         require_graph_write_owner("upsert_asset")
         if metadata is None:
             metadata = {}
+        # A canonical asset re-observed by another tool keeps the metadata the
+        # submission path already attached to it (authentication posture,
+        # technology fingerprints) instead of resetting it to the last source.
+        metadata_expr = (
+            "graph_assets.metadata || EXCLUDED.metadata"
+            if merge_metadata
+            else "EXCLUDED.metadata"
+        )
 
         with self.db_operation(
             commit=True, cursor_factory=RealDictCursor
@@ -175,7 +189,7 @@ class ExplorationGraphRepository(BaseRepository):
                     )
 
             cursor.execute(
-                """
+                f"""
                 INSERT INTO graph_assets
                     (scope_id, canonical_key, asset_type, display_value, metadata,
                      last_seen_at, parent_asset_id, parent_relationship, tenant_id)
@@ -186,7 +200,7 @@ class ExplorationGraphRepository(BaseRepository):
                     asset_type
                 ) DO UPDATE SET
                     display_value = COALESCE(EXCLUDED.display_value, graph_assets.display_value),
-                    metadata = EXCLUDED.metadata,
+                    metadata = {metadata_expr},
                     parent_asset_id = COALESCE(EXCLUDED.parent_asset_id, graph_assets.parent_asset_id),
                     parent_relationship = COALESCE(EXCLUDED.parent_relationship, graph_assets.parent_relationship),
                     tenant_id = COALESCE(EXCLUDED.tenant_id, graph_assets.tenant_id),
@@ -372,6 +386,103 @@ class ExplorationGraphRepository(BaseRepository):
                 values,
             )
             return [dict(row) for row in cursor.fetchall()]
+
+    def merge_asset_metadata(
+        self,
+        asset_id: str,
+        *,
+        scope_id: str,
+        tenant_id: str,
+        auth_context: dict[str, Any] | None = None,
+        tech: dict[str, Any] | None = None,
+        identities: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Merge structured intelligence into one asset's metadata, atomically.
+
+        Authentication posture, technology fingerprints and identity references
+        are metadata *about* an already-canonical asset, so they live on the
+        asset row rather than in a second knowledge store. The merge is done in
+        SQL (``jsonb ||``) so two concurrent submissions cannot lose each
+        other's fields, and the row is only touched when it belongs to the
+        named scope **and** tenant: an ownership mismatch writes nothing.
+        """
+        require_graph_write_owner("merge_asset_metadata")
+        if not asset_id or not scope_id or not tenant_id:
+            raise GraphMutationError(
+                "asset_id, scope_id and tenant_id are required"
+            )
+        with self.db_operation(
+            commit=True, cursor_factory=RealDictCursor
+        ) as (conn, cursor):
+            cursor.execute(
+                """
+                UPDATE graph_assets
+                SET metadata = jsonb_set(
+                        jsonb_set(
+                            jsonb_set(
+                                metadata,
+                                '{auth_context}',
+                                COALESCE(metadata->'auth_context', '{}'::jsonb)
+                                    || %s::jsonb,
+                                true
+                            ),
+                            '{tech}',
+                            COALESCE(metadata->'tech', '{}'::jsonb) || %s::jsonb,
+                            true
+                        ),
+                        '{identities}',
+                        COALESCE(metadata->'identities', '{}'::jsonb) || %s::jsonb,
+                        true
+                    ),
+                    last_seen_at = NOW(),
+                    updated_at = NOW()
+                WHERE id = %s AND scope_id = %s AND tenant_id = %s
+                RETURNING *
+                """,
+                (
+                    Json(auth_context or {}),
+                    Json(tech or {}),
+                    Json(identities or {}),
+                    asset_id,
+                    scope_id,
+                    tenant_id,
+                ),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise GraphTenantViolation(
+                    f"asset {asset_id} is not owned by scope {scope_id} and "
+                    f"tenant {tenant_id}; intelligence metadata was not written"
+                )
+            return dict(row)
+
+    def find_fact_for_intent(
+        self, engagement_id: str, intent_node_id: str
+    ) -> dict[str, Any] | None:
+        """Return the fact a concluded intent produced, if it was written.
+
+        This is the recovery read for the conclusion path: after a crash between
+        the fact write and the task result, the fact already exists on the
+        intent's ``yields`` edge and must be reused instead of re-claimed.
+        """
+        if not engagement_id or not intent_node_id:
+            raise GraphMutationError("engagement_id and intent_node_id are required")
+        with self.db_operation(
+            commit=False, cursor_factory=RealDictCursor
+        ) as (conn, cursor):
+            cursor.execute(
+                """
+                SELECT f.* FROM graph_node_edges e
+                JOIN graph_nodes f ON f.id = e.target_node_id
+                WHERE e.engagement_id = %s AND e.source_node_id = %s
+                  AND e.edge_type = 'yields' AND f.kind = 'fact'
+                ORDER BY f.created_at ASC
+                LIMIT 1
+                """,
+                (engagement_id, intent_node_id),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
 
     def create_node(
         self,
@@ -1205,7 +1316,16 @@ class ExplorationGraphRepository(BaseRepository):
         payload: dict[str, Any] | None = None,
         depends_on: str | None = None,
         owner: str | None = None,
+        dedupe_key: str | None = None,
     ) -> dict[str, Any]:
+        """Create a planner todo, optionally with a stable idempotency identity.
+
+        With ``dedupe_key`` the write is idempotent per engagement: a replay with
+        the same key and the same content returns the stored row instead of
+        inserting a second logical todo, and a replay with *different* content
+        raises :class:`GraphTodoConflict` rather than overwriting it. Ordinary
+        planner work passes no key and keeps the previous insert-only behaviour.
+        """
         require_graph_write_owner("create_todo")
         if payload is None:
             payload = {}
@@ -1215,12 +1335,43 @@ class ExplorationGraphRepository(BaseRepository):
         with self.db_operation(
             commit=True, cursor_factory=RealDictCursor
         ) as (conn, cursor):
+            if dedupe_key is None:
+                cursor.execute(
+                    """
+                    INSERT INTO planner_todos
+                        (engagement_id, todo_type, canonical_node_id,
+                         exploration_node_id, frontier_position, payload,
+                         depends_on, owner, status)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        engagement_id,
+                        todo_type,
+                        canonical_node_id,
+                        exploration_node_id,
+                        Json(frontier_position),
+                        Json(payload),
+                        depends_on,
+                        owner,
+                        TodoStatus.OPEN,
+                    ),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    raise RuntimeError("planner_todos create did not return a row")
+                return dict(row)
+
             cursor.execute(
                 """
                 INSERT INTO planner_todos
                     (engagement_id, todo_type, canonical_node_id, exploration_node_id,
-                     frontier_position, payload, depends_on, owner, status)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     frontier_position, payload, depends_on, owner, status,
+                     dedupe_key)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (engagement_id, dedupe_key)
+                    WHERE dedupe_key IS NOT NULL
+                    DO NOTHING
                 RETURNING *
                 """,
                 (
@@ -1233,12 +1384,31 @@ class ExplorationGraphRepository(BaseRepository):
                     depends_on,
                     owner,
                     TodoStatus.OPEN,
+                    dedupe_key,
                 ),
             )
-            row = cursor.fetchone()
-            if row is None:
-                raise RuntimeError("planner_todos create did not return a row")
-            return dict(row)
+            inserted = cursor.fetchone()
+            if inserted is not None:
+                return dict(inserted)
+
+            cursor.execute(
+                "SELECT * FROM planner_todos "
+                "WHERE engagement_id = %s AND dedupe_key = %s",
+                (engagement_id, dedupe_key),
+            )
+            existing = cursor.fetchone()
+            if existing is None:
+                raise RuntimeError(
+                    f"planner_todos dedupe key {dedupe_key} vanished between "
+                    "insert and read"
+                )
+            existing = dict(existing)
+            if existing["todo_type"] != todo_type or existing["payload"] != payload:
+                raise GraphTodoConflict(
+                    f"todo {dedupe_key} already exists with different content; "
+                    "the replay was refused instead of overwriting it"
+                )
+            return existing
 
     def update_todo_status(
         self,

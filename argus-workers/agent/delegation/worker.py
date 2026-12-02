@@ -62,8 +62,18 @@ class TaskWorker:
         self._reflector = reflector or Reflector()
         self._parser = parser or _default_parser
 
-    def step(self, task_id: str) -> dict[str, Any]:
-        """Run one subtask (or finalize the task when the plan is exhausted)."""
+    def step(
+        self,
+        task_id: str,
+        *,
+        intelligence: Any | None = None,
+    ) -> dict[str, Any]:
+        """Run one subtask (or finalize the task when the plan is exhausted).
+
+        ``intelligence`` is the dispatcher-built shared engagement context for
+        this run. It travels with the subtask request so the executor can pass
+        it to specialists; it carries no write authority.
+        """
         task = self._store.find_task(task_id)
         if task is None:
             raise DelegationError(f"task {task_id} does not exist")
@@ -78,6 +88,7 @@ class TaskWorker:
             "subtask": subtask,
             "dependencies": self._dependency_results(task_id, subtask),
             "prior_actions": self._store.find_actions(subtask["id"]),
+            "intelligence": intelligence,
         }
         try:
             raw = self._executor.execute(request)

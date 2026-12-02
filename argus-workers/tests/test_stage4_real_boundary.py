@@ -953,7 +953,16 @@ def test_executor_request_and_env_carry_no_credentials(cp, delegation):
     )
     runner.run(engagement_id, {"id": str(node["id"]), "objective": "observe"})
     request = seen[0]
-    assert set(request) == {"task", "subtask", "dependencies", "prior_actions"}
+    # P4 adds one field: the bounded, classified intelligence packet. It carries
+    # engagement data only (never a token, store, URL or claim material), which
+    # the secret scan below still enforces.
+    assert set(request) == {
+        "task",
+        "subtask",
+        "dependencies",
+        "prior_actions",
+        "intelligence",
+    }
     blob = json.dumps(request, default=str).lower()
     for secret in ("claim_token", "database_url", "token", "secret", "password"):
         assert secret not in blob

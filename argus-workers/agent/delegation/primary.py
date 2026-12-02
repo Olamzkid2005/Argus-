@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from agent.delegation.intelligence_context import IntelligencePacket
 from agent.delegation.models import DelegationError
 from agent.delegation.registry import SpecialistRegistry
 
@@ -34,6 +35,9 @@ class SpecialistRequest:
     facts: tuple[dict[str, Any], ...] = ()
     authorized_targets: tuple[str, ...] = ()
     allowed_tools: tuple[str, ...] = ()
+    #: Bounded, classified shared engagement intelligence (P4). It is data the
+    #: specialist may read; it is not authority to write anything anywhere.
+    intelligence: IntelligencePacket | None = None
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -46,6 +50,12 @@ class SpecialistRequest:
             "facts": [dict(fact) for fact in self.facts],
             "authorized_targets": list(self.authorized_targets),
             "allowed_tools": list(self.allowed_tools),
+            "intelligence": (
+                self.intelligence.as_dict() if self.intelligence is not None else {}
+            ),
+            "intelligence_context": (
+                self.intelligence.render() if self.intelligence is not None else ""
+            ),
         }
 
 
@@ -59,6 +69,9 @@ class SpecialistResult:
     findings: tuple[dict[str, Any], ...] = ()
     evidence_refs: tuple[str, ...] = ()
     source_agent: str | None = None
+    #: Structured discoveries (endpoints, authentication posture) a specialist
+    #: proposes as shared intelligence. Never verification.
+    observations: tuple[dict[str, Any], ...] = ()
 
     @classmethod
     def from_payload(cls, role: str, payload: Any) -> SpecialistResult:
@@ -80,6 +93,15 @@ class SpecialistResult:
         refs = payload.get("evidence_refs") or []
         if not isinstance(refs, (list, tuple)):
             raise DelegationError(f"specialist {role!r} evidence_refs must be a list")
+        observations = payload.get("observations") or ()
+        if not isinstance(observations, (list, tuple)):
+            raise DelegationError(
+                f"specialist {role!r} observations must be a list"
+            )
+        if any(not isinstance(item, dict) for item in observations):
+            raise DelegationError(
+                f"specialist {role!r} observations must be objects"
+            )
         return cls(
             role=role,
             status=status,
@@ -87,6 +109,7 @@ class SpecialistResult:
             findings=tuple(dict(finding) for finding in findings),
             evidence_refs=tuple(str(ref) for ref in refs),
             source_agent=payload.get("source_agent") or role,
+            observations=tuple(dict(item) for item in observations),
         )
 
     @property
@@ -99,6 +122,7 @@ class PrimaryOutcome:
     summary: str
     specialist_results: tuple[SpecialistResult, ...] = ()
     merged_findings: tuple[dict[str, Any], ...] = ()
+    observations: tuple[dict[str, Any], ...] = ()
     conflicts: tuple[dict[str, Any], ...] = ()
     provenance: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
@@ -107,6 +131,7 @@ class PrimaryOutcome:
         return {
             "summary": self.summary,
             "findings": [dict(finding) for finding in self.merged_findings],
+            "observations": [dict(item) for item in self.observations],
             "conflicts": [dict(conflict) for conflict in self.conflicts],
             "provenance": [dict(entry) for entry in self.provenance],
             "specialists": [result.role for result in self.specialist_results],
@@ -153,7 +178,17 @@ class PrimaryAgent:
         allowed_tools: list[str] | None = None,
         engagement_id: str = "",
         extra: dict[str, Any] | None = None,
+        intelligence: IntelligencePacket | None = None,
     ) -> PrimaryOutcome:
+        if intelligence is not None and not isinstance(
+            intelligence, IntelligencePacket
+        ):
+            try:
+                intelligence = IntelligencePacket.from_dict(intelligence)
+            except Exception as exc:  # fail closed on a malformed packet
+                raise DelegationError(
+                    f"shared intelligence packet is malformed: {exc}"
+                ) from exc
         specialists = self._registry.specialists_for(capabilities)
         if not specialists:
             raise DelegationError(
@@ -177,6 +212,7 @@ class PrimaryAgent:
                     (authorized_targets or [])[: self.max_targets]
                 ),
                 allowed_tools=tuple((allowed_tools or [])[: self.max_tools]),
+                intelligence=intelligence,
             ).as_payload()
             # Caller-supplied routing (tool/argv/target) travels inside the
             # bounded payload; the request stays a plain JSON-serializable
@@ -232,11 +268,27 @@ class PrimaryAgent:
             }
             for result in results
         )
+        observations: list[dict[str, Any]] = []
+        seen_observations: set[tuple[str, str]] = set()
+        for result in results:
+            for observation in result.observations:
+                entry = dict(observation)
+                entry.setdefault("source", f"specialist:{result.role}")
+                key = (
+                    str(entry.get("asset_type") or ""),
+                    str(entry.get("value") or ""),
+                )
+                if key in seen_observations or not key[1]:
+                    continue
+                seen_observations.add(key)
+                observations.append(entry)
+
         summary = " | ".join(result.summary for result in results)
         return PrimaryOutcome(
             summary=summary,
             specialist_results=tuple(results),
             merged_findings=tuple(merged),
+            observations=tuple(observations),
             conflicts=tuple(conflicts),
             provenance=provenance,
         )

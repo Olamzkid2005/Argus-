@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -79,11 +79,26 @@ class ExploreTodo:
 
 
 @dataclass(frozen=True)
+class ExploreObservation:
+    """One asset/observation the delegation work proposes (never verification)."""
+
+    asset_type: str
+    value: str
+    source: str
+    confidence: float | None = None
+    parser_version: str | None = None
+    auth: dict[str, Any] = field(default_factory=dict)
+    tech: dict[str, Any] = field(default_factory=dict)
+    identities: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
 class ExploreResult:
     description: str
     findings: tuple[ExploreFinding, ...] = ()
     anchors: tuple[ExploreAnchor, ...] = ()
     todos: tuple[ExploreTodo, ...] = ()
+    observations: tuple[ExploreObservation, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -194,13 +209,81 @@ def parse_bootstrap_conclude(payload: Any) -> BootstrapConcludeResult:
 
 def parse_explore_result(payload: Any) -> ExploreResult:
     data = _accepted(payload, "explore")
-    _unknown(data, ("description", "findings", "anchors", "todos"), "explore.data")
+    _unknown(
+        data,
+        ("description", "findings", "anchors", "todos", "observations"),
+        "explore.data",
+    )
     return ExploreResult(
         description=_text(data, "description", "explore.data"),
         findings=_explore_findings(data.get("findings", ()), "explore.data"),
         anchors=_explore_anchors(data.get("anchors", ()), "explore.data"),
         todos=_explore_todos(data.get("todos", ()), "explore.data"),
+        observations=_explore_observations(
+            data.get("observations", ()), "explore.data"
+        ),
     )
+
+
+def _explore_observations(raw: Any, where: str) -> tuple[ExploreObservation, ...]:
+    """Parse the delegation work's proposed observations (not proof)."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise ProtocolError(f"{where}.observations must be an array")
+    observations: list[ExploreObservation] = []
+    for index, item in enumerate(raw):
+        item_where = f"{where}.observations[{index}]"
+        entry = _mapping(item, item_where)
+        _unknown(
+            entry,
+            ("asset_type", "value", "source", "confidence", "parser_version",
+             "auth", "tech", "identities"),
+            item_where,
+        )
+        auth = entry.get("auth") or {}
+        tech = entry.get("tech") or {}
+        identities = entry.get("identities") or ()
+        for label, value in (("auth", auth), ("tech", tech)):
+            if not isinstance(value, Mapping):
+                raise ProtocolError(f"{item_where}.{label} must be an object")
+        if not isinstance(identities, (list, tuple)):
+            raise ProtocolError(f"{item_where}.identities must be an array")
+        identity_entries: list[dict[str, Any]] = []
+        for identity_index, identity in enumerate(identities):
+            identity_where = f"{item_where}.identities[{identity_index}]"
+            identity_entries.append(
+                dict(_mapping(identity, identity_where))
+            )
+        confidence = entry.get("confidence")
+        if confidence is not None:
+            try:
+                confidence = float(confidence)
+            except (TypeError, ValueError) as exc:
+                raise ProtocolError(
+                    f"{item_where}.confidence must be a number"
+                ) from exc
+            if not 0.0 <= confidence <= 1.0:
+                raise ProtocolError(
+                    f"{item_where}.confidence must be between 0 and 1"
+                )
+        observations.append(
+            ExploreObservation(
+                asset_type=_text(entry, "asset_type", item_where),
+                value=_text(entry, "value", item_where),
+                source=_text(entry, "source", item_where),
+                confidence=confidence,
+                parser_version=(
+                    str(entry["parser_version"])
+                    if entry.get("parser_version")
+                    else None
+                ),
+                auth=dict(auth),
+                tech=dict(tech),
+                identities=tuple(identity_entries),
+            )
+        )
+    return tuple(observations)
 
 
 def _explore_findings(raw: Any, where: str) -> tuple[ExploreFinding, ...]:

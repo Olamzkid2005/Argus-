@@ -17,6 +17,13 @@ from typing import Any
 from psycopg2.extras import Json, RealDictCursor
 
 from control_plane.contracts import ProtocolError, ReasonDecision
+from control_plane.intelligence import ScopeViolation, SharedIntelligenceReader
+from control_plane.intelligence_submission import (
+    SharedIntelligenceSubmitter,
+    SubmissionConflict,
+    SubmissionInProgress,
+    directions_from_subtasks,
+)
 from database.connection import get_db
 from database.dispatcher_graph import DispatcherGraph
 from database.graph_errors import GraphClaimLostError, GraphMutationError
@@ -42,6 +49,16 @@ class LateResult(ProtocolError):
 
 class NotLeader(ProtocolError):
     """Another dispatcher owns this engagement's scheduling authority."""
+
+
+class ConclusionDeferred(ProtocolError):
+    """The conclusion is durable, but its submission is not committed yet.
+
+    Raised instead of finishing a task: a task must never be marked succeeded
+    while its intelligence submission is pending or owned by another live
+    worker. The task stays running so the next tick retries the same
+    submission key.
+    """
 
 
 @contextmanager
@@ -949,6 +966,32 @@ class PostgresControlPlaneStore:
         if claimed is None:
             return None
         package = self._graph.worker_intent_package(engagement_id, claimed["id"])
+        try:
+            # P4: the shared engagement intelligence this specialist starts
+            # from. Built by the dispatcher from the canonical stores, bounded
+            # and classified; the worker receives data, never authority.
+            from feature_flags import is_enabled as _ff_enabled
+
+            if not _ff_enabled("shared_intelligence", default=True):
+                raise ScopeViolation(
+                    "shared intelligence retrieval is disabled by feature flag"
+                )
+            packet = SharedIntelligenceReader(engagement_id).packet_for_intent(
+                str(claimed["id"])
+            )
+            intelligence_unavailable = None
+        except ScopeViolation as exc:
+            # No resolvable engagement authority. Reject the *retrieval* (no
+            # unscoped or cross-tenant rows may be served) but keep the task
+            # dispatchable, and say so explicitly so an empty packet is never
+            # mistaken for "this engagement knows nothing".
+            logger.warning(
+                "shared intelligence unavailable for %s: %s",
+                engagement_id,
+                exc,
+            )
+            packet = None
+            intelligence_unavailable = str(exc)
         payload = {
             "intent": {
                 "id": str(claimed["id"]),
@@ -960,6 +1003,8 @@ class PostgresControlPlaneStore:
                 str((row.get("payload") or {}).get("text", ""))
                 for row in self.reason_snapshot(engagement_id)["hints"]
             ],
+            "intelligence": packet.as_dict() if packet is not None else {},
+            "intelligence_unavailable": intelligence_unavailable,
         }
         task = self.start_task(
             engagement_id,
@@ -982,6 +1027,9 @@ class PostgresControlPlaneStore:
             "assets": request.get("assets", []),
             "prerequisite_facts": request.get("prerequisite_facts", []),
             "hints": request.get("hints", []),
+            # Immutable, bounded shared intelligence packet (data only).
+            "intelligence": request.get("intelligence") or {},
+            "intelligence_unavailable": request.get("intelligence_unavailable"),
             "expected": "one non-empty fact description",
         }
 
@@ -993,17 +1041,26 @@ class PostgresControlPlaneStore:
         findings: tuple | list = (),
         anchors: tuple | list = (),
         todos: tuple | list = (),
+        observations: tuple | list = (),
     ) -> dict[str, Any]:
-        """Write the full explore conclusion lifecycle (plan §6.3 step 6).
+        """Write the full explore conclusion lifecycle (plan §6.3 step 6, P4).
 
         The required conclusion is exactly one Fact linked to the intent; on
-        top of it the dispatcher commits the delegation work's products:
-        unverified Finding rows (verification stays Argus's proof pipeline —
-        conclusion never marks a finding CONFIRMED/VERIFIED), derived_from
-        edges from prerequisite facts, asset anchors with coverage state, and
-        planner-todo state changes. Each additive write is attempted after the
-        fact is durable; a rejected additive write is recorded in
-        ``write_warnings`` instead of losing the conclusion.
+        top of it the dispatcher commits the delegation work's products through
+        **one** persistence path: the shared-intelligence submitter owns
+        findings, observations and attempt records (it deduplicates, refuses
+        secret material and can never write a proven status), while anchors and
+        planner todos stay in their existing dispatcher-owned writers.
+
+        The method is re-entrant so a crash at any boundary can be recovered:
+
+        * if the fact was already written by a previous attempt, it is reused
+          from the intent's ``yields`` edge instead of re-claiming the intent;
+        * the submission is keyed by ``<task id>:<intent node id>``, so a retry
+          with the same payload replays the original receipt;
+        * the task is only marked succeeded after the receipt is committed. A
+          submission still owned by another live worker raises
+          :class:`ConclusionDeferred` and leaves the task running.
         """
         task = self.get_task(task_id)
         if task is None:
@@ -1015,27 +1072,29 @@ class PostgresControlPlaneStore:
         if not self.engagement_active(task["engagement_id"]):
             self.cancel_task(task_id, "engagement is no longer active")
             raise LateResult("engagement stopped; result rejected")
-        try:
-            completed = self._graph.complete_intent_node(
-                task["engagement_id"],
-                task["intent_node_id"],
-                claim_token=str(task["lease_token"]),
-                fact_description=description,
+        engagement_id = str(task["engagement_id"])
+        intent_node_id = str(task.get("intent_node_id") or "")
+        if not intent_node_id:
+            raise ProtocolError(
+                f"task {task_id} has no intent node; there is no conclusion to write"
             )
-        except GraphClaimLostError as exc:
-            self.finish_task(task_id, "failed", error=str(exc))
-            raise LateResult(f"claim is no longer live: {exc}") from exc
-        engagement_id = task["engagement_id"]
-        fact = completed["fact"]
+
+        fact, intent = self._resolve_conclusion_fact(task, description)
         warnings: list[str] = []
-        finding_ids = self._persist_conclusion_findings(
-            engagement_id, task_id, list(findings or []), warnings
+        receipt = self._submit_conclusion(
+            task,
+            task_id=task_id,
+            engagement_id=engagement_id,
+            intent_node_id=intent_node_id,
+            findings=list(findings or []),
+            observations=list(observations or []),
+            warnings=warnings,
         )
         anchor_ids = self._persist_conclusion_anchors(
             engagement_id, str(fact["id"]), list(anchors or []), warnings
         )
         todo_updates = self._persist_conclusion_todos(
-            engagement_id, list(todos or []), warnings
+            engagement_id, list(todos or []), warnings, task_id=task_id
         )
         edge_count = self._link_prerequisite_facts(
             engagement_id, task, str(fact["id"]), warnings
@@ -1045,62 +1104,97 @@ class PostgresControlPlaneStore:
             "succeeded",
             result={
                 "fact": fact,
-                "intent": completed["intent"],
-                "finding_ids": finding_ids,
+                "intent": intent,
+                "finding_ids": list(receipt.finding_ids),
                 "anchor_ids": anchor_ids,
                 "todo_updates": todo_updates,
                 "derived_from_edges": edge_count,
+                "submission": receipt.as_dict(),
                 "write_warnings": warnings,
             },
             conclusion_written=True,
         )
 
-    def _persist_conclusion_findings(
+    def _resolve_conclusion_fact(
+        self, task: dict[str, Any], description: str
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Complete the intent, or recover the fact a crashed attempt wrote."""
+        engagement_id = str(task["engagement_id"])
+        intent_node_id = str(task["intent_node_id"])
+        try:
+            completed = self._graph.complete_intent_node(
+                engagement_id,
+                intent_node_id,
+                claim_token=str(task["lease_token"]),
+                fact_description=description,
+            )
+            return completed["fact"], completed["intent"]
+        except GraphClaimLostError as exc:
+            existing = self._graph.find_fact_for_intent(
+                engagement_id, intent_node_id
+            )
+            if existing is None:
+                self.finish_task(task["id"], "failed", error=str(exc))
+                raise LateResult(f"claim is no longer live: {exc}") from exc
+            logger.warning(
+                "recovered conclusion fact %s for task %s after a lost claim",
+                existing["id"],
+                task["id"],
+            )
+            return existing, self._graph.find_node_by_id(intent_node_id)
+
+    def _submit_conclusion(
         self,
-        engagement_id: str,
+        task: dict[str, Any],
+        *,
         task_id: str,
+        engagement_id: str,
+        intent_node_id: str,
         findings: list,
+        observations: list,
         warnings: list[str],
-    ) -> list[str]:
-        """Persist unverified Finding rows from delegation evidence.
+    ) -> Any:
+        """Submit this conclusion once, idempotently, through the dispatcher.
 
-        Conclusion findings are PENDING by construction: only the verifier
-        pipeline may mark CONFIRMED/VERIFIED (plan §6.4, A-08).
+        The submission key is stable for the logical conclusion, so a retry after
+        a crash at any boundary replays the committed receipt instead of writing
+        a second copy.
         """
-        if not findings:
-            return []
-        from database.repositories.finding_repository import FindingRepository
-
-        repo = FindingRepository()
-        persisted: list[str] = []
-        for index, finding in enumerate(findings):
-            try:
-                evidence = dict(getattr(finding, "evidence", {}) or {})
-                evidence.setdefault("provenance", "delegation")
-                evidence.setdefault("delegation_task_id", task_id)
-                source_agent = getattr(finding, "source_agent", "")
-                if source_agent:
-                    evidence.setdefault("source_agent", source_agent)
-                persisted.append(
-                    repo.create_finding(
-                        engagement_id,
-                        str(getattr(finding, "title", "") or "")[:200],
-                        str(getattr(finding, "severity", "INFO") or "INFO"),
-                        str(getattr(finding, "endpoint", "") or ""),
-                        evidence,
-                        float(getattr(finding, "confidence", 0.0) or 0.0),
-                        str(getattr(finding, "source_tool", "") or ""),
-                    )
-                )
-            except Exception as exc:
-                warnings.append(f"finding[{index}] not persisted: {exc}")
-                logger.warning(
-                    "conclusion finding %d for task %s not persisted: %s",
-                    index,
-                    task_id,
-                    exc,
-                )
-        return persisted
+        submitter = SharedIntelligenceSubmitter(self._graph)
+        payload = {
+            "findings": [_finding_payload(item) for item in findings],
+            "observations": [_observation_payload(item) for item in observations],
+            # Attempted directions come from persisted execution state, never
+            # from the agent's own claim about what it tried.
+            "directions": directions_from_subtasks(engagement_id, intent_node_id),
+        }
+        try:
+            receipt = submitter.submit(
+                engagement_id=engagement_id,
+                submission_key=f"{task_id}:{intent_node_id}",
+                specialist="delegation",
+                action_id=task_id,
+                payload=payload,
+                evidence_defaults={
+                    "provenance": "delegation",
+                    "delegation_task_id": task_id,
+                    "intent_node_id": intent_node_id,
+                },
+            )
+            return receipt
+        except SubmissionInProgress as exc:
+            warnings.append(str(exc))
+            logger.info(
+                "conclusion for task %s deferred: intelligence submission is "
+                "still leased",
+                task_id,
+            )
+            raise ConclusionDeferred(str(exc)) from exc
+        except SubmissionConflict as exc:
+            # The same logical conclusion arrived with a different payload. That
+            # is an integrity fault, not a replay: fail loudly and keep the fact.
+            warnings.append(str(exc))
+            raise ProtocolError(str(exc)) from exc
 
     def _persist_conclusion_anchors(
         self,
@@ -1148,10 +1242,21 @@ class PostgresControlPlaneStore:
         engagement_id: str,
         todos: list,
         warnings: list[str],
+        *,
+        task_id: str,
     ) -> list[dict[str, Any]]:
-        """Apply the conclusion's planner-todo state changes."""
+        """Apply the conclusion's planner-todo state changes, idempotently.
+
+        A created todo carries a stable identity derived from the control-plane
+        task and the todo's position in the conclusion, so a retry after a crash
+        between the todo insert and ``finish_task`` resolves to the same logical
+        todo instead of inserting a second one. A replay whose content disagrees
+        with the stored row is refused (``GraphTodoConflict``) rather than
+        silently overwriting it.
+        """
         if not todos:
             return []
+        from database.graph_errors import GraphTodoConflict
         from database.graph_repository import TodoStatus
 
         applied: list[dict[str, Any]] = []
@@ -1174,12 +1279,17 @@ class PostgresControlPlaneStore:
                             getattr(todo, "todo_type", "plan") or "plan"
                         ),
                         payload=dict(payload) if payload else {},
+                        dedupe_key=f"conclusion:{task_id}:{index}",
                     )
                     applied.append({"action": "create", "todo": created})
                 else:
                     raise GraphMutationError(
                         f"unknown todo action {action!r}"
                     )
+            except GraphTodoConflict:
+                # A retry that disagrees with the stored todo is an integrity
+                # fault: surface it instead of hiding it in the warnings.
+                raise
             except Exception as exc:
                 warnings.append(f"todo[{index}] not applied: {exc}")
                 logger.warning("conclusion todo %d not applied: %s", index, exc)
@@ -1227,3 +1337,36 @@ class PostgresControlPlaneStore:
                 ),
             )
         return finished
+
+def _finding_payload(finding: Any) -> dict[str, Any]:
+    """Normalise an ``ExploreFinding`` (or mapping) for the submitter."""
+    if isinstance(finding, dict):
+        return dict(finding)
+    return {
+        "title": getattr(finding, "title", "") or "",
+        "severity": getattr(finding, "severity", "INFO") or "INFO",
+        "endpoint": getattr(finding, "endpoint", "") or "",
+        "confidence": getattr(finding, "confidence", 0.0) or 0.0,
+        "source_tool": getattr(finding, "source_tool", "") or "",
+        "source_agent": getattr(finding, "source_agent", "") or "",
+        "evidence": dict(getattr(finding, "evidence", {}) or {}),
+    }
+
+
+def _observation_payload(observation: Any) -> dict[str, Any]:
+    """Normalise an ``ExploreObservation`` (or mapping) for the submitter."""
+    if isinstance(observation, dict):
+        return dict(observation)
+    return {
+        "asset_type": getattr(observation, "asset_type", "") or "",
+        "value": getattr(observation, "value", "") or "",
+        "source": getattr(observation, "source", "") or "",
+        "confidence": getattr(observation, "confidence", None),
+        "parser_version": getattr(observation, "parser_version", None),
+        "auth": dict(getattr(observation, "auth", {}) or {}),
+        "tech": dict(getattr(observation, "tech", {}) or {}),
+        "identities": [
+            dict(identity)
+            for identity in (getattr(observation, "identities", ()) or ())
+        ],
+    }
