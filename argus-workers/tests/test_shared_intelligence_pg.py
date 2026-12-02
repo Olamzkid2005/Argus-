@@ -28,7 +28,7 @@ from agent.delegation.intelligence_context import (
 )
 from agent.delegation.models import SubtaskDraft
 from agent.delegation.store import PostgresDelegationStore
-from control_plane.contracts import ExploreFinding, ExploreObservation
+from control_plane.contracts import ExploreFinding, ExploreObservation, ExploreTodo
 from control_plane.intelligence import (
     ScopeViolation,
     SharedIntelligenceReader,
@@ -1303,3 +1303,316 @@ def test_retry_tolerates_changed_attempt_records(store, delegation, monkeypatch)
         ExecutionOutcome.COMPLETED_WITH_RESULTS,
     }
     assert _submission_row(engagement_id, submission_key)["status"] == "committed"
+
+
+# --- Secret leakage through the persistence path ---------------------------
+
+_OPAQUE_AUTH_REF = "Qw8eR7tY6uI5oP4aS3dF2gH1jK0lZ9xC"
+_URL_TOKEN = "tok-LIVE-9f8e7d6c5b4a3210"
+_SESSION_ID = "sess-7c6b5a4938271605"
+_API_KEY = "sk-live-0123456789abcdefghijkl"
+_BEARER = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.c2lnbmF0dXJl"
+
+
+def _secret_strings() -> list[str]:
+    return [
+        _OPAQUE_AUTH_REF,
+        _URL_TOKEN,
+        _SESSION_ID,
+        _API_KEY,
+        _BEARER,
+    ]
+
+
+def _assert_no_secret_anywhere(engagement_id: str) -> None:
+    """Scan every row a submission could have written for the secret strings."""
+    secrets = _secret_strings()
+    with get_db().connection() as conn:
+        cursor = conn.cursor()
+        try:
+            statements = {
+                "graph_assets.metadata": (
+                    "SELECT metadata::text FROM graph_assets WHERE scope_id = %s"
+                ),
+                "graph_asset_observations": (
+                    "SELECT observed_value FROM graph_asset_observations "
+                    "WHERE scope_id = %s"
+                ),
+                "findings.evidence": (
+                    "SELECT evidence::text FROM findings WHERE engagement_id = %s"
+                ),
+                "directions": (
+                    "SELECT reason || ' ' || evidence_refs::text "
+                    "FROM engagement_intelligence_directions WHERE engagement_id = %s"
+                ),
+                "submissions.receipt": (
+                    "SELECT receipt::text FROM engagement_intelligence_submissions "
+                    "WHERE engagement_id = %s"
+                ),
+                "graph_traces": (
+                    "SELECT summary FROM graph_traces WHERE engagement_id = %s"
+                ),
+            }
+            for label, sql in statements.items():
+                cursor.execute(sql, (engagement_id,))
+                blob = " ".join(str(row[0] or "") for row in cursor.fetchall())
+                for secret in secrets:
+                    assert secret not in blob, f"{label} leaked {secret!r}"
+        finally:
+            cursor.close()
+
+
+def test_persistence_path_never_stores_secret_material(store, delegation):
+    engagement_id = _engage(_org())
+    claim = _claim(store, engagement_id, "leak probe")
+    intent_id = str(claim["task"]["intent_node_id"])
+
+    # A real subtask whose own result carries a credential-bearing reference.
+    _record_subtask(
+        delegation,
+        engagement_id,
+        intent_id,
+        status="finished",
+        result={
+            "findings": [
+                {
+                    "title": "order access",
+                    "evidence_refs": [
+                        f"https://app.example.com/orders?access_token={_URL_TOKEN}",
+                        "artifact:/tmp/order-capture.json",
+                    ],
+                }
+            ]
+        },
+    )
+
+    result = store.conclude_explore(
+        claim["task"]["id"],
+        "leak probe conclusion",
+        findings=[
+            ExploreFinding(
+                title="IDOR on order",
+                severity="HIGH",
+                endpoint="/api/orders/7",
+                evidence={
+                    "payload": "id=8",
+                    "url": f"https://app.example.com/api?session_id={_SESSION_ID}",
+                    "authorization": f"Bearer {_BEARER}",
+                    "api_key": _API_KEY,
+                    "evidence_refs": [
+                        "artifact:/tmp/finding-capture.json",
+                        f"https://app.example.com/x?token={_URL_TOKEN}",
+                    ],
+                    "nested": {
+                        "refs": [
+                            "artifact:/tmp/nested-capture.json",
+                            f"https://app.example.com/y?session_id={_SESSION_ID}",
+                        ]
+                    },
+                },
+                confidence=0.7,
+                source_tool="nuclei",
+                source_agent="specialist:idor",
+            )
+        ],
+        observations=[
+            ExploreObservation(
+                asset_type="app",
+                value="https://app.example.com",
+                source="specialist:auth",
+                auth={"mechanism": "session", "reference_id": _OPAQUE_AUTH_REF},
+            ),
+            ExploreObservation(
+                asset_type="endpoint",
+                value=f"https://app.example.com/a?access_token={_URL_TOKEN}",
+                source="specialist:idor",
+            ),
+        ],
+    )
+    assert result["status"] == "succeeded"
+
+    # The opaque authentication reference was refused at the boundary.
+    rejected = result["result"]["submission"]["rejected_items"]
+    assert any("reference_id" in str(item.get("reason", "")) for item in rejected)
+    # The credential-bearing URL observation was refused too.
+    assert any("secret material" in str(item.get("reason", "")) for item in rejected)
+
+    _assert_no_secret_anywhere(engagement_id)
+
+    # The valid artifact references are preserved: provenance stays useful.
+    directions = _directions(engagement_id)
+    assert directions
+    with get_db().connection() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT evidence_refs::text FROM engagement_intelligence_directions "
+                "WHERE engagement_id = %s",
+                (engagement_id,),
+            )
+            refs_blob = " ".join(str(row[0] or "") for row in cursor.fetchall())
+        finally:
+            cursor.close()
+    assert "artifact:/tmp/order-capture.json" in refs_blob
+
+    packet = SharedIntelligenceReader(engagement_id).packet_for_intent(None)
+    serialized = str(packet.as_dict())
+    rendered = packet.render()
+    for secret in _secret_strings():
+        assert secret not in serialized
+        assert secret not in rendered
+    # The finding's evidence keeps its valid artifact reference in persistence,
+    # and the attempt that produced it carries it into the specialist packet.
+    with get_db().connection() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT evidence::text FROM findings WHERE engagement_id = %s",
+                (engagement_id,),
+            )
+            finding_evidence = " ".join(
+                str(row[0] or "") for row in cursor.fetchall()
+            )
+        finally:
+            cursor.close()
+    assert "artifact:/tmp/finding-capture.json" in finding_evidence
+    attempts = [
+        item for item in packet.items if item.kind == KnowledgeKind.DIRECTION
+    ]
+    assert attempts
+    assert any(
+        "artifact:/tmp/order-capture.json" in item.evidence_refs
+        for item in attempts
+    )
+
+
+def test_packet_redacts_legacy_secret_rows_on_read(store):
+    """A row written before this contract cannot leak through retrieval."""
+    engagement_id = _engage(_org())
+    store.graph.record_trace(
+        engagement_id,
+        f"tool output: Authorization: Bearer {_BEARER}",
+        tool="nuclei",
+        worker_id="w-legacy",
+    )
+    packet = SharedIntelligenceReader(engagement_id).packet_for_intent(None)
+    rendered = packet.render()
+    assert _BEARER not in rendered
+    assert _BEARER not in str(packet.as_dict())
+
+
+# --- Conclusion todo idempotency ------------------------------------------
+
+
+def _todos(engagement_id: str) -> list[dict]:
+    with get_db().connection() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT id, todo_type, payload, dedupe_key FROM planner_todos "
+                "WHERE engagement_id = %s ORDER BY created_at",
+                (engagement_id,),
+            )
+            rows = cursor.fetchall()
+        finally:
+            cursor.close()
+    return [
+        {
+            "id": str(row[0]),
+            "todo_type": row[1],
+            "payload": row[2],
+            "dedupe_key": row[3],
+        }
+        for row in rows
+    ]
+
+
+def _crash_before_finish(monkeypatch) -> None:
+    original = PostgresControlPlaneStore.finish_task
+    state = {"calls": 0}
+
+    def crash_once(this, *args, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise RuntimeError("process died before the task was finished")
+        return original(this, *args, **kwargs)
+
+    monkeypatch.setattr(PostgresControlPlaneStore, "finish_task", crash_once)
+
+
+def test_conclusion_todo_creation_is_idempotent_across_a_crash(store, monkeypatch):
+    engagement_id = _engage(_org())
+    claim = _claim(store, engagement_id, "todo idempotency")
+    task_id = str(claim["task"]["id"])
+    todos = [
+        ExploreTodo(
+            action="create", todo_type="plan", payload={"note": "verify the order API"}
+        )
+    ]
+
+    _crash_before_finish(monkeypatch)
+    with pytest.raises(RuntimeError):
+        store.conclude_explore(
+            task_id, "todo idempotency", todos=todos, findings=_conclusion_findings()
+        )
+    assert store.get_task(task_id)["status"] == "running"
+    created = _todos(engagement_id)
+    assert len(created) == 1, "the crash left an unexpected number of todos"
+    todo_id = created[0]["id"]
+    assert created[0]["dedupe_key"] == f"conclusion:{task_id}:0"
+
+    # Retry: same task, same operation -> one logical todo, same identity.
+    result = store.conclude_explore(
+        task_id, "todo idempotency", todos=todos, findings=_conclusion_findings()
+    )
+    assert result["status"] == "succeeded"
+    after = _todos(engagement_id)
+    assert len(after) == 1
+    assert after[0]["id"] == todo_id
+    assert after[0]["payload"] == {"note": "verify the order API"}
+
+
+def test_conflicting_conclusion_todo_replay_is_refused(store, monkeypatch):
+    engagement_id = _engage(_org())
+    claim = _claim(store, engagement_id, "todo conflict")
+    task_id = str(claim["task"]["id"])
+
+    _crash_before_finish(monkeypatch)
+    with pytest.raises(RuntimeError):
+        store.conclude_explore(
+            task_id,
+            "todo conflict",
+            todos=[
+                ExploreTodo(
+                    action="create", todo_type="plan", payload={"note": "original"}
+                )
+            ],
+        )
+    created = _todos(engagement_id)
+    assert len(created) == 1
+
+    from database.graph_errors import GraphTodoConflict
+
+    with pytest.raises(GraphTodoConflict):
+        store.conclude_explore(
+            task_id,
+            "todo conflict",
+            todos=[
+                ExploreTodo(
+                    action="create", todo_type="plan", payload={"note": "different"}
+                )
+            ],
+        )
+    after = _todos(engagement_id)
+    assert len(after) == 1
+    assert after[0]["id"] == created[0]["id"]
+    assert after[0]["payload"] == {"note": "original"}
+
+
+def test_ordinary_planner_todo_creation_is_unchanged(store):
+    engagement_id = _engage(_org())
+    store.graph.create_todo(engagement_id, todo_type="plan", payload={"note": "one"})
+    store.graph.create_todo(engagement_id, todo_type="plan", payload={"note": "one"})
+    rows = _todos(engagement_id)
+    assert len(rows) == 2, "ordinary planner todos must still allow duplicates"
+    assert all(row["dedupe_key"] is None for row in rows)

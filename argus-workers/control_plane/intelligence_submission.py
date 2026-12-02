@@ -46,9 +46,13 @@ from agent.delegation.intelligence_context import (
     IntelligenceContextError,
     KnowledgeKind,
     SecretMaterialRejected,
+    is_reference_key,
     is_secret_key,
     looks_secret,
     redact_text,
+    sanitize_evidence_ref,
+    sanitize_evidence_refs,
+    sanitize_text_field,
     sanitize_value,
 )
 from database.graph_identity import ASSET_TYPES
@@ -277,26 +281,44 @@ def _digest(payload: Mapping[str, Any], specialist: str, action_id: str) -> str:
     return hashlib.sha256(_canonical_json(material).encode("utf-8")).hexdigest()
 
 
-def _sanitize_evidence(value: Any, *, depth: int = 0) -> Any:
+def _sanitize_evidence(value: Any, *, depth: int = 0, key: str = "") -> Any:
     """Recursively redact and bound finding evidence.
 
-    Proof-shaped keys are dropped outright: a specialist's output must never be
-    able to satisfy ``database.verification_provenance.verifier_provenance_error``
-    by declaring its own verification.
+    Three rules apply at every depth, so a nested structure cannot smuggle
+    material past them:
+
+    * proof-shaped keys are dropped outright — a specialist's output must never
+      satisfy ``database.verification_provenance.verifier_provenance_error`` by
+      declaring its own verification;
+    * reference-like keys keep only references that match a supported evidence
+      format (a valid ``artifact:`` reference survives; a credential-bearing URL
+      or free-form string is dropped);
+    * every other string is redacted for bearer values, cookies, private keys,
+      URL query credentials, API keys and session identifiers, then bounded.
     """
     if depth > 4:
         return "[TRUNCATED]"
     if isinstance(value, Mapping):
         clean: dict[str, Any] = {}
-        for key, item in value.items():
-            name = str(key)
+        for item_key, item in value.items():
+            name = str(item_key)
             if name.lower() in PROOF_SHAPED_EVIDENCE_KEYS or is_secret_key(name):
                 continue
-            clean[name] = _sanitize_evidence(item, depth=depth + 1)
+            clean[name] = _sanitize_evidence(
+                item, depth=depth + 1, key=name
+            )
         return clean
     if isinstance(value, (list, tuple)):
-        return [_sanitize_evidence(item, depth=depth + 1) for item in value[:20]]
+        items = [
+            _sanitize_evidence(item, depth=depth + 1, key=key)
+            for item in value[:20]
+        ]
+        if is_reference_key(key):
+            return [item for item in items if item is not None]
+        return items
     if isinstance(value, str):
+        if is_reference_key(key):
+            return sanitize_evidence_ref(value)
         text = redact_text(value)
         return text[:_MAX_EVIDENCE_CHARS]
     return value
@@ -347,23 +369,25 @@ def normalize_submission(
                 {"index": index, "kind": "observation", "reason": "source is required"}
             )
             continue
-        if looks_secret(value):
+        if looks_secret(value) or looks_secret(source):
             rejected.append(
                 {
                     "index": index,
                     "kind": "observation",
-                    "reason": "value carries secret material",
+                    "reason": "value or source carries secret material "
+                    "(including URL query credentials)",
                 }
             )
             continue
         entry: dict[str, Any] = {
             "asset_type": asset_type,
             "value": value.strip(),
-            "source": source,
+            "source": sanitize_text_field(source, max_chars=120),
             "confidence": raw.get("confidence"),
-            "parser_version": (
-                str(raw["parser_version"])[:80] if raw.get("parser_version") else None
-            ),
+            "parser_version": sanitize_text_field(
+                raw.get("parser_version"), max_chars=80
+            )
+            or None,
         }
         try:
             if isinstance(raw.get("auth"), Mapping):
@@ -388,7 +412,10 @@ def normalize_submission(
                 for category, tech_value in list(raw["tech"].items())[:20]:
                     if is_secret_key(category) or looks_secret(tech_value):
                         continue
-                    tech[str(category)[:60]] = str(tech_value)[:120]
+                    clean_category = sanitize_text_field(category, max_chars=60)
+                    clean_value = sanitize_text_field(tech_value, max_chars=120)
+                    if clean_category and clean_value:
+                        tech[clean_category] = clean_value
                 if tech:
                     entry["tech"] = tech
         except SecretMaterialRejected as exc:
@@ -421,13 +448,17 @@ def normalize_submission(
             continue
         findings.append(
             {
-                "title": title[:200],
+                "title": sanitize_text_field(title, max_chars=200),
                 "severity": str(raw.get("severity") or "INFO")[:20].upper(),
-                "endpoint": endpoint[:500],
-                "type": str(raw.get("type") or "")[:80],
+                "endpoint": sanitize_text_field(endpoint, max_chars=500),
+                "type": sanitize_text_field(raw.get("type"), max_chars=80),
                 "confidence": raw.get("confidence"),
-                "source_tool": str(raw.get("source_tool") or "")[:80],
-                "source_agent": str(raw.get("source_agent") or "")[:120],
+                "source_tool": sanitize_text_field(
+                    raw.get("source_tool"), max_chars=80
+                ),
+                "source_agent": sanitize_text_field(
+                    raw.get("source_agent"), max_chars=120
+                ),
                 "evidence": _sanitize_evidence(raw.get("evidence") or {}),
             }
         )
@@ -457,21 +488,29 @@ def normalize_submission(
             continue
         directions.append(
             {
-                "direction_key": str(
-                    raw.get("direction_key") or f"direction:{uuid.uuid4()}"
-                )[:160],
-                "objective": objective[:200],
-                "tool": str(raw.get("tool") or "")[:80] or None,
+                "direction_key": sanitize_text_field(
+                    raw.get("direction_key") or f"direction:{uuid.uuid4()}",
+                    max_chars=160,
+                )
+                or f"direction:{uuid.uuid4()}",
+                "objective": sanitize_text_field(objective, max_chars=200),
+                "tool": sanitize_text_field(raw.get("tool"), max_chars=80) or None,
                 "outcome": outcome,
-                "reason": str(raw.get("reason") or "")[:400] or None,
-                "source_specialist": str(raw.get("source_specialist") or "")[:120]
+                "reason": sanitize_text_field(raw.get("reason"), max_chars=400)
                 or None,
-                "subtask_id": str(raw.get("subtask_id") or "")[:80] or None,
-                "evidence_refs": [
-                    str(ref)[:200]
-                    for ref in (raw.get("evidence_refs") or [])
-                    if str(ref)
-                ][:10],
+                "source_specialist": sanitize_text_field(
+                    raw.get("source_specialist"), max_chars=120
+                )
+                or None,
+                "subtask_id": sanitize_text_field(
+                    raw.get("subtask_id"), max_chars=80
+                )
+                or None,
+                # A subtask's own result is untrusted tool output: only typed
+                # evidence references survive, never free text or URLs.
+                "evidence_refs": list(
+                    sanitize_evidence_refs(raw.get("evidence_refs") or [])[:10]
+                ),
             }
         )
 

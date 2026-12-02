@@ -42,6 +42,7 @@ from database.graph_errors import (  # noqa: F401  (re-export)
     GraphClaimLostError,
     GraphMutationError,
     GraphTenantViolation,
+    GraphTodoConflict,
 )
 
 
@@ -1315,7 +1316,16 @@ class ExplorationGraphRepository(BaseRepository):
         payload: dict[str, Any] | None = None,
         depends_on: str | None = None,
         owner: str | None = None,
+        dedupe_key: str | None = None,
     ) -> dict[str, Any]:
+        """Create a planner todo, optionally with a stable idempotency identity.
+
+        With ``dedupe_key`` the write is idempotent per engagement: a replay with
+        the same key and the same content returns the stored row instead of
+        inserting a second logical todo, and a replay with *different* content
+        raises :class:`GraphTodoConflict` rather than overwriting it. Ordinary
+        planner work passes no key and keeps the previous insert-only behaviour.
+        """
         require_graph_write_owner("create_todo")
         if payload is None:
             payload = {}
@@ -1325,12 +1335,43 @@ class ExplorationGraphRepository(BaseRepository):
         with self.db_operation(
             commit=True, cursor_factory=RealDictCursor
         ) as (conn, cursor):
+            if dedupe_key is None:
+                cursor.execute(
+                    """
+                    INSERT INTO planner_todos
+                        (engagement_id, todo_type, canonical_node_id,
+                         exploration_node_id, frontier_position, payload,
+                         depends_on, owner, status)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        engagement_id,
+                        todo_type,
+                        canonical_node_id,
+                        exploration_node_id,
+                        Json(frontier_position),
+                        Json(payload),
+                        depends_on,
+                        owner,
+                        TodoStatus.OPEN,
+                    ),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    raise RuntimeError("planner_todos create did not return a row")
+                return dict(row)
+
             cursor.execute(
                 """
                 INSERT INTO planner_todos
                     (engagement_id, todo_type, canonical_node_id, exploration_node_id,
-                     frontier_position, payload, depends_on, owner, status)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     frontier_position, payload, depends_on, owner, status,
+                     dedupe_key)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (engagement_id, dedupe_key)
+                    WHERE dedupe_key IS NOT NULL
+                    DO NOTHING
                 RETURNING *
                 """,
                 (
@@ -1343,12 +1384,31 @@ class ExplorationGraphRepository(BaseRepository):
                     depends_on,
                     owner,
                     TodoStatus.OPEN,
+                    dedupe_key,
                 ),
             )
-            row = cursor.fetchone()
-            if row is None:
-                raise RuntimeError("planner_todos create did not return a row")
-            return dict(row)
+            inserted = cursor.fetchone()
+            if inserted is not None:
+                return dict(inserted)
+
+            cursor.execute(
+                "SELECT * FROM planner_todos "
+                "WHERE engagement_id = %s AND dedupe_key = %s",
+                (engagement_id, dedupe_key),
+            )
+            existing = cursor.fetchone()
+            if existing is None:
+                raise RuntimeError(
+                    f"planner_todos dedupe key {dedupe_key} vanished between "
+                    "insert and read"
+                )
+            existing = dict(existing)
+            if existing["todo_type"] != todo_type or existing["payload"] != payload:
+                raise GraphTodoConflict(
+                    f"todo {dedupe_key} already exists with different content; "
+                    "the replay was refused instead of overwriting it"
+                )
+            return existing
 
     def update_todo_status(
         self,

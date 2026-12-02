@@ -243,6 +243,18 @@ SECRET_VALUE_PATTERNS = (
     re.compile(r"(?i)\b(?:set-)?cookie\s*:\s*\S+"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"(?i)\b(authorization|token|secret|password)\b\s*[:=]\s*\S+"),
+    # Credentials carried in a URL query string.
+    re.compile(
+        r"(?i)[?&](access_token|api[_-]?key|apikey|token|session|sessionid|"
+        r"session_id|password|passwd|secret|sig|signature|auth)=[^&\s#]+"
+    ),
+    # Named API keys / access tokens / session identifiers.
+    re.compile(
+        r"(?i)\b(api[_-]?key|apikey|access[_-]?token|session[_-]?id)\b"
+        r"\s*[:=]\s*\S+"
+    ),
+    # Provider-shaped API key.
+    re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"),
 )
 
 #: An opaque high-entropy blob. This is only treated as secret inside a field
@@ -257,6 +269,119 @@ REDACTED = "[REDACTED]"
 _REFERENCE_KINDS = frozenset(
     {KnowledgeKind.AUTH_POSTURE, KnowledgeKind.IDENTITY_REF}
 )
+
+
+#: Evidence references are typed identifiers, never free-form text or URLs.
+#: A reference that does not match one of these schemes is dropped, so a tool
+#: cannot smuggle a credential-bearing URL (or an instruction) in as "evidence".
+EVIDENCE_REF_SCHEMES = frozenset(
+    {
+        "artifact",
+        "evidence",
+        "tool",
+        "specialist",
+        "subtask",
+        "delegation_subtask",
+        "submission",
+        "verification",
+        "findings",
+        "hypotheses",
+        "directions",
+        "graph_assets",
+        "graph_asset_observations",
+        "graph_nodes",
+        "graph_traces",
+    }
+)
+
+_EVIDENCE_REF_BODY = re.compile(r"^[A-Za-z0-9._:/@+-]{1,300}$")
+
+#: Keys whose values are references rather than prose: a long opaque blob there
+#: is secret material, not content.
+REFERENCE_KEY_MARKERS = (
+    "ref",
+    "reference",
+    "artifact",
+    "source_id",
+    "evidence",
+    "session",
+    "key",
+    "token",
+)
+
+_ISO_TIMESTAMP = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?([+-]\d{2}:?\d{2}|Z)?$"
+)
+
+
+def is_reference_key(key: object) -> bool:
+    """True when *key* names a reference-like field."""
+    lowered = str(key).lower().replace("-", "_")
+    return any(marker in lowered for marker in REFERENCE_KEY_MARKERS)
+
+
+def sanitize_evidence_ref(reference: object) -> str | None:
+    """Return a validated evidence reference, or ``None`` when unusable.
+
+    Accepted forms are ``scheme:body`` where ``scheme`` is one of
+    :data:`EVIDENCE_REF_SCHEMES` and ``body`` is a bounded identifier. Free-form
+    text, URLs (including credential-bearing query strings) and any value that
+    looks like secret material are refused; valid internal artifact references
+    (``artifact:<path>``) are preserved.
+    """
+    text = str(reference or "").strip()
+    if not text or len(text) > 300:
+        return None
+    scheme, separator, body = text.partition(":")
+    if not separator or scheme not in EVIDENCE_REF_SCHEMES:
+        return None
+    if not body or "://" in body or not _EVIDENCE_REF_BODY.match(body):
+        return None
+    if looks_secret(text) or looks_secret(body):
+        return None
+    return text
+
+
+_OPAQUE_TOKEN = re.compile(r"^[A-Za-z0-9+/=_-]{32,}$")
+
+
+def is_opaque_token(value: object) -> bool:
+    """True when the *whole* value is one high-entropy token (no structure)."""
+    return bool(_OPAQUE_TOKEN.match(str(value or "").strip()))
+
+
+def sanitize_text_field(value: object, *, max_chars: int = 240) -> str:
+    """Clean a label/provenance/identifier field.
+
+    Structural secrets are replaced outright; a value that is entirely one
+    high-entropy token is replaced too. Ordinary identifiers, URLs and paths keep
+    their structure (their long segments are data, not credentials).
+    """
+    text = " ".join(str(value or "").split())
+    if not text:
+        return ""
+    if looks_secret(text) or is_opaque_token(text):
+        return REDACTED
+    text = redact_text(text)
+    return text[:max_chars] + "…" if len(text) > max_chars else text
+
+
+def sanitize_observed_at(value: object) -> str:
+    """Keep only a recognisable timestamp; anything else becomes empty."""
+    text = str(value or "").strip()
+    return text if _ISO_TIMESTAMP.match(text) else ""
+
+
+def sanitize_evidence_refs(references: object) -> tuple[str, ...]:
+    """Filter an iterable of references, keeping only valid unique ones."""
+    if isinstance(references, (str, bytes)) or references is None:
+        return ()
+    kept: list[str] = []
+    for reference in references:
+        clean = sanitize_evidence_ref(reference)
+        if clean and clean not in kept:
+            kept.append(clean)
+    return tuple(kept)
 
 
 class IntelligenceContextError(ValueError):
@@ -303,14 +428,19 @@ def redact_text(value: str, *, opaque: bool = False) -> str:
     return redacted
 
 
-def _scalar(value: Any, *, max_chars: int) -> Any:
+def _scalar(value: Any, *, max_chars: int, opaque: bool = False) -> Any:
+    """Flatten and bound one scalar, redacting secrets *before* truncation.
+
+    Order matters: truncating first could cut a secret in half and leave a
+    fragment that no longer matches the patterns.
+    """
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    text = str(value)
-    text = " ".join(text.split())
+    text = " ".join(str(value).split())
+    text = redact_text(text, opaque=opaque)
     if len(text) > max_chars:
         text = text[:max_chars] + "…"
-    return redact_text(text)
+    return text
 
 
 def sanitize_value(
@@ -368,13 +498,18 @@ def sanitize_value(
             # how a free-form blob would smuggle unclassifiable content in.
             rejected.append(name)
             continue
-        if looks_secret(item, opaque=kind in _REFERENCE_KINDS):
+        reference_field = kind in _REFERENCE_KINDS
+        if reference_field and looks_secret(item, opaque=True):
             if strict:
                 raise SecretMaterialRejected(
                     f"{kind} field {name!r} carries secret-looking material"
                 )
+            # The detected value never reaches the item, the packet or the
+            # serialized form: it is replaced outright.
             redactions.append(name)
-        clean[name] = _scalar(item, max_chars=max_chars)
+            clean[name] = REDACTED
+            continue
+        clean[name] = _scalar(item, max_chars=max_chars, opaque=reference_field)
     return clean, {
         "rejected_keys": rejected,
         "secret_keys": secret_keys,
@@ -464,7 +599,20 @@ class IntelligenceItem:
             self.kind, self.value, max_chars=self._max_value_chars()
         )
         object.__setattr__(self, "value", _freeze(clean))
-        object.__setattr__(self, "evidence_refs", tuple(str(r) for r in self.evidence_refs))
+        # Non-value fields reach the specialist prompt too, so they are held to
+        # the same rule: identifiers are cleaned, evidence references are
+        # validated against the supported formats, timestamps are validated.
+        object.__setattr__(self, "label", sanitize_text_field(self.label, max_chars=200))
+        object.__setattr__(
+            self, "source_id", sanitize_text_field(self.source_id, max_chars=200)
+        )
+        object.__setattr__(
+            self, "provenance", sanitize_text_field(self.provenance, max_chars=120)
+        )
+        object.__setattr__(self, "observed_at", sanitize_observed_at(self.observed_at))
+        object.__setattr__(
+            self, "evidence_refs", sanitize_evidence_refs(self.evidence_refs)
+        )
 
     def _max_value_chars(self) -> int:
         """Default per-value bound (packets may tighten it via their bounds)."""
@@ -717,7 +865,7 @@ class IntelligencePacket:
             )
             lines.append("")
             lines.append(f"[OMITTED BY BOUND] {omitted}")
-        rendered = "\n".join(lines)
+        rendered = redact_text("\n".join(lines))
         limit = self.bounds.max_rendered_chars
         if len(rendered) > limit:
             rendered = rendered[: limit - 40].rstrip() + "\n[TRUNCATED BY BOUND]"
@@ -742,12 +890,20 @@ __all__ = [
     "KNOWLEDGE_KINDS",
     "KnowledgeKind",
     "PacketBounds",
+    "EVIDENCE_REF_SCHEMES",
     "REDACTED",
+    "REFERENCE_KEY_MARKERS",
     "SECRET_KEY_MARKERS",
     "SecretMaterialRejected",
+    "is_opaque_token",
+    "is_reference_key",
     "is_secret_key",
     "looks_secret",
     "redact_text",
+    "sanitize_evidence_ref",
+    "sanitize_evidence_refs",
+    "sanitize_observed_at",
+    "sanitize_text_field",
     "sanitize_value",
     "section_cap",
 ]

@@ -17,3 +17,12 @@ class GraphTenantViolation(GraphMutationError):
 
 class GraphClaimLostError(GraphMutationError):
     """A write presented a stale or expired claim token (A-11/A-12)."""
+
+
+class GraphTodoConflict(GraphMutationError):
+    """An idempotent todo replay carried different content for the same key.
+
+    Raised instead of overwriting: a conclusion's todo identity must resolve to
+    one logical todo, and a replay that disagrees with the stored row is a
+    defect to surface, not a state to silently replace.
+    """

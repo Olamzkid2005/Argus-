@@ -1094,7 +1094,7 @@ class PostgresControlPlaneStore:
             engagement_id, str(fact["id"]), list(anchors or []), warnings
         )
         todo_updates = self._persist_conclusion_todos(
-            engagement_id, list(todos or []), warnings
+            engagement_id, list(todos or []), warnings, task_id=task_id
         )
         edge_count = self._link_prerequisite_facts(
             engagement_id, task, str(fact["id"]), warnings
@@ -1242,10 +1242,21 @@ class PostgresControlPlaneStore:
         engagement_id: str,
         todos: list,
         warnings: list[str],
+        *,
+        task_id: str,
     ) -> list[dict[str, Any]]:
-        """Apply the conclusion's planner-todo state changes."""
+        """Apply the conclusion's planner-todo state changes, idempotently.
+
+        A created todo carries a stable identity derived from the control-plane
+        task and the todo's position in the conclusion, so a retry after a crash
+        between the todo insert and ``finish_task`` resolves to the same logical
+        todo instead of inserting a second one. A replay whose content disagrees
+        with the stored row is refused (``GraphTodoConflict``) rather than
+        silently overwriting it.
+        """
         if not todos:
             return []
+        from database.graph_errors import GraphTodoConflict
         from database.graph_repository import TodoStatus
 
         applied: list[dict[str, Any]] = []
@@ -1268,12 +1279,17 @@ class PostgresControlPlaneStore:
                             getattr(todo, "todo_type", "plan") or "plan"
                         ),
                         payload=dict(payload) if payload else {},
+                        dedupe_key=f"conclusion:{task_id}:{index}",
                     )
                     applied.append({"action": "create", "todo": created})
                 else:
                     raise GraphMutationError(
                         f"unknown todo action {action!r}"
                     )
+            except GraphTodoConflict:
+                # A retry that disagrees with the stored todo is an integrity
+                # fault: surface it instead of hiding it in the warnings.
+                raise
             except Exception as exc:
                 warnings.append(f"todo[{index}] not applied: {exc}")
                 logger.warning("conclusion todo %d not applied: %s", index, exc)

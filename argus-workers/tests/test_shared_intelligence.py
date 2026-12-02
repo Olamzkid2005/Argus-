@@ -16,6 +16,7 @@ from agent.continuity_memory import EngagementMemory
 from agent.delegation.intelligence_context import (
     ALLOWED_FIELDS,
     EXECUTION_OUTCOMES,
+    REDACTED,
     EvidenceStatus,
     ExecutionOutcome,
     IntelligenceContextError,
@@ -452,3 +453,192 @@ def test_execution_outcome_vocabulary_matches_the_contract():
         "cancelled",
         "partial",
     } == EXECUTION_OUTCOMES
+
+
+# --- 8. Opaque references, evidence formats and field hygiene ---------------
+
+_OPAQUE_AUTH = "Zk3vQ9pL2mN8xR4tB7cW1yH6jF5dS0aG"
+_OPAQUE_REF = "aB9cD8eF7gH6iJ5kL4mN3oP2qR1sT0uV"
+
+
+def test_opaque_authentication_reference_is_redacted_not_stored():
+    from agent.delegation.intelligence_context import sanitize_value
+
+    clean, report = sanitize_value(
+        KnowledgeKind.AUTH_POSTURE,
+        {"mechanism": "jwt", "reference_id": _OPAQUE_AUTH},
+        strict=False,
+    )
+    assert clean["reference_id"] == REDACTED
+    assert _OPAQUE_AUTH not in str(clean)
+    assert report["redactions"] == ["reference_id"]
+    with pytest.raises(SecretMaterialRejected):
+        sanitize_value(
+            KnowledgeKind.AUTH_POSTURE,
+            {"reference_id": _OPAQUE_AUTH},
+            strict=True,
+        )
+
+
+def test_opaque_identity_reference_never_reaches_the_packet():
+    item = IntelligenceItem(
+        kind=KnowledgeKind.IDENTITY_REF,
+        evidence_status=EvidenceStatus.OBSERVED,
+        source_id="graph_assets:identities:app:ref",
+        label="identity@app",
+        value={"role": "user", "reference_id": _OPAQUE_REF},
+    )
+    assert item.value["reference_id"] == REDACTED
+    packet = IntelligencePacket.build(
+        engagement_id="e1", intent_node_id="i1", items=[item]
+    )
+    assert _OPAQUE_REF not in packet.render()
+    assert _OPAQUE_REF not in str(packet.as_dict())
+
+
+def test_evidence_references_must_match_a_supported_format():
+    from agent.delegation.intelligence_context import (
+        sanitize_evidence_ref,
+        sanitize_evidence_refs,
+    )
+
+    assert sanitize_evidence_ref("artifact:/tmp/evidence-1.json") == (
+        "artifact:/tmp/evidence-1.json"
+    )
+    assert sanitize_evidence_ref("evidence:request-1") == "evidence:request-1"
+    assert sanitize_evidence_ref("tool:eslint:task-1") == "tool:eslint:task-1"
+    assert sanitize_evidence_ref("delegation_subtask:abc-1") == (
+        "delegation_subtask:abc-1"
+    )
+    for invalid in (
+        "https://app.example.com/x?access_token=abc",
+        "free form evidence note",
+        "artifact:",
+        "evil:scheme:body",
+        "artifact:/tmp/x?token=abc",
+    ):
+        assert sanitize_evidence_ref(invalid) is None, invalid
+    assert sanitize_evidence_refs(
+        ["artifact:/tmp/keep.json", "https://x/?token=abc"]
+    ) == ("artifact:/tmp/keep.json",)
+
+
+def test_specialist_evidence_references_are_filtered_not_deleted():
+    normalised, rejected = normalize_submission(
+        {
+            "findings": [
+                {
+                    "title": "IDOR",
+                    "severity": "high",
+                    "endpoint": "/api/users/1",
+                    "evidence": {
+                        "payload": "id=2",
+                        "evidence_refs": [
+                            "artifact:/tmp/capture-1.json",
+                            "https://app.example.com/x?access_token=abc",
+                            "evidence:request-1",
+                        ],
+                        "nested": {
+                            "refs": [
+                                "artifact:/tmp/nested.json",
+                                "Bearer abc.def.ghi",
+                            ]
+                        },
+                    },
+                }
+            ]
+        }
+    )
+    assert rejected == []
+    evidence = normalised["findings"][0]["evidence"]
+    assert evidence["evidence_refs"] == [
+        "artifact:/tmp/capture-1.json",
+        "evidence:request-1",
+    ]
+    assert all("Bearer" not in str(ref) for ref in evidence["nested"]["refs"])
+    assert "artifact:/tmp/nested.json" in evidence["nested"]["refs"]
+
+
+def test_direction_references_from_subtask_results_are_filtered():
+    normalised, _rejected = normalize_submission(
+        {
+            "directions": [
+                {
+                    "objective": "probe /orders",
+                    "outcome": "completed_no_results",
+                    "evidence_refs": [
+                        "delegation_subtask:11111111-1111-1111-1111-111111111111",
+                        "https://app.example.com/orders?session_id=abc123",
+                        "sk-live-0123456789abcdefghij",
+                    ],
+                }
+            ]
+        }
+    )
+    refs = normalised["directions"][0]["evidence_refs"]
+    assert refs == [
+        "delegation_subtask:11111111-1111-1111-1111-111111111111"
+    ]
+
+
+def test_credential_bearing_url_query_parameters_are_refused():
+    normalised, rejected = normalize_submission(
+        {
+            "observations": [
+                {
+                    "asset_type": "endpoint",
+                    "value": "https://app.example.com/x?access_token=abc123",
+                    "source": "specialist:idor",
+                },
+                {
+                    "asset_type": "endpoint",
+                    "value": "https://app.example.com/y?api_key=xyz789",
+                    "source": "specialist:idor",
+                },
+            ]
+        }
+    )
+    assert normalised["observations"] == []
+    assert len(rejected) == 2
+
+
+def test_secrets_never_appear_in_label_source_id_or_provenance():
+    item = IntelligenceItem(
+        kind=KnowledgeKind.TRACE,
+        evidence_status=EvidenceStatus.UNTRUSTED,
+        source_id=_OPAQUE_REF,
+        label="Authorization: Bearer abc.def.ghi",
+        value={"summary": "session_id=deadbeef"},
+        provenance=_OPAQUE_AUTH,
+        evidence_refs=("https://x/?token=abc", "artifact:/tmp/ok.json"),
+    )
+    assert item.source_id == REDACTED
+    assert item.label == REDACTED
+    assert item.provenance == REDACTED
+    assert item.evidence_refs == ("artifact:/tmp/ok.json",)
+    packet = IntelligencePacket.build(
+        engagement_id="e1", intent_node_id="i1", items=[item]
+    )
+    serialized = str(packet.as_dict())
+    rendered = packet.render()
+    for secret in (_OPAQUE_REF, _OPAQUE_AUTH, "abc.def.ghi", "deadbeef"):
+        assert secret not in serialized
+        assert secret not in rendered
+
+
+def test_ordinary_identifiers_and_paths_survive_sanitisation():
+    """Redaction must not destroy the data specialists actually need."""
+    item = IntelligenceItem(
+        kind=KnowledgeKind.OBSERVATION,
+        evidence_status=EvidenceStatus.OBSERVED,
+        source_id="graph_asset_observations:endpoint:specialist:idor",
+        label="/private/var/folders/18/77k50l4d5d96qqly44kyw41w0000gn/app.js",
+        value={
+            "observed_value": "https://api.example.com/api/v2/users/1",
+            "source": "specialist:idor",
+        },
+        observed_at="2026-12-02T10:00:00+00:00",
+    )
+    assert item.label.startswith("/private/var/folders/18")
+    assert item.value["observed_value"] == "https://api.example.com/api/v2/users/1"
+    assert item.observed_at == "2026-12-02T10:00:00+00:00"

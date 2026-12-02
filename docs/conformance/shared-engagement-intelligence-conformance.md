@@ -101,6 +101,25 @@ Rules enforced in code and in tests:
 - DTO immutability is recursive: frozen dataclass + `MappingProxyType`/tuples, and
   `IntelligenceItem` re-applies the kind allowlist in `__post_init__` so a direct
   constructor call cannot bypass it.
+- Every field that can reach specialist output is sanitised: `value` (allowlist +
+  secret filter), `label`, `source_id`, `provenance`, `evidence_refs` and
+  `observed_at`. A detected opaque reference in a reference field is replaced with
+  `[REDACTED]` (or refused, under the strict submission contract) and never reaches
+  `_scalar`, the serialized packet or the rendered prompt. Redaction happens before
+  truncation, so truncation cannot leave a secret fragment.
+- Evidence references are typed identifiers, not free text: only
+  `scheme:body` with a scheme from `EVIDENCE_REF_SCHEMES` (`artifact`, `evidence`,
+  `tool`, `specialist`, `subtask`, `delegation_subtask`, `submission`,
+  `verification`, `findings`, `hypotheses`, `directions`, `graph_assets`,
+  `graph_asset_observations`, `graph_nodes`, `graph_traces`) and a bounded
+  identifier body are kept. URLs (including credential-bearing query strings),
+  free-form notes and secret-looking values are dropped; valid
+  `artifact:<path>` references survive, so provenance stays useful.
+- Finding evidence is sanitised at every nesting depth: proof-shaped keys are
+  dropped, reference-like keys are validated as evidence references, and every
+  other string is redacted for bearer values, cookies, private keys, URL query
+  credentials (`?token=`, `?access_token=`, `?session_id=`, …), API keys and
+  session identifiers.
 - The packet carries no tenant id and no scope authority; the reader keeps the
   authority internally.
 
@@ -136,6 +155,14 @@ Conclusion lifecycle (`conclude_explore`), all boundaries re-entrant:
 4. the control-plane task is marked `succeeded` **only** after the receipt is
    committed. A live competing lease raises `ConclusionDeferred` and leaves the task
    running; withdrawal of success is impossible because `finish_task` is last.
+
+Conclusion-created planner todos are idempotent too: each carries
+`dedupe_key = "conclusion:<control-plane task id>:<index>"` in a partial unique
+index (`WHERE dedupe_key IS NOT NULL`). A crash after the todo insert but before
+`finish_task` therefore resolves to the same logical todo on retry, and a replay
+whose content disagrees raises `GraphTodoConflict` instead of overwriting the
+stored row. Ordinary planner todo creation passes no key and is unchanged
+(duplicates and NULL keys remain legal).
 
 ---
 
@@ -237,6 +264,17 @@ Additional review-driven coverage:
 | `CANCELLED` distinct from `TIMED_OUT`; `SKIPPED`/`CREATED`/`RUNNING` never attempts; `WAITING` only BLOCKED with an explicit blocker; task timeout adds no direction | `test_subtask_status_to_execution_outcome` (parametrised), `test_p4_11_non_attempts_are_never_directions`, `test_task_level_timeout_is_not_a_subtask_outcome` |
 | `CONFIRMED` without verifier provenance is not `VERIFIED` | `test_p4_04_shared_findings_keep_verification_status_and_provenance` |
 | Recursive immutability | `test_item_and_packet_are_recursively_immutable`, `test_packet_round_trip_through_json_stays_immutable` |
+| Opaque high-entropy authentication reference | `test_opaque_authentication_reference_is_redacted_not_stored` |
+| Opaque high-entropy identity reference | `test_opaque_identity_reference_never_reaches_the_packet` |
+| Secret-bearing specialist evidence references (kept useful, filtered) | `test_specialist_evidence_references_are_filtered_not_deleted` |
+| Secret-bearing direction references from persisted subtask results | `test_direction_references_from_subtask_results_are_filtered`, `test_persistence_path_never_stores_secret_material` |
+| Credential-bearing URL query parameters | `test_credential_bearing_url_query_parameters_are_refused` |
+| Secrets in label / source_id / provenance | `test_secrets_never_appear_in_label_source_id_or_provenance` |
+| Serialized packet and rendered prompt are secret-free | `test_secrets_never_appear_in_label_source_id_or_provenance`, `test_persistence_path_never_stores_secret_material`, `test_packet_redacts_legacy_secret_rows_on_read` |
+| Valid artifact references remain usable | `test_evidence_references_must_match_a_supported_format`, `test_persistence_path_never_stores_secret_material` |
+| Conclusion todo idempotency across a crash | `test_conclusion_todo_creation_is_idempotent_across_a_crash` |
+| Conflicting todo replay refused, original retained | `test_conflicting_conclusion_todo_replay_is_refused` |
+| Ordinary planner todo creation unchanged | `test_ordinary_planner_todo_creation_is_unchanged` |
 
 ---
 
@@ -248,13 +286,13 @@ Run on 2 December 2026, Python 3.11, ephemeral PostgreSQL (pgserver) in a dedica
 
 | Command | Result |
 |---|---|
-| `pytest tests/test_shared_intelligence.py tests/test_shared_intelligence_pg.py -q` | **52 passed, 0 skipped** (24 of them against real PostgreSQL) |
-| `pytest tests/ -q -p no:randomly --timeout=240` with `DATABASE_URL` set | **7384 passed, 69 skipped, 14 xfailed, 6 failed** (all 6 pre-existing — §10.4) |
+| `pytest tests/test_shared_intelligence.py tests/test_shared_intelligence_pg.py -q` | **65 passed, 0 skipped** (29 of them against real PostgreSQL) |
+| `pytest tests/ -q -p no:randomly --timeout=240` with `DATABASE_URL`/`TEST_DATABASE_URL` set | **7406 passed, 44 skipped, 14 xfailed, 22 failed** — every failure reproduced on the untouched baseline (§10.4) |
 | `ruff check .` | All checks passed |
 | `python scripts/check_graph_import_boundary.py` | C-18 boundary OK |
 | `git diff --check` | clean |
 | `cd Argus-Tui/packages/opencode && bun typecheck` | exit 0 (`tsgo --noEmit`) |
-| `bun test test/argus/ --timeout 30000` | 1885 passed, 2 skipped, 5 failed — no TypeScript file is touched by this pass (§10.5) |
+| `bun test test/argus/ --timeout 30000` (full surface) | 1885 passed, 2 skipped, 5 failed — no TypeScript file is touched by this pass (§10.5); the isolated tool suites pass (`bun test test/argus/unit/tool`: 39 passed, 0 failed) |
 
 The database-backed suites in this repository gate on a reachable server, exactly
 like the pre-existing graph/continuity suites: with `DATABASE_URL` set they run (no
@@ -270,20 +308,24 @@ add a new database job in this pass, per the delivery instruction.
 3. **Legacy engagements without an owning tenant** cannot retrieve or create shared
    canonical assets. They still conclude work and persist engagement-scoped findings,
    and the job payload says `intelligence_unavailable` instead of looking empty.
-4. **Six full-suite failures are pre-existing in this checkout.** Verified by running
-   them in a worktree at the untouched baseline `bed473b6`:
-   `tests/test_api_spec_scan.py::test_absent_graphql_endpoint_is_not_applicable`,
-   `tests/test_benchmark_false_negatives.py` (2),
-   `tests/test_stage4_real_boundary.py` (3, all requiring the local `eslint` binary to
-   be reachable through `ToolRunner`'s locked environment). None was weakened.
+4. **Every full-suite failure is pre-existing in this checkout.** Each set was
+   reproduced in a worktree at the untouched baseline `bed473b6`:
+   - `tests/test_stage4_real_boundary.py` (3) — all require the local `eslint` binary
+     to be reachable through `ToolRunner`'s locked environment;
+   - `tests/test_api_spec_scan.py::test_absent_graphql_endpoint_is_not_applicable` (1);
+   - `tests/test_benchmark_false_negatives.py` (2);
+   - `tests/test_hypothesis_repository.py` (16) — these only run when
+     `TEST_DATABASE_URL` is exported (CI leaves them skipped); the same 16 fail on the
+     baseline commit, so they are an existing defect in that suite, not a P4 one.
+   No test was weakened, skipped or quarantined to obtain a green result.
 5. **TypeScript**: this pass changes no `.ts` file. The 5 failing Argus tests in this
    checkout are the engagement-store legacy-schema test, two 186-second terminal-UI
    timeouts and two environment/order-sensitive tool-scope tests. They were not
    re-proven on the baseline worktree because that worktree has no `node_modules`
    installed, so this is stated as observed, not as verified-identical.
 6. Supplying `TEST_DATABASE_URL` additionally runs suites that CI normally skips
-   (`tests/test_hypothesis_repository.py`). They fail 16 tests, and the same 16 fail
-   on the baseline commit — an existing defect in those suites, unrelated to P4.
+   (`tests/test_hypothesis_repository.py`), which is why the run above reports 22
+   rather than 6 failures. See §10.4.
 7. `SwarmMemory` remains a supported in-flight mechanism; it is simply not persistent
    shared intelligence and is not presented as such.
 
@@ -291,8 +333,9 @@ add a new database job in this pass, per the delivery instruction.
 
 `047_shared_intelligence.sql`:
 
-- additive only (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`), no
-  `ALTER`, no backfill, no constraint replacement;
+- additive only (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`,
+  `ALTER TABLE planner_todos ADD COLUMN IF NOT EXISTS dedupe_key TEXT`), no
+  backfill, no constraint replacement, no change to existing rows;
 - re-runnable (the runner wraps the file in one transaction; every statement is
   idempotent);
 - no redundant indexes: `graph_traces(engagement_id, created_at DESC)` already
@@ -328,4 +371,6 @@ Rollback:
 | Trust separation incl. verifier provenance | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
 | Swarm specialist retrieval/write-back | **NOT YET VERIFIED** (not integrated) |
 | ReAct agent shared-intelligence wiring | **NOT YET VERIFIED** (deliberately unchanged) |
+| Secret-leakage closure (all packet fields, evidence refs, persistence) | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
+| Conclusion todo idempotency (stable identity, conflict refusal) | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
 | Live production engagement run | **NOT YET VERIFIED** (only dispatcher-level runs) |

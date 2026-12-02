@@ -97,3 +97,17 @@ COMMENT ON COLUMN engagement_intelligence_directions.absence_claim IS
 
 CREATE INDEX IF NOT EXISTS idx_intelligence_directions_engagement
     ON engagement_intelligence_directions(engagement_id, created_at DESC);
+
+-- Conclusion-created planner todos need a stable identity: a crash after the
+-- todo insert but before the task is finished must not create a second logical
+-- todo on retry. Ordinary planner todo creation passes NULL and is unchanged
+-- (it is not constrained by this index).
+ALTER TABLE planner_todos
+    ADD COLUMN IF NOT EXISTS dedupe_key TEXT;
+
+COMMENT ON COLUMN planner_todos.dedupe_key IS
+    'Stable idempotency identity for a dispatcher-generated todo (NULL for ordinary planner work).';
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_planner_todos_dedupe
+    ON planner_todos(engagement_id, dedupe_key)
+    WHERE dedupe_key IS NOT NULL;

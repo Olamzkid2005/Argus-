@@ -410,12 +410,14 @@ class DispatcherGraph:
         payload: dict[str, Any] | None = None,
         depends_on: str | None = None,
         owner: str | None = None,
+        dedupe_key: str | None = None,
     ) -> dict[str, Any]:
         """
         Create a persistent planner todo through the dispatcher-owned path.
 
         Todos are the durable representation of planner work, not ephemeral
-        in-process state.
+        in-process state. ``dedupe_key`` makes a dispatcher-generated todo
+        idempotent (conclusion replays resolve to one logical todo).
         """
         if not engagement_id:
             raise GraphMutationError("engagement_id is required")
@@ -428,6 +430,7 @@ class DispatcherGraph:
             payload=payload,
             depends_on=depends_on,
             owner=owner,
+            dedupe_key=dedupe_key,
         )
 
     @dispatcher_owned
