@@ -40,6 +40,15 @@ ARGUS_PLANNER_MODEL=argus-<name>/<model>
 It becomes an ordinary configured provider: the existing selection policy,
 `doctor` reporting, and ambient-env guard apply unchanged.
 
+## Shipped: Refuseless
+
+The registry ships the abliterated [Refuseless](https://refuseless.com) lineup
+as `refuseless-*` aliases pointing at `https://api.refuseless.com/v1` and
+reading `REFUSELESS_API_KEY`. The root `opencode.json` declares the same
+endpoint as the `refuseless` provider, so no snippet is needed for the TUI:
+select `refuseless/<model>` (for example
+`ARGUS_PLANNER_MODEL=refuseless/deepseek-v4.1-flash-abliterated`).
+
 ## Examples
 
 The `examples` section of the registry shows the two common shapes (inert —

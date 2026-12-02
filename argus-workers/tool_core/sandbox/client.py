@@ -202,6 +202,7 @@ class SandboxClient:
         blocked_keys = {
             "DATABASE_URL", "REDIS_URL",
             "OPENAI_API_KEY", "LLM_API_KEY", "LLM_API_KEYS",
+            "REFUSELESS_API_KEY",
             "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY",
             "AWS_ACCESS_KEY_ID", "AZURE_API_KEY", "GCP_API_KEY",
         }

@@ -110,6 +110,26 @@ markers = [
     "requires_redis: marks tests that require redis connection",
     "timeout: marks tests that verify timeout behavior",
     "docker: marks tests that require Docker daemon",
+    # Subsystem groups (see tests/grouping.py and docs/testing/TESTING.md).
+    # They are assigned automatically at collection time; run a group with
+    # `make test-<group>` or `pytest -m group_<group>`. The `group_` prefix keeps
+    # them separate from the semantic markers above (`integration`, `e2e`),
+    # which CI selects on and which keep their original meaning.
+    "group_orchestrator: orchestrator, workflow execution, phase management, scope handoff",
+    "group_agent: ReAct agent, initialization, execution, state and reasoning",
+    "group_swarm: swarm coordination, specialist agents, delegation, swarm wiring",
+    "group_workers: worker lifecycle, Celery tasks, dispatch, recovery and retries",
+    "group_tools: security tool wrappers, tool execution, registry, verification",
+    "group_mcp: MCP server, MCP bridge, RPC communication, tool protocol",
+    "group_database: repositories, persistence, migrations, transactions, PostgreSQL",
+    "group_intelligence: hypotheses, findings, attack graphs, evidence reasoning",
+    "group_recon: asset discovery, crawling, endpoint discovery, recon pipelines",
+    "group_scanning: scanner integrations, vulnerability detection, scan pipelines",
+    "group_security: authorization, scope validation, authentication, safety policies",
+    "group_reporting: report generation, export, compliance, snapshots",
+    "group_continuity: checkpoints, resume, engagement state, journal persistence",
+    "group_integration: cross-subsystem tests",
+    "group_e2e: full application workflows, real process-boundary tests",
 ]
 
 [tool.mypy]

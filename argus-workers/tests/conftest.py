@@ -329,3 +329,51 @@ def pg_dsn():
     with psycopg2.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cursor:
         cursor.execute(f"DROP SCHEMA IF EXISTS {CONTINUITY_EMPTY_SCHEMA} CASCADE")
         conn.commit()
+
+
+# --- Subsystem test groups ------------------------------------------------
+# Every test module is assigned one or more subsystem groups (see
+# tests/grouping.py), exposed as `group_<name>` markers applied here at
+# collection time, so `pytest -m group_orchestrator` selects exactly the
+# orchestrator tests. Without `-m`, the full suite runs exactly as before.
+#
+# The `group_` prefix matters: `integration` and `e2e` are pre-existing markers
+# with their own meaning and CI selects on them (`-m "... and not e2e"`), so a
+# subsystem marker must never reuse those names.
+
+from tests.grouping import (  # noqa: E402 - after fixtures
+    bare_group_names_in,
+    classify,
+    marker_for,
+)
+
+TESTS_ROOT = Path(__file__).resolve().parent
+
+
+def pytest_collection_modifyitems(config, items):
+    """Mark each collected test with its subsystem groups.
+
+    Classification is cached per module: one call per file, not per test item.
+    Selection itself is left to pytest's own ``-m`` handling, which reads the
+    markers added here.
+    """
+    bare = bare_group_names_in(str(getattr(config.option, "markexpr", "") or ""))
+    if bare:
+        raise pytest.UsageError(
+            "bare subsystem names select nothing in -m (pytest then runs the "
+            "whole suite); use the prefixed markers: "
+            + ", ".join(f"{name} -> -m {marker_for(name)}" for name in bare)
+        )
+
+    classified: dict[Path, tuple[str, ...]] = {}
+    for item in items:
+        path = Path(str(getattr(item, "path", item.fspath)))
+        groups = classified.get(path)
+        if groups is None:
+            try:
+                groups = classify(path, TESTS_ROOT)
+            except LookupError as exc:
+                raise pytest.UsageError(str(exc)) from exc
+            classified[path] = groups
+        for group in groups:
+            item.add_marker(getattr(pytest.mark, marker_for(group)))

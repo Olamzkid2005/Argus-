@@ -20,6 +20,16 @@ Comprehensive test suite for the Argus Pentest Platform Python workers.
 
 ## Running Tests
 
+> **Subsystem groups:** tests are grouped by subsystem (`orchestrator`, `agent`,
+> `swarm`, `workers`, `tools`, `mcp`, `database`, `intelligence`, `recon`,
+> `scanning`, `security`, `reporting`, `continuity`, `integration`, `e2e`).
+> Run one with `make test-orchestrator` (or `pytest tests/ -m group_orchestrator`).
+> The `group_` prefix is required: `integration` and `e2e` are pre-existing
+> markers that CI selects on, so a bare group name is rejected rather than
+> silently selecting the whole suite.
+> See [docs/testing/TESTING.md](../../docs/testing/TESTING.md) for the full
+> guide and [the inventory](../../docs/testing/test-inventory.md).
+
 ### Prerequisites
 
 Install test dependencies:

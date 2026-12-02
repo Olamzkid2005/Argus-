@@ -20,6 +20,7 @@ const {
   ALLOW_AMBIENT_ENV_VAR,
   AMBIENT_LLM_ENV_VARS,
   ambientEnvAllowed,
+  configuredProviderIDs,
   ignoredAmbientLlmEnvVars,
   isSelectableProviderID,
   selectPlannerModelRef,
@@ -76,6 +77,30 @@ describe("isSelectableProviderID", () => {
 
   test("opt-in allows everything", () => {
     expect(isSelectableProviderID("openai", configured, true)).toBe(true)
+  })
+})
+
+describe("configuredProviderIDs", () => {
+  test("counts an opencode.json provider with an api key", () => {
+    const ids = configuredProviderIDs(["deepseek"], {
+      refuseless: { options: { apiKey: "abl_test" } },
+      openai: { options: {} },
+    })
+    expect(ids.sort()).toEqual(["deepseek", "refuseless"])
+  })
+
+  test("ignores blank keys and providers without options", () => {
+    expect(
+      configuredProviderIDs([], {
+        refuseless: { options: { apiKey: "   " } },
+        openai: {},
+      }),
+    ).toEqual([])
+  })
+
+  test("an ambient-env provider is still not admitted", () => {
+    // Ambient keys populate provider.key, not options.apiKey.
+    expect(configuredProviderIDs([], { openai: { options: {} } })).toEqual([])
   })
 })
 

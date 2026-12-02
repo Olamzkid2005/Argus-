@@ -72,6 +72,28 @@ export function isSelectableProviderID(
 }
 
 /**
+ * The set of provider IDs that count as configured for planner selection.
+ *
+ * `auth.json` is the primary source. A provider declared in `opencode.json`
+ * with a non-empty `options.apiKey` is configured too: the config loader has
+ * already substituted `{env:VAR}`, so this covers a key supplied by the repo's
+ * `.env`. Ambient provider variables do not land in `options.apiKey` (they
+ * populate `provider.key`), so this cannot re-admit the credential-leak path
+ * this policy exists to block.
+ */
+export function configuredProviderIDs(
+  authConfigured: Iterable<string>,
+  available: Record<string, { options?: { apiKey?: unknown } }>,
+): string[] {
+  const ids = new Set(authConfigured)
+  for (const [id, provider] of Object.entries(available)) {
+    const apiKey = provider.options?.apiKey
+    if (typeof apiKey === "string" && apiKey.trim() !== "") ids.add(id)
+  }
+  return [...ids]
+}
+
+/**
  * Pure selection policy.
  *
  * Precedence:

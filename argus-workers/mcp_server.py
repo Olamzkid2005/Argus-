@@ -1529,6 +1529,7 @@ class MCPServer:
                 "REDIS_URL",
                 "OPENAI_API_KEY",
                 "LLM_API_KEY",
+                "REFUSELESS_API_KEY",
                 "ANTHROPIC_API_KEY",
                 "GEMINI_API_KEY",
                 "AZURE_OPENAI_API_KEY",

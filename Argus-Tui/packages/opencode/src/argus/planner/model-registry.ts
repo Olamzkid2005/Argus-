@@ -39,6 +39,7 @@ import { acquireServer, selectPlannerTransport } from "./opencode-server"
 import {
   PLANNER_MODEL_ENV_VAR,
   ambientEnvAllowed,
+  configuredProviderIDs,
   ignoredAmbientLlmEnvVars,
   isSelectableProviderID,
   selectPlannerModelRef,
@@ -267,9 +268,11 @@ async function withRegistry<T>(fn: (snapshot: RegistrySnapshot) => Effect.Effect
     return await runtime.runPromise(
       Effect.gen(function* () {
         const auth = yield* Auth.Service
-        const configured = Object.keys(yield* auth.all())
         const provider = yield* Provider.Service
         const available = yield* provider.list()
+        // auth.json providers plus opencode.json providers holding a real
+        // apiKey (e.g. a repo-level `.env`-backed custom endpoint).
+        const configured = configuredProviderIDs(Object.keys(yield* auth.all()), available)
         const def = yield* provider.defaultModel()
         return yield* fn({
           configured,

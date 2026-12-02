@@ -6,6 +6,42 @@
       "model": "qwen3-8b-nothink",
       "api_key_env": null,
       "description": "Local abliterated Qwen3-8B v2 planner/worker (Ollama, no key)"
+    },
+    "refuseless-glm-5.3": {
+      "base_url": "https://api.refuseless.com/v1",
+      "model": "glm-5.3-abliterated",
+      "api_key_env": "REFUSELESS_API_KEY",
+      "description": "Refuseless GLM 5.3 Abliterated - frontier cyber/coding model, 1M context (text only)"
+    },
+    "refuseless-glm-5.3-flash": {
+      "base_url": "https://api.refuseless.com/v1",
+      "model": "glm-5.3-flash-abliterated",
+      "api_key_env": "REFUSELESS_API_KEY",
+      "description": "Refuseless GLM 5.3 Flash Abliterated - lower-cost cyber intelligence, vision, 1M context"
+    },
+    "refuseless-deepseek-v4.1-flash": {
+      "base_url": "https://api.refuseless.com/v1",
+      "model": "deepseek-v4.1-flash-abliterated",
+      "api_key_env": "REFUSELESS_API_KEY",
+      "description": "Refuseless DeepSeek V4.1 Flash Abliterated - coding/terminal agent model, 1M context"
+    },
+    "refuseless-deepseek-v4.1-flash-fast": {
+      "base_url": "https://api.refuseless.com/v1",
+      "model": "deepseek-v4.1-flash-abliterated-fast",
+      "api_key_env": "REFUSELESS_API_KEY",
+      "description": "Refuseless DeepSeek V4.1 Flash Abliterated Fast - 250 tok/s variant, 1M context"
+    },
+    "refuseless-kimi-k3.1-pro": {
+      "base_url": "https://api.refuseless.com/v1",
+      "model": "kimi-k3.1-pro-abliterated",
+      "api_key_env": "REFUSELESS_API_KEY",
+      "description": "Refuseless Kimi K3.1 Pro Abliterated - strong reasoning, vision, 1M context"
+    },
+    "refuseless-kimi-k3.1-pro-free": {
+      "base_url": "https://api.refuseless.com/v1",
+      "model": "kimi-k3.1-pro-abliterated-free",
+      "api_key_env": "REFUSELESS_API_KEY",
+      "description": "Refuseless Kimi K3.1 Pro Abliterated Free - free tier, 512K context"
     }
   },
   "examples": {

@@ -158,6 +158,23 @@ class TestLLMClientRateLimit:
             mock_sleep.assert_not_called()
 
 
+class TestMaxTokensFloor:
+    def test_env_value_raises_small_requests(self):
+        with patch.dict(os.environ, {"LLM_MAX_TOKENS": "5000"}):
+            client = LLMClient(api_key="sk-test-12345")
+            assert client._effective_max_tokens(500) == 5000
+
+    def test_larger_request_is_kept(self):
+        with patch.dict(os.environ, {"LLM_MAX_TOKENS": "5000"}):
+            client = LLMClient(api_key="sk-test-12345")
+            assert client._effective_max_tokens(8000) == 8000
+
+    def test_absent_or_invalid_env_is_ignored(self):
+        with patch.dict(os.environ, {"LLM_MAX_TOKENS": "not-a-number"}):
+            client = LLMClient(api_key="sk-test-12345")
+            assert client._effective_max_tokens(500) == 500
+
+
 class TestLoadLLMSetting:
     def test_no_redis_url_returns_default(self):
         with patch.dict(os.environ, {}, clear=True):
