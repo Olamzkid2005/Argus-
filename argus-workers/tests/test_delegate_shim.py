@@ -1,10 +1,12 @@
 """Delegation shims: missing binaries run through tools that are installed.
 
 Each tool whose upstream binary is unavailable is now a front end over an
-installed engine (gitleaks, semgrep, trivy, openssl, InternetDB, HackerTarget,
-GitHub). These tests pin the delegation mapping, the parsing and — just as
-important — that a clean run still returns an attributed negative instead of
-nothing at all.
+installed engine (gitleaks, semgrep, trivy, InternetDB, HackerTarget, GitHub).
+For testssl the protocol checker is Python's ``ssl`` module; the system
+``openssl`` executable is optional and only enriches certificate details, so
+its absence must not hide the tool or suppress protocol findings. These tests
+pin the delegation mapping, the parsing and — just as important — that a clean
+run still returns an attributed negative instead of nothing at all.
 """
 
 from __future__ import annotations
@@ -675,24 +677,35 @@ def test_brakeman_requires_subshell_coverage(monkeypatch, tmp_path):
 
 
 def test_testssl_returns_protocol_findings_without_openssl(monkeypatch):
-    """`openssl` is an optional certificate-detail enhancer, not a launch gate.
+    """`openssl` is optional certificate-detail enrichment, not a launch gate.
 
-    Protocol support comes from Python's ssl module. When the openssl binary is
-    absent the certificate helper returns {}, and the run must still publish the
-    accepted protocols plus an explicit certificate-detail limitation — never a
-    spawn error and never a silent empty result.
+    Protocol support comes from Python's ssl module. This exercises the real
+    ``_openssl_certificate()`` path with ``shutil.which`` reporting no openssl:
+    the helper returns {}, the run must still publish the accepted protocols and
+    a weak TLSv1.0 finding, and the only loss is certificate detail. A spawn
+    error or a silent empty result is a failure.
     """
-    monkeypatch.setattr(ds, "_tls_versions", lambda host, port: ["TLSv1.2", "TLSv1.3"])
-    monkeypatch.setattr(ds, "_openssl_certificate", lambda host, port: {})
-    # Prove the absent openssl never gets looked up on this path.
-    monkeypatch.setattr(ds, "shutil", type("NoPath", (), {"which": staticmethod(lambda name: None)}))
+    monkeypatch.setattr(ds, "_tls_versions", lambda host, port: ["TLSv1.0", "TLSv1.2"])
+    # The real helper calls this; returning None is the missing-executable case.
+    monkeypatch.setattr(ds.shutil, "which", lambda name: None)
 
     findings = ds.run_testssl("testssl", "127.0.0.1:443")
 
-    titles = [f["title"] for f in findings]
-    assert any("TLS handshake reporting unavailable" in title for title in titles), titles
-    limitation = next(f for f in findings if "TLS handshake reporting unavailable" in f["title"])
+    weak = next(
+        (f for f in findings if f["type"] == "WEAK_TLS" and "TLSv1.0" in f["title"]),
+        None,
+    )
+    assert weak is not None, [f["title"] for f in findings]
+    assert weak["severity"] == "medium"
+
+    limitation = next(
+        (f for f in findings if "TLS handshake reporting unavailable" in f["title"]),
+        None,
+    )
+    assert limitation is not None, [f["title"] for f in findings]
     assert limitation["type"] == "TLS_AUDIT"
+    # The limitation is about certificate detail only — it still names the
+    # protocols the Python ssl probe accepted.
+    assert "TLSv1.0" in limitation["description"]
     assert "TLSv1.2" in limitation["description"]
-    assert "TLSv1.3" in limitation["description"]
     assert all(f["tool"] == "testssl" for f in findings)

@@ -1128,7 +1128,7 @@ _register(ToolDefinition(
 # ── testssl (from testssl.yaml) ──
 _register(ToolDefinition(
     name="testssl",
-    description="TLS configuration audit with the system openssl/ssl stack (testssl.sh equivalent)",
+    description="TLS configuration audit with Python ssl for protocols and optional system openssl for certificate details (testssl.sh equivalent)",
     binary="python3",
     phases=["scan"],
     default_args=["argus-workers/tools/scripts/delegate_shim.py", "--tool", "testssl"],

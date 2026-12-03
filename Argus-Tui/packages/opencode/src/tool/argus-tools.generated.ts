@@ -1343,7 +1343,7 @@ export const TestsslTool = Tool.define(
   "testssl",
   Effect.gen(function* () {
     return {
-      description: "TLS configuration audit with the system openssl/ssl stack (testssl.sh equivalent)",
+      description: "TLS configuration audit with Python ssl for protocols and optional system openssl for certificate details (testssl.sh equivalent)",
       parameters: TestsslToolParameters,
       execute: (params: Schema.Schema.Type<typeof TestsslToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {

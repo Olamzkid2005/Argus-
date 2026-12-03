@@ -50,11 +50,13 @@ export interface RegistryToolSpec {
   /** Env vars the tool can use when present but does not require. */
   readonly optionalEnv: readonly string[]
   /**
-   * External binaries this launcher needs on PATH beyond its interpreter —
-   * the engine a shim delegates to (semgrep for the SAST delegates, trivy for
-   * pip-audit, openssl for testssl). Availability reports a missing dependency
-   * separately from a missing interpreter or launcher script, and never by
-   * executing the script.
+   * External binaries this launcher strictly needs on PATH beyond its
+   * interpreter — the engine a shim delegates to (semgrep for the SAST
+   * delegates, trivy for pip-audit). Optional helpers are not listed: testssl
+   * uses Python's ssl module for protocols and only enriches certificate
+   * details with openssl when it is installed. Availability reports a missing
+   * dependency separately from a missing interpreter or launcher script, and
+   * never by executing the script.
    */
   readonly dependencies: readonly string[]
   /** Registry phases (drives role eligibility, e.g. recon-only tools). */
