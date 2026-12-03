@@ -36,6 +36,7 @@ from tasks.graph_planner import (
     run_planner_loop,
     run_planner_turn,
 )
+from tools.verification.contracts import contract_by_id
 
 
 def _db_available() -> bool:
@@ -52,6 +53,8 @@ def _db_available() -> bool:
 
 
 DB_AVAILABLE = _db_available()
+
+SQLI_CONTRACT = contract_by_id("sql-injection-differential-response")
 
 pytestmark = pytest.mark.skipif(
     not DB_AVAILABLE, reason="DATABASE_URL not reachable in this environment"
@@ -925,6 +928,7 @@ class TestPersistedProofCanConcludeAGoal:
                 "evidence": {"payload": "' OR 1=1--"},
                 **finding,
             },
+            contract=SQLI_CONTRACT,
             **promote_kwargs,
         )
 
@@ -1004,6 +1008,7 @@ class TestVerifierConcludesGoals:
                 "evidence": {"payload": "' OR 1=1--"},
                 **finding,
             },
+            contract=SQLI_CONTRACT,
             **promote_kwargs,
         )
         service = FindingPersistenceService(

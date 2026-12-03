@@ -9,7 +9,10 @@ promoter again.
 
 import pytest
 
+from tools.verification.contracts import contract_by_id
 from tools.verification.finding_promoter import promote_finding
+
+SQLI_CONTRACT = contract_by_id("sql-injection-differential-response")
 
 
 def make_finding() -> dict:
@@ -64,6 +67,7 @@ class TestProofConfirms:
             confidence=0.5,
             reproduced=True,
             evidence_refs=["evidence/pkg-1/har.har"],
+            contract=SQLI_CONTRACT,
         )
 
         assert promoted["status"] == "CONFIRMED"
@@ -75,6 +79,7 @@ class TestProofConfirms:
             confidence=0.5,
             reproduced=True,
             control_refs=["control:same-request-without-payload"],
+            contract=SQLI_CONTRACT,
         )
 
         assert promoted["status"] == "CONFIRMED"

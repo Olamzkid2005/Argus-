@@ -2747,7 +2747,8 @@ class ExplorationGraphRepository(BaseRepository):
             finding_nodes: list[dict[str, Any]] = []
             for finding_id in finding_ids:
                 cursor.execute(
-                    "SELECT id, title, severity, status, evidence FROM findings "
+                    "SELECT id, title, severity, status, evidence, source_tool "
+                    "FROM findings "
                     "WHERE engagement_id = %s AND id = %s",
                     (engagement_id, finding_id),
                 )
@@ -2761,7 +2762,9 @@ class ExplorationGraphRepository(BaseRepository):
                         f"finding {finding_id} is not verified "
                         f"(status={finding['status']}); it cannot prove a goal"
                     )
-                provenance_error = verifier_provenance_error(finding["evidence"])
+                provenance_error = verifier_provenance_error(
+                    finding["evidence"], source_tool=finding.get("source_tool")
+                )
                 if provenance_error is not None:
                     raise GraphMutationError(
                         f"finding {finding_id} has no verifier proof "

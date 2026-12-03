@@ -26,6 +26,7 @@ import {
   type VerificationResult,
   type VerifierErrorDetail,
 } from "../shared/types"
+import type { VerificationContract } from "./contracts"
 import type { VerifierResult } from "./types"
 
 /** What real proof the finding holds, beyond the verifier's own claim. */
@@ -99,9 +100,11 @@ export function chainProofStatus(
 export function verificationResultFrom(input: {
   verifier: string
   result: VerifierResult
+  /** The versioned contract that actually ran (P6). */
+  contract?: VerificationContract
   verifiedAt?: Date
 }): VerificationResult {
-  const { verifier, result } = input
+  const { verifier, result, contract } = input
   const controls: ControlReference[] = result.controls ?? []
   const error: VerifierErrorDetail | undefined = result.error
 
@@ -113,7 +116,30 @@ export function verificationResultFrom(input: {
     verifier,
     verifiedAt: (input.verifiedAt ?? new Date()).toISOString(),
     controls,
+    ...(contract
+      ? {
+          contractId: contract.contractId,
+          contractVersion: contract.version,
+          verifierVersion: contract.verifierVersion,
+        }
+      : {}),
     ...(error ? { error } : {}),
     ...(result.cleanup ? { cleanup: result.cleanup } : {}),
   }
+}
+
+/**
+ * Whether a stored result carries the verifier provenance P6 requires.
+ *
+ * A scanner can write any evidence key it likes; it cannot produce this block
+ * because only the verification runner attaches it. A result with
+ * `proofStatus: "reproduced"` but no contract/verifier identity is a claim, not
+ * a verifier observation.
+ */
+export function verificationResultIsProven(v: VerificationResult | undefined): boolean {
+  if (!v) return false
+  if (v.proofStatus !== ProofStatus.REPRODUCED) return false
+  if (!v.contractId || !v.contractVersion || !v.verifierVersion) return false
+  if (!v.verifier) return false
+  return (v.controls?.length ?? 0) > 0
 }

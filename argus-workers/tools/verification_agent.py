@@ -1,13 +1,16 @@
 """
-Verification Agent — attempts to reproduce and verify security findings.
+Verification Agent — independently reproduces and verifies security findings.
 
-Receives findings from scanners, attempts reproduction, collects evidence,
-scores confidence, and promotes or rejects findings.
+Receives findings from scanners, resolves their versioned contract, attempts a
+real authorized reproduction, collects evidence, scores confidence, and promotes
+or refuses the finding. It is the *only* path that may write verifier proof:
+a scanner's own "verified" flag never reaches it as a verdict.
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 
 from tool_core.base import AbstractTool, ToolContext
 from tool_core.finding_builder import FindingBuilder
@@ -17,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 class VerificationAgent(AbstractTool):
-    """Verifies findings by attempting reproduction and collecting evidence."""
+    """Verifies findings by attempting an independent reproduction."""
 
     tool_name: str = "verification_agent"
 
@@ -34,12 +37,17 @@ class VerificationAgent(AbstractTool):
             return result
 
         builder = FindingBuilder(self.tool_name, engagement_id=ctx.engagement_id)
-        # Lazy imports for verification subpackage (L5)
+        # Lazy imports keep the tool registry import graph shallow.
         from .verification.confidence_scorer import score_confidence
+        from .verification.contracts import resolve_contract
         from .verification.evidence_collector import VerificationEvidenceCollector
         from .verification.finding_promoter import promote_finding
         from .verification.finding_status import canonical_finding_status
-        from .verification.proof_status import evidence_with_proof
+        from .verification.proof_status import (
+            ProofStatus,
+            evidence_with_proof,
+            proof_status_for,
+        )
         from .verification.reproduction_engine import ReproductionEngine
 
         engine = ReproductionEngine()
@@ -49,31 +57,53 @@ class VerificationAgent(AbstractTool):
         confirmed = 0
         rejected = 0
         pending = 0
+        blocked = 0
 
         for finding in input_findings:
-            reproduction = engine.reproduce(finding, ctx.target)
+            contract = resolve_contract(
+                finding.get("type") or finding.get("subtype"),
+                implementation="python",
+            )
+            reproduction = engine.reproduce(
+                finding,
+                ctx.target,
+                engagement_id=ctx.engagement_id,
+                contract=contract,
+            )
+            # The proof status is decided once, here, from the verifier's own
+            # outcome. The collector and persistence read the same value.
+            proof_status = proof_status_for(
+                reproduced=reproduction.get("reproduced"),
+                completed=reproduction.get("completed", True),
+                supported=reproduction.get("supported", True),
+                blocked=reproduction.get("blocked", False),
+            )
+            reproduction["proof_status"] = str(proof_status)
+            reproduction["verification_timestamp"] = datetime.now(UTC).isoformat()
+
             evidence = collector.collect(finding, reproduction)
             confidence = score_confidence(finding, reproduction, evidence)
-            # Promotion is decided on the proof itself (Stage 4.1): only a
-            # completed reproduction with captured, non-error evidence may
-            # confirm. Error artifacts and placeholder "requires a live HTTP
-            # client" runs are not evidence, so they stay PENDING/INCONCLUSIVE.
+            # Error and blocked logs are records of a failed attempt, not
+            # captured proof. Only real artifacts may back a confirmation.
             proof_artifacts = [
                 artifact["path"]
                 for artifact in evidence.get("artifacts", [])
-                if artifact.get("type") != "error_log" and artifact.get("path")
+                if artifact.get("type") not in ("error_log", "blocked_log")
+                and artifact.get("path")
             ]
             promoted = promote_finding(
                 finding,
                 confidence,
-                reproduction.get("reproduced", False),
-                # A placeholder strategy (no live replay yet) is *unsupported*,
-                # which is a different claim from a failed attempt — and it can
-                # never be promoted (Stage 4.1 item 3).
+                reproduction.get("reproduced"),
+                completed=reproduction.get("completed", True),
                 supported=reproduction.get("supported", True),
-                completed=not reproduction.get("error"),
+                blocked=reproduction.get("blocked", False),
                 evidence_refs=proof_artifacts,
+                control_refs=reproduction.get("control_refs") or (),
                 error=reproduction.get("error"),
+                blocked_reason=reproduction.get("blocked_reason", ""),
+                contract=contract,
+                verifier_version=reproduction.get("verifier_version", ""),
             )
 
             # Attribution comes from the finding itself when its producer knew
@@ -89,31 +119,31 @@ class VerificationAgent(AbstractTool):
                 if ctx_goal:
                     attribution["goal_node_id"] = ctx_goal
 
-            # Normalize promoted findings to standard FindingBuilder format (M3)
-            # The promoter's verdict is carried as the canonical ``status`` as
-            # well as ``verification_status`` (D1): persistence stores the
-            # status column, and downstream goal proof reads it back. Dropping
-            # it here is what made a CONFIRMED finding reload as PENDING.
             promoted_status = canonical_finding_status(promoted.get("status"))
             normalized = {
-                # Identity and attribution survive promotion: the caller merges
-                # the verdict back onto its own finding by id, and a report that
-                # cannot name the finding it verified is not evidence.
                 "id": promoted.get("id") or finding.get("id"),
                 "type": promoted.get("type", finding.get("type", "UNKNOWN")),
                 "severity": promoted.get("severity", finding.get("severity", "INFO")),
                 "endpoint": promoted.get(
                     "endpoint", finding.get("endpoint", ctx.target)
                 ),
-                # The proof vocabulary and captured artifacts travel with the
-                # finding so the stored row can prove a goal later on. If the
-                # producer attributed the finding to a goal, that attribution is
-                # kept too — it is what the save hook proves against.
                 "evidence": evidence_with_proof(
                     promoted,
                     base={
                         **(promoted.get("evidence") or evidence or {}),
                         **attribution,
+                        # Scope and authorization context travel with the proof,
+                        # so a later reader can tell what the verifier was
+                        # allowed to touch when it made this claim.
+                        "verification_target": ctx.target,
+                        "verification_engagement_id": ctx.engagement_id,
+                        "verification_scope_mode": getattr(
+                            ctx, "_scope_mode", ""
+                        )
+                        or "engagement",
+                        "verification_authorization": (
+                            "authorized" if not reproduction.get("blocked") else "blocked"
+                        ),
                     },
                 ),
                 "confidence": promoted.get("confidence", confidence),
@@ -121,12 +151,23 @@ class VerificationAgent(AbstractTool):
                 "status": promoted_status,
                 "verification_status": promoted_status,
                 "verification_reason": promoted.get("reason", ""),
-                # Carry the attribution at the top level as well, so any
-                # persistence path can read it without unwrapping evidence.
                 "goal_node_id": attribution.get("goal_node_id", ""),
                 "proves_goal_ids": attribution.get("proves_goal_ids", []),
             }
             verified_findings.append(normalized)
+
+            # P6-13: the result must survive the process. Persistence is
+            # best-effort here (the orchestrator also saves the finding row), so
+            # an unavailable database cannot turn a completed verification into
+            # a failed scan.
+            self._persist_result(
+                ctx=ctx,
+                finding=finding,
+                contract=contract,
+                reproduction=reproduction,
+                proof_status=proof_status,
+                evidence=evidence,
+            )
 
             status = promoted_status
             if status == "CONFIRMED":
@@ -135,6 +176,8 @@ class VerificationAgent(AbstractTool):
                 rejected += 1
             else:
                 pending += 1
+            if proof_status is ProofStatus.BLOCKED:
+                blocked += 1
 
         result.findings = verified_findings
         result.findings_count = len(verified_findings)
@@ -147,6 +190,7 @@ class VerificationAgent(AbstractTool):
                 "confirmed": confirmed,
                 "rejected": rejected,
                 "pending": pending,
+                "blocked": blocked,
             },
         )
         result.findings.extend(builder.findings)
@@ -154,3 +198,56 @@ class VerificationAgent(AbstractTool):
         result.status = ToolStatus.SUCCESS
         result.mark_finished()
         return result
+
+    def _persist_result(
+        self,
+        *,
+        ctx: ToolContext,
+        finding: dict,
+        contract,
+        reproduction: dict,
+        proof_status,
+        evidence: dict,
+    ) -> None:
+        """Persist one verification result, tolerating an unavailable database."""
+        repo = getattr(ctx, "_verification_repo", None)
+        if repo is None:
+            try:
+                from database.repositories.verification_repository import (
+                    VerificationRepository,
+                )
+
+                repo = VerificationRepository()
+            except Exception as exc:  # pragma: no cover - import/config failure
+                logger.debug("Verification persistence unavailable: %s", exc)
+                return
+        try:
+            repo.record(
+                engagement_id=ctx.engagement_id,
+                finding_id=str(finding.get("id") or ""),
+                target=ctx.target,
+                asset_id=str(finding.get("asset_id") or ""),
+                contract=contract,
+                proof_status=str(proof_status),
+                reproduced=reproduction.get("reproduced"),
+                evidence_refs=reproduction.get("evidence_refs") or (),
+                control_refs=reproduction.get("control_refs") or (),
+                evidence=evidence,
+                error=reproduction.get("error"),
+                blocked_reason=reproduction.get("blocked_reason", ""),
+                scope_context={
+                    "engagement_id": ctx.engagement_id,
+                    "authorized_scope": getattr(ctx, "authorized_scope", None),
+                    "mode": getattr(ctx, "_scope_mode", "engagement"),
+                },
+                authorization_context={
+                    "authorized": not reproduction.get("blocked"),
+                    "reason": reproduction.get("blocked_reason", ""),
+                },
+            )
+        except Exception as exc:  # never fail a verification over persistence
+            logger.warning(
+                "Verification result was not persisted for finding %s: %s",
+                finding.get("id", "unknown"),
+                exc,
+            )

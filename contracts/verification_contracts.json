@@ -1,0 +1,626 @@
+{
+  "schema_version": 1,
+  "description": "Versioned verification contracts. This file is the single source of truth for both the Python worker verification path and the TypeScript browser verification path. A category may only be reported REPRODUCED by an implementation named in its `implementations` list and only through the procedure, oracles and evidence requirements recorded here.",
+  "proof_statuses": [
+    "suspected",
+    "reproduced",
+    "not_reproduced",
+    "inconclusive",
+    "unsupported",
+    "blocked"
+  ],
+  "contracts": [
+    {
+      "contract_id": "sql-injection-differential-response",
+      "version": "1.0.0",
+      "category": "sql_injection",
+      "aliases": ["sql-injection", "sqli", "SQL_INJECTION", "SQLI"],
+      "verifier_id": "finding_verifier.sqli_differential",
+      "verifier_version": "1.0.0",
+      "implementations": ["python"],
+      "required_prerequisites": [
+        "the finding carries an endpoint in the engagement's authorized scope",
+        "the endpoint accepts a query or form parameter named by the finding",
+        "the engagement has a published scope or an explicit test allowlist"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": ["web_application", "api"],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "authorize the endpoint against the engagement scope",
+          "send the finding's injection payload as the named parameter",
+          "send a benign control value in the same parameter on a fresh request",
+          "compare the two responses for SQL error markers",
+          "capture both requests and the redacted responses"
+        ],
+        "max_requests": 6,
+        "max_redirects": 3
+      },
+      "positive_oracle": "SQL error markers appear in the injection response and are absent from the benign control response",
+      "negative_oracle": "the benign control response is compared against the injection response for the same markers, so a page that always contains the marker cannot confirm the finding",
+      "required_evidence": ["request", "response", "control_request", "control_response"],
+      "required_controls": ["same-request-benign-value"],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 45.0,
+        "max_requests": 6,
+        "max_redirects": 3
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "http_error_response": "inconclusive",
+        "no_marker_in_either_response": "not_reproduced",
+        "markers_in_both_responses": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding has no endpoint or no injectable parameter",
+        "the endpoint is not an HTTP(S) target",
+        "the implementation has no SQL injection oracle"
+      ]
+    },
+    {
+      "contract_id": "open-redirect-external-chain",
+      "version": "1.0.0",
+      "category": "open_redirect",
+      "aliases": ["open-redirect", "open_redirect", "OPEN_REDIRECT"],
+      "verifier_id": "finding_verifier.open_redirect_chain",
+      "verifier_version": "1.0.0",
+      "implementations": ["python"],
+      "required_prerequisites": [
+        "the finding carries an endpoint in the engagement's authorized scope",
+        "the endpoint is expected to redirect to a caller-controlled destination"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": ["web_application"],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "authorize the endpoint against the engagement scope",
+          "request the endpoint without following redirects",
+          "revalidate each Location hop against scope and egress policy before following it",
+          "record the redirect chain and the final destination",
+          "compare the chain with a same-origin control request"
+        ],
+        "max_requests": 5,
+        "max_redirects": 3
+      },
+      "positive_oracle": "the redirect chain leaves the target origin for an external host that the scope authorizes as a destination",
+      "negative_oracle": "a same-origin control request does not leave the origin, so a page that always redirects internally cannot confirm the finding",
+      "required_evidence": ["request", "response", "redirect_chain", "control_request"],
+      "required_controls": ["same-origin-control-request"],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 45.0,
+        "max_requests": 5,
+        "max_redirects": 3
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "no_redirect": "not_reproduced",
+        "same_origin_redirect": "not_reproduced",
+        "external_redirect": "reproduced",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding has no endpoint",
+        "the endpoint is not an HTTP(S) target",
+        "the implementation has no redirect-chain oracle"
+      ]
+    },
+    {
+      "contract_id": "reflected-xss-execution",
+      "version": "1.0.0",
+      "category": "xss_reflected",
+      "aliases": ["xss", "reflected-xss", "REFLECTED_XSS", "XSS"],
+      "verifier_id": "xss.StoredXSSVerifier",
+      "verifier_version": "1.0.0",
+      "implementations": ["typescript"],
+      "required_prerequisites": [
+        "the finding names an endpoint and an injectable parameter",
+        "two real distinct identities are available for the victim view",
+        "the engagement scope authorizes the discovered endpoint"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": ["web_application"],
+      "procedure": {
+        "method": "browser",
+        "steps": [
+          "authorize the discovered endpoint",
+          "install a per-run execution nonce in the injection context",
+          "inject the nonce-bearing payload at the discovered parameter",
+          "open a separate victim browser context with a fresh cookie jar and storage",
+          "confirm an execution report for this run's nonce from the victim page"
+        ],
+        "max_requests": 20,
+        "max_redirects": 5
+      },
+      "positive_oracle": "the victim browser reports execution of this run's nonce",
+      "negative_oracle": "the separate victim context with no injection must not report the nonce",
+      "required_evidence": ["execution_nonce", "injection_request", "victim_dom", "screenshot"],
+      "required_controls": ["separate-victim-context", "no-injection-control"],
+      "limits": {
+        "per_request_timeout_seconds": 30.0,
+        "total_timeout_seconds": 120.0,
+        "max_requests": 20,
+        "max_redirects": 5
+      },
+      "failure_semantics": {
+        "reflection_without_execution": "suspected",
+        "nonce_execution_report": "reproduced",
+        "no_reflection": "not_reproduced",
+        "timeout_or_browser_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding has no injectable parameter",
+        "no browser engine is available",
+        "fewer than two distinct identities exist"
+      ]
+    },
+    {
+      "contract_id": "stored-xss-execution",
+      "version": "1.0.0",
+      "category": "xss_stored",
+      "aliases": ["stored-xss", "STORED_XSS", "xss_stored"],
+      "verifier_id": "xss.StoredXSSVerifier",
+      "verifier_version": "1.0.0",
+      "implementations": ["typescript"],
+      "required_prerequisites": [
+        "the finding names an endpoint and an injectable parameter",
+        "two real distinct identities are available for the victim view",
+        "the engagement scope authorizes the discovered endpoint and the victim page"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": ["web_application"],
+      "procedure": {
+        "method": "browser",
+        "steps": [
+          "authorize the discovered injection endpoint and victim page",
+          "install a per-run execution nonce in the injection context",
+          "inject the nonce-bearing payload at the discovered parameter",
+          "open a separate victim browser context with fresh cookies and storage",
+          "confirm an execution report for this run's nonce from the victim page"
+        ],
+        "max_requests": 20,
+        "max_redirects": 5
+      },
+      "positive_oracle": "the victim browser reports execution of this run's nonce from the stored content",
+      "negative_oracle": "a victim context that did not load the stored content must not report the nonce",
+      "required_evidence": ["execution_nonce", "injection_request", "victim_dom", "screenshot"],
+      "required_controls": ["separate-victim-context", "no-injection-control"],
+      "limits": {
+        "per_request_timeout_seconds": 30.0,
+        "total_timeout_seconds": 120.0,
+        "max_requests": 20,
+        "max_redirects": 5
+      },
+      "failure_semantics": {
+        "reflection_without_execution": "suspected",
+        "nonce_execution_report": "reproduced",
+        "no_reflection": "not_reproduced",
+        "timeout_or_browser_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding has no injectable parameter",
+        "no browser engine is available",
+        "fewer than two distinct identities exist"
+      ]
+    },
+    {
+      "contract_id": "bola-object-access",
+      "version": "1.0.0",
+      "category": "bola",
+      "aliases": ["bola", "idor", "BOLA", "IDOR", "broken-object-level-authorization"],
+      "verifier_id": "bola.BOLAVerifier",
+      "verifier_version": "1.0.0",
+      "implementations": ["typescript"],
+      "required_prerequisites": [
+        "the finding names the discovered resource endpoint",
+        "two real distinct identities exist and one owns the resource",
+        "the engagement scope authorizes the endpoint"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": ["web_application", "api"],
+      "procedure": {
+        "method": "browser",
+        "steps": [
+          "authorize the discovered resource endpoint",
+          "fetch the resource as its owner",
+          "fetch the same resource from a separate context as a second identity",
+          "compare the two authenticated responses"
+        ],
+        "max_requests": 12,
+        "max_redirects": 3
+      },
+      "positive_oracle": "the second identity receives the owner's resource content it is not authorized to see",
+      "negative_oracle": "the owner's own response is compared with the second identity's response",
+      "required_evidence": ["owner_request", "owner_response", "accessor_request", "accessor_response"],
+      "required_controls": ["second-identity", "resource-owner"],
+      "limits": {
+        "per_request_timeout_seconds": 30.0,
+        "total_timeout_seconds": 90.0,
+        "max_requests": 12,
+        "max_redirects": 3
+      },
+      "failure_semantics": {
+        "access_denied": "not_reproduced",
+        "access_granted": "reproduced",
+        "timeout_or_browser_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding has no discovered resource endpoint",
+        "fewer than two distinct identities exist",
+        "no browser engine is available"
+      ]
+    },
+    {
+      "contract_id": "ssrf-declared-endpoint",
+      "version": "1.0.0",
+      "category": "ssrf",
+      "aliases": ["ssrf", "SSRF", "server-side-request-forgery"],
+      "verifier_id": "ssrf.SSRFVerifier",
+      "verifier_version": "1.0.0",
+      "implementations": ["typescript"],
+      "required_prerequisites": [
+        "the finding names the injectable endpoint",
+        "an authorized callback receiver is available for the out-of-band oracle",
+        "the engagement scope authorizes the endpoint"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "the callback receiver is not authorized"
+        ]
+      },
+      "target_types": ["web_application", "api"],
+      "procedure": {
+        "method": "browser",
+        "steps": [
+          "authorize the injectable endpoint and the callback destination",
+          "send the finding's URL parameter to the declared endpoint",
+          "revalidate every redirect the endpoint follows",
+          "observe the callback at the authorized receiver"
+        ],
+        "max_requests": 8,
+        "max_redirects": 3
+      },
+      "positive_oracle": "the authorized callback receiver observes the request the target made",
+      "negative_oracle": "a harmless control URL does not produce a callback",
+      "required_evidence": ["injection_request", "callback_observation"],
+      "required_controls": ["harmless-control-url"],
+      "limits": {
+        "per_request_timeout_seconds": 30.0,
+        "total_timeout_seconds": 90.0,
+        "max_requests": 8,
+        "max_redirects": 3
+      },
+      "failure_semantics": {
+        "callback_observed": "reproduced",
+        "no_callback": "not_reproduced",
+        "timeout_or_browser_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding has no injectable endpoint",
+        "no authorized callback receiver exists",
+        "no browser engine is available"
+      ]
+    },
+    {
+      "contract_id": "lfi-declared-parameter",
+      "version": "1.0.0",
+      "category": "lfi",
+      "aliases": ["lfi", "path-traversal", "path_traversal", "LFI", "PATH_TRAVERSAL"],
+      "verifier_id": "lfi.LFIVerifier",
+      "verifier_version": "1.0.0",
+      "implementations": ["typescript"],
+      "required_prerequisites": [
+        "the finding names the endpoint and the file parameter",
+        "the engagement scope authorizes the endpoint"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked"
+        ]
+      },
+      "target_types": ["web_application"],
+      "procedure": {
+        "method": "browser",
+        "steps": [
+          "authorize the endpoint",
+          "request the declared file parameter with a traversal payload",
+          "request the same parameter with a harmless value as the control",
+          "compare the two responses for a definitive file-content marker"
+        ],
+        "max_requests": 8,
+        "max_redirects": 3
+      },
+      "positive_oracle": "the traversal response contains a definitive marker from a file the application must not serve",
+      "negative_oracle": "the harmless control value does not return the same marker",
+      "required_evidence": ["injection_request", "injection_response", "control_request", "control_response"],
+      "required_controls": ["harmless-control-value"],
+      "limits": {
+        "per_request_timeout_seconds": 30.0,
+        "total_timeout_seconds": 90.0,
+        "max_requests": 8,
+        "max_redirects": 3
+      },
+      "failure_semantics": {
+        "marker_in_injection_only": "reproduced",
+        "no_marker": "not_reproduced",
+        "timeout_or_browser_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding has no file parameter",
+        "no browser engine is available"
+      ]
+    },
+    {
+      "contract_id": "jwt-tampering-protected-endpoint",
+      "version": "1.0.0",
+      "category": "jwt",
+      "aliases": ["jwt", "jwt-tampering", "JWT", "JWT_TAMPERING", "JWT_NONE_ALGORITHM"],
+      "verifier_id": "jwt.JWTVerifier",
+      "verifier_version": "1.0.0",
+      "implementations": ["typescript"],
+      "required_prerequisites": [
+        "the finding names the protected endpoint",
+        "a real signed token for a valid identity is available",
+        "the engagement scope authorizes the endpoint"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked"
+        ]
+      },
+      "target_types": ["web_application", "api"],
+      "procedure": {
+        "method": "browser",
+        "steps": [
+          "authorize the protected endpoint",
+          "request the endpoint with a valid token as the control",
+          "request the endpoint with the tampered token",
+          "compare authorization outcomes"
+        ],
+        "max_requests": 8,
+        "max_redirects": 3
+      },
+      "positive_oracle": "the tampered token is accepted where the valid control establishes the protected resource",
+      "negative_oracle": "the valid token's authorized response is the baseline comparison",
+      "required_evidence": ["control_request", "control_response", "tampered_request", "tampered_response"],
+      "required_controls": ["valid-token-baseline"],
+      "limits": {
+        "per_request_timeout_seconds": 30.0,
+        "total_timeout_seconds": 90.0,
+        "max_requests": 8,
+        "max_redirects": 3
+      },
+      "failure_semantics": {
+        "tampered_token_rejected": "not_reproduced",
+        "tampered_token_accepted": "reproduced",
+        "timeout_or_browser_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding has no protected endpoint",
+        "no valid token is available for the baseline",
+        "no browser engine is available"
+      ]
+    },
+    {
+      "contract_id": "secrets-exposure-response",
+      "version": "1.0.0",
+      "category": "secrets",
+      "aliases": ["secrets", "exposed-secrets", "EXPOSED_SECRETS", "EXPOSED_CREDENTIALS", "exposed_credentials"],
+      "verifier_id": "secrets.SecretsExposureVerifier",
+      "verifier_version": "1.0.0",
+      "implementations": ["typescript"],
+      "required_prerequisites": [
+        "the finding names the endpoint that exposed the secret",
+        "the engagement scope authorizes the endpoint"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked"
+        ]
+      },
+      "target_types": ["web_application", "api"],
+      "procedure": {
+        "method": "browser",
+        "steps": [
+          "authorize the endpoint",
+          "fetch the endpoint and record the response",
+          "match the exact secret shape the finding reported",
+          "capture a redacted artifact that proves the match without storing the secret"
+        ],
+        "max_requests": 5,
+        "max_redirects": 3
+      },
+      "positive_oracle": "the response contains the exact secret shape the finding reported",
+      "negative_oracle": "a same-endpoint response without the secret shape does not match",
+      "required_evidence": ["request", "redacted_response", "artifact_hash"],
+      "required_controls": ["redaction-check"],
+      "limits": {
+        "per_request_timeout_seconds": 30.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 5,
+        "max_redirects": 3
+      },
+      "failure_semantics": {
+        "secret_shape_present": "reproduced",
+        "secret_shape_absent": "not_reproduced",
+        "timeout_or_browser_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding has no endpoint",
+        "the reported secret shape cannot be matched without storing the secret",
+        "no browser engine is available"
+      ]
+    },
+    {
+      "contract_id": "privilege-escalation-role-boundary",
+      "version": "1.0.0",
+      "category": "privilege_escalation",
+      "aliases": ["priv-esc", "privilege_escalation", "privesc", "PRIVILEGE_ESCALATION"],
+      "verifier_id": "priv-esc.PrivilegeEscalationVerifier",
+      "verifier_version": "1.0.0",
+      "implementations": ["typescript"],
+      "required_prerequisites": [
+        "a real low-privilege identity is available",
+        "the finding names a privileged endpoint",
+        "the engagement scope authorizes the endpoint"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked"
+        ]
+      },
+      "target_types": ["web_application"],
+      "procedure": {
+        "method": "browser",
+        "steps": [
+          "authorize the privileged endpoint",
+          "request the endpoint from a low-privilege identity context",
+          "compare the response with the unauthenticated control",
+          "capture the privileged content only when it is returned"
+        ],
+        "max_requests": 8,
+        "max_redirects": 3
+      },
+      "positive_oracle": "the low-privilege identity receives privileged content an unauthenticated control cannot",
+      "negative_oracle": "the unauthenticated control response is the comparison",
+      "required_evidence": ["low_priv_request", "low_priv_response", "control_request", "control_response"],
+      "required_controls": ["unauthenticated-control"],
+      "limits": {
+        "per_request_timeout_seconds": 30.0,
+        "total_timeout_seconds": 90.0,
+        "max_requests": 8,
+        "max_redirects": 3
+      },
+      "failure_semantics": {
+        "privileged_content_returned": "reproduced",
+        "access_denied": "not_reproduced",
+        "timeout_or_browser_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "no low-privilege identity exists",
+        "the finding has no privileged endpoint",
+        "no browser engine is available"
+      ]
+    }
+  ]
+}

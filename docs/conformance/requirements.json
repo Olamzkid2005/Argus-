@@ -15,7 +15,8 @@
     ],
     "graph_exploration_ledger": "docs/conformance/graph-exploration-conformance.md",
     "delegation_ledger": "docs/conformance/task-delegation-conformance.md",
-    "a5_shadow_artifact": "docs/conformance/shadow-planner-comparison.json"
+    "a5_shadow_artifact": "docs/conformance/shadow-planner-comparison.json",
+    "evidence_verification_ledger": "docs/conformance/evidence-verification-contracts-conformance.md"
   },
   "stage0_decisions": {
     "first_deployment_mode_for_artrex_pass": "Python/PostgreSQL",

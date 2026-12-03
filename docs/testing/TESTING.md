@@ -197,6 +197,32 @@ fast path; run it explicitly:
 make test-tool-verification
 ```
 
+## Evidence-driven verification contracts (P6)
+
+The verification surface has its own focused set. Reproduction tests start real
+HTTP fixtures on loopback (never mocks of the engine), persistence tests need
+real PostgreSQL:
+
+```bash
+cd argus-workers
+pytest tests/test_verification_contracts_p6.py \
+       tests/test_verification_contract_parity.py \
+       tests/test_tool_finding_verifier.py \
+       tests/test_reproduction_engine.py \
+       tests/test_placeholder_verification.py \
+       tests/test_finding_promoter.py \
+       tests/test_verification_contract.py \
+       tests/test_proof_status.py -q
+
+# requires DATABASE_URL pointing at an explicit test database
+pytest tests/test_verification_persistence_p6_pg.py tests/test_verification_persistence.py -q
+```
+
+The TypeScript half lives in `Argus-Tui/packages/opencode/test/argus/unit/browser/contracts.test.ts`
+and is included in `bun test test/argus/`. See
+`docs/conformance/evidence-verification-contracts-conformance.md` for the
+status of each contract and the remaining limitations.
+
 ## Validation
 
 `tests/test_test_grouping.py` runs inside every group and enforces:

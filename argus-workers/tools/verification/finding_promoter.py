@@ -1,9 +1,28 @@
-"""Promote or reject findings based on verification evidence."""
+"""Promote or reject findings based on verification evidence (P6).
+
+A finding reaches ``CONFIRMED`` only through all six conditions P6 requires:
+
+1. an independent reproduction was observed (``reproduced is True``);
+2. the applicable *versioned contract* ran — passed as a
+   :class:`tools.verification.contracts.VerificationContract`, never as a bare
+   string a scanner could invent;
+3. the contract's verifier identity and version match the contract;
+4. at least one evidence reference or control comparison was captured;
+5. the promotion records the contract/verifier provenance on the finding, so the
+   persisted row can be audited later; and
+6. the proof is not blocked, inconclusive, unsupported or negative.
+
+Confidence may prioritise verification, but it can never establish proof. A
+caller that merely sets ``reproduced=True`` — a scanner's self-report — has not
+reproduced anything and stops at ``PENDING``.
+"""
 
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 
+from tools.verification.contracts import VerificationContract, check_contract_passed
 from tools.verification.proof_status import (
     ProofResult,
     ProofStatus,
@@ -11,6 +30,10 @@ from tools.verification.proof_status import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Implementations this promoter accepts. The Python promoter is used by the
+#: worker verification path; a TypeScript contract is not a Python pass.
+_PYTHON_IMPLEMENTATION = "python"
 
 
 def promote_finding(
@@ -20,30 +43,67 @@ def promote_finding(
     *,
     completed: bool = True,
     supported: bool = True,
+    blocked: bool = False,
+    inconclusive: bool = False,
     evidence_refs: list[str] | tuple[str, ...] = (),
     control_refs: list[str] | tuple[str, ...] = (),
     error: str | None = None,
+    blocked_reason: str = "",
+    contract: VerificationContract | None = None,
+    verifier_version: str = "",
 ) -> dict:
-    """Update a finding's status based on verification results.
+    """Update a finding's status based on a contract-backed verification.
 
     The finding always carries an explicit ``proof_status`` from the shared
-    vocabulary (Stage 4.1), with the evidence/control references and, when the
-    verification could not complete, the verifier's error. ``confidence`` no
-    longer decides the proof claim by itself: a high score without a
-    reproduction is only ``suspected``.
+    vocabulary, with the evidence/control references and, when the verification
+    could not complete, the verifier's error. ``confidence`` never decides the
+    proof claim by itself: a high score without a reproduction is only
+    ``suspected``.
 
-    Returns the updated finding dict.
+    Args:
+        finding: The finding dict being promoted.
+        confidence: Graded confidence, used only to prioritise or reject.
+        reproduced: ``True``/``False`` from the verifier, ``None`` when it
+            produced no reproduction signal.
+        completed: ``False`` when a step failed or timed out.
+        supported: ``False`` when no real verifier exists for the issue type.
+        blocked: ``True`` when authorization/scope/policy stopped the check.
+        inconclusive: ``True`` when the check completed but could not establish
+            either outcome; never treated as a negative.
+        evidence_refs: Captured artifact paths the verifier produced.
+        control_refs: Captured control comparisons.
+        error: The verifier's failure detail, preserved for audit.
+        blocked_reason: Why verification could not proceed.
+        contract: The versioned contract that actually ran. Required for
+            confirmation; a string id is not enough.
+        verifier_version: The verifier version that ran. Defaults to the
+            contract's declared version when omitted.
+
+    Returns:
+        The updated finding dict (a copy; the input is not mutated).
     """
     updated = dict(finding)
     updated["confidence"] = confidence
 
     proof = ProofResult(
         status=proof_status_for(
-            reproduced=reproduced, completed=completed, supported=supported
+            reproduced=reproduced,
+            completed=completed,
+            supported=supported,
+            blocked=blocked,
+            inconclusive=inconclusive,
         ),
         evidence_refs=tuple(evidence_refs),
         control_refs=tuple(control_refs),
         error=error,
+        contract_id=contract.contract_id if contract else "",
+        contract_version=contract.version if contract else "",
+        verifier_id=contract.verifier_id if contract else "",
+        verifier_version=(
+            verifier_version
+            or (contract.verifier_version if contract else "")
+        ),
+        blocked_reason=blocked_reason,
     )
     updated["proof_status"] = str(proof.status)
     updated["proof_evidence_refs"] = list(proof.evidence_refs)
@@ -52,14 +112,39 @@ def promote_finding(
         updated["proof_error"] = proof.error
     elif "proof_error" in updated:
         updated.pop("proof_error")
+    if proof.blocked_reason:
+        updated["proof_blocked_reason"] = proof.blocked_reason
+    elif "proof_blocked_reason" in updated:
+        updated.pop("proof_blocked_reason")
+    if contract is not None:
+        updated["verification_contract_id"] = proof.contract_id
+        updated["verification_contract_version"] = proof.contract_version
+        updated["verifier_id"] = proof.verifier_id
+        updated["verifier_version"] = proof.verifier_version
+        # P6: the timestamp is part of the audit block, so a persisted proof
+        # states when the verifier observed the reproduction.
+        updated["verification_timestamp"] = datetime.now(UTC).isoformat()
 
-    if proof.status is ProofStatus.REPRODUCED and (proof.evidence_refs or proof.control_refs):
-        # Confirmation needs a reproduction *and* something to audit: an
-        # evidence reference or a control comparison. A reproduction with no
-        # captured proof is a claim, not a confirmation.
+    contract_error = _confirmation_contract_error(
+        proof=proof, contract=contract, verifier_version=proof.verifier_version
+    )
+    has_auditable_proof = bool(proof.evidence_refs or proof.control_refs)
+
+    if (
+        proof.status is ProofStatus.REPRODUCED
+        and contract_error is None
+        and has_auditable_proof
+    ):
         updated["status"] = "CONFIRMED"
         updated["verification"] = "REPRODUCED"
-        logger.info("Finding %s CONFIRMED (reproduced)", finding.get("id", "unknown"))
+        logger.info(
+            "Finding %s CONFIRMED (contract=%s v%s, verifier=%s v%s)",
+            finding.get("id", "unknown"),
+            proof.contract_id,
+            proof.contract_version,
+            proof.verifier_id,
+            proof.verifier_version,
+        )
     elif confidence >= 0.4:
         # Confidence no longer confirms on its own: metadata and error-artifact
         # scores stop at PENDING, which is why a failed verification cannot be
@@ -67,10 +152,11 @@ def promote_finding(
         updated["status"] = "PENDING"
         updated["verification"] = "NEEDS_REVIEW"
         logger.info(
-            "Finding %s PENDING (confidence %.2f, proof %s)",
+            "Finding %s PENDING (confidence %.2f, proof %s, contract=%s)",
             finding.get("id", "unknown"),
             confidence,
             proof.status,
+            "yes" if contract is not None else "no",
         )
     else:
         updated["status"] = "REJECTED"
@@ -82,3 +168,25 @@ def promote_finding(
         )
 
     return updated
+
+
+def _confirmation_contract_error(
+    *,
+    proof: ProofResult,
+    contract: VerificationContract | None,
+    verifier_version: str,
+) -> str | None:
+    """Explain why a `reproduced` claim still cannot confirm the finding."""
+    if contract is None:
+        return "no versioned verification contract was supplied"
+    if not contract.supports(_PYTHON_IMPLEMENTATION):
+        return (
+            f"contract {contract.contract_id!r} has no Python implementation; "
+            "the Python promoter cannot claim its reproduction"
+        )
+    return check_contract_passed(
+        contract,
+        verifier_id=proof.verifier_id,
+        verifier_version=verifier_version,
+        contract_version=proof.contract_version,
+    )

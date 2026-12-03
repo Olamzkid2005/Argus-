@@ -255,9 +255,54 @@ class FindingPersistenceService:
                 finding["status"] = verdict
                 finding["verification_status"] = verdict
 
+            # P6/D1: no row may persist a proof claim that no verifier can
+            # back. A scanner can write `status: CONFIRMED` and any
+            # proof-shaped keys it likes next to its own output; only a
+            # registered verifier tool may reach this point with those keys.
+            # The row is downgraded here, before the repository's own guard, so
+            # the in-memory finding a caller keeps is not a lie either.
+            finding["status"] = self._verified_status(finding)
+
             processed.append(finding)
 
         return processed
+
+    @staticmethod
+    def _verified_status(finding: dict) -> str:
+        """Return the status the row may persist, after the provenance gate.
+
+        Only ``CONFIRMED``/``VERIFIED`` are gated: a terminal status is a proof
+        claim, and a claim without verifier provenance is downgraded to
+        ``PENDING`` (never ``REJECTED`` — an unproven finding is not a negative).
+        Any other status is left exactly as the producer wrote it.
+        """
+        from database.verification_provenance import (
+            PROVEN_STATUSES,
+            verifier_provenance_error,
+        )
+
+        status = finding.get("status")
+        if not status:
+            return status
+        text = str(status).strip().upper()
+        if text not in PROVEN_STATUSES:
+            return status
+        error = verifier_provenance_error(
+            finding.get("evidence"), source_tool=finding.get("source_tool")
+        )
+        if error is None:
+            return text
+        logger.warning(
+            "Finding %s status %s downgraded to PENDING (source_tool=%r): %s",
+            finding.get("id", "unknown"),
+            text,
+            finding.get("source_tool"),
+            error,
+        )
+        # The reason travels with the row so a later reader can tell why the
+        # claim did not survive, instead of guessing from a bare PENDING.
+        finding["verification_reason"] = error
+        return "PENDING"
 
     def _split_secret(
         self,

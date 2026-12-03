@@ -1,15 +1,22 @@
-"""The proof vocabulary shared by every verification path (Stage 4.1).
+"""The proof vocabulary shared by every verification path (Stage 4.1, P6).
 
-A verification produces a claim, and the claim has exactly five possible values:
-a finding was reproduced, it was not, it is merely suspected, the verification
-could not complete, or no real verification exists for that issue type. Keeping
-one enum (and one mapping from a verifier's outcome to a value) means the TS
-verifier results and the Python findings describe the same thing.
+A verification produces a claim, and the claim has exactly six possible values:
+a finding was independently reproduced, it was not reproduced by the prescribed
+procedure, it is merely suspected, the verification could not complete, no real
+verification exists for that issue type, or verification was blocked by scope,
+authorization, credentials or policy.
+
+Two distinctions are load-bearing and are enforced here, not left to callers:
+
+* ``INCONCLUSIVE`` and ``BLOCKED`` are *not* negatives. A failed tool, a
+  timeout, a missing credential or a refused scope never establishes absence.
+* ``BLOCKED`` is its own status, not a flavour of ``INCONCLUSIVE``: an operator
+  must be able to tell "the target did not reproduce" from "we were not allowed
+  to ask".
 
 The mapping is deliberately conservative: nothing becomes ``REPRODUCED``
 without an explicit reproduction, and a run that did not complete is
-``INCONCLUSIVE`` rather than a negative — "we could not check" and "we checked
-and it is not there" are not the same statement.
+``INCONCLUSIVE`` rather than a negative.
 """
 
 from __future__ import annotations
@@ -26,6 +33,20 @@ class ProofStatus(StrEnum):
     NOT_REPRODUCED = "not_reproduced"
     INCONCLUSIVE = "inconclusive"
     UNSUPPORTED = "unsupported"
+    BLOCKED = "blocked"
+
+
+#: Statuses that may never be reported as a completed negative. Kept explicit so
+#: a caller that iterates statuses cannot accidentally treat a failure as proof
+#: of absence.
+NON_NEGATIVE_STATUSES: frozenset[ProofStatus] = frozenset(
+    {
+        ProofStatus.SUSPECTED,
+        ProofStatus.INCONCLUSIVE,
+        ProofStatus.UNSUPPORTED,
+        ProofStatus.BLOCKED,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -36,6 +57,11 @@ class ProofResult:
     evidence_refs: tuple[str, ...] = ()
     control_refs: tuple[str, ...] = field(default_factory=tuple)
     error: str | None = None
+    contract_id: str = ""
+    contract_version: str = ""
+    verifier_id: str = ""
+    verifier_version: str = ""
+    blocked_reason: str = ""
 
 
 def proof_status_for(
@@ -43,6 +69,8 @@ def proof_status_for(
     reproduced: bool | None,
     completed: bool = True,
     supported: bool = True,
+    blocked: bool = False,
+    inconclusive: bool = False,
 ) -> ProofStatus:
     """Map a verifier outcome onto the proof vocabulary.
 
@@ -52,10 +80,21 @@ def proof_status_for(
             reproduction signal at all.
         completed: False when a step failed or timed out.
         supported: False when the issue type has no real verification yet.
+        blocked: True when authorization, scope, credentials or policy stopped
+            the check before it could run. This is never a negative.
+        inconclusive: True when the procedure completed but its result was
+            insufficient to establish either outcome (for example SQL markers
+            in both the injection and the control response). This is never a
+            negative either.
+
+    Returns:
+        The canonical :class:`ProofStatus`.
     """
     if not supported:
         return ProofStatus.UNSUPPORTED
-    if not completed:
+    if blocked:
+        return ProofStatus.BLOCKED
+    if inconclusive or not completed:
         return ProofStatus.INCONCLUSIVE
     if reproduced is True:
         return ProofStatus.REPRODUCED
@@ -73,6 +112,14 @@ PROOF_EVIDENCE_KEYS = (
     "proof_evidence_refs",
     "proof_control_refs",
     "proof_error",
+    "proof_blocked_reason",
+    # P6: verifier identity travels with the proof, so a row cannot claim a
+    # confirmation without naming the contract and verifier that produced it.
+    "verification_contract_id",
+    "verification_contract_version",
+    "verifier_id",
+    "verifier_version",
+    "verification_timestamp",
 )
 
 

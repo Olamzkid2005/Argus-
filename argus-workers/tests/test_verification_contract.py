@@ -28,6 +28,7 @@ from tools.run_agent_tool import (
     MAX_VERIFICATION_FINDINGS,
     _normalize_verification_input,
 )
+from tools.verification.contracts import contract_by_id
 from tools.verification.finding_promoter import promote_finding
 from tools.verification.finding_status import ALLOWED_STATUSES, canonical_finding_status
 from tools.verification.proof_status import evidence_with_proof
@@ -49,6 +50,8 @@ def _db_available() -> bool:
 
 DB_AVAILABLE = _db_available()
 
+SQLI_CONTRACT = contract_by_id("sql-injection-differential-response")
+
 FINDING = {
     "id": "f-1",
     "type": "XSS",
@@ -63,7 +66,11 @@ FINDING = {
 
 def test_promotion_requires_a_reproduction_with_captured_proof():
     confirmed = promote_finding(
-        dict(FINDING), 0.95, True, evidence_refs=["evidence/f-1.png"]
+        dict(FINDING),
+        0.95,
+        True,
+        evidence_refs=["evidence/f-1.png"],
+        contract=SQLI_CONTRACT,
     )
     assert confirmed["status"] == "CONFIRMED"
 
@@ -111,6 +118,7 @@ def test_persistence_canonicalises_a_verifier_verdict():
         "endpoint": "http://lab.local/x",
         "status": "confirmed",
         "verification_status": "confirmed",
+        "source_tool": "verification_agent",
         "evidence": {"verification_status": "CONFIRMED", "artifacts": [{"path": "e.png"}]},
     }
     processed = svc._preprocess([lowered])[0]
@@ -130,7 +138,11 @@ def test_persistence_canonicalises_a_verifier_verdict():
 
 def test_preprocess_keeps_proof_evidence_for_the_graph_gate():
     promoted = promote_finding(
-        dict(FINDING), 0.95, True, evidence_refs=["evidence/f-1.png"]
+        dict(FINDING),
+        0.95,
+        True,
+        evidence_refs=["evidence/f-1.png"],
+        contract=SQLI_CONTRACT,
     )
     finding = {
         "type": promoted["type"],

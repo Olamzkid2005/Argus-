@@ -29,7 +29,7 @@ class VerificationEvidenceCollector:
             artifact_path = self._write_artifact(
                 finding.get("id", "unknown"),
                 "evidence.json",
-                json.dumps(evidence_data, indent=2),
+                json.dumps(evidence_data, indent=2, default=str),
             )
             artifacts.append(
                 {
@@ -39,7 +39,56 @@ class VerificationEvidenceCollector:
                 }
             )
 
-        if reproduction_result.get("error"):
+        # P6: the request/response pair and its control are first-class evidence.
+        # A triager must be able to audit both sides of the oracle, and the pair
+        # is what a downstream promotion counts as proof.
+        for key, filename, artifact_type in (
+            ("request", "request.txt", "request"),
+            ("control_request", "control_request.txt", "control"),
+            ("redirect_chain", "redirect_chain.json", "control"),
+        ):
+            value = evidence_data.get(key)
+            if not value:
+                continue
+            content = (
+                json.dumps(value, indent=2, default=str)
+                if not isinstance(value, str)
+                else value
+            )
+            artifact_path = self._write_artifact(
+                finding.get("id", "unknown"), filename, content
+            )
+            artifacts.append(
+                {
+                    "path": str(artifact_path),
+                    "type": artifact_type,
+                    "hash": self._hash_file(artifact_path),
+                }
+            )
+
+        for key, filename, artifact_type in (
+            ("response", "response.json", "response"),
+            ("control_response", "control_response.json", "control"),
+        ):
+            value = evidence_data.get(key)
+            if not value:
+                continue
+            artifact_path = self._write_artifact(
+                finding.get("id", "unknown"),
+                filename,
+                json.dumps(value, indent=2, default=str),
+            )
+            artifacts.append(
+                {
+                    "path": str(artifact_path),
+                    "type": artifact_type,
+                    "hash": self._hash_file(artifact_path),
+                }
+            )
+
+        # A blocked check and a failed check are not the same thing. Neither is
+        # an error artifact: it records that no reproduction was established.
+        if reproduction_result.get("error") and not reproduction_result.get("blocked"):
             artifact_path = self._write_artifact(
                 finding.get("id", "unknown"),
                 "error.txt",
@@ -53,11 +102,30 @@ class VerificationEvidenceCollector:
                 }
             )
 
+        if reproduction_result.get("blocked_reason"):
+            artifact_path = self._write_artifact(
+                finding.get("id", "unknown"),
+                "blocked.txt",
+                str(reproduction_result["blocked_reason"]),
+            )
+            artifacts.append(
+                {
+                    "path": str(artifact_path),
+                    "type": "blocked_log",
+                    "hash": self._hash_file(artifact_path),
+                }
+            )
+
         evidence_hash = self._compute_evidence_hash(artifacts)
 
         return {
             "finding_id": finding.get("id", "unknown"),
             "reproduced": reproduction_result.get("reproduced", False),
+            "proof_status": reproduction_result.get("proof_status", ""),
+            "contract_id": reproduction_result.get("contract_id", ""),
+            "contract_version": reproduction_result.get("contract_version", ""),
+            "verifier_id": reproduction_result.get("verifier_id", ""),
+            "verifier_version": reproduction_result.get("verifier_version", ""),
             "hash": evidence_hash,
             "artifacts": artifacts,
             "collected_at": time.time(),

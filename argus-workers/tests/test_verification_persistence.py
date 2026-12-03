@@ -63,6 +63,14 @@ def _promoted(goal_node_id: str = ""):
         "evidence": {
             "proof_status": "reproduced",
             "proof_evidence_refs": ["evidence/f-1.png"],
+            # P6: the verdict the pipeline persists names the versioned contract
+            # and verifier that actually ran, so a merged scanner row can carry
+            # it without the scanner's own source_tool being trusted.
+            "verification_contract_id": "sql-injection-differential-response",
+            "verification_contract_version": "1.0.0",
+            "verifier_id": "finding_verifier.sqli_differential",
+            "verifier_version": "1.0.0",
+            "verification_timestamp": "2026-12-03T00:00:00+00:00",
             **({"goal_node_id": goal_node_id} if goal_node_id else {}),
         },
         **({"goal_node_id": goal_node_id} if goal_node_id else {}),

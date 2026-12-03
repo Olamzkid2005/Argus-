@@ -288,6 +288,12 @@ class SQLiteFindingRepo:
     ) -> str:
         finding_id = str(uuid.uuid4())
         now = _now()
+        # P6/D1: a status is a claim until its evidence records a verification.
+        # The same rule as the PostgreSQL store, so local mode cannot persist a
+        # CONFIRMED row the graph would refuse.
+        from database.verification_provenance import guard_persisted_status
+
+        status = guard_persisted_status(status, evidence, source_tool=source_tool)
         with self._lock:
             # Upsert: try update first, then insert
             cursor = self._conn.execute(
@@ -336,6 +342,8 @@ class SQLiteFindingRepo:
         self, engagement_id: str, findings: list[dict],
     ) -> tuple[int, int]:
         now = _now()
+        from database.verification_provenance import guard_persisted_status
+
         with self._lock:
             for f in findings:
                 f_id = str(uuid.uuid4())
@@ -347,7 +355,9 @@ class SQLiteFindingRepo:
                 f_tool = f.get("source_tool", "")
                 f_cvss = f.get("cvss_score")
                 f_title = f.get("title", "") or ""
-                f_status = f.get("status")
+                f_status = guard_persisted_status(
+                    f.get("status"), f_evidence, source_tool=f_tool or None
+                )
 
                 # Upsert — SQLite doesn't distinguish insert vs update
                 # (no xmax equivalent), so we return approximate counts.

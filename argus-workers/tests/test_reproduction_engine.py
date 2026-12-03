@@ -1,13 +1,15 @@
-"""Placeholder reproduction is explicitly unsupported (Stage 4.1 item 3).
+"""Contract coverage is explicit: supported categories have a real verifier.
 
-Every strategy in `ReproductionEngine` returns canned evidence and a "requires
-a live HTTP client" note: none of them replays the attack. They must say so
-structurally (`supported: False`) rather than look like a completed, negative
-verification, so downstream promotion records the finding as unsupported.
+P6 narrows the reproduction engine to the categories with a real oracle (SQL
+injection differential response and open redirect chain). Every other category
+must report ``supported: False`` and live only on the canonical ``unsupported``
+proof status — a canned payload list is never a reproduction. A supported
+category asked to run without authorization is ``blocked``, never a negative.
 """
 
 import pytest
 
+from tools.verification.proof_status import ProofStatus
 from tools.verification.reproduction_engine import ReproductionEngine
 
 
@@ -30,11 +32,13 @@ class TestPlaceholderStrategiesAreUnsupported:
     @pytest.mark.parametrize(
         "finding_type",
         [
-            "SQL_INJECTION",
             "XSS",
             "CSRF",
             "COMMAND_INJECTION",
             "SSRF",
+            "LFI",
+            "JWT",
+            "SECRETS",
             "SOMETHING_ELSE",
         ],
     )
@@ -47,24 +51,52 @@ class TestPlaceholderStrategiesAreUnsupported:
         )
 
         assert result["supported"] is False
-        assert result["reproduced"] is False
-        assert result["error"], "an unsupported strategy must say why it did not run"
+        assert result["reproduced"] is None
+        assert result["proof_status"] == ProofStatus.UNSUPPORTED.value
+        assert result["reason"], "an unsupported strategy must say why it did not run"
 
-    def test_no_strategy_ever_claims_a_reproduction(self):
+    def test_no_unsupported_strategy_ever_claims_a_reproduction(self):
         """A canned payload list is not an observation of the exploit."""
         engine = ReproductionEngine()
         findings = [
             {"type": t, "endpoint": "https://example.com"}
-            for t in ("SQL_INJECTION", "XSS", "CSRF", "RCE", "SSRF", "LFI", "IDOR")
+            for t in ("XSS", "CSRF", "RCE", "SSRF", "LFI", "IDOR")
         ]
 
         results = [engine.reproduce(f, "https://example.com") for f in findings]
 
-        assert all(r["reproduced"] is False and r["supported"] is False for r in results)
+        assert all(
+            r["reproduced"] is None and r["supported"] is False for r in results
+        )
 
     def test_an_unknown_type_is_unsupported_too(self):
         engine = ReproductionEngine()
 
-        result = engine.reproduce({"type": "BRAND_NEW"}, "https://example.com")
+        result = engine.reproduce(
+            {"type": "BRAND_NEW"}, "https://example.com"
+        )
 
         assert result["supported"] is False
+        assert result["reproduced"] is None
+
+
+class TestSupportedCategoriesRequireAuthorization:
+    @pytest.mark.parametrize(
+        "finding_type",
+        ["SQL_INJECTION", "OPEN_REDIRECT"],
+    )
+    def test_a_supported_check_without_scope_is_blocked_not_negative(
+        self, finding_type
+    ):
+        engine = ReproductionEngine()
+
+        result = engine.reproduce(
+            {"type": finding_type, "endpoint": "https://example.com"},
+            "https://example.com",
+        )
+
+        assert result["supported"] is True
+        assert result["blocked"] is True
+        assert result["reproduced"] is None
+        assert result["proof_status"] == ProofStatus.BLOCKED.value
+        assert result["blocked_reason"]

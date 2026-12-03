@@ -62,6 +62,7 @@ import { VerificationRunner } from "./browser/verifiers/runner"
 import { PlaywrightEngine } from "./browser/engine"
 import { scopeEntriesFor } from "./browser/scope-guard"
 import { verificationResultFrom } from "./browser/proof"
+import { verificationContractFor } from "./browser/contracts"
 import { StoredXSSVerifier } from "./browser/verifiers/xss"
 import { XssProbeError } from "./browser/verifiers/xss-probe"
 import { XssPlanError, xssInjectionPointForFinding } from "./browser/verifiers/xss-plan"
@@ -714,6 +715,9 @@ export class WorkflowRunner {
         const verificationResult: VerificationResult = verificationResultFrom({
           verifier: scenario.name,
           result,
+          // P6: the stored claim names the versioned contract that ran, so a
+          // later reader can audit what the verifier actually proved.
+          contract: verificationContractFor(finding.subtype, "typescript"),
         })
 
         if (result.passed) {

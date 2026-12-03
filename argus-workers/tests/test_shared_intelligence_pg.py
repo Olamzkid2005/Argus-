@@ -473,7 +473,8 @@ def test_p4_04_shared_findings_keep_verification_status_and_provenance(store):
             "proof_control_refs": ["evidence:control-1"],
         },
         0.9,
-        "http-verifier",
+        # P6: only a registered verifier may leave a CONFIRMED row behind.
+        "verification_agent",
         status="CONFIRMED",
     )
     suspected_id = repository.create_finding(
