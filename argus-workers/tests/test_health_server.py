@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import health_server
 import mcp_server
+import runtime.degradation_awareness as degradation_awareness
 
 
 class _FakeServer:
@@ -44,6 +45,16 @@ def _handler(monkeypatch, tools: list[dict]) -> health_server._MetricsHandler:
     )
     monkeypatch.setattr(
         health_server._MetricsHandler, "_get_preflight", lambda self: {}
+    )
+    # Isolate from engagement degradation state left in the global registry by
+    # other tests: /metrics folds the worst engagement status into the overall
+    # result, so an unrelated degraded engagement would flip status to
+    # "degraded" and make these count assertions order-dependent.
+    monkeypatch.setattr(
+        degradation_awareness, "get_all_degradation_statuses", lambda: {}
+    )
+    monkeypatch.setattr(
+        degradation_awareness, "get_worst_degradation_status", lambda: None
     )
     # Bypass BaseHTTPRequestHandler.__init__, which needs a live socket.
     return object.__new__(health_server._MetricsHandler)
