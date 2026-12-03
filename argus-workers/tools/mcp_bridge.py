@@ -64,11 +64,11 @@ class MCPToolBridge:
         for tool_def in mcp_tools:
             # The declarative registry decides first: `phases=[]` means the
             # installed build cannot run the tool at all (dnsx needs a
-            # wordlist, gospider segfaults), and a tool reading its API key
-            # from the environment is unrunnable while that variable is unset.
-            # Registering these anyway re-exposed them to the planner, because
-            # MCPToolBridge derived its list from the registry rather than from
-            # what the MCP server had already decided.
+            # wordlist, gospider segfaults). Required credentials are also
+            # enforced here, but a credential-blocked tool must stay
+            # discoverable: it is stamped disabled and registered (when its
+            # binary exists) so the planner sees the capability gap instead of
+            # an unknown tool.
             declared = _DECLARED_TOOLS.get(tool_def.name)
             if declared is not None and not declared.phases:
                 unrunnable.append(tool_def.name)
@@ -80,18 +80,21 @@ class MCPToolBridge:
                 continue
             missing_env = [
                 var
-                for var in getattr(declared, "required_env", ()) or ()
+                for var in getattr(tool_def, "required_env", ()) or ()
                 if not os.environ.get(var)
             ]
             if missing_env:
+                tool_def.disabled_reason = (
+                    f"requires environment variable(s) not set: "
+                    f"{', '.join(missing_env)}"
+                )
                 unrunnable.append(tool_def.name)
                 slog.info(
-                    "Not registering '%s' — required environment variable(s) "
-                    "not set: %s",
+                    "Registering '%s' as disabled — required environment "
+                    "variable(s) not set: %s",
                     tool_def.name,
                     ", ".join(missing_env),
                 )
-                continue
 
             binary_name = getattr(tool_def, "binary", None) or tool_def.command
             if is_tool_available(binary_name):
@@ -115,8 +118,8 @@ class MCPToolBridge:
 
         if unrunnable:
             logger.info(
-                "%d tool(s) not registered — the registry marks them "
-                "unrunnable: %s",
+                "%d tool(s) not runnable — registry disablement or missing "
+                "credentials: %s",
                 len(unrunnable),
                 ", ".join(sorted(unrunnable)),
             )

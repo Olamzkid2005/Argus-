@@ -492,7 +492,7 @@ _register(ToolDefinition(
 # ── github-endpoints (from github-endpoints.yaml) ──
 _register(ToolDefinition(
     name="github-endpoints",
-    description="Public repository search for target references, no token (github-endpoints equivalent)",
+    description="Public repository search for target references; uses GITHUB_TOKEN when configured, otherwise the unauthenticated public API (github-endpoints equivalent)",
     binary="python3",
     phases=["recon"],
     default_args=["argus-workers/tools/scripts/delegate_shim.py", "--tool", "github-endpoints"],
@@ -501,6 +501,7 @@ _register(ToolDefinition(
 ],
     timeout=240,
     signal_quality=SignalQuality.CANDIDATE,
+    optional_env=("GITHUB_TOKEN",),
     priority=30,
     cost="low",
     risk_level="low",

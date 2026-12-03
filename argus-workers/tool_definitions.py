@@ -174,11 +174,17 @@ class ToolDefinition:
     requires: ToolRequires | None = None
 
     #: Environment variables the tool cannot run without (an API key it reads
-    #: from the environment, for example ``GITHUB_TOKEN`` or ``PDCP_API_KEY``).
-    #: When any of these is unset the MCP server reports the tool as disabled,
-    #: so the planner stops scheduling a tool whose only possible outcome is
-    #: ``PDCP_API_KEY not specified``.
+    #: from the environment, for example ``PROVIDER_API_KEY``). When any of
+    #: these is unset the MCP server reports the tool as disabled, so the
+    #: planner stops scheduling a tool whose only possible outcome is a missing
+    #: credential error.
     required_env: tuple[str, ...] = ()
+
+    #: Environment variables the tool can use when present but does not require.
+    #: They are passed only to the process for the tool that declares them and
+    #: never disable the tool when absent (for example ``GITHUB_TOKEN`` for
+    #: github-endpoints, which still queries the unauthenticated public API).
+    optional_env: tuple[str, ...] = ()
 
     #: Why this tool is not dispatchable, when ``phases`` is empty.
     #: The MCP server forwards this verbatim as the planner's skip reason, so
@@ -1549,6 +1555,8 @@ def build_mcp_tool_definitions() -> list:
                 # dropping it here re-published a disabled tool as runnable on
                 # any path that registers from this registry directly.
                 disabled_reason=tool.disabled_reason,
+                required_env=tuple(getattr(tool, "required_env", ()) or ()),
+                optional_env=tuple(getattr(tool, "optional_env", ()) or ()),
                 signal_quality=tool.signal_quality.value if hasattr(tool.signal_quality, 'value') else tool.signal_quality,
                 priority=tool.priority,
                 cost=tool.cost,

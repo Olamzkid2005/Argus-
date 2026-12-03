@@ -394,11 +394,47 @@ def test_github_search_runs_unauthenticated(monkeypatch):
         return 200, json.dumps({"total_count": 2, "items": [{"full_name": "acme/site"},
                                                             {"full_name": "acme/docs"}]})
 
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.setattr(ds, "_get", fake_get)
     findings = ds.run_github_endpoints("github-endpoints", "demo.example.com")
     assert findings[0]["type"] == "GITHUB_REFERENCE"
     assert "api.github.com" in captured["url"]
     assert captured["headers"]["Accept"] == "application/vnd.github+json"
+    assert "Authorization" not in captured["headers"]
+
+
+def test_github_search_uses_configured_token_as_bearer(monkeypatch):
+    captured = {}
+    token = "ghp_argus_test_token"
+
+    def fake_get(url, timeout=ds.TIMEOUT, headers=None):
+        captured["url"] = url
+        captured["headers"] = headers
+        return 200, json.dumps({"total_count": 1, "items": [{"full_name": "acme/site"}]})
+
+    monkeypatch.setenv("GITHUB_TOKEN", token)
+    monkeypatch.setattr(ds, "_get", fake_get)
+    findings = ds.run_github_endpoints("github-endpoints", "demo.example.com")
+
+    assert captured["headers"]["Authorization"] == f"Bearer {token}"
+    assert token not in captured["url"]
+    # Credentials must never leak into the returned metadata/findings.
+    assert token not in json.dumps(findings)
+
+
+def test_github_token_is_not_sent_by_unrelated_tools(monkeypatch):
+    seen_headers = []
+
+    def fake_get(url, timeout=ds.TIMEOUT, headers=None):
+        seen_headers.append(headers or {})
+        return 200, "a.example.com,1.2.3.4\n"
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_argus_test_token")
+    monkeypatch.setattr(ds, "_get", fake_get)
+    ds.run_chaos("chaos", "https://a.example.com")
+
+    assert seen_headers
+    assert all("Authorization" not in headers for headers in seen_headers)
 
 
 @pytest.mark.parametrize("tool", ["uncover", "chaos", "github-endpoints"])

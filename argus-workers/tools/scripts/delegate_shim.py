@@ -10,7 +10,7 @@ capability, it maps a missing front end onto an engine this worker already has:
     testssl                       -> Python ssl for protocols, system openssl for the cert
     uncover                       -> Shodan InternetDB (no key)
     chaos                         -> HackerTarget hostsearch (no key)
-    github-endpoints              -> GitHub public repository search (no token)
+    github-endpoints              -> GitHub public repository search (optional token)
     wpscan                        -> unauthenticated WordPress probes
     ai-surface                    -> unauthenticated AI endpoint probes
 
@@ -614,10 +614,18 @@ def run_chaos(tool: str, target: str) -> list[dict]:
 def run_github_endpoints(tool: str, target: str) -> list[dict]:
     host, _port = _split_host_port(target, 80)
     domain = _registrable(host)
+    headers = {"Accept": "application/vnd.github+json"}
+    # Authentication is optional: the public repository search works without a
+    # token. When the operator configured one, use it only for this request so
+    # the higher authenticated rate limit applies. The value is never logged or
+    # echoed into findings.
+    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     data, problem = _fetch_json(
         "https://api.github.com/search/repositories?q="
         f"{urllib.parse.quote(domain)}&per_page=20&sort=updated",
-        headers={"Accept": "application/vnd.github+json"},
+        headers=headers,
     )
     if problem or not isinstance(data, dict):
         return [negative(tool, domain, "Repository search", problem)]

@@ -54,7 +54,7 @@ from config.llm_env import InvalidWorkerLlmConfig, set_worker_llm_config
 from llm_client import LLMClient
 from tool_core.parser import dispatch, has_parser
 from tools.scope_validator import ScopeViolationError
-from tools.tool_utils import resolve_tool_binary
+from tools.tool_utils import env_for_declared_vars, resolve_tool_binary
 
 
 def scope_validator_for_engagement(engagement_id: str):
@@ -353,6 +353,8 @@ class ToolDefinition:
         timeout: int = 300,
         env: dict[str, str] = None,
         binary: str | None = None,
+        required_env: tuple[str, ...] = (),
+        optional_env: tuple[str, ...] = (),
         capabilities: list[str] = None,
         signal_quality: str = None,
         requires: dict = None,
@@ -375,6 +377,12 @@ class ToolDefinition:
         self.timeout = timeout
         self.env = env or {}
         self.binary = binary
+        #: Declared process credentials. Only these names are copied from the
+        #: worker environment into this tool's child, and never into another
+        #: tool's child. Missing required names disable the tool; missing
+        #: optional names do not.
+        self.required_env = tuple(required_env or ())
+        self.optional_env = tuple(optional_env or ())
         # Planner intelligence fields
         self.capabilities = capabilities or []
         self.signal_quality = signal_quality
@@ -446,6 +454,10 @@ class ToolDefinition:
             "credential_roles": self.credential_roles,
             "risk_level": self.risk_level,
             "target_kind": self.target_kind,
+            # Variable names only: the planner needs to know which credentials
+            # gate a tool, but credential values must never be serialized.
+            "required_env": list(self.required_env),
+            "optional_env": list(self.optional_env),
             # Execution truth the TS planner needs before it schedules a tool.
             # `disabled` is always present (never stripped) so a consumer can
             # tell "worker says runnable" from "worker said nothing" — the
@@ -937,6 +949,8 @@ class MCPServer:
                     enabled=data.get("enabled", True),
                     disabled=data.get("disabled", False),
                     disabled_reason=data.get("disabled_reason"),
+                    required_env=tuple(data.get("required_env") or ()),
+                    optional_env=tuple(data.get("optional_env") or ()),
                     timeout=data.get("timeout", 300),
                     capabilities=data.get("capabilities", []),
                     signal_quality=data.get("signal_quality"),
@@ -1007,15 +1021,19 @@ class MCPServer:
                 tool.target_kind = declared_kind
             if declared.phases:
                 tool.phases = list(declared.phases)
+            # Credential metadata must survive the declarative overlay: the
+            # runtime object is what bridge re-registration and execution read.
+            tool.required_env = tuple(getattr(declared, "required_env", ()) or ())
+            tool.optional_env = tuple(getattr(declared, "optional_env", ()) or ())
             missing_env = [
                 var
-                for var in getattr(declared, "required_env", ()) or ()
+                for var in tool.required_env
                 if not os.environ.get(var)
             ]
             if missing_env:
-                # The tool reads its credentials straight from the environment
-                # (chaos, uncover, github-endpoints), so running it without the
-                # key can only produce "PDCP_API_KEY not specified".
+                # A required credential can never reach this child, so running
+                # it can only produce a missing-credential error. Disable it but
+                # keep it discoverable so the planner sees the capability gap.
                 reason = (
                     f"requires environment variable(s) not set: "
                     f"{', '.join(missing_env)}"
@@ -1073,6 +1091,10 @@ class MCPServer:
                 tool.pipeline_step = existing.pipeline_step
             if tool.phases is None:
                 tool.phases = existing.phases
+            if not tool.required_env:
+                tool.required_env = existing.required_env
+            if not tool.optional_env:
+                tool.optional_env = existing.optional_env
         self._tools[tool.name] = tool
         self._execution_stats[tool.name] = {
             "calls": 0,
@@ -1241,9 +1263,27 @@ class MCPServer:
                 tool=name,
             ).to_dict()
 
+        # A programmatically registered definition may carry required_env without
+        # having gone through _apply_declarative_registry(). Enforce the same
+        # contract here so no dispatch path can run a tool whose credentials are
+        # absent while its binary happens to exist.
         tool_signal_quality = (
             tool.signal_quality if hasattr(tool, "signal_quality") else None
         )
+        missing_required_env = [
+            var for var in tool.required_env if not os.environ.get(var)
+        ]
+        if missing_required_env:
+            reason = (
+                "requires environment variable(s) not set: "
+                f"{', '.join(missing_required_env)}"
+            )
+            return MCPToolResult(
+                success=False,
+                error=f"Tool '{name}' is not runnable: {reason}",
+                tool=name,
+                signal_quality=tool_signal_quality,
+            ).to_dict()
 
         # A worker inside a claimed intent runs tools *for that intent's goal*.
         # Resolving it here means attribution cannot be forgotten by the agent.
@@ -1561,6 +1601,16 @@ class MCPServer:
             # _augmented_tool_path).
             _env["PATH"] = _augmented_tool_path()
             _env.update(_tool_environment_overrides())
+            # Process-level credentials are per-tool only: copy the names this
+            # definition declares (required and optional) and nothing else. A
+            # token such as GITHUB_TOKEN therefore reaches github-endpoints when
+            # configured and never becomes ambient for other scanners.
+            _env.update(
+                env_for_declared_vars(
+                    getattr(tool, "required_env", ()),
+                    getattr(tool, "optional_env", ()),
+                )
+            )
             _env["PYTHONDONTWRITEBYTECODE"] = "1"
 
             # Credentials are per-identity and per-tool: only a tool whose

@@ -1,6 +1,6 @@
 name: github-endpoints
 command: python3
-description: "Public repository search for target references, no token (github-endpoints equivalent)"
+description: "Public repository search for target references; uses GITHUB_TOKEN when configured, otherwise the unauthenticated public API (github-endpoints equivalent)"
 args:
   - "argus-workers/tools/scripts/delegate_shim.py"
   - "--tool"
@@ -15,6 +15,8 @@ phases:
   - recon
 capabilities:
   - web_recon
+optional_env:
+  - GITHUB_TOKEN
 signal_quality: "CANDIDATE"
 risk_level: "low"
 priority: 30

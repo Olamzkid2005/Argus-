@@ -20,6 +20,36 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+def env_for_declared_vars(
+    required_env: object = (),
+    optional_env: object = (),
+    environ: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Environment values a tool declared by name, and nothing else.
+
+    Required and optional variables are treated the same here: a value is
+    copied only when it is actually set. Missing required variables are the
+    registry's disabled-state decision (see ``ToolDefinition.required_env``),
+    not this helper's; callers must not turn a missing optional variable into a
+    disabled tool. Undeclared secrets are never included, so the worker's
+    parent environment is not inherited wholesale.
+    """
+    source = os.environ if environ is None else environ
+    declared: list[str] = []
+    for group in (required_env, optional_env):
+        for name in group or ():
+            var = str(name).strip()
+            if var and var not in declared:
+                declared.append(var)
+
+    values: dict[str, str] = {}
+    for var in declared:
+        value = source.get(var)
+        if value:
+            values[var] = value
+    return values
+
+
 def get_augmented_path() -> str:
     """Build a PATH string that includes venv/bin, Go bin, and Homebrew bin.
 

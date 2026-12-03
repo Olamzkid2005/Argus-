@@ -47,6 +47,8 @@ export interface RegistryToolSpec {
   readonly timeoutMs: number
   /** Env vars the tool cannot run without (e.g. an API key). */
   readonly requiredEnv: readonly string[]
+  /** Env vars the tool can use when present but does not require. */
+  readonly optionalEnv: readonly string[]
   /** Registry phases (drives role eligibility, e.g. recon-only tools). */
   readonly phases: readonly string[]
   /**

@@ -39,6 +39,7 @@ const KATANA_LIKE: RegistryToolSpec = {
   ],
   timeoutMs: 300_000,
   requiredEnv: [],
+  optionalEnv: [],
   phases: ["recon"],
   risk: "low",
   findingsExitCodes: [],
@@ -123,6 +124,17 @@ describe("runRegistryInvocation", () => {
     const result = runRegistryInvocation(spec, { target: "https://t.example" })
     expect(result.success).toBe(false)
     expect(result.error).toContain("ARGUS_TEST_MISSING_KEY_XYZ")
+  })
+
+  test("missing optional env does not make the tool unavailable", () => {
+    const spec: RegistryToolSpec = {
+      ...KATANA_LIKE,
+      command: process.execPath,
+      args: [],
+      requiredEnv: [],
+      optionalEnv: ["ARGUS_TEST_MISSING_KEY_XYZ"],
+    }
+    expect(checkNativeAvailability(spec)).toBeNull()
   })
 
   test("an out-of-scope target is refused without spawning", () => {

@@ -123,3 +123,42 @@ class TestMCPToolBridgeRegistration:
             assert name not in warnings, (
                 f"{name} is a pipeline step, not a missing binary"
             )
+
+
+class TestMCPToolBridgeCredentialState:
+    """Bridge registration agrees with the worker's credential verdict."""
+
+    def test_a_credential_gated_tool_stays_registered_as_disabled(
+        self, monkeypatch
+    ):
+        from mcp_server import ToolDefinition
+        from tools import mcp_bridge
+
+        monkeypatch.delenv("ARGUS_TEST_UNSET_KEY", raising=False)
+        monkeypatch.setattr(
+            "tools.tool_utils.is_tool_available", lambda *_a, **_kw: True
+        )
+        tool_def = ToolDefinition(
+            name="credential-probe",
+            command="credential-probe",
+            required_env=("ARGUS_TEST_UNSET_KEY",),
+        )
+
+        class _FakeMCP:
+            def __init__(self) -> None:
+                self.tools: dict[str, ToolDefinition] = {}
+
+            def register_tool(self, tool: ToolDefinition) -> None:
+                self.tools[tool.name] = tool
+
+        fake = _FakeMCP()
+        monkeypatch.setattr(mcp_bridge, "get_mcp_server", lambda: fake)
+        monkeypatch.setattr(
+            mcp_bridge, "build_mcp_tool_definitions", lambda: [tool_def]
+        )
+
+        mcp_bridge.MCPToolBridge(ToolRunner(), engagement_id="ENG-credential")
+
+        registered = fake.tools["credential-probe"]
+        assert registered.disabled is True
+        assert "ARGUS_TEST_UNSET_KEY" in registered.disabled_reason

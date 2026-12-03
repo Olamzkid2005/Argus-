@@ -353,7 +353,10 @@ the four live tools were added to the TS registry and the SAST/SCA capabilities 
 now either corrected or explicitly disabled, so the planner stops scheduling them:
 
 - `github-endpoints` had no `-json` flag and no input flag for its target — the URL was passed
-positionally. `-d` is now the target flag; it is disabled unless `GITHUB_TOKEN` is set.
+positionally. `-d` is now the target flag. It queries GitHub's public repository search without
+authentication and remains enabled without a token; when `GITHUB_TOKEN` is configured it is passed
+only to this tool and used as an `Authorization: Bearer ...` header for the higher authenticated
+rate limit.
 - `shuffledns` has no `-json` and cannot run without a resolvers file (`-r`), which Argus does not
 ship — disabled.
 - `masscan` needs root for raw sockets and a port range the planner never supplies — disabled;
@@ -365,9 +368,12 @@ overrode the YAML also carried the stale `enum -json`, so it was removed entirel
 now the only definition.
 - `s3scanner` was passed the bucket name positionally → "exactly one of: -bucket, … required"; the
 target now carries `-bucket`.
-- `chaos` and `uncover` read their key from the environment and were attempted with none set. YAML
-tools can now declare `required_env:`; when a listed variable is unset the tool is published as
-disabled instead of the run collecting "PDCP_API_KEY not specified".
+- `chaos`, `uncover` and `github-endpoints` were documented as key-gated even though their delegated
+implementations use keyless public sources (HackerTarget, Shodan InternetDB and the public GitHub
+API). They run without API keys. YAML tools can still declare `required_env:` when a credential is
+genuinely required; a missing listed variable marks the tool disabled and keeps it discoverable with
+an actionable reason. `optional_env:` names a credential that is passed to the tool only when
+present and never disables it when absent.
 
 A YAML file can also declare `disabled: true`, which is the only way to express `phases=[]`: an
 empty `phases:` key is falsy and the generator re-derived the phases from the tool's capabilities.

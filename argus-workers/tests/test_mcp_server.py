@@ -85,6 +85,23 @@ class TestToolDefinition:
         assert d["inputSchema"]["required"] == ["target"]
         assert "target" in d["inputSchema"]["properties"]
 
+    def test_to_dict_exposes_credential_names_but_never_values(self, monkeypatch):
+        monkeypatch.setenv("ARGUS_TEST_REQUIRED_KEY", "required-secret")
+        monkeypatch.setenv("GITHUB_TOKEN", "optional-secret")
+        td = ToolDefinition(
+            name="credential-probe",
+            command="credential-probe",
+            required_env=("ARGUS_TEST_REQUIRED_KEY",),
+            optional_env=("GITHUB_TOKEN",),
+        )
+
+        d = td.to_dict()
+
+        assert d["required_env"] == ["ARGUS_TEST_REQUIRED_KEY"]
+        assert d["optional_env"] == ["GITHUB_TOKEN"]
+        assert "required-secret" not in str(d)
+        assert "optional-secret" not in str(d)
+
 
 class TestMCPToolResult:
     def test_success_default(self):
@@ -1730,6 +1747,109 @@ class TestRequiredEnvDisablesATool:
         entry = self._server_with_env(mocker, "chaos", ["ARGUS_TEST_SET_KEY"], "ARGUS_TEST_SET_KEY")
         assert entry["disabled"] is False
 
+    def test_missing_required_env_refuses_execution_without_spawning(
+        self, mocker, monkeypatch
+    ):
+        import mcp_server as ms
+
+        monkeypatch.delenv("ARGUS_TEST_UNSET_KEY", raising=False)
+        server = ms.MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        server.register_tool(
+            ms.ToolDefinition(
+                name="needs-key",
+                command="needs-key",
+                required_env=("ARGUS_TEST_UNSET_KEY",),
+            )
+        )
+        spawn = mocker.patch("mcp_server.subprocess.run")
+
+        result = server.call_tool("needs-key")
+
+        assert result["isError"] is True
+        assert "ARGUS_TEST_UNSET_KEY" in result["content"][0]["text"]
+        spawn.assert_not_called()
+
+    def test_a_required_env_value_reaches_the_intended_child(
+        self, monkeypatch
+    ):
+        import sys
+
+        import mcp_server as ms
+
+        monkeypatch.setenv("ARGUS_TEST_REQUIRED_KEY", "required-value")
+        server = ms.MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        server.register_tool(
+            ms.ToolDefinition(
+                name="required-env-probe",
+                command=sys.executable,
+                args=[
+                    "-c",
+                    "import os; print(os.environ.get('ARGUS_TEST_REQUIRED_KEY', ''))",
+                ],
+                required_env=("ARGUS_TEST_REQUIRED_KEY",),
+            )
+        )
+
+        result = server.call_tool("required-env-probe")
+
+        assert result["isError"] is False
+        assert "required-value" in result["content"][0]["text"]
+
+    def test_missing_optional_env_does_not_disable_the_tool(self, monkeypatch):
+        import mcp_server as ms
+
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        server = ms.MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        server.register_tool(
+            ms.ToolDefinition(
+                name="optional-env-tool",
+                command="optional-env-tool",
+                optional_env=("GITHUB_TOKEN",),
+            )
+        )
+
+        entry = {t["name"]: t for t in server.get_tools()}["optional-env-tool"]
+
+        assert entry["disabled"] is False
+        assert "disabled_reason" not in entry
+        assert entry["optional_env"] == ["GITHUB_TOKEN"]
+
+    def test_optional_env_reaches_only_the_declaring_tool(self, monkeypatch):
+        import sys
+
+        import mcp_server as ms
+
+        token = "ghp_argus_probe_token"
+        monkeypatch.setenv("GITHUB_TOKEN", token)
+        server = ms.MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        probe = [
+            "-c",
+            "import os; print(os.environ.get('GITHUB_TOKEN', ''))",
+        ]
+        server.register_tool(
+            ms.ToolDefinition(
+                name="github-env-probe",
+                command=sys.executable,
+                args=probe,
+                optional_env=("GITHUB_TOKEN",),
+            )
+        )
+        server.register_tool(
+            ms.ToolDefinition(
+                name="unrelated-env-probe",
+                command=sys.executable,
+                args=probe,
+            )
+        )
+
+        declared = server.call_tool("github-env-probe")
+        unrelated = server.call_tool("unrelated-env-probe")
+
+        assert token in declared["content"][0]["text"]
+        assert token not in unrelated["content"][0]["text"]
+        assert token not in str(declared.get("meta", {}))
+        assert token not in str(unrelated.get("meta", {}))
+
 
 class TestDisabledFlagInYaml:
     """`disabled: true` is the only way a YAML file can express `phases=[]`.
@@ -1793,6 +1913,18 @@ class TestDisabledFlagInYaml:
 
         assert DEFAULT_DISABLED_REASON == mcp_server.DEFAULT_DISABLED_REASON
 
+    def test_generator_emits_optional_env(self):
+        from scripts.generate_tool_defs import _build_tool_registration
+
+        registration = _build_tool_registration({
+            "name": "optional-env-tool",
+            "description": "yes",
+            "command": "optional-env-tool",
+            "capabilities": ["web_recon"],
+            "optional_env": ["GITHUB_TOKEN"],
+        })
+        assert 'optional_env=("GITHUB_TOKEN",)' in registration
+
     def test_shuffledns_and_masscan_are_disabled_in_the_live_registry(self):
         import tool_definitions
 
@@ -1807,6 +1939,9 @@ class TestDisabledFlagInYaml:
         # runs them instead of skipping the capability.
         for name in ("chaos", "uncover", "github-endpoints"):
             assert tool_definitions.TOOLS[name].required_env == (), name
+        assert tool_definitions.TOOLS["github-endpoints"].optional_env == (
+            "GITHUB_TOKEN",
+        )
         # The YAML definition is what the worker actually invokes.
         import pathlib
 
@@ -1816,6 +1951,11 @@ class TestDisabledFlagInYaml:
         for name in ("chaos", "uncover", "github-endpoints"):
             spec = yaml.safe_load((definitions / f"{name}.yaml").read_text())
             assert any("delegate_shim.py" in str(arg) for arg in spec["args"]), name
+            assert not spec.get("required_env"), name
+        github_spec = yaml.safe_load(
+            (definitions / "github-endpoints.yaml").read_text()
+        )
+        assert github_spec.get("optional_env") == ["GITHUB_TOKEN"]
 
 
 class TestDisabledToolState:

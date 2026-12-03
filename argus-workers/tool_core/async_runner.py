@@ -135,6 +135,15 @@ class AsyncToolRunner:
         if runner.is_dangerous(tool, args):
             raise SecurityError(f"Blocked dangerous payload: {tool} {' '.join(args)}")
 
+        # Required process credentials must reach this child or the run can only
+        # fail. Refuse before scope resolution or spawning anything.
+        _missing_env = runner._missing_required_env(tool)
+        if _missing_env:
+            result = runner._missing_env_result(tool, args, _missing_env)
+            if target:
+                result.target = target
+            return result
+
         # 2. Scope validation (fail-closed — out-of-scope/SSRF targets are denied)
         if target and eng_id:
             from urllib.parse import urlparse
@@ -323,6 +332,13 @@ class AsyncToolRunner:
         # 1. Dangerous-arg detection
         if runner.is_dangerous(tool, args):
             raise SecurityError(f"Blocked dangerous payload: {tool} {' '.join(args)}")
+
+        _missing_env = runner._missing_required_env(tool)
+        if _missing_env:
+            result = runner._missing_env_result(tool, args, _missing_env)
+            if target:
+                result.target = target
+            return result
 
         # 2. Scope validation (SSRF + scope)
         if target and eng_id:

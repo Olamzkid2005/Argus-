@@ -110,6 +110,10 @@ def _emit_spec(tool) -> str:
     lines.append(f"    timeoutMs: {int(tool.timeout) * 1000},")
     env = ", ".join(_ts_string(str(v)) for v in (tool.required_env or ()))
     lines.append(f"    requiredEnv: [{env}],")
+    optional_env = ", ".join(
+        _ts_string(str(v)) for v in (getattr(tool, "optional_env", ()) or ())
+    )
+    lines.append(f"    optionalEnv: [{optional_env}],")
     phases = ", ".join(_ts_string(str(p)) for p in (tool.phases or []))
     lines.append(f"    phases: [{phases}],")
     # An unknown risk tier must never silently become low risk: unclassified

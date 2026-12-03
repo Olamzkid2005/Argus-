@@ -141,6 +141,7 @@ def _build_tool_registration(data: dict) -> str:
     timeout = data.get("timeout", 300)
     requires_obj = _build_requires(data)
     required_env = [str(v) for v in (data.get("required_env") or [])]
+    optional_env = [str(v) for v in (data.get("optional_env") or [])]
 
     # Phases: use explicit YAML phases if provided, otherwise derive from
     # capabilities. `disabled: true` is the only way to express "no phase":
@@ -186,6 +187,9 @@ def _build_tool_registration(data: dict) -> str:
     if required_env:
         env_str = ", ".join(f'"{v}"' for v in required_env)
         lines.append(_indent(f"required_env=({env_str},),"))
+    if optional_env:
+        env_str = ", ".join(f'"{v}"' for v in optional_env)
+        lines.append(_indent(f"optional_env=({env_str},),"))
     if priority is not None:
         lines.append(_indent(f"priority={priority},"))
     if cost:

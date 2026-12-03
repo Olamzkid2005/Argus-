@@ -6,6 +6,7 @@ Tests for Tool Runner
 
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -89,6 +90,51 @@ class TestToolRunner:
         assert "TMPDIR" in env
         # Should not have dangerous variables
         assert "LD_PRELOAD" not in env
+
+    def test_locked_env_copies_declared_optional_token_only_to_its_tool(self, monkeypatch):
+        """GITHUB_TOKEN is per-tool, never ambient for every scanner."""
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_argus_test_token")
+
+        github_env = self.runner._locked_env("github-endpoints")
+        nuclei_env = self.runner._locked_env("nuclei")
+
+        assert github_env["GITHUB_TOKEN"] == "ghp_argus_test_token"
+        assert "GITHUB_TOKEN" not in nuclei_env
+
+    def test_locked_env_copies_declared_required_token(self, monkeypatch):
+        import tool_definitions
+
+        monkeypatch.setenv("ARGUS_TEST_REQUIRED_KEY", "required-value")
+        declared = tool_definitions.TOOLS["github-endpoints"]
+        monkeypatch.setitem(
+            tool_definitions.TOOLS,
+            "github-endpoints",
+            replace(declared, required_env=("ARGUS_TEST_REQUIRED_KEY",)),
+        )
+
+        env = self.runner._locked_env("github-endpoints")
+
+        assert env["ARGUS_TEST_REQUIRED_KEY"] == "required-value"
+
+    def test_missing_required_env_refuses_without_spawning(self, monkeypatch):
+        import tool_definitions
+
+        monkeypatch.delenv("ARGUS_TEST_UNSET_KEY", raising=False)
+        declared = tool_definitions.TOOLS["github-endpoints"]
+        monkeypatch.setitem(
+            tool_definitions.TOOLS,
+            "github-endpoints",
+            replace(declared, required_env=("ARGUS_TEST_UNSET_KEY",)),
+        )
+
+        with patch("tools.tool_runner.subprocess.run") as spawn:
+            result = self.runner.run(
+                "github-endpoints", ["-d", "example.com"], timeout=5
+            )
+
+        assert result.status == ToolStatus.SKIPPED
+        assert "ARGUS_TEST_UNSET_KEY" in result.error_message
+        spawn.assert_not_called()
 
     def test_sandbox_directory_exists(self):
         """Test that sandbox directory is created"""

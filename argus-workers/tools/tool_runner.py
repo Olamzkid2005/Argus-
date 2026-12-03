@@ -38,6 +38,7 @@ from tools.circuit_breaker import (
     CircuitOpenError,
     ToolCircuitBreakerManager,
 )
+from tools.tool_utils import env_for_declared_vars
 from tools.process_ownership import get_process_registry
 from tracing import ExecutionSpan, StructuredLogger
 from utils.error_hints import build_error_hint
@@ -362,6 +363,50 @@ class ToolRunner:
 
     _PYTHONPATH_CACHE: str | None = None  # class-level cache
 
+    @staticmethod
+    def _declared_tool(tool: str):
+        """The declarative registry entry for *tool*, when one exists."""
+        try:
+            from tool_definitions import TOOLS as _TOOLS
+        except Exception:  # pragma: no cover - definitions always importable
+            return None
+        return _TOOLS.get(tool)
+
+    def _missing_required_env(self, tool: str) -> list[str]:
+        """Required process credentials this tool declares but cannot receive."""
+        declared = self._declared_tool(tool)
+        if declared is None:
+            return []
+        return [
+            var
+            for var in getattr(declared, "required_env", ()) or ()
+            if not os.environ.get(var)
+        ]
+
+    def _missing_env_result(
+        self, tool: str, args: list[str], missing: list[str]
+    ) -> UnifiedToolResult:
+        """Refuse a tool whose required credentials are absent (no spawn)."""
+        reason = (
+            "requires environment variable(s) not set: "
+            f"{', '.join(missing)}"
+        )
+        result = UnifiedToolResult(
+            tool_name=tool,
+            command=[tool, *args],
+            target=self._extract_target(args) or "",
+            status=ToolStatus.SKIPPED,
+            error_type="MissingCredentials",
+            error_message=reason,
+            error_detail=reason,
+            fix_hint=(
+                "Set the required environment variable(s) for the worker "
+                "process before scheduling this tool."
+            ),
+        )
+        result.mark_finished()
+        return result
+
     def _locked_env(self, tool: str = "") -> dict[str, str]:
         """
         Build the subprocess environment portably.
@@ -464,6 +509,19 @@ class ToolRunner:
             _val = os.environ.get(_var)
             if _val:
                 env[_var] = _val
+
+        # Declared process credentials are copied only for the tool that names
+        # them. This is deliberately separate from the per-identity
+        # ARGUS_AUTH_* overlay: a provider token is process-wide, while a login
+        # session belongs to one engagement and identity.
+        declared = self._declared_tool(tool)
+        if declared is not None:
+            env.update(
+                env_for_declared_vars(
+                    getattr(declared, "required_env", ()),
+                    getattr(declared, "optional_env", ()),
+                )
+            )
 
         # For web scanning tools, strip proxy so they can reach the internet
         # Semgrep will get proxy settings from parent environment (for validation fallback)
@@ -725,6 +783,13 @@ class ToolRunner:
                 )
                 result.mark_finished()
                 return result
+
+        # A tool whose genuinely required credentials cannot reach its child can
+        # only fail. Refuse before cache lookup so a stale successful result
+        # cannot hide the missing credential.
+        _missing_env = self._missing_required_env(tool)
+        if _missing_env:
+            return self._missing_env_result(tool, args, _missing_env)
 
         # Cache check — skip on NO_CACHE and REFRESH modes
         import hashlib
@@ -1193,6 +1258,10 @@ class ToolRunner:
         # Safety check — mirror run()'s is_dangerous guard
         if self.is_dangerous(tool, args):
             raise SecurityError(f"Blocked dangerous payload: {tool} {' '.join(args)}")
+
+        _missing_env = self._missing_required_env(tool)
+        if _missing_env:
+            return self._missing_env_result(tool, args, _missing_env)
 
         env = self._locked_env(tool)
 

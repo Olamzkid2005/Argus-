@@ -70,6 +70,7 @@ def register_delegates(
                 risk_level=spec.get("risk_level"),
                 disabled_reason=spec.get("disabled_reason"),
                 required_env=tuple(spec.get("required_env") or ()),
+                optional_env=tuple(spec.get("optional_env") or ()),
             )
         )
         count += 1

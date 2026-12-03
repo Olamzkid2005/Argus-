@@ -656,7 +656,7 @@ export const GithubEndpointsTool = Tool.define(
   "github-endpoints",
   Effect.gen(function* () {
     return {
-      description: "Public repository search for target references, no token (github-endpoints equivalent)",
+      description: "Public repository search for target references; uses GITHUB_TOKEN when configured, otherwise the unauthenticated public API (github-endpoints equivalent)",
       parameters: GithubEndpointsToolParameters,
       execute: (params: Schema.Schema.Type<typeof GithubEndpointsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
