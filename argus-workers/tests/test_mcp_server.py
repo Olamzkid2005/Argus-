@@ -1851,6 +1851,204 @@ class TestRequiredEnvDisablesATool:
         assert token not in str(unrelated.get("meta", {}))
 
 
+class TestMcpToolEnvironmentIsolation:
+    """A tool child receives process plumbing plus only its declared credentials.
+
+    The MCP path used to copy the whole parent environment and then remove a
+    fixed ``BLOCKED_ENV_VARS`` list. Any sensitive variable missing from that
+    list — the documented ``CYBER_MODEL_API_KEY``, a ``DB_PASSWORD``, a
+    ``STRIPE_SECRET_KEY`` — therefore reached scanners that never declared it.
+    The child environment is now built from scratch (`OPERATIONAL_ENV_VARS`
+    plus the definition's own required/optional names), and every test here
+    inspects the environment a real local fixture child actually received.
+    No network requests and no real credentials: the values are throwaway
+    fixture strings.
+    """
+
+    FIXTURE = Path(__file__).resolve().parent / "fixtures" / "env_dump.py"
+
+    def _child_env(
+        self,
+        *,
+        name="env-fixture",
+        required_env=(),
+        optional_env=(),
+        arguments=None,
+        engagement_id=None,
+    ):
+        import json
+        import sys
+
+        import mcp_server as ms
+
+        server = ms.MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        server.register_tool(
+            ms.ToolDefinition(
+                name=name,
+                command=sys.executable,
+                args=[str(self.FIXTURE)],
+                parameters=[],
+                required_env=tuple(required_env),
+                optional_env=tuple(optional_env),
+            )
+        )
+
+        result = server.call_tool(
+            name,
+            dict(arguments or {}),
+            cache_mode="no_cache",
+            engagement_id=engagement_id,
+        )
+
+        assert result["isError"] is False, result
+        payload = json.loads(result["content"][0]["text"].strip().splitlines()[-1])
+        return payload["env"]
+
+    def test_undeclared_sensitive_parent_variables_never_reach_a_child(self, monkeypatch):
+        import json
+
+        secrets = {
+            "CYBER_MODEL_API_KEY": "cyber-fixture-undeclared",
+            "DB_PASSWORD": "db-fixture-undeclared",
+            "STRIPE_SECRET_KEY": "stripe-fixture-undeclared",
+        }
+        for _name, _value in secrets.items():
+            monkeypatch.setenv(_name, _value)
+
+        env = self._child_env()
+
+        for _name, _value in secrets.items():
+            assert _name not in env, f"{_name} leaked into an unrelated child"
+            assert _value not in json.dumps(env)
+        # Operational plumbing still reaches the child.
+        assert env["PATH"]
+        if os.environ.get("HOME"):
+            assert env["HOME"] == os.environ["HOME"]
+
+    def test_undeclared_vcs_and_provider_tokens_never_reach_a_child(self, monkeypatch):
+        import json
+
+        secrets = {
+            "GITHUB_TOKEN": "ghp_fixture_undeclared",
+            "OPENAI_API_KEY": "sk-fixture-undeclared",
+            "AWS_SECRET_ACCESS_KEY": "aws-fixture-undeclared",
+            "ARGUS_AUTH_BEARER": "identity-fixture-undeclared",
+            "UNRELATED_SETTING": "plain-fixture-undeclared",
+        }
+        for _name, _value in secrets.items():
+            monkeypatch.setenv(_name, _value)
+
+        env = self._child_env()
+
+        for _name, _value in secrets.items():
+            assert _name not in env, f"{_name} leaked into an unrelated child"
+            assert _value not in json.dumps(env)
+
+    def test_declared_optional_credential_reaches_only_its_child(self, monkeypatch):
+        token = "ghp_fixture_declared_optional"
+        monkeypatch.setenv("GITHUB_TOKEN", token)
+
+        declared = self._child_env(optional_env=("GITHUB_TOKEN",))
+        unrelated = self._child_env(name="unrelated-env-fixture")
+
+        assert declared["GITHUB_TOKEN"] == token
+        assert "GITHUB_TOKEN" not in unrelated
+
+    def test_declared_required_credential_reaches_its_child(self, monkeypatch):
+        value = "fixture-required-value"
+        monkeypatch.setenv("ARGUS_TEST_REQUIRED_KEY", value)
+
+        env = self._child_env(required_env=("ARGUS_TEST_REQUIRED_KEY",))
+
+        assert env["ARGUS_TEST_REQUIRED_KEY"] == value
+
+    def test_missing_optional_credential_does_not_prevent_spawning(self, monkeypatch, tmp_path):
+        marker = tmp_path / "spawned"
+        monkeypatch.setenv("ARGUS_ENV_FIXTURE_MARKER", str(marker))
+        monkeypatch.delenv("ARGUS_TEST_MISSING_OPTIONAL_XYZ", raising=False)
+
+        env = self._child_env(
+            optional_env=("ARGUS_TEST_MISSING_OPTIONAL_XYZ", "ARGUS_ENV_FIXTURE_MARKER"),
+        )
+
+        assert marker.exists(), "a missing optional credential must not prevent the spawn"
+        assert "ARGUS_TEST_MISSING_OPTIONAL_XYZ" not in env
+
+    def test_missing_required_credential_still_refuses_before_spawning(
+        self, monkeypatch, tmp_path
+    ):
+        import sys
+
+        import mcp_server as ms
+
+        monkeypatch.delenv("ARGUS_TEST_UNSET_KEY", raising=False)
+        marker = tmp_path / "spawned"
+        monkeypatch.setenv("ARGUS_ENV_FIXTURE_MARKER", str(marker))
+        server = ms.MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        server.register_tool(
+            ms.ToolDefinition(
+                name="missing-required-env-fixture",
+                command=sys.executable,
+                args=[str(self.FIXTURE)],
+                parameters=[],
+                required_env=("ARGUS_TEST_UNSET_KEY",),
+                optional_env=("ARGUS_ENV_FIXTURE_MARKER",),
+            )
+        )
+
+        result = server.call_tool(
+            "missing-required-env-fixture", {}, cache_mode="no_cache"
+        )
+
+        assert result["isError"] is True
+        assert "ARGUS_TEST_UNSET_KEY" in result["content"][0]["text"]
+        # The fixture writes this marker when it runs: absent proves no spawn.
+        assert not marker.exists()
+
+    def test_authorized_identity_overlay_still_applies(self, monkeypatch):
+        import json
+
+        from agent import auth_env
+
+        inherited = "inherited-identity-fixture-must-not-leak"
+        monkeypatch.setenv("ARGUS_AUTH_BEARER", inherited)
+        auth_env.clear()
+        auth_env.register_identity(
+            "alice@example.com",
+            headers={"Authorization": "Bearer alice-fixture"},
+            cookies={"session": "alice-fixture-cookie"},
+            bearer="alice-fixture-bearer",
+            csrf_token="alice-fixture-csrf",
+            engagement_id="eng-fixture",
+        )
+        try:
+            env = self._child_env(
+                name="llm_polyglot",
+                arguments={"identity": "alice@example.com"},
+                engagement_id="eng-fixture",
+            )
+        finally:
+            auth_env.clear()
+
+        assert json.loads(env["ARGUS_AUTH_HEADERS"]) == {
+            "Authorization": "Bearer alice-fixture"
+        }
+        assert json.loads(env["ARGUS_AUTH_COOKIES"]) == {"session": "alice-fixture-cookie"}
+        assert env["ARGUS_AUTH_BEARER"] == "alice-fixture-bearer"
+        assert env["ARGUS_CSRF_TOKEN"] == "alice-fixture-csrf"
+        # The inherited value must not survive alongside the authorized one.
+        assert inherited not in json.dumps(env)
+
+    def test_parent_environment_values_are_not_mutated(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_fixture_parent_untouched")
+        monkeypatch.setenv("CYBER_MODEL_API_KEY", "cyber-fixture-parent-untouched")
+        before = dict(os.environ)
+
+        self._child_env(optional_env=("GITHUB_TOKEN",))
+
+        assert dict(os.environ) == before
+
+
 class TestDisabledFlagInYaml:
     """`disabled: true` is the only way a YAML file can express `phases=[]`.
 

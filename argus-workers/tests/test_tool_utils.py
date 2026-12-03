@@ -131,3 +131,105 @@ class TestShadowedNativeTools:
         _path_with(monkeypatch, empty)
         assert resolve_tool_binary("nuclei") is None
         assert shadowing_diagnostic("nuclei") is None
+
+
+class TestIsSensitiveEnvName:
+    """Credential-name classification: the one source of "this is a secret".
+
+    A fixed blocklist was the hole: a sensitive variable nobody added to it —
+    ``CYBER_MODEL_API_KEY`` is documented but was not listed — still reached
+    tool children. Classification by name cannot have that gap.
+    """
+
+    def test_credential_shaped_names_are_sensitive(self):
+        for name in (
+            "GITHUB_TOKEN",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "DB_PASSWORD",
+            "ARGUS_AUTH_REFRESH_TOKEN",
+            "PGPASSWORD",
+            "SERVICE_CREDENTIALS",
+            "CYBER_MODEL_API_KEY",
+            "STRIPE_SECRET_KEY",
+        ):
+            assert tool_utils.is_sensitive_env_name(name), name
+
+    def test_operational_names_are_not_sensitive(self):
+        for name in ("PATH", "HOME", "TMPDIR", "LANG", "ARGUS_SCOPE_MODE"):
+            assert not tool_utils.is_sensitive_env_name(name), name
+
+
+class TestBuildToolProcessEnv:
+    """The MCP child environment: plumbing plus declared names, nothing else.
+
+    Built from scratch, never by copying the parent environment and removing a
+    blocklist — a sensitive variable missing from that blocklist used to leak
+    to an unrelated scanner.
+    """
+
+    def test_undeclared_sensitive_values_are_not_carried(self):
+        parent = {
+            "PATH": "/usr/bin",
+            "HOME": "/home/tester",
+            "GITHUB_TOKEN": "ghp_fixture_undeclared",
+            "CYBER_MODEL_API_KEY": "cyber-fixture-undeclared",
+            "DB_PASSWORD": "db-fixture-undeclared",
+            "STRIPE_SECRET_KEY": "stripe-fixture-undeclared",
+            "UNRELATED_SETTING": "plain-fixture-undeclared",
+        }
+
+        env = tool_utils.build_tool_process_env(environ=parent)
+
+        assert env["PATH"] == "/usr/bin"
+        assert env["HOME"] == "/home/tester"
+        for name in (
+            "GITHUB_TOKEN",
+            "CYBER_MODEL_API_KEY",
+            "DB_PASSWORD",
+            "STRIPE_SECRET_KEY",
+            "UNRELATED_SETTING",
+        ):
+            assert name not in env, name
+
+    def test_declared_values_are_copied_only_when_present(self):
+        parent = {
+            "PATH": "/usr/bin",
+            "ARGUS_TEST_REQUIRED_KEY": "required-fixture",
+            "GITHUB_TOKEN": "ghp_fixture_declared",
+        }
+
+        env = tool_utils.build_tool_process_env(
+            ("ARGUS_TEST_REQUIRED_KEY", "ARGUS_TEST_MISSING_XYZ"),
+            ("GITHUB_TOKEN", "ARGUS_TEST_MISSING_OPTIONAL_XYZ"),
+            environ=parent,
+        )
+
+        assert env["ARGUS_TEST_REQUIRED_KEY"] == "required-fixture"
+        assert env["GITHUB_TOKEN"] == "ghp_fixture_declared"
+        # Declared but unset — omitted, never synthesized.
+        assert "ARGUS_TEST_MISSING_XYZ" not in env
+        assert "ARGUS_TEST_MISSING_OPTIONAL_XYZ" not in env
+
+    def test_a_declaration_authorizes_a_credential_shaped_name(self):
+        parent = {"PATH": "/usr/bin", "CYBER_MODEL_API_KEY": "cyber-fixture-declared"}
+
+        env = tool_utils.build_tool_process_env(
+            optional_env=("CYBER_MODEL_API_KEY",),
+            environ=parent,
+        )
+
+        assert env["CYBER_MODEL_API_KEY"] == "cyber-fixture-declared"
+
+    def test_overrides_apply_without_mutating_the_parent(self):
+        parent = {"PATH": "/usr/bin", "GITHUB_TOKEN": "ghp_fixture_parent_untouched"}
+        before = dict(parent)
+
+        env = tool_utils.build_tool_process_env(
+            environ=parent,
+            overrides={"PATH": "/opt/argus-tools:/usr/bin", "PLAYWRIGHT_BROWSERS_PATH": "/browsers"},
+        )
+
+        assert env["PATH"] == "/opt/argus-tools:/usr/bin"
+        assert env["PLAYWRIGHT_BROWSERS_PATH"] == "/browsers"
+        assert parent == before

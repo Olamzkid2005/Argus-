@@ -1,10 +1,14 @@
 """
-Tool Utilities — shared PATH resolution and binary discovery.
+Tool Utilities — shared PATH resolution, binary discovery and child env.
 
 Consolidates the augmented PATH logic that was duplicated across:
   - tool_definitions.py::is_tool_available()
   - tool_runner.py::_resolve_tool_path()
   - mcp_bridge.py::_is_binary_available()
+
+Also holds the one credential-name classification and the one explicit child
+environment builder, so every subprocess path — the MCP server and the
+in-process ToolRunner — agrees on what a tool may receive.
 
 Usage:
     from tools.tool_utils import is_tool_available, resolve_tool_binary
@@ -14,10 +18,165 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+#: Environment a tool child receives in addition to the variables its own
+#: definition declares. Process plumbing, Python and browser runtime
+#: configuration, and the engagement-scoped pass-through values the MCP worker
+#: already forwards. None of these is a credential; a name that identifies a
+#: credential is never copied even if it appears here (see
+#: :func:`is_sensitive_env_name`). Nothing else is inherited, so no undeclared
+#: secret becomes ambient for a child.
+OPERATIONAL_ENV_VARS: tuple[str, ...] = (
+    # Process plumbing.
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TZ",
+    "TERM",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    # Python runtime configuration (a shim must run under the same interpreter
+    # settings whether the worker launches it directly or through a tool).
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PYTHONUNBUFFERED",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONIOENCODING",
+    "PYTHONWARNINGS",
+    "VIRTUAL_ENV",
+    "VIRTUAL_ENV_PROMPT",
+    # Browser runtime configuration for the playwright/BOLA/XSS verifiers.
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "PLAYWRIGHT_BROWSER",
+    "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD",
+    "CHROME_PATH",
+    "CHROMIUM_PATH",
+    "PUPPETEER_EXECUTABLE_PATH",
+    "PUPPETEER_CACHE_DIR",
+    "FONTCONFIG_FILE",
+    "FONTCONFIG_PATH",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "BROWSER",
+    # Windows process plumbing: without these a child cannot load its own DLLs.
+    "SYSTEMROOT",
+    "SystemRoot",
+    "COMSPEC",
+    "PATHEXT",
+    "WINDIR",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "USERPROFILE",
+    # Engagement-scoped pass-through (mirrors ToolRunner._locked_env): coverage
+    # ledger, local LLM route and the operator's tool search paths.
+    "ARGUS_COVERAGE_FILE",
+    "ARGUS_COVERAGE_BUDGET",
+    "OLLAMA_HOST",
+    "ARGUS_LOCAL_MODEL",
+    "OLLAMA_MODEL",
+    "ARGUS_EXTRA_PATH",
+    "ARGUS_NUCLEI_TEMPLATES",
+    # Operator-configured state locations and budgets the shims read: paths and
+    # numbers, never credentials. Without them a shim silently falls back to a
+    # different database, cache directory or budget than the one the run
+    # configured.
+    "ARGUS_CONTINUITY_DB",
+    "ARGUS_LOCAL_DB",
+    "ARGUS_TOOL_CACHE_DIR",
+    "ARGUS_LOCAL_LLM_BUDGET",
+    "ARGUS_LOCAL_LLM_TIMEOUT",
+    "ARGUS_LOGIN_BUDGET_SECONDS",
+    "ARGUS_DEADLINE_AT",
+    # An operator TLS opt-in the run already decided; the child must not reach
+    # a different verdict than the rest of the engagement.
+    "ARGUS_INSECURE_TLS",
+    # The run's scope decision, read by the tool-level guard inside the child;
+    # the worker already authorized the target, and the child must agree rather
+    # than fall back to its own fail-closed default.
+    "ARGUS_SCOPE_MODE",
+    "ARGUS_ALLOWED_TARGETS",
+    "ARGUS_BLOCKED_TARGETS",
+    "ARGUS_ALLOW_INTERNAL_TARGETS",
+    "ARGUS_ALLOW_UNSCOPED",
+)
+
+#: Names that identify a credential. Undeclared ones are never inherited, and
+#: this also keeps an operational entry from ever naming one (defense in
+#: depth). A variable a tool explicitly declares is unaffected: the declaration
+#: is the authorization.
+_SENSITIVE_ENV_PATTERN = re.compile(
+    r"(?:^|_)(?:TOKEN|TOKENS|KEY|KEYS|SECRET|SECRETS|PASSWORD|PASSWORDS|PASSWD|"
+    r"PASSPHRASE|CREDENTIAL|CREDENTIALS|AUTH|SESSION|COOKIE|COOKIES|CERT|"
+    r"CERTIFICATE|PRIVATE)(?:_|$)",
+    re.IGNORECASE,
+)
+
+#: Credential families that are sensitive even when the suffix reads innocently.
+SENSITIVE_ENV_PREFIXES: tuple[str, ...] = (
+    "ARGUS_AUTH_",
+    "AWS_",
+    "AZURE_",
+    "ARM_",
+    "GOOGLE_",
+    "GCP_",
+    "GITHUB_",
+    "GITLAB_",
+    "BITBUCKET_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "COHERE_",
+    "HUGGINGFACE_",
+    "HF_",
+    "DATABASE_",
+    "DB_",
+    "PGHOST",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGDATABASE",
+    "PGSSLMODE",
+    "MONGO",
+    "REDIS_",
+    "VAULT_",
+    "DOCKER_",
+    "NPM_",
+    "SLACK_",
+    "SENDGRID_",
+    "STRIPE_",
+    "TWILIO_",
+    "DIGITALOCEAN_",
+    "SSH_",
+)
+
+
+def is_sensitive_env_name(name: str) -> bool:
+    """True when *name* looks like a credential rather than process plumbing."""
+    upper = str(name).upper()
+    if upper.startswith(SENSITIVE_ENV_PREFIXES):
+        return True
+    return bool(_SENSITIVE_ENV_PATTERN.search(upper))
 
 
 def env_for_declared_vars(
@@ -48,6 +207,44 @@ def env_for_declared_vars(
         if value:
             values[var] = value
     return values
+
+
+def build_tool_process_env(
+    required_env: object = (),
+    optional_env: object = (),
+    environ: Mapping[str, str] | None = None,
+    overrides: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """The explicit environment one tool child runs with. Nothing inherited.
+
+    Built from scratch, never from a copy of the parent environment: an
+    undeclared secret cannot leak by being absent from a blocklist. Exactly two
+    groups are included — operational plumbing (see ``OPERATIONAL_ENV_VARS``)
+    and the variables this definition declares through ``required_env`` /
+    ``optional_env`` — and a declared value is copied only when it is set.
+
+    Required and optional credentials are treated identically here: a missing
+    *required* variable is the registry's disabled-state decision (see
+    ``ToolDefinition.required_env``), never this builder's; a missing
+    *optional* one is simply absent and must not make the tool unavailable.
+
+    ``ARGUS_AUTH_*`` identity credentials are deliberately not operational: they
+    are per-engagement and per-identity, so the caller applies only the
+    authorized overlay for this invocation on top of the result. Values are
+    never logged or serialized here, only copied.
+    """
+    source = os.environ if environ is None else environ
+    env: dict[str, str] = {}
+    for name in OPERATIONAL_ENV_VARS:
+        if is_sensitive_env_name(name):
+            continue
+        value = source.get(name)
+        if value:
+            env[name] = value
+    env.update(env_for_declared_vars(required_env, optional_env, dict(source)))
+    if overrides:
+        env.update({str(k): str(v) for k, v in overrides.items() if v})
+    return env
 
 
 def get_augmented_path() -> str:

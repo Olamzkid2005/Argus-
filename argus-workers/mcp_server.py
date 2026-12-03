@@ -54,7 +54,10 @@ from config.llm_env import InvalidWorkerLlmConfig, set_worker_llm_config
 from llm_client import LLMClient
 from tool_core.parser import dispatch, has_parser
 from tools.scope_validator import ScopeViolationError
-from tools.tool_utils import env_for_declared_vars, resolve_tool_binary
+from tools.tool_utils import (
+    build_tool_process_env,
+    resolve_tool_binary,
+)
 
 
 def scope_validator_for_engagement(engagement_id: str):
@@ -1563,54 +1566,23 @@ class MCPServer:
         self._execution_stats[name]["calls"] += 1
 
         try:
-            # Build a locked-down environment to prevent credential leakage
-            # to subprocesses (same pattern as ToolRunner._locked_env).
-            _env = os.environ.copy()
-            # Strip sensitive variables that should not leak to tool subprocesses
-            BLOCKED_ENV_VARS = {
-                "DATABASE_URL",
-                "REDIS_URL",
-                "OPENAI_API_KEY",
-                "LLM_API_KEY",
-                "REFUSELESS_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "GEMINI_API_KEY",
-                "AZURE_OPENAI_API_KEY",
-                "OPENROUTER_API_KEY",
-                "AWS_SECRET_ACCESS_KEY",
-                "AWS_ACCESS_KEY_ID",
-                "AWS_SESSION_TOKEN",
-                "GITLAB_TOKEN",
-                "GITHUB_TOKEN",
-                "SLACK_TOKEN",
-                "ARGUS_API_KEY",
-                "ARGUS_ALLOWED_GIT_HOSTS",
-                # Auth never survives from the parent process: every session
-                # in it shares this environment. A child receives only the
-                # overlay built below, for its engagement and identity.
-                "ARGUS_AUTH_HEADERS",
-                "ARGUS_AUTH_COOKIES",
-                "ARGUS_AUTH_BEARER",
-                "ARGUS_CSRF_TOKEN",
-                "ARGUS_API_AUTH_HEADER",
-            }
-            for _key in BLOCKED_ENV_VARS:
-                _env.pop(_key, None)
+            # Build an explicitly scoped environment: process plumbing plus the
+            # variables this definition declares (required and optional), and
+            # nothing else. Built from scratch rather than by copying the parent
+            # environment and removing a fixed blocklist, because a sensitive
+            # variable missing from any blocklist — CYBER_MODEL_API_KEY,
+            # DB_PASSWORD, a provider token — would otherwise leak to an
+            # unrelated child. This is the same approach as the TUI's
+            # buildNativeToolEnv.
+            _env = build_tool_process_env(
+                getattr(tool, "required_env", ()),
+                getattr(tool, "optional_env", ()),
+            )
             # Use the same augmented PATH as the availability check so the
             # binary that was found is the binary that runs (see
             # _augmented_tool_path).
             _env["PATH"] = _augmented_tool_path()
             _env.update(_tool_environment_overrides())
-            # Process-level credentials are per-tool only: copy the names this
-            # definition declares (required and optional) and nothing else. A
-            # token such as GITHUB_TOKEN therefore reaches github-endpoints when
-            # configured and never becomes ambient for other scanners.
-            _env.update(
-                env_for_declared_vars(
-                    getattr(tool, "required_env", ()),
-                    getattr(tool, "optional_env", ()),
-                )
-            )
             _env["PYTHONDONTWRITEBYTECODE"] = "1"
 
             # Credentials are per-identity and per-tool: only a tool whose
