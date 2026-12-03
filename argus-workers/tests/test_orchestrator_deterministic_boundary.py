@@ -361,6 +361,74 @@ class TestExecutionScopeAuthorization:
         assert result.status == ToolStatus.SCOPE_ERROR
         assert orch.tool_runner.calls == []
 
+    def test_empty_run_allowlist_denies_before_dispatch_even_when_unscoped(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+        orch = _orch()
+        orch.allowed_targets = []
+        orch.blocked_targets = []
+        orch.scope_mode = "allowlist"
+
+        with patch("feature_flags.is_enabled", side_effect=_flags(True)):
+            engine = orch._pipeline_execution_engine()
+        result = EngineToolRunner(engine).run(
+            "nuclei", ["https://example.com"], timeout=5
+        )
+
+        assert result.success is False
+        assert result.status == ToolStatus.SCOPE_ERROR
+        assert orch.tool_runner.calls == []
+        assert orch.engagement_state.tool_history[-1].status == "scope_error"
+
+    def test_empty_explicit_scope_denies_before_dispatch_despite_a_permissive_run_scope(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+        orch = _orch()  # its run scope authorizes example.com
+
+        with patch("feature_flags.is_enabled", side_effect=_flags(True)):
+            engine = orch._pipeline_execution_engine(authorized_scope={})
+        result = EngineToolRunner(engine).run(
+            "nuclei", ["https://example.com"], timeout=5
+        )
+
+        assert result.success is False
+        assert result.status == ToolStatus.SCOPE_ERROR
+        assert orch.tool_runner.calls == []
+        assert orch.engagement_state.tool_history[-1].status == "scope_error"
+
+    def test_deterministic_only_run_with_an_empty_allowlist_never_dispatches(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+        orch = _orch()
+        orch.allowed_targets = []
+        orch.blocked_targets = []
+        spy = PipelineSpy()
+
+        with (
+            patch.dict(_DR_NS, {"execute_scan_pipeline": spy}),
+            patch("feature_flags.is_enabled", side_effect=_flags(True)),
+            patch("orchestrator_pkg.custom_rules.CustomRulesService"),
+            patch("orchestrator_pkg.orchestrator.emit_thinking"),
+            patch.object(Orchestrator, "_publish_scope", return_value=None),
+        ):
+            orch.run_scan(
+                {
+                    "type": "scan",
+                    "targets": ["https://example.com"],
+                    "scope": {"mode": "allowlist", "allowed_targets": []},
+                    "budget": {},
+                    "recon_context": ReconContext(target_url="https://example.com"),
+                    "scan_mode": "deterministic",
+                }
+            )
+
+        assert spy.runners, "the deterministic pipeline never ran"
+        assert orch.tool_runner.calls == []
+        assert orch.engagement_state.tool_history[-1].status == "scope_error"
+
     def test_streaming_is_authorized_before_the_inner_runner(self):
         orch = _orch()
         with patch("feature_flags.is_enabled", side_effect=_flags(True)):

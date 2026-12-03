@@ -1341,6 +1341,13 @@ class ExecutionScopeValidator:
        environment allowlist, explicit unscoped override, or deny-all;
     3. the published run scope (``mode``/``allowed_targets``/``blocked_targets``).
 
+    Absent authority and explicitly empty authority are different statements.
+    ``None`` means the caller supplied no scope, so the resolution above applies;
+    an empty ``authorized_scope`` (``{}``) or an empty run allowlist means the
+    caller supplied a scope that authorizes nothing, and no wider source —
+    environment allowlist, ``ARGUS_ALLOW_UNSCOPED``, or another authority — may
+    replace it.
+
     An unreadable authority stays fail-closed: the run scope is not consulted,
     because an outage must not turn into a different authorization source.
     """
@@ -1368,7 +1375,12 @@ class ExecutionScopeValidator:
         self.source = ""
         key_parts: list[str] = []
 
-        if authorized_scope:
+        if authorized_scope is not None:
+            # ``None`` means "the caller supplied no scope", but ``{}`` states
+            # that no target is authorized. Folding the two together let an
+            # explicit empty scope fall through to the environment allowlist or
+            # ``ARGUS_ALLOW_UNSCOPED`` — a wider authority than the caller gave.
+            normalized = normalize_scope(authorized_scope)
             self._legacy = ScopeValidator(
                 self.engagement_id,
                 authorized_scope,
@@ -1376,11 +1388,13 @@ class ExecutionScopeValidator:
                 policy=POLICY_ALLOWLIST,
             )
             self.source = "explicit_authorized_scope"
-            key_parts.append(
-                "explicit:"
-                + scope_fingerprint(
-                    POLICY_ALLOWLIST, normalize_scope(authorized_scope)
+            if not (normalized["domains"] or normalized["ipRanges"]):
+                self._deny_reason = (
+                    "an explicit authorized scope was supplied but authorizes "
+                    "no domains or IP ranges"
                 )
+            key_parts.append(
+                "explicit:" + scope_fingerprint(POLICY_ALLOWLIST, normalized)
             )
         else:
             effective = resolve_effective_scope(self.engagement_id)
@@ -1405,24 +1419,27 @@ class ExecutionScopeValidator:
             # deny_all: the engagement states nothing. A published run scope may
             # still state an authorization (the local/TUI path), checked below.
 
-        if run_scope:
+        if run_scope is not None:
+            # A supplied run scope is authoritative even when its lists are
+            # empty: ``mode="allowlist"`` with no entries authorizes nothing,
+            # and dropping it here substituted the engagement's or the
+            # environment's broader authority for the run's own statement.
             mode = str(run_scope.get("mode") or "allowlist").strip().lower()
             allowed = [str(item) for item in (run_scope.get("allowed_targets") or [])]
             blocked = [str(item) for item in (run_scope.get("blocked_targets") or [])]
-            if allowed or blocked or mode in ("open", "warn"):
-                self._run_scope = (mode, allowed, blocked)
-                key_parts.append(
-                    "run:"
-                    + json.dumps(
-                        {
-                            "mode": mode,
-                            "allowed": sorted(allowed),
-                            "blocked": sorted(blocked),
-                        },
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
+            self._run_scope = (mode, allowed, blocked)
+            key_parts.append(
+                "run:"
+                + json.dumps(
+                    {
+                        "mode": mode,
+                        "allowed": sorted(allowed),
+                        "blocked": sorted(blocked),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
                 )
+            )
 
         self.cache_key = "|".join(key_parts)
 

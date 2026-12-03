@@ -108,6 +108,149 @@ class TestRunScope:
         assert first.cache_key != second.cache_key
 
 
+class TestExplicitEmptyScope:
+    """An explicit ``{}`` authorizes nothing and is never replaced.
+
+    ``None`` (no scope supplied) and ``{}`` (a scope that authorizes nothing)
+    are different statements; the empty one must not fall through to the
+    environment allowlist, ``ARGUS_ALLOW_UNSCOPED``, or the run scope.
+    """
+
+    def test_empty_explicit_scope_ignores_the_environment_allowlist(self, monkeypatch):
+        monkeypatch.setenv("ARGUS_SCOPE_MODE", "allowlist")
+        # This allowlist would authorize the target on its own.
+        monkeypatch.setenv("ARGUS_ALLOWED_TARGETS", "example.com")
+
+        validator = build_execution_scope_validator(ENGAGEMENT, authorized_scope={})
+
+        assert validator.source == "explicit_authorized_scope"
+        assert _denies(validator, "https://example.com")
+
+    def test_empty_explicit_scope_ignores_the_unscoped_override(self, monkeypatch):
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+
+        validator = build_execution_scope_validator(ENGAGEMENT, authorized_scope={})
+
+        assert _denies(validator, "https://example.com")
+
+    def test_empty_explicit_scope_is_not_reopened_by_an_open_run_scope(self):
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            authorized_scope={},
+            run_scope={"mode": "open", "allowed_targets": [], "blocked_targets": []},
+        )
+
+        assert _denies(validator, "https://example.com")
+
+    def test_empty_explicit_scope_is_enforced_by_validate_safe_target(self):
+        validator = build_execution_scope_validator(ENGAGEMENT, authorized_scope={})
+
+        with pytest.raises(ScopeViolationError):
+            validator.validate_safe_target("https://example.com")
+
+    def test_empty_explicit_scope_and_no_scope_supplied_differ(self, monkeypatch):
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+
+        omitted = build_execution_scope_validator(ENGAGEMENT)
+        explicit_empty = build_execution_scope_validator(ENGAGEMENT, authorized_scope={})
+
+        assert omitted.validate_target("https://example.com") is True
+        assert _denies(explicit_empty, "https://example.com")
+        assert omitted.cache_key != explicit_empty.cache_key
+
+
+class TestEmptyRunAllowlist:
+    """A supplied run scope stays authoritative even with empty lists."""
+
+    def test_empty_run_allowlist_denies_despite_the_unscoped_override(self, monkeypatch):
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "allowlist",
+                "allowed_targets": [],
+                "blocked_targets": [],
+            },
+        )
+
+        assert _denies(validator, "https://example.com")
+
+    def test_empty_run_allowlist_denies_despite_the_environment_allowlist(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("ARGUS_SCOPE_MODE", "allowlist")
+        monkeypatch.setenv("ARGUS_ALLOWED_TARGETS", "example.com")
+
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "allowlist",
+                "allowed_targets": [],
+                "blocked_targets": [],
+            },
+        )
+
+        assert _denies(validator, "https://example.com")
+
+    def test_non_empty_run_allowlist_still_authorizes_its_targets(self, monkeypatch):
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "allowlist",
+                "allowed_targets": ["example.com"],
+                "blocked_targets": [],
+            },
+        )
+
+        assert validator.validate_target("https://example.com") is True
+        assert _denies(validator, "https://evil.test")
+
+    def test_open_run_scope_still_allows_every_target(self):
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={"mode": "open", "allowed_targets": [], "blocked_targets": []},
+        )
+
+        assert validator.validate_target("https://anything.test") is True
+
+    def test_warn_run_scope_still_allows_an_unlisted_target(self):
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={"mode": "warn", "allowed_targets": [], "blocked_targets": []},
+        )
+
+        assert validator.validate_target("https://anything.test") is True
+
+    def test_warn_run_scope_still_enforces_blocked_targets(self):
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "warn",
+                "allowed_targets": [],
+                "blocked_targets": ["*admin.example.com*"],
+            },
+        )
+
+        assert validator.validate_target("https://example.com") is True
+        assert _denies(validator, "https://admin.example.com")
+
+    def test_empty_run_allowlist_changes_the_cache_key(self):
+        omitted = build_execution_scope_validator(ENGAGEMENT)
+        empty = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "allowlist",
+                "allowed_targets": [],
+                "blocked_targets": [],
+            },
+        )
+
+        assert omitted.cache_key != empty.cache_key
+
+
 class TestFailClosed:
     def test_no_authority_at_all_denies_every_target(self):
         validator = build_execution_scope_validator(ENGAGEMENT)
