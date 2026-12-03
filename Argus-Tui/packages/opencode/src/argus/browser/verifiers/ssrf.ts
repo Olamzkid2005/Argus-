@@ -1,6 +1,6 @@
 import type { BrowserEngine } from "../engine"
 import type { VerificationScenario, VerifierResult, EvidencePackage } from "../types"
-import { Confidence } from "../../shared/types"
+import { Confidence, ProofStatus } from "../../shared/types"
 import type { EvidenceCollector } from "../../evidence/collector"
 import { randomUUID, createHash } from "crypto"
 import { tmpdir } from "os"
@@ -30,6 +30,11 @@ export class SSRFVerifier implements VerificationScenario {
   private harDir: string | null = null
   private probeEndpoint = ""
   private probeResults: { url: string; status: number; bodyPreview: string }[] = []
+  private probesAttempted = 0
+  private probesCompleted = 0
+  private controlUrl = ""
+  private controlCompleted = false
+  private controlLeaked = false
 
   // Common SSRF probe payloads targeting internal services.
   // ALL probes are sent THROUGH the vulnerable endpoint (e.g.,
@@ -60,9 +65,10 @@ export class SSRFVerifier implements VerificationScenario {
     "http://[::1]:80",
   ]
 
-  // Markers that indicate SSRF succeeded
-  private static readonly SSRF_SUCCESS_MARKERS = [
-    // Cloud metadata markers
+  // High-signal markers that indicate SSRF succeeded. Generic HTML is
+  // deliberately excluded: every page contains it, so it can neither prove a
+  // server-side request nor serve as a clean control comparison.
+  private static readonly SSRF_PROOF_MARKERS = [
     "instance-id",
     "ami-id",
     "public-keys",
@@ -70,14 +76,9 @@ export class SSRFVerifier implements VerificationScenario {
     "meta-data",
     "availability-zone",
     "local-ipv4",
-    // Local services
     "Thank you for flying nginx",
     "It works!",
-    "Apache",
     "Welcome to nginx",
-    // Generic internal markers
-    "<!DOCTYPE html",
-    "<html",
   ]
 
   constructor(
@@ -115,12 +116,14 @@ export class SSRFVerifier implements VerificationScenario {
     // so the TARGET SERVER makes the internal request, not the browser.
     for (const probe of SSRFVerifier.SSRF_PROBES) {
       const probeUrl = `${this.probeEndpoint}${probe}`
+      this.probesAttempted++
 
       try {
         const page = await this.engine.navigate(probeUrl)
         await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {})
         const body = await page.textContent("body").catch(() => "")
         const status = await page.evaluate(() => (window as any).__statusCode ?? 200).catch(() => 0)
+        if (status > 0) this.probesCompleted++
 
         this.capturedRequests.push(`GET ${probeUrl}`)
         this.capturedResponses.push(`Probe ${probeUrl}: HTTP ${status}`)
@@ -143,10 +146,32 @@ export class SSRFVerifier implements VerificationScenario {
       }
     }
 
+    // Harmless control: the same endpoint pointed at the engagement's own
+    // target. If that control also leaks internal markers, the marker probe is
+    // not caller-controlled and cannot establish SSRF.
+    if (this.probeEndpoint) {
+      const controlUrl = `${this.probeEndpoint}${this.targetUrl}`
+      try {
+        const page = await this.engine.navigate(controlUrl)
+        await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {})
+        const body = (await page.textContent("body").catch(() => "")) ?? ""
+        const status = await page.evaluate(() => (window as any).__statusCode ?? 200).catch(() => 0)
+        this.controlUrl = controlUrl
+        this.controlCompleted = status > 0
+        this.capturedRequests.push(`GET ${controlUrl}`)
+        this.capturedResponses.push(`Control ${controlUrl}: HTTP ${status}`)
+        const lower = body.toLowerCase()
+        this.controlLeaked = SSRFVerifier.SSRF_PROOF_MARKERS.some(m => lower.includes(m.toLowerCase()))
+        await page.close()
+      } catch {
+        this.logs.push(`SSRF harmless control failed: ${controlUrl}`)
+      }
+    }
+
     // Check results for SSRF success markers
     for (const result of this.probeResults) {
       const lowerBody = result.bodyPreview.toLowerCase()
-      const matchedMarkers = SSRFVerifier.SSRF_SUCCESS_MARKERS.filter(m => lowerBody.includes(m.toLowerCase()))
+      const matchedMarkers = SSRFVerifier.SSRF_PROOF_MARKERS.filter(m => lowerBody.includes(m.toLowerCase()))
       if (matchedMarkers.length > 0) {
         // Cloud metadata markers indicate the target reached cloud provider IMDS
         if (result.bodyPreview.includes("instance-id") || result.bodyPreview.includes("ami-id") || result.bodyPreview.includes("security-credentials")) {
@@ -161,18 +186,20 @@ export class SSRFVerifier implements VerificationScenario {
         this.ssrfConfirmed = true
       }
 
-      // Any non-error response through the SSRF endpoint indicates a successful server-side request
-      if (result.status > 0 && result.status < 500) {
-        this.ssrfConfirmed = true
-        this.logs.push(`SSRF: SSRF endpoint responded (HTTP ${result.status}) via ${result.url}`)
-      }
+      // A plain response is not proof: every endpoint answers something. Only
+      // an internal-success marker above establishes a server-side request.
     }
 
     this.logs.push(`SSRF ${this.ssrfConfirmed ? "CONFIRMED" : "not detected"} — metadata_reachable=${this.metadataEndpointReachable}, internal_leak=${this.internalIpLeaked}`)
   }
 
   async verify(): Promise<VerifierResult> {
-    const passed = this.ssrfConfirmed
+    const passed = this.ssrfConfirmed && this.controlCompleted && !this.controlLeaked
+    const proofStatus = passed
+      ? ProofStatus.REPRODUCED
+      : this.controlLeaked || this.probesCompleted === 0
+        ? ProofStatus.INCONCLUSIVE
+        : ProofStatus.NOT_REPRODUCED
 
     const summary = passed
       ? this.metadataEndpointReachable
@@ -180,10 +207,27 @@ export class SSRFVerifier implements VerificationScenario {
         : this.internalIpLeaked
           ? `SSRF confirmed: Internal file content leaked — ${this.getSuccessfulProbes()} probe(s) returned file contents`
           : `SSRF confirmed: ${this.getSuccessfulProbes()} internal endpoint(s) responded to server-side requests`
-      : `SSRF not detected: No internal endpoints responded`
+      : proofStatus === ProofStatus.INCONCLUSIVE
+        ? this.controlLeaked
+          ? "SSRF inconclusive: the harmless control also returned internal markers, so the probe is not caller-controlled"
+          : `SSRF inconclusive: none of the ${this.probesAttempted} probe(s) completed, so absence was not established`
+        : `SSRF not detected: No internal endpoints responded`
+
+    const controls = this.controlCompleted
+      ? [{
+          kind: "harmless-control-url",
+          description: "the same endpoint pointed at the engagement's own target",
+          reference: this.controlUrl,
+          outcome: this.controlLeaked
+            ? "the control also returned internal markers; the probe is not caller-controlled"
+            : "no internal-success markers in the control",
+        }]
+      : []
 
     return {
       passed,
+      proofStatus,
+      controls,
       confidence: passed && this.metadataEndpointReachable ? Confidence.HIGH
         : passed ? Confidence.MEDIUM
         : Confidence.INFORMATIONAL,

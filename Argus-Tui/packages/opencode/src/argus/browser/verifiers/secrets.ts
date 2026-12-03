@@ -1,6 +1,6 @@
 import type { BrowserEngine } from "../engine"
 import type { VerificationScenario, VerifierResult, EvidencePackage } from "../types"
-import { Confidence } from "../../shared/types"
+import { Confidence, ProofStatus } from "../../shared/types"
 import type { EvidenceCollector } from "../../evidence/collector"
 import { randomUUID, createHash } from "crypto"
 import { tmpdir } from "os"
@@ -22,6 +22,10 @@ export class SecretsExposureVerifier implements VerificationScenario {
 
   private logs: string[] = []
   private secretsFound: { type: string; value: string; location: string; confidence: Confidence }[] = []
+  private secretValues = new Set<string>()
+  private controlRequest = ""
+  private controlCompleted = false
+  private controlLeaked = false
   private capturedScreenshots: { data: Buffer; label: string }[] = []
   private capturedResponses: string[] = []
   private capturedRequests: string[] = []
@@ -164,6 +168,7 @@ export class SecretsExposureVerifier implements VerificationScenario {
 
           if (!foundSecrets.has(dedupKey)) {
             foundSecrets.add(dedupKey)
+            if (confidence >= Confidence.HIGH) this.secretValues.add(value)
             this.secretsFound.push({
               type,
               value: displayValue,
@@ -174,6 +179,23 @@ export class SecretsExposureVerifier implements VerificationScenario {
           }
         }
       }
+    }
+
+    // Negative control: a high-confidence secret must not be ubiquitous. If the
+    // target root returns the same value, it is a static artefact rather than a
+    // leak this verifier observed.
+    try {
+      const controlPage = await this.engine.navigate(this.targetUrl)
+      await controlPage.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {})
+      const controlBody = (await controlPage.textContent("body").catch(() => "")) ?? ""
+      this.controlRequest = this.targetUrl
+      this.controlCompleted = true
+      this.controlLeaked = [...this.secretValues].some(v => controlBody.includes(v))
+      this.capturedRequests.push(`GET ${this.targetUrl}`)
+      this.capturedResponses.push(`Secrets control: ${this.targetUrl}`)
+      await controlPage.close()
+    } catch {
+      this.logs.push(`Secrets control failed: ${this.targetUrl}`)
     }
 
     try {
@@ -189,16 +211,40 @@ export class SecretsExposureVerifier implements VerificationScenario {
     const highConfSecrets = this.secretsFound.filter(s => s.confidence >= Confidence.HIGH)
     const allSecrets = this.secretsFound
     const hasSecrets = allSecrets.length > 0
+    const passed = highConfSecrets.length > 0 && this.controlCompleted && !this.controlLeaked
+    const proofStatus = passed
+      ? ProofStatus.REPRODUCED
+      : !this.controlCompleted || this.controlLeaked
+        ? ProofStatus.INCONCLUSIVE
+        : ProofStatus.NOT_REPRODUCED
+    const controls = this.controlCompleted
+      ? [{
+          kind: "redaction-check",
+          description: "the target root, compared for the same secret value",
+          reference: this.controlRequest,
+          outcome: this.controlLeaked
+            ? "the control also returned the same secret value"
+            : "the secret value is absent from the control",
+        }]
+      : []
 
-    const summary = hasSecrets
+    const summary = passed
       ? `Found ${allSecrets.length} exposed secret(s) in ${this.endpointToScan}: ` +
         `${highConfSecrets.length} high-confidence (${highConfSecrets.map(s => s.type).join(", ")})`
-      : `No exposed secrets detected in ${this.endpointToScan}`
+      : proofStatus === ProofStatus.INCONCLUSIVE
+        ? this.controlLeaked
+          ? "Secrets inconclusive: the target root also returned the same value, so it is not a unique exposure"
+          : "Secrets inconclusive: the control request did not complete, so absence was not established"
+        : hasSecrets
+          ? `No high-confidence secret detected in ${this.endpointToScan} (${allSecrets.length} low-signal pattern(s) ignored)`
+          : `No exposed secrets detected in ${this.endpointToScan}`
 
     return {
-      passed: hasSecrets,
+      passed,
+      proofStatus,
+      controls,
       // Only high-confidence secrets are actionable
-      confidence: highConfSecrets.length > 0 ? Confidence.HIGH
+      confidence: passed ? Confidence.HIGH
         : hasSecrets ? Confidence.LOW
         : Confidence.INFORMATIONAL,
       confidenceScore: this.computeConfidence(highConfSecrets.length, allSecrets.length),

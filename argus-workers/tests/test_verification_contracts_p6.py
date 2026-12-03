@@ -14,6 +14,8 @@ closed even with the opt-in.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from database.verification_provenance import verifier_provenance_error
@@ -21,12 +23,20 @@ from orchestrator_pkg.persistence.finding_persistence_service import (
     FindingPersistenceService,
 )
 from tests.verification_support import (
+    ambiguous_lfi_handler,
     ambiguous_sqli_handler,
+    csrf_finding,
+    csrf_handler,
+    jwt_finding,
+    jwt_handler,
+    lfi_finding,
     redirect_handler,
     safe_handler,
+    safe_lfi_handler,
     serve,
     sink_handler,
     sqli_finding,
+    vulnerable_lfi_handler,
     vulnerable_sqli_handler,
 )
 from tools.verification.contracts import (
@@ -46,6 +56,9 @@ from tools.verification.submission_gate import (
 
 SQLI_CONTRACT = contract_by_id("sql-injection-differential-response")
 REDIRECT_CONTRACT = contract_by_id("open-redirect-external-chain")
+LFI_CONTRACT = contract_by_id("lfi-path-traversal-differential")
+JWT_CONTRACT = contract_by_id("jwt-none-algorithm-http")
+CSRF_CONTRACT = contract_by_id("csrf-token-boundary")
 
 
 def _engine(**kwargs) -> ReproductionEngine:
@@ -473,7 +486,18 @@ class TestP615NoPlaceholderProof:
         assert set(supported_categories("python")) == {
             "sql_injection",
             "open_redirect",
+            "lfi",
+            "jwt",
+            "csrf",
         }
+
+    def test_the_new_python_contracts_name_real_verifier_identities(self):
+        for contract in (LFI_CONTRACT, JWT_CONTRACT, CSRF_CONTRACT):
+            assert contract is not None
+            assert contract.supports("python") is True
+            assert contract.verifier_id.startswith("finding_verifier.")
+            assert contract.verifier_version == "1.0.0"
+            assert contract.required_controls
 
 
 # ── P6-16: the submission gate holds every non-reproduced status ─────────
@@ -538,3 +562,131 @@ class TestP617Linkage:
         assert contract.supports("python") is True
         assert contract.supports("typescript") is False
         assert REDIRECT_CONTRACT is not None
+
+
+# ── P6-19: LFI is a differential file-read oracle ───────────────────────
+
+
+class TestP619LFI:
+    def test_traversal_with_a_benign_control_reproduces(self):
+        with serve(vulnerable_lfi_handler()) as base:
+            outcome = _reproduce(_engine(), lfi_finding(f"{base}/read"), base)
+
+        assert outcome["reproduced"] is True
+        assert outcome["supported"] is True
+        assert outcome["completed"] is True
+        assert outcome["contract_id"] == "lfi-path-traversal-differential"
+        assert outcome["control_refs"] == ["control:same-request-benign-filename"]
+        evidence = outcome["evidence"]
+        assert "root:x:0:0:" in evidence["injection_markers"]
+        assert evidence["control_markers"] == []
+        assert evidence["response"]["status"] == 200
+
+        promoted = _promote(outcome, contract=LFI_CONTRACT)
+        assert promoted["status"] == "CONFIRMED"
+        assert promoted["proof_status"] == ProofStatus.REPRODUCED.value
+
+    def test_a_safe_endpoint_is_a_completed_negative(self):
+        with serve(safe_lfi_handler()) as base:
+            outcome = _reproduce(_engine(), lfi_finding(f"{base}/read"), base)
+
+        assert outcome["reproduced"] is False
+        assert outcome["completed"] is True
+        assert outcome["proof_status"] == ProofStatus.NOT_REPRODUCED.value
+
+    def test_markers_in_both_responses_are_inconclusive(self):
+        with serve(ambiguous_lfi_handler()) as base:
+            outcome = _reproduce(_engine(), lfi_finding(f"{base}/read"), base)
+
+        assert outcome["reproduced"] is None
+        assert outcome["inconclusive"] is True
+        assert outcome["proof_status"] == ProofStatus.INCONCLUSIVE.value
+
+
+# ── P6-20: JWT tampering is an authorization oracle ─────────────────────
+
+
+class TestP620JWT:
+    def test_alg_none_accepted_while_invalid_signature_is_denied(self):
+        with serve(jwt_handler("vulnerable")) as base:
+            outcome = _reproduce(_engine(), jwt_finding(f"{base}/admin"), base)
+
+        assert outcome["reproduced"] is True
+        assert outcome["contract_id"] == "jwt-none-algorithm-http"
+        assert outcome["control_refs"] == ["control:invalid-signature-token"]
+        evidence = outcome["evidence"]
+        assert evidence["forged_accepted"] is True
+        assert evidence["control_accepted"] is False
+        # The declared token never travels into evidence.
+        assert "declared_token_fingerprint" in evidence
+        assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" not in json.dumps(evidence)
+
+        promoted = _promote(outcome, contract=JWT_CONTRACT)
+        assert promoted["status"] == "CONFIRMED"
+
+    def test_a_secure_endpoint_is_a_completed_negative(self):
+        with serve(jwt_handler("secure")) as base:
+            outcome = _reproduce(_engine(), jwt_finding(f"{base}/admin"), base)
+
+        assert outcome["reproduced"] is False
+        assert outcome["proof_status"] == ProofStatus.NOT_REPRODUCED.value
+
+    def test_an_endpoint_that_accepts_everything_is_inconclusive(self):
+        with serve(jwt_handler("permissive")) as base:
+            outcome = _reproduce(_engine(), jwt_finding(f"{base}/admin"), base)
+
+        assert outcome["reproduced"] is None
+        assert outcome["inconclusive"] is True
+        assert outcome["proof_status"] == ProofStatus.INCONCLUSIVE.value
+
+    def test_a_finding_without_a_token_is_unsupported(self):
+        with serve(jwt_handler("vulnerable")) as base:
+            finding = jwt_finding(f"{base}/admin", evidence={})
+            outcome = _reproduce(_engine(), finding, base)
+
+        assert outcome["supported"] is False
+        assert outcome["proof_status"] == ProofStatus.UNSUPPORTED.value
+
+
+# ── P6-21: CSRF is a token-enforcement oracle ───────────────────────────
+
+
+class TestP621CSRF:
+    def test_a_tokenless_request_with_an_invalid_token_control_reproduces(self):
+        with serve(csrf_handler("vulnerable")) as base:
+            outcome = _reproduce(_engine(), csrf_finding(f"{base}/profile"), base)
+
+        assert outcome["reproduced"] is True
+        assert outcome["supported"] is True
+        assert outcome["contract_id"] == "csrf-token-boundary"
+        assert outcome["control_refs"] == ["control:invalid-csrf-token"]
+        evidence = outcome["evidence"]
+        assert evidence["tokenless_accepted"] is True
+        assert evidence["invalid_token_rejected"] is True
+
+        promoted = _promote(outcome, contract=CSRF_CONTRACT)
+        assert promoted["status"] == "CONFIRMED"
+        assert promoted["proof_status"] == ProofStatus.REPRODUCED.value
+
+    def test_a_secure_endpoint_is_a_completed_negative(self):
+        with serve(csrf_handler("secure")) as base:
+            outcome = _reproduce(_engine(), csrf_finding(f"{base}/profile"), base)
+
+        assert outcome["reproduced"] is False
+        assert outcome["proof_status"] == ProofStatus.NOT_REPRODUCED.value
+
+    def test_an_endpoint_that_accepts_everything_is_inconclusive(self):
+        with serve(csrf_handler("permissive")) as base:
+            outcome = _reproduce(_engine(), csrf_finding(f"{base}/profile"), base)
+
+        assert outcome["reproduced"] is None
+        assert outcome["inconclusive"] is True
+        assert outcome["proof_status"] == ProofStatus.INCONCLUSIVE.value
+
+    def test_a_get_finding_is_not_state_changing_and_is_unsupported(self):
+        with serve(csrf_handler("vulnerable")) as base:
+            finding = csrf_finding(f"{base}/profile", method="GET")
+            outcome = _reproduce(_engine(), finding, base)
+
+        assert outcome["supported"] is False
+        assert outcome["proof_status"] == ProofStatus.UNSUPPORTED.value

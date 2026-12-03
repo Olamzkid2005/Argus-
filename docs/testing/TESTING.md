@@ -219,7 +219,8 @@ pytest tests/test_verification_persistence_p6_pg.py tests/test_verification_pers
 ```
 
 The TypeScript half lives in `Argus-Tui/packages/opencode/test/argus/unit/browser/contracts.test.ts`
-and is included in `bun test test/argus/`. See
+plus the dedicated `verifiers/{ssrf,lfi,secrets}.test.ts` behaviour suites, and is
+included in `bun test test/argus/`. See
 `docs/conformance/evidence-verification-contracts-conformance.md` for the
 status of each contract and the remaining limitations.
 

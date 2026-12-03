@@ -621,6 +621,202 @@
         "the finding has no privileged endpoint",
         "no browser engine is available"
       ]
+    },
+    {
+      "contract_id": "lfi-path-traversal-differential",
+      "version": "1.0.0",
+      "category": "lfi",
+      "aliases": ["lfi", "local-file-inclusion", "local_file_inclusion", "LFI", "path_traversal", "path-traversal", "LFI_DECLARED_PARAMETER"],
+      "verifier_id": "finding_verifier.lfi_differential",
+      "verifier_version": "1.0.0",
+      "implementations": ["python"],
+      "required_prerequisites": [
+        "the finding carries an endpoint in the engagement's authorized scope",
+        "the endpoint accepts a query or form parameter named by the finding",
+        "the engagement has a published scope or an explicit test allowlist"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": ["web_application", "api"],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "authorize the endpoint against the engagement scope",
+          "send the finding's path traversal payload as the named parameter",
+          "send a benign filename in the same parameter on a fresh request",
+          "compare the two responses for file content markers",
+          "capture both requests and the redacted responses"
+        ],
+        "max_requests": 6,
+        "max_redirects": 3
+      },
+      "positive_oracle": "file content markers appear for the traversal payload and are absent from the benign control response, with a successful HTTP status",
+      "negative_oracle": "the benign control response is compared for the same markers, so a page that always prints file-like text cannot confirm the finding",
+      "required_evidence": ["request", "response", "control_request", "control_response"],
+      "required_controls": ["same-request-benign-filename"],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 45.0,
+        "max_requests": 6,
+        "max_redirects": 3
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "http_error_response": "inconclusive",
+        "file_markers_only_for_injection": "reproduced",
+        "file_markers_in_both_responses": "inconclusive",
+        "no_file_markers": "not_reproduced",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding has no endpoint or no injectable parameter",
+        "the endpoint is not an HTTP(S) target",
+        "the implementation has no path traversal oracle"
+      ]
+    },
+    {
+      "contract_id": "jwt-none-algorithm-http",
+      "version": "1.0.0",
+      "category": "jwt",
+      "aliases": ["jwt", "jwt_tampering", "jwt-tampering", "JWT", "JWT_TAMPERING", "jwt_none_algorithm", "JWT_NONE_ALGORITHM", "jwt-tampering-protected-endpoint"],
+      "verifier_id": "finding_verifier.jwt_none_algorithm",
+      "verifier_version": "1.0.0",
+      "implementations": ["python"],
+      "required_prerequisites": [
+        "the finding carries an endpoint in the engagement's authorized scope",
+        "the finding carries or names a JWT to forge",
+        "the engagement has a published scope or an explicit test allowlist"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": ["web_application", "api"],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "authorize the protected endpoint against the engagement scope",
+          "forge an alg:none token from the finding's JWT",
+          "request the protected endpoint with the alg:none token",
+          "request the same endpoint with an invalid-signature control token",
+          "compare the two authorizations and capture redacted evidence"
+        ],
+        "max_requests": 4,
+        "max_redirects": 2
+      },
+      "positive_oracle": "the alg:none token is accepted while the invalid-signature control token is denied",
+      "negative_oracle": "the invalid-signature control is denied while the forged token is denied too, or both are accepted (which proves no signature validation, not a bypass)",
+      "required_evidence": ["request", "response", "control_request", "control_response"],
+      "required_controls": ["invalid-signature-token"],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 45.0,
+        "max_requests": 4,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "http_error_response": "inconclusive",
+        "forged_accepted_control_denied": "reproduced",
+        "both_accepted": "inconclusive",
+        "forged_denied": "not_reproduced",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_token_or_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding carries no JWT to forge",
+        "the declared JWT is not a three-part token",
+        "the endpoint is not an HTTP(S) target",
+        "the implementation has no JWT oracle"
+      ]
+    },
+    {
+      "contract_id": "csrf-token-boundary",
+      "version": "1.0.0",
+      "category": "csrf",
+      "aliases": ["csrf", "CSRF", "csrf_token", "csrf-token", "cross-site-request-forgery", "CSRF_TOKEN_BOUNDARY"],
+      "verifier_id": "finding_verifier.csrf_token_boundary",
+      "verifier_version": "1.0.0",
+      "implementations": ["python"],
+      "required_prerequisites": [
+        "the finding carries a state-changing endpoint in the engagement's authorized scope",
+        "the request can be replayed without its CSRF token",
+        "the engagement has a published scope or an explicit test allowlist"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": ["http", "https"],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": ["web_application"],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "authorize the state-changing endpoint against the engagement scope",
+          "replay the request without its CSRF token",
+          "replay the same request with a deliberately invalid token",
+          "compare acceptance and capture both redacted responses"
+        ],
+        "max_requests": 4,
+        "max_redirects": 3
+      },
+      "positive_oracle": "the tokenless state-changing request succeeds while the invalid-token control is rejected",
+      "negative_oracle": "the tokenless request is rejected, so token enforcement holds; if both requests are accepted the check cannot distinguish missing enforcement from universal acceptance",
+      "required_evidence": ["request", "response", "control_request", "control_response"],
+      "required_controls": ["invalid-csrf-token"],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 45.0,
+        "max_requests": 4,
+        "max_redirects": 3
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "http_error_response": "inconclusive",
+        "tokenless_accepted_invalid_rejected": "reproduced",
+        "both_accepted": "inconclusive",
+        "tokenless_rejected": "not_reproduced",
+        "blocked_or_out_of_scope": "blocked",
+        "not_state_changing_or_missing_verifier": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding is not a state-changing request (GET/HEAD)",
+        "the endpoint has no declared form fields to replay",
+        "the endpoint is not an HTTP(S) target",
+        "the implementation has no CSRF oracle"
+      ]
     }
   ]
 }

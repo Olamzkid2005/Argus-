@@ -6,7 +6,7 @@ target, holds a control comparison and can state what it observed. Everything
 else returns ``supported: False`` and downstream reports ``UNSUPPORTED`` — a
 canned payload list is not a reproduction.
 
-Two contracts are implemented for Python:
+Five HTTP-oracle contracts are implemented for Python:
 
 * SQL injection — a differential response oracle: the finding's payload and a
   benign control are sent to the same parameter, and the vulnerability is only
@@ -16,6 +16,17 @@ Two contracts are implemented for Python:
   implicit redirect following, every hop is re-authorized, and the finding is
   only reproduced when the chain leaves the original origin for an authorized
   external destination while a same-origin control does not.
+* Local file inclusion — a differential file-read oracle: the traversal payload
+  and a benign filename are sent to the same parameter, and the finding is only
+  reproduced when file markers appear for the injection and not for the control.
+* JWT tampering — an authorization oracle: an ``alg:none`` token and an
+  invalid-signature control are sent to the same protected endpoint, and the
+  finding is only reproduced when the forged token is accepted while the control
+  is denied. A token is never persisted: evidence carries only a fingerprint.
+* CSRF — a token-enforcement oracle: the state-changing request is sent without
+  a token and with a deliberately invalid token, and the finding is only
+  reproduced when the tokenless request succeeds while the invalid-token control
+  is rejected.
 
 Both run behind :mod:`tools.verification.http_guard`, so authorization, scope,
 egress and redirect revalidation happen before each request. A blocked check is
@@ -26,7 +37,11 @@ is ``completed=False``, never a negative.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -117,7 +132,7 @@ class ReproductionOutcome:
         }
 
 
-def _parameter_name(finding: dict, endpoint: str) -> str:
+def _parameter_name(finding: dict, endpoint: str, default: str = "q") -> str:
     declared = finding.get("parameter") or finding.get("param")
     if isinstance(declared, str) and declared.strip():
         return declared.strip()
@@ -127,7 +142,7 @@ def _parameter_name(finding: dict, endpoint: str) -> str:
         query = []
     if query:
         return query[0][0]
-    return "q"
+    return default
 
 
 def _with_parameter(endpoint: str, parameter: str, value: str) -> str:
@@ -157,6 +172,118 @@ def _payload_for(finding: dict) -> str:
 def _benign_for(payload: str) -> str:
     benign = "".join(ch for ch in payload if ch.isalnum() or ch in "-_")[:24]
     return benign or DEFAULT_BENIGN_VALUE
+
+
+#: Markers that prove file contents were returned by a traversal read. A marker
+#: that also appears in the benign control is page decoration, not a file read.
+LFI_MARKERS: tuple[str, ...] = (
+    "root:x:0:0:",
+    "root:*:0:0:",
+    "daemon:x:",
+    "nobody:x:",
+    "bin:x:",
+    "/bin/bash",
+    "/bin/sh",
+    "/usr/sbin/nologin",
+    "[extensions]",
+    "[fonts]",
+    "for 16-bit app support",
+)
+
+DEFAULT_LFI_PAYLOAD = "../../../../etc/passwd"
+DEFAULT_LFI_BENIGN = "index.html"
+
+#: A JWT-shaped value the finding can carry to forge from.
+JWT_PATTERN = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"
+)
+
+#: The form field a CSRF-protected request carries its token in.
+DEFAULT_CSRF_FIELD = "csrf"
+DEFAULT_CSRF_BODY = {"argus": "probe"}
+INVALID_CSRF_TOKEN = "argus-invalid-csrf-token"
+
+
+def _declared_value(finding: dict, *keys: str) -> str:
+    """Return the first non-empty declared value under *keys*."""
+    evidence = finding.get("evidence")
+    sources = [finding]
+    if isinstance(evidence, dict):
+        sources.append(evidence)
+    for source in sources:
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _declared_jwt(finding: dict) -> str:
+    """Return the JWT the finding carries (or names in its description)."""
+    direct = _declared_value(finding, "token", "jwt", "bearer", "authorization")
+    if direct:
+        match = JWT_PATTERN.search(direct.replace("Bearer ", ""))
+        if match:
+            return match.group(0)
+    for key in ("payload", "attack", "description", "summary", "poc"):
+        text = _declared_value(finding, key)
+        match = JWT_PATTERN.search(text) if text else None
+        if match:
+            return match.group(0)
+    return ""
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _forge_none_jwt(token: str) -> str:
+    """Return *token* with an ``alg:none`` header and no signature."""
+    parts = token.split(".")
+    if len(parts) < 2 or not parts[1]:
+        return ""
+    header = _b64url(
+        json.dumps({"alg": "none", "typ": "JWT"}, separators=(",", ":")).encode()
+    )
+    return f"{header}.{parts[1]}."
+
+
+def _tampered_signature_jwt(token: str) -> str:
+    """Return *token* with a signature that cannot verify."""
+    parts = token.split(".")
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        return ""
+    return f"{parts[0]}.{parts[1]}.argus-invalid-signature"
+
+
+def _fingerprint(value: str) -> str:
+    """Bound a token to a non-reversible identifier for evidence."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def _csrf_form(finding: dict) -> tuple[dict[str, str], str]:
+    """Return (form values without token fields, declared success marker)."""
+    declared_form: object = None
+    success_marker = _declared_value(finding, "success_marker", "marker")
+    sources = [finding, finding.get("evidence")]
+    for source in sources:
+        if isinstance(source, dict) and isinstance(source.get("form"), dict):
+            declared_form = source["form"]
+            success_marker = success_marker or _declared_value(
+                source, "success_marker", "marker"
+            )
+            break
+    form: dict[str, str] = {}
+    if isinstance(declared_form, dict):
+        for key, value in declared_form.items():
+            name = str(key)
+            if any(
+                marker in name.lower()
+                for marker in ("csrf", "token", "authenticity")
+            ):
+                continue
+            form[name] = str(value)
+    return form or dict(DEFAULT_CSRF_BODY), success_marker
 
 
 def _origin(url: str) -> tuple[str, str, int | None] | None:
@@ -303,6 +430,12 @@ class ReproductionEngine:
                 return await self._reproduce_open_redirect(
                     contract, finding, endpoint, guard
                 )
+            if contract.category == "lfi":
+                return await self._reproduce_lfi(contract, finding, endpoint, guard)
+            if contract.category == "jwt":
+                return await self._reproduce_jwt(contract, finding, endpoint, guard)
+            if contract.category == "csrf":
+                return await self._reproduce_csrf(contract, finding, endpoint, guard)
         except VerificationBlocked as exc:
             return self._blocked(contract, exc.reason, endpoint)
         except Exception as exc:  # a failed attempt is never a negative
@@ -589,6 +722,400 @@ class ReproductionEngine:
             contract=contract,
         ).to_dict()
 
+    # ── Local file inclusion ───────────────────────────────────────────
+
+    async def _reproduce_lfi(
+        self,
+        contract: VerificationContract,
+        finding: dict,
+        endpoint: str,
+        guard: VerificationTargetGuard,
+    ) -> dict:
+        parameter = _parameter_name(finding, endpoint, default="file")
+        payload = _payload_for(finding) if _declared_value(
+            finding, "payload", "attack"
+        ) else DEFAULT_LFI_PAYLOAD
+        benign = DEFAULT_LFI_BENIGN
+        timeout = self._per_request_timeout or contract.per_request_timeout
+
+        client, owns = await self._client(timeout)
+        try:
+            injection = await self._send(
+                client,
+                guard,
+                _with_parameter(endpoint, parameter, payload),
+                contract=contract,
+                timeout=timeout,
+            )
+            control = await self._send(
+                client,
+                guard,
+                _with_parameter(endpoint, parameter, benign),
+                contract=contract,
+                timeout=timeout,
+            )
+        finally:
+            if owns:
+                await client.aclose()
+
+        injection_markers = {
+            marker for marker in LFI_MARKERS if marker in injection.body.lower()
+        }
+        control_markers = {
+            marker for marker in LFI_MARKERS if marker in control.body.lower()
+        }
+        new_markers = sorted(injection_markers - control_markers)
+
+        evidence = {
+            "contract_id": contract.contract_id,
+            "contract_version": contract.version,
+            "category": contract.category,
+            "endpoint": injection.request_url,
+            "parameter": parameter,
+            "payload": payload,
+            "benign_control": benign,
+            "request": injection.request_url,
+            "response": {
+                "status": injection.status_code,
+                "headers": injection.headers,
+                "body": injection.body,
+            },
+            "control_request": control.request_url,
+            "control_response": {
+                "status": control.status_code,
+                "headers": control.headers,
+                "body": control.body,
+            },
+            "injection_markers": sorted(injection_markers),
+            "control_markers": sorted(control_markers),
+        }
+        control_refs = ["control:same-request-benign-filename"]
+
+        if new_markers and injection.status_code < 400:
+            return ReproductionOutcome(
+                reproduced=True,
+                supported=True,
+                completed=True,
+                blocked=False,
+                reason=(
+                    "file markers present for the traversal payload and absent "
+                    f"from the benign control: {new_markers}"
+                ),
+                evidence=evidence,
+                control_refs=tuple(control_refs),
+                contract=contract,
+            ).to_dict()
+
+        if new_markers:
+            # The payload appears to have reached a file, but the endpoint did
+            # not return it successfully: an error page can echo file names.
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=True,
+                completed=True,
+                blocked=False,
+                inconclusive=True,
+                reason=(
+                    "file markers appeared for the traversal payload but the "
+                    f"response was HTTP {injection.status_code}; file content "
+                    "was not proven to be returned"
+                ),
+                evidence=evidence,
+                control_refs=tuple(control_refs),
+                contract=contract,
+            ).to_dict()
+
+        if injection_markers and control_markers:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=True,
+                completed=True,
+                blocked=False,
+                inconclusive=True,
+                reason=(
+                    "file markers appear in both the traversal payload and the "
+                    "benign control response; the differential is inconclusive"
+                ),
+                evidence=evidence,
+                control_refs=tuple(control_refs),
+                contract=contract,
+            ).to_dict()
+
+        return ReproductionOutcome(
+            reproduced=False,
+            supported=True,
+            completed=True,
+            blocked=False,
+            reason="no file markers in the traversal response; not reproduced",
+            evidence=evidence,
+            control_refs=tuple(control_refs),
+            contract=contract,
+        ).to_dict()
+
+    # ── JWT tampering ──────────────────────────────────────────────────
+
+    async def _reproduce_jwt(
+        self,
+        contract: VerificationContract,
+        finding: dict,
+        endpoint: str,
+        guard: VerificationTargetGuard,
+    ) -> dict:
+        token = _declared_jwt(finding)
+        if not token:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=False,
+                completed=True,
+                blocked=False,
+                reason=(
+                    "the finding carries no JWT to forge; the alg:none oracle "
+                    "cannot run"
+                ),
+                evidence={"unsupported_type": "jwt_no_token"},
+                contract=contract,
+            ).to_dict()
+
+        forged = _forge_none_jwt(token)
+        control_token = _tampered_signature_jwt(token)
+        if not forged or not control_token:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=False,
+                completed=True,
+                blocked=False,
+                reason="the declared JWT is not a three-part token to forge",
+                evidence={"unsupported_type": "jwt_malformed"},
+                contract=contract,
+            ).to_dict()
+
+        timeout = self._per_request_timeout or contract.per_request_timeout
+        client, owns = await self._client(timeout)
+        try:
+            injection = await self._send(
+                client,
+                guard,
+                endpoint,
+                contract=contract,
+                timeout=timeout,
+                headers={"Authorization": f"Bearer {forged}"},
+            )
+            control = await self._send(
+                client,
+                guard,
+                endpoint,
+                contract=contract,
+                timeout=timeout,
+                headers={"Authorization": f"Bearer {control_token}"},
+            )
+        finally:
+            if owns:
+                await client.aclose()
+
+        forged_accepted = injection.status_code < 400
+        control_accepted = control.status_code < 400
+
+        evidence = {
+            "contract_id": contract.contract_id,
+            "contract_version": contract.version,
+            "category": contract.category,
+            "endpoint": endpoint,
+            "jwt_header": {"alg": "none", "typ": "JWT"},
+            "declared_token_fingerprint": _fingerprint(token),
+            "request": injection.request_url,
+            "response": {
+                "status": injection.status_code,
+                "headers": injection.headers,
+                "body": injection.body,
+            },
+            "control_request": control.request_url,
+            "control_response": {
+                "status": control.status_code,
+                "headers": control.headers,
+                "body": control.body,
+            },
+            "forged_accepted": forged_accepted,
+            "control_accepted": control_accepted,
+        }
+        control_refs = ["control:invalid-signature-token"]
+
+        if forged_accepted and not control_accepted:
+            return ReproductionOutcome(
+                reproduced=True,
+                supported=True,
+                completed=True,
+                blocked=False,
+                reason=(
+                    "the alg:none token was accepted while the "
+                    "invalid-signature control was denied"
+                ),
+                evidence=evidence,
+                control_refs=tuple(control_refs),
+                contract=contract,
+            ).to_dict()
+
+        if forged_accepted and control_accepted:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=True,
+                completed=True,
+                blocked=False,
+                inconclusive=True,
+                reason=(
+                    "both the alg:none token and the invalid-signature control "
+                    "were accepted; the endpoint does not validate signatures"
+                ),
+                evidence=evidence,
+                control_refs=tuple(control_refs),
+                contract=contract,
+            ).to_dict()
+
+        return ReproductionOutcome(
+            reproduced=False,
+            supported=True,
+            completed=True,
+            blocked=False,
+            reason="the alg:none token was rejected; JWT tampering not reproduced",
+            evidence=evidence,
+            control_refs=tuple(control_refs),
+            contract=contract,
+        ).to_dict()
+
+    # ── CSRF ───────────────────────────────────────────────────────────
+
+    async def _reproduce_csrf(
+        self,
+        contract: VerificationContract,
+        finding: dict,
+        endpoint: str,
+        guard: VerificationTargetGuard,
+    ) -> dict:
+        method = (
+            _declared_value(finding, "method") or "POST"
+        ).upper()
+        if method in ("GET", "HEAD"):
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=False,
+                completed=True,
+                blocked=False,
+                reason=(
+                    "the finding is not a state-changing request; CSRF token "
+                    "enforcement cannot be tested with GET/HEAD"
+                ),
+                evidence={"unsupported_type": "csrf_not_state_changing"},
+                contract=contract,
+            ).to_dict()
+
+        field = _declared_value(finding, "csrf_parameter", "parameter") or (
+            DEFAULT_CSRF_FIELD
+        )
+        form, success_marker = _csrf_form(finding)
+        timeout = self._per_request_timeout or contract.per_request_timeout
+
+        client, owns = await self._client(timeout)
+        try:
+            injection = await self._send(
+                client,
+                guard,
+                endpoint,
+                contract=contract,
+                timeout=timeout,
+                method=method,
+                data=form,
+            )
+            control = await self._send(
+                client,
+                guard,
+                endpoint,
+                contract=contract,
+                timeout=timeout,
+                method=method,
+                data={**form, field: INVALID_CSRF_TOKEN},
+            )
+        finally:
+            if owns:
+                await client.aclose()
+
+        injection_body = injection.body.lower()
+        injection_ok = injection.status_code < 400 and (
+            not success_marker or success_marker.lower() in injection_body
+        )
+        control_rejected = control.status_code >= 400 or (
+            bool(success_marker) and success_marker.lower() not in control.body.lower()
+        )
+
+        evidence = {
+            "contract_id": contract.contract_id,
+            "contract_version": contract.version,
+            "category": contract.category,
+            "endpoint": endpoint,
+            "method": method,
+            "csrf_field": field,
+            "form_fields": sorted(form),
+            "success_marker": success_marker,
+            "request": injection.request_url,
+            "response": {
+                "status": injection.status_code,
+                "headers": injection.headers,
+                "body": injection.body,
+            },
+            "control_request": control.request_url,
+            "control_response": {
+                "status": control.status_code,
+                "headers": control.headers,
+                "body": control.body,
+            },
+            "tokenless_accepted": injection_ok,
+            "invalid_token_rejected": control_rejected,
+        }
+        control_refs = ["control:invalid-csrf-token"]
+
+        if injection_ok and control_rejected:
+            return ReproductionOutcome(
+                reproduced=True,
+                supported=True,
+                completed=True,
+                blocked=False,
+                reason=(
+                    "the tokenless state-changing request succeeded while the "
+                    "invalid-token control was rejected"
+                ),
+                evidence=evidence,
+                control_refs=tuple(control_refs),
+                contract=contract,
+            ).to_dict()
+
+        if injection_ok and not control_rejected:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=True,
+                completed=True,
+                blocked=False,
+                inconclusive=True,
+                reason=(
+                    "both the tokenless request and the invalid-token control "
+                    "were accepted; token enforcement could not be established"
+                ),
+                evidence=evidence,
+                control_refs=tuple(control_refs),
+                contract=contract,
+            ).to_dict()
+
+        return ReproductionOutcome(
+            reproduced=False,
+            supported=True,
+            completed=True,
+            blocked=False,
+            reason=(
+                "the tokenless state-changing request was not accepted; "
+                "CSRF token enforcement holds"
+            ),
+            evidence=evidence,
+            control_refs=tuple(control_refs),
+            contract=contract,
+        ).to_dict()
+
     # ── Helpers ────────────────────────────────────────────────────────
 
     async def _send(
@@ -599,15 +1126,20 @@ class ReproductionEngine:
         *,
         contract: VerificationContract,
         timeout: float,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        data: Any | None = None,
     ) -> GuardedResponse:
         from tools.verification.http_guard import guarded_request
 
         return await guarded_request(
             client,
             guard,
-            "GET",
+            method,
             url,
             max_redirects=contract.max_redirects,
+            headers=headers,
+            data=data,
             timeout=timeout,
         )
 

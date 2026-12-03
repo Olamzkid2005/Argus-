@@ -280,6 +280,179 @@ async def verify_open_redirect(
     return payload_out
 
 
+async def verify_lfi(
+    endpoint: str,
+    parameter: str = "file",
+    payload: str = "",
+    engagement_id: str = "",
+    *,
+    allowed_targets: list[str] | None = None,
+) -> dict:
+    """Verify local file inclusion with the differential file-read oracle.
+
+    The traversal payload and a benign filename are sent to the same parameter;
+    the finding is only reproduced when file markers appear for the payload and
+    not for the control. A failed attempt is ``inconclusive``, never a negative.
+    """
+    slog = ScanLogger("finding_verifier", engagement_id=engagement_id)
+    slog.tool_start("verify_lfi", [endpoint[:60]])
+
+    if not is_enabled("FINDING_VERIFICATION"):
+        slog.info("LFI verification disabled (feature flag off)")
+        return {
+            "verified": False,
+            "confidence": "low",
+            "reason": "Verification disabled (feature flag off)",
+            "proof_status": ProofStatus.UNSUPPORTED.value,
+        }
+
+    try:
+        _validate_verification_url(endpoint)
+    except ValueError as exc:
+        slog.warn("LFI verification blocked: %s", exc)
+        return {
+            "verified": False,
+            "confidence": "low",
+            "reason": f"Blocked: {exc}",
+            "proof_status": ProofStatus.BLOCKED.value,
+            "blocked_reason": str(exc),
+        }
+
+    finding = {
+        "type": "lfi",
+        "endpoint": endpoint,
+        "parameter": parameter or "file",
+        "evidence": {"payload": payload} if payload else {},
+    }
+    outcome = await _run(
+        finding, endpoint, engagement_id=engagement_id, allowed_targets=allowed_targets
+    )
+    payload_out = _verification_payload(outcome, endpoint=endpoint)
+    slog.info(
+        "verification result: verified=%s, proof=%s",
+        payload_out["verified"],
+        payload_out["proof_status"],
+    )
+    slog.tool_complete("verify_lfi")
+    return payload_out
+
+
+async def verify_jwt(
+    endpoint: str,
+    token: str = "",
+    engagement_id: str = "",
+    *,
+    allowed_targets: list[str] | None = None,
+) -> dict:
+    """Verify JWT tampering with the alg:none authorization oracle.
+
+    The forged token must be accepted while an invalid-signature control is
+    denied. Evidence never stores the token: only a fingerprint travels.
+    """
+    slog = ScanLogger("finding_verifier", engagement_id=engagement_id)
+    slog.tool_start("verify_jwt", [endpoint[:60]])
+
+    if not is_enabled("FINDING_VERIFICATION"):
+        slog.info("JWT verification disabled (feature flag off)")
+        return {
+            "verified": False,
+            "confidence": "low",
+            "reason": "Verification disabled (feature flag off)",
+            "proof_status": ProofStatus.UNSUPPORTED.value,
+        }
+
+    try:
+        _validate_verification_url(endpoint)
+    except ValueError as exc:
+        slog.warn("JWT verification blocked: %s", exc)
+        return {
+            "verified": False,
+            "confidence": "low",
+            "reason": f"Blocked: {exc}",
+            "proof_status": ProofStatus.BLOCKED.value,
+            "blocked_reason": str(exc),
+        }
+
+    finding = {
+        "type": "jwt",
+        "endpoint": endpoint,
+        "evidence": {"token": token} if token else {},
+    }
+    outcome = await _run(
+        finding, endpoint, engagement_id=engagement_id, allowed_targets=allowed_targets
+    )
+    payload_out = _verification_payload(outcome, endpoint=endpoint)
+    slog.info(
+        "verification result: verified=%s, proof=%s",
+        payload_out["verified"],
+        payload_out["proof_status"],
+    )
+    slog.tool_complete("verify_jwt")
+    return payload_out
+
+
+async def verify_csrf(
+    endpoint: str,
+    method: str = "POST",
+    form: dict[str, str] | None = None,
+    csrf_parameter: str = "csrf",
+    success_marker: str = "",
+    engagement_id: str = "",
+    *,
+    allowed_targets: list[str] | None = None,
+) -> dict:
+    """Verify CSRF token enforcement with the differential replay oracle.
+
+    The tokenless request must succeed while the invalid-token control is
+    rejected. GET/HEAD findings are ``unsupported`` (not state changing).
+    """
+    slog = ScanLogger("finding_verifier", engagement_id=engagement_id)
+    slog.tool_start("verify_csrf", [endpoint[:60]])
+
+    if not is_enabled("FINDING_VERIFICATION"):
+        slog.info("CSRF verification disabled (feature flag off)")
+        return {
+            "verified": False,
+            "confidence": "low",
+            "reason": "Verification disabled (feature flag off)",
+            "proof_status": ProofStatus.UNSUPPORTED.value,
+        }
+
+    try:
+        _validate_verification_url(endpoint)
+    except ValueError as exc:
+        slog.warn("CSRF verification blocked: %s", exc)
+        return {
+            "verified": False,
+            "confidence": "low",
+            "reason": f"Blocked: {exc}",
+            "proof_status": ProofStatus.BLOCKED.value,
+            "blocked_reason": str(exc),
+        }
+
+    finding = {
+        "type": "csrf",
+        "endpoint": endpoint,
+        "method": (method or "POST").upper(),
+        "csrf_parameter": csrf_parameter or "csrf",
+        "evidence": {
+            "form": dict(form or {}),
+            "success_marker": success_marker,
+        },
+    }
+    outcome = await _run(
+        finding, endpoint, engagement_id=engagement_id, allowed_targets=allowed_targets
+    )
+    payload_out = _verification_payload(outcome, endpoint=endpoint)
+    slog.info(
+        "verification result: verified=%s, proof=%s",
+        payload_out["verified"],
+        payload_out["proof_status"],
+    )
+    slog.tool_complete("verify_csrf")
+    return payload_out
+
+
 # Registry mapping finding types to verifiers. The legacy functions above keep
 # their names; the contract engine decides what each can actually prove.
 VERIFIERS = {
@@ -289,6 +462,12 @@ VERIFIERS = {
     "cross-site-scripting": verify_xss,
     "open-redirect": verify_open_redirect,
     "open_redirect": verify_open_redirect,
+    "lfi": verify_lfi,
+    "path-traversal": verify_lfi,
+    "jwt": verify_jwt,
+    "jwt-tampering": verify_jwt,
+    "csrf": verify_csrf,
+    "cross-site-request-forgery": verify_csrf,
 }
 
 
