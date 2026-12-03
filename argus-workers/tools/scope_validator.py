@@ -1323,6 +1323,28 @@ def _inherited_port(
     return None
 
 
+#: Enforcement modes a run scope may state, mapped to their canonical form.
+#: ``enforce`` is the repository's other name for a strict allowlist
+#: (``tools.scope_config.ALLOWLIST_MODES``); the rest already mean what they say.
+_RUN_SCOPE_MODES = {
+    "allowlist": "allowlist",
+    "enforce": "allowlist",
+    "warn": "warn",
+    "open": "open",
+}
+
+
+def canonical_run_scope_mode(mode: object) -> str | None:
+    """The canonical enforcement mode for a run scope, or ``None`` if unsupported.
+
+    ``validate_target_scope`` treats every mode other than ``allowlist`` as its
+    warn-and-allow behaviour, so an unrecognized value must never reach it: a run
+    that declared ``mode="enforce"`` — a documented allowlist mode — or a typo
+    would otherwise be enforced as a warning. Callers fail closed on ``None``.
+    """
+    return _RUN_SCOPE_MODES.get(str(mode or "allowlist").strip().lower())
+
+
 class ExecutionScopeValidator:
     """The scope decision AEE enforces for one orchestrator's executions.
 
@@ -1349,7 +1371,9 @@ class ExecutionScopeValidator:
     replace it.
 
     An unreadable authority stays fail-closed: the run scope is not consulted,
-    because an outage must not turn into a different authorization source.
+    because an outage must not turn into a different authorization source. A run
+    scope's mode is canonicalized (``enforce`` is a strict allowlist), and an
+    unsupported mode denies every target instead of degrading to warning mode.
     """
 
     def __init__(
@@ -1424,22 +1448,43 @@ class ExecutionScopeValidator:
             # empty: ``mode="allowlist"`` with no entries authorizes nothing,
             # and dropping it here substituted the engagement's or the
             # environment's broader authority for the run's own statement.
-            mode = str(run_scope.get("mode") or "allowlist").strip().lower()
-            allowed = [str(item) for item in (run_scope.get("allowed_targets") or [])]
-            blocked = [str(item) for item in (run_scope.get("blocked_targets") or [])]
-            self._run_scope = (mode, allowed, blocked)
-            key_parts.append(
-                "run:"
-                + json.dumps(
-                    {
-                        "mode": mode,
-                        "allowed": sorted(allowed),
-                        "blocked": sorted(blocked),
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
+            raw_mode = str(run_scope.get("mode") or "allowlist").strip().lower()
+            mode = canonical_run_scope_mode(raw_mode)
+            if mode is None:
+                # Not warn-and-allow: a run whose mode cannot be read has not
+                # stated an authorization, so nothing may be dispatched.
+                if not self._deny_reason:
+                    self._deny_reason = (
+                        f"the run scope's mode {raw_mode!r} is not a supported "
+                        "enforcement mode (allowlist, enforce, warn or open)"
+                    )
+                key_parts.append(
+                    "run-mode-unsupported:"
+                    + json.dumps(raw_mode, separators=(",", ":"))
                 )
-            )
+            else:
+                allowed = [
+                    str(item) for item in (run_scope.get("allowed_targets") or [])
+                ]
+                blocked = [
+                    str(item) for item in (run_scope.get("blocked_targets") or [])
+                ]
+                self._run_scope = (mode, allowed, blocked)
+                # The canonical mode is what the decision used, so it is what
+                # the cache key states: ``enforce`` and ``allowlist`` are one
+                # authority and must not rebuild the engine separately.
+                key_parts.append(
+                    "run:"
+                    + json.dumps(
+                        {
+                            "mode": mode,
+                            "allowed": sorted(allowed),
+                            "blocked": sorted(blocked),
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
 
         self.cache_key = "|".join(key_parts)
 

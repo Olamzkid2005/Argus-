@@ -98,6 +98,13 @@ class Orchestrator:
         self._timeout_reference: float | None = None
         self.trace_id = trace_id
         self.bug_bounty_mode = False
+        # Provenance of the run scope: whether a scope dictionary was explicitly
+        # supplied (job payload or persisted engagement config). The attribute
+        # values cannot say this on their own — an explicit ``{"mode":
+        # "allowlist"}`` has ``allowed_targets is None``, exactly like a run that
+        # supplied no scope — and inferring it from them let an explicitly empty
+        # run scope be replaced by the engagement's or environment's authority.
+        self.run_scope_supplied = False
 
         db_conn = os.getenv("DATABASE_URL")
         self.tracing_manager = TracingManager(db_conn)
@@ -179,6 +186,19 @@ class Orchestrator:
             self.tool_runner.cleanup()
         except Exception:
             logger.exception("Error during tool runner cleanup")
+
+    def _apply_run_scope(self, scope: dict) -> None:
+        """Record a run scope that was explicitly supplied by the caller.
+
+        The two statements ``"no run scope"`` and ``"a run scope that names no
+        targets"`` authorize differently, and only this helper's callers know
+        which one a job made, so presence is recorded here rather than inferred
+        later from whether the target lists happen to be set.
+        """
+        self.scope_mode = scope.get("mode", "allowlist")
+        self.allowed_targets = scope.get("allowed_targets")
+        self.blocked_targets = scope.get("blocked_targets")
+        self.run_scope_supplied = True
 
     def _publish_scope(self) -> None:
         """Publish this phase's scope for the tool-level guards.
@@ -373,9 +393,7 @@ class Orchestrator:
         # Thread scope from job payload onto self for execute_scan_tools()
         _scope = job.get("scope")
         if _scope is not None and isinstance(_scope, dict):
-            self.scope_mode = _scope.get("mode", "allowlist")
-            self.allowed_targets = _scope.get("allowed_targets")
-            self.blocked_targets = _scope.get("blocked_targets")
+            self._apply_run_scope(_scope)
             logger.info(
                 "Scope loaded from job: mode=%s, allowed=%s, blocked=%s",
                 self.scope_mode, self.allowed_targets, self.blocked_targets,
@@ -506,16 +524,23 @@ class Orchestrator:
         effective authorization plus the run scope the orchestrator published,
         instead of falling back to a scope-less boundary. An unreadable
         authority is a deny-all validator, never a wider fallback.
+
+        Whether a run scope exists is provenance (``run_scope_supplied``), not
+        the shape of its target lists: an explicitly supplied allowlist with no
+        target keys is passed through as an authority that authorizes nothing.
         """
         from tools.scope_validator import build_execution_scope_validator
 
         allowed = getattr(self, "allowed_targets", None)
         blocked = getattr(self, "blocked_targets", None)
-        mode = getattr(self, "scope_mode", None)
         run_scope = None
-        if allowed is not None or blocked is not None or mode in ("open", "warn"):
+        if getattr(self, "run_scope_supplied", False):
+            # Presence comes from provenance, never from the lists: an explicit
+            # allowlist with missing/null target keys authorizes nothing, and
+            # inferring absence from ``allowed_targets is None`` let the
+            # engagement's or environment's authority replace it.
             run_scope = {
-                "mode": mode or "allowlist",
+                "mode": getattr(self, "scope_mode", None) or "allowlist",
                 "allowed_targets": allowed,
                 "blocked_targets": blocked,
             }
@@ -934,9 +959,7 @@ class Orchestrator:
         # Thread scope from job payload onto self for execute_scan_tools()
         _scope = job.get("scope")
         if _scope is not None and isinstance(_scope, dict):
-            self.scope_mode = _scope.get("mode", "allowlist")
-            self.allowed_targets = _scope.get("allowed_targets")
-            self.blocked_targets = _scope.get("blocked_targets")
+            self._apply_run_scope(_scope)
             logger.info(
                 "Scope loaded from job: mode=%s, allowed=%s, blocked=%s",
                 self.scope_mode, self.allowed_targets, self.blocked_targets,
@@ -954,9 +977,7 @@ class Orchestrator:
                     repo=getattr(self, "engagement_repo", None),
                 )
                 if _scope_config and isinstance(_scope_config, dict):
-                    self.scope_mode = _scope_config.get("mode", "allowlist")
-                    self.allowed_targets = _scope_config.get("allowed_targets")
-                    self.blocked_targets = _scope_config.get("blocked_targets")
+                    self._apply_run_scope(_scope_config)
                     logger.info(
                         "Scope loaded from engagement record: mode=%s, allowed=%s, blocked=%s",
                         self.scope_mode, self.allowed_targets, self.blocked_targets,

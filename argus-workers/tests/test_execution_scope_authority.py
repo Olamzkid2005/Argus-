@@ -251,6 +251,147 @@ class TestEmptyRunAllowlist:
         assert omitted.cache_key != empty.cache_key
 
 
+class TestRunScopeModes:
+    """A run scope's mode is canonicalized, and an unknown mode fails closed.
+
+    ``enforce`` is one of the repository's allowlist modes
+    (``tools.scope_config.ALLOWLIST_MODES``). Forwarding it raw let the
+    shared helper read it as warn-and-allow, which is the opposite of what a
+    strict mode declares.
+    """
+
+    def test_enforce_mode_authorizes_its_allowlisted_target(self):
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "enforce",
+                "allowed_targets": ["example.com"],
+                "blocked_targets": [],
+            },
+        )
+
+        assert validator.validate_target("https://example.com") is True
+
+    def test_enforce_mode_rejects_an_unauthorized_target(self):
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "enforce",
+                "allowed_targets": ["example.com"],
+                "blocked_targets": [],
+            },
+        )
+
+        assert _denies(validator, "https://evil.test")
+
+    def test_enforce_mode_with_an_empty_allowlist_rejects_every_target(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+        monkeypatch.setenv("ARGUS_SCOPE_MODE", "allowlist")
+        monkeypatch.setenv("ARGUS_ALLOWED_TARGETS", "example.com")
+
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "enforce",
+                "allowed_targets": [],
+                "blocked_targets": [],
+            },
+        )
+
+        assert _denies(validator, "https://example.com")
+
+    def test_enforce_mode_still_enforces_blocked_targets(self):
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "enforce",
+                "allowed_targets": ["example.com"],
+                "blocked_targets": ["*admin.example.com*"],
+            },
+        )
+
+        assert validator.validate_target("https://example.com") is True
+        assert _denies(validator, "https://admin.example.com")
+
+    def test_warn_mode_still_warns_and_allows_an_unlisted_target(self):
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "warn",
+                "allowed_targets": ["example.com"],
+                "blocked_targets": [],
+            },
+        )
+
+        assert validator.validate_target("https://evil.test") is True
+
+    def test_open_mode_still_allows_every_target(self):
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={"mode": "open", "allowed_targets": [], "blocked_targets": []},
+        )
+
+        assert validator.validate_target("https://anything.test") is True
+
+    def test_unsupported_mode_fails_closed(self):
+        validator = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "audit",
+                "allowed_targets": ["example.com"],
+                "blocked_targets": [],
+            },
+        )
+
+        # The allowlist would permit it, but the mode cannot be read.
+        with pytest.raises(ScopeViolationError, match="not a supported enforcement mode"):
+            validator.validate_target("https://example.com")
+
+    def test_enforce_and_allowlist_modes_share_one_cache_key(self):
+        enforce = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "enforce",
+                "allowed_targets": ["example.com"],
+                "blocked_targets": [],
+            },
+        )
+        allowlist = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "allowlist",
+                "allowed_targets": ["example.com"],
+                "blocked_targets": [],
+            },
+        )
+
+        # One authority, one cache key: ``enforce`` is the canonical allowlist.
+        assert enforce.cache_key == allowlist.cache_key
+        assert "enforce" not in enforce.cache_key
+
+    def test_unsupported_mode_changes_the_cache_key(self):
+        unsupported = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "audit",
+                "allowed_targets": ["example.com"],
+                "blocked_targets": [],
+            },
+        )
+        allowlist = build_execution_scope_validator(
+            ENGAGEMENT,
+            run_scope={
+                "mode": "allowlist",
+                "allowed_targets": ["example.com"],
+                "blocked_targets": [],
+            },
+        )
+
+        assert unsupported.cache_key != allowlist.cache_key
+
+
 class TestFailClosed:
     def test_no_authority_at_all_denies_every_target(self):
         validator = build_execution_scope_validator(ENGAGEMENT)
