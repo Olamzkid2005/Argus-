@@ -20,7 +20,11 @@ P6 tightens the claim in two ways:
 
 from __future__ import annotations
 
+import logging
+from datetime import datetime
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 #: ``evidence.proof_status`` value that means a verifier observed the exploit.
 #: Mirrors ``tools.verification.proof_status.ProofStatus`` without importing it:
@@ -105,7 +109,48 @@ def _contract_evidence_error(evidence: dict) -> str | None:
     timestamp = str(present["verification_timestamp"]).strip()
     if not all((contract_id, contract_version, verifier_id, verifier_version, timestamp)):
         return "verifier provenance contains an empty field"
+
+    # Canonical validation: the block must name a contract the shared catalogue
+    # actually publishes, at that version, run by that contract's verifier.
+    # A complete-looking block for a contract that does not exist is not
+    # provenance — it is a scanner inventing an auditable-looking shape.
+    try:
+        from tools.verification.contracts import ContractCatalogueError, contract_by_id
+
+        contract = contract_by_id(contract_id)
+    except ContractCatalogueError as exc:
+        return f"verification contract catalogue could not be read: {exc}"
+    if contract is None:
+        return f"verification contract {contract_id!r} does not exist in the catalogue"
+    if contract.version != contract_version:
+        return (
+            f"contract version {contract_version!r} is not {contract.version!r} "
+            f"for {contract_id!r}"
+        )
+    if contract.verifier_id != verifier_id:
+        return (
+            f"verifier {verifier_id!r} did not run contract {contract_id!r} "
+            f"(expected {contract.verifier_id!r})"
+        )
+    if contract.verifier_version != verifier_version:
+        return (
+            f"verifier version {verifier_version!r} is not "
+            f"{contract.verifier_version!r} for contract {contract_id!r}"
+        )
+    try:
+        datetime.fromisoformat(timestamp)
+    except (TypeError, ValueError):
+        return f"verification timestamp {timestamp!r} is not an ISO-8601 instant"
     return None
+
+
+def _contract_evidence_complete(evidence: Any) -> bool:
+    """Whether *evidence* carries the full verifier-identity block."""
+    if not isinstance(evidence, dict):
+        return False
+    return all(
+        evidence.get(key) not in (None, "") for key in CONTRACT_EVIDENCE_KEYS
+    )
 
 
 def verifier_provenance_error(
@@ -130,10 +175,15 @@ def verifier_provenance_error(
     Args:
         evidence: The finding's ``evidence`` JSON.
         source_tool: The tool that produced the finding, when the caller knows
-            it. A non-verifier source is refused outright: scanner output can
-            never impersonate verifier output.
+            it. A non-verifier source is refused outright *unless* the evidence
+            carries the complete, catalogue-shaped verifier-identity block: that
+            block names the verifier that actually ran, so a scanning pipeline
+            can merge a verifier's verdict onto a scanner's row without the
+            scanner itself being trusted. Scanner prose that merely looks like
+            proof (``proof_status``/``verification.verified`` with no contract)
+            still fails, which is what the block distinguishes.
     """
-    if source_tool:
+    if source_tool and not _contract_evidence_complete(evidence):
         tool = str(source_tool).strip().lower()
         if tool not in VERIFIER_TOOLS:
             return (
@@ -190,3 +240,34 @@ def verifier_provenance_error(
         "captured refs, evidence.verification.verified=true, or "
         "evidence.verification_status='CONFIRMED')"
     )
+
+
+def guard_persisted_status(
+    status: Any, evidence: Any, *, source_tool: str | None = None
+) -> Any:
+    """Return the finding status that may be persisted for *evidence*.
+
+    ``CONFIRMED``/``VERIFIED`` are proof claims: a row may only keep them when
+    the evidence records how the issue was verified. Anything else is
+    downgraded to ``PENDING`` — never ``REJECTED``, because an unproven finding
+    is not a negative — and the reason is logged. Non-proof statuses are
+    returned untouched so a caller cannot lose its own vocabulary here.
+
+    This is the one rule both the PostgreSQL and the SQLite finding stores
+    apply, so a local-mode write cannot persist a claim the graph would refuse.
+    """
+    if not status:
+        return status
+    text = str(status).strip().upper()
+    if text not in PROVEN_STATUSES:
+        return status
+    error = verifier_provenance_error(evidence, source_tool=source_tool)
+    if error is None:
+        return text
+    logger.warning(
+        "Finding status %s downgraded to PENDING (source_tool=%r): %s",
+        text,
+        source_tool,
+        error,
+    )
+    return "PENDING"

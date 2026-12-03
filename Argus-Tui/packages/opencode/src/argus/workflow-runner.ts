@@ -717,10 +717,7 @@ export class WorkflowRunner {
           result,
           // P6: the stored claim names the versioned contract that ran, so a
           // later reader can audit what the verifier actually proved.
-          contract: verificationContractFor(
-            finding.subtype || finding.type,
-            "typescript",
-          ),
+          contract: verificationContractFor(finding.subtype, "typescript"),
         })
 
         if (result.passed) {

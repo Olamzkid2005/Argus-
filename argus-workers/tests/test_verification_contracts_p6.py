@@ -71,6 +71,7 @@ def _promote(outcome: dict, *, confidence: float = 0.9, contract=None) -> dict:
         completed=outcome.get("completed", True),
         supported=outcome.get("supported", True),
         blocked=outcome.get("blocked", False),
+        inconclusive=outcome.get("inconclusive", False),
         evidence_refs=["evidence/request.txt", "evidence/response.json"],
         control_refs=outcome.get("control_refs") or (),
         error=outcome.get("error"),
@@ -317,6 +318,39 @@ class TestP609ScannerProofShape:
 
         assert error is not None
         assert "incomplete" in error
+
+    def test_a_complete_but_fabricated_contract_block_is_refused(self):
+        evidence = {
+            "proof_status": "reproduced",
+            "proof_evidence_refs": ["evidence/request.txt"],
+            "verification_contract_id": "made-up-by-a-scanner",
+            "verification_contract_version": "1.0.0",
+            "verifier_id": "scanner.invented",
+            "verifier_version": "1.0.0",
+            "verification_timestamp": "2026-12-03T00:00:00+00:00",
+        }
+
+        error = verifier_provenance_error(evidence, source_tool="nuclei")
+
+        assert error is not None
+        assert "does not exist" in error
+
+    def test_a_complete_catalogue_block_survives_being_merged_onto_a_scanner_row(self):
+        """The block names the verifier that ran, so the merged row is auditable."""
+        evidence = {
+            "proof_status": "reproduced",
+            "proof_evidence_refs": ["evidence/request.txt"],
+            "verification_contract_id": SQLI_CONTRACT.contract_id,
+            "verification_contract_version": SQLI_CONTRACT.version,
+            "verifier_id": SQLI_CONTRACT.verifier_id,
+            "verifier_version": SQLI_CONTRACT.verifier_version,
+            "verification_timestamp": "2026-12-03T00:00:00+00:00",
+        }
+
+        assert verifier_provenance_error(evidence, source_tool="nuclei") is None
+        # ... but the same block with a mismatched verifier is refused.
+        forged = {**evidence, "verifier_id": "scanner.invented"}
+        assert verifier_provenance_error(forged, source_tool="nuclei") is not None
 
 
 # ── P6-10: required evidence and control references are enforced ─────────

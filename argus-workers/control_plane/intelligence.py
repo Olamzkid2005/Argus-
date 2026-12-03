@@ -411,7 +411,9 @@ class SharedIntelligenceReader:
         for row in rows:
             status = str(row["status"] or "").upper()
             evidence = row.get("evidence") or {}
-            provenance_error = verifier_provenance_error(evidence)
+            provenance_error = verifier_provenance_error(
+                evidence, source_tool=row.get("source_tool")
+            )
             verified = status in PROVEN_STATUSES and provenance_error is None
             items.append(
                 self._item(

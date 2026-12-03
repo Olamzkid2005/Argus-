@@ -852,7 +852,9 @@ class TestReproductionEngine:
             "https://example.com",
         )
         assert "reproduced" in result
-        assert result["reproduced"] is False
+        # No scope is supplied, so the check is BLOCKED — never a negative.
+        assert result["reproduced"] is None
+        assert result["blocked"] is True
 
     def test_reproduce_xss(self):
         from tools.verification.reproduction_engine import ReproductionEngine
@@ -886,13 +888,19 @@ class TestConfidenceScorer:
 
 class TestFindingPromoter:
     def test_confirm_reproduced(self):
+        from tools.verification.contracts import contract_by_id
         from tools.verification.finding_promoter import promote_finding
 
         finding = {"id": "1", "confidence": 0.5}
-        # Confirmation needs a reproduction *and* a reference to audit
-        # (Stage 4.1); a bare reproduction is only recorded as such.
+        # Confirmation needs a reproduction, a reference to audit and the
+        # versioned contract that ran (Stage 4.1 / P6); a bare reproduction is
+        # only recorded as such.
         result = promote_finding(
-            finding, 0.9, True, evidence_refs=["evidence/pkg-1/har.har"]
+            finding,
+            0.9,
+            True,
+            evidence_refs=["evidence/pkg-1/har.har"],
+            contract=contract_by_id("sql-injection-differential-response"),
         )
         assert result["status"] == "CONFIRMED"
         assert result["proof_status"] == "reproduced"

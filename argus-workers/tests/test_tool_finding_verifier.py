@@ -1,11 +1,18 @@
-"""
-Tests for finding_verifier module.
+"""Finding verifier wrappers: guard rails and contract delegation (P6).
+
+The wrapper functions are thin: they authorize the endpoint, resolve the
+versioned contract and delegate the actual reproduction to
+``tools.verification.reproduction_engine``. The real request path is exercised
+end-to-end against controlled local fixtures in
+``tests/test_verification_contracts_p6.py``; these tests pin the wrapper
+contract — flag gating, SSRF refusal, payload forwarding and the legacy
+``verified``/``confidence`` translation of the canonical proof status.
 """
 
-import urllib.parse
-from unittest.mock import MagicMock, patch
+from __future__ import annotations
 
-import httpx
+from unittest.mock import patch
+
 import pytest
 
 from tools.finding_verifier import (
@@ -15,19 +22,7 @@ from tools.finding_verifier import (
     verify_sqli,
     verify_xss,
 )
-
-pytestmark = pytest.mark.asyncio
-
-
-class _Awaitable:
-    """Wrap a return value so ``await mock_obj()`` returns it."""
-
-    def __init__(self, value):
-        self.value = value
-
-    def __await__(self):
-        yield
-        return self.value
+from tools.verification.proof_status import ProofStatus
 
 
 @pytest.fixture(autouse=True)
@@ -36,22 +31,36 @@ def mock_feature_flags():
         yield
 
 
-@pytest.fixture
-def mock_httpx_client():
-    """Mock httpx.AsyncClient for all verifier tests."""
-    client_instance = MagicMock()
-
-    class _MockContextManager:
-        async def __aenter__(self):
-            return client_instance
-
-        async def __aexit__(self, *args):
-            return None
-
-    with patch(
-        "tools.finding_verifier.httpx.AsyncClient", return_value=_MockContextManager()
-    ):
-        yield client_instance
+def _outcome(
+    *,
+    reproduced,
+    completed=True,
+    supported=True,
+    blocked=False,
+    inconclusive=False,
+    contract_id="sql-injection-differential-response",
+    reason="ok",
+    error=None,
+    blocked_reason="",
+):
+    """A ReproductionOutcome-shaped dict, as the engine returns it."""
+    return {
+        "reproduced": reproduced,
+        "supported": supported,
+        "completed": completed,
+        "blocked": blocked,
+        "inconclusive": inconclusive,
+        "reason": reason,
+        "evidence": {"contract_id": contract_id},
+        "evidence_refs": [],
+        "control_refs": ["control:same-request-benign-value"] if reproduced else [],
+        "error": error,
+        "blocked_reason": blocked_reason,
+        "contract_id": contract_id,
+        "contract_version": "1.0.0",
+        "verifier_id": "finding_verifier.sqli_differential",
+        "verifier_version": "1.0.0",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -59,8 +68,11 @@ def mock_httpx_client():
 # ---------------------------------------------------------------------------
 
 
+pytestmark = pytest.mark.asyncio
+
+
 class TestValidateVerificationUrl:
-    """Tests for _validate_verification_url."""
+    """The SSRF guard is shared with the reproduction engine."""
 
     def test_blocks_internal_ips(self):
         for ip in (
@@ -102,7 +114,7 @@ class TestValidateVerificationUrl:
 
 
 class TestVerifySqli:
-    """Tests for verify_sqli."""
+    """SQL injection is verified by the differential contract, not a payload list."""
 
     async def test_returns_early_when_feature_flag_disabled(self):
         with patch("tools.finding_verifier.is_enabled", return_value=False):
@@ -110,73 +122,60 @@ class TestVerifySqli:
 
         assert result["verified"] is False
         assert "disabled" in result["reason"]
+        assert result["proof_status"] == ProofStatus.UNSUPPORTED.value
 
     async def test_returns_blocked_for_internal_endpoints(self):
         result = await verify_sqli("http://127.0.0.1:8080", "' OR 1=1--")
 
         assert result["verified"] is False
         assert "Blocked" in result["reason"]
+        assert result["proof_status"] == ProofStatus.BLOCKED.value
 
-    async def test_differential_high_conf(self, mock_httpx_client):
-        """Markers in original only -> high confidence."""
-        mock_httpx_client.get.side_effect = [
-            _Awaitable(MagicMock(text="SQL syntax error occurred near SELECT")),
-            _Awaitable(MagicMock(text="normal page response")),
-        ]
+    async def test_forwards_the_payload_and_endpoint_to_the_engine(self, monkeypatch):
+        seen: list[dict] = []
 
-        result = await verify_sqli("https://example.com", "' OR 1=1--")
+        async def fake_run(finding, endpoint, *, engagement_id, allowed_targets=None):
+            seen.append({"finding": finding, "endpoint": endpoint, "engagement_id": engagement_id})
+            return _outcome(reproduced=True)
 
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
+
+        result = await verify_sqli(
+            "https://example.com/search?q=1", "' OR 1=1--", engagement_id="eng-1"
+        )
+
+        assert seen and seen[0]["endpoint"] == "https://example.com/search?q=1"
+        assert seen[0]["finding"]["payload"] == "' OR 1=1--"
+        assert seen[0]["finding"]["type"] == "sql-injection"
+        assert seen[0]["engagement_id"] == "eng-1"
         assert result["verified"] is True
         assert result["confidence"] == "high"
+        assert result["proof_status"] == ProofStatus.REPRODUCED.value
+        assert result["controls"] == ["control:same-request-benign-value"]
 
-    async def test_differential_medium_conf(self, mock_httpx_client):
-        """Markers in both -> medium confidence."""
-        text = "sql error occurred"
-        mock_httpx_client.get.side_effect = [
-            _Awaitable(MagicMock(text=text)),
-            _Awaitable(MagicMock(text=text)),
-        ]
+    async def test_a_completed_negative_is_not_a_reproduction(self, monkeypatch):
+        async def fake_run(finding, endpoint, *, engagement_id, allowed_targets=None):
+            return _outcome(reproduced=False, reason="no markers")
 
-        result = await verify_sqli("https://example.com", "' OR 1=1--")
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
+
+        result = await verify_sqli("https://example.com/search", "' OR 1=1--")
 
         assert result["verified"] is False
-        assert result["confidence"] == "medium"
-
-    async def test_differential_blind_low_conf(self, mock_httpx_client):
-        """No markers in either -> low confidence (blind)."""
-        mock_httpx_client.get.side_effect = [
-            _Awaitable(MagicMock(text="page loaded successfully")),
-            _Awaitable(MagicMock(text="page loaded successfully")),
-        ]
-
-        result = await verify_sqli("https://example.com", "' OR 1=1--")
-
-        assert result["verified"] is True
         assert result["confidence"] == "low"
-        assert "blind" in result["reason"].lower()
+        assert result["proof_status"] == ProofStatus.NOT_REPRODUCED.value
 
-    async def test_benign_triggers_markers_likely_fp(self, mock_httpx_client):
-        """Benign triggers markers but original doesn't -> likely false positive."""
-        mock_httpx_client.get.side_effect = [
-            _Awaitable(MagicMock(text="clean page with no errors")),
-            _Awaitable(MagicMock(text="sql syntax error in query")),
-        ]
+    async def test_an_inconclusive_engine_result_never_reads_as_absence(self, monkeypatch):
+        async def fake_run(finding, endpoint, *, engagement_id, allowed_targets=None):
+            return _outcome(reproduced=None, inconclusive=True)
 
-        result = await verify_sqli("https://example.com", "' OR 1=1--")
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
 
-        assert result["verified"] is False
-        assert "Benign triggered markers" in result["reason"]
-
-    async def test_httpx_exception_caught_gracefully(self, mock_httpx_client):
-        """httpx exception -> caught gracefully."""
-        exc = httpx.RequestError("connection failed")
-        mock_httpx_client.get.side_effect = exc
-        mock_httpx_client.post.side_effect = exc
-
-        result = await verify_sqli("https://example.com", "' OR 1=1--")
+        result = await verify_sqli("https://example.com/search", "' OR 1=1--")
 
         assert result["verified"] is False
-        assert "error" in result["reason"].lower()
+        assert result["confidence"] == "low"
+        assert result["proof_status"] == ProofStatus.INCONCLUSIVE.value
 
 
 # ---------------------------------------------------------------------------
@@ -185,7 +184,7 @@ class TestVerifySqli:
 
 
 class TestVerifyXss:
-    """Tests for verify_xss."""
+    """Reflection is not execution proof: the Python path has no browser oracle."""
 
     async def test_returns_early_when_feature_flag_disabled(self):
         with patch("tools.finding_verifier.is_enabled", return_value=False):
@@ -195,65 +194,23 @@ class TestVerifyXss:
 
         assert result["verified"] is False
         assert "disabled" in result["reason"]
+        assert result["proof_status"] == ProofStatus.UNSUPPORTED.value
 
     async def test_blocks_internal_endpoints(self):
         result = await verify_xss("http://127.0.0.1", "<script>alert(1)</script>")
 
         assert result["verified"] is False
         assert "Blocked" in result["reason"]
+        assert result["proof_status"] == ProofStatus.BLOCKED.value
 
-    async def test_payload_reflected_high_conf(self, mock_httpx_client):
-        """Payload directly reflected in response -> high confidence."""
-        payload = "<script>alert(1)</script>"
-        mock_httpx_client.get.return_value = _Awaitable(MagicMock(text=payload))
-
-        result = await verify_xss("https://example.com", payload)
-
-        assert result["verified"] is True
-        assert result["confidence"] == "high"
-
-    async def test_url_encoded_reflection_medium_conf(self, mock_httpx_client):
-        """URL-encoded reflection -> medium confidence."""
-        payload = "<script>alert(1)</script>"
-        mock_httpx_client.get.return_value = _Awaitable(
-            MagicMock(text=urllib.parse.quote(payload))
+    async def test_reflection_cannot_be_reproduced_on_the_python_path(self):
+        result = await verify_xss(
+            "https://example.com", "<script>alert(1)</script>", engagement_id="eng-1"
         )
 
-        result = await verify_xss("https://example.com", payload)
-
-        assert result["verified"] is True
-        assert result["confidence"] == "medium"
-
-    async def test_no_reflection_not_verified(self, mock_httpx_client):
-        """No reflection at all -> not verified."""
-        mock_httpx_client.get.return_value = _Awaitable(
-            MagicMock(text="clean page with no payload in it")
-        )
-
-        result = await verify_xss("https://example.com", "<script>alert(1)</script>")
-
         assert result["verified"] is False
-        assert "No payload reflection" in result["reason"]
-
-    async def test_iterates_through_multiple_payloads(self, mock_httpx_client):
-        """First payload request fails, second succeeds — proves iteration."""
-        mock_httpx_client.get.side_effect = [
-            httpx.RequestError("timeout"),
-            _Awaitable(MagicMock(text="<script>alert(1)</script> reflected")),
-        ]
-
-        result = await verify_xss("https://example.com", "<script>alert(1)</script>")
-
-        assert result["verified"] is True
-
-    async def test_httpx_exception_caught_gracefully(self, mock_httpx_client):
-        """httpx exception on all payloads -> caught by inner continue, no reflection."""
-        mock_httpx_client.get.side_effect = httpx.RequestError("connection failed")
-
-        result = await verify_xss("https://example.com", "<script>alert(1)</script>")
-
-        assert result["verified"] is False
-        assert result["reason"] == "No payload reflection detected in response"
+        assert result["proof_status"] == ProofStatus.UNSUPPORTED.value
+        assert "XSS" in result["reason"] or "execution" in result["reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -262,7 +219,7 @@ class TestVerifyXss:
 
 
 class TestVerifyOpenRedirect:
-    """Tests for verify_open_redirect."""
+    """Open redirect is verified by the authorized redirect-chain contract."""
 
     async def test_returns_early_when_disabled(self):
         with patch("tools.finding_verifier.is_enabled", return_value=False):
@@ -270,59 +227,35 @@ class TestVerifyOpenRedirect:
 
         assert result["verified"] is False
         assert "disabled" in result["reason"]
+        assert result["proof_status"] == ProofStatus.UNSUPPORTED.value
 
     async def test_blocks_internal_endpoints(self):
         result = await verify_open_redirect("http://127.0.0.1:8080/redirect")
 
         assert result["verified"] is False
         assert "Blocked" in result["reason"]
+        assert result["proof_status"] == ProofStatus.BLOCKED.value
 
-    async def test_external_redirect_high_conf(self, mock_httpx_client):
-        """Redirect to external domain -> high confidence."""
-        history_entry = MagicMock()
-        history_entry.url = "https://example.com/old"
-        mock_httpx_client.get.return_value = _Awaitable(
-            MagicMock(history=[history_entry], url="https://external.com/target")
+    async def test_forwards_the_endpoint_and_translates_the_proof(self, monkeypatch):
+        seen: list[tuple[str, str]] = []
+
+        async def fake_run(finding, endpoint, *, engagement_id, allowed_targets=None):
+            seen.append((finding["type"], endpoint))
+            return _outcome(
+                reproduced=True,
+                contract_id="open-redirect-external-chain",
+            )
+
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
+
+        result = await verify_open_redirect(
+            "https://example.com/go?next=x", engagement_id="eng-1"
         )
 
-        result = await verify_open_redirect("https://example.com/redirect")
-
+        assert seen == [("open-redirect", "https://example.com/go?next=x")]
         assert result["verified"] is True
-        assert result["confidence"] == "high"
-        assert "Redirects" in result["reason"]
-
-    async def test_same_domain_redirect_not_verified(self, mock_httpx_client):
-        """Same-domain redirect -> not verified."""
-        history_entry = MagicMock()
-        history_entry.url = "https://example.com/a"
-        mock_httpx_client.get.return_value = _Awaitable(
-            MagicMock(history=[history_entry], url="https://example.com/b")
-        )
-
-        result = await verify_open_redirect("https://example.com/a")
-
-        assert result["verified"] is False
-        assert "same domain" in result["reason"].lower()
-
-    async def test_no_redirect_not_verified(self, mock_httpx_client):
-        """No redirect at all -> not verified."""
-        mock_httpx_client.get.return_value = _Awaitable(
-            MagicMock(history=[], url="https://example.com/page", status_code=200)
-        )
-
-        result = await verify_open_redirect("https://example.com/page")
-
-        assert result["verified"] is False
-        assert "No redirect" in result["reason"]
-
-    async def test_httpx_http_error_caught_gracefully(self, mock_httpx_client):
-        """httpx.HTTPError -> caught gracefully."""
-        mock_httpx_client.get.side_effect = httpx.HTTPError("500 Server Error")
-
-        result = await verify_open_redirect("https://example.com/redirect")
-
-        assert result["verified"] is False
-        assert "error" in result["reason"].lower()
+        assert result["proof_status"] == ProofStatus.REPRODUCED.value
+        assert result["contract_id"] == "open-redirect-external-chain"
 
 
 # ---------------------------------------------------------------------------
@@ -331,96 +264,94 @@ class TestVerifyOpenRedirect:
 
 
 class TestVerifyFinding:
-    """Tests for verify_finding dispatch."""
+    """Dispatch resolves the versioned contract and never trusts scanner claims."""
 
-    async def test_dispatches_to_sqli_verifier(self, mock_httpx_client):
-        mock_httpx_client.get.side_effect = [
-            _Awaitable(MagicMock(text="SQL error")),
-            _Awaitable(MagicMock(text="normal")),
-        ]
+    async def test_unknown_types_have_no_verifier_and_are_not_negatives(self):
+        finding = {"type": "unknown-type", "endpoint": "https://example.com"}
+
+        result = await verify_finding(finding)
+
+        assert result["verification"]["verified"] is None
+        assert "No verifier" in result["verification"]["reason"]
+        assert result["verification"]["proof_status"] == ProofStatus.UNSUPPORTED.value
+
+    async def test_dispatches_sqli_to_the_contract_engine(self, monkeypatch):
+        seen: list[dict] = []
+
+        async def fake_run(finding, endpoint, *, engagement_id, allowed_targets=None):
+            seen.append(finding)
+            return _outcome(reproduced=True)
+
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
 
         finding = {
+            "id": "f-1",
             "type": "sql-injection",
             "endpoint": "https://example.com",
             "evidence": {"payload": "' OR 1=1--"},
         }
         result = await verify_finding(finding)
 
-        assert result["verification"]["confidence"] == "high"
+        assert seen and seen[0]["type"] == "sql-injection"
+        assert result["verification"]["verified"] is True
+        assert result["verification"]["proof_status"] == ProofStatus.REPRODUCED.value
 
-    async def test_dispatches_to_xss_verifier(self, mock_httpx_client):
-        mock_httpx_client.get.return_value = _Awaitable(
-            MagicMock(text="<script>alert(1)</script>")
-        )
-
+    async def test_dispatches_xss_as_unsupported_without_a_python_oracle(self):
         finding = {
             "type": "xss",
             "endpoint": "https://example.com",
             "evidence": {"payload": "<script>alert(1)</script>"},
         }
-        result = await verify_finding(finding)
 
-        assert result["verification"]["verified"] is True
-
-    async def test_dispatches_to_open_redirect_verifier(self, mock_httpx_client):
-        history_entry = MagicMock()
-        history_entry.url = "https://example.com/a"
-        mock_httpx_client.get.return_value = _Awaitable(
-            MagicMock(history=[history_entry], url="https://external.com/b")
-        )
-
-        finding = {"type": "open-redirect", "endpoint": "https://example.com/a"}
-        result = await verify_finding(finding)
-
-        assert result["verification"]["verified"] is True
-
-    async def test_returns_no_verifier_for_unknown_types(self):
-        finding = {"type": "unknown-type", "endpoint": "https://example.com"}
         result = await verify_finding(finding)
 
         assert result["verification"]["verified"] is None
-        assert "No verifier" in result["verification"]["reason"]
+        assert result["verification"]["proof_status"] == ProofStatus.UNSUPPORTED.value
 
-    async def test_passes_payload_and_endpoint_correctly(self, mock_httpx_client):
-        """Verify endpoint and payload from finding dict are forwarded."""
-        mock_httpx_client.get.side_effect = [
-            _Awaitable(MagicMock(text="SQL syntax error")),
-            _Awaitable(MagicMock(text="clean page")),
-        ]
+    async def test_a_scanner_self_report_never_becomes_verified(self, monkeypatch):
+        async def fake_run(finding, endpoint, *, engagement_id, allowed_targets=None):
+            return _outcome(reproduced=False, reason="no markers")
+
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
 
         finding = {
             "type": "sql-injection",
-            "endpoint": "https://target.com/search",
-            "evidence": {"payload": "' OR '1'='1"},
+            "endpoint": "https://example.com",
+            "verified": True,
+            "confidence": 0.99,
+            "evidence": {"payload": "' OR 1=1--", "proof_status": "reproduced"},
         }
         result = await verify_finding(finding)
 
-        assert result["verification"]["verified"] is True
-        assert result["verification"]["confidence"] == "high"
+        assert result["verification"]["verified"] is False
+        assert result["verification"]["proof_status"] == ProofStatus.NOT_REPRODUCED.value
 
-    async def test_uses_url_when_endpoint_missing(self, mock_httpx_client):
-        """Fallback to finding.url when endpoint is absent."""
-        mock_httpx_client.get.return_value = _Awaitable(
-            MagicMock(text="<script>alert(1)</script>")
-        )
+    async def test_uses_url_when_endpoint_missing(self, monkeypatch):
+        seen: list[str] = []
+
+        async def fake_run(finding, endpoint, *, engagement_id, allowed_targets=None):
+            seen.append(endpoint)
+            return _outcome(reproduced=True)
+
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
 
         finding = {
-            "type": "xss",
-            "url": "https://example.com",
-            "evidence": {"payload": "<script>alert(1)</script>"},
+            "type": "sql-injection",
+            "url": "https://example.com/search",
+            "evidence": {"payload": "' OR 1=1--"},
         }
-        result = await verify_finding(finding)
+        await verify_finding(finding)
 
-        assert result["verification"]["verified"] is True
+        assert seen == ["https://example.com/search"]
 
-    async def test_uses_top_level_payload_when_evidence_missing(
-        self, mock_httpx_client
-    ):
-        """Fallback to finding.payload when evidence.payload is absent."""
-        mock_httpx_client.get.side_effect = [
-            _Awaitable(MagicMock(text="SQL error")),
-            _Awaitable(MagicMock(text="normal")),
-        ]
+    async def test_uses_top_level_payload_when_evidence_missing(self, monkeypatch):
+        seen: list[dict] = []
+
+        async def fake_run(finding, endpoint, *, engagement_id, allowed_targets=None):
+            seen.append(finding)
+            return _outcome(reproduced=True)
+
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
 
         finding = {
             "type": "sqli",
@@ -429,4 +360,5 @@ class TestVerifyFinding:
         }
         result = await verify_finding(finding)
 
-        assert result["verification"]["confidence"] == "high"
+        assert seen and seen[0]["payload"] == "' OR 1=1--"
+        assert result["verification"]["proof_status"] == ProofStatus.REPRODUCED.value

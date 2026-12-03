@@ -26,27 +26,13 @@ def _provenance_guard(status, evidence, *, source_tool: str = "") -> str | None:
     the issue was verified; the graph gate already refuses to conclude a goal
     from a bare status, and writing one anyway leaves a row that lies to every
     later reader. The status is downgraded to ``PENDING`` and the reason logged.
+    The rule itself lives in :mod:`database.verification_provenance`, so the
+    PostgreSQL and SQLite stores cannot drift apart.
     """
-    if not status:
-        return status
-    from database.verification_provenance import (
-        PROVEN_STATUSES,
-        verifier_provenance_error,
-    )
+    from database.verification_provenance import guard_persisted_status
 
-    text = str(status).strip().upper()
-    if text not in PROVEN_STATUSES:
-        return status
-    error = verifier_provenance_error(evidence)
-    if error is None:
-        return text
-    logger.warning(
-        "Finding status %s downgraded to PENDING (source_tool=%r): %s",
-        text,
-        source_tool,
-        error,
-    )
-    return "PENDING"
+    return guard_persisted_status(status, evidence, source_tool=source_tool or None)
+
 
 cache = WorkerCache()
 

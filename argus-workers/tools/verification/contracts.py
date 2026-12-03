@@ -118,16 +118,16 @@ def _normalise(value: str) -> str:
     return (value or "").strip().lower().replace(" ", "-").replace("_", "-")
 
 
-def _read_catalogue(path: Path = CATALOG_PATH) -> dict[str, Any]:
+def _read_catalogue(path: Path = CATALOG_PATH) -> tuple[dict[str, Any], bytes]:
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw_bytes = path.read_bytes()
     except OSError as exc:  # missing catalogue must fail closed, not look empty
         raise ContractCatalogueError(
             f"verification contract catalogue is unreadable at {path}: {exc}"
         ) from exc
     try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ContractCatalogueError(
             f"verification contract catalogue is malformed at {path}: {exc}"
         ) from exc
@@ -141,7 +141,7 @@ def _read_catalogue(path: Path = CATALOG_PATH) -> dict[str, Any]:
     contracts = payload.get("contracts")
     if not isinstance(contracts, list) or not contracts:
         raise ContractCatalogueError("verification contract catalogue has no contracts")
-    return payload
+    return payload, raw_bytes
 
 
 def _build_contract(entry: dict[str, Any], index: int) -> VerificationContract:
@@ -210,7 +210,7 @@ def _build_contract(entry: dict[str, Any], index: int) -> VerificationContract:
 
 @lru_cache(maxsize=1)
 def _catalogue() -> tuple[tuple[VerificationContract, ...], str]:
-    payload = _read_catalogue()
+    payload, raw_bytes = _read_catalogue()
     contracts = tuple(
         _build_contract(entry, index)
         for index, entry in enumerate(payload["contracts"])
@@ -222,9 +222,10 @@ def _catalogue() -> tuple[tuple[VerificationContract, ...], str]:
                 f"duplicate contract id {contract.contract_id!r}"
             )
         seen[contract.contract_id] = contract
-    fingerprint = hashlib.sha256(
-        json.dumps(payload, sort_keys=True).encode("utf-8")
-    ).hexdigest()
+    # The fingerprint is the digest of the *shared file bytes*, not of a
+    # re-serialisation: both implementations must be able to compare it against
+    # the artefact they read, and formatting differences must not hide drift.
+    fingerprint = hashlib.sha256(raw_bytes).hexdigest()
     return contracts, fingerprint
 
 
@@ -240,7 +241,7 @@ def catalogue_fingerprint() -> str:
 
 def proof_statuses() -> tuple[str, ...]:
     """The canonical proof statuses the catalogue recognises (for parity tests)."""
-    return tuple(str(value) for value in _read_catalogue().get("proof_statuses", ()))
+    return tuple(str(value) for value in _read_catalogue()[0].get("proof_statuses", ()))
 
 
 def contract_by_id(contract_id: str) -> VerificationContract | None:

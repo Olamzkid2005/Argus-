@@ -148,16 +148,18 @@ def _literal_host_blocked(hostname: str) -> str | None:
     if not hostname:
         return "target has no host"
     host = hostname.strip().strip("[]").lower()
-    if host in {h.strip("[]") for h in BLOCKED_METADATA_HOSTNAMES}:
-        return f"blocked metadata/internal hostname: {hostname}"
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        ip = None
+    if ip is not None:
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast:
+            return f"Blocked internal IP: {hostname}"
+        if ip.is_reserved or ip.is_unspecified:
+            return f"Blocked reserved/unspecified IP: {hostname}"
         return None
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast:
-        return f"blocked internal IP: {hostname}"
-    if ip.is_reserved or ip.is_unspecified:
-        return f"blocked reserved/unspecified IP: {hostname}"
+    if host in {h.strip("[]") for h in BLOCKED_METADATA_HOSTNAMES}:
+        return f"Blocked metadata/internal hostname: {hostname}"
     return None
 
 
@@ -170,7 +172,6 @@ class GuardedResponse:
     headers: dict[str, str]
     body: str
     history: tuple[str, ...] = field(default_factory=tuple)
-    request_url: str = ""
     request_url: str = ""
 
 
@@ -205,10 +206,10 @@ class VerificationTargetGuard:
         try:
             parts = urlsplit(url)
         except ValueError as exc:
-            raise VerificationBlocked(f"unparseable target {url!r}: {exc}") from exc
+            raise VerificationBlocked(f"Invalid or missing hostname in endpoint {url!r}: {exc}") from exc
         if parts.scheme not in ("http", "https"):
             raise VerificationBlocked(
-                f"blocked protocol {parts.scheme!r}: verification is HTTP(S) only"
+                f"Blocked protocol {parts.scheme!r}: verification is HTTP(S) only"
             )
         literal = _literal_host_blocked(parts.hostname or "")
         if literal and not self.allow_internal:

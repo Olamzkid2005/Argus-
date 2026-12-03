@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 from feature_flags import is_enabled
 from tools.verification.contracts import resolve_contract
 from tools.verification.http_guard import _literal_host_blocked
-from tools.verification.proof_status import ProofStatus
+from tools.verification.proof_status import ProofStatus, proof_status_for
 from tools.verification.reproduction_engine import ReproductionEngine
 from utils.logging_utils import ScanLogger
 
@@ -72,7 +72,15 @@ def _confidence_for(status: str) -> str:
 
 def _verification_payload(outcome: dict, *, endpoint: str) -> dict:
     """Convert an engine outcome into the legacy verification dict."""
-    status = outcome.get("proof_status") or ""
+    status = outcome.get("proof_status") or str(
+        proof_status_for(
+            reproduced=outcome.get("reproduced"),
+            completed=outcome.get("completed", True),
+            supported=outcome.get("supported", True),
+            blocked=outcome.get("blocked", False),
+            inconclusive=outcome.get("inconclusive", False),
+        )
+    )
     return {
         "verified": outcome.get("reproduced") is True,
         "confidence": _confidence_for(status),
@@ -297,10 +305,13 @@ async def verify_finding(finding: dict, engagement_id: str = "") -> dict:
     endpoint = finding.get("endpoint") or finding.get("url") or ""
 
     if contract is None:
+        # No verifier exists for this issue type. That is not a negative: the
+        # honest legacy answer is `verified: None` (nothing was established)
+        # alongside the canonical `unsupported` proof status.
         finding["verification"] = {
-            "verified": False,
+            "verified": None,
             "confidence": "low",
-            "reason": f"No real Python verifier exists for issue type {finding_type!r}",
+            "reason": f"No verifier for issue type {finding_type!r} in the Python path",
             "proof_status": ProofStatus.UNSUPPORTED.value,
         }
         return finding

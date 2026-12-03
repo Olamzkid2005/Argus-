@@ -621,67 +621,6 @@
         "the finding has no privileged endpoint",
         "no browser engine is available"
       ]
-    },
-    {
-      "contract_id": "csrf-token-boundary",
-      "version": "1.0.0",
-      "category": "csrf",
-      "aliases": ["csrf", "CSRF"],
-      "verifier_id": "csrf.CSRFVerifier",
-      "verifier_version": "1.0.0",
-      "implementations": ["typescript"],
-      "required_prerequisites": [
-        "the finding names a state-changing endpoint",
-        "a victim identity session is available",
-        "the engagement scope authorizes the endpoint"
-      ],
-      "authorization": {
-        "required": true,
-        "scope": "engagement",
-        "target_schemes": ["http", "https"],
-        "requires_egress_policy": true,
-        "revalidate_redirects": true,
-        "denied_when": [
-          "no authorization or scope is available",
-          "the target is private, loopback, link-local, multicast or a cloud metadata host",
-          "the target is out of scope or explicitly blocked"
-        ]
-      },
-      "target_types": ["web_application"],
-      "procedure": {
-        "method": "browser",
-        "steps": [
-          "authorize the state-changing endpoint",
-          "submit the request with the victim session and no anti-CSRF token",
-          "submit the same request from a same-origin control page with a token",
-          "compare whether the state change was accepted"
-        ],
-        "max_requests": 8,
-        "max_redirects": 3
-      },
-      "positive_oracle": "the victim session accepts the state-changing request without an anti-CSRF token",
-      "negative_oracle": "the token-bearing same-origin control request is the baseline",
-      "required_evidence": ["tokenless_request", "tokenless_response", "control_request", "control_response"],
-      "required_controls": ["token-bearing-control"],
-      "limits": {
-        "per_request_timeout_seconds": 30.0,
-        "total_timeout_seconds": 90.0,
-        "max_requests": 8,
-        "max_redirects": 3
-      },
-      "failure_semantics": {
-        "tokenless_request_rejected": "not_reproduced",
-        "tokenless_request_accepted": "reproduced",
-        "timeout_or_browser_error": "inconclusive",
-        "blocked_or_out_of_scope": "blocked",
-        "missing_verifier": "unsupported"
-      },
-      "unsupported_conditions": [
-        "the finding has no state-changing endpoint",
-        "no victim identity session exists",
-        "the change would be destructive without explicit authorization",
-        "no browser engine is available"
-      ]
     }
   ]
 }

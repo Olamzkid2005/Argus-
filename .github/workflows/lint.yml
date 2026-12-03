@@ -310,6 +310,7 @@ jobs:
               "control_plane_tasks",
               "control_plane_reason_checkpoints",
               "control_plane_bootstrap",
+              "verification_results",
           }
 
           conn = psycopg2.connect(os.environ["DATABASE_URL"])
@@ -365,6 +366,14 @@ jobs:
                       "AND indexname = 'idx_planner_todos_claim_token'"
                   )
                   claim_index = cur.fetchone() is not None
+                  cur.execute(
+                      "SELECT column_name FROM information_schema.columns "
+                      "WHERE table_schema = 'public' "
+                      "AND table_name = 'verification_results' "
+                      "AND column_name IN ('proof_status', 'payload_digest', "
+                      "'verification_contract_id', 'verifier_version')"
+                  )
+                  verification_columns = {row[0] for row in cur.fetchall()}
           finally:
               conn.close()
 
@@ -402,6 +411,20 @@ jobs:
               raise SystemExit(
                   "migration 039 did not add the delegation completion condition column"
               )
+          expected_verification_columns = {
+              "proof_status",
+              "payload_digest",
+              "verification_contract_id",
+              "verifier_version",
+          }
+          missing_verification = sorted(
+              expected_verification_columns - verification_columns
+          )
+          if missing_verification:
+              raise SystemExit(
+                  "migration 048 did not create the verification results columns: "
+                  f"{missing_verification}"
+              )
           print("Graph tables present: " + ", ".join(sorted(expected)))
           PY
 
@@ -417,6 +440,8 @@ jobs:
             tests/test_control_plane.py \
             tests/test_control_plane_bridge.py \
             tests/test_stage4_integration.py \
+            tests/test_verification_persistence.py \
+            tests/test_verification_persistence_p6_pg.py \
             -v --timeout=180 --tb=short --junit-xml=graph-repository-results.xml 2>&1 | tee /tmp/graph-db.txt; exit_code=${PIPESTATUS[0]}
           tail -60 /tmp/graph-db.txt
           if [ "$exit_code" -ne 0 ]; then

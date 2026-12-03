@@ -37,6 +37,7 @@ from tools.verification.http_guard import (
     VerificationBlocked,
     VerificationTargetGuard,
 )
+from tools.verification.proof_status import proof_status_for
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +81,24 @@ class ReproductionOutcome:
     blocked_reason: str = ""
     contract: VerificationContract | None = None
 
+    @property
+    def proof_status(self) -> str:
+        """The canonical proof status this attempt established."""
+        return str(
+            proof_status_for(
+                reproduced=self.reproduced,
+                completed=self.completed,
+                supported=self.supported,
+                blocked=self.blocked,
+                inconclusive=self.inconclusive,
+            )
+        )
+
     def to_dict(self) -> dict[str, Any]:
         contract = self.contract
         return {
             "reproduced": self.reproduced,
+            "proof_status": self.proof_status,
             "supported": self.supported,
             "completed": self.completed,
             "blocked": self.blocked,

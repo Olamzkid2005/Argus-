@@ -88,23 +88,49 @@ def _hierarchical_delegation_on(monkeypatch):
     monkeypatch.setenv("ARGUS_HIERARCHICAL_DELEGATION", "on")
 
 
-def _engage(status: str = "running", authorized_scope=None) -> str:
+def _org() -> str:
+    """A tenant to own the engagement: shared intelligence is tenant-scoped (P4)."""
+    org_id = str(uuid.uuid4())
+    with get_db().connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO organizations (id, name, slug) VALUES (%s, %s, %s)",
+            (org_id, f"org-{org_id[:8]}", f"slug-{org_id[:8]}"),
+        )
+        cur.close()
+    return org_id
+
+
+def _engage(
+    status: str = "running",
+    authorized_scope=None,
+    *,
+    org_id: str | None = None,
+) -> str:
     engagement_id = str(uuid.uuid4())
+    from psycopg2.extras import Json
+
     with get_db().connection() as conn:
         cur = conn.cursor()
         if authorized_scope is None:
             cur.execute(
-                "INSERT INTO engagements (id, target, status) VALUES (%s, %s, %s)",
-                (engagement_id, f"https://{engagement_id[:8]}.example", status),
-            )
-        else:
-            from psycopg2.extras import Json
-
-            cur.execute(
-                "INSERT INTO engagements (id, target, status, authorized_scope)"
-                " VALUES (%s, %s, %s, %s)",
+                "INSERT INTO engagements (id, org_id, target, status) "
+                "VALUES (%s, %s, %s, %s)",
                 (
                     engagement_id,
+                    org_id or _org(),
+                    f"https://{engagement_id[:8]}.example",
+                    status,
+                ),
+            )
+        else:
+            cur.execute(
+                "INSERT INTO engagements "
+                "(id, org_id, target, status, authorized_scope)"
+                " VALUES (%s, %s, %s, %s, %s)",
+                (
+                    engagement_id,
+                    org_id or _org(),
                     f"https://{engagement_id[:8]}.example",
                     status,
                     Json(authorized_scope),
