@@ -2,10 +2,20 @@
 
 A finding's ``status`` is a claim until its evidence records a verification.
 ``prove_goal_from_findings`` has always enforced that when concluding a goal;
-finding persistence now applies the same rule when a row is written, so a
+finding persistence applies the same rule when a row is written, so a
 CONFIRMED status cannot be stored without the proof a later reader would rely
 on (D1). Keeping the check in one module means the graph, the repository and
 the verification pipeline cannot drift apart.
+
+P6 tightens the claim in two ways:
+
+* a **scanner cannot satisfy verifier provenance**. A row produced by a scanner
+  carries ``source_tool="nuclei"`` and may contain any evidence keys it likes,
+  including ``proof_status: "reproduced"``. When the writer knows the source
+  tool, only a registered verifier tool may claim proof.
+* a verifier-produced proof that names a contract must name it completely: an
+  id without a version, verifier identity and timestamp cannot be audited, and
+  a partial block is refused rather than treated as legacy.
 """
 
 from __future__ import annotations
@@ -19,6 +29,21 @@ REPRODUCED_PROOF_STATUS = "reproduced"
 
 #: Findings statuses that assert proof, and therefore require provenance.
 PROVEN_STATUSES = frozenset({"CONFIRMED", "VERIFIED"})
+
+#: Tools allowed to write verifier provenance. A scanner's own "verified" flag,
+#: confidence score or proof-shaped evidence keys are claims, not proof.
+VERIFIER_TOOLS = frozenset({"verification_agent", "finding_verifier"})
+
+#: The complete verifier-identity block P6 persists with every result. A proof
+#: that carries *some* of these is auditable by nobody, so it is refused rather
+#: than silently downgraded to the legacy shape.
+CONTRACT_EVIDENCE_KEYS = (
+    "verification_contract_id",
+    "verification_contract_version",
+    "verifier_id",
+    "verifier_version",
+    "verification_timestamp",
+)
 
 
 def _flatten(value: object, *, limit: int = 120) -> str:
@@ -34,9 +59,10 @@ def _flatten(value: object, *, limit: int = 120) -> str:
 
 
 def captured_artifact_refs(evidence: dict) -> list[str]:
-    """Paths of artifacts a verifier captured, excluding error logs.
+    """Paths of artifacts a verifier captured, excluding error/blocked logs.
 
-    An error log records a failed attempt, not a reproduction.
+    An error log records a failed attempt and a blocked log records that the
+    check could not run; neither is a reproduction.
     """
     refs: list[str] = []
     artifacts = evidence.get("artifacts")
@@ -49,7 +75,7 @@ def captured_artifact_refs(evidence: dict) -> list[str]:
             continue
         if not isinstance(artifact, dict):
             continue
-        if str(artifact.get("type") or "") == "error_log":
+        if str(artifact.get("type") or "") in ("error_log", "blocked_log"):
             continue
         path = artifact.get("path")
         if path:
@@ -57,7 +83,34 @@ def captured_artifact_refs(evidence: dict) -> list[str]:
     return refs
 
 
-def verifier_provenance_error(evidence: Any) -> str | None:
+def _contract_evidence_error(evidence: dict) -> str | None:
+    """Validate the verifier-identity block when one is present."""
+    present = {
+        key: evidence.get(key)
+        for key in CONTRACT_EVIDENCE_KEYS
+        if evidence.get(key) not in (None, "")
+    }
+    if not present:
+        return None  # legacy proof shape, accepted for backward compatibility
+    missing = [key for key in CONTRACT_EVIDENCE_KEYS if key not in present]
+    if missing:
+        return (
+            "verifier provenance is incomplete: missing "
+            + ", ".join(missing)
+        )
+    contract_id = str(present["verification_contract_id"]).strip()
+    contract_version = str(present["verification_contract_version"]).strip()
+    verifier_id = str(present["verifier_id"]).strip()
+    verifier_version = str(present["verifier_version"]).strip()
+    timestamp = str(present["verification_timestamp"]).strip()
+    if not all((contract_id, contract_version, verifier_id, verifier_version, timestamp)):
+        return "verifier provenance contains an empty field"
+    return None
+
+
+def verifier_provenance_error(
+    evidence: Any, *, source_tool: str | None = None
+) -> str | None:
     """Explain why *evidence* is not verifier proof (``None`` when it is).
 
     A goal, or a CONFIRMED finding row, may only rest on evidence that records
@@ -73,9 +126,27 @@ def verifier_provenance_error(evidence: Any) -> str | None:
     Everything else is a claim, not proof: the ``findings.status`` column on its
     own, a scanner's self-reported ``verified`` flag, an analyst feedback verdict
     (``findings.verified``) or a reproduction with no captured artifact.
+
+    Args:
+        evidence: The finding's ``evidence`` JSON.
+        source_tool: The tool that produced the finding, when the caller knows
+            it. A non-verifier source is refused outright: scanner output can
+            never impersonate verifier output.
     """
+    if source_tool:
+        tool = str(source_tool).strip().lower()
+        if tool not in VERIFIER_TOOLS:
+            return (
+                f"source_tool {tool!r} is not a verifier; scanner evidence "
+                "cannot satisfy verifier provenance"
+            )
+
     if not isinstance(evidence, dict) or not evidence:
         return "no verification evidence was recorded"
+
+    contract_error = _contract_evidence_error(evidence)
+    if contract_error is not None:
+        return contract_error
 
     captured = captured_artifact_refs(evidence)
 

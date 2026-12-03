@@ -51,10 +51,17 @@ GATE_QUESTIONS: tuple[tuple[str, str], ...] = (
 )
 
 # Proof values that end the conversation: the verifier completed and said no,
-# or no verification exists for this issue type at all.
-_DROP_PROOF = frozenset({"not_reproduced", "unsupported"})
+# no verification exists for this issue type at all, or policy blocked the check.
+# A blocked check is not a negative, but it must never be submitted either.
+_DROP_PROOF = frozenset({"not_reproduced", "unsupported", "blocked"})
 # Proof values that mean "not yet": worth holding, never worth dropping.
 _REPRODUCED = "reproduced"
+# Every status that is explicitly not a reproduction. P6 requires the gate to
+# hold all of them; only an explicit `reproduced` may reach the remaining
+# questions, and even then it is not automatically approved.
+_NON_REPRODUCED_PROOF = frozenset(
+    {"suspected", "not_reproduced", "inconclusive", "unsupported", "blocked"}
+)
 
 # A finding that answers ``no`` to these must not be submitted, whatever its
 # confidence or proof status says.
@@ -442,6 +449,18 @@ def evaluate_submission(
 
     by_question = {a.question_id: a for a in answers}
 
+    # P6-16: every explicit non-reproduction status is held. `suspected` and
+    # `inconclusive` are the unsafe ones — they used to pass when the caller did
+    # not ask for reproduction — so they are held unconditionally here.
+    proof = str(finding.get("proof_status") or "").strip().lower()
+    if (
+        proof in _NON_REPRODUCED_PROOF
+        and decision is not GateDecision.DROP
+        and Q_REPRODUCIBLE not in blocking
+    ):
+        decision = GateDecision.HOLD
+        blocking.append(Q_REPRODUCIBLE)
+
     for question_id in _HOLD_ON_UNKNOWN:
         if (
             by_question[question_id].verdict is GateVerdict.UNKNOWN
@@ -467,9 +486,14 @@ def annotate_finding(
     finding: dict,
     *,
     min_confidence: float = 0.65,
-    require_reproduction: bool = False,
+    require_reproduction: bool = True,
 ) -> dict:
     """Return a copy of the finding carrying the gate's verdict.
+
+    Reproduction is mandatory for this path by default (P6): a confirmed
+    vulnerability may only be submitted when a verifier reproduced it. Callers
+    that intentionally report unverified observations must opt out explicitly
+    and accept that `provenance-submitted` is marked false.
 
     The report text is not the only consumer: anything downstream (MCP tools,
     the UI, a triage queue) needs the decision itself, not a markdown table. The

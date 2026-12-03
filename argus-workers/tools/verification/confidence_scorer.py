@@ -19,6 +19,11 @@ def score_confidence(finding: dict, reproduction_result: dict, evidence: dict) -
     """
     base_confidence = float(finding.get("confidence", 0.5))
 
+    if reproduction_result.get("blocked") or reproduction_result.get("blocked_reason"):
+        # A blocked check learned nothing: it must not raise confidence just
+        # because a blocked log artifact was written.
+        return base_confidence
+
     if not reproduction_result.get("supported", True):
         # No real verification was attempted for this issue type. Descriptor or
         # error artifacts are not evidence, so the score stays where it was.

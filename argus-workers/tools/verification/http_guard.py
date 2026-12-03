@@ -1,0 +1,330 @@
+"""Authorization, egress and redirect guard for verification traffic (P6).
+
+An external tool makes its own connections, but Argus's own verifiers do not:
+they build requests, so every destination is a decision Argus makes. This module
+is the one decision point for verification HTTP traffic:
+
+* the target is authorized against the engagement's effective scope before a
+  request is built (``tools.scope_validator.authorize_target`` — the single
+  scope authority);
+* private, loopback, link-local, multicast and cloud-metadata hosts are refused
+  even when scope says otherwise, because a finding's endpoint is untrusted
+  data and must never become an SSRF primitive;
+* redirects are not followed implicitly. Each ``Location`` hop is authorized
+  again before it is requested, so a 302 cannot walk the verifier out of scope;
+* captured evidence is redacted on the way out: a verification must never
+  persist a session cookie, bearer token, password, private key or API key.
+
+The guard returns a *block reason* rather than raising from
+``VerificationBlocked`` where a caller needs to map it onto a proof status. A
+blocked verification is ``BLOCKED``; it is never a negative and never absent.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+
+logger = logging.getLogger(__name__)
+
+#: Hosts that are never a scan target. A finding's endpoint is untrusted input;
+#: these are refused before scope matching so no scope entry can widen them.
+BLOCKED_METADATA_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "127.0.0.1",
+        "0.0.0.0",
+        "[::1]",
+        "::1",
+        "169.254.169.254",  # AWS/GCP/Azure metadata
+        "metadata.google.internal",  # GCP
+        "metadata",  # GCP short name
+        "instance-data",  # AWS short name
+        "instance-data.us-east-1.compute.internal",  # AWS regional
+        "100.100.100.200",  # Alibaba Cloud
+    }
+)
+
+#: Headers whose values are secrets. They are dropped from captured evidence.
+REDACTED_HEADERS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "proxy-authorization",
+        "x-api-key",
+        "x-auth-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+    }
+)
+
+#: Query/body parameter names whose values are secrets in captured URLs.
+SECRET_PARAM_MARKERS: tuple[str, ...] = (
+    "token",
+    "password",
+    "passwd",
+    "secret",
+    "api_key",
+    "apikey",
+    "session",
+    "sid",
+    "auth",
+    "key",
+    "sig",
+    "signature",
+)
+
+REDACTED = "[redacted]"
+
+
+class VerificationBlocked(Exception):
+    """Verification could not proceed because of scope/authorization/policy."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _is_secret_param(name: str) -> bool:
+    lowered = (name or "").lower()
+    return any(marker in lowered for marker in SECRET_PARAM_MARKERS)
+
+
+def redact_url(url: str) -> str:
+    """Return *url* with secret-bearing query values replaced."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return REDACTED
+    if not parts.query:
+        return url
+    pairs = [
+        (key, REDACTED if _is_secret_param(key) else value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+    ]
+    return urlunsplit(parts._replace(query=urlencode(pairs, doseq=True)))
+
+
+def redact_headers(headers: Any) -> dict[str, str]:
+    """Copy headers with secret-bearing ones redacted."""
+    cleaned: dict[str, str] = {}
+    try:
+        items = headers.items()
+    except AttributeError:
+        return cleaned
+    for name, value in items:
+        cleaned[str(name)] = REDACTED if str(name).lower() in REDACTED_HEADERS else str(value)
+    return cleaned
+
+
+def redact_body(body: str, *, limit: int = 4000) -> str:
+    """Bound and redact a captured body.
+
+    Bodies legitimately contain attack strings ("password=' OR 1=1"), so this
+    does not try to rewrite arbitrary text. It bounds the artifact and only
+    redacts values that are unambiguously assigned secrets.
+    """
+    import re
+
+    bounded = (body or "")[:limit]
+    for pattern in (
+        r"(?i)(authorization\s*:\s*bearer\s+)\S+",
+        r"(?i)((?:session|sessionid|sid|phpsessid|jsessionid)\s*[=:]\s*)[^\s;&\"']+",
+        r"(?i)((?:password|passwd|pwd)\s*[=:]\s*)[^\s&\"']+",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+        r"\bAKIA[0-9A-Z]{16}\b",
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+",
+    ):
+        bounded = re.sub(pattern, lambda m: f"{m.group(1)}{REDACTED}" if m.groups() else REDACTED, bounded, flags=re.S)
+    return bounded
+
+
+def _literal_host_blocked(hostname: str) -> str | None:
+    """Refuse internal/cloud-metadata hosts before scope matching."""
+    if not hostname:
+        return "target has no host"
+    host = hostname.strip().strip("[]").lower()
+    if host in {h.strip("[]") for h in BLOCKED_METADATA_HOSTNAMES}:
+        return f"blocked metadata/internal hostname: {hostname}"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast:
+        return f"blocked internal IP: {hostname}"
+    if ip.is_reserved or ip.is_unspecified:
+        return f"blocked reserved/unspecified IP: {hostname}"
+    return None
+
+
+@dataclass(frozen=True)
+class GuardedResponse:
+    """A response captured with the destination and redirect history it used."""
+
+    url: str
+    status_code: int
+    headers: dict[str, str]
+    body: str
+    history: tuple[str, ...] = field(default_factory=tuple)
+    request_url: str = ""
+    request_url: str = ""
+
+
+class VerificationTargetGuard:
+    """Decide whether verification traffic may reach a destination."""
+
+    def __init__(
+        self,
+        *,
+        engagement_id: str | None = None,
+        mode: str = "allowlist",
+        allowed_targets: list[str] | None = None,
+        blocked_targets: list[str] | None = None,
+        authorizer: Any | None = None,
+        allow_internal: bool = False,
+    ) -> None:
+        self.engagement_id = engagement_id or None
+        self.mode = mode
+        self.allowed_targets = allowed_targets
+        self.blocked_targets = blocked_targets
+        self.allow_internal = allow_internal
+        # Injectable for tests and alternate scope sources. It must implement
+        # ``authorize_target``'s return shape (authorized, reason, parsed).
+        self._authorizer = authorizer
+
+    def authorize(self, url: str) -> Any:
+        """Authorize *url* or raise :class:`VerificationBlocked`.
+
+        Returns the parsed target (opaque to callers) so a request builder can
+        reuse the parsed destination and never re-parse untrusted text.
+        """
+        try:
+            parts = urlsplit(url)
+        except ValueError as exc:
+            raise VerificationBlocked(f"unparseable target {url!r}: {exc}") from exc
+        if parts.scheme not in ("http", "https"):
+            raise VerificationBlocked(
+                f"blocked protocol {parts.scheme!r}: verification is HTTP(S) only"
+            )
+        literal = _literal_host_blocked(parts.hostname or "")
+        if literal and not self.allow_internal:
+            raise VerificationBlocked(literal)
+
+        # The run's own infrastructure (model API, Redis, worker, PostgreSQL)
+        # is approved separately from target scope. A finding that names one is
+        # a misdirected request, not a scan target.
+        try:
+            from tools.egress_policy import infrastructure_endpoints
+
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+            for (host, infra_port), purpose in infrastructure_endpoints().items():
+                if host == (parts.hostname or "") and infra_port in (None, port):
+                    raise VerificationBlocked(
+                        f"destination is the run's own infrastructure ({purpose})"
+                    )
+        except VerificationBlocked:
+            raise
+        except Exception:
+            # An unreadable egress policy must not silently widen scope; the
+            # target is refused rather than treated as approved.
+            raise VerificationBlocked("egress policy could not be evaluated")
+
+        if self._authorizer is not None:
+            decision = self._authorizer(url)
+        else:
+            from tools.scope_validator import authorize_target
+
+            decision = authorize_target(
+                url,
+                self.engagement_id,
+                mode=self.mode,
+                allowed_targets=self.allowed_targets,
+                blocked_targets=self.blocked_targets,
+                reject_internal=not self.allow_internal,
+            )
+        authorized = bool(getattr(decision, "authorized", decision))
+        if not authorized:
+            reason = getattr(decision, "reason", "not in authorized scope")
+            raise VerificationBlocked(reason)
+        return getattr(decision, "target", None)
+
+
+def is_blocked(url: str, *, authorizer: Any | None = None) -> str | None:
+    """Return the block reason for *url* or ``None`` when it may be requested."""
+    try:
+        VerificationTargetGuard(authorizer=authorizer).authorize(url)
+    except VerificationBlocked as exc:
+        return exc.reason
+    return None
+
+
+async def guarded_request(
+    client: Any,
+    guard: VerificationTargetGuard,
+    method: str,
+    url: str,
+    *,
+    max_redirects: int = 3,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    data: Any | None = None,
+    timeout: float = 10.0,
+) -> GuardedResponse:
+    """Send one request, authorizing the destination and every redirect hop.
+
+    ``follow_redirects`` is deliberately off: the only redirects this code
+    follows are the ones it has authorized itself. A blocked hop raises
+    :class:`VerificationBlocked`, which the caller reports as ``BLOCKED`` — never
+    as a negative.
+    """
+    current = url
+    history: list[str] = []
+    request_method = method.upper()
+    request_headers = dict(headers or {})
+    request_params = params
+    request_data = data
+
+    for hop in range(max_redirects + 1):
+        guard.authorize(current)
+        response = await client.request(
+            request_method,
+            current,
+            headers=request_headers,
+            params=request_params,
+            data=request_data,
+            follow_redirects=False,
+            timeout=timeout,
+        )
+        # A redirect is followed only after the next hop is authorized. The
+        # request body is dropped on 301/302/303 exactly as a browser does.
+        location = response.headers.get("location")
+        if response.status_code in (301, 302, 303, 307, 308) and location:
+            target = urljoin(current, location)
+            history.append(current)
+            guard.authorize(target)  # raises VerificationBlocked before following
+            if response.status_code == 303 or (
+                response.status_code in (301, 302) and request_method not in ("GET", "HEAD")
+            ):
+                request_method = "GET"
+                request_data = None
+                request_params = None
+            current = target
+            request_params = None
+            continue
+        body = getattr(response, "text", "")
+        return GuardedResponse(
+            url=str(getattr(response, "url", current)),
+            status_code=int(response.status_code),
+            headers=redact_headers(response.headers),
+            body=redact_body(body),
+            history=tuple(history),
+            request_url=redact_url(current),
+        )
+
+    raise VerificationBlocked(
+        f"redirect chain exceeded {max_redirects} hops"
+    )

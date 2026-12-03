@@ -64,8 +64,10 @@ export interface NormalizedFinding {
  *
  * `suspected` is the honest default for a check that passed without the
  * verifier observing the exploit; only an observed reproduction may be
- * `reproduced`. `inconclusive` carries a `VerifierErrorDetail`, and
- * `unsupported` marks an issue type that has no real verification yet.
+ * `reproduced`. `inconclusive` carries a `VerifierErrorDetail`, `unsupported`
+ * marks an issue type that has no real verification yet, and `blocked` means
+ * scope, authorization, credentials or policy stopped the check. Neither
+ * `inconclusive` nor `blocked` is a negative.
  */
 export enum ProofStatus {
   SUSPECTED = "suspected",
@@ -73,6 +75,7 @@ export enum ProofStatus {
   NOT_REPRODUCED = "not_reproduced",
   INCONCLUSIVE = "inconclusive",
   UNSUPPORTED = "unsupported",
+  BLOCKED = "blocked",
 }
 
 /** A comparison the verifier held fixed while testing (baseline/secure twin/etc.). */
@@ -111,8 +114,14 @@ export interface VerificationResult {
   verifiedAt: string
   /** Comparisons the verifier used to reach this result. */
   controls: ControlReference[]
+  /** The versioned contract that ran, when the result was built by P6 code. */
+  contractId?: string
+  contractVersion?: string
+  verifierVersion?: string
   /** Present only when the verification could not complete. */
   error?: VerifierErrorDetail
+  /** Present only when authorization/scope/policy blocked the check. */
+  blockedReason?: string
   /** What happened to the resources the verification opened (Stage 4.3). */
   cleanup?: CleanupOutcome
 }

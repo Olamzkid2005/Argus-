@@ -11,5 +11,10 @@ This package contains repository classes for database operations:
 
 from database.repositories.rate_limit_repository import RateLimitRepository
 from database.repositories.tool_metrics_repository import ToolMetricsRepository
+from database.repositories.verification_repository import VerificationRepository
 
-__all__ = ["ToolMetricsRepository", "RateLimitRepository"]
+__all__ = [
+    "ToolMetricsRepository",
+    "RateLimitRepository",
+    "VerificationRepository",
+]
