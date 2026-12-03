@@ -588,10 +588,17 @@ class TestExecute:
         )
         calls = [ssl_err, ok_resp]
 
-        with patch.object(scanner.session, "get", side_effect=calls):
-            # Mock a session close that doesn't error
-            with patch.object(scanner.session, "close"):
-                result = scanner.execute(ctx)
+        # Keep the whole run offline: the check phase uses pooled sessions
+        # (not ``scanner.session``) and ssl_verify opens a raw socket, so a
+        # pre-flight-only mock still let the test reach example.com and
+        # occasionally time out in CI.
+        with (
+            patch.object(scanner.session, "get", side_effect=calls),
+            patch.object(WebScanner, "_safe_request", return_value=ok_resp),
+            patch.object(WebScanner, "ssl_verify"),
+            patch.object(scanner.session, "close"),
+        ):
+            result = scanner.execute(ctx)
 
         assert result.status == ToolStatus.SUCCESS
         assert isinstance(result.findings, list)
