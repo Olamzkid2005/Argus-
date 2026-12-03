@@ -70,8 +70,10 @@ argus-workers/tools/verification/contracts.py                 NEW  loader/resolv
                                                                   fingerprint, provenance check
 argus-workers/tools/verification/http_guard.py                NEW  scope + egress + redirect +
                                                                   evidence redaction guard
-argus-workers/tools/verification/reproduction_engine.py       EDIT real SQLi differential and
-                                                                  open-redirect chain oracles;
+argus-workers/tools/verification/reproduction_engine.py       EDIT real SQLi differential,
+                                                                  open-redirect chain, LFI
+                                                                  differential, JWT alg:none and
+                                                                  CSRF token-boundary oracles;
                                                                   placeholders return unsupported
 argus-workers/tools/verification/evidence_collector.py        EDIT request/response/control
                                                                   artifacts; error logs are not proof
@@ -120,6 +122,14 @@ Each contract defines prerequisites, authorization/scope, supported target
 types, the procedure, positive and negative oracles, required evidence and
 controls, per-request/total timeouts, request/redirect limits, failure
 semantics and unsupported conditions.
+
+The `Verifier` column below is the catalogue's `verifier_id`: a stable identity
+label recorded in evidence and matched back against the catalogue during
+provenance validation. It is not an import path — the Python callables live in
+`tools/verification/reproduction_engine.py` (`ReproductionEngine`, reached
+through the thin `finding_verifier.verify_*` wrappers), and the TypeScript
+callables are the named classes in
+`src/argus/browser/verifiers/<module>.ts`.
 
 | Category | Implementation | Verifier | Classification |
 |---|---|---|---|
@@ -172,6 +182,18 @@ Implemented oracles:
   following; each hop is re-authorized and recorded. The finding reproduces only
   when the chain leaves the original origin for an authorized external
   destination while a same-origin control does not.
+- **LFI** — a traversal payload and a benign-filename control are sent to the
+  same parameter. File markers present for the traversal and absent from the
+  control reproduce; markers in both responses are `INCONCLUSIVE`; markers only
+  in the control, or none at all, are `NOT_REPRODUCED`.
+- **JWT tampering** — a three-part token is re-signed with `alg: none` and sent
+  alongside an invalid-signature control. The finding reproduces only when the
+  forged token is accepted while the control is denied; an endpoint that accepts
+  both is `INCONCLUSIVE`, because it is not validating signatures at all.
+- **CSRF** — a tokenless state-changing request is sent alongside an
+  invalid-token control. The finding reproduces only when the tokenless request
+  succeeds and the invalid-token control is rejected; an endpoint that accepts
+  both is `INCONCLUSIVE`, never a bypass.
 
 XSS on the Python path is explicitly `UNSUPPORTED`: reflection is a suspicion,
 not execution proof; the browser verifier owns execution. A blocked check is
