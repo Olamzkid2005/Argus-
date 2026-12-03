@@ -371,7 +371,8 @@ jobs:
                       "WHERE table_schema = 'public' "
                       "AND table_name = 'verification_results' "
                       "AND column_name IN ('proof_status', 'payload_digest', "
-                      "'verification_contract_id', 'verifier_version')"
+                      "'contract_id', 'contract_version', 'verifier_id', "
+                      "'verifier_version')"
                   )
                   verification_columns = {row[0] for row in cur.fetchall()}
           finally:
@@ -414,7 +415,9 @@ jobs:
           expected_verification_columns = {
               "proof_status",
               "payload_digest",
-              "verification_contract_id",
+              "contract_id",
+              "contract_version",
+              "verifier_id",
               "verifier_version",
           }
           missing_verification = sorted(
