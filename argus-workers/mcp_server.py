@@ -13,7 +13,6 @@ import signal
 import socket
 import subprocess
 import sys
-import sysconfig
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -55,6 +54,7 @@ from config.llm_env import InvalidWorkerLlmConfig, set_worker_llm_config
 from llm_client import LLMClient
 from tool_core.parser import dispatch, has_parser
 from tools.scope_validator import ScopeViolationError
+from tools.tool_utils import resolve_tool_binary
 
 
 def scope_validator_for_engagement(engagement_id: str):
@@ -151,50 +151,17 @@ def _target_kind_violation(tool: "ToolDefinition", arguments: dict | None) -> st
 def _augmented_tool_path() -> str:
     """PATH used for BOTH tool discovery and tool execution.
 
-    ``~/go/bin`` comes first on purpose. The venv ships Python console scripts
-    whose names collide with the ProjectDiscovery binaries — ``venv/bin/httpx``
-    is the *Python* HTTPX CLI — so with the venv first, a call to ``httpx``
-    executed the Python CLI and failed with ``Usage: httpx [OPTIONS] URL /
-    Error: No such option: -s`` while the availability check (which looked in
-    ``~/go/bin``) reported the tool as present. Discovery and execution now
-    share this helper so they cannot disagree; ``ARGUS_EXTRA_PATH`` is honored
-    by both (previously it was only consulted for discovery).
+    Delegates to :func:`tools.tool_utils.get_augmented_path`, the one search
+    path the resolver, preflight and the startup guard share. This module used
+    to build its own ordering; two orderings meant discovery and execution
+    could pick different programs for the same name. ``~/go/bin`` and
+    ``ARGUS_EXTRA_PATH`` still precede the venv entries there, so a native
+    ProjectDiscovery binary wins over ``venv/bin/httpx`` (the *Python* HTTPX
+    CLI, which fails with ``Error: No such option: -s``).
     """
-    _go_bin = os.path.expanduser("~/go/bin")
-    # User-installed wrappers (commix, jwt_tool, sn1per, testssl) live here;
-    # without it they are found in an interactive shell but not by the worker.
-    _local_bin = os.path.expanduser("~/.local/bin")
-    _venv_bin = str(Path(sys.executable).parent)
-    _homebrew_bin = "/opt/homebrew/bin"
-    _project_venv = str(Path(__file__).resolve().parent.parent / "venv" / "bin")
-    _pip_scripts = sysconfig.get_path("scripts")
-    # Real binaries before Python console scripts. `~/go/bin` covers a Go
-    # install, but the lab keeps the ProjectDiscovery builds in a directory on
-    # the inherited PATH (`.livefire/bin`). Appending that PATH *after* the
-    # venv is what left `httpx` resolving to the Python HTTPX CLI even though
-    # the worker inherited an environment where the Go binary came first, so
-    # both operator-provided sources now precede the venv entries.
-    parts = [
-        _go_bin,
-        os.environ.get("ARGUS_EXTRA_PATH", ""),
-        os.environ.get("PATH", ""),
-        _local_bin,
-        _venv_bin,
-        _homebrew_bin,
-        _project_venv,
-        _pip_scripts,
-        "/snap/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-    ]
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for entry in iter(os.pathsep.join(part for part in parts if part).split(os.pathsep)):
-        if entry and entry not in seen:
-            seen.add(entry)
-            ordered.append(entry)
-    return os.pathsep.join(ordered)
+    from tools.tool_utils import get_augmented_path
+
+    return get_augmented_path()
 
 
 def _resolve_timeout_binary() -> str | None:
@@ -759,27 +726,31 @@ class MCPServer:
     })
 
     def _binary_on_path(self, name: str) -> str | None:
-        """Check if a binary is available on the augmented PATH (cached).
+        """Resolve a tool binary through the shared resolver (cached).
+
+        The answer comes from :func:`tools.tool_utils.resolve_tool_binary`, the
+        same function the registry, the MCP bridge and preflight call, so a
+        tool reported ``available`` here is one execution can actually run.
+        Raw ``shutil.which`` used to answer this question separately, which
+        reported a pip console script such as ``venv/bin/httpx`` as available
+        for a native-only tool the runner then refused.
 
         Positive lookups are cached for the process lifetime. Negative lookups
         (binary not found) are cached for ``_BINARY_CACHE_MISS_TTL_SECS`` and
         re-checked afterwards, so a tool installed while the server is running
         (or a fixed PATH) is discovered without a restart.
 
-        The augmented PATH is built by ``_augmented_tool_path()`` and is the
-        same PATH tool execution receives.
-
         A cached answer is only valid for the exact inputs that produced it:
         the augmented PATH string and the resolver itself. The cache is shared
         process-wide, so without that check a lookup taken while ``PATH`` (or
-        ``ARGUS_EXTRA_PATH``) was different — or while ``shutil.which`` was
+        ``ARGUS_EXTRA_PATH``) was different — or while the resolver was
         substituted — outlived the change and made ``available`` contradict
         the PATH ``call_tool`` actually executes with.
         """
         _cache = self.__class__._binary_cache
         _now = time.monotonic()
         _augmented_path = _augmented_tool_path()
-        _resolver = shutil.which
+        _resolver = resolve_tool_binary
         _cached = _cache.get(name)
         if _cached is not None:
             _path, _checked_at, _cached_path, _cached_resolver = _cached
@@ -789,7 +760,7 @@ class MCPServer:
                 and (_path is not None or (_now - _checked_at) < self._BINARY_CACHE_MISS_TTL_SECS)
             ):
                 return _path
-        _found = _resolver(name, path=_augmented_path)
+        _found = _resolver(name)
         _cache[name] = (_found, time.monotonic(), _augmented_path, _resolver)
         return _found
 

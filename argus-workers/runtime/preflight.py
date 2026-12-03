@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import socket
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -192,23 +191,20 @@ _CRITICAL_TOOL_NAMES: ClassVar[list[str]] = [
 
 
 def _check_critical_tools() -> CheckResult:
-    """Check that critical tool binaries are reachable via PATH.
+    """Check that critical tool binaries resolve through the shared resolver.
 
-    Uses shutil.which (fast, no subprocess) to verify the binary exists.
-    For actual responsiveness probes, use _check_tool_health() instead.
+    Delegates to :func:`tools.tool_utils.is_tool_available`, the same function
+    discovery, registration and execution use. Building a second PATH here
+    (venv first) let preflight report a tool as present while the resolver and
+    the runner refused it — a pip console script such as ``venv/bin/httpx``
+    is not ProjectDiscovery's httpx.
+
+    No subprocess is started; for responsiveness probes use
+    ``_check_tool_health()`` instead.
     """
-    # Build augmented PATH the same way MCPServer does
-    _venv_bin = str(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "venv", "bin"))
-    _go_bin = os.path.expanduser("~/go/bin")
-    _homebrew_bin = "/opt/homebrew/bin"
-    _extra_path = os.environ.get("ARGUS_EXTRA_PATH", "")
-    _existing_path = os.environ.get("PATH", "")
-    _augmented = f"{_venv_bin}:{_go_bin}:{_homebrew_bin}:{_extra_path}:{_existing_path}"
+    from tools.tool_utils import is_tool_available
 
-    missing = []
-    for name in _CRITICAL_TOOL_NAMES:
-        if not shutil.which(name, path=_augmented):
-            missing.append(name)
+    missing = [name for name in _CRITICAL_TOOL_NAMES if not is_tool_available(name)]
 
     if not missing:
         return CheckResult(

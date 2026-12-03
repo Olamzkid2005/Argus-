@@ -255,14 +255,14 @@ class TestBinaryOnPath:
 
     def test_binary_found(self, mocker):
         """_binary_on_path returns the path when binary exists."""
-        mocker.patch("mcp_server.shutil.which", return_value="/usr/bin/nuclei")
+        mocker.patch("mcp_server.resolve_tool_binary", return_value="/usr/bin/nuclei")
         server = self.make_server()
         path = server._binary_on_path("nuclei")
         assert path == "/usr/bin/nuclei"
 
     def test_binary_not_found(self, mocker):
         """_binary_on_path returns None when binary doesn't exist."""
-        mocker.patch("mcp_server.shutil.which", return_value=None)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=None)
         server = self.make_server()
         path = server._binary_on_path("nonexistent_tool")
         assert path is None
@@ -277,7 +277,7 @@ class TestBinaryOnPath:
         after make_server().
         """
         INIT_TOOL_CHECKS = len(MCPServer.CRITICAL_TOOLS)
-        mock_which = mocker.patch("mcp_server.shutil.which", return_value="/usr/bin/my_tool")
+        mock_which = mocker.patch("mcp_server.resolve_tool_binary", return_value="/usr/bin/my_tool")
         server = self.make_server()
         assert mock_which.call_count == INIT_TOOL_CHECKS
 
@@ -300,7 +300,7 @@ class TestBinaryOnPath:
         INIT_TOOL_CHECKS = len(MCPServer.CRITICAL_TOOLS)
         # Provide side_effect for init's calls + 3 test calls
         mock_which = mocker.patch(
-            "mcp_server.shutil.which",
+            "mcp_server.resolve_tool_binary",
             side_effect=(
                 # CRITICAL_TOOLS names for init (values don't matter)
                 ["/usr/bin/critical"] * INIT_TOOL_CHECKS
@@ -322,7 +322,7 @@ class TestBinaryOnPath:
         don't pollute the cache for this test.
         """
         INIT_TOOL_CHECKS = len(MCPServer.CRITICAL_TOOLS)
-        mock_which = mocker.patch("mcp_server.shutil.which", return_value="/usr/bin/my_tool")
+        mock_which = mocker.patch("mcp_server.resolve_tool_binary", return_value="/usr/bin/my_tool")
 
         server1 = self.make_server()
         assert mock_which.call_count == INIT_TOOL_CHECKS
@@ -341,7 +341,7 @@ class TestBinaryOnPath:
         don't pollute the cache for this test.
         """
         INIT_TOOL_CHECKS = len(MCPServer.CRITICAL_TOOLS)
-        mock_which = mocker.patch("mcp_server.shutil.which", return_value="/usr/bin/my_tool")
+        mock_which = mocker.patch("mcp_server.resolve_tool_binary", return_value="/usr/bin/my_tool")
         server = self.make_server()
         assert mock_which.call_count == INIT_TOOL_CHECKS
 
@@ -358,7 +358,7 @@ class TestBinaryOnPath:
 
     def test_check_critical_tools_all_found(self, mocker):
         """When all critical tools are on PATH, log info."""
-        mocker.patch("mcp_server.shutil.which", return_value="/usr/bin/tool")
+        mocker.patch("mcp_server.resolve_tool_binary", return_value="/usr/bin/tool")
         mock_logger = mocker.patch("mcp_server.logger.info")
         server = self.make_server()
 
@@ -380,7 +380,7 @@ class TestBinaryOnPath:
             "whatweb": None,  # missing
         }
         mocker.patch(
-            "mcp_server.shutil.which",
+            "mcp_server.resolve_tool_binary",
             side_effect=lambda name, **_kw: which_results.get(name),
         )
         mock_logger = mocker.patch("mcp_server.logger.warning")
@@ -422,7 +422,7 @@ class TestCallToolBinaryValidation:
 
     def test_binary_not_found_returns_clean_error(self, mocker):
         """When binary is not on PATH, call_tool returns clean error."""
-        mocker.patch("mcp_server.shutil.which", return_value=None)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=None)
         server = self.make_server()
         result = server.call_tool("nuclei", {"target": "http://test.com"})
         assert result["isError"] is True
@@ -436,7 +436,7 @@ class TestCallToolBinaryValidation:
         Uses sys.executable (always available) to verify the happy path.
         """
         import sys
-        mocker.patch("mcp_server.shutil.which", return_value=sys.executable)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
         server.register_tool(ToolDefinition(
             name="test",
@@ -449,7 +449,7 @@ class TestCallToolBinaryValidation:
 
     def test_python3_tool_skips_binary_check(self, mocker):
         """Python3-based tools skip the binary check entirely."""
-        mocker.patch("mcp_server.shutil.which", return_value=None)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=None)
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
         server.register_tool(ToolDefinition(
             name="agent-tool",
@@ -465,7 +465,7 @@ class TestCallToolBinaryValidation:
         """Binary check is cached so repeated calls for the same tool are fast."""
         import sys
         INIT_TOOL_CHECKS = len(MCPServer.CRITICAL_TOOLS)
-        mock_which = mocker.patch("mcp_server.shutil.which", return_value=sys.executable)
+        mock_which = mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
         server.register_tool(ToolDefinition(
             name="test",
@@ -552,7 +552,7 @@ class TestLauncherExtraArgument:
     def test_extra_is_passed_as_a_flag_not_positionally(self, mocker):
         import sys
 
-        mocker.patch("mcp_server.shutil.which", return_value=sys.executable)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
         server.register_tool(ToolDefinition(
             name="launcher-tool",
@@ -700,7 +700,7 @@ class TestScannerInvocationDefinitions:
     def test_nikto_target_keeps_its_port(self, mocker):
         import sys
 
-        mocker.patch("mcp_server.shutil.which", return_value=sys.executable)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
         server.register_tool(ToolDefinition(
             name="nikto",
@@ -718,7 +718,7 @@ class TestScannerInvocationDefinitions:
     def test_boolean_parameter_emits_only_its_flag(self, mocker):
         import sys
 
-        mocker.patch("mcp_server.shutil.which", return_value=sys.executable)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
         server.register_tool(ToolDefinition(
             name="switch-tool",
@@ -912,7 +912,7 @@ class TestAugmentedToolPath:
         import os
         import sys
 
-        mocker.patch("mcp_server.shutil.which", return_value=sys.executable)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
         server.register_tool(ToolDefinition(
             name="pathtool",
@@ -941,7 +941,7 @@ class TestToolSubprocessStdin:
     def test_tools_get_devnull_stdin(self, mocker):
         import sys
 
-        mocker.patch("mcp_server.shutil.which", return_value=sys.executable)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
         server.register_tool(ToolDefinition(
             name="stdin-probe",
@@ -969,7 +969,7 @@ class TestTargetKindEnforcement:
     def _server(mocker, target_kind):
         import sys
 
-        mocker.patch("mcp_server.shutil.which", return_value=sys.executable)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
         server.register_tool(ToolDefinition(
             name="kind-tool",
@@ -1077,7 +1077,7 @@ class TestFindingsExitCodeWithoutFindings:
 
     def test_findings_exit_code_with_unparseable_output_reports_failure(self, mocker):
         import sys
-        mocker.patch("mcp_server.shutil.which", return_value=sys.executable)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
         script = (
             "import sys; "
             "sys.stderr.write('stat http://127.0.0.1:1: no such file or directory\\n'); "
@@ -1093,7 +1093,7 @@ class TestFindingsExitCodeWithoutFindings:
     def test_findings_exit_code_with_parsed_findings_reports_success(self, mocker):
         import json
         import sys
-        mocker.patch("mcp_server.shutil.which", return_value=sys.executable)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
         payload = json.dumps([{
             "RuleID": "aws-access-token",
             "Description": "AWS Access Key",
@@ -1675,7 +1675,7 @@ class TestWorkerToolStatePublishedOverMCP:
         assert by_name["httpx"]["available"] is expected
 
     def test_a_missing_binary_is_reported_unavailable(self, mocker):
-        mocker.patch("mcp_server.shutil.which", return_value=None)
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=None)
         MCPServer._binary_cache.clear()
         try:
             server = MCPServer()

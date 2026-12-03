@@ -25,14 +25,20 @@ def get_augmented_path() -> str:
 
     Returns the PATH with extra directories prepended so that tools installed
     via pip, go install, or Homebrew are findable regardless of the current
-    shell environment.
+    shell environment. This is the single search path for tool discovery: the
+    worker's startup guard, preflight and the tool runner all resolve through
+    it, so they cannot report different answers for the same tool.
 
-    ``~/go/bin`` comes first on purpose, mirroring
-    ``mcp_server._augmented_tool_path()``: the venv ships Python console
-    scripts whose names collide with the Go security binaries — ``venv/bin/httpx``
-    is the *Python* HTTPX CLI, not ProjectDiscovery's httpx — so with the venv
+    ``~/go/bin`` comes first on purpose: the venv ships Python console scripts
+    whose names collide with the Go security binaries — ``venv/bin/httpx`` is
+    the *Python* HTTPX CLI, not ProjectDiscovery's httpx — so with the venv
     first this resolver returned a different program than the worker's
     discovery check, and execution failed with ``Error: No such option: -s``.
+
+    ``ARGUS_EXTRA_PATH`` (operator-declared directories, ``os.pathsep``
+    separated) is searched right after ``~/go/bin``. It used to be honoured
+    only by the startup guard and preflight, so a tool installed in a non-standard
+    location was reported available at startup and then refused at execution.
     """
     venv_bin = str(Path(sys.executable).parent)
     go_bin = os.path.expanduser("~/go/bin")
@@ -43,30 +49,45 @@ def get_augmented_path() -> str:
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "venv", "bin")
     )
 
-    extra_dirs = [
-        go_bin,
+    operator_dirs = [
+        part
+        for part in os.environ.get("ARGUS_EXTRA_PATH", "").split(os.pathsep)
+        if part
+    ]
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def add(directory: str) -> None:
+        if directory and directory not in seen:
+            seen.add(directory)
+            ordered.append(directory)
+
+    # Operator-declared locations first (a declared directory may not exist yet
+    # — it still belongs in the reported search path), then the inherited PATH.
+    add(go_bin)
+    for directory in operator_dirs:
+        add(directory)
+    for part in os.environ.get("PATH", "").split(os.pathsep):
+        add(part)
+
+    # The interpreter's own bin and the platform install locations come after
+    # the inherited PATH: the lab keeps native ProjectDiscovery builds in a
+    # directory it puts on PATH, and a real binary an operator selected must not
+    # be shadowed by ``venv/bin/httpx`` (the Python HTTPX CLI) in the child's
+    # PATH. Console-script shadowing is also rejected by content in
+    # :func:`resolve_tool_binary`, so ordering is a fallback, not the only guard.
+    for directory in (
         local_bin,
         venv_bin,
         project_venv_bin,
         "/opt/homebrew/bin",
+        "/snap/bin",
         "/usr/local/bin",
-    ]
-
-    current_path = os.environ.get("PATH", "")
-    # Prepend the extra dirs *in priority order*. Appending to a string in a
-    # loop reverses the priority (the last dir ends up first), which put
-    # ``venv/bin`` ahead of ``~/go/bin`` and resolved ``httpx`` to the Python
-    # HTTPX CLI instead of ProjectDiscovery's binary.
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for d in extra_dirs:
-        if os.path.isdir(d) and d not in seen:
-            ordered.append(d)
-            seen.add(d)
-    for part in current_path.split(os.pathsep):
-        if part and part not in seen:
-            ordered.append(part)
-            seen.add(part)
+        "/usr/bin",
+        "/bin",
+    ):
+        add(directory)
     return os.pathsep.join(ordered)
 
 
