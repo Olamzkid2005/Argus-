@@ -1,10 +1,12 @@
 """Tests for tool_definitions.py — TOOLS registry, helpers, and gate evaluation."""
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from tool_definitions import (
+    _AGENT_INTERNAL_TOOLS,
     _PIPELINE_STEP_TOOLS,
     _YAML_DEFINED,
     ALL_PHASES,
@@ -20,8 +22,11 @@ from tool_definitions import (
     get_phase_tool_names,
     get_tool,
     get_tools_for_phase,
+    is_agent_internal_tool,
     is_pipeline_step,
     is_tool_available,
+    tool_classification,
+    tool_unavailability_reason,
 )
 
 
@@ -681,4 +686,262 @@ class TestCrossSurfaceConsistency:
             assert name in TOOLS, f"launcher allows '{name}' with no registry entry"
             assert TOOLS[name].phases, (
                 f"launcher allows '{name}' but it has no phase and is undispatched"
+            )
+
+
+class TestOneToolClassification:
+    """One classification table, so the two sets can never silently disagree.
+
+    Regression: `_AGENT_INTERNAL_TOOLS` and `_PIPELINE_STEP_TOOLS` were
+    independent literals that overlapped on `post_exploitation`,
+    `credential_replay`, `internal_probe` and `ai_surface_detected` — those
+    names were simultaneously offered to the ReAct agent as callable tools and
+    declared as in-process steps that can only fail as subprocesses.
+    """
+
+    def test_agent_and_pipeline_sets_are_disjoint(self):
+        overlap = sorted(_AGENT_INTERNAL_TOOLS & _PIPELINE_STEP_TOOLS)
+        assert overlap == [], f"classified both agent-internal and pipeline: {overlap}"
+
+    def test_every_classified_name_is_registered(self):
+        for name in sorted(_AGENT_INTERNAL_TOOLS | _PIPELINE_STEP_TOOLS):
+            assert name in TOOLS, f"classified tool '{name}' has no registry entry"
+
+    def test_classification_agrees_with_the_sets(self):
+        for name in sorted(_AGENT_INTERNAL_TOOLS):
+            assert tool_classification(name) == "agent", name
+            assert is_agent_internal_tool(name) is True, name
+            assert is_pipeline_step(name) is False, name
+        for name in sorted(_PIPELINE_STEP_TOOLS):
+            assert tool_classification(name) == "pipeline", name
+            assert is_pipeline_step(name) is True, name
+            assert is_agent_internal_tool(name) is False, name
+        # Unclassified names are external tools.
+        assert tool_classification("nuclei") == "external"
+        assert tool_classification("__nonexistent__") == "external"
+
+    def test_ai_surface_advisory_is_pipeline_only(self):
+        """The advisory is not a callable agent tool and never a subprocess."""
+        assert tool_classification("ai_surface_detected") == "pipeline"
+        assert "ai_surface_detected" not in _AGENT_INTERNAL_TOOLS
+        assert is_tool_available("ai_surface_detected") is False
+        reason = tool_unavailability_reason("ai_surface_detected")
+        assert reason is not None and "pipeline step" in reason
+
+    def test_pipeline_steps_are_unavailable_but_agent_tools_are_not(self):
+        for name in sorted(_PIPELINE_STEP_TOOLS):
+            assert is_tool_available(name) is False, name
+        for name in sorted(_AGENT_INTERNAL_TOOLS):
+            assert is_tool_available(name) is True, name
+
+
+class TestLauncherAvailabilityReasons:
+    """Availability distinguishes missing scripts from missing dependencies.
+
+    Reporting a Python launcher as available merely because `python3` exists
+    handed the planner tools whose script (or engine) was not installed, so the
+    run collected a bare spawn error instead of an actionable gap.
+    """
+
+    @staticmethod
+    def _synthetic(monkeypatch, *, args, dependencies=(), name="synthetic-launcher"):
+        from dataclasses import replace
+
+        spec = replace(
+            TOOLS["nuclei"],
+            name=name,
+            binary="python3",
+            args=list(args),
+            dependencies=tuple(dependencies),
+            phases=["recon"],
+            required_env=(),
+        )
+        monkeypatch.setitem(TOOLS, name, spec)
+        return name
+
+    def test_missing_launcher_script_is_reported_as_such(self, monkeypatch):
+        name = self._synthetic(
+            monkeypatch,
+            args=["argus-workers/tools/scripts/does_not_exist_xyz.py"],
+        )
+
+        reason = tool_unavailability_reason(name)
+
+        assert reason is not None
+        assert "launcher script" in reason
+        assert "does_not_exist_xyz.py" in reason
+        assert "dependency" not in reason
+        assert is_tool_available(name) is False
+
+    def test_missing_dependency_is_reported_as_such(self, monkeypatch):
+        name = self._synthetic(
+            monkeypatch,
+            args=["argus-workers/tools/scripts/delegate_shim.py"],
+            dependencies=("semgrep",),
+        )
+        monkeypatch.setattr(
+            "tools.tool_utils.is_tool_available",
+            lambda tool_name, *a, **kw: tool_name != "semgrep",
+        )
+
+        reason = tool_unavailability_reason(name)
+
+        assert reason is not None
+        assert "required dependency" in reason
+        assert "semgrep" in reason
+        assert "launcher script" not in reason
+        assert is_tool_available(name) is False
+
+    def test_a_present_dependency_leaves_the_tool_available(self, monkeypatch):
+        name = self._synthetic(
+            monkeypatch,
+            args=["argus-workers/tools/scripts/delegate_shim.py"],
+            dependencies=("semgrep",),
+        )
+        monkeypatch.setattr(
+            "tools.tool_utils.is_tool_available", lambda *_a, **_kw: True
+        )
+
+        assert tool_unavailability_reason(name) is None
+        assert is_tool_available(name) is True
+
+    def test_missing_required_credentials_stay_distinct(self, monkeypatch):
+        from dataclasses import replace
+
+        name = self._synthetic(
+            monkeypatch,
+            args=["argus-workers/tools/scripts/delegate_shim.py"],
+        )
+        monkeypatch.setitem(
+            TOOLS, name, replace(TOOLS[name], required_env=("ARGUS_TEST_UNSET_KEY_XYZ",))
+        )
+        monkeypatch.delenv("ARGUS_TEST_UNSET_KEY_XYZ", raising=False)
+
+        reason = tool_unavailability_reason(name)
+
+        assert reason is not None
+        assert "environment variable" in reason
+        assert "ARGUS_TEST_UNSET_KEY_XYZ" in reason
+
+    def test_unknown_tool_gets_a_distinct_reason(self):
+        reason = tool_unavailability_reason("__nonexistent_binary_xyz__")
+        assert reason is not None
+        assert "unknown tool" in reason
+
+    def test_launcher_tools_declare_their_engine_dependencies(self):
+        """The delegated engines are declarative registry data, not guesses."""
+        expected = {
+            "bandit": "semgrep",
+            "gosec": "semgrep",
+            "eslint": "semgrep",
+            "phpcs": "semgrep",
+            "brakeman": "semgrep",
+            "spotbugs": "semgrep",
+            "pip-audit": "trivy",
+            "testssl": "openssl",
+        }
+        for name, dependency in expected.items():
+            assert name in TOOLS, name
+            assert dependency in TOOLS[name].dependencies, (
+                f"{name} must declare its engine dependency {dependency}"
+            )
+
+
+class TestGeneratedDefinitionsMatchTheRegistry:
+    """Generated TS/planner definitions cannot silently drift from source.
+
+    `scripts/generate_argus_tools_ts.py` derives `argus-tools.specs.generated.ts`
+    from `tool_definitions.TOOLS`, and `scripts/generate_tool_defs.py` derives
+    `_generated_tools.py` from the YAML files. These checks cover the contract
+    this fix changed — launcher script, declared dependencies and the
+    agent/pipeline classification — so neither surface can disagree with its
+    source without a failing test.
+    """
+
+    TS_SPECS = (
+        Path(__file__).resolve().parent.parent.parent
+        / "Argus-Tui/packages/opencode/src/tool/argus-tools.specs.generated.ts"
+    )
+
+    def test_generated_specs_carry_the_declared_dependencies(self):
+        text = self.TS_SPECS.read_text()
+        for name, tool in TOOLS.items():
+            if not tool.dependencies:
+                continue
+            expected = ", ".join(f'"{dep}"' for dep in tool.dependencies)
+            marker = f'id: "{name}"'
+            start = text.index(marker)
+            end = text.index("\n  }\n", start)
+            block = text[start:end]
+            assert f"dependencies: [{expected}]" in block, (
+                f"generated spec for {name} lost its dependencies"
+            )
+
+    def test_generated_specs_never_expose_pipeline_steps_as_tools(self):
+        text = self.TS_SPECS.read_text()
+        for name in sorted(_PIPELINE_STEP_TOOLS):
+            assert f'id: "{name}"' not in text, (
+                f"pipeline step {name} was generated as an executable tool"
+            )
+
+    def test_generated_specs_cover_exactly_the_executable_tools(self):
+        text = self.TS_SPECS.read_text()
+        expected = [
+            name
+            for name in TOOLS
+            if TOOLS[name].phases and not is_pipeline_step(name)
+        ]
+        for name in expected:
+            assert f'id: "{name}"' in text, f"executable tool {name} missing from specs"
+
+
+class TestGeneratorsStayInSyncWithTheRegistry:
+    """The checked-in generated files match what the generators emit now.
+
+    Requirement 5: a declarative registry entry, the generated runtime
+    definitions and the runtime classification must not drift apart. These
+    tests regenerate in a temporary directory and compare, so a dependency or
+    classification edit that was not followed by a regeneration fails here
+    instead of silently shipping a stale tool.
+    """
+
+    WORKER_ROOT = Path(__file__).resolve().parent.parent
+    TOOLS_DIR = WORKER_ROOT / "tools/definitions"
+    TS_DIR = WORKER_ROOT.parent / "Argus-Tui/packages/opencode/src/tool"
+
+    @staticmethod
+    def _load(name: str):
+        import importlib.util
+
+        path = TestGeneratorsStayInSyncWithTheRegistry.WORKER_ROOT / "scripts" / name
+        spec = importlib.util.spec_from_file_location(f"_argus_{name.removesuffix('.py')}", path)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_generated_ts_files_match_the_registry(self):
+        import tempfile
+
+        module = self._load("generate_argus_tools_ts.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            module.generate(str(Path(tmp) / "argus-tools.generated.ts"))
+            for name in ("argus-tools.generated.ts", "argus-tools.specs.generated.ts"):
+                assert (Path(tmp) / name).read_text() == (self.TS_DIR / name).read_text(), (
+                    f"{name} has drifted from tool_definitions.TOOLS — run "
+                    f"scripts/generate_argus_tools_ts.py"
+                )
+
+    def test_generated_python_definitions_match_the_yaml(self):
+        import tempfile
+
+        module = self._load("generate_tool_defs.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "_generated_tools.py"
+            module.generate(str(out), str(self.TOOLS_DIR))
+            assert out.read_text() == (
+                self.WORKER_ROOT / "_generated_tools.py"
+            ).read_text(), (
+                "_generated_tools.py has drifted from the YAML definitions — run "
+                "scripts/generate_tool_defs.py"
             )

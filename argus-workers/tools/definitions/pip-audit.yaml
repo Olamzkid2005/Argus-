@@ -5,6 +5,8 @@ args:
   - "argus-workers/tools/scripts/delegate_shim.py"
   - "--tool"
   - "pip-audit"
+dependencies:
+  - trivy
 parameters:
   - name: target
     type: string

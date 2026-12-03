@@ -190,6 +190,10 @@ def _build_tool_registration(data: dict) -> str:
     if optional_env:
         env_str = ", ".join(f'"{v}"' for v in optional_env)
         lines.append(_indent(f"optional_env=({env_str},),"))
+    dependencies = [str(v) for v in (data.get("dependencies") or [])]
+    if dependencies:
+        dep_str = ", ".join(f'"{v}"' for v in dependencies)
+        lines.append(_indent(f"dependencies=({dep_str},),"))
     if priority is not None:
         lines.append(_indent(f"priority={priority},"))
     if cost:

@@ -135,9 +135,18 @@ export class ToolRegistry {
     const blocked: Array<{ name: string; reason: string }> = []
     this.workerBlocked.clear()
     for (const tool of tools) {
+      // One classification contract: a disabled tool, an in-process pipeline
+      // step, and a tool whose binary/script/dependency is absent are all
+      // unrunnable as MCP subprocesses. `pipeline_step` is checked on its own
+      // because an in-process step can never be dispatched by a PATH-based
+      // runner even when a worker omits the `disabled` flag.
       if (tool.disabled) {
         this.workerBlocked.set(tool.name, tool.disabled_reason ?? "disabled by the worker")
         blocked.push({ name: tool.name, reason: this.workerBlocked.get(tool.name)! })
+      } else if (tool.pipeline_step) {
+        const reason = "in-process pipeline step — run by the orchestrator, not dispatchable as an MCP tool"
+        this.workerBlocked.set(tool.name, reason)
+        blocked.push({ name: tool.name, reason })
       } else if (tool.available === false) {
         const reason = "binary not installed on the worker PATH"
         this.workerBlocked.set(tool.name, reason)

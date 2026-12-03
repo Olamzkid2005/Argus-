@@ -84,7 +84,12 @@ it.instance("security subagents keep least privilege", () =>
     expect(evalPerm(vulnScan, "bash")).toBe("allow")
     expect(evalPerm(vulnScan, "edit")).toBe("deny")
 
+    const verifier = yield* load((svc) => svc.get("verifier"))
+    expect(evalPerm(verifier, "bash")).toBe("allow")
+    expect(evalPerm(verifier, "edit")).toBe("deny")
+
     const reporter = yield* load((svc) => svc.get("reporter"))
+    expect(evalPerm(reporter, "bash")).toBe("deny")
     expect(evalPerm(reporter, "edit")).toBe("deny")
   }),
 )

@@ -49,6 +49,7 @@ const KATANA_LIKE: RegistryToolSpec = {
   timeoutMs: 300_000,
   requiredEnv: [],
   optionalEnv: [],
+  dependencies: [],
   phases: ["recon"],
   risk: "low",
   findingsExitCodes: [],
@@ -185,6 +186,7 @@ function envFixtureSpec(overrides: Partial<RegistryToolSpec> = {}): RegistryTool
     timeoutMs: 60_000,
     requiredEnv: [],
     optionalEnv: [],
+    dependencies: [],
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
@@ -438,6 +440,45 @@ describe("checkNativeAvailability", () => {
     const spec: RegistryToolSpec = { ...KATANA_LIKE, command: "argus-definitely-not-installed-xyz" }
     const reason = checkNativeAvailability(spec)
     expect(reason).toContain("not installed on PATH")
+  })
+
+  test("a missing launcher script is reported distinctly", () => {
+    // `node` resolves, but the script its argv names does not exist. Reporting
+    // the tool available on the interpreter alone scheduled a run that could
+    // only fail with a bare spawn error.
+    const spec: RegistryToolSpec = {
+      ...KATANA_LIKE,
+      command: "python3",
+      args: ["argus-workers/tools/scripts/does-not-exist-xyz.py"],
+    }
+    const reason = checkNativeAvailability(spec)
+    expect(reason).toContain("launcher script")
+    expect(reason).not.toContain("required dependency")
+  })
+
+  test("a missing declared dependency is reported distinctly", () => {
+    const spec: RegistryToolSpec = {
+      ...KATANA_LIKE,
+      command: "python3",
+      args: [],
+      dependencies: ["argus-definitely-not-installed-xyz"],
+    }
+    const reason = checkNativeAvailability(spec)
+    expect(reason).toContain("required dependency")
+    expect(reason).toContain("argus-definitely-not-installed-xyz")
+    expect(reason).not.toContain("launcher script")
+  })
+
+  test("a provisioned launcher is available", () => {
+    const spec: RegistryToolSpec = {
+      ...KATANA_LIKE,
+      command: "python3",
+      args: ["argus-workers/tools/scripts/delegate_shim.py"],
+      requiredEnv: [],
+      optionalEnv: [],
+      dependencies: [],
+    }
+    expect(checkNativeAvailability(spec)).toBeNull()
   })
 })
 

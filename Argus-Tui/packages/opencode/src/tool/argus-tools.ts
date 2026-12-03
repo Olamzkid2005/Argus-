@@ -49,6 +49,14 @@ export interface RegistryToolSpec {
   readonly requiredEnv: readonly string[]
   /** Env vars the tool can use when present but does not require. */
   readonly optionalEnv: readonly string[]
+  /**
+   * External binaries this launcher needs on PATH beyond its interpreter —
+   * the engine a shim delegates to (semgrep for the SAST delegates, trivy for
+   * pip-audit, openssl for testssl). Availability reports a missing dependency
+   * separately from a missing interpreter or launcher script, and never by
+   * executing the script.
+   */
+  readonly dependencies: readonly string[]
   /** Registry phases (drives role eligibility, e.g. recon-only tools). */
   readonly phases: readonly string[]
   /**
@@ -405,13 +413,19 @@ export function checkNativeAvailability(spec: RegistryToolSpec): string | null {
       try {
         accessSync(join(root, script), constants.R_OK)
       } catch {
-        return `Tool ${spec.id} is unavailable: repository script ${script} is missing.`
+        return `Tool ${spec.id} is unavailable: launcher script ${script} is missing from the repository.`
       }
     }
-    return null
-  }
-  if (spec.command !== "python3" && !resolveOnPath(spec.command)) {
+  } else if (spec.command !== "python3" && !resolveOnPath(spec.command)) {
     return `Tool ${spec.id} is unavailable: binary ${spec.command} is not installed on PATH.`
+  }
+  // Declared engine dependencies must resolve on the same PATH the child runs
+  // with. A launcher is never available merely because its interpreter exists:
+  // pip-audit without trivy, or bandit without semgrep, can only fail.
+  for (const dependency of spec.dependencies ?? []) {
+    if (!resolveOnPath(dependency)) {
+      return `Tool ${spec.id} is unavailable: required dependency ${dependency} is not installed on PATH.`
+    }
   }
   return null
 }

@@ -44,6 +44,7 @@ Pattern: Declarative agent registry with derived types and phase maps.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field, fields, replace
 from typing import final
 
@@ -186,6 +187,13 @@ class ToolDefinition:
     #: github-endpoints, which still queries the unauthenticated public API).
     optional_env: tuple[str, ...] = ()
 
+    #: External binaries a launcher needs on PATH beyond the interpreter that
+    #: runs its script — the engine a shim delegates to (``semgrep`` for the
+    #: SAST delegates, ``trivy`` for pip-audit, ``openssl`` for testssl).
+    #: Availability reports a missing dependency separately from a missing
+    #: interpreter or launcher script, and never by executing the script.
+    dependencies: tuple[str, ...] = ()
+
     #: Why this tool is not dispatchable, when ``phases`` is empty.
     #: The MCP server forwards this verbatim as the planner's skip reason, so
     #: the log says what is actually wrong ("needs a resolver list", "the
@@ -321,6 +329,8 @@ def _register(tool: ToolDefinition) -> None:
             filled["binary"] = existing.binary
         if not tool.default_args and existing.default_args:
             filled["default_args"] = list(existing.default_args)
+        if not tool.dependencies and existing.dependencies:
+            filled["dependencies"] = list(existing.dependencies)
         for f in fields(ToolDefinition):
             if f.name in _INLINE_POLICY_FIELDS or f.name == "parameters":
                 continue
@@ -351,6 +361,8 @@ def _register(tool: ToolDefinition) -> None:
             filled["binary"] = existing.binary
         if not tool.default_args and existing.default_args:
             filled["default_args"] = list(existing.default_args)
+        if not tool.dependencies and existing.dependencies:
+            filled["dependencies"] = list(existing.dependencies)
         if filled:
             _REGISTRY_MERGES[tool.name] = sorted(filled)
             tool = replace(tool, **filled)
@@ -1320,98 +1332,169 @@ _register(
 TOOLS_DEFINED = list(TOOLS.keys())
 
 
-# Agent-internal tools that have no external binary.
-# These are always "available" because they are implemented as
-# Python functions within the agent itself.
+#: How an in-process tool reaches the agent. Exactly one classification per
+#: tool, so the same name can never be both "offered to the ReAct agent" and
+#: "run by the orchestrator, not dispatchable": that overlap is what made
+#: `ai_surface_detected` (and post-exploitation/credential-replay/internal-probe)
+#: look runnable as subprocess tools while the orchestrator also claimed them.
+#:
+#: "agent"    — implemented as a Python callable inside the worker; it has no
+#:              external binary of its own but is offered to the ReAct agent.
+#: "pipeline" — an in-process step the orchestrator runs itself. It is declared
+#:              so registry consumers can tell it apart from a tool whose
+#:              binary is merely not installed; no install can make it
+#:              dispatchable, and handing its name to a PATH-based runner
+#:              (ToolRunner, the MCP bridge) can only fail.
+_TOOL_CLASSIFICATION: dict[str, str] = {
+    # Agent-internal callables offered to the ReAct agent.
+    "register": "agent",
+    "login": "agent",
+    "cloud_metadata_probe": "agent",
+    "finding_correlation_engine": "agent",
+    "attack_path_generator": "agent",
+    "verification_agent": "agent",
+    "browser_security_operator": "agent",
+    "attack_surface_mapper": "agent",
+    "evidence_intelligence_engine": "agent",
+    "executive_report_generator": "agent",
+    "threat_intelligence_aggregator": "agent",
+    "vulnerability_knowledge_engine": "agent",
+    "secure_code_intelligence_engine": "agent",
+    "infrastructure_security_analyzer": "agent",
+    "assessment_orchestrator": "agent",
+    "workflow_intelligence_engine": "agent",
+    "engagement_analytics_engine": "agent",
+    # In-process pipeline steps run by the orchestrator itself — post-exploitation,
+    # credential replay and the internal probe through `run_post_exploitation()`,
+    # attack-graph building, report generation and compliance scoring through
+    # their services; `ai_surface_detected` is an advisory marker with no phase.
+    "intelligence-engine": "pipeline",
+    "attack-graph": "pipeline",
+    "post_exploitation": "pipeline",
+    "credential_replay": "pipeline",
+    "internal_probe": "pipeline",
+    "report-generator": "pipeline",
+    "compliance-check": "pipeline",
+    "ai_surface_detected": "pipeline",
+}
+
+#: Agent-internal tools, derived from the one classification table.
+#: These always resolve because the worker implements them in Python; the
+#: launcher script they name is still checked where one is declared.
 _AGENT_INTERNAL_TOOLS = frozenset(
-    {
-        "register",
-        "login",
-        "post_exploitation",
-        "credential_replay",
-        "internal_probe",
-        "cloud_metadata_probe",
-        "ai_surface_detected",
-        "finding_correlation_engine",
-        "attack_path_generator",
-        "verification_agent",
-        "browser_security_operator",
-        "attack_surface_mapper",
-        "evidence_intelligence_engine",
-        "executive_report_generator",
-        "threat_intelligence_aggregator",
-        "vulnerability_knowledge_engine",
-        "secure_code_intelligence_engine",
-        "infrastructure_security_analyzer",
-        "assessment_orchestrator",
-        "workflow_intelligence_engine",
-        "engagement_analytics_engine",
-    }
+    name for name, kind in _TOOL_CLASSIFICATION.items() if kind == "agent"
 )
 
-
-#: Registry entries that name an in-process pipeline step, not an executable.
-#:
-#: The orchestrator runs these itself — post-exploitation, credential replay
-#: and the internal probe through ``run_post_exploitation()``, attack-graph
-#: building, report generation and compliance scoring through their services —
-#: and ``ai_surface_detected`` is an advisory marker with no phase at all.
-#:
-#: They are declared so registry consumers can tell them apart from a tool
-#: whose external binary simply is not installed: no install can make these
-#: runnable, and handing their name to a PATH-based runner (ToolRunner, the MCP
-#: bridge) can only fail. Note that these are deliberately *not* in
-#: ``_AGENT_INTERNAL_TOOLS``: that set means "available without a binary", and
-#: everything in it is offered to the ReAct agent as a callable tool.
+#: In-process pipeline steps, derived from the same table so the two sets can
+#: never overlap.
 _PIPELINE_STEP_TOOLS = frozenset(
-    {
-        "intelligence-engine",
-        "attack-graph",
-        "post_exploitation",
-        "credential_replay",
-        "internal_probe",
-        "report-generator",
-        "compliance-check",
-        "ai_surface_detected",
-    }
+    name for name, kind in _TOOL_CLASSIFICATION.items() if kind == "pipeline"
 )
+
+
+def tool_classification(tool_name: str) -> str:
+    """How *tool_name* runs: "agent", "pipeline" or "external".
+
+    Unclassified names are external tools: they are expected to resolve to an
+    executable (or a launcher script plus its declared dependencies) on PATH.
+    """
+    return _TOOL_CLASSIFICATION.get(tool_name, "external")
+
+
+def is_agent_internal_tool(tool_name: str) -> bool:
+    """True when *tool_name* is a Python callable offered to the ReAct agent."""
+    return tool_classification(tool_name) == "agent"
 
 
 def is_pipeline_step(tool_name: str) -> bool:
     """True when *tool_name* is an in-process step, not an executable tool."""
-    return tool_name in _PIPELINE_STEP_TOOLS
+    return tool_classification(tool_name) == "pipeline"
+
+
+def _tool_unavailability(tool_name: str) -> tuple[str | None, str | None]:
+    """The kind and wording of why *tool_name* cannot run, or (None, None).
+
+    Kinds are stable identifiers — ``unknown``, ``credentials``, ``pipeline``,
+    ``no_phase``, ``binary``, ``script``, ``dependency`` — so callers that
+    categorize a tool (the MCP bridge counts each kind separately) never parse
+    the human-readable sentence. One table drives both, so a wording edit
+    cannot reclassify a tool.
+
+    The verdicts are deliberately distinct and actionable, because they need
+    different fixes:
+
+    - unknown name — the registry has no such tool,
+    - in-process pipeline step — the orchestrator runs it; no install helps,
+    - no execution phase — the installed build cannot run the tool,
+    - missing required credential(s) — set the named environment variables,
+    - missing interpreter/binary — install it or add it to PATH,
+    - missing launcher script — the repository is incomplete,
+    - missing declared dependency — install the engine the shim delegates to.
+
+    A launcher tool is never reported available merely because ``python3``
+    exists: the script its argv names must exist too, and the dependencies it
+    declares must resolve on PATH. Nothing here executes the tool script — only
+    filesystem existence and PATH resolution are consulted.
+    """
+    tool = TOOLS.get(tool_name)
+    if tool is None:
+        return "unknown", f"unknown tool {tool_name!r} is not in the worker registry"
+
+    missing_env = [
+        str(var) for var in (getattr(tool, "required_env", ()) or ()) if not os.environ.get(var)
+    ]
+    if missing_env:
+        return "credentials", (
+            f"requires environment variable(s) not set: {', '.join(missing_env)} "
+            f"(missing credentials)"
+        )
+
+    classification = tool_classification(tool_name)
+    if classification == "pipeline":
+        return "pipeline", (
+            "in-process pipeline step — run by the orchestrator, not "
+            "dispatchable as an MCP tool"
+        )
+    if classification == "external" and not tool.phases:
+        # Prefer the registry's own explanation (needs a resolver list,
+        # segfaults, requires root) over a generic sentence the planner would
+        # print verbatim into the run log.
+        return "no_phase", (
+            getattr(tool, "disabled_reason", None)
+            or "no execution phase in the worker registry (tool_definitions.TOOLS)"
+        )
+
+    from tools.tool_utils import _tool_launch_problem
+
+    return _tool_launch_problem(
+        tool.binary or tool.name,
+        tool.default_args,
+        getattr(tool, "dependencies", ()),
+    )
+
+
+def tool_unavailability_reason(tool_name: str) -> str | None:
+    """Why *tool_name* cannot be dispatched right now, or None when it can."""
+    return _tool_unavailability(tool_name)[1]
+
+
+def tool_unavailability_kind(tool_name: str) -> str | None:
+    """Which prerequisite is missing, as a stable identifier, or None."""
+    return _tool_unavailability(tool_name)[0]
 
 
 def is_tool_available(tool_name: str) -> bool:
-    """Check if a tool binary is available on the system PATH.
+    """Check whether *tool_name* can actually be dispatched right now.
 
-    Agent-internal tools (register, login) always return True since
-    they are Python functions, not external binaries.
+    Agent-internal tools are Python callables in the worker, so they have no
+    binary of their own; the launcher script they name is still checked. A
+    launcher tool whose script is missing, or whose declared engine dependency
+    is not installed, is unavailable even though ``python3`` exists — reporting
+    it available is what made the planner schedule a scan that could only fail.
 
-    Delegates to tools.tool_utils for the augmented PATH resolution
-    (venv/bin, ~/go/bin, /opt/homebrew/bin, etc.).
-
-    Args:
-        tool_name: Name of the tool binary to check.
-
-    Returns:
-        True if the tool is found, False otherwise.
+    ``tool_unavailability_reason`` carries the distinct, actionable reason.
     """
-    # Agent-internal tools are always available
-    if tool_name in _AGENT_INTERNAL_TOOLS:
-        return True
-
-    from tools.tool_utils import is_tool_available as _check_binary
-
-    # A tool may run through another binary (a Python shim, a delegated engine).
-    # Resolve that first, so declared availability matches what the MCP worker
-    # can actually dispatch, instead of requiring a binary named after the tool.
-    declared = TOOLS.get(tool_name)
-    binary = declared.binary if declared is not None else None
-    if binary and _check_binary(binary):
-        return True
-
-    return _check_binary(tool_name)
+    return tool_unavailability_reason(tool_name) is None
 
 
 def get_tools_for_phase(phase: PhaseName) -> list[ToolDefinition]:
@@ -1557,6 +1640,7 @@ def build_mcp_tool_definitions() -> list:
                 disabled_reason=tool.disabled_reason,
                 required_env=tuple(getattr(tool, "required_env", ()) or ()),
                 optional_env=tuple(getattr(tool, "optional_env", ()) or ()),
+                dependencies=tuple(getattr(tool, "dependencies", ()) or ()),
                 signal_quality=tool.signal_quality.value if hasattr(tool.signal_quality, 'value') else tool.signal_quality,
                 priority=tool.priority,
                 cost=tool.cost,

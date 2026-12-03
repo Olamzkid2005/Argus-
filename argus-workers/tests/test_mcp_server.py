@@ -2522,3 +2522,129 @@ class TestIntentClaimAttribution:
         )
 
         assert result["meta"]["data"]["structured"][0]["goal_node_id"] == "goal-1"
+
+
+class TestLauncherReadinessReporting:
+    """`available` must describe the launcher, not merely `python3`.
+
+    Regression: a Python tool was reported available whenever `python3`
+    resolved. The launcher script it names and the engine it declares as a
+    dependency were never inspected, so the planner scheduled scans that could
+    only fail with a bare spawn error.
+    """
+
+    SCRIPT = "argus-workers/tools/scripts/delegate_shim.py"
+
+    def _server(self, mocker, *, script_exists: bool, dependency: str | None):
+        import sys
+
+        import mcp_server as ms
+
+        mocker.patch("mcp_server.MCPServer._BINARY_CACHE_MISS_TTL_SECS", 0)
+        ms.MCPServer._binary_cache.clear()
+        if script_exists:
+            mocker.patch(
+                "tools.tool_utils.resolve_launcher_script",
+                return_value="/repo/" + self.SCRIPT,
+            )
+        else:
+            mocker.patch("tools.tool_utils.resolve_launcher_script", return_value=None)
+        mocker.patch(
+            "mcp_server.MCPServer._binary_on_path",
+            side_effect=lambda name: name == sys.executable or name == "python3",
+        )
+        mocker.patch(
+            "tools.tool_utils.is_tool_available",
+            side_effect=lambda name, *a, **kw: name != dependency,
+        )
+
+        server = ms.MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        server.register_tool(
+            ms.ToolDefinition(
+                name="launcher-probe",
+                command=sys.executable,
+                args=[self.SCRIPT, "--tool", "bandit"],
+                parameters=[],
+                dependencies=(dependency,) if dependency else (),
+            )
+        )
+        return server
+
+    def test_missing_launcher_script_is_unavailable(self, mocker):
+        server = self._server(mocker, script_exists=False, dependency=None)
+
+        entry = {t["name"]: t for t in server.get_tools()}["launcher-probe"]
+
+        assert entry["available"] is False
+
+    def test_missing_dependency_is_unavailable(self, mocker):
+        server = self._server(mocker, script_exists=True, dependency="semgrep")
+
+        entry = {t["name"]: t for t in server.get_tools()}["launcher-probe"]
+
+        assert entry["available"] is False
+
+    def test_a_provisioned_launcher_is_available(self, mocker):
+        server = self._server(mocker, script_exists=True, dependency=None)
+
+        entry = {t["name"]: t for t in server.get_tools()}["launcher-probe"]
+
+        assert entry["available"] is True
+
+
+class TestSuccessfulEmptyResultIsNotAFailure:
+    """A clean exit with no output is success, never "could not launch".
+
+    The two used to collapse together: a tool that printed nothing was counted
+    as an error, while a tool whose launcher could not start was reported as a
+    generic failure. They are distinct terminal outcomes.
+    """
+
+    def test_clean_exit_with_no_output_is_success_with_empty_data(self, mocker):
+        import sys
+
+        import mcp_server as ms
+
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
+        server = ms.MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        server.register_tool(
+            ms.ToolDefinition(
+                name="empty-result-probe",
+                command=sys.executable,
+                args=["-c", "import sys; sys.exit(0)"],
+                parameters=[],
+            )
+        )
+
+        result = server.call_tool("empty-result-probe", {}, cache_mode="no_cache")
+
+        assert result["isError"] is False
+        assert result["content"][0]["text"].strip() == ""
+        assert result["meta"]["success"] is True
+
+    def test_a_launcher_that_cannot_start_is_not_a_clean_empty_result(
+        self, mocker
+    ):
+        import sys
+
+        import mcp_server as ms
+
+        mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
+        mocker.patch("tools.tool_utils.resolve_launcher_script", return_value=None)
+        server = ms.MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        server.register_tool(
+            ms.ToolDefinition(
+                name="unlaunchable-probe",
+                command=sys.executable,
+                args=["argus-workers/tools/scripts/missing_xyz.py"],
+                parameters=[],
+            )
+        )
+
+        entry = {t["name"]: t for t in server.get_tools()}["unlaunchable-probe"]
+        assert entry["available"] is False
+
+        result = server.call_tool("unlaunchable-probe", {}, cache_mode="no_cache")
+
+        assert result["isError"] is True
+        assert result["content"][0]["text"].strip() != ""

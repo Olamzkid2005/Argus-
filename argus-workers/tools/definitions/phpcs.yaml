@@ -5,6 +5,8 @@ args:
   - "argus-workers/tools/scripts/delegate_shim.py"
   - "--tool"
   - "phpcs"
+dependencies:
+  - semgrep
 parameters:
   - name: target
     type: string

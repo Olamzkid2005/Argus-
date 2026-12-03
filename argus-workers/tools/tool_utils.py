@@ -467,3 +467,104 @@ def is_tool_available(tool_name: str, extra_dirs: list[str] | None = None) -> bo
         True if the tool binary is found, False otherwise.
     """
     return resolve_tool_binary(tool_name, extra_dirs=extra_dirs) is not None
+
+
+#: Directory holding the worker package (argus-workers/).
+WORKER_ROOT = Path(__file__).resolve().parent.parent
+#: Project root — the parent of argus-workers/, which repository-relative
+#: launcher scripts (``argus-workers/tools/...``) are anchored to.
+PROJECT_ROOT = WORKER_ROOT.parent
+
+
+def declared_launcher_script(args: object = ()) -> str | None:
+    """The Python script a tool's argv launches, if it names one.
+
+    Launcher tools declare ``binary: python3`` and carry the real
+    implementation in ``args`` (``argus-workers/tools/run_agent_tool.py`` or a
+    repository shim). Resolving availability from ``python3`` alone reported
+    every one of them as available even when the script was gone.
+    """
+    for arg in args or ():
+        text = str(arg)
+        if text.endswith(".py") and not text.startswith("-"):
+            return text
+    return None
+
+
+def resolve_launcher_script(script: str) -> str | None:
+    """Absolute path of a declared launcher script, or None when it is missing.
+
+    Repository scripts are declared relative to the project root
+    (``argus-workers/tools/...``) or the worker root (``tools/...``); both are
+    accepted so the answer matches what the runner actually spawns. This only
+    inspects the filesystem — it never executes the script.
+    """
+    path = Path(script)
+    candidates = [path] if path.is_absolute() else [PROJECT_ROOT / path, WORKER_ROOT / path]
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate.resolve())
+        except OSError:
+            continue
+    return None
+
+
+#: Machine-readable launch-problem kinds. Callers that categorize a tool (the
+#: MCP bridge logs a separate count per kind) must switch on this kind, never
+#: on wording, so a message edit can never silently reclassify a tool.
+LAUNCH_PROBLEM_KINDS = ("binary", "script", "dependency")
+
+
+def _tool_launch_problem(
+    binary: str | None,
+    args: object = (),
+    dependencies: object = (),
+) -> tuple[str | None, str | None]:
+    """The kind and wording of a launch problem, or (None, None) when runnable.
+
+    Checks three distinct prerequisites without executing the tool:
+
+    - the interpreter/binary itself resolves on the augmented PATH,
+    - the launcher script its argv names exists in the repository,
+    - every declared dependency (the engine a shim delegates to, e.g. semgrep
+      for bandit or trivy for pip-audit) resolves on the PATH.
+
+    Each failure is worded separately so the planner and the doctor can say
+    *what* is missing instead of a generic "not available".
+    """
+    name = str(binary or "").strip()
+    if name and not is_tool_available(name):
+        return "binary", f"binary {name!r} is not installed on PATH"
+
+    script = declared_launcher_script(args)
+    if script is not None and resolve_launcher_script(script) is None:
+        return "script", f"launcher script {script!r} is missing from the repository"
+
+    missing = [
+        str(dep)
+        for dep in (dependencies or ())
+        if str(dep).strip() and not is_tool_available(str(dep))
+    ]
+    if missing:
+        formatted = ", ".join(repr(dep) for dep in missing)
+        return "dependency", f"required dependency {formatted} is not installed on PATH"
+    return None, None
+
+
+def tool_launch_problem(
+    binary: str | None,
+    args: object = (),
+    dependencies: object = (),
+) -> str | None:
+    """Why a subprocess tool cannot launch, or None when it can."""
+    return _tool_launch_problem(binary, args, dependencies)[1]
+
+
+def tool_launch_problem_kind(
+    binary: str | None,
+    args: object = (),
+    dependencies: object = (),
+) -> str | None:
+    """Which prerequisite is missing ("binary", "script", "dependency"), or None."""
+    return _tool_launch_problem(binary, args, dependencies)[0]

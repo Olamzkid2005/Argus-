@@ -190,6 +190,25 @@ describe("tool.shell", () => {
     ),
   )
 
+  it.live("returns command output and non-zero exit status together", () =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        // Exercise the real spawn → result path, not a mock: stdout is still
+        // captured when the command fails, and the exit code survives.
+        const code = 'process.stdout.write("12345\\n", () => process.exit(7))'
+        const text = `${bin} -e ${evalarg(code)}`
+        const result = yield* run({
+          command: PS.has(sh()) ? `& ${text}` : text,
+          description: "Output with failure",
+        })
+        expect(result.metadata.exit).toBe(7)
+        expect(result.metadata.output).toContain("12345")
+        expect(result.output).toContain("12345")
+      }),
+    ),
+  )
+
   it.live("falls back from terminal-only configured shell", () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped({ config: { shell: "fish" } })

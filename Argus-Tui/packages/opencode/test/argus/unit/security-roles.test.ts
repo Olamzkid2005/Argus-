@@ -38,4 +38,25 @@ describe("security role tool policy", () => {
     }
     expect(allowList("verifier").length).toBeLessThan(allowList("vuln-scan").length)
   })
+
+  test("bash follows the role policy, not a role name", () => {
+    // The native OpenCode Bash tool is a built-in, not a YAML worker tool, so
+    // it never appears in REGISTRY_TOOL_SPECS. Assert it directly in each
+    // role's permission map: vuln-scan and verifier run commands; recon and
+    // reporter must not.
+    for (const role of ["vuln-scan", "verifier"]) {
+      expect(allowList(role), `${role} must allow bash`).toContain("bash")
+    }
+    for (const role of ["recon", "reporter"]) {
+      expect(allowList(role), `${role} must deny bash`).not.toContain("bash")
+    }
+  })
+
+  test("verifier's bash grant is explicit", () => {
+    const verifier = SECURITY_ROLES.find((r) => r.name === "verifier")
+    expect(verifier?.permission.bash).toBe("allow")
+    const reporter = SECURITY_ROLES.find((r) => r.name === "reporter")
+    expect(reporter?.permission.bash).toBeUndefined()
+    expect(reporter?.permission["*"]).toBe("deny")
+  })
 })

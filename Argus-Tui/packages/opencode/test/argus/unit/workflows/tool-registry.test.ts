@@ -472,6 +472,49 @@ describe("ToolRegistry", () => {
       }
     })
 
+    test("a pipeline step blocks even when a worker omits the disabled flag", () => {
+      const dir = makeTempDir()
+      try {
+        const filePath = join(dir, "tools.yaml")
+        writeFileSync(filePath, validToolsYaml, "utf-8")
+        const registry = new ToolRegistry()
+        registry.load(filePath)
+
+        // One classification contract: an in-process pipeline step can never
+        // be dispatched as an MCP subprocess, so a worker status that only
+        // sets `pipeline_step` must still block it.
+        const blocked = registry.setWorkerToolStatus([
+          { name: "scanner", available: true, pipeline_step: true },
+        ])
+
+        expect(registry.isWorkerBlocked("scanner")).toBe(true)
+        expect(registry.getWorkerBlockReason("scanner")).toContain("pipeline step")
+        expect(blocked).toEqual([{ name: "scanner", reason: expect.stringContaining("pipeline step") }])
+        expect(registry.selectBest([Capability.VULNERABILITY_SCANNING]).map((t) => t.name)).not.toContain("scanner")
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+
+    test("a disabled pipeline step keeps the worker's own reason", () => {
+      const dir = makeTempDir()
+      try {
+        const filePath = join(dir, "tools.yaml")
+        writeFileSync(filePath, validToolsYaml, "utf-8")
+        const registry = new ToolRegistry()
+        registry.load(filePath)
+
+        registry.setWorkerToolStatus([
+          { name: "scanner", disabled: true, pipeline_step: true, disabled_reason: "disabled in build" },
+        ])
+
+        // An explicit configuration-level disablement wins over classification.
+        expect(registry.getWorkerBlockReason("scanner")).toBe("disabled in build")
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+
     test("tells the caller which tools it newly blocked, with the reason", () => {
       const dir = makeTempDir()
       try {

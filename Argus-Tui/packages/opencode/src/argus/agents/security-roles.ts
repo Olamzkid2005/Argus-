@@ -144,6 +144,11 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Vulnerability scanning subagent. Calls the native scanner tools (nuclei, nmap, semgrep, ...) like any other tool, or drives scanner CLIs over bash, and reads their output. Bash is auto-allowed by design (plan Q-1); stay strictly inside the engagement scope and log every command.",
     permission: {
       "*": "deny",
+      // Bash is allowed without an interactive approval for every command
+      // pattern (plan Q-1). The native shell does not independently apply the
+      // worker's target-scope validator to arbitrary command strings, so scope
+      // here is instructed by the prompt, not enforced by the tool. Do not
+      // describe this grant as scope-validated.
       bash: "allow",
       read: "allow",
       grep: "allow",
@@ -161,6 +166,9 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Finding verification subagent. Calls the native scanner and verification tools (or re-runs the minimal request or command) behind a candidate finding and reports whether it reproduces. Never marks a finding confirmed without an attached evidence artifact.",
     permission: {
       "*": "deny",
+      // Same qualification as vuln-scan: the shell is not a scope validator.
+      // Re-running a command is gated by the engagement prompt, not by the
+      // worker's target-scope enforcement.
       bash: "allow",
       read: "allow",
       grep: "allow",

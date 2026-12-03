@@ -358,6 +358,7 @@ class ToolDefinition:
         binary: str | None = None,
         required_env: tuple[str, ...] = (),
         optional_env: tuple[str, ...] = (),
+        dependencies: tuple[str, ...] = (),
         capabilities: list[str] = None,
         signal_quality: str = None,
         requires: dict = None,
@@ -386,6 +387,12 @@ class ToolDefinition:
         #: optional names do not.
         self.required_env = tuple(required_env or ())
         self.optional_env = tuple(optional_env or ())
+        #: External binaries a launcher needs on PATH beyond its interpreter —
+        #: the engine a shim delegates to (semgrep for the SAST delegates,
+        #: trivy for pip-audit, openssl for testssl). Availability reports a
+        #: missing dependency separately from a missing interpreter or script;
+        #: nothing here executes the script to find that out.
+        self.dependencies = tuple(dependencies or ())
         # Planner intelligence fields
         self.capabilities = capabilities or []
         self.signal_quality = signal_quality
@@ -461,6 +468,7 @@ class ToolDefinition:
             # gate a tool, but credential values must never be serialized.
             "required_env": list(self.required_env),
             "optional_env": list(self.optional_env),
+            "dependencies": list(self.dependencies),
             # Execution truth the TS planner needs before it schedules a tool.
             # `disabled` is always present (never stripped) so a consumer can
             # tell "worker says runnable" from "worker said nothing" — the
@@ -992,7 +1000,7 @@ class MCPServer:
         """
         try:
             from tool_definitions import TOOLS as _DECLARED_TOOLS
-            from tool_definitions import is_pipeline_step
+            from tool_definitions import is_pipeline_step, tool_unavailability_reason
         except Exception as e:  # pragma: no cover - import machinery failure
             logger.debug("Declarative tool registry unavailable: %s", e)
             return
@@ -1028,42 +1036,17 @@ class MCPServer:
             # runtime object is what bridge re-registration and execution read.
             tool.required_env = tuple(getattr(declared, "required_env", ()) or ())
             tool.optional_env = tuple(getattr(declared, "optional_env", ()) or ())
-            missing_env = [
-                var
-                for var in tool.required_env
-                if not os.environ.get(var)
-            ]
-            if missing_env:
-                # A required credential can never reach this child, so running
-                # it can only produce a missing-credential error. Disable it but
-                # keep it discoverable so the planner sees the capability gap.
-                reason = (
-                    f"requires environment variable(s) not set: "
-                    f"{', '.join(missing_env)}"
-                )
-            elif is_pipeline_step(name):
-                # In-process step: the orchestrator runs it, and no install can
-                # make it a subprocess. Dispatching the name over MCP can only
-                # fail (that is how `credential_replay` reached the run as
-                # "Unknown tool").
+            tool.dependencies = tuple(getattr(declared, "dependencies", ()) or ())
+            if is_pipeline_step(name):
                 tool.pipeline_step = True
-                reason = (
-                    "in-process pipeline step — run by the orchestrator, not "
-                    "dispatchable as an MCP tool"
-                )
-            elif not declared.phases:
-                # Prefer the registry's own explanation (needs a resolver
-                # list, segfaults, requires root) over a generic sentence the
-                # planner would print verbatim into the run log.
-                reason = (
-                    getattr(declared, "disabled_reason", None)
-                    or "no execution phase in the worker registry "
-                    "(tool_definitions.TOOLS)"
-                )
-            else:
-                reason = None
+            # One classification contract decides the verdict: disabled or
+            # in-process pipeline step, missing required credential(s), missing
+            # launcher script, missing dependency, or missing binary. Keeping
+            # a second, local copy of these rules here is what let the review
+            # find a path that still reported a tool the worker could not run.
             # Assign unconditionally: a registry entry that is runnable now
             # must not keep a reason stamped by an earlier registration.
+            reason = tool_unavailability_reason(name)
             tool.disabled_reason = reason
             if reason:
                 disabled.append(name)
@@ -1133,19 +1116,37 @@ class MCPServer:
         return tools
 
     def _tool_is_available(self, tool: ToolDefinition) -> bool:
-        """Whether *tool*'s binary is present on the execution PATH.
+        """Whether *tool* can actually launch on the execution PATH.
 
         Cheap enough to call from ``get_tools()``: positive results are cached
         for the process lifetime and negative results for
         ``_BINARY_CACHE_MISS_TTL_SECS``, so a 70-tool list does not turn into
         70 ``shutil.which`` calls on every poll.
+
+        A launcher tool is not available merely because ``python3`` exists: the
+        script its argv names must exist and the engine it declares as a
+        dependency must resolve on PATH. ``tool_launch_problem`` consults only
+        the filesystem and PATH — it never executes the script — and returns a
+        distinct reason for each missing prerequisite. Agent-internal and
+        pipeline-step entries have no executable of their own.
         """
+        from tools.tool_utils import declared_launcher_script, tool_launch_problem
+
         binary = tool.binary or tool.command
         if not binary:
             # No command at all (agent-internal / pipeline step): nothing to
             # shell out to, so nothing can be missing.
             return True
-        return self._binary_on_path(binary) is not None
+        if declared_launcher_script(tool.args) is None and not tool.dependencies:
+            return self._binary_on_path(binary) is not None
+        return (
+            tool_launch_problem(
+                binary,
+                tool.args,
+                tool.dependencies,
+            )
+            is None
+        )
 
     def get_tool(self, name: str) -> ToolDefinition | None:
         """Get a tool definition by name."""
@@ -1284,6 +1285,22 @@ class MCPServer:
             return MCPToolResult(
                 success=False,
                 error=f"Tool '{name}' is not runnable: {reason}",
+                tool=name,
+                signal_quality=tool_signal_quality,
+            ).to_dict()
+
+        # A programmatically registered launcher may have skipped
+        # _apply_declarative_registry() too. Its argv must still name a script
+        # and declare engines that actually exist; otherwise the spawn fails
+        # with a bare OS error. The interpreter check stays below, where it is
+        # resolved on the execution PATH.
+        from tools.tool_utils import tool_launch_problem
+
+        launch_problem = tool_launch_problem(None, tool.args, tool.dependencies)
+        if launch_problem:
+            return MCPToolResult(
+                success=False,
+                error=f"Tool '{name}' is not runnable: {launch_problem}",
                 tool=name,
                 signal_quality=tool_signal_quality,
             ).to_dict()

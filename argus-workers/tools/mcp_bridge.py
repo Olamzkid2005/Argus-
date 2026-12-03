@@ -44,9 +44,27 @@ class MCPToolBridge:
         self.mcp = get_mcp_server()
         self._register_tools()
 
-    def _register_tools(self):
-        """Register tools from tool_definitions.py with the MCP server."""
-        from tool_definitions import is_pipeline_step
+    def _register_tools(self) -> None:
+        """Register tools from tool_definitions.py with the MCP server.
+
+        The declarative registry is the one classification contract
+        (``tool_classification``). Every entry is published to the planner —
+        including the tools the worker cannot run — so an unavailable tool
+        reads as an actionable capability gap rather than an unknown name.
+        ``disabled_reason`` distinguishes the four fixable-in-principle states:
+
+        - ``agent``    — a Python callable, runnable once its launcher script
+          and declared dependencies exist,
+        - ``pipeline`` — an in-process step the orchestrator runs itself; no
+          install can make it an MCP subprocess,
+        - ``external`` — a tool whose binary, launcher script or declared
+          engine dependency must resolve on the execution PATH.
+
+        Nothing here executes a tool script: availability is filesystem
+        existence plus PATH resolution (see ``tool_launch_problem``).
+        """
+        from tool_definitions import TOOLS as _DECLARED_TOOLS
+        from tool_definitions import is_pipeline_step, tool_unavailability_kind, tool_unavailability_reason
         from tools.tool_utils import is_tool_available
 
         slog = ScanLogger("mcp_bridge", engagement_id=self.engagement_id or "")
@@ -55,71 +73,98 @@ class MCPToolBridge:
         mcp_tools = build_mcp_tool_definitions()
 
         registered_count = 0
-        missing_binaries = []
-        pipeline_steps = []
+        unrunnable: list[str] = []
+        missing_binaries: list[str] = []
+        missing_scripts: list[str] = []
+        missing_dependencies: list[str] = []
+        missing_credentials: list[str] = []
+        missing_phases: list[str] = []
+        pipeline_steps: list[str] = []
 
-        from tool_definitions import TOOLS as _DECLARED_TOOLS
-
-        unrunnable = []
         for tool_def in mcp_tools:
-            # The declarative registry decides first: `phases=[]` means the
-            # installed build cannot run the tool at all (dnsx needs a
-            # wordlist, gospider segfaults). Required credentials are also
-            # enforced here, but a credential-blocked tool must stay
-            # discoverable: it is stamped disabled and registered (when its
-            # binary exists) so the planner sees the capability gap instead of
-            # an unknown tool.
             declared = _DECLARED_TOOLS.get(tool_def.name)
-            if declared is not None and not declared.phases:
-                unrunnable.append(tool_def.name)
-                slog.info(
-                    "Not registering '%s' — no execution phase in "
-                    "tool_definitions.TOOLS",
-                    tool_def.name,
-                )
+            if declared is None:
+                # Advertised by the YAML bridge but not in the declarative
+                # registry: only its own binary can be checked.
+                binary_name = getattr(tool_def, "binary", None) or tool_def.command
+                if not binary_name or is_tool_available(binary_name):
+                    self.mcp.register_tool(tool_def)
+                    registered_count += 1
+                else:
+                    reason = f"binary {binary_name!r} is not installed on PATH"
+                    tool_def.disabled_reason = reason
+                    unrunnable.append(tool_def.name)
+                    missing_binaries.append(tool_def.name)
+                    self.mcp.register_tool(tool_def)
+                    slog.info(
+                        "Registering '%s' as disabled — %s",
+                        tool_def.name,
+                        reason,
+                    )
                 continue
-            missing_env = [
-                var
-                for var in getattr(tool_def, "required_env", ()) or ()
-                if not os.environ.get(var)
-            ]
-            if missing_env:
-                tool_def.disabled_reason = (
-                    f"requires environment variable(s) not set: "
-                    f"{', '.join(missing_env)}"
-                )
-                unrunnable.append(tool_def.name)
-                slog.info(
-                    "Registering '%s' as disabled — required environment "
-                    "variable(s) not set: %s",
-                    tool_def.name,
-                    ", ".join(missing_env),
-                )
 
-            binary_name = getattr(tool_def, "binary", None) or tool_def.command
-            if is_tool_available(binary_name):
+            if is_pipeline_step(tool_def.name):
+                tool_def.pipeline_step = True
+            reason = tool_unavailability_reason(tool_def.name)
+            kind = tool_unavailability_kind(tool_def.name)
+            tool_def.disabled_reason = reason
+
+            if reason is None:
                 self.mcp.register_tool(tool_def)
                 registered_count += 1
                 continue
 
-            # Not on PATH: either an external binary that is not installed, or
-            # an in-process step whose name was never a binary to begin with.
-            if is_pipeline_step(tool_def.name):
+            unrunnable.append(tool_def.name)
+            # Register the entry even though it cannot run: the planner can
+            # only plan around a capability gap it can see, and a name that is
+            # absent reads as "unknown tool" — the failure this replaced.
+            self.mcp.register_tool(tool_def)
+
+            # Switch on the machine-readable kind, never on the wording, so a
+            # message edit cannot silently move a tool into another bucket.
+            if kind == "pipeline":
                 pipeline_steps.append(tool_def.name)
                 slog.info(
-                    "Not registering '%s' — in-process pipeline step, not an "
-                    "executable",
+                    "Registering '%s' as disabled — %s",
                     tool_def.name,
+                    reason,
                 )
-                continue
-
-            missing_binaries.append(tool_def.name)
-            slog.info("Skipping tool '%s' — binary not found on PATH", tool_def.name)
+            elif kind == "credentials":
+                missing_credentials.append(tool_def.name)
+                slog.info(
+                    "Registering '%s' as disabled — %s",
+                    tool_def.name,
+                    reason,
+                )
+            elif kind == "script":
+                missing_scripts.append(tool_def.name)
+                slog.warn(
+                    "Registering '%s' as disabled — %s",
+                    tool_def.name,
+                    reason,
+                )
+            elif kind == "dependency":
+                missing_dependencies.append(tool_def.name)
+                slog.warn(
+                    "Registering '%s' as disabled — %s",
+                    tool_def.name,
+                    reason,
+                )
+            elif kind == "no_phase":
+                missing_phases.append(tool_def.name)
+                slog.info(
+                    "Registering '%s' as disabled — %s",
+                    tool_def.name,
+                    reason,
+                )
+            else:
+                missing_binaries.append(tool_def.name)
+                slog.info("Skipping tool '%s' — binary not found on PATH", tool_def.name)
 
         if unrunnable:
             logger.info(
                 "%d tool(s) not runnable — registry disablement or missing "
-                "credentials: %s",
+                "prerequisites: %s",
                 len(unrunnable),
                 ", ".join(sorted(unrunnable)),
             )
@@ -130,6 +175,30 @@ class MCPToolBridge:
                 len(missing_binaries),
                 ", ".join(missing_binaries),
             )
+        if missing_scripts:
+            logger.warning(
+                "Skipped %d tool(s) whose launcher script is missing: %s",
+                len(missing_scripts),
+                ", ".join(missing_scripts),
+            )
+        if missing_dependencies:
+            logger.warning(
+                "Skipped %d tool(s) whose required dependency is not on PATH: %s",
+                len(missing_dependencies),
+                ", ".join(missing_dependencies),
+            )
+        if missing_credentials:
+            logger.info(
+                "Skipped %d tool(s) whose required credentials are not set: %s",
+                len(missing_credentials),
+                ", ".join(missing_credentials),
+            )
+        if missing_phases:
+            logger.info(
+                "Skipped %d tool(s) with no execution phase: %s",
+                len(missing_phases),
+                ", ".join(missing_phases),
+            )
         if pipeline_steps:
             logger.info(
                 "%d in-process pipeline step(s) are not exposed over MCP: %s",
@@ -138,10 +207,14 @@ class MCPToolBridge:
             )
         slog.info(
             "Registered %d tools with MCP (%d skipped: %d missing binary, "
+            "%d missing script, %d missing dependency, %d missing credentials, "
             "%d pipeline step)",
             registered_count,
-            len(missing_binaries) + len(pipeline_steps),
+            len(unrunnable),
             len(missing_binaries),
+            len(missing_scripts),
+            len(missing_dependencies),
+            len(missing_credentials),
             len(pipeline_steps),
         )
 

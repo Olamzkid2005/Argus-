@@ -162,3 +162,124 @@ class TestMCPToolBridgeCredentialState:
         registered = fake.tools["credential-probe"]
         assert registered.disabled is True
         assert "ARGUS_TEST_UNSET_KEY" in registered.disabled_reason
+
+
+class TestWorkerToolStatusIsConsistentAcrossPaths:
+    """Every bridge path publishes the same worker verdict over MCP.
+
+    Regression: the bridge had its own copy of the availability rules while
+    `tool_definitions.is_tool_available()` had another. A launcher whose script
+    or engine was missing could be reported available on one path and skipped on
+    the other. The bridge now consumes the one classification contract
+    (`tool_unavailability_reason`), so the planner sees the same answer the
+    worker used to decide.
+    """
+
+    class _FakeMCP:
+        def __init__(self) -> None:
+            self.tools: dict[str, object] = {}
+
+        def register_tool(self, tool) -> None:
+            self.tools[tool.name] = tool
+
+    def test_missing_launcher_scripts_are_reported_and_stay_discoverable(
+        self, monkeypatch, caplog
+    ):
+        from tools import mcp_bridge
+
+        fake = self._FakeMCP()
+        monkeypatch.setattr(mcp_bridge, "get_mcp_server", lambda: fake)
+        monkeypatch.setattr(
+            "tools.tool_utils.is_tool_available", lambda *_a, **_kw: True
+        )
+        monkeypatch.setattr(
+            "tools.tool_utils.resolve_launcher_script", lambda _script: None
+        )
+
+        with caplog.at_level(logging.WARNING, logger="tools.mcp_bridge"):
+            mcp_bridge.MCPToolBridge(ToolRunner(), engagement_id="ENG-script-gap")
+
+        warned = " ".join(
+            r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+        )
+        assert "launcher script is missing" in warned
+
+        entry = fake.tools["finding_verifier"]
+        assert entry.disabled is True
+        assert "launcher script" in entry.disabled_reason
+
+        # Register-and-disable is the contract: the planner can see the gap.
+        entry = fake.tools["pip-audit"]
+        assert entry.disabled is True
+        assert "launcher script" in entry.disabled_reason
+
+    def test_missing_dependencies_are_reported_distinctly(self, monkeypatch, caplog):
+        from tools import mcp_bridge
+
+        fake = self._FakeMCP()
+        monkeypatch.setattr(mcp_bridge, "get_mcp_server", lambda: fake)
+        monkeypatch.setattr(
+            "tools.tool_utils.is_tool_available",
+            lambda name, *a, **kw: name not in ("semgrep", "trivy"),
+        )
+
+        with caplog.at_level(logging.WARNING, logger="tools.mcp_bridge"):
+            mcp_bridge.MCPToolBridge(ToolRunner(), engagement_id="ENG-dependency-gap")
+
+        warned = " ".join(
+            r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+        )
+        assert "required dependency" in warned
+        assert "semgrep" in warned
+        assert "trivy" in warned
+
+        # A delegated SAST tool is disabled for the engine, not for its script.
+        bandit = fake.tools["bandit"]
+        assert bandit.disabled is True
+        assert "required dependency" in bandit.disabled_reason
+        assert "semgrep" in bandit.disabled_reason
+        assert "launcher script" not in bandit.disabled_reason
+
+        pip_audit = fake.tools["pip-audit"]
+        assert pip_audit.disabled is True
+        assert "required dependency" in pip_audit.disabled_reason
+        assert "trivy" in pip_audit.disabled_reason
+
+        # A tool whose engine and script resolve stays runnable.
+        assert fake.tools["httpx"].disabled is False
+
+    def test_pipeline_steps_are_blocked_even_with_a_resolvable_binary(
+        self, monkeypatch
+    ):
+        from tool_definitions import _PIPELINE_STEP_TOOLS
+        from tools import mcp_bridge
+
+        fake = self._FakeMCP()
+        monkeypatch.setattr(mcp_bridge, "get_mcp_server", lambda: fake)
+        monkeypatch.setattr(
+            "tools.tool_utils.is_tool_available", lambda *_a, **_kw: True
+        )
+
+        mcp_bridge.MCPToolBridge(ToolRunner(), engagement_id="ENG-pipeline")
+
+        for name in sorted(_PIPELINE_STEP_TOOLS):
+            entry = fake.tools.get(name)
+            assert entry is not None, f"{name} should be advertised as disabled"
+            assert entry.disabled is True, name
+            assert entry.pipeline_step is True, name
+            assert "pipeline step" in entry.disabled_reason, name
+
+    def test_a_runnable_launcher_is_not_disabled(self, monkeypatch):
+        from tools import mcp_bridge
+
+        fake = self._FakeMCP()
+        monkeypatch.setattr(mcp_bridge, "get_mcp_server", lambda: fake)
+        monkeypatch.setattr(
+            "tools.tool_utils.is_tool_available", lambda *_a, **_kw: True
+        )
+
+        mcp_bridge.MCPToolBridge(ToolRunner(), engagement_id="ENG-runnable")
+
+        entry = fake.tools["bandit"]
+        assert entry.disabled is False
+        assert "disabled_reason" not in entry.to_dict()

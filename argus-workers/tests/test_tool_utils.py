@@ -233,3 +233,93 @@ class TestBuildToolProcessEnv:
         assert env["PATH"] == "/opt/argus-tools:/usr/bin"
         assert env["PLAYWRIGHT_BROWSERS_PATH"] == "/browsers"
         assert parent == before
+
+
+class TestToolLaunchability:
+    """Launcher prerequisites: interpreter, script and engine, distinct.
+
+    A launcher tool used to be reported available whenever `python3` resolved,
+    even when the repository script it names was gone or the engine it delegates
+    to was never installed. Availability is inspected from the filesystem and
+    PATH only — the tool script is never executed to answer it.
+    """
+
+    def test_declared_launcher_script_finds_the_first_python_arg(self):
+        script = "argus-workers/tools/scripts/delegate_shim.py"
+        assert (
+            tool_utils.declared_launcher_script(
+                [script, "--tool", "bandit", "target.py"]
+            )
+            == script
+        )
+        assert tool_utils.declared_launcher_script(["--target", "https://x"]) is None
+        assert tool_utils.declared_launcher_script(()) is None
+
+    def test_repository_scripts_resolve_from_either_root(self):
+        project_relative = tool_utils.resolve_launcher_script(
+            "argus-workers/tools/scripts/delegate_shim.py"
+        )
+        worker_relative = tool_utils.resolve_launcher_script(
+            "tools/scripts/delegate_shim.py"
+        )
+        assert project_relative is not None
+        assert worker_relative is not None
+        assert project_relative == worker_relative
+        assert tool_utils.resolve_launcher_script("argus-workers/tools/scripts/missing_xyz.py") is None
+
+    def test_missing_interpreter_is_reported_first(self, monkeypatch):
+        monkeypatch.setattr(
+            tool_utils, "is_tool_available", lambda name, *a, **kw: False
+        )
+
+        reason = tool_utils.tool_launch_problem("python3", ["argus-workers/tools/run_agent_tool.py"])
+
+        assert reason is not None
+        assert "binary 'python3'" in reason
+        assert "not installed on PATH" in reason
+
+    def test_missing_launcher_script_is_reported_distinctly(self, monkeypatch):
+        monkeypatch.setattr(
+            tool_utils, "is_tool_available", lambda *_a, **_kw: True
+        )
+
+        reason = tool_utils.tool_launch_problem(
+            "python3", ["argus-workers/tools/scripts/missing_xyz.py"]
+        )
+
+        assert reason is not None
+        assert "launcher script" in reason
+        assert "missing_xyz.py" in reason
+        assert "required dependency" not in reason
+
+    def test_missing_declared_dependency_is_reported_distinctly(self, monkeypatch):
+        monkeypatch.setattr(
+            tool_utils,
+            "is_tool_available",
+            lambda name, *a, **kw: name != "trivy",
+        )
+
+        reason = tool_utils.tool_launch_problem(
+            "python3",
+            ["argus-workers/tools/scripts/delegate_shim.py", "--tool", "pip-audit"],
+            ("trivy",),
+        )
+
+        assert reason is not None
+        assert "required dependency" in reason
+        assert "'trivy'" in reason
+        assert "launcher script" not in reason
+
+    def test_a_fully_provisioned_launcher_has_no_problem(self, monkeypatch):
+        monkeypatch.setattr(
+            tool_utils, "is_tool_available", lambda *_a, **_kw: True
+        )
+
+        assert (
+            tool_utils.tool_launch_problem(
+                "python3",
+                ["argus-workers/tools/scripts/delegate_shim.py", "--tool", "bandit"],
+                ("semgrep",),
+            )
+            is None
+        )

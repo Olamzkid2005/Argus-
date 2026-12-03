@@ -114,6 +114,10 @@ def _emit_spec(tool) -> str:
         _ts_string(str(v)) for v in (getattr(tool, "optional_env", ()) or ())
     )
     lines.append(f"    optionalEnv: [{optional_env}],")
+    dependencies = ", ".join(
+        _ts_string(str(v)) for v in (getattr(tool, "dependencies", ()) or ())
+    )
+    lines.append(f"    dependencies: [{dependencies}],")
     phases = ", ".join(_ts_string(str(p)) for p in (tool.phases or []))
     lines.append(f"    phases: [{phases}],")
     # An unknown risk tier must never silently become low risk: unclassified
