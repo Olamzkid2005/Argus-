@@ -8,7 +8,7 @@
  * tool addressable by a required target, unique kebab ids).
  */
 
-import { describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { REGISTRY_GENERATED_TOOLS } from "../../../../src/tool/argus-tools.generated"
 import { REGISTRY_TOOL_SPECS } from "../../../../src/tool/argus-tools.specs.generated"
 import {
@@ -19,6 +19,14 @@ import {
   runRegistryInvocation,
   type RegistryToolSpec,
 } from "../../../../src/tool/argus-tools"
+import { resetTargetValidator } from "../../../../src/argus/shared/target-validator"
+
+// The scope gate reads the process-wide validator singleton, which caches the
+// first scope it loads. These tests assert against the *default* unconfigured
+// scope (warn, no allowlist), so they start from a freshly loaded one instead
+// of inheriting whatever an earlier test file cached and forgot to reset.
+beforeEach(() => resetTargetValidator())
+afterEach(() => resetTargetValidator())
 
 const KATANA_LIKE: RegistryToolSpec = {
   id: "katana",
