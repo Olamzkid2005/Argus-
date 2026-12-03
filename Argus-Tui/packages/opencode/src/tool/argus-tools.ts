@@ -416,6 +416,159 @@ export function checkNativeAvailability(spec: RegistryToolSpec): string | null {
   return null
 }
 
+// ── Per-tool child environment ───────────────────────────────────────
+//
+// Native tools used to be spawned with no `env`, so every child inherited the
+// whole TUI process environment: `GITHUB_TOKEN`, provider keys, cloud and
+// database credentials, and identity-specific `ARGUS_AUTH_*` session values
+// reached scanners that never asked for them. The worker solved this in
+// `tools/tool_runner._locked_env`; this is the native-execution equivalent.
+//
+// A child now receives exactly two groups: (1) operational plumbing it cannot
+// run without — PATH, HOME, tmpdir, locale and the engagement-scoped
+// pass-through values the worker also forwards — and (2) the variables the
+// tool itself declares through `requiredEnv`/`optionalEnv`, copied only when
+// they are actually set. Nothing else crosses the boundary, and the parent
+// `process.env` is never mutated.
+
+/**
+ * Environment a native tool needs to run at all. Not credentials: process
+ * plumbing, plus the engagement-scoped values `tools/tool_runner._locked_env`
+ * forwards so coverage logging, local-model routing and the worker's own
+ * tool-level scope guards keep working in the child.
+ */
+const OPERATIONAL_ENV_VARS: readonly string[] = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LANGUAGE",
+  "LC_ALL",
+  "LC_CTYPE",
+  "LC_MESSAGES",
+  "TZ",
+  // Windows process plumbing: a child without these cannot load its own DLLs.
+  "SYSTEMROOT",
+  "SystemRoot",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMDATA",
+  "USERPROFILE",
+  // Engagement-scoped pass-through (mirrors the worker's `_passthrough`):
+  // coverage ledger and local LLM route.
+  "ARGUS_COVERAGE_FILE",
+  "ARGUS_COVERAGE_BUDGET",
+  "OLLAMA_HOST",
+  "ARGUS_LOCAL_MODEL",
+  "OLLAMA_MODEL",
+  // The scope decision the worker's tool-level guards read from the
+  // environment; the native gate already applied it before spawning, and the
+  // child must agree rather than fall back to its own fail-closed default.
+  SCOPE_MODE_ENV_VAR,
+  ALLOWED_TARGETS_ENV_VAR,
+  BLOCKED_TARGETS_ENV_VAR,
+  "ARGUS_ALLOW_INTERNAL_TARGETS",
+]
+
+/**
+ * Names that identify a credential. Undeclared ones are never inherited, and
+ * this also keeps an operational entry from ever naming one (defense in
+ * depth). An explicitly declared variable is unaffected: the declaration is
+ * the authorization.
+ */
+const SENSITIVE_ENV_PATTERN =
+  /(?:^|_)(?:TOKEN|TOKENS|KEY|KEYS|SECRET|SECRETS|PASSWORD|PASSWORDS|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|AUTH|SESSION|COOKIE|COOKIES|CERT|CERTIFICATE|PRIVATE)(?:_|$)/i
+
+/** Credential families that are sensitive even when the suffix reads innocently. */
+const SENSITIVE_ENV_PREFIXES: readonly string[] = [
+  "ARGUS_AUTH_",
+  "AWS_",
+  "AZURE_",
+  "ARM_",
+  "GOOGLE_",
+  "GCP_",
+  "GITHUB_",
+  "GITLAB_",
+  "BITBUCKET_",
+  "OPENAI_",
+  "ANTHROPIC_",
+  "COHERE_",
+  "HUGGINGFACE_",
+  "HF_",
+  "DATABASE_",
+  "DB_",
+  "PGHOST",
+  "PGPORT",
+  "PGUSER",
+  "PGPASSWORD",
+  "PGDATABASE",
+  "PGSSLMODE",
+  "MONGO",
+  "REDIS_",
+  "VAULT_",
+  "DOCKER_",
+  "NPM_",
+  "SLACK_",
+  "SENDGRID_",
+  "STRIPE_",
+  "TWILIO_",
+  "DIGITALOCEAN_",
+  "SSH_",
+]
+
+/** True when `name` looks like a credential rather than process plumbing. */
+export function isSensitiveEnvName(name: string): boolean {
+  const upper = name.toUpperCase()
+  if (SENSITIVE_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) return true
+  return SENSITIVE_ENV_PATTERN.test(upper)
+}
+
+/** The variables a spec explicitly declared, deduplicated, declaration order. */
+function declaredEnvNames(spec: RegistryToolSpec): string[] {
+  const names: string[] = []
+  for (const group of [spec.requiredEnv, spec.optionalEnv]) {
+    for (const entry of group ?? []) {
+      const name = String(entry).trim()
+      if (name && !names.includes(name)) names.push(name)
+    }
+  }
+  return names
+}
+
+/**
+ * The explicit environment one native tool runs with.
+ *
+ * Required and optional variables are treated identically here — a value is
+ * copied only when it is set. A missing *required* variable is
+ * `checkNativeAvailability`'s refusal, never this builder's; a missing
+ * *optional* one is simply absent and must not make the tool unavailable.
+ * Credential values are never logged or serialized, only copied.
+ */
+export function buildNativeToolEnv(
+  spec: RegistryToolSpec,
+  parentEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const name of OPERATIONAL_ENV_VARS) {
+    if (isSensitiveEnvName(name)) continue
+    const value = parentEnv[name]
+    if (value !== undefined && value !== "") env[name] = value
+  }
+  for (const name of declaredEnvNames(spec)) {
+    const value = parentEnv[name]
+    if (value !== undefined && value !== "") env[name] = value
+  }
+  return env
+}
+
 /** Resolve the working directory for a spec (repo root for .py shims). */
 function resolveSpecCwd(spec: RegistryToolSpec): { cwd: string } | { error: string } {
   if (!spec.args.some((a) => a.endsWith(".py"))) return { cwd: process.cwd() }
@@ -506,6 +659,9 @@ export function runRegistryInvocation(
       timeout: spec.timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
       cwd: cwdResult.cwd,
+      // Explicit, per-tool environment: the child never inherits the TUI's
+      // process environment (see buildNativeToolEnv).
+      env: buildNativeToolEnv(spec),
     })
     if (launcher) return shapeLauncherOutput(stdout, start, false, "")
     return { success: true, data: stdout, error: "", durationMs: Date.now() - start }
@@ -566,6 +722,8 @@ export function runRegistryInvocationAsync(
         timeout: spec.timeoutMs,
         maxBuffer: 10 * 1024 * 1024,
         cwd: cwdResult.cwd,
+        // Same scoped environment as the synchronous path.
+        env: buildNativeToolEnv(spec),
       },
       (error, stdout) => {
         const out = typeof stdout === "string" ? stdout : String(stdout ?? "")

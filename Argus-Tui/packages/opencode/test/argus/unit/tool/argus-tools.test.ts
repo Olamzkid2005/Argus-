@@ -1,22 +1,31 @@
 /**
- * Registry-driven native tools: argv parity with the Python builder plus
- * generated-surface sanity.
+ * Registry-driven native tools: argv parity with the Python builder, the
+ * per-tool child environment and generated-surface sanity.
  *
  * `buildRegistryArgv` must mirror `agent/tool_arguments.build_tool_argv`
  * exactly — the TUI runner and the worker can never disagree about how a
- * tool is invoked. The spec checks pin the generator contract (every native
- * tool addressable by a required target, unique kebab ids).
+ * tool is invoked. `buildNativeToolEnv` must mirror the worker's locked
+ * environment: process plumbing plus only the variables a tool declares, so
+ * no undeclared credential crosses the process boundary. The spec checks
+ * pin the generator contract (every native tool addressable by a required
+ * target, unique kebab ids).
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs"
+import { tmpdir } from "os"
+import { join } from "path"
 import { REGISTRY_GENERATED_TOOLS } from "../../../../src/tool/argus-tools.generated"
 import { REGISTRY_TOOL_SPECS } from "../../../../src/tool/argus-tools.specs.generated"
 import {
+  buildNativeToolEnv,
   buildRegistryArgv,
   checkNativeAvailability,
   checkNativeScope,
   formatRegistryResult,
+  isSensitiveEnvName,
   runRegistryInvocation,
+  runRegistryInvocationAsync,
   type RegistryToolSpec,
 } from "../../../../src/tool/argus-tools"
 import { resetTargetValidator } from "../../../../src/argus/shared/target-validator"
@@ -152,6 +161,238 @@ describe("runRegistryInvocation", () => {
       if (targets === undefined) delete process.env["ARGUS_ALLOWED_TARGETS"]
       else process.env["ARGUS_ALLOWED_TARGETS"] = targets
     }
+  })
+})
+
+// ── Native child environment ─────────────────────────────────────────
+//
+// These run a real (but local and inert) child process so they cover the
+// environment the tool actually receives, not just the helper's return value.
+// No network requests and no real credentials: every value here is a
+// throwaway fixture string.
+
+const ENV_FIXTURE = join(import.meta.dir, "..", "..", "fixtures", "env-dump.ts")
+const FIXTURE_TARGET = "https://t.example"
+const MARKER_VAR = "ARGUS_ENV_FIXTURE_MARKER"
+
+function envFixtureSpec(overrides: Partial<RegistryToolSpec> = {}): RegistryToolSpec {
+  return {
+    id: "env-fixture",
+    toolName: "env-fixture",
+    command: process.execPath,
+    args: [ENV_FIXTURE],
+    params: [{ name: "target", flag: null }],
+    timeoutMs: 60_000,
+    requiredEnv: [],
+    optionalEnv: [],
+    phases: ["recon"],
+    risk: "low",
+    findingsExitCodes: [],
+    ...overrides,
+  }
+}
+
+function childEnvOf(data: string): Record<string, string> {
+  return (JSON.parse(data) as { env: Record<string, string> }).env
+}
+
+/**
+ * Set parent-process variables for one test and restore them afterwards.
+ *
+ * Restoring (rather than deleting) leaves a real credential that happens to
+ * exist in the surrounding environment intact; every fixture value here is a
+ * throwaway string. Restoring happens after the callback settles, because a
+ * plain `finally` would run before an async callback had finished reading.
+ */
+function withEnv<T>(vars: Record<string, string>, run: () => T): T {
+  const saved = new Map<string, string | undefined>()
+  for (const [name, value] of Object.entries(vars)) {
+    saved.set(name, process.env[name])
+    process.env[name] = value
+  }
+  const restore = () => {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
+  let result: T
+  try {
+    result = run()
+  } catch (error) {
+    restore()
+    throw error
+  }
+  if (result instanceof Promise) return (result as Promise<unknown>).finally(restore) as T
+  restore()
+  return result
+}
+
+let markerDir: string | null = null
+function markerPath(): string {
+  if (!markerDir) markerDir = mkdtempSync(join(tmpdir(), "argus-native-env-"))
+  return join(markerDir, `marker-${Date.now()}-${Math.random().toString(16).slice(2)}`)
+}
+
+afterEach(() => {
+  if (markerDir) {
+    rmSync(markerDir, { recursive: true, force: true })
+    markerDir = null
+  }
+})
+
+describe("buildNativeToolEnv", () => {
+  test("copies operational and declared values only, without mutating the parent", () => {
+    const parent: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin",
+      HOME: "/home/tester",
+      GITHUB_TOKEN: "ghp_fixture_declared",
+      AWS_SECRET_ACCESS_KEY: "aws_fixture_undeclared",
+      UNRELATED_SETTING: "plain_fixture_undeclared",
+    }
+    const spec = envFixtureSpec({
+      requiredEnv: ["ARGUS_TEST_REQUIRED_KEY"],
+      optionalEnv: ["GITHUB_TOKEN"],
+    })
+    const env = buildNativeToolEnv(spec, parent)
+    expect(env["PATH"]).toBe("/usr/bin")
+    expect(env["HOME"]).toBe("/home/tester")
+    // Declared and present — copied.
+    expect(env["GITHUB_TOKEN"]).toBe("ghp_fixture_declared")
+    // Declared but absent — omitted, never synthesized.
+    expect(env).not.toHaveProperty("ARGUS_TEST_REQUIRED_KEY")
+    // Undeclared, sensitive or not — never inherited.
+    expect(env).not.toHaveProperty("AWS_SECRET_ACCESS_KEY")
+    expect(env).not.toHaveProperty("UNRELATED_SETTING")
+    // The parent environment is left untouched.
+    expect(parent).toEqual({
+      PATH: "/usr/bin",
+      HOME: "/home/tester",
+      GITHUB_TOKEN: "ghp_fixture_declared",
+      AWS_SECRET_ACCESS_KEY: "aws_fixture_undeclared",
+      UNRELATED_SETTING: "plain_fixture_undeclared",
+    })
+  })
+
+  test("credential-shaped names are recognised, operational names are not", () => {
+    for (const name of [
+      "GITHUB_TOKEN",
+      "OPENAI_API_KEY",
+      "AWS_SECRET_ACCESS_KEY",
+      "DB_PASSWORD",
+      "ARGUS_AUTH_REFRESH_TOKEN",
+      "PGPASSWORD",
+      "SERVICE_CREDENTIALS",
+    ]) {
+      expect(isSensitiveEnvName(name), name).toBe(true)
+    }
+    for (const name of ["PATH", "HOME", "TMPDIR", "LANG", "ARGUS_SCOPE_MODE"]) {
+      expect(isSensitiveEnvName(name), name).toBe(false)
+    }
+  })
+})
+
+describe("native tool child environment", () => {
+  test("a tool declaring optionalEnv GITHUB_TOKEN receives it", () => {
+    const token = "ghp_fixture_optional_token"
+    withEnv({ GITHUB_TOKEN: token }, () => {
+      const spec = envFixtureSpec({ optionalEnv: ["GITHUB_TOKEN"] })
+      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET })
+      expect(result.success).toBe(true)
+      expect(childEnvOf(result.data)["GITHUB_TOKEN"]).toBe(token)
+    })
+  })
+
+  test("a tool that does not declare GITHUB_TOKEN never receives it", () => {
+    const token = "ghp_fixture_undeclared_token"
+    withEnv({ GITHUB_TOKEN: token }, () => {
+      const result = runRegistryInvocation(envFixtureSpec(), { target: FIXTURE_TARGET })
+      expect(result.success).toBe(true)
+      const childEnv = childEnvOf(result.data)
+      expect(childEnv).not.toHaveProperty("GITHUB_TOKEN")
+      expect(JSON.stringify(childEnv)).not.toContain(token)
+    })
+  })
+
+  test("a tool receives its declared required variables", () => {
+    const value = "fixture-required-value"
+    withEnv({ ARGUS_TEST_REQUIRED_KEY: value }, () => {
+      const spec = envFixtureSpec({ requiredEnv: ["ARGUS_TEST_REQUIRED_KEY"] })
+      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET })
+      expect(result.success).toBe(true)
+      expect(childEnvOf(result.data)["ARGUS_TEST_REQUIRED_KEY"]).toBe(value)
+    })
+  })
+
+  test("a missing required variable prevents spawning", () => {
+    const marker = markerPath()
+    withEnv({ [MARKER_VAR]: marker }, () => {
+      const spec = envFixtureSpec({
+        requiredEnv: ["ARGUS_TEST_MISSING_KEY_XYZ"],
+        optionalEnv: [MARKER_VAR],
+      })
+      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET })
+      expect(result.success).toBe(false)
+      expect(result.error).toContain("ARGUS_TEST_MISSING_KEY_XYZ")
+      // The fixture writes this marker when it runs: absent proves no spawn.
+      expect(existsSync(marker)).toBe(false)
+    })
+  })
+
+  test("missing optional variables do not prevent spawning", () => {
+    const marker = markerPath()
+    withEnv({ [MARKER_VAR]: marker }, () => {
+      const spec = envFixtureSpec({
+        optionalEnv: ["ARGUS_TEST_MISSING_OPTIONAL_XYZ", MARKER_VAR],
+      })
+      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET })
+      expect(result.success).toBe(true)
+      expect(existsSync(marker)).toBe(true)
+      expect(readFileSync(marker, "utf-8")).toContain("spawned")
+      expect(childEnvOf(result.data)).not.toHaveProperty("ARGUS_TEST_MISSING_OPTIONAL_XYZ")
+    })
+  })
+
+  test("undeclared sensitive parent variables are not exposed", () => {
+    const secrets: Record<string, string> = {
+      GITHUB_TOKEN: "ghp_fixture_unexposed",
+      OPENAI_API_KEY: "sk-fixture-unexposed",
+      AWS_SECRET_ACCESS_KEY: "aws-fixture-unexposed",
+      DATABASE_URL: "postgres://fixture:fixture@db.fixture/app",
+      ARGUS_AUTH_TOKEN: "session-fixture-unexposed",
+      UNRELATED_SETTING: "plain-fixture-unexposed",
+    }
+    withEnv(secrets, () => {
+      const result = runRegistryInvocation(envFixtureSpec(), { target: FIXTURE_TARGET })
+      expect(result.success).toBe(true)
+      const childEnv = childEnvOf(result.data)
+      for (const name of Object.keys(secrets)) {
+        expect(childEnv, name).not.toHaveProperty(name)
+      }
+      // Operational plumbing still reaches the child.
+      expect(childEnv["PATH"]).toBeDefined()
+      if (process.env["HOME"]) expect(childEnv["HOME"]).toBe(process.env["HOME"])
+      // The parent environment keeps its values.
+      for (const [name, value] of Object.entries(secrets)) expect(process.env[name]).toBe(value)
+    })
+  })
+
+  test("the async path uses the same scoped environment", async () => {
+    const token = "ghp_fixture_async_token"
+    await withEnv(
+      {
+        GITHUB_TOKEN: token,
+        AWS_SECRET_ACCESS_KEY: "aws-fixture-async-unexposed",
+      },
+      async () => {
+        const spec = envFixtureSpec({ optionalEnv: ["GITHUB_TOKEN"] })
+        const result = await runRegistryInvocationAsync(spec, { target: FIXTURE_TARGET })
+        expect(result.success).toBe(true)
+        const childEnv = childEnvOf(result.data)
+        expect(childEnv["GITHUB_TOKEN"]).toBe(token)
+        expect(childEnv).not.toHaveProperty("AWS_SECRET_ACCESS_KEY")
+      },
+    )
   })
 })
 
