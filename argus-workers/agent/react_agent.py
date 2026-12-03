@@ -491,6 +491,26 @@ class ReActAgent:
                 self._degradation_awareness = DegradationAwareness(engagement_id)
             except Exception:
                 self._degradation_awareness = None
+        # AEE tools are structured, engagement-keyed, and need no ToolRunner.
+        # They never expose a host shell; scripts run through the restricted
+        # subprocess backend and their results are persisted as artifacts.
+        if self.engagement_id:
+            self.register_aee_tools()
+
+    def register_aee_tools(self) -> None:
+        """Register the structured AEE tools (idempotent).
+
+        A deployment that has no AEE package installed keeps its existing tool
+        set: a missing optional subsystem must not break agent construction.
+        """
+        try:
+            from aee.agent_tools import build_aee_tools
+        except Exception:
+            logger.warning("AEE tools are unavailable", exc_info=True)
+            return
+        for name, (func, metadata) in build_aee_tools().items():
+            if self.registry.get_tool(name) is None:
+                self.registry.register(name, func, metadata)
 
     @staticmethod
     def _build_budget_ledger(engagement_id: str | None):

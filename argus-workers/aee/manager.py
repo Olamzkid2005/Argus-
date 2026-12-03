@@ -1,0 +1,858 @@
+"""AEE execution manager.
+
+One session belongs to one task. The manager walks the session through its
+lifecycle, enforces the engagement budget, hands the script to the backend,
+and persists the exact script plus redacted execution output before the
+workspace is ever destroyed.
+
+Scope and network policy are checked before a process exists. The manager does
+not claim the backend is a sandbox: ``capabilities()`` is the machine-readable
+statement of what is enforced, and a request that requires unavailable
+isolation is rejected instead of downgraded.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from .backend import BackendOutcome, ExecutionBackend, RestrictedSubprocessBackend
+from .contracts import (
+    ArtifactManifest,
+    BudgetExceeded,
+    ContractError,
+    EnvironmentSession,
+    ExecutionRequest,
+    ExecutionResult,
+    ExecutionStatus,
+    FinalizationResult,
+    IsolationUnavailable,
+    NetworkPolicy,
+    PersistenceError,
+    PersistenceStatus,
+    PolicyViolation,
+    ScriptRequest,
+    SessionNotFound,
+    SessionState,
+    StateTransitionError,
+    new_id,
+)
+from .persistence import TaskArtifactStore
+from .profiles import ProfileSelector
+from .workspace import WorkspaceManager
+
+logger = logging.getLogger(__name__)
+
+_URL_RE = re.compile(r"https?://[^\s'\"<>)]+", re.IGNORECASE)
+_ISOLATION_ALIASES = {
+    "network": "network_namespace",
+    "network_isolation": "network_namespace",
+    "filesystem": "filesystem_isolation",
+    "filesystem_isolation": "filesystem_isolation",
+    "user": "distinct_user",
+}
+
+
+@dataclass
+class ExecutionBudget:
+    """Engagement-level limits the allocator enforces."""
+
+    max_concurrent_sessions: int = 8
+    max_executions: int = 200
+    max_execution_seconds: int = 3600
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "max_concurrent_sessions": self.max_concurrent_sessions,
+            "max_executions": self.max_executions,
+            "max_execution_seconds": self.max_execution_seconds,
+        }
+
+
+class ResourceAllocator:
+    """Thread-safe task/engagement budget accounting."""
+
+    def __init__(self, budget: ExecutionBudget | None = None):
+        self.budget = budget or ExecutionBudget()
+        self._lock = threading.Lock()
+        self._sessions: dict[str, int] = {}
+        self._executions: dict[str, int] = {}
+        self._seconds: dict[str, float] = {}
+
+    def reserve_session(self, engagement_id: str) -> None:
+        with self._lock:
+            active = self._sessions.get(engagement_id, 0)
+            if active >= self.budget.max_concurrent_sessions:
+                raise BudgetExceeded(
+                    f"engagement {engagement_id} already has {active} active AEE sessions"
+                )
+            self._sessions[engagement_id] = active + 1
+
+    def release_session(self, engagement_id: str) -> None:
+        with self._lock:
+            active = self._sessions.get(engagement_id, 0)
+            self._sessions[engagement_id] = max(0, active - 1)
+
+    def reserve_execution(self, engagement_id: str, requested_seconds: int = 0) -> None:
+        with self._lock:
+            count = self._executions.get(engagement_id, 0)
+            if count >= self.budget.max_executions:
+                raise BudgetExceeded(
+                    f"engagement {engagement_id} exhausted its AEE execution budget"
+                )
+            spent = self._seconds.get(engagement_id, 0.0)
+            if (
+                requested_seconds
+                and spent + requested_seconds > self.budget.max_execution_seconds
+            ):
+                raise BudgetExceeded(
+                    f"engagement {engagement_id} has no execution time left"
+                )
+            self._executions[engagement_id] = count + 1
+
+    def record_seconds(self, engagement_id: str, seconds: float) -> None:
+        with self._lock:
+            self._seconds[engagement_id] = self._seconds.get(engagement_id, 0.0) + max(
+                0.0, seconds
+            )
+
+    def snapshot(self, engagement_id: str) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active_sessions": self._sessions.get(engagement_id, 0),
+                "executions": self._executions.get(engagement_id, 0),
+                "execution_seconds": round(self._seconds.get(engagement_id, 0.0), 3),
+                "budget": self.budget.to_dict(),
+            }
+
+
+def _host_of(value: str) -> str:
+    text = value.strip()
+    parsed = urlparse(text if "://" in text else f"//{text}")
+    host = parsed.hostname or ""
+    return host.lower().rstrip(".")
+
+
+def target_authorized(candidate: str, allowed: tuple[str, ...] | list[str]) -> bool:
+    """Whether *candidate* is covered by one of the authorized targets.
+
+    Supports exact hosts, subdomains of a bare domain, ``*.example.com`` and
+    CIDR ranges. This mirrors the existing scope validator's matching model for
+    the offline case; when a scope validator is wired, it is consulted too.
+    """
+    host = _host_of(candidate)
+    if not host:
+        return False
+    for entry in allowed:
+        text = str(entry).strip()
+        if not text:
+            continue
+        if "/" in text and "://" not in text:
+            try:
+                if ipaddress.ip_address(host) in ipaddress.ip_network(text, strict=False):
+                    return True
+            except ValueError:
+                pass
+            continue
+        allowed_host = _host_of(text)
+        if not allowed_host:
+            continue
+        if allowed_host.startswith("*."):
+            suffix = allowed_host[2:]
+            if host == suffix or host.endswith(f".{suffix}"):
+                return True
+        elif host == allowed_host or host.endswith(f".{allowed_host}"):
+            return True
+    return False
+
+
+class AEEManager:
+    """Owns sessions, lifecycle, budgets and finalization."""
+
+    def __init__(
+        self,
+        *,
+        workspace_manager: WorkspaceManager | None = None,
+        backend: ExecutionBackend | None = None,
+        artifact_store: TaskArtifactStore | None = None,
+        profile_selector: ProfileSelector | None = None,
+        scope_validator_factory: Callable[[str], Any] | None = None,
+        budget: ExecutionBudget | None = None,
+        session_id_factory: Callable[[], str] | None = None,
+        clock: Callable[[], float] | None = None,
+    ):
+        self.workspace_manager = workspace_manager or WorkspaceManager()
+        self.backend = backend or RestrictedSubprocessBackend()
+        self.artifact_store = artifact_store or TaskArtifactStore(
+            base_dir=os.getenv("AEE_ARTIFACT_DIR", "~/.argus/artifacts")
+        )
+        self.profile_selector = profile_selector or ProfileSelector()
+        self.scope_validator_factory = scope_validator_factory
+        self.allocator = ResourceAllocator(budget)
+        self._clock = clock or time.time
+        self._session_id_factory = session_id_factory or (lambda: new_id("aee"))
+        self._sessions: dict[str, EnvironmentSession] = {}
+        self._finalized: dict[str, FinalizationResult] = {}
+        self._versions: dict[tuple[str, str], int] = {}
+        self._sequences: dict[tuple[str, str], int] = {}
+        self._lock = threading.RLock()
+
+    # ----- public inspection -----
+
+    def capabilities(self) -> dict[str, Any]:
+        return self.backend.capabilities().to_dict()
+
+    def get_session(self, session_id: str) -> EnvironmentSession:
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is not None:
+            return session
+        session = self._load_session_from_disk(session_id)
+        if session is None:
+            raise SessionNotFound(f"no AEE session {session_id!r}")
+        with self._lock:
+            self._sessions.setdefault(session_id, session)
+        return session
+
+    def inspect_session(self, session_id: str) -> dict[str, Any]:
+        session = self.get_session(session_id)
+        inspection = self.backend.inspect(session)
+        inspection.update(
+            {
+                "task_id": session.task_id,
+                "engagement_id": session.engagement_id,
+                "agent_id": session.agent_id,
+                "profile": session.profile.to_dict(),
+                "state": session.state.value,
+                "state_history": list(session.state_history),
+                "budget": self.allocator.snapshot(session.engagement_id),
+                "capabilities": self.capabilities(),
+            }
+        )
+        return inspection
+
+    # ----- request / provision -----
+
+    def request_environment(self, request: ExecutionRequest) -> EnvironmentSession:
+        """Validate policy, select a profile and provision a workspace."""
+        self._check_scope(request)
+        profile = self.profile_selector.select(request)
+        capabilities = self.backend.capabilities()
+        required = {
+            _ISOLATION_ALIASES.get(item, item)
+            for item in request.require_enforced_isolation
+        } | set(profile.required_isolation)
+        missing = sorted(required - set(capabilities.enforced))
+        if missing:
+            raise IsolationUnavailable(
+                "the restricted subprocess backend cannot enforce required "
+                f"isolation: {', '.join(missing)}; refusing to run this task"
+            )
+
+        self.allocator.reserve_session(request.engagement_id)
+        session_id = self._session_id_factory()
+        session = EnvironmentSession(
+            session_id=session_id,
+            engagement_id=request.engagement_id,
+            task_id=request.task_id,
+            agent_id=request.agent_id,
+            profile=profile,
+            backend_type=self.backend.backend_type,
+            workspace_path="",
+            created_at=self._clock(),
+            state=SessionState.CREATED,
+            correlation_id=request.correlation_id,
+            authorized_targets=request.authorized_targets,
+        )
+        try:
+            session.transition(SessionState.POLICY_CHECKED, reason="scope authorized")
+            session.transition(
+                SessionState.PROFILE_SELECTED, reason=f"selected {profile.profile_id}"
+            )
+            session.transition(SessionState.PROVISIONING, reason="creating workspace")
+            workspace = self.workspace_manager.provision(
+                request.engagement_id, request.task_id, session_id
+            )
+            session.workspace_path = str(workspace)
+            self._persist_session(session)
+            session.transition(SessionState.READY, reason="workspace ready")
+            self._persist_session(session)
+        except Exception as exc:
+            self.allocator.release_session(request.engagement_id)
+            if session.state is SessionState.PROVISIONING:
+                try:
+                    session.transition(
+                        SessionState.PROVISION_FAILED, reason=str(exc)[:200]
+                    )
+                    self._persist_session(session)
+                except StateTransitionError:
+                    pass
+            raise
+        with self._lock:
+            self._sessions[session_id] = session
+        return session
+
+    def _check_scope(self, request: ExecutionRequest) -> None:
+        validator = None
+        if self.scope_validator_factory is not None:
+            try:
+                validator = self.scope_validator_factory(request.engagement_id)
+            except Exception as exc:  # noqa: BLE001 - authority failure is fatal
+                raise PolicyViolation(
+                    f"scope authority is unavailable for {request.engagement_id}: {exc}"
+                ) from exc
+        for target in request.authorized_targets:
+            if not _host_of(target):
+                raise PolicyViolation(f"authorized target is not a host: {target!r}")
+            if validator is not None:
+                try:
+                    validator.validate_target(target)
+                except Exception as exc:  # noqa: BLE001 - fail closed
+                    raise PolicyViolation(
+                        f"target {target!r} is outside the engagement scope: {exc}"
+                    ) from exc
+
+    # ----- execution -----
+
+    def _validate_script(self, session: EnvironmentSession, script: ScriptRequest) -> None:
+        if script.task_id != session.task_id:
+            raise PolicyViolation("script belongs to a different task")
+        if script.runtime not in session.profile.approved_executables:
+            raise PolicyViolation(
+                f"runtime {script.runtime!r} is not approved by profile "
+                f"{session.profile.profile_id!r}"
+            )
+        unknown_env = set(script.environment) - set(session.profile.env_allowlist)
+        if unknown_env:
+            raise PolicyViolation(
+                "script requested environment variables the profile does not "
+                f"allow: {', '.join(sorted(unknown_env))}"
+            )
+        if session.profile.network_policy is NetworkPolicy.TARGET_ONLY:
+            for url in _URL_RE.findall(script.content):
+                if not target_authorized(url, session.authorized_targets):
+                    raise PolicyViolation(
+                        f"script references an unauthorized target: {url}"
+                    )
+
+    def _next_version(self, engagement_id: str, task_id: str) -> int:
+        key = (engagement_id, task_id)
+        with self._lock:
+            if key not in self._versions:
+                self._versions[key] = self.artifact_store.latest_version(
+                    engagement_id, task_id
+                )
+            self._versions[key] += 1
+            return self._versions[key]
+
+    def _next_sequence(self, engagement_id: str, task_id: str) -> int:
+        key = (engagement_id, task_id)
+        with self._lock:
+            if key not in self._sequences:
+                self._sequences[key] = self.artifact_store.execution_count(
+                    engagement_id, task_id
+                )
+            self._sequences[key] += 1
+            return self._sequences[key]
+
+    def execute_script(
+        self, session_id: str, script: ScriptRequest
+    ) -> ExecutionResult:
+        """Run one script in the session's workspace and persist its outcome."""
+        session = self.get_session(session_id)
+        with self._lock:
+            if session.state not in (SessionState.READY,):
+                raise StateTransitionError(
+                    f"session {session_id} is {session.state.value}, not ready"
+                )
+            self._validate_script(session, script)
+            version = self._next_version(session.engagement_id, session.task_id)
+            script = replace(script, version=version)
+            workspace = self.workspace_manager.validate(
+                session.workspace_path, session_id=session.session_id
+            )
+            script_path = (workspace / script.filename).resolve()
+            if not script_path.is_relative_to(workspace):
+                raise PolicyViolation("script filename escapes the workspace")
+            try:
+                script_path.write_text(script.content, encoding="utf-8")
+                os.chmod(script_path, 0o600)
+            except OSError as exc:
+                raise PersistenceError(
+                    f"script could not be written to the workspace: {exc}"
+                ) from exc
+
+            # Persist the exact version before it runs: a crash during
+            # execution must not lose the script that produced the result.
+            script_ref = self.artifact_store.store_script(
+                session.engagement_id, session.task_id, script
+            )
+            self.allocator.reserve_execution(
+                session.engagement_id, session.profile.timeout_limit
+            )
+            session.transition(SessionState.RUNNING, reason=f"script v{version}")
+            self._persist_session(session)
+
+        started = self._clock()
+        outcome = self.backend.execute(
+            session,
+            script,
+            timeout_seconds=session.profile.timeout_limit,
+            output_limit_bytes=session.profile.output_limit_bytes,
+        )
+        finished = self._clock()
+        self.allocator.record_seconds(
+            session.engagement_id, (outcome.duration_ms or 0) / 1000.0
+        )
+
+        result = ExecutionResult(
+            execution_id=new_id("exec"),
+            script_id=script.script_id,
+            script_version=script.version,
+            exit_code=outcome.exit_code,
+            status=self._status_for(outcome),
+            stdout=outcome.stdout,
+            stderr=outcome.stderr,
+            duration_ms=outcome.duration_ms,
+            resource_usage=outcome.resource_usage,
+            errors=list(outcome.errors),
+            stdout_truncated=outcome.stdout_truncated,
+            stderr_truncated=outcome.stderr_truncated,
+            started_at=started,
+            finished_at=finished,
+            backend=session.backend_type,
+            isolation=outcome.isolation,
+        )
+
+        with self._lock:
+            try:
+                session.transition(SessionState.COLLECTING, reason="execution finished")
+                session.transition(SessionState.PERSISTING, reason="writing artifacts")
+                self._persist_session(session)
+            except StateTransitionError:
+                # The session was cancelled while the child was running. The
+                # backend has already been killed; do not resurrect it.
+                result.persisted = False
+                result.persistence_error = "session state changed during execution"
+                result.errors.append(result.persistence_error)
+                return result
+
+        try:
+            sequence = self._next_sequence(session.engagement_id, session.task_id)
+            execution_ref = self.artifact_store.persist_with_retry(
+                lambda: self.artifact_store.store_execution(
+                    session.engagement_id,
+                    session.task_id,
+                    result,
+                    sequence=sequence,
+                    script_filename=script.filename,
+                )
+            )
+            result.artifact_refs = [script_ref, execution_ref]
+        except PersistenceError as exc:
+            return self._quarantine_after_persistence_failure(session, result, exc)
+
+        with self._lock:
+            session.transition(
+                SessionState.PERSISTENCE_VERIFIED, reason="artifacts durable"
+            )
+            self._persist_session(session)
+            # The environment stays usable for another script version.
+            session.transition(SessionState.READY, reason="ready for another script")
+            self._persist_session(session)
+        result.persisted = True
+        return result
+
+    def _quarantine_after_persistence_failure(
+        self, session: EnvironmentSession, result: ExecutionResult, exc: Exception
+    ) -> ExecutionResult:
+        """Never report success when the artifact bundle is not durable."""
+        result.persisted = False
+        result.persistence_error = str(exc)
+        result.errors.append(str(exc))
+        with self._lock:
+            try:
+                session.transition(
+                    SessionState.PERSISTENCE_FAILED, reason="persistence failed"
+                )
+                self._persist_session(session)
+            except StateTransitionError:
+                pass
+        quarantine: dict[str, Any] = {}
+        try:
+            quarantine = self.artifact_store.quarantine(
+                session.engagement_id,
+                session.task_id,
+                reason=str(exc),
+                session_id=session.session_id,
+            )
+        except PersistenceError as quarantine_error:
+            logger.error(
+                "quarantine failed for %s: %s", session.session_id, quarantine_error
+            )
+        with self._lock:
+            try:
+                session.transition(
+                    SessionState.QUARANTINED,
+                    reason=f"quarantine {quarantine.get('quarantine_id', 'failed')}",
+                )
+                self._persist_session(session)
+            except StateTransitionError:
+                pass
+        result.isolation = {
+            **result.isolation,
+            "quarantine": quarantine,
+        }
+        return result
+
+    @staticmethod
+    def _status_for(outcome: BackendOutcome) -> ExecutionStatus:
+        if outcome.refused:
+            return ExecutionStatus.REFUSED
+        if outcome.timed_out:
+            return ExecutionStatus.TIMED_OUT
+        return (
+            ExecutionStatus.SUCCEEDED
+            if outcome.exit_code == 0
+            else ExecutionStatus.FAILED
+        )
+
+    # ----- artifacts -----
+
+    def collect_artifacts(self, session_id: str) -> ArtifactManifest:
+        session = self.get_session(session_id)
+        return self._build_manifest(session)
+
+    def _build_manifest(self, session: EnvironmentSession) -> ArtifactManifest:
+        engagement_id = session.engagement_id
+        task_id = session.task_id
+        root = self.artifact_store.task_dir(engagement_id, task_id)
+        scripts_dir = root / "scripts"
+        hashes = self.artifact_store.script_hashes(engagement_id, task_id)
+        script_refs: list[dict[str, Any]] = []
+        versions: list[int] = []
+        if scripts_dir.is_dir():
+            for path in sorted(scripts_dir.glob("script_v*.py")):
+                digest = hashes.get(path.name, "")
+                match = re.search(r"script_v(\d+)\.py$", path.name)
+                version = int(match.group(1)) if match else 0
+                versions.append(version)
+                script_refs.append(
+                    {
+                        "path": path.relative_to(self.artifact_store.base_dir).as_posix(),
+                        "sha256": digest,
+                        "version": version,
+                        "filename": path.name,
+                    }
+                )
+        execution_refs = [
+            entry
+            for entry in self.artifact_store.list_artifacts(engagement_id, task_id)
+            if "/executions/" in entry["path"]
+        ]
+        log_refs = [
+            entry
+            for entry in self.artifact_store.list_artifacts(engagement_id, task_id)
+            if "/logs/" in entry["path"]
+        ]
+        artifact_hashes = {
+            ref["path"]: ref["sha256"] for ref in script_refs if ref.get("sha256")
+        }
+        manifest = ArtifactManifest(
+            engagement_id=engagement_id,
+            task_id=task_id,
+            script_refs=script_refs,
+            hashes=artifact_hashes,
+            script_versions=sorted(versions),
+            execution_refs=execution_refs,
+            log_refs=log_refs,
+            created_at=self._clock(),
+            persistence_status=PersistenceStatus.PERSISTED,
+        )
+        self.artifact_store.persist_with_retry(
+            lambda: self.artifact_store.store_manifest(manifest)
+        )
+        return manifest
+
+    # ----- finalization -----
+
+    def finalize_task(self, session_id: str) -> FinalizationResult:
+        """Terminate, verify, destroy. Safe to call more than once."""
+        with self._lock:
+            if session_id in self._finalized:
+                return self._finalized[session_id]
+        session = self.get_session(session_id)
+        if session.state is SessionState.COMPLETED:
+            result = FinalizationResult(
+                session_id=session_id,
+                task_state=SessionState.COMPLETED,
+                persistence_outcome=PersistenceStatus.PERSISTED,
+                artifact_refs=[],
+            )
+            with self._lock:
+                self._finalized[session_id] = result
+            return result
+
+        termination = self.backend.terminate(session)
+        failures: list[str] = []
+        if not termination.get("ok", True):
+            failures.extend(termination.get("errors") or [])
+
+        quarantine_status = ""
+        persistence = PersistenceStatus.PERSISTED
+        artifact_refs: list[dict[str, Any]] = []
+        already_unverified = session.state in (
+            SessionState.PERSISTENCE_FAILED,
+            SessionState.QUARANTINED,
+        )
+        if already_unverified:
+            persistence = PersistenceStatus.FAILED
+            failures.append(
+                "artifacts were not durably persisted before finalization"
+            )
+            if session.state is SessionState.QUARANTINED:
+                # The bundle was already quarantined when persistence failed;
+                # report the existing entry instead of claiming there is none.
+                for entry in self.artifact_store.quarantine_entries():
+                    if (
+                        entry.get("engagement_id") == session.engagement_id
+                        and entry.get("task_id") == session.task_id
+                    ):
+                        quarantine_status = Path(str(entry["path"])).name
+            if session.state is SessionState.PERSISTENCE_FAILED:
+                try:
+                    quarantine = self.artifact_store.quarantine(
+                        session.engagement_id,
+                        session.task_id,
+                        reason="persistence failed during execution",
+                        session_id=session.session_id,
+                    )
+                    quarantine_status = str(quarantine.get("quarantine_id", ""))
+                except PersistenceError as exc:
+                    failures.append(str(exc))
+                self._move(
+                    session, SessionState.QUARANTINED, "persistence failed"
+                )
+        else:
+            try:
+                manifest = self._build_manifest(session)
+                problems = self.artifact_store.verify(manifest)
+                artifact_refs = [*manifest.script_refs, *manifest.execution_refs]
+                if problems:
+                    raise PersistenceError("; ".join(problems))
+            except PersistenceError as exc:
+                persistence = PersistenceStatus.FAILED
+                failures.append(str(exc))
+                try:
+                    quarantine = self.artifact_store.quarantine(
+                        session.engagement_id,
+                        session.task_id,
+                        reason=str(exc),
+                        session_id=session.session_id,
+                    )
+                    quarantine_status = str(quarantine.get("quarantine_id", ""))
+                except PersistenceError as quarantine_error:
+                    failures.append(str(quarantine_error))
+                self._move(session, SessionState.QUARANTINED, "verification failed")
+
+        cleanup: dict[str, Any] = {}
+        if persistence is PersistenceStatus.PERSISTED:
+            self._move(session, SessionState.TERMINATING, "task finished")
+            self._move(session, SessionState.CLEANING, "destroying workspace")
+            cleanup = self.workspace_manager.destroy(session.workspace_path)
+            if cleanup.get("removed") or cleanup.get("reason") == "missing":
+                self._move(session, SessionState.COMPLETED, "workspace destroyed")
+            else:
+                failures.append(
+                    f"workspace cleanup failed: {cleanup.get('reason', 'unknown')}"
+                )
+                self._move(session, SessionState.CLEANUP_FAILED, "cleanup failed")
+        else:
+            # The workspace is destroyed, but the task is never reported as
+            # successful: its artifacts live only in quarantine.
+            cleanup = self.workspace_manager.destroy(session.workspace_path)
+            if not cleanup.get("removed") and cleanup.get("reason") != "missing":
+                failures.append(
+                    f"workspace cleanup failed: {cleanup.get('reason', 'unknown')}"
+                )
+
+        self.allocator.release_session(session.engagement_id)
+        result = FinalizationResult(
+            session_id=session_id,
+            task_state=session.state,
+            persistence_outcome=persistence,
+            artifact_refs=artifact_refs,
+            process_termination=termination,
+            workspace_cleanup=cleanup,
+            quarantine_status=quarantine_status,
+            failure_details=failures,
+            finalized_at=self._clock(),
+        )
+        with self._lock:
+            self._finalized[session_id] = result
+        return result
+
+    def cancel(self, session_id: str) -> dict[str, Any]:
+        """Terminate the session's processes and mark it cancelled."""
+        session = self.get_session(session_id)
+        report = self.backend.terminate(session)
+        with self._lock:
+            if session.state in (SessionState.READY, SessionState.RUNNING):
+                session.transition(SessionState.CANCELLED, reason="cancelled")
+            self._persist_session(session)
+        return {
+            "session_id": session_id,
+            "state": session.state.value,
+            "termination": report,
+        }
+
+    def _move(
+        self, session: EnvironmentSession, state: SessionState, reason: str
+    ) -> None:
+        """Transition, tolerating an already-terminal state for idempotency."""
+        if session.state is state:
+            return
+        try:
+            session.transition(state, reason=reason)
+        except StateTransitionError as exc:
+            if session.state not in (SessionState.CANCELLED, SessionState.QUARANTINED):
+                raise
+            logger.warning("finalization transition skipped: %s", exc)
+        self._persist_session(session)
+
+    # ----- persistence of session metadata -----
+
+    def _session_file(self, session: EnvironmentSession) -> Path:
+        return Path(session.workspace_path) / "session.json"
+
+    def _persist_session(self, session: EnvironmentSession) -> None:
+        if not session.workspace_path:
+            return
+        path = self._session_file(session)
+        # After finalization the workspace is gone. Writing the completed
+        # marker must not recreate it, or cleanup would silently undo itself.
+        if not path.parent.is_dir():
+            return
+        try:
+            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            tmp.write_text(
+                json.dumps(session.to_dict(), indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+            os.chmod(tmp, 0o600)
+            tmp.replace(path)
+        except OSError as exc:
+            logger.warning(
+                "could not persist AEE session metadata for %s: %s",
+                session.session_id,
+                exc,
+            )
+
+    def _load_session_from_disk(
+        self, session_id: str
+    ) -> EnvironmentSession | None:
+        for directory in self.workspace_manager.session_dirs():
+            if directory.name != session_id:
+                continue
+            path = directory / "session.json"
+            if not path.is_file():
+                return None
+            try:
+                return EnvironmentSession.from_dict(
+                    json.loads(path.read_text("utf-8"))
+                )
+            except (ValueError, OSError, KeyError, ContractError):
+                return None
+        return None
+
+    # ----- worker-restart reconciliation -----
+
+    def reconcile_abandoned_sessions(self) -> list[dict[str, Any]]:
+        """Clean up sessions left behind by a crashed worker.
+
+        Every non-terminal on-disk session is terminated and its artifacts are
+        persisted where possible. Environments are destroyed afterwards; the
+        returned records say what happened so a restart is auditable.
+        """
+        reconciled: list[dict[str, Any]] = []
+        for directory in self.workspace_manager.session_dirs():
+            session_file = directory / "session.json"
+            if not session_file.is_file():
+                continue
+            try:
+                session = EnvironmentSession.from_dict(
+                    json.loads(session_file.read_text("utf-8"))
+                )
+            except (ValueError, OSError, KeyError, ContractError):
+                continue
+            if session.state in (SessionState.COMPLETED, SessionState.REJECTED):
+                continue
+            termination = self.backend.terminate(session)
+            failures = list(termination.get("errors") or [])
+            try:
+                self._build_manifest(session)
+            except PersistenceError as exc:
+                failures.append(str(exc))
+            cleanup = self.workspace_manager.destroy(session.workspace_path)
+            if cleanup.get("removed") or cleanup.get("reason") == "missing":
+                final_state = (
+                    SessionState.COMPLETED
+                    if not failures
+                    else SessionState.CLEANUP_FAILED
+                )
+            else:
+                failures.append(str(cleanup.get("reason", "")))
+                final_state = SessionState.CLEANUP_FAILED
+            reconciled.append(
+                {
+                    "session_id": session.session_id,
+                    "engagement_id": session.engagement_id,
+                    "task_id": session.task_id,
+                    "previous_state": session.state.value,
+                    "state": final_state.value,
+                    "termination": termination,
+                    "failures": failures,
+                }
+            )
+        return reconciled
+
+
+#: Process-wide manager used by the tool adapters. Tests construct their own.
+_default_manager: AEEManager | None = None
+_default_lock = threading.Lock()
+
+
+def get_aee_manager() -> AEEManager:
+    """Lazily build the process-wide manager, with engagement scope wired."""
+    global _default_manager
+    with _default_lock:
+        if _default_manager is None:
+            _default_manager = AEEManager(scope_validator_factory=_scope_factory())
+        return _default_manager
+
+
+def _scope_factory() -> Callable[[str], Any] | None:
+    try:
+        from mcp_server import scope_validator_for_engagement
+
+        return scope_validator_for_engagement
+    except Exception:  # noqa: BLE001 - offline runs have no engagement record
+        return None
+
+
+def set_aee_manager(manager: AEEManager | None) -> None:
+    """Replace the process-wide manager (test seam)."""
+    global _default_manager
+    with _default_lock:
+        _default_manager = manager

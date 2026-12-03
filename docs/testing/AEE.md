@@ -47,6 +47,14 @@ scripts, logs, and outputs, and a task can be killed if it runs away.
 
 The AEE is gated by the same subsystem grouping the backend already uses.
 
+There is no separate AEE isolation test suite beyond the modules above, because
+the AEE does not run container, kernel, or filesystem isolation on this host.
+The concurrency, ownership, and tool-proxy pieces belong to their own
+boundary tests (`concurrency`, `process_ownership`, `test_tool_runner`) and
+are out of scope here. The AEE tests assert only what the AEE can actually
+prove about itself: workflow integrity, persistence, quarantine, and the
+rejection of requests that reach for unavailable isolation capabilities.
+
 | Group | Why it's there |
 | --- | --- |
 | `workers` | Contracts, workspace, backend, persistence, and swarm primitives are execution worker infrastructure. |
