@@ -1663,6 +1663,7 @@ class TestWorkerToolStatePublishedOverMCP:
         import shutil
 
         from mcp_server import _augmented_tool_path
+        from tools.tool_utils import is_python_console_script, resolve_tool_binary
 
         by_name = {t["name"]: t for t in self._server().get_tools()}
         for entry in by_name.values():
@@ -1671,8 +1672,15 @@ class TestWorkerToolStatePublishedOverMCP:
         # venv/bin/httpx is the *Python* HTTPX CLI, which is why the augmented
         # path puts ~/go/bin first — checking a different PATH than the one the
         # subprocess gets is what made the availability report lie before.
-        expected = shutil.which("httpx", path=_augmented_tool_path()) is not None
+        expected = resolve_tool_binary("httpx") is not None
         assert by_name["httpx"]["available"] is expected
+        # `shutil.which` alone is not the oracle either: on a host that only
+        # has the pip console script it finds venv/bin/httpx and calls the tool
+        # available, while execution rejects that shadow as native-only.
+        shadow = shutil.which("httpx", path=_augmented_tool_path())
+        shadowed = shadow is not None and is_python_console_script(shadow)
+        if shadowed and expected is False:
+            assert by_name["httpx"]["available"] is False
 
     def test_a_missing_binary_is_reported_unavailable(self, mocker):
         mocker.patch("mcp_server.resolve_tool_binary", return_value=None)
