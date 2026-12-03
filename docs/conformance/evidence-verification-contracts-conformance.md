@@ -358,9 +358,14 @@ existing stage4/benchmark/api/LLM failures are pre-existing in this checkout
    - order-sensitive LLM configuration tests (`test_llm_client.py`,
      `test_llm_run_config.py`, 4) pass in isolation and failed only in the full
      run of this checkout.
-6. **GitHub Actions `unit (linux)` is red at baseline** on `d2a56385`. P6 adds a
-   TypeScript unit file that passes locally (`bun test test/argus/`,
-   `bun typecheck`); the pre-existing failure is not masked or retried.
+6. **GitHub Actions `unit (linux)` is red at baseline** on `d2a56385` for two
+   order-sensitive tests in `test/argus/unit/tool/argus-tools.test.ts`:
+   `runRegistryInvocation > missing required env fails fast without spawning` and
+   `checkNativeScope > an LLM-supplied target never authorizes itself`. Both pass
+   in isolation in this checkout. P6 adds
+   `test/argus/unit/browser/contracts.test.ts`, which passes locally and in the
+   browser subset (`190 pass`); the pre-existing failure is not masked, skipped or
+   retried.
 
 ---
 
