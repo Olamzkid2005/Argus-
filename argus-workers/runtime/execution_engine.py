@@ -26,9 +26,11 @@ boundary they run behind.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,87 @@ _SECRET_KEY_PARTS: tuple = (
 )
 
 REDACTED = "***REDACTED***"
+
+#: Credentials that appear in *output*, not argument names. Tools echo the
+#: headers they were given, curl prints ``user:pass@host`` URLs, and a failure
+#: message can quote the argument that failed.
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN[^-]{0,40}PRIVATE KEY-----.*?-----END[^-]{0,40}PRIVATE KEY-----",
+    re.DOTALL,
+)
+_URL_CREDENTIALS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
+_KEY_VALUE_SECRET_RE = re.compile(
+    r"(?i)([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|"
+    r"access[_-]?key|session[_-]?id|authorization))[\"']?\s*[:=]\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+)
+
+
+def redact_text(value: Any) -> str:
+    """Return ``value`` as text with credentials scrubbed from it.
+
+    Output and error summaries are persisted, so they need the same treatment
+    as arguments: ``Authorization: Bearer …``, ``password=…``, credentials
+    embedded in a URL, and private-key blocks. Total by construction — text it
+    cannot parse is returned unchanged rather than raising, because a
+    recording helper must never fail the execution it is describing.
+    """
+    if value is None:
+        return ""
+    cleaned = str(value)
+    if not cleaned:
+        return ""
+    cleaned = _PRIVATE_KEY_RE.sub(
+        "-----BEGIN PRIVATE KEY-----***REDACTED***", cleaned
+    )
+    cleaned = _URL_CREDENTIALS_RE.sub(
+        lambda match: f"{match.group(1)}{REDACTED}@", cleaned
+    )
+    cleaned = _AUTH_SCHEME_RE.sub(
+        lambda match: f"{match.group(1)} {REDACTED}", cleaned
+    )
+    cleaned = _KEY_VALUE_SECRET_RE.sub(
+        lambda match: f"{match.group(1)}={REDACTED}", cleaned
+    )
+    return cleaned
+
+
+def _result_output(result: Any) -> str:
+    """The success output of either result type (``stdout`` or ``output``)."""
+    stdout = getattr(result, "stdout", None)
+    if stdout:
+        return str(stdout)
+    output = getattr(result, "output", None)
+    return str(output) if output else ""
+
+
+def _result_failure(result: Any) -> str:
+    """The failure explanation of either result type.
+
+    ``UnifiedToolResult`` explains itself through ``error_message``/``stderr``;
+    ``AgentResult`` only carries ``error``. Checking both means a failed agent
+    execution is not recorded as an empty failure.
+    """
+    for attr in ("error_message", "error", "stderr", "error_detail"):
+        value = getattr(result, attr, None)
+        if value:
+            return str(value)
+    return ""
+
+
+def _result_status(result: Any) -> str:
+    """A stable status string for either result type.
+
+    ``UnifiedToolResult`` has a ``ToolStatus`` (timeout, scope_error, skipped,
+    …) which is what keeps a timeout distinguishable from a middleware block.
+    ``AgentResult`` only has ``success``, so it maps to success/failure.
+    """
+    status = getattr(result, "status", None)
+    value = getattr(status, "value", status)
+    if value:
+        return str(value)
+    return "success" if bool(getattr(result, "success", False)) else "failure"
 
 #: Default timeout when a caller does not name one. The agent path passes
 #: ``None`` through untouched (ToolRegistry decides what that means); only the
@@ -145,32 +228,10 @@ class EngineToolRunner:
         return self._engine.execute(tool_name, args=args, timeout=timeout, **kwargs)
 
     def run_streaming(self, tool_name, args, timeout, on_line, **kwargs):
-        """Authorize, then delegate the streaming call, then record it once."""
-        engine = self._engine
-        blocked = engine.authorize(tool_name, list(args or []), kwargs)
-        if blocked is not None:
-            return blocked
-        started = time.time()
-        if self._inner is None or not hasattr(self._inner, "run_streaming"):
-            result = engine.execute(tool_name, args=args, timeout=timeout, **kwargs)
-            for line in str(getattr(result, "stdout", "") or "").splitlines():
-                on_line(line)
-            return result
-        try:
-            result = self._inner.run_streaming(
-                tool_name, args, timeout, on_line, **kwargs
-            )
-        except Exception as exc:  # noqa: BLE001 - normalised below
-            result = engine.failure_result(tool_name, exc)
-        engine.record(
-            tool_name,
-            list(args or []),
-            kwargs,
-            result,
-            started_at=started,
-            execution_id=uuid.uuid4().hex,
+        """Authorize, stream, normalise and record — one engine lifecycle."""
+        return self._engine.execute_streaming(
+            tool_name, args=args, timeout=timeout, on_line=on_line, **kwargs
         )
-        return result
 
     def __getattr__(self, name):
         if self._inner is None:
@@ -376,6 +437,47 @@ class ExecutionEngine:
         **kwargs,
     ) -> Any:
         """Authorize, dispatch, normalise and record one tool execution."""
+        return self._lifecycle(
+            tool_name,
+            args,
+            timeout,
+            kwargs,
+            dispatch=self._call_dispatcher,
+        )
+
+    def execute_streaming(
+        self,
+        tool_name: str,
+        args: list | None = None,
+        timeout: float | None = None,
+        on_line: Callable[[str], None] | None = None,
+        **kwargs,
+    ) -> Any:
+        """Streaming counterpart of :meth:`execute`.
+
+        Same boundary, same single record: the tool's lines are delivered while
+        it runs, and the result is normalised and recorded afterwards. Streaming
+        through the engine is what lets the adapter avoid its own
+        authorize/record cycle (and therefore a second rate-limit slot).
+        """
+
+        def dispatch(name, call_args, call_kwargs, call_timeout):
+            return self._call_streaming(
+                name, call_args, call_kwargs, call_timeout, on_line
+            )
+
+        return self._lifecycle(tool_name, args, timeout, kwargs, dispatch=dispatch)
+
+    def _lifecycle(
+        self,
+        tool_name: str,
+        args: list | None,
+        timeout: float | None,
+        kwargs: dict,
+        *,
+        dispatch: Callable[[str, list, dict, float | None], Any],
+    ) -> Any:
+        """The one lifecycle both execution shapes share."""
         args = list(args or [])
         kwargs = dict(kwargs)
         execution_id = uuid.uuid4().hex
@@ -397,15 +499,7 @@ class ExecutionEngine:
             return result
 
         try:
-            if self._dispatcher is not None:
-                result = self._dispatcher(tool_name, args, kwargs, timeout)
-            else:
-                result = self.tool_runner.run(
-                    tool_name,
-                    args,
-                    timeout=DEFAULT_TIMEOUT if timeout is None else timeout,
-                    **kwargs,
-                )
+            result = dispatch(tool_name, args, kwargs, timeout)
         except TimeoutError as exc:
             logger.warning("Tool %s timed out: %s", tool_name, exc)
             result = self.failure_result(
@@ -424,6 +518,52 @@ class ExecutionEngine:
             execution_id=execution_id,
         )
         return result
+
+    def _call_dispatcher(
+        self, tool_name: str, args: list, kwargs: dict, timeout: float | None
+    ) -> Any:
+        if self._dispatcher is not None:
+            # The agent registry keeps schema validation and auth; the engine
+            # already authorized and took the rate-limit slot for this call.
+            return self._dispatcher(tool_name, args, kwargs, timeout)
+        with self._rate_limit_delegation():
+            return self.tool_runner.run(
+                tool_name,
+                args,
+                timeout=DEFAULT_TIMEOUT if timeout is None else timeout,
+                **kwargs,
+            )
+
+    def _call_streaming(
+        self,
+        tool_name: str,
+        args: list,
+        kwargs: dict,
+        timeout: float | None,
+        on_line: Callable[[str], None] | None,
+    ) -> Any:
+        runner = self.tool_runner
+        if runner is None or not hasattr(runner, "run_streaming"):
+            # A runner without streaming support still executes exactly once,
+            # through the same boundary; its output is replayed line by line.
+            result = self._call_dispatcher(tool_name, args, kwargs, timeout)
+            if on_line is not None:
+                for line in _result_output(result).splitlines():
+                    on_line(line)
+            return result
+        with self._rate_limit_delegation():
+            return runner.run_streaming(tool_name, args, timeout, on_line, **kwargs)
+
+    @contextmanager
+    def _rate_limit_delegation(self):
+        """Tell the runner the slot for this execution is already taken."""
+        if self._rate_limiter is None:
+            yield
+            return
+        from runtime.rate_limiter import rate_limit_acquired_by_caller
+
+        with rate_limit_acquired_by_caller():
+            yield
 
     # ── results ───────────────────────────────────────────────────────────
 
@@ -490,9 +630,11 @@ class ExecutionEngine:
             return
 
         success = bool(getattr(result, "success", False))
-        stdout = getattr(result, "stdout", "") or ""
-        stderr = getattr(result, "stderr", "") or ""
-        failure = "" if success else (stderr or getattr(result, "error_message", "") or "")
+        # Both result types are recorded the same way: AgentResult carries
+        # ``output``/``error``, UnifiedToolResult ``stdout``/``stderr``.
+        summary = redact_text(_result_output(result))
+        failure = "" if success else redact_text(_result_failure(result))
+        status = _result_status(result)
         duration_ms = int((time.time() - started_at) * 1000)
 
         from runtime.engagement_state import ToolExecutionRecord
@@ -501,7 +643,7 @@ class ExecutionEngine:
             tool=tool_name,
             args=redact_arguments({"args": args, **kwargs}),
             timestamp=started_at,
-            result_summary=(stdout or "")[:500],
+            result_summary=summary[:500],
             success=success,
             failure_state=failure[:200],
             duration_ms=duration_ms,
@@ -509,8 +651,10 @@ class ExecutionEngine:
         # A record that crosses layers carries its execution id, so the same
         # execution observed twice is stored once.
         record.execution_id = execution_id
-        record.status = str(getattr(getattr(result, "status", ""), "value", "") or "")
-        record.metadata = redact_arguments(dict(metadata or {}))
+        record.status = status
+        details = {"status": status, "result_type": type(result).__name__}
+        details.update(metadata or {})
+        record.metadata = redact_arguments(details)
         try:
             recorder(record)
         except Exception:  # noqa: BLE001 — recording must not fail the tool

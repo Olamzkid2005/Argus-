@@ -144,6 +144,14 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_event_stream.py": ("workers", "continuity"),
     "test_execution_engine.py": ("workers",),
     "test_execution_boundary_integration.py": ("workers", "agent", "integration"),
+    # Deterministic orchestrator entry points (mode selection, per-target
+    # fallback, safety net) must all cross the AEE boundary. Kept explicit
+    # because the file is as much workers as orchestrator.
+    "test_orchestrator_deterministic_boundary.py": (
+        "orchestrator",
+        "workers",
+        "integration",
+    ),
     "test_job_schema.py": ("workers",),
     "test_redis_config.py": ("workers",),
     "test_streaming.py": ("workers",),

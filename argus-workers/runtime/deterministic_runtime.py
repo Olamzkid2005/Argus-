@@ -75,6 +75,8 @@ class DeterministicRuntime:
         skip_tools: set | None = None,
         recon_context: Any = None,
         skip_tools_by_target: dict[str, set[str]] | None = None,
+        dual_auth_config: dict | None = None,
+        cache_mode: str | None = None,
     ) -> list[dict]:
         """
         Execute deterministic fallback scan.
@@ -89,6 +91,8 @@ class DeterministicRuntime:
             recon_context: Optional ReconContext
             skip_tools_by_target: Per-target exclusions, so a tool the agent
                 ran against one target still runs against the others
+            dual_auth_config: Optional second-identity credentials
+            cache_mode: Cache policy forwarded to the pipeline (Gap 4.4)
 
         Returns:
             List of finding dicts
@@ -110,6 +114,8 @@ class DeterministicRuntime:
                 skip_tools=skip_tools,
                 recon_context=recon_context,
                 skip_tools_by_target=skip_tools_by_target,
+                dual_auth_config=dual_auth_config,
+                cache_mode=cache_mode,
             )
 
     def run_recon(

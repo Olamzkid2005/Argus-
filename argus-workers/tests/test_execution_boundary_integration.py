@@ -185,6 +185,48 @@ class TestCrossRuntimeEquivalence:
         assert len(agent_state.tool_history) == 1
         assert len(state.tool_history) == 1
 
+    def test_streaming_adapter_takes_one_slot_and_records_once(self):
+        from runtime.rate_limiter import acquire_for_execution
+
+        class Limiter:
+            def __init__(self):
+                self.hosts = []
+
+            def acquire(self, host):
+                self.hosts.append(host)
+                return True
+
+        class Runner:
+            def __init__(self):
+                self.calls = 0
+
+            def run(self, name, args, timeout=None, **kwargs):
+                self.calls += 1
+                return ok_result()
+
+            def run_streaming(self, name, args, timeout, on_line, **kwargs):
+                # Same call site as the real ToolRunner.run_streaming.
+                acquire_for_execution(args[0] if args else None)
+                self.calls += 1
+                on_line("line")
+                return ok_result()
+
+        state = EngagementState("eng-1")
+        runner = Runner()
+        limiter = Limiter()
+        engine = ExecutionEngine(
+            tool_runner=runner, engagement_state=state, rate_limiter=limiter
+        )
+        wrapper = EngineToolRunner(engine, inner=runner)
+        lines = []
+
+        wrapper.run_streaming("nuclei", ["https://example.com"], 5, lines.append)
+
+        assert limiter.hosts == ["example.com"]
+        assert runner.calls == 1
+        assert lines == ["line"]
+        assert len(state.tool_history) == 1
+
     def test_engine_tool_runner_exposes_the_wrapped_runner(self):
         class Runner:
             sandbox_dir = "/tmp/sandbox"

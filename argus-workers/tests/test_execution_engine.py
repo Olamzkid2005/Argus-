@@ -7,8 +7,10 @@ used to live here moved into the first test below.
 
 import pytest
 
+from agent.agent_result import AgentResult
 from runtime.engagement_state import EngagementState
-from runtime.execution_engine import ExecutionEngine, redact_arguments
+from runtime.execution_engine import ExecutionEngine, redact_arguments, redact_text
+from runtime.rate_limiter import acquire_for_execution, extract_host
 from tool_core.result import ToolStatus, UnifiedToolResult
 
 
@@ -51,6 +53,33 @@ def ok_result(tool="nuclei", stdout="ok"):
     result.status = ToolStatus.SUCCESS
     result.mark_finished()
     return result
+
+
+def _host_of(args):
+    return next((extract_host(a) for a in args if extract_host(a)), None)
+
+
+class RateLimitedRunner:
+    """A ToolRunner stand-in that consults the limiter, like the real one.
+
+    It calls ``acquire_for_execution`` exactly where tools/tool_runner.py does,
+    so the test measures the real double-acquisition risk rather than a
+    simplified runner that never rate limits.
+    """
+
+    def __init__(self):
+        self.calls = 0
+        self.acquired = []
+
+    def run(self, name, args, timeout=None, **kwargs):
+        self.acquired.append(acquire_for_execution(_host_of(args)))
+        self.calls += 1
+        return ok_result()
+
+    def run_streaming(self, name, args, timeout, on_line, **kwargs):
+        self.acquired.append(acquire_for_execution(_host_of(args)))
+        on_line("stdout line")
+        return ok_result()
 
 
 class TestExecutionEngineBoundary:
@@ -284,6 +313,57 @@ class TestRateLimiting:
         assert "rate limited" in result.stderr
         assert runner.calls == 0
 
+    def test_engine_and_runner_take_exactly_one_slot(self):
+        """Regression: the engine's middleware and ToolRunner both acquired."""
+        limiter = RecordingLimiter()
+        runner = RateLimitedRunner()
+        engine = ExecutionEngine(tool_runner=runner, rate_limiter=limiter)
+
+        engine.execute("nuclei", args=["https://example.com"])
+
+        assert limiter.hosts == ["example.com"]
+        # The runner still consulted the limiter — and was told the slot was
+        # already taken for this execution.
+        assert runner.acquired == [False]
+        assert runner.calls == 1
+        assert len(engine.rate_limit_events()) == 1
+
+    def test_streaming_execution_takes_exactly_one_slot(self):
+        limiter = RecordingLimiter()
+        runner = RateLimitedRunner()
+        engine = ExecutionEngine(tool_runner=runner, rate_limiter=limiter)
+        lines = []
+
+        engine.execute_streaming(
+            "nuclei",
+            args=["https://example.com"],
+            timeout=5,
+            on_line=lines.append,
+        )
+
+        assert limiter.hosts == ["example.com"]
+        assert runner.acquired == [False]
+        assert lines == ["stdout line"]
+
+    def test_direct_runner_call_still_acquires_without_an_engine(self, monkeypatch):
+        """Legacy/direct ToolRunner calls keep their rate-limit guarantee."""
+
+        class Limiter:
+            def __init__(self):
+                self.hosts = []
+
+            def acquire(self, host):
+                self.hosts.append(host)
+                return True
+
+        limiter = Limiter()
+        monkeypatch.setattr(
+            "runtime.rate_limiter.PER_HOST_LIMITER", limiter, raising=True
+        )
+
+        assert acquire_for_execution("example.com") is True
+        assert limiter.hosts == ["example.com"]
+
 
 class TestRecording:
     def _state(self):
@@ -346,6 +426,114 @@ class TestRecording:
 
         assert "user:pass" not in cleaned["target"]
         assert cleaned["target"].endswith("@example.com/x")
+
+    def test_agent_result_success_output_is_recorded(self):
+        state = self._state()
+        engine = ExecutionEngine(
+            dispatcher=lambda name, args, kwargs, timeout: AgentResult(
+                tool=name, success=True, output="2 findings in /admin"
+            ),
+            engagement_state=state,
+        )
+
+        engine.execute("nuclei", args=[], target="https://example.com")
+
+        record = state.tool_history[0]
+        assert record.success is True
+        assert record.result_summary == "2 findings in /admin"
+        assert record.failure_state == ""
+        assert record.status == "success"
+        assert record.metadata == {"status": "success", "result_type": "AgentResult"}
+
+    def test_agent_result_failure_explanation_is_recorded(self):
+        state = self._state()
+        engine = ExecutionEngine(
+            dispatcher=lambda name, args, kwargs, timeout: AgentResult(
+                tool=name, success=False, error="401 Unauthorized from upstream"
+            ),
+            engagement_state=state,
+        )
+
+        engine.execute("nuclei", args=[], target="https://example.com")
+
+        record = state.tool_history[0]
+        assert record.success is False
+        assert record.failure_state == "401 Unauthorized from upstream"
+        assert record.status == "failure"
+
+    def test_timeout_and_middleware_block_statuses_are_distinct(self):
+        class TimingOut:
+            def run(self, *a, **k):
+                raise TimeoutError("deadline exceeded")
+
+        state = self._state()
+        engine = ExecutionEngine(tool_runner=TimingOut(), engagement_state=state)
+        engine.execute("nuclei", args=[], target="https://example.com")
+
+        timeout_record = state.tool_history[-1]
+        assert timeout_record.status == "timeout"
+        assert timeout_record.success is False
+
+        blocked_engine = ExecutionEngine(
+            tool_runner=type("R", (), {"run": lambda self, *a, **k: ok_result()})(),
+            engagement_state=state,
+        )
+        blocked_engine.add_middleware(lambda n, a, k: None)
+        blocked_engine.execute("nuclei", args=[], target="https://example.com")
+
+        blocked_record = state.tool_history[-1]
+        assert blocked_record.status == "skipped"
+        assert blocked_record.metadata["blocked"] == "skipped"
+        assert blocked_record.status != timeout_record.status
+
+    def test_secrets_in_agent_output_are_sanitized(self):
+        state = self._state()
+        engine = ExecutionEngine(
+            dispatcher=lambda name, args, kwargs, timeout: AgentResult(
+                tool=name,
+                success=True,
+                output=(
+                    "Authorization: Bearer sk-live-abcdef123\n"
+                    "password=hunter2\n"
+                    "replayed https://user:pw@example.com/x"
+                ),
+            ),
+            engagement_state=state,
+        )
+
+        engine.execute("nuclei", args=[], target="https://example.com")
+
+        recorded = str(state.tool_history[0].result_summary)
+        assert "sk-live-abcdef123" not in recorded
+        assert "hunter2" not in recorded
+        assert "user:pw" not in recorded
+        assert "***REDACTED***" in recorded
+
+    def test_secrets_in_tool_error_are_sanitized(self):
+        state = self._state()
+        failing = UnifiedToolResult(
+            tool_name="nuclei",
+            status=ToolStatus.EXCEPTION,
+            stderr="api_key=abc123 rejected by https://user:pw@example.com",
+            error_message="api_key=abc123 rejected by https://user:pw@example.com",
+        )
+        failing.mark_finished()
+        engine = ExecutionEngine(
+            dispatcher=lambda name, args, kwargs, timeout: failing,
+            engagement_state=state,
+        )
+
+        engine.execute("nuclei", args=[], target="https://example.com")
+
+        record = state.tool_history[0]
+        assert record.success is False
+        assert "abc123" not in record.failure_state
+        assert "user:pw" not in record.failure_state
+        assert "api_key" in record.failure_state
+
+    def test_redact_text_keeps_ordinary_output(self):
+        text = "found 2 endpoints on https://example.com/admin rate=10"
+        assert redact_text(text) == text
 
     def test_same_execution_observed_twice_is_recorded_once(self):
         state = self._state()
