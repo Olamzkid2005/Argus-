@@ -553,6 +553,7 @@ class ReproductionEngine:
                 supported=True,
                 completed=True,
                 blocked=False,
+                inconclusive=True,
                 reason=(
                     "both the injection and control requests leave the original "
                     "origin; the redirect is not caller-controlled"

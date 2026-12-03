@@ -44,6 +44,7 @@ def promote_finding(
     completed: bool = True,
     supported: bool = True,
     blocked: bool = False,
+    inconclusive: bool = False,
     evidence_refs: list[str] | tuple[str, ...] = (),
     control_refs: list[str] | tuple[str, ...] = (),
     error: str | None = None,
@@ -67,6 +68,8 @@ def promote_finding(
         completed: ``False`` when a step failed or timed out.
         supported: ``False`` when no real verifier exists for the issue type.
         blocked: ``True`` when authorization/scope/policy stopped the check.
+        inconclusive: ``True`` when the check completed but could not establish
+            either outcome; never treated as a negative.
         evidence_refs: Captured artifact paths the verifier produced.
         control_refs: Captured control comparisons.
         error: The verifier's failure detail, preserved for audit.
@@ -88,6 +91,7 @@ def promote_finding(
             completed=completed,
             supported=supported,
             blocked=blocked,
+            inconclusive=inconclusive,
         ),
         evidence_refs=tuple(evidence_refs),
         control_refs=tuple(control_refs),
