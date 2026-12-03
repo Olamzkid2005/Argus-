@@ -25,6 +25,7 @@ The complete inventory lives in [test-inventory.md](test-inventory.md).
 | `continuity` | Checkpoints, resume, engagement state, journal persistence | `make test-continuity` | `group_continuity` |
 | `integration` | Cross-subsystem tests | `make test-integration` | `group_integration` |
 | `e2e` | Full application workflows, real process-boundary tests | `make test-e2e` | `group_e2e` |
+| `aee` | Task-scoped execution (`AEE.md`) | `make test-groups GROUPS="workers agent mcp security database"` | `group_workers`, `group_agent`, `group_mcp`, `group_security`, `group_database` |
 
 **The `group_` prefix is required.** `integration` and `e2e` are pre-existing
 markers with their own meaning, and CI selects on them

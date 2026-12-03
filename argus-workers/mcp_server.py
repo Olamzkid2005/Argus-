@@ -1218,6 +1218,17 @@ class MCPServer:
             - Uses subprocess.run WITHOUT shell=True (safe by design)
             - Commands are vetted at registration time against a dangerous-command blocklist
         """
+        # AEE tools are structured capabilities, not subprocess tools. They
+        # share this route so a caller that already speaks call_tool can use
+        # them, while the planner's tool list stays free of execution tools.
+        from aee.mcp_api import AEE_TOOL_NAMES, dispatch_aee_tool
+
+        if name in AEE_TOOL_NAMES:
+            payload = dict(arguments or {})
+            if engagement_id:
+                payload.setdefault("engagement_id", engagement_id)
+            return dispatch_aee_tool(name, payload)
+
         tool = self._tools.get(name)
         if not tool:
             return MCPToolResult(
@@ -3994,6 +4005,13 @@ def main():
 
     transport.register("list_tools", handle_list_tools)
     transport.register("call_tool", handle_call_tool)
+
+    # Structured AEE capabilities: request/execute/inspect/collect/finalize.
+    # Registered as first-class methods in addition to the call_tool route.
+    from aee.mcp_api import aee_mcp_handlers
+
+    for aee_name, aee_handler in aee_mcp_handlers().items():
+        transport.register(aee_name, aee_handler)
 
     def handle_agent_init(params):
         return server.handle_agent_init(params)

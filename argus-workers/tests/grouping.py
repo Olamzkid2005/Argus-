@@ -206,6 +206,15 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_fixture_pipeline.py": ("e2e",),
     "test_lab_fixture_contract.py": ("e2e", "integration"),
     "test_livefire_harness_assertions.py": ("e2e",),
+    # AEE (task-scoped execution): contracts/execution/persistence are worker
+    # primitives, the round trip is agent-facing, and isolation is a security
+    # property. Kept explicit because "aee" is not a subsystem path token.
+    "test_aee_contracts.py": ("workers", "agent", "security"),
+    "test_aee_workspace.py": ("workers", "security"),
+    "test_aee_backend.py": ("workers", "tools", "security"),
+    "test_aee_persistence.py": ("workers", "database", "security"),
+    "test_aee_agent_integration.py": ("agent", "workers", "mcp", "integration"),
+    "test_aee_swarm.py": ("swarm", "workers", "security"),
     # MCP / control plane.
     "test_control_plane_bridge.py": ("mcp",),
     "test_opencode_server_client.py": ("mcp",),
