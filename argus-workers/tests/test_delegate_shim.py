@@ -45,7 +45,7 @@ def test_definition_runs_the_shim(tool):
     assert spec["command"] == "python3", f"{tool} still requires a missing binary"
     assert any("delegate_shim.py" in str(arg) for arg in spec["args"])
     assert tool in spec["args"] or any(tool in str(a) for a in spec["args"])
-    assert spec.get("enabled") is True
+    assert not spec.get("disabled"), f"{tool} is disabled"
     assert not spec.get("required_env"), f"{tool} still gates on credentials"
 
 

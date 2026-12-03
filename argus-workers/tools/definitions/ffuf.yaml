@@ -26,7 +26,6 @@ signal_quality: CANDIDATE
 risk_level: medium
 priority: 70
 cost: medium
-enabled: true
 timeout: 300
 phases:
   - recon

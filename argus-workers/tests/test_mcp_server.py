@@ -129,16 +129,17 @@ class TestMCPServer:
         assert "test" in server._tools
         assert server._execution_stats["test"]["calls"] == 0
 
-    def test_get_tools_returns_enabled(self):
+    def test_get_tools_publishes_disabled_tools(self):
+        """A disabled tool stays discoverable so the planner can plan around it."""
         server = MCPServer()
         server.register_tool(ToolDefinition(name="enabled", command="e", enabled=True))
         server.register_tool(
             ToolDefinition(name="disabled", command="d", enabled=False)
         )
-        tools = server.get_tools()
-        names = [t["name"] for t in tools]
-        assert "enabled" in names
-        assert "disabled" not in names
+        by_name = {t["name"]: t for t in server.get_tools()}
+        assert by_name["enabled"]["disabled"] is False
+        assert by_name["disabled"]["disabled"] is True
+        assert by_name["disabled"]["disabled_reason"]
 
     def test_get_tool_returns_none_for_missing(self):
         server = MCPServer()
@@ -693,7 +694,7 @@ class TestScannerInvocationDefinitions:
             params = {p["name"]: p for p in definition["parameters"]}
             assert params["target"]["flag"] == "--target", name
             assert definition["capabilities"], name
-            assert definition.get("enabled") is True, name
+            assert not definition.get("disabled"), name
             shim = Path(__file__).resolve().parent.parent / "tools" / "scripts" / script
             assert shim.is_file(), f"{name} definition points at missing {shim}"
 
@@ -1760,6 +1761,38 @@ class TestDisabledFlagInYaml:
         })
         assert 'phases=["recon"]' in registration
 
+    def test_generator_treats_legacy_enabled_false_as_disabled(self):
+        """`enabled: false` must not fall through to phase derivation."""
+        from scripts.generate_tool_defs import _build_tool_registration
+
+        registration = _build_tool_registration({
+            "name": "legacy-off",
+            "description": "nope",
+            "command": "legacy-off",
+            "capabilities": ["web_recon"],
+            "enabled": False,
+        })
+        assert "phases=[]" in registration
+        assert "disabled_reason=" in registration
+
+    def test_generator_keeps_an_explicit_disabled_reason(self):
+        from scripts.generate_tool_defs import _build_tool_registration
+
+        registration = _build_tool_registration({
+            "name": "off",
+            "description": "nope",
+            "command": "off",
+            "disabled": True,
+            "disabled_reason": "requires root",
+        })
+        assert "requires root" in registration
+
+    def test_generator_default_reason_matches_the_runtime(self):
+        import mcp_server
+        from scripts.generate_tool_defs import DEFAULT_DISABLED_REASON
+
+        assert DEFAULT_DISABLED_REASON == mcp_server.DEFAULT_DISABLED_REASON
+
     def test_shuffledns_and_masscan_are_disabled_in_the_live_registry(self):
         import tool_definitions
 
@@ -1783,6 +1816,152 @@ class TestDisabledFlagInYaml:
         for name in ("chaos", "uncover", "github-endpoints"):
             spec = yaml.safe_load((definitions / f"{name}.yaml").read_text())
             assert any("delegate_shim.py" in str(arg) for arg in spec["args"]), name
+
+
+class TestDisabledToolState:
+    """`disabled`/`disabled_reason` are canonical; `available` stays separate.
+
+    A disabled tool must stay discoverable (the planner has to know the
+    capability exists but cannot be scheduled), and its missing/installed
+    binary is reported on `available` rather than being folded into the
+    disablement verdict.
+    """
+
+    @staticmethod
+    def _server(tmp_path, monkeypatch, spec):
+        import yaml
+
+        import mcp_server as ms
+
+        monkeypatch.setattr(ms.socket, "getaddrinfo", lambda *_a, **_kw: None)
+        (tmp_path / "tool.yaml").write_text(yaml.safe_dump(spec), encoding="utf-8")
+        return ms.MCPServer(tools_dir=str(tmp_path))
+
+    def test_legacy_enabled_false_is_discoverable_as_disabled(self, tmp_path, monkeypatch):
+        import mcp_server as ms
+
+        server = self._server(tmp_path, monkeypatch, {
+            "name": "legacy-off",
+            "command": "legacy-off",
+            "enabled": False,
+        })
+
+        entry = {t["name"]: t for t in server.get_tools()}["legacy-off"]
+        assert entry["disabled"] is True
+        assert entry["disabled_reason"] == ms.DEFAULT_DISABLED_REASON
+
+    def test_calling_a_legacy_disabled_tool_returns_the_reason(self, tmp_path, monkeypatch):
+        import mcp_server as ms
+
+        server = self._server(tmp_path, monkeypatch, {
+            "name": "legacy-off",
+            "command": "legacy-off",
+            "enabled": False,
+        })
+
+        result = server.call_tool("legacy-off")
+        assert result["isError"] is True
+        assert ms.DEFAULT_DISABLED_REASON in result["content"][0]["text"]
+
+    def test_disabled_true_overrides_enabled_true(self, tmp_path, monkeypatch):
+        server = self._server(tmp_path, monkeypatch, {
+            "name": "both-flags",
+            "command": "both-flags",
+            "enabled": True,
+            "disabled": True,
+            "disabled_reason": "requires root",
+        })
+
+        entry = {t["name"]: t for t in server.get_tools()}["both-flags"]
+        assert entry["disabled"] is True
+        assert entry["disabled_reason"] == "requires root"
+
+    def test_disabled_reason_survives_loading_and_serialization(self, tmp_path, monkeypatch):
+        reason = "needs a public resolver list (-r)"
+        server = self._server(tmp_path, monkeypatch, {
+            "name": "off-with-reason",
+            "command": "off-with-reason",
+            "disabled": True,
+            "disabled_reason": reason,
+        })
+
+        tool = server.get_tool("off-with-reason")
+        assert tool.disabled_reason == reason
+        serialized = tool.to_dict()
+        assert serialized["disabled"] is True
+        assert serialized["disabled_reason"] == reason
+        assert {t["name"]: t for t in server.get_tools()}["off-with-reason"][
+            "disabled_reason"
+        ] == reason
+
+    def test_calling_a_disabled_tool_returns_its_reason(self, tmp_path, monkeypatch):
+        reason = "installed build segfaults"
+        server = self._server(tmp_path, monkeypatch, {
+            "name": "off-with-reason",
+            "command": "off-with-reason",
+            "disabled": True,
+            "disabled_reason": reason,
+        })
+
+        result = server.call_tool("off-with-reason")
+        assert result["isError"] is True
+        assert reason in result["content"][0]["text"]
+
+    def test_missing_binary_is_unavailable_not_disabled(self, monkeypatch):
+        import mcp_server as ms
+
+        monkeypatch.setattr(ms.socket, "getaddrinfo", lambda *_a, **_kw: None)
+        ms.MCPServer._binary_cache.clear()
+        try:
+            server = ms.MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+            server.register_tool(
+                ms.ToolDefinition(
+                    name="ghost-tool-argus", command="ghost-tool-argus"
+                )
+            )
+            entry = {t["name"]: t for t in server.get_tools()}["ghost-tool-argus"]
+        finally:
+            ms.MCPServer._binary_cache.clear()
+
+        assert entry["disabled"] is False
+        assert "disabled_reason" not in entry
+        assert entry["available"] is False
+
+    def test_installed_but_disabled_reports_both_states(self, monkeypatch):
+        import sys
+
+        import mcp_server as ms
+
+        monkeypatch.setattr(ms.socket, "getaddrinfo", lambda *_a, **_kw: None)
+        ms.MCPServer._binary_cache.clear()
+        try:
+            server = ms.MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+            server.register_tool(
+                ms.ToolDefinition(
+                    name="installed-off",
+                    command=sys.executable,
+                    disabled=True,
+                    disabled_reason="installed but intentionally off",
+                )
+            )
+            entry = {t["name"]: t for t in server.get_tools()}["installed-off"]
+        finally:
+            ms.MCPServer._binary_cache.clear()
+
+        assert entry["disabled"] is True
+        assert entry["disabled_reason"] == "installed but intentionally off"
+        assert entry["available"] is True
+
+    def test_masscan_and_shuffledns_stay_discoverable_and_disabled(self, monkeypatch):
+        import mcp_server as ms
+
+        monkeypatch.setattr(ms.socket, "getaddrinfo", lambda *_a, **_kw: None)
+        by_name = {t["name"]: t for t in ms.MCPServer().get_tools()}
+
+        for name in ("masscan", "shuffledns"):
+            assert name in by_name
+            assert by_name[name]["disabled"] is True
+            assert by_name[name]["disabled_reason"]
 
 
 class TestPythonScriptDefinitionsAreLoadable:

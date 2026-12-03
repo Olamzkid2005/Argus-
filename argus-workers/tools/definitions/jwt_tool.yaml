@@ -19,7 +19,6 @@ signal_quality: PROBABLE
 risk_level: low
 priority: 70
 cost: low
-enabled: true
 timeout: 120
 requires:
   recon_signals:

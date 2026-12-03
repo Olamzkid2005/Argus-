@@ -314,6 +314,12 @@ class ToolSchema:
         # Ignore any extra keys from dict unpacking to avoid TypeError
 
 
+#: Explanation attached to a tool disabled without one of its own (legacy
+#: ``enabled: false`` declarations, for example). A disabled tool always has a
+#: reason so the planner can print something actionable instead of a bare flag.
+DEFAULT_DISABLED_REASON = "disabled by configuration"
+
+
 class ToolDefinition:
     """
     A tool definition loaded from YAML or registered programmatically.
@@ -343,6 +349,7 @@ class ToolDefinition:
         args: list[str] = None,
         parameters: list[dict] = None,
         enabled: bool = True,
+        disabled: bool = False,
         timeout: int = 300,
         env: dict[str, str] = None,
         binary: str | None = None,
@@ -365,7 +372,6 @@ class ToolDefinition:
         self.parameters = [
             ToolSchema(**p) if isinstance(p, dict) else p for p in (parameters or [])
         ]
-        self.enabled = enabled
         self.timeout = timeout
         self.env = env or {}
         self.binary = binary
@@ -388,16 +394,31 @@ class ToolDefinition:
         #: True when this entry names an in-process pipeline step rather than an
         #: executable (see tool_definitions.is_pipeline_step).
         self.pipeline_step = pipeline_step
-        #: Set when the worker cannot currently run this tool, with the reason.
+        #: `disabled`/`disabled_reason` are the canonical configuration-level
+        #: disablement pair. An explicit `disabled: true` always wins over
+        #: `enabled: true`, and a legacy `enabled: false` is normalised into the
+        #: same state so the two flags can never disagree.
+        reason = (disabled_reason or "").strip() or None
+        if disabled or not enabled:
+            reason = reason or DEFAULT_DISABLED_REASON
         #: Published over MCP so the TypeScript planner stops scheduling it:
         #: phase selection happens TS-side, so a worker-side `phases=[]` had no
         #: effect and dnsx/gospider were dispatched and failed on usage errors.
-        self.disabled_reason = disabled_reason
+        self.disabled_reason = reason
 
     @property
     def disabled(self) -> bool:
         """True when the worker cannot run this tool at all right now."""
         return bool(self.disabled_reason)
+
+    @property
+    def enabled(self) -> bool:
+        """Legacy read-only mirror of :attr:`disabled`.
+
+        `enabled` is deliberately not stored: keeping it as an independent flag
+        is what let a YAML `enabled: true` outvote `disabled: true`.
+        """
+        return not self.disabled
 
     def to_dict(self) -> dict:
         """Serialize to MCP tool schema format (includes planner metadata)."""
@@ -914,6 +935,8 @@ class MCPServer:
                     args=data.get("args", []),
                     parameters=data.get("parameters", []),
                     enabled=data.get("enabled", True),
+                    disabled=data.get("disabled", False),
+                    disabled_reason=data.get("disabled_reason"),
                     timeout=data.get("timeout", 300),
                     capabilities=data.get("capabilities", []),
                     signal_quality=data.get("signal_quality"),
@@ -1071,14 +1094,16 @@ class MCPServer:
         """
         tools: list[dict] = []
         for tool in self._tools.values():
-            if not tool.enabled:
-                continue
+            # Disabled tools stay discoverable: the planner has to know the
+            # capability exists so it can plan around it instead of treating a
+            # deliberate disablement as an unknown tool. `disabled`/
+            # `disabled_reason` carry that verdict.
             entry = tool.to_dict()
-            # A tool the declarative registry has disabled is not available to
-            # dispatch even when it has no binary to look for (in-process steps
-            # and declared-but-unimplemented tools): the planner must never
-            # schedule it, and `available` is the flag it reads.
-            entry["available"] = self._tool_is_available(tool) and not tool.disabled_reason
+            # `available` describes the installed executable only. It must stay
+            # independent of disablement: an installed-but-disabled masscan is
+            # available yet disabled, while a missing nuclei is unavailable
+            # without being deliberately disabled.
+            entry["available"] = self._tool_is_available(tool)
             tools.append(entry)
         return tools
 
@@ -1204,10 +1229,6 @@ class MCPServer:
         if not tool:
             return MCPToolResult(
                 success=False, error=f"Unknown tool: {name}", tool=name
-            ).to_dict()
-        if not tool.enabled:
-            return MCPToolResult(
-                success=False, error=f"Tool disabled: {name}", tool=name
             ).to_dict()
         # The entry exists so the planner can see it and know not to schedule it
         # (see _apply_declarative_registry). Calling it anyway gets the reason

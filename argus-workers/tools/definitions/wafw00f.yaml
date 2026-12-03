@@ -30,5 +30,4 @@ signal_quality: CANDIDATE
 risk_level: low
 priority: 55
 cost: low
-enabled: true
 timeout: 120

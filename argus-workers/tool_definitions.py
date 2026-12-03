@@ -1545,6 +1545,10 @@ def build_mcp_tool_definitions() -> list:
                 args=list(tool.default_args),
                 parameters=schema_params,  # type: ignore[arg-type]
                 timeout=tool.timeout,
+                # Disablement is configuration truth, not invocation metadata:
+                # dropping it here re-published a disabled tool as runnable on
+                # any path that registers from this registry directly.
+                disabled_reason=tool.disabled_reason,
                 signal_quality=tool.signal_quality.value if hasattr(tool.signal_quality, 'value') else tool.signal_quality,
                 priority=tool.priority,
                 cost=tool.cost,

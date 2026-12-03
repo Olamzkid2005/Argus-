@@ -26,7 +26,6 @@ signal_quality: CONFIRMED
 risk_level: low
 priority: 90
 cost: low
-enabled: true
 timeout: 300
 phases:
   - deep_scan

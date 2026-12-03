@@ -17,6 +17,11 @@ import os
 import sys
 from pathlib import Path
 
+#: Must match ``mcp_server.DEFAULT_DISABLED_REASON``; asserted by the tests so
+#: a legacy ``enabled: false`` and a worker-registered disablement explain
+#: themselves the same way.
+DEFAULT_DISABLED_REASON = "disabled by configuration"
+
 # ---------------------------------------------------------------------------
 # Capability → phase mapping
 # ---------------------------------------------------------------------------
@@ -141,8 +146,11 @@ def _build_tool_registration(data: dict) -> str:
     # capabilities. `disabled: true` is the only way to express "no phase":
     # an empty `phases:` key is falsy and would be re-derived from
     # capabilities, which is how a deliberately-disabled tool got scheduled.
+    # Legacy `enabled: false` means the same thing, so it must not fall through
+    # to phase derivation.
+    is_disabled = bool(data.get("disabled")) or data.get("enabled", True) is False
     phases: list[str] = data.get("phases", [])
-    if not data.get("disabled"):
+    if not is_disabled:
         if not phases:
             for cap in capabilities:
                 mapped = CAPABILITY_TO_PHASES.get(cap)
@@ -188,6 +196,8 @@ def _build_tool_registration(data: dict) -> str:
     # dispatch; dropping it here made every disabled tool report the generic
     # "no execution phase" sentence instead of its real reason.
     disabled_reason = data.get("disabled_reason")
+    if is_disabled and not disabled_reason:
+        disabled_reason = DEFAULT_DISABLED_REASON
     if disabled_reason:
         lines.append(_indent(f"disabled_reason={str(disabled_reason)!r},"))
     lines.append(_indent("))", level=0))

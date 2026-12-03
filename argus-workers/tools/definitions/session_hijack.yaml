@@ -21,5 +21,4 @@ signal_quality: PROBABLE
 risk_level: low
 priority: 65
 cost: low
-enabled: true
 timeout: 120

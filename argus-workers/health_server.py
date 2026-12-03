@@ -37,6 +37,30 @@ _DEFAULT_PORT_STR = os.environ.get("ARGUS_METRICS_PORT", "9090")
 _start_time: float = 0.0
 
 
+def _tool_state_counts(tools: list[dict[str, Any]]) -> dict[str, int]:
+    """Summarise registered/disabled/available tool state for the endpoints.
+
+    ``get_tools()`` now publishes deliberately disabled tools as well (the
+    planner must know the capability exists), so its length is the registered
+    total rather than the enabled total. ``disabled`` is configuration-level
+    disablement; ``unavailable`` is a tool that is meant to run but whose
+    executable is missing. ``available`` is what remains — the tools that can
+    actually be dispatched.
+    """
+    disabled = sum(1 for tool in tools if tool.get("disabled"))
+    unavailable = sum(
+        1
+        for tool in tools
+        if not tool.get("disabled") and tool.get("available") is False
+    )
+    return {
+        "total": len(tools),
+        "disabled": disabled,
+        "available": len(tools) - disabled - unavailable,
+        "unavailable": unavailable,
+    }
+
+
 class _MetricsHandler(BaseHTTPRequestHandler):
     """HTTP request handler for /health and /metrics endpoints.
 
@@ -158,17 +182,17 @@ class _MetricsHandler(BaseHTTPRequestHandler):
         server = get_mcp_server()
         uptime = _time.time() - _start_time if _start_time > 0 else 0.0
 
-        # Count enabled vs disabled tools via public API
-        tools_list = server.get_tools()
-        tools_total = len(server._tools)  # all registered (incl. disabled)
-        tools_enabled = len(tools_list)   # only enabled via public API
+        # Count registered, disabled and actually available tools via the
+        # public API. Disabled tools are published, so len(get_tools()) is the
+        # registered total, not the dispatchable one.
+        tools = _tool_state_counts(server.get_tools())
 
         llm_available = self._check_llm_available()
         celery = self._check_celery_worker()
 
         # Determine overall status
         status = "ok"
-        if tools_enabled == 0:
+        if tools["available"] == 0:
             status = "degraded"
         if not llm_available:
             status = "degraded"
@@ -180,11 +204,7 @@ class _MetricsHandler(BaseHTTPRequestHandler):
             "uptime_seconds": round(uptime, 1),
             "llm_available": llm_available,
             "celery_worker": celery,
-            "tools": {
-                "total": tools_total,
-                "available": tools_enabled,
-                "disabled": tools_total - tools_enabled,
-            },
+            "tools": tools,
             "sessions": {
                 "active": len(server.session_store._sessions),
             },
@@ -210,9 +230,7 @@ class _MetricsHandler(BaseHTTPRequestHandler):
         uptime = _time.time() - _start_time if _start_time > 0 else 0.0
 
         # Tool statistics via public API
-        tools_list = server.get_tools()
-        tools_total = len(server._tools)
-        tools_enabled = len(tools_list)
+        tools = _tool_state_counts(server.get_tools())
         stats = server.get_stats()
 
         # Aggregate totals
@@ -236,7 +254,7 @@ class _MetricsHandler(BaseHTTPRequestHandler):
 
         # Determine overall status
         status = "ok"
-        if tools_enabled == 0:
+        if tools["available"] == 0:
             status = "degraded"
         if not llm_available:
             status = "degraded"
@@ -290,11 +308,7 @@ class _MetricsHandler(BaseHTTPRequestHandler):
             "status": status,
             "uptime_seconds": round(uptime, 1),
             "llm_available": llm_available,
-            "tools": {
-                "total": tools_total,
-                "available": tools_enabled,
-                "disabled": tools_total - tools_enabled,
-            },
+            "tools": tools,
             "tool_stats": tool_stats,
             "totals": {
                 "calls": total_calls,
@@ -364,13 +378,11 @@ def log_startup_health() -> dict[str, Any]:
     celery = _MetricsHandler._check_celery_worker()
 
     # ── Tool registration check ──
-    tools_list = server.get_tools()
-    tools_total = len(server._tools)
-    tools_enabled = len(tools_list)
+    tools = _tool_state_counts(server.get_tools())
 
     # ── Determine overall status ──
     status = "ok"
-    if tools_enabled == 0:
+    if tools["available"] == 0:
         status = "degraded"
     if not llm_available:
         status = "degraded"
@@ -397,9 +409,7 @@ def log_startup_health() -> dict[str, Any]:
         "llm_available": llm_available,
         "celery_worker": celery,
         "tools": {
-            "total": tools_total,
-            "available": tools_enabled,
-            "disabled": tools_total - tools_enabled,
+            **tools,
             "critical_missing": [
                 name for name in server.CRITICAL_TOOLS
                 if name not in server._tools
@@ -414,13 +424,13 @@ def log_startup_health() -> dict[str, Any]:
         status,
         llm_available,
         celery["alive"],
-        tools_enabled,
-        tools_total,
+        tools["available"],
+        tools["total"],
         preflight_result["summary"] if preflight else "N/A",
     )
-    if tools_enabled < tools_total:
+    if tools["disabled"]:
         disabled = [
-            name for name, t in server._tools.items() if not t.enabled
+            name for name, t in server._tools.items() if t.disabled
         ]
         if disabled:
             logger.info("Disabled tools: %s", ", ".join(sorted(disabled)))

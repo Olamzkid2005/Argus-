@@ -25,7 +25,6 @@ priority: 55
 cost: medium
 # gospider v1.1.6 (provisioned by scripts/livefire/install-scanner-tools.sh)
 # was tested with -v and does not segfault, so the phase is enabled.
-enabled: true
 timeout: 300
 phases:
   - recon

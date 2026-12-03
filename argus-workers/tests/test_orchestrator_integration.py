@@ -155,13 +155,15 @@ class TestMCPServer:
         ]
 
     def test_mcp_disabled_tool(self):
-        """Test that disabled tools are excluded from listings and return errors."""
+        """Disabled tools stay discoverable but cannot be called."""
         from mcp_server import MCPServer, ToolDefinition
 
         server = MCPServer(tools_dir="/tmp/argus_test_tools")
         tool = ToolDefinition("disabled-tool", "echo", enabled=False)
         server.register_tool(tool)
-        assert server.get_tools() == []
+        by_name = {t["name"]: t for t in server.get_tools()}
+        assert by_name["disabled-tool"]["disabled"] is True
+        assert by_name["disabled-tool"]["disabled_reason"]
         result = server.call_tool("disabled-tool")
         assert result.get("isError", False)
 

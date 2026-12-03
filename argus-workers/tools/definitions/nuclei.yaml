@@ -42,5 +42,4 @@ signal_quality: CONFIRMED
 risk_level: medium
 priority: 95
 cost: medium
-enabled: true
 timeout: 600

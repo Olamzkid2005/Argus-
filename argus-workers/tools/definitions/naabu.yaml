@@ -25,5 +25,4 @@ signal_quality: CANDIDATE
 risk_level: medium
 priority: 75
 cost: medium
-enabled: true
 timeout: 300

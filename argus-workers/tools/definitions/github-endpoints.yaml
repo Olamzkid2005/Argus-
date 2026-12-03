@@ -20,4 +20,3 @@ risk_level: "low"
 priority: 30
 cost: "low"
 timeout: 240
-enabled: true
