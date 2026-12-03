@@ -1,4 +1,5 @@
 import { describe, expect, test, mock, beforeEach, afterEach } from "bun:test"
+import { settleWithin } from "../helpers/deadline"
 
 // NOTE: This file does NOT use mock.module() to avoid cross-file leakage.
 // Command definitions are string-based and safe to test directly.
@@ -100,13 +101,10 @@ describe("assess handler", () => {
     // (no python3, no dependencies, no network) it must fail without taking the
     // process with it. A worker that hangs is not a crash either, so the race
     // window is shorter than the test timeout and every outcome is accepted.
-    const outcome = await Promise.race([
-      Promise.resolve()
-        .then(() => cmdDefs.assess.handler({ target: "https://example.com" }))
-        .then(() => "completed")
-        .catch(() => "caught"),
-      new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 5000)),
-    ]).catch(() => "caught")
+    const outcome = await settleWithin(
+      () => cmdDefs.assess.handler({ target: "https://example.com" }),
+      5000,
+    )
     expect(["completed", "caught", "timeout"]).toContain(outcome)
   }, 20000)
 })
@@ -124,13 +122,7 @@ describe("doctor handler", () => {
       // on a runner without it the handler can simply run out of time. Only a
       // crash is a failure — and a crash here would be an escaping rejection,
       // which the race reports as "caught".
-      const result = await Promise.race([
-        Promise.resolve()
-          .then(() => cmdDefs.doctor.handler({}))
-          .then(() => "completed")
-          .catch(() => "caught"),
-        new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 10000)),
-      ]).catch(() => "caught")
+      const result = await settleWithin(() => cmdDefs.doctor.handler({}), 10000)
       completed = result === "completed"
       expect(["completed", "caught", "timeout"]).toContain(result)
     } finally {
@@ -267,13 +259,15 @@ describe("tools handler", () => {
     const spy = mock(() => {}) as any
     const orig = process.stdout.write
     process.stdout.write = spy
-    const result = await Promise.race([
-      cmdDefs.tools.handler({})
-        .then(() => "completed")
-        .catch(() => "caught"),
-      new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 30000)),
-    ])
-    process.stdout.write = orig
+    let result: string
+    try {
+      // The deadline must stay below this test's timeout. At 30s against a 15s
+      // timeout Bun killed the test (and the worker it spawned) mid-cleanup on
+      // slow runners instead of letting the test report "timeout".
+      result = await settleWithin(() => cmdDefs.tools.handler({}), 10000)
+    } finally {
+      process.stdout.write = orig
+    }
     expect(["completed", "caught", "timeout"]).toContain(result)
-  }, 15000)
+  }, 20000)
 })
