@@ -482,9 +482,17 @@ jobs:
           path: argus-workers/graph-repository-results.xml
 
   collection-order-check:
-    name: Python Workers (collection-order randomized)
+    # Three independent random collection orders. They used to run sequentially
+    # in one runner (--iterations 3), which made this job ~3x longer than every
+    # other check and dominated CI wall time. One shard per order keeps the
+    # same coverage and runs the shuffles in parallel.
+    name: Python Workers (collection-order randomized ${{ matrix.seed }})
     needs: [argus-workers-lint]
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [101, 202, 303]
     defaults:
       run:
         working-directory: argus-workers
@@ -501,10 +509,11 @@ jobs:
       - name: Install test dependencies
         run: pip install -r requirements.txt -r requirements-dev.txt -q
 
-      - name: Run tests with randomized file collection order (3 iterations)
+      - name: Run tests with randomized file collection order (seed ${{ matrix.seed }})
         run: |
           python scripts/randomize_test_order.py \
-            --iterations 3 \
+            --iterations 1 \
+            --seed ${{ matrix.seed }} \
             -- -m "not requires_db and not requires_redis and not e2e and not docker" \
             --timeout=120 -q 2>&1 | tee /tmp/random-order.txt; exit_code=${PIPESTATUS[0]}
           tail -40 /tmp/random-order.txt
