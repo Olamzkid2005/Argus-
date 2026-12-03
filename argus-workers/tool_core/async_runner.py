@@ -176,11 +176,15 @@ class AsyncToolRunner:
                 f"Circuit breaker is OPEN for tool {tool!r}. Wait before retrying."
             )
 
-        # 4. Resolve tool path
-        tool_path = self.registry.resolve(tool) or runner._resolve_tool_path(tool)
+        # 4. Resolve tool path. Only the runner's resolver is consulted: it owns
+        # shims and the tool cache and delegates to the shared resolver, and it
+        # returns None for a native-only tool that exists solely as a pip
+        # console script. Asking the registry first used to put that shadow
+        # ahead of it, because the registry answered with its own shutil.which.
+        tool_path = runner._resolve_tool_path(tool)
         if not tool_path:
             raise RuntimeError(
-                f"Tool {tool!r} could not be resolved — no path found via registry or runner"
+                f"Tool {tool!r} could not be resolved — no native binary found"
             )
 
         # 5. Locked env + arg redaction
@@ -359,10 +363,13 @@ class AsyncToolRunner:
 
             raise CircuitOpenError(f"Circuit breaker is OPEN for tool {tool!r}.")
 
-        # 4. Resolve tool path
-        tool_path = self.registry.resolve(tool) or runner._resolve_tool_path(tool)
+        # 4. Resolve tool path. Canonical resolution only (see ``run``): a
+        # shadowed binary must not be selectable through this path either.
+        tool_path = runner._resolve_tool_path(tool)
         if not tool_path:
-            raise RuntimeError(f"Could not resolve path for tool '{tool}': not found in registry or PATH.")
+            raise RuntimeError(
+                f"Could not resolve path for tool '{tool}': no native binary found."
+            )
 
         # 5. Locked env + arg redaction
         env = runner._locked_env(tool)

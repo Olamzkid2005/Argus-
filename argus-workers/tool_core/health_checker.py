@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -46,7 +45,7 @@ class ToolHealthResult:
     """``healthy`` | ``degraded`` | ``unavailable``."""
 
     available: bool
-    """Binary exists on PATH (shutil.which)."""
+    """Binary resolves through the shared tool resolver."""
 
     responsive: bool
     """Binary responded to version probe."""
@@ -331,12 +330,18 @@ class ToolHealthChecker:
         return _SPECIAL_PROBES.get(tool_name, _DEFAULT_PROBE)
 
     def _resolve_binary(self, tool_name: str) -> str | None:
-        """Resolve full path to tool binary using augmented PATH."""
-        binary = self._get_binary_name(tool_name)
-        from tool_core.registry import ToolRegistry
+        """Resolve the tool binary through the shared resolver.
 
-        registry = ToolRegistry()
-        return registry.resolve(binary) or shutil.which(binary)
+        The canonical resolver deliberately returns ``None`` when a native-only
+        tool resolves solely to a pip console script. A ``shutil.which``
+        fallback here would override that answer and send the health probe at
+        ``venv/bin/httpx`` (the Python HTTPX CLI), so a tool execution refuses
+        is reported healthy. No fallback: unavailable stays unavailable.
+        """
+        binary = self._get_binary_name(tool_name)
+        from tools.tool_utils import resolve_tool_binary
+
+        return resolve_tool_binary(binary)
 
     def _probe(self, tool_name: str) -> ToolHealthResult:
         """Probe a single tool binary to check if it's responsive.

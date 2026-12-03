@@ -3,8 +3,8 @@ tool_core/registry.py — ToolRegistry
 
 Central registry for tool discovery and availability checking.
 
-- Scans augmented PATH at startup
-- Caches results with TTL
+- Resolves binaries through ``tools.tool_utils`` (the one resolver)
+- Caches results with TTL, invalidated when the search path changes
 - Reports availability for all consumers
 - Provides tool metadata from ``ToolDefinition`` fields
 
@@ -14,12 +14,7 @@ Singleton pattern: one instance per worker process.
 from __future__ import annotations
 
 import logging
-import os
-import shutil
-import sys
 import time
-from pathlib import Path
-from typing import ClassVar
 
 from tool_core.config.models import ToolMetadata
 
@@ -38,21 +33,16 @@ class ToolRegistry:
             # ...
     """
 
-    # Default extra directories to search for binaries
-    _EXTRA_DIRS: ClassVar[list[str]] = [
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-    ]
-
     def __init__(self) -> None:
         self._cache: dict[str, str | None] = {}
         self._last_scan: float = 0.0
         self._scan_interval: int = 300  # rescans PATH every 5 min
+        self._search_path: str | None = None
 
     # ── Public API ───────────────────────────────────────────────────
 
     def is_available(self, tool_name: str) -> bool:
-        """Check if *tool_name* binary is available on PATH or known locations."""
+        """Check if *tool_name* resolves through the shared tool resolver."""
         self._maybe_rescan()
         if tool_name not in self._cache:
             self._cache[tool_name] = self._resolve(tool_name)
@@ -76,6 +66,7 @@ class ToolRegistry:
     def scan_path(self) -> None:
         """Force a rescan of PATH and known locations for all registered tools."""
         self._cache.clear()
+        self._search_path = _search_path()
         self._last_scan = time.time()
         # Register tools from tool_definitions to populate cache
         try:
@@ -111,11 +102,26 @@ class ToolRegistry:
     # ── Internal helpers ─────────────────────────────────────────────
 
     def _maybe_rescan(self) -> None:
-        """Rescan PATH if the scan interval has elapsed."""
+        """Rescan if the search path changed or the scan interval elapsed.
+
+        Cached answers are only valid for the search path that produced them.
+        A resolution taken while ``PATH`` or ``ARGUS_EXTRA_PATH`` was different
+        must not outlive the change, so a new augmented PATH invalidates the
+        cache immediately instead of waiting for the interval (which used to
+        keep reporting a shadowed tool as available long after the operator
+        fixed PATH).
+        """
         now = time.time()
-        if now - self._last_scan > self._scan_interval:
-            self._last_scan = now
-            self._refresh_from_path()
+        current_path = _search_path()
+        path_changed = current_path != self._search_path
+        interval_elapsed = (now - self._last_scan) > self._scan_interval
+        if not path_changed and not interval_elapsed:
+            return
+        if path_changed:
+            self._cache.clear()
+        self._search_path = current_path
+        self._last_scan = now
+        self._refresh_from_path()
 
     def _refresh_from_path(self) -> None:
         """Refresh cache by resolving all known tool names."""
@@ -129,55 +135,26 @@ class ToolRegistry:
             pass
 
     def _resolve(self, tool_name: str) -> str | None:
-        """Resolve a single tool binary path using augmented PATH."""
-        augmented_path = self._get_augmented_path()
+        """Resolve a single tool binary through the shared resolver.
 
-        resolved = shutil.which(tool_name, path=augmented_path)
-        if resolved:
-            return resolved
+        A private ``shutil.which`` against a locally built PATH used to answer
+        this question here, so the registry could hand back ``venv/bin/httpx``
+        (the Python HTTPX CLI) for a native-only tool the runner then refused.
+        Delegating to ``tools.tool_utils.resolve_tool_binary`` means the
+        registry, the startup guard, preflight, health checks and execution all
+        share one search path and one shadowing rule.
+        """
+        from tools.tool_utils import resolve_tool_binary
 
-        # Final fallback: direct file check in extra directories
-        for d in self._EXTRA_DIRS:
-            candidate = os.path.join(d, tool_name)
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
+        return resolve_tool_binary(tool_name)
 
-        return None
 
-    @staticmethod
-    def _get_augmented_path() -> str:
-        """Build augmented PATH including venv/bin, ~/go/bin, Homebrew."""
-        venv_bin = str(Path(sys.executable).parent)
-        go_bin = os.path.expanduser("~/go/bin")
-        local_bin = os.path.expanduser("~/.local/bin")
+def _search_path() -> str:
+    """Return the shared augmented PATH.
 
-        project_venv = os.path.abspath(
-            os.path.join(
-                os.path.dirname(os.path.abspath(__file__)), "..", "venv", "bin"
-            )
-        )
+    Imported at call time (as ``tool_definitions`` is) so importing
+    ``tool_core`` does not require the worker package on ``sys.path``.
+    """
+    from tools.tool_utils import get_augmented_path
 
-        extra_dirs = [
-            go_bin,
-            local_bin,
-            venv_bin,
-            project_venv,
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-        ]
-
-        current_path = os.environ.get("PATH", "")
-        # Keep the extra dirs in the listed priority order. Prepending in a
-        # loop reverses it, which made ``venv/bin/httpx`` (the Python HTTPX
-        # CLI) shadow ProjectDiscovery's ``~/go/bin/httpx``.
-        ordered: list[str] = []
-        seen: set[str] = set()
-        for d in extra_dirs:
-            if os.path.isdir(d) and d not in seen:
-                ordered.append(d)
-                seen.add(d)
-        for part in current_path.split(os.pathsep):
-            if part and part not in seen:
-                ordered.append(part)
-                seen.add(part)
-        return os.pathsep.join(ordered)
+    return get_augmented_path()
