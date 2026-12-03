@@ -8,7 +8,9 @@ on loopback, not mocks of the engine. Loopback is allowed through an explicit
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import json
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -135,6 +137,175 @@ def sqli_finding(endpoint: str, **overrides) -> dict:
         "endpoint": endpoint,
         "parameter": "q",
         "payload": "' OR '1'='1",
+        "confidence": 0.4,
+        "source_tool": "nuclei",
+    }
+    finding.update(overrides)
+    return finding
+
+
+def vulnerable_lfi_handler():
+    """Returns /etc/passwd content only for a traversal payload, never benign."""
+
+    class Handler(_QuietHandler):
+        def do_GET(self):
+            value = _query_value(self.path, "file")
+            if ".." in value and "passwd" in value:
+                body = (
+                    b"<html>root:x:0:0:root:/root:/bin/bash\n"
+                    b"daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin</html>"
+                )
+                self.send_response(200)
+            else:
+                body = b"<html><p>welcome</p></html>"
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return Handler
+
+
+def safe_lfi_handler():
+    """Never returns file content, whatever the parameter."""
+
+    class Handler(_QuietHandler):
+        def do_GET(self):
+            body = b"<html><p>welcome</p></html>"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return Handler
+
+
+def ambiguous_lfi_handler():
+    """Always prints file-like markers, so the differential cannot confirm."""
+
+    class Handler(_QuietHandler):
+        def do_GET(self):
+            body = b"<html>root:x:0:0:root:/root:/bin/bash</html>"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return Handler
+
+
+def jwt_handler(mode: str = "vulnerable"):
+    """A protected endpoint with a known JWT policy.
+
+    ``vulnerable`` accepts alg:none tokens and rejects invalid signatures;
+    ``secure`` rejects both; ``permissive`` accepts any Authorization header.
+    """
+
+    class Handler(_QuietHandler):
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            token = auth.removeprefix("Bearer ").strip()
+            parts = token.split(".")
+            accepted = False
+            if mode == "permissive":
+                accepted = bool(token)
+            elif mode == "vulnerable" and len(parts) == 3 and parts[2] == "":
+                try:
+                    header = json.loads(
+                        base64.urlsafe_b64decode(parts[0] + "==")
+                    )
+                except Exception:
+                    header = {}
+                accepted = header.get("alg") == "none"
+            body = (
+                b'<html><body>{"admin": true, "secret": "flag"}</body></html>'
+                if accepted
+                else b"<html><body>401 Unauthorized</body></html>"
+            )
+            self.send_response(200 if accepted else 401)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return Handler
+
+
+def csrf_handler(mode: str = "vulnerable", token_field: str = "csrf"):
+    """A state-changing endpoint with a known CSRF token policy.
+
+    ``vulnerable`` accepts a tokenless request and rejects an invalid token;
+    ``secure`` rejects both; ``permissive`` accepts anything.
+    """
+
+    class Handler(_QuietHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            values = parse_qs(raw, keep_blank_values=True)
+            supplied = (values.get(token_field) or [""])[0]
+            if mode == "permissive":
+                accepted = True
+            elif mode == "secure":
+                accepted = supplied == "valid-token"
+            else:  # vulnerable: no token required, but invalid tokens rejected
+                accepted = supplied in ("", "valid-token")
+            body = (
+                b"<html>profile updated</html>"
+                if accepted
+                else b"<html>403 invalid csrf token</html>"
+            )
+            self.send_response(200 if accepted else 403)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return Handler
+
+
+def lfi_finding(endpoint: str, **overrides) -> dict:
+    finding = {
+        "id": "f-p6-lfi",
+        "type": "LFI",
+        "severity": "HIGH",
+        "endpoint": endpoint,
+        "parameter": "file",
+        "evidence": {"payload": "../../../../etc/passwd"},
+        "confidence": 0.4,
+        "source_tool": "nuclei",
+    }
+    finding.update(overrides)
+    return finding
+
+
+def jwt_finding(endpoint: str, **overrides) -> dict:
+    finding = {
+        "id": "f-p6-jwt",
+        "type": "JWT",
+        "severity": "HIGH",
+        "endpoint": endpoint,
+        "evidence": {
+            "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            "eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJl"
+        },
+        "confidence": 0.4,
+        "source_tool": "nuclei",
+    }
+    finding.update(overrides)
+    return finding
+
+
+def csrf_finding(endpoint: str, **overrides) -> dict:
+    finding = {
+        "id": "f-p6-csrf",
+        "type": "CSRF",
+        "severity": "HIGH",
+        "endpoint": endpoint,
+        "method": "POST",
+        "csrf_parameter": "csrf",
+        "evidence": {
+            "form": {"display_name": "argus"},
+            "success_marker": "profile updated",
+        },
         "confidence": 0.4,
         "source_tool": "nuclei",
     }

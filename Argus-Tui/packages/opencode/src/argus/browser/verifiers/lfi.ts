@@ -1,6 +1,6 @@
 import type { BrowserEngine } from "../engine"
 import type { VerificationScenario, VerifierResult, EvidencePackage } from "../types"
-import { Confidence } from "../../shared/types"
+import { Confidence, ProofStatus } from "../../shared/types"
 import type { EvidenceCollector } from "../../evidence/collector"
 import { randomUUID, createHash } from "crypto"
 import { tmpdir } from "os"
@@ -30,6 +30,10 @@ export class LFIVerifier implements VerificationScenario {
   private harDir: string | null = null
   private probeEndpoint = ""
   private probeResults: { payload: string; status: number; bodyPreview: string; markers: string[] }[] = []
+  private controlRequest = ""
+  private controlMarkers: string[] = []
+  private controlCompleted = false
+  private controlLeaked = false
 
   // Path traversal payloads targeting /etc/passwd
   private static readonly LFI_PAYLOADS = [
@@ -126,7 +130,6 @@ export class LFIVerifier implements VerificationScenario {
 
         if (matchedMarkers.length > 0) {
           this.fileContentDetected = true
-          this.lfiConfirmed = true
           if (pageStatus === 200) {
             // Confirmed LFI: file content returned with success status
             this.fileContentWith200Detected = true
@@ -149,20 +152,69 @@ export class LFIVerifier implements VerificationScenario {
       }
     }
 
+    // Negative control: the same parameter with a benign filename. A marker
+    // that appears here too is page decoration, not a file read. Without a
+    // completed control the check is inconclusive, never a clean negative.
+    if (this.probeEndpoint) {
+      const controlUrl = `${this.probeEndpoint}index.html`
+      try {
+        const page = await context.newPage()
+        const response = await page.goto(controlUrl, { waitUntil: "networkidle", timeout: 30000 }).catch(() => null)
+        const pageStatus = response?.status() ?? 0
+        await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {})
+        const bodyText = await page.textContent("body").catch(() => "")
+        const bodyLower = (bodyText ?? "").toLowerCase()
+        this.controlRequest = controlUrl
+        this.controlCompleted = pageStatus > 0
+        this.controlMarkers = LFIVerifier.LFI_SUCCESS_MARKERS.filter(m => bodyLower.includes(m.toLowerCase()))
+        this.controlLeaked = this.controlMarkers.length > 0
+        this.capturedRequests.push(`GET ${controlUrl}`)
+        this.capturedResponses.push(`LFI control: HTTP ${pageStatus}, ${this.controlMarkers.length} marker(s)`)
+        await page.close()
+      } catch {
+        this.logs.push(`LFI control failed: ${controlUrl}`)
+      }
+    }
+
+    this.lfiConfirmed = this.fileContentWith200Detected && this.controlCompleted && !this.controlLeaked
+    if (this.fileContentWith200Detected && this.controlLeaked) {
+      this.logs.push("LFI inconclusive: the benign control also returned file markers")
+    }
     this.logs.push(`LFI ${this.lfiConfirmed ? "CONFIRMED" : "not detected"}`)
   }
 
   async verify(): Promise<VerifierResult> {
     const passed = this.lfiConfirmed
+    const proofStatus = passed
+      ? ProofStatus.REPRODUCED
+      : !this.controlCompleted || this.controlLeaked
+        ? ProofStatus.INCONCLUSIVE
+        : ProofStatus.NOT_REPRODUCED
+    const controls = this.controlCompleted
+      ? [{
+          kind: "harmless-control-value",
+          description: "the same parameter with a benign filename",
+          reference: this.controlRequest,
+          outcome: this.controlLeaked
+            ? "the benign control also returned file markers"
+            : "no file markers in the benign control",
+        }]
+      : []
 
     const summary = passed
       ? this.fileContentDetected
         ? `LFI confirmed: ${this.getSuccessfulProbes()} payload(s) returned file contents (e.g., /etc/passwd markers found)`
         : `LFI confirmed: ${this.getSuccessfulProbes()} payload(s) triggered path traversal`
-      : `LFI not detected: No path traversal payload returned file contents`
+      : proofStatus === ProofStatus.INCONCLUSIVE
+        ? this.controlLeaked
+          ? "LFI inconclusive: the benign control also returned file markers, so the differential is not causal"
+          : "LFI inconclusive: no control request completed, so absence was not established"
+        : `LFI not detected: No path traversal payload returned file contents`
 
     return {
       passed,
+      proofStatus,
+      controls,
       // HIGH confidence: markers found with HTTP 200 (actual file read)
       // MEDIUM confidence: markers found but all non-200 status (possible error page reflection)
       confidence: passed && this.fileContentWith200Detected ? Confidence.HIGH

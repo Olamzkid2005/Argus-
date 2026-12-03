@@ -125,19 +125,22 @@ semantics and unsupported conditions.
 |---|---|---|---|
 | `sql_injection` | Python | `finding_verifier.sqli_differential` | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
 | `open_redirect` | Python | `finding_verifier.open_redirect_chain` | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
+| `lfi` | Python | `finding_verifier.lfi_differential` | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
+| `jwt` | Python | `finding_verifier.jwt_none_algorithm` | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
+| `csrf` | Python | `finding_verifier.csrf_token_boundary` | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
 | `xss_reflected` | TypeScript | `xss.StoredXSSVerifier` | IMPLEMENTED · TESTED |
 | `xss_stored` | TypeScript | `xss.StoredXSSVerifier` | IMPLEMENTED · TESTED |
 | `bola` | TypeScript | `bola.BOLAVerifier` | IMPLEMENTED · TESTED |
 | `privilege_escalation` | TypeScript | `priv-esc.PrivilegeEscalationVerifier` | IMPLEMENTED · TESTED |
 | `jwt` | TypeScript | `jwt.JWTVerifier` | IMPLEMENTED · TESTED |
-| `ssrf` | TypeScript | `ssrf.SSRFVerifier` | IMPLEMENTED · NOT YET VERIFIED (no dedicated behaviour test) |
-| `lfi` | TypeScript | `lfi.LFIVerifier` | IMPLEMENTED · NOT YET VERIFIED (no dedicated behaviour test) |
-| `secrets` | TypeScript | `secrets.SecretsExposureVerifier` | IMPLEMENTED · NOT YET VERIFIED (no dedicated behaviour test) |
+| `lfi` | TypeScript | `lfi.LFIVerifier` | IMPLEMENTED · TESTED |
+| `ssrf` | TypeScript | `ssrf.SSRFVerifier` | IMPLEMENTED · TESTED |
+| `secrets` | TypeScript | `secrets.SecretsExposureVerifier` | IMPLEMENTED · TESTED |
 
-`csrf` was removed from the catalogue this pass: the catalogue named
-`csrf.CSRFVerifier`, but no such verifier exists in the TypeScript tree. Claiming
-it would violate P6's "no support without a real verifier". Unknown/unsupported
-categories now resolve to `None` → `UNSUPPORTED`, never a simulated pass.
+The old catalogue named a `csrf.CSRFVerifier` that did not exist. It is now a
+real Python HTTP oracle (`finding_verifier.csrf_token_boundary`) with its own
+contract version; the invalid name is gone. Unknown/unsupported categories still
+resolve to `None` → `UNSUPPORTED`, never a simulated pass.
 
 ---
 
@@ -287,6 +290,9 @@ self-report.
 | P6-16 | SubmissionGate holds every non-reproduced status | `TestP616SubmissionGate` |
 | P6-17 | findings stay linked to the right engagement/asset (real PostgreSQL) | `tests/test_verification_persistence_p6_pg.py` |
 | P6-18 | Python/TypeScript contracts and proof vocabulary stay compatible | `tests/test_verification_contract_parity.py` |
+| P6-19 | LFI reproduces only against a clean benign control | `tests/test_verification_contracts_p6.py::TestP619LFI` |
+| P6-20 | JWT `alg:none` is accepted while an invalid-signature control is denied | `TestP620JWT` |
+| P6-21 | CSRF reproduces only when tokenless succeeds and invalid-token is rejected | `TestP621CSRF` |
 
 Supporting suites pin the rest of the surface: `test_tool_finding_verifier.py`
 (wrappers, SSRF guard, dispatch), `test_reproduction_engine.py` (supported vs
@@ -317,14 +323,15 @@ cd packages/opencode && bun typecheck && cd ../.. && bun lint
 
 | Gate | Result |
 |---|---|
-| P6 contract + parity + provenance suites | 34 + 6 + 9 passed |
-| Full focused verification set | 180 passed |
+| P6 contract + parity + provenance suites | 46 + 6 + 9 passed |
+| Full focused verification set | 194 passed |
 | Python full suite (non-DB) | see §12 |
 | Real-PostgreSQL P6 persistence/promotion | 10 passed |
 | Ruff | clean |
 | C-18 graph import boundary | clean |
 | `git diff --check` | clean |
-| TypeScript browser units | 190 passed / 0 failed |
+| TypeScript browser units | 202 passed / 0 failed |
+| TypeScript `test/argus/` full run | 1917 tests, 5 pre-existing baseline failures (2 launcher timeouts, engagement-store legacy schema, 2 tool-scope order-sensitive) |
 | `bun typecheck` | clean |
 | `bun lint` | 0 errors (pre-existing warnings only) |
 
@@ -341,12 +348,18 @@ existing stage4/benchmark/api/LLM failures are pre-existing in this checkout
    no engagement was run against a live authorized external target in this pass.
    `sql_injection` and `open_redirect` are INTEGRATION-VERIFIED, not
    RUNTIME-VERIFIED.
-2. **Only two categories are implemented in Python** (SQL injection and open
-   redirect). XSS, CSRF, SSRF, LFI, JWT, secrets and privilege escalation on the
-   Python path stay `UNSUPPORTED`; the browser path owns what it implements.
-3. **`csrf` is unsupported** until a real `CSRFVerifier` exists and has tests.
-4. **The browser verifiers for SSRF, LFI and secrets have no dedicated behaviour
-   test** in this checkout. They are implemented but classified NOT YET VERIFIED.
+2. **Five categories are implemented in Python** (SQL injection, open redirect,
+   LFI, JWT tampering and CSRF). XSS, SSRF, secrets and privilege escalation stay
+   `UNSUPPORTED` on the Python path because proving them needs a browser
+   execution context or an out-of-band callback; the browser verifiers own those.
+3. **The browser verifiers for SSRF, LFI and secrets now have dedicated behaviour
+   tests** covering positive, clean-control, leaking-control and failed-control
+   outcomes. SSRF confirmation is marker-based (generic HTML is excluded) and the
+   secrets oracle ignores medium-confidence patterns and a value the target root
+   also returns.
+4. **CSRF is confirmed by token enforcement only.** A tokenless request that is
+   accepted while an invalid-token control is rejected is a reproduction; if the
+   endpoint accepts both, the result is `INCONCLUSIVE`, not a bypass.
 5. **Pre-existing failures not caused by P6** (identical at baseline `d2a56385`
    or on the untouched P4 tree):
    - `tests/test_stage4_real_boundary.py` (3) — the eslint fixture does not
@@ -357,7 +370,11 @@ existing stage4/benchmark/api/LLM failures are pre-existing in this checkout
      (1);
    - order-sensitive LLM configuration tests (`test_llm_client.py`,
      `test_llm_run_config.py`, 4) pass in isolation and failed only in the full
-     run of this checkout.
+     run of this checkout;
+   - TypeScript `test/argus/` has the same five baseline failures recorded in
+     the P4 conformance record (two launcher timeouts, engagement-store legacy
+     schema, two tool-scope order-sensitive tests). The new browser verifier
+     suites are not among them.
 6. **GitHub Actions `unit (linux)` is red at baseline** on `d2a56385` for two
    order-sensitive tests in `test/argus/unit/tool/argus-tools.test.ts`:
    `runRegistryInvocation > missing required env fails fast without spawning` and
@@ -385,6 +402,7 @@ existing stage4/benchmark/api/LLM failures are pre-existing in this checkout
 | Submission gate holds every non-reproduced status | IMPLEMENTED · TESTED |
 | Engagement/asset linkage isolation | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
 | TypeScript browser contracts and proof vocabulary | IMPLEMENTED · TESTED |
-| TypeScript SSRF/LFI/secrets browser verifiers | IMPLEMENTED · **NOT YET VERIFIED** (no dedicated behaviour test) |
-| CSRF verifier | **NOT YET VERIFIED** (no verifier exists; category unsupported) |
+| Python LFI, JWT tampering and CSRF oracles | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
+| TypeScript SSRF/LFI/secrets browser verifiers | IMPLEMENTED · TESTED |
+| CSRF verifier | IMPLEMENTED · TESTED · INTEGRATION-VERIFIED |
 | Live external-target reproduction | **NOT YET VERIFIED** |
