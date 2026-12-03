@@ -187,11 +187,14 @@ class ToolDefinition:
     #: github-endpoints, which still queries the unauthenticated public API).
     optional_env: tuple[str, ...] = ()
 
-    #: External binaries a launcher needs on PATH beyond the interpreter that
-    #: runs its script — the engine a shim delegates to (``semgrep`` for the
-    #: SAST delegates, ``trivy`` for pip-audit, ``openssl`` for testssl).
-    #: Availability reports a missing dependency separately from a missing
-    #: interpreter or launcher script, and never by executing the script.
+    #: External binaries a launcher strictly needs on PATH beyond the
+    #: interpreter that runs its script — the engine a shim delegates to
+    #: (``semgrep`` for the SAST delegates, ``trivy`` for pip-audit).
+    #: A tool that can still produce findings without a helper (testssl uses
+    #: Python's ``ssl`` for protocols and only enriches with ``openssl``) must
+    #: not declare that helper here. Availability reports a missing dependency
+    #: separately from a missing interpreter or launcher script, and never by
+    #: executing the script.
     dependencies: tuple[str, ...] = ()
 
     #: Why this tool is not dispatchable, when ``phases`` is empty.

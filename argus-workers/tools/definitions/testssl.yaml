@@ -5,8 +5,6 @@ args:
   - "argus-workers/tools/scripts/delegate_shim.py"
   - "--tool"
   - "testssl"
-dependencies:
-  - openssl
 parameters:
   - name: target
     type: string

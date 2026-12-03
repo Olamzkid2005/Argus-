@@ -265,11 +265,13 @@ Not all tools need YAML → inline override. The override pattern is used for:
 3. **Fixing auto-generated errors** — `playwright-xss`, `playwright-bola`, `playwright-privesc` had incorrect `target_scheme` list-literal strings
 4. **Adding risk/cost metadata** — post-exploitation tools have `risk_level="high"`
 
-### `_AGENT_INTERNAL_TOOLS`
+### Tool classification: agent-internal vs pipeline steps
 
-Tools that are implemented as Python functions (not external binaries) are listed in `_AGENT_INTERNAL_TOOLS`. These always return `True` from `is_tool_available()` because they have no external binary dependency.
+One table, `_TOOL_CLASSIFICATION`, drives `_AGENT_INTERNAL_TOOLS`, `_PIPELINE_STEP_TOOLS`, `is_agent_internal_tool()` and `is_pipeline_step()`, so the two sets are disjoint and cannot drift.
 
-Current set (21 tools): `register`, `login`, `post_exploitation`, `credential_replay`, `internal_probe`, `cloud_metadata_probe`, `ai_surface_detected`, and the 14 advanced security tools (finding_correlation_engine, attack_path_generator, etc.).
+`_AGENT_INTERNAL_TOOLS` (17 tools) are Python callables offered to the ReAct agent. They have no external binary of their own, but availability still checks the launcher script and any declared engine dependency: `register`, `login`, `cloud_metadata_probe`, `finding_correlation_engine`, `attack_path_generator`, `verification_agent`, `browser_security_operator`, `attack_surface_mapper`, `evidence_intelligence_engine`, `executive_report_generator`, `threat_intelligence_aggregator`, `vulnerability_knowledge_engine`, `secure_code_intelligence_engine`, `infrastructure_security_analyzer`, `assessment_orchestrator`, `workflow_intelligence_engine`, `engagement_analytics_engine`.
+
+`_PIPELINE_STEP_TOOLS` (8 tools) are in-process steps the orchestrator runs itself: `intelligence-engine`, `attack-graph`, `post_exploitation`, `credential_replay`, `internal_probe`, `report-generator`, `compliance-check`, `ai_surface_detected`. No install can make them MCP subprocesses. The bridge still *registers* them as disabled entries so the planner can see the capability gap instead of treating the name as unknown.
 
 ---
 

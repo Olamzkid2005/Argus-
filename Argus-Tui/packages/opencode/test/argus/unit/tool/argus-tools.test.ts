@@ -537,3 +537,14 @@ describe("generated registry surface", () => {
     }
   })
 })
+
+describe("hard dependencies", () => {
+  test("testssl treats openssl as optional, not a launch gate", () => {
+    // Protocol support comes from Python's ssl module; openssl only enriches
+    // certificate details, and the shim reports a coverage gap when it is
+    // absent. Declaring it here hid a working tool from the planner.
+    const testssl = REGISTRY_TOOL_SPECS.find((spec) => spec.id === "testssl")
+    expect(testssl).toBeDefined()
+    expect(testssl?.dependencies ?? []).toEqual([])
+  })
+})

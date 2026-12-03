@@ -1138,7 +1138,6 @@ _register(ToolDefinition(
     timeout=300,
     signal_quality=SignalQuality.CANDIDATE,
     requires=ToolRequires(target_scheme="https"),
-    dependencies=("openssl",),
     priority=60,
     cost="low",
     risk_level="medium",

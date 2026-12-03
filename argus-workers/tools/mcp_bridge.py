@@ -31,11 +31,12 @@ class MCPToolBridge:
     - Streaming output
     - Schema validation
 
-    Two kinds of registry entry are *not* registered, and they are reported
-    separately because the fix differs: a tool whose external binary is simply
-    not installed (the operator can install it), and an in-process pipeline
-    step the orchestrator runs itself (nothing to install, and calling it
-    through a PATH-based runner could only fail).
+    Two kinds of registry entry are unrunnable for different reasons and are
+    reported separately: a tool whose external binary is simply not installed
+    (the operator can install it), and an in-process pipeline step the
+    orchestrator runs itself (nothing to install, and calling it through a
+    PATH-based runner could only fail). Both stay *registered* as disabled
+    entries so the planner sees the capability gap instead of an unknown name.
     """
 
     def __init__(self, tool_runner: ToolRunner, engagement_id: str = None):
@@ -83,11 +84,17 @@ class MCPToolBridge:
 
         for tool_def in mcp_tools:
             declared = _DECLARED_TOOLS.get(tool_def.name)
+            # This loop just recomputed availability, so registration must be
+            # able to clear a stale disabled reason once the prerequisite is
+            # installed. Legacy invocation-only callers leave this False and
+            # keep the previous verdict.
+            tool_def.execution_state_assessed = True
             if declared is None:
                 # Advertised by the YAML bridge but not in the declarative
                 # registry: only its own binary can be checked.
                 binary_name = getattr(tool_def, "binary", None) or tool_def.command
                 if not binary_name or is_tool_available(binary_name):
+                    tool_def.disabled_reason = None
                     self.mcp.register_tool(tool_def)
                     registered_count += 1
                 else:
@@ -201,7 +208,8 @@ class MCPToolBridge:
             )
         if pipeline_steps:
             logger.info(
-                "%d in-process pipeline step(s) are not exposed over MCP: %s",
+                "%d in-process pipeline step(s) are published as disabled MCP "
+                "entries so the planner sees the capability gap: %s",
                 len(pipeline_steps),
                 ", ".join(pipeline_steps),
             )

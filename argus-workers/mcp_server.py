@@ -370,6 +370,7 @@ class ToolDefinition:
         phases: list[str] = None,
         pipeline_step: bool = False,
         disabled_reason: str | None = None,
+        execution_state_assessed: bool = False,
     ):
         self.name = name
         self.command = command
@@ -387,11 +388,13 @@ class ToolDefinition:
         #: optional names do not.
         self.required_env = tuple(required_env or ())
         self.optional_env = tuple(optional_env or ())
-        #: External binaries a launcher needs on PATH beyond its interpreter —
-        #: the engine a shim delegates to (semgrep for the SAST delegates,
-        #: trivy for pip-audit, openssl for testssl). Availability reports a
-        #: missing dependency separately from a missing interpreter or script;
-        #: nothing here executes the script to find that out.
+        #: External binaries a launcher strictly needs on PATH beyond its
+        #: interpreter — the engine a shim delegates to (semgrep for the SAST
+        #: delegates, trivy for pip-audit). Optional helpers are not listed:
+        #: testssl still returns protocol findings from Python's ssl module
+        #: when openssl is absent. Availability reports a missing dependency
+        #: separately from a missing interpreter or script; nothing here
+        #: executes the script to find that out.
         self.dependencies = tuple(dependencies or ())
         # Planner intelligence fields
         self.capabilities = capabilities or []
@@ -412,6 +415,12 @@ class ToolDefinition:
         #: True when this entry names an in-process pipeline step rather than an
         #: executable (see tool_definitions.is_pipeline_step).
         self.pipeline_step = pipeline_step
+        #: True when the caller just recomputed execution state from the
+        #: filesystem/PATH (the MCP bridge's re-registration path). A fresh
+        #: assessment is allowed to *clear* a stale ``disabled_reason``;
+        #: invocation-only callers leave this False so a second registration
+        #: cannot make a genuinely disabled tool runnable by omission.
+        self.execution_state_assessed = execution_state_assessed
         #: `disabled`/`disabled_reason` are the canonical configuration-level
         #: disablement pair. An explicit `disabled: true` always wins over
         #: `enabled: true`, and a legacy `enabled: false` is normalised into the
@@ -1061,17 +1070,22 @@ class MCPServer:
     def register_tool(self, tool: ToolDefinition):
         """Register a tool definition.
 
-        Re-registering an existing name preserves the execution-state fields set
-        by ``_apply_declarative_registry()`` (``disabled_reason``,
-        ``pipeline_step``, ``phases``). Callers such as ``MCPToolBridge``
-        re-register from ``build_mcp_tool_definitions()``, which only carries
-        invocation metadata — without this, a second registration of ``dnsx``
-        would silently clear the "no execution phase" verdict and put the tool
-        back in front of the planner.
+        Re-registering an existing name preserves execution-state fields and
+        declarative metadata when the caller only supplies invocation metadata.
+        Callers such as ``MCPToolBridge`` re-register from
+        ``build_mcp_tool_definitions()`` — without this, a second registration
+        of ``dnsx`` would silently clear the "no execution phase" verdict and
+        put the tool back in front of the planner.
+
+        A bridge re-registration is different: it has just recomputed
+        availability, so it sets ``execution_state_assessed`` and may replace a
+        stale ``disabled_reason`` with ``None`` once the missing prerequisite is
+        installed. Pipeline classification and phase/credential/dependency
+        metadata are preserved on both paths.
         """
         existing = self._tools.get(tool.name)
         if existing is not None:
-            if tool.disabled_reason is None:
+            if not tool.execution_state_assessed and tool.disabled_reason is None:
                 tool.disabled_reason = existing.disabled_reason
             if not tool.pipeline_step:
                 tool.pipeline_step = existing.pipeline_step
@@ -1081,6 +1095,8 @@ class MCPServer:
                 tool.required_env = existing.required_env
             if not tool.optional_env:
                 tool.optional_env = existing.optional_env
+            if not tool.dependencies:
+                tool.dependencies = existing.dependencies
         self._tools[tool.name] = tool
         self._execution_stats[tool.name] = {
             "calls": 0,

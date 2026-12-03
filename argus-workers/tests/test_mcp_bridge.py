@@ -283,3 +283,109 @@ class TestWorkerToolStatusIsConsistentAcrossPaths:
         entry = fake.tools["bandit"]
         assert entry.disabled is False
         assert "disabled_reason" not in entry.to_dict()
+
+
+class TestFreshAssessmentReplacesStaleExecutionState:
+    """A resolved prerequisite must clear the previous disabled verdict.
+
+    Regression: ``MCPServer.register_tool()`` restored the previous
+    ``disabled_reason`` whenever the incoming one was None, which is exactly
+    what a bridge re-registration supplies after the dependency was installed.
+    The tool stayed hidden even though its prerequisites now resolved.
+    """
+
+    @staticmethod
+    def _entry(server, name: str) -> dict:
+        return {tool["name"]: tool for tool in server.get_tools()}[name]
+
+    def test_installing_a_dependency_makes_the_tool_runnable_again(
+        self, monkeypatch, caplog
+    ):
+        from mcp_server import MCPServer
+        from tools import mcp_bridge
+
+        server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        monkeypatch.setattr(mcp_bridge, "get_mcp_server", lambda: server)
+        state = {"semgrep": False}
+
+        def available(name, *args, **kwargs):
+            return state["semgrep"] if name == "semgrep" else True
+
+        monkeypatch.setattr("tools.tool_utils.is_tool_available", available)
+
+        with caplog.at_level(logging.WARNING, logger="tools.mcp_bridge"):
+            mcp_bridge.MCPToolBridge(ToolRunner(), engagement_id="ENG-stale")
+
+        disabled = self._entry(server, "bandit")
+        assert disabled["disabled"] is True
+        assert "required dependency" in disabled["disabled_reason"]
+        assert "semgrep" in disabled["disabled_reason"]
+
+        # The engine is installed; a fresh bridge assessment must overwrite,
+        # not inherit, the old verdict.
+        state["semgrep"] = True
+        mcp_bridge.MCPToolBridge(ToolRunner(), engagement_id="ENG-stale")
+
+        runnable = self._entry(server, "bandit")
+        assert runnable["disabled"] is False
+        assert "disabled_reason" not in runnable
+        assert runnable["available"] is True
+        assert runnable["dependencies"] == ["semgrep"]
+
+    def test_pipeline_classification_survives_a_fresh_reregistration(self, monkeypatch):
+        from mcp_server import MCPServer
+        from tools import mcp_bridge
+
+        server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        monkeypatch.setattr(mcp_bridge, "get_mcp_server", lambda: server)
+        monkeypatch.setattr(
+            "tools.tool_utils.is_tool_available", lambda *_a, **_kw: True
+        )
+
+        mcp_bridge.MCPToolBridge(ToolRunner(), engagement_id="ENG-pipeline-1")
+        first = self._entry(server, "post_exploitation")
+        assert first["disabled"] is True
+        assert first["pipeline_step"] is True
+
+        mcp_bridge.MCPToolBridge(ToolRunner(), engagement_id="ENG-pipeline-2")
+        second = self._entry(server, "post_exploitation")
+        assert second["disabled"] is True
+        assert second["pipeline_step"] is True
+        assert "pipeline step" in second["disabled_reason"]
+
+    def test_invocation_only_reregistration_keeps_the_execution_state(self):
+        """A legacy caller that supplies no assessment must not clear a verdict."""
+        from mcp_server import MCPServer, ToolDefinition as MCPToolDefinition
+
+        server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        server.register_tool(
+            MCPToolDefinition(
+                name="legacy-disabled",
+                command="legacy-disabled",
+                args=[],
+                parameters=[],
+                phases=["scan"],
+                disabled_reason="no execution phase in the worker registry",
+                dependencies=("semgrep",),
+                required_env=("LEGACY_KEY",),
+                optional_env=("LEGACY_OPTIONAL_KEY",),
+            )
+        )
+
+        # Only invocation metadata; no execution-state assessment.
+        server.register_tool(
+            MCPToolDefinition(
+                name="legacy-disabled",
+                command="legacy-disabled",
+                args=["--version"],
+                parameters=[],
+            )
+        )
+
+        entry = self._entry(server, "legacy-disabled")
+        assert entry["disabled"] is True
+        assert entry["disabled_reason"] == "no execution phase in the worker registry"
+        assert entry["phases"] == ["scan"]
+        assert entry["dependencies"] == ["semgrep"]
+        assert "LEGACY_KEY" in entry["required_env"]
+        assert "LEGACY_OPTIONAL_KEY" in entry["optional_env"]

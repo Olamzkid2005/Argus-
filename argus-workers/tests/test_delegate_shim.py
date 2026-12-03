@@ -672,3 +672,27 @@ def test_brakeman_requires_subshell_coverage(monkeypatch, tmp_path):
     findings = ds.run_sast("brakeman", str(tmp_path))
     assert findings[0]["type"] == "SAST_COVERAGE_GAP"
     assert "canary_shell.rb" in findings[0]["description"]
+
+
+def test_testssl_returns_protocol_findings_without_openssl(monkeypatch):
+    """`openssl` is an optional certificate-detail enhancer, not a launch gate.
+
+    Protocol support comes from Python's ssl module. When the openssl binary is
+    absent the certificate helper returns {}, and the run must still publish the
+    accepted protocols plus an explicit certificate-detail limitation — never a
+    spawn error and never a silent empty result.
+    """
+    monkeypatch.setattr(ds, "_tls_versions", lambda host, port: ["TLSv1.2", "TLSv1.3"])
+    monkeypatch.setattr(ds, "_openssl_certificate", lambda host, port: {})
+    # Prove the absent openssl never gets looked up on this path.
+    monkeypatch.setattr(ds, "shutil", type("NoPath", (), {"which": staticmethod(lambda name: None)}))
+
+    findings = ds.run_testssl("testssl", "127.0.0.1:443")
+
+    titles = [f["title"] for f in findings]
+    assert any("TLS handshake reporting unavailable" in title for title in titles), titles
+    limitation = next(f for f in findings if "TLS handshake reporting unavailable" in f["title"])
+    assert limitation["type"] == "TLS_AUDIT"
+    assert "TLSv1.2" in limitation["description"]
+    assert "TLSv1.3" in limitation["description"]
+    assert all(f["tool"] == "testssl" for f in findings)

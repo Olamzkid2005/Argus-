@@ -838,13 +838,15 @@ class TestLauncherAvailabilityReasons:
             "brakeman": "semgrep",
             "spotbugs": "semgrep",
             "pip-audit": "trivy",
-            "testssl": "openssl",
         }
         for name, dependency in expected.items():
             assert name in TOOLS, name
             assert dependency in TOOLS[name].dependencies, (
                 f"{name} must declare its engine dependency {dependency}"
             )
+        # openssl only enriches testssl's certificate details; protocol
+        # findings come from Python's ssl module, so it is not a hard gate.
+        assert "openssl" not in TOOLS["testssl"].dependencies
 
 
 class TestGeneratedDefinitionsMatchTheRegistry:
@@ -945,3 +947,40 @@ class TestGeneratorsStayInSyncWithTheRegistry:
                 "_generated_tools.py has drifted from the YAML definitions — run "
                 "scripts/generate_tool_defs.py"
             )
+
+
+class TestOptionalHelpersAreNotHardDependencies:
+    """A helper that only enriches findings must not disable the whole tool.
+
+    Regression: testssl declared ``openssl`` as a hard dependency even though
+    its protocol results come from Python's ``ssl`` module. On a host without
+    the openssl executable the tool was hidden from the planner although it
+    could still produce findings.
+    """
+
+    def test_testssl_does_not_declare_openssl(self):
+        assert TOOLS["testssl"].dependencies == ()
+
+    def test_testssl_stays_available_without_openssl(self, monkeypatch):
+        monkeypatch.setattr(
+            "tools.tool_utils.is_tool_available",
+            lambda name, *a, **kw: name != "openssl",
+        )
+
+        assert tool_unavailability_reason("testssl") is None
+        assert is_tool_available("testssl") is True
+
+    def test_only_helpers_that_are_genuinely_required_are_declared(self):
+        # The remaining launchers delegate their actual scanning to these
+        # engines, so without them there is nothing to report.
+        required = {
+            "bandit": "semgrep",
+            "pip-audit": "trivy",
+            "testssl": None,
+        }
+        for name, dependency in required.items():
+            declared = set(TOOLS[name].dependencies)
+            if dependency is None:
+                assert declared == set(), f"{name} must not require optional helpers"
+            else:
+                assert dependency in declared, f"{name} must require {dependency}"

@@ -904,7 +904,7 @@ export const TestsslToolSpec: RegistryToolSpec = {
     timeoutMs: 300000,
     requiredEnv: [],
     optionalEnv: [],
-    dependencies: ["openssl"],
+    dependencies: [],
     phases: ["scan"],
     risk: "medium",
     findingsExitCodes: [],
