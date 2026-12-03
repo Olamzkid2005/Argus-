@@ -1163,7 +1163,7 @@ describe("tool.shell abort", () => {
       // "first" metadata update. A fixed sleep made chunk coalescing a race
       // (both writes could arrive in one read), which is what made this test
       // flaky. This barrier is the same signalling a human would use.
-      const syncFile = join(tmp, "release")
+      const syncFile = path.join(tmp, "release")
       const code = [
         "const fs=require(String.fromCharCode(102,115))",
         "fs.writeSync(1,String.fromCharCode(102,105,114,115,116,10))",
