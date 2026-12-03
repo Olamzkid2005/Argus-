@@ -83,40 +83,32 @@ class AgentRuntime:
         )
         agent.set_tool_runner(self.tool_runner)
 
-        # Wire ExecutionEngine for scope validation middleware
+        # AEE owns the execution lifecycle: authorization, dispatch, timeout,
+        # normalisation and recording. The registry keeps schema validation and
+        # the tool's own auth/session handling; it just no longer calls the tool
+        # itself, so there is one dispatch path instead of a monkeypatched one.
+        from runtime import ExecutionEngine
+        from runtime.rate_limiter import PER_HOST_LIMITER
+
+        scope_validator = None
         if self.authorized_scope:
-            from runtime import ExecutionEngine
             from tools.scope_validator import ScopeValidator
 
-            self._execution_engine = ExecutionEngine(
-                tool_runner=self.tool_runner,
-                scope_validator=ScopeValidator(
-                    self.engagement_id,
-                    {"domains": self.authorized_scope} if self.authorized_scope else None,
-                ),
+            scope_validator = ScopeValidator(
+                self.engagement_id,
+                {"domains": self.authorized_scope},
             )
-            # Wrap agent registry.call with scope middleware
-            _original_call = agent.registry.call
-            _ee = self._execution_engine
 
-            def _scoped_dispatch(name, _ee=_ee, _orig=_original_call, **kwargs):
-                args = []
-                for fn in _ee._middleware:
-                    result = fn(name, args, kwargs)
-                    if result is None:
-                        from .agent_result import AgentResult
-
-                        return AgentResult(
-                            tool=name,
-                            success=False,
-                            error="Blocked by scope validation",
-                        )
-                    if isinstance(result, tuple) and len(result) == 3:
-                        name, args, kwargs = result
-                return _orig(name, **kwargs)
-
-            # Use setattr to avoid mypy "Cannot assign to a method" error
-            agent.registry.call = _scoped_dispatch
+        engine = ExecutionEngine(
+            dispatcher=lambda name, _args, kwargs, timeout: registry.dispatch(
+                name, kwargs, timeout
+            ),
+            scope_validator=scope_validator,
+            engagement_state=self.engagement_state,
+            rate_limiter=PER_HOST_LIMITER,
+        )
+        registry.set_execution_engine(engine)
+        self._execution_engine = engine
 
         self._react_agent = agent
         return agent

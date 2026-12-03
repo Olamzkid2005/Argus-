@@ -543,47 +543,54 @@ class Orchestrator:
                     mode="bugbounty" if bug_bounty_mode else None,
                 )
 
-                # Phase 3/4: Use ExecutionEngine with mandatory scope validation
-                # middleware when CLEAN_ORCHESTRATOR is enabled.
+                # Phase 3/4: AEE owns the execution lifecycle when
+                # CLEAN_ORCHESTRATOR is enabled.
                 if _ff_enabled("CLEAN_ORCHESTRATOR", default=False):
-                    # ExecutionEngine auto-registers scope validation as mandatory
-                    # middleware when scope_validator is provided. No manual
-                    # middleware registration needed.
-                    _exec_engine = ExecutionEngine(
+                    from runtime.rate_limiter import (
+                        PER_HOST_LIMITER as _PER_HOST_LIMITER,
+                    )
+
+                    # Canonical state is what makes execution history
+                    # observable. There is no other canonical instance in the
+                    # worker path, so create and keep one per engagement rather
+                    # than recording nowhere.
+                    _state = getattr(self, "engagement_state", None)
+                    if _state is None:
+                        from runtime import EngagementState
+
+                        _state = EngagementState(self.engagement_id)
+                        self.engagement_state = _state
+
+                    # The registry is only the innermost dispatcher now: it
+                    # keeps schema validation and tool auth, while the engine
+                    # owns authorization, dispatch, timeout and recording.
+                    _agent_engine = ExecutionEngine(
+                        dispatcher=lambda name, _args, kwargs, timeout, _registry=agent.registry: (
+                            _registry.dispatch(name, kwargs, timeout)
+                        ),
+                        scope_validator=ScopeValidator(
+                            self.engagement_id, authorized_scope
+                        )
+                        if authorized_scope
+                        else None,
+                        engagement_state=_state,
+                        rate_limiter=_PER_HOST_LIMITER,
+                    )
+                    agent.registry.set_execution_engine(_agent_engine)
+
+                    # The deterministic fallback dispatches to a ToolRunner, so
+                    # it gets an engine over the same boundary instead of
+                    # borrowing the registry dispatcher.
+                    self._execution_engine = ExecutionEngine(
                         tool_runner=self.tool_runner,
                         scope_validator=ScopeValidator(
                             self.engagement_id, authorized_scope
                         )
                         if authorized_scope
                         else None,
+                        engagement_state=_state,
+                        rate_limiter=_PER_HOST_LIMITER,
                     )
-                    self._execution_engine = _exec_engine
-
-                    # Wrap agent registry.call to run scope middleware before dispatch.
-                    # The middleware validates targets; actual tool dispatch still
-                    # goes through the agent's registered tool functions.
-                    _original_call = agent.registry.call
-
-                    def _scoped_dispatch(
-                        name, _ee=_exec_engine, _orig=_original_call, **kwargs
-                    ):
-                        # Run middleware chain for scope validation
-                        args = []
-                        for fn in _ee._middleware:
-                            result = fn(name, args, kwargs)
-                            if result is None:
-                                from agent import AgentResult
-
-                                return AgentResult(
-                                    tool=name,
-                                    success=False,
-                                    error="Blocked by scope validation",
-                                )
-                            if isinstance(result, tuple) and len(result) == 3:
-                                name, args, kwargs = result
-                        return _orig(name, **kwargs)
-
-                    agent.registry.call = _scoped_dispatch
                 else:
                     # Legacy scope validation wrapper (backward compatible)
                     if authorized_scope:

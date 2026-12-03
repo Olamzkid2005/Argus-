@@ -143,6 +143,7 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_emit_events.py": ("workers",),
     "test_event_stream.py": ("workers", "continuity"),
     "test_execution_engine.py": ("workers",),
+    "test_execution_boundary_integration.py": ("workers", "agent", "integration"),
     "test_job_schema.py": ("workers",),
     "test_redis_config.py": ("workers",),
     "test_streaming.py": ("workers",),
