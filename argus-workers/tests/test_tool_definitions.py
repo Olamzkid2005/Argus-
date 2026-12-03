@@ -751,7 +751,7 @@ class TestLauncherAvailabilityReasons:
             TOOLS["nuclei"],
             name=name,
             binary="python3",
-            args=list(args),
+            default_args=list(args),
             dependencies=tuple(dependencies),
             phases=["recon"],
             required_env=(),
@@ -885,16 +885,30 @@ class TestGeneratedDefinitionsMatchTheRegistry:
             assert f'id: "{name}"' not in text, (
                 f"pipeline step {name} was generated as an executable tool"
             )
+            assert f'toolName: "{name}"' not in text, (
+                f"pipeline step {name} was generated under its registry name"
+            )
 
     def test_generated_specs_cover_exactly_the_executable_tools(self):
         text = self.TS_SPECS.read_text()
-        expected = [
+        # The generated native id is kebab-case; the original declarative
+        # registry name survives in `toolName`. Compare the latter: asserting
+        # on `id` made this test ask for snake_case ids that the generator
+        # deliberately never emits.
+        expected = {
             name
             for name in TOOLS
             if TOOLS[name].phases and not is_pipeline_step(name)
-        ]
-        for name in expected:
-            assert f'id: "{name}"' in text, f"executable tool {name} missing from specs"
+        }
+        generated = {
+            line.split('"', 2)[1]
+            for line in text.splitlines()
+            if line.strip().startswith("toolName: ")
+        }
+        assert generated == expected, (
+            f"missing from specs: {sorted(expected - generated)}; "
+            f"unexpected in specs: {sorted(generated - expected)}"
+        )
 
 
 class TestGeneratorsStayInSyncWithTheRegistry:

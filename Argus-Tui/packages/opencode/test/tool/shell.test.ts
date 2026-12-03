@@ -7,6 +7,7 @@ import path from "path"
 import { Config } from "@/config/config"
 import { Shell } from "../../src/shell/shell"
 import { ShellTool } from "../../src/tool/shell"
+import { writeFileSync } from "fs"
 import { Filesystem } from "@/util/filesystem"
 import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
 import type { Permission } from "../../src/permission"
@@ -1155,29 +1156,54 @@ describe("tool.shell abort", () => {
   )
 
   it.live("streams metadata updates progressively", () =>
-    runIn(
-      projectRoot,
-      Effect.gen(function* () {
-        const updates: string[] = []
-        const result = yield* run(
-          {
-            command: `echo first && sleep 0.1 && echo second`,
-            description: "Streaming test",
-          },
-          {
-            ...ctx,
-            metadata: (input) =>
-              Effect.sync(() => {
-                const output = (input.metadata as { output?: string })?.output
-                if (output) updates.push(output)
-              }),
-          },
-        )
-        expect(result.output).toContain("first")
-        expect(result.output).toContain("second")
-        expect(updates.length).toBeGreaterThan(1)
-      }),
-    ),
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      const updates: string[] = []
+      // The child must not print "second" until the test has observed the
+      // "first" metadata update. A fixed sleep made chunk coalescing a race
+      // (both writes could arrive in one read), which is what made this test
+      // flaky. This barrier is the same signalling a human would use.
+      const syncFile = join(tmp, "release")
+      const code = [
+        "const fs=require(String.fromCharCode(102,115))",
+        "fs.writeSync(1,String.fromCharCode(102,105,114,115,116,10))",
+        "const end=Date.now()+10000",
+        "while(!fs.existsSync(Bun.argv[1])&&Date.now()<end){}",
+        "fs.writeSync(1,String.fromCharCode(115,101,99,111,110,100,10))",
+      ].join(";")
+      const text = `${bin} -e ${evalarg(code)} ${quote(syncFile)}`
+
+      const result = yield* runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          return yield* run(
+            {
+              command: PS.has(sh()) ? `& ${text}` : text,
+              description: "Streaming test",
+            },
+            {
+              ...ctx,
+              metadata: (input) =>
+                Effect.sync(() => {
+                  const output = (input.metadata as { output?: string })?.output
+                  if (!output) return
+                  updates.push(output)
+                  if (output.includes("first") && !output.includes("second")) {
+                    writeFileSync(syncFile, "release")
+                  }
+                }),
+            },
+          )
+        }),
+      )
+
+      expect(result.output).toContain("first")
+      expect(result.output).toContain("second")
+      expect(
+        updates.some((output) => output.includes("first") && !output.includes("second")),
+      ).toBe(true)
+      expect(updates.some((output) => output.includes("second"))).toBe(true)
+    }),
   )
 })
 

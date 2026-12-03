@@ -142,6 +142,7 @@ class TestMCPToolBridgeCredentialState:
             name="credential-probe",
             command="credential-probe",
             required_env=("ARGUS_TEST_UNSET_KEY",),
+            optional_env=("ARGUS_TEST_MISSING_OPTIONAL_XYZ",),
         )
 
         class _FakeMCP:
@@ -162,6 +163,64 @@ class TestMCPToolBridgeCredentialState:
         registered = fake.tools["credential-probe"]
         assert registered.disabled is True
         assert "ARGUS_TEST_UNSET_KEY" in registered.disabled_reason
+        # Optional values never gate availability, even on the fallback path.
+        assert "ARGUS_TEST_MISSING_OPTIONAL_XYZ" not in registered.disabled_reason
+
+    def test_a_yaml_registered_tool_with_missing_required_env_stays_disabled(
+        self, monkeypatch
+    ):
+        """Ordinary registry tools use the real builder, not a mocked list.
+
+        The fallback test above proves the `declared is None` branch. This one
+        inserts a synthetic definition into `tool_definitions.TOOLS`, lets
+        `build_mcp_tool_definitions()` derive it, and then checks the credential
+        gate is enforced and can later be cleared by a fresh assessment.
+        """
+        from dataclasses import replace
+
+        from mcp_server import MCPServer
+        from tool_definitions import TOOLS
+        from tools import mcp_bridge
+
+        name = "yaml-credential-probe"
+        monkeypatch.delenv("ARGUS_TEST_UNSET_KEY_XYZ", raising=False)
+        monkeypatch.setitem(
+            TOOLS,
+            name,
+            replace(
+                TOOLS["nuclei"],
+                name=name,
+                binary="python3",
+                default_args=[],
+                dependencies=(),
+                phases=["scan"],
+                required_env=("ARGUS_TEST_UNSET_KEY_XYZ",),
+                optional_env=("ARGUS_TEST_MISSING_OPTIONAL_XYZ",),
+                disabled_reason=None,
+            ),
+        )
+        monkeypatch.setattr(
+            "tools.tool_utils.is_tool_available", lambda *_a, **_kw: True
+        )
+        server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        monkeypatch.setattr(mcp_bridge, "get_mcp_server", lambda: server)
+
+        mcp_bridge.MCPToolBridge(ToolRunner(), engagement_id="ENG-yaml-credential")
+
+        entry = {t["name"]: t for t in server.get_tools()}[name]
+        assert entry["disabled"] is True
+        assert "ARGUS_TEST_UNSET_KEY_XYZ" in entry["disabled_reason"]
+        assert "ARGUS_TEST_MISSING_OPTIONAL_XYZ" not in entry["disabled_reason"]
+
+        # The key is provided; the same bridge path must clear the verdict.
+        monkeypatch.setenv("ARGUS_TEST_UNSET_KEY_XYZ", "fixture-only")
+        mcp_bridge.MCPToolBridge(ToolRunner(), engagement_id="ENG-yaml-credential")
+
+        entry = {t["name"]: t for t in server.get_tools()}[name]
+        assert entry["disabled"] is False
+        assert "disabled_reason" not in entry
+        # Optional metadata survives even though it did not gate availability.
+        assert entry["optional_env"] == ["ARGUS_TEST_MISSING_OPTIONAL_XYZ"]
 
 
 class TestWorkerToolStatusIsConsistentAcrossPaths:

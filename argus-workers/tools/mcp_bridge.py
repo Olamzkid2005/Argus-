@@ -91,7 +91,32 @@ class MCPToolBridge:
             tool_def.execution_state_assessed = True
             if declared is None:
                 # Advertised by the YAML bridge but not in the declarative
-                # registry: only its own binary can be checked.
+                # registry: no phase/classification table applies, but the
+                # same execution-time gates still do. A credential-gated tool
+                # must stay discoverable and disabled, exactly like a declared
+                # one, so the planner sees the missing key instead of getting
+                # a bare authentication failure at spawn time.
+                missing_required = [
+                    var for var in tool_def.required_env if not os.environ.get(var)
+                ]
+                if missing_required:
+                    reason = (
+                        "requires environment variable(s) not set: "
+                        f"{', '.join(missing_required)} (missing credentials)"
+                    )
+                    tool_def.disabled_reason = reason
+                    self.mcp.register_tool(tool_def)
+                    unrunnable.append(tool_def.name)
+                    missing_credentials.append(tool_def.name)
+                    slog.info(
+                        "Registering '%s' as disabled — %s",
+                        tool_def.name,
+                        reason,
+                    )
+                    continue
+
+                # Optional values are enhancements, never blockers: only
+                # required_env gates availability on this path.
                 binary_name = getattr(tool_def, "binary", None) or tool_def.command
                 if not binary_name or is_tool_available(binary_name):
                     tool_def.disabled_reason = None
