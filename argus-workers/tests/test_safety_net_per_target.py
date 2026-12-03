@@ -50,11 +50,17 @@ _heavy_deps_patcher = patch.dict(
 _heavy_deps_patcher.start()
 from orchestrator_pkg.orchestrator import Orchestrator
 from orchestrator_pkg.scan import _is_tool_skipped
+from runtime.deterministic_runtime import DeterministicRuntime
 
 _heavy_deps_patcher.stop()
 
 
-_ORCH_NS = Orchestrator.run_scan_with_agent.__globals__
+# Every deterministic path now runs through DeterministicRuntime, so that is
+# where the pipeline binding is patched (the orchestrator no longer calls
+# execute_scan_pipeline itself). Module-level helpers such as
+# _emit_scan_metrics still live in the orchestrator's own namespace.
+_DR_NS = DeterministicRuntime.run.__globals__
+_ORCH_NS = Orchestrator._run_scan_with_fallback.__globals__
 
 
 def _orch(**overrides):
@@ -124,7 +130,7 @@ class TestAgentToolTracking:
         ]
         with (
             patch("agent.create_phase_agent", side_effect=[agent_a, agent_b]),
-            patch.dict(_ORCH_NS, {"execute_scan_pipeline": MagicMock(return_value=[])}),
+            patch.dict(_DR_NS, {"execute_scan_pipeline": MagicMock(return_value=[])}),
             patch("feature_flags.is_enabled", return_value=False),
             patch("orchestrator_pkg.orchestrator.emit_thinking"),
         ):
@@ -156,13 +162,8 @@ class TestSafetyNetExclusions:
             patch.object(
                 Orchestrator, "run_scan_with_agent", side_effect=fake_agent_scan
             ),
-            patch.dict(
-                _ORCH_NS,
-                {
-                    "execute_scan_pipeline": scan_pipeline,
-                    "_emit_scan_metrics": metrics,
-                },
-            ),
+            patch.dict(_DR_NS, {"execute_scan_pipeline": scan_pipeline}),
+            patch.dict(_ORCH_NS, {"_emit_scan_metrics": metrics}),
             patch.object(Orchestrator, "_run_swarm_specialists", return_value=[]),
             patch("feature_flags.is_enabled", return_value=False),
             patch("orchestrator_pkg.orchestrator.emit_thinking"),
@@ -224,7 +225,7 @@ class TestSafetyNetExclusions:
             patch.object(
                 Orchestrator, "run_scan_with_agent", side_effect=fake_agent_scan
             ),
-            patch.dict(_ORCH_NS, {"execute_scan_pipeline": scan_pipeline}),
+            patch.dict(_DR_NS, {"execute_scan_pipeline": scan_pipeline}),
             patch.object(Orchestrator, "_run_swarm_specialists", return_value=[]),
             patch("feature_flags.is_enabled", return_value=False),
             patch("orchestrator_pkg.orchestrator.emit_thinking"),

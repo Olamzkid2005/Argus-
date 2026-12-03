@@ -25,7 +25,7 @@ from llm_client import LLMClient
 from mcp_server import get_mcp_server
 from parsers.normalizer import FindingNormalizer
 from parsers.parser import Parser
-from pipeline_router import execute_recon_pipeline, execute_scan_pipeline
+from pipeline_router import execute_recon_pipeline
 from streaming import (
     StreamingFindingEmitter,
     emit_scan_metrics,
@@ -497,6 +497,84 @@ class Orchestrator:
         )
         return svc.save(findings)
 
+    def _pipeline_execution_engine(self, authorized_scope=None):
+        """The engine every deterministic pipeline execution runs behind.
+
+        One instance per orchestrator: the deterministic-only scan, the
+        per-target fallback and the safety net all reach ``execute_scan_pipeline``
+        through it, so none of them can dispatch a tool around the boundary.
+        Returns ``None`` when CLEAN_ORCHESTRATOR is off — that is the legacy
+        direct-pipeline path, deliberately preserved as a real fallback.
+        """
+        from feature_flags import is_enabled as _ff_enabled
+
+        if not _ff_enabled("CLEAN_ORCHESTRATOR", default=False):
+            return None
+        engine = getattr(self, "_execution_engine", None)
+        if engine is not None:
+            return engine
+
+        from runtime import ExecutionEngine
+        from runtime.rate_limiter import PER_HOST_LIMITER
+        from tools.scope_validator import ScopeValidator
+
+        state = getattr(self, "engagement_state", None)
+        if state is None:
+            from runtime import EngagementState
+
+            state = EngagementState(self.engagement_id)
+            self.engagement_state = state
+
+        self._execution_engine = ExecutionEngine(
+            tool_runner=self.tool_runner,
+            scope_validator=ScopeValidator(self.engagement_id, authorized_scope)
+            if authorized_scope
+            else None,
+            engagement_state=state,
+            rate_limiter=PER_HOST_LIMITER,
+        )
+        return self._execution_engine
+
+    def _run_deterministic_pipeline(
+        self,
+        targets,
+        budget,
+        aggressiveness,
+        auth_config,
+        *,
+        dual_auth_config=None,
+        tech_stack=None,
+        skip_tools=None,
+        skip_tools_by_target=None,
+        recon_context=None,
+        cache_mode=None,
+        authorized_scope=None,
+    ):
+        """Run the deterministic scan pipeline through the shared boundary.
+
+        This is the single entry point for deterministic execution: every
+        caller gets the same routing, skip-tool accounting, retry/cache
+        behaviour and finding conversion, plus engine-owned authorization and
+        recording whenever CLEAN_ORCHESTRATOR is enabled.
+        """
+        from runtime import DeterministicRuntime
+
+        runtime = DeterministicRuntime(
+            self, execution_engine=self._pipeline_execution_engine(authorized_scope)
+        )
+        return runtime.run(
+            targets=targets,
+            budget=budget,
+            aggressiveness=aggressiveness,
+            auth_config=auth_config,
+            dual_auth_config=dual_auth_config,
+            tech_stack=tech_stack,
+            skip_tools=skip_tools,
+            recon_context=recon_context,
+            skip_tools_by_target=skip_tools_by_target,
+            cache_mode=cache_mode,
+        )
+
     def run_scan_with_agent(
         self,
         targets,
@@ -543,47 +621,54 @@ class Orchestrator:
                     mode="bugbounty" if bug_bounty_mode else None,
                 )
 
-                # Phase 3/4: Use ExecutionEngine with mandatory scope validation
-                # middleware when CLEAN_ORCHESTRATOR is enabled.
+                # Phase 3/4: AEE owns the execution lifecycle when
+                # CLEAN_ORCHESTRATOR is enabled.
                 if _ff_enabled("CLEAN_ORCHESTRATOR", default=False):
-                    # ExecutionEngine auto-registers scope validation as mandatory
-                    # middleware when scope_validator is provided. No manual
-                    # middleware registration needed.
-                    _exec_engine = ExecutionEngine(
+                    from runtime.rate_limiter import (
+                        PER_HOST_LIMITER as _PER_HOST_LIMITER,
+                    )
+
+                    # Canonical state is what makes execution history
+                    # observable. There is no other canonical instance in the
+                    # worker path, so create and keep one per engagement rather
+                    # than recording nowhere.
+                    _state = getattr(self, "engagement_state", None)
+                    if _state is None:
+                        from runtime import EngagementState
+
+                        _state = EngagementState(self.engagement_id)
+                        self.engagement_state = _state
+
+                    # The registry is only the innermost dispatcher now: it
+                    # keeps schema validation and tool auth, while the engine
+                    # owns authorization, dispatch, timeout and recording.
+                    _agent_engine = ExecutionEngine(
+                        dispatcher=lambda name, _args, kwargs, timeout, _registry=agent.registry: (
+                            _registry.dispatch(name, kwargs, timeout)
+                        ),
+                        scope_validator=ScopeValidator(
+                            self.engagement_id, authorized_scope
+                        )
+                        if authorized_scope
+                        else None,
+                        engagement_state=_state,
+                        rate_limiter=_PER_HOST_LIMITER,
+                    )
+                    agent.registry.set_execution_engine(_agent_engine)
+
+                    # The deterministic fallback dispatches to a ToolRunner, so
+                    # it gets an engine over the same boundary instead of
+                    # borrowing the registry dispatcher.
+                    self._execution_engine = ExecutionEngine(
                         tool_runner=self.tool_runner,
                         scope_validator=ScopeValidator(
                             self.engagement_id, authorized_scope
                         )
                         if authorized_scope
                         else None,
+                        engagement_state=_state,
+                        rate_limiter=_PER_HOST_LIMITER,
                     )
-                    self._execution_engine = _exec_engine
-
-                    # Wrap agent registry.call to run scope middleware before dispatch.
-                    # The middleware validates targets; actual tool dispatch still
-                    # goes through the agent's registered tool functions.
-                    _original_call = agent.registry.call
-
-                    def _scoped_dispatch(
-                        name, _ee=_exec_engine, _orig=_original_call, **kwargs
-                    ):
-                        # Run middleware chain for scope validation
-                        args = []
-                        for fn in _ee._middleware:
-                            result = fn(name, args, kwargs)
-                            if result is None:
-                                from agent import AgentResult
-
-                                return AgentResult(
-                                    tool=name,
-                                    success=False,
-                                    error="Blocked by scope validation",
-                                )
-                            if isinstance(result, tuple) and len(result) == 3:
-                                name, args, kwargs = result
-                        return _orig(name, **kwargs)
-
-                    agent.registry.call = _scoped_dispatch
                 else:
                     # Legacy scope validation wrapper (backward compatible)
                     if authorized_scope:
@@ -694,8 +779,7 @@ class Orchestrator:
                 )
                 per_target_tools[target] = set()
                 agent_fallback_targets.add(target)
-                fallback = execute_scan_pipeline(
-                    self,
+                fallback = self._run_deterministic_pipeline(
                     [target],
                     budget,
                     aggressiveness,
@@ -703,6 +787,7 @@ class Orchestrator:
                     dual_auth_config=dual_auth_config,
                     tech_stack=recon_context.tech_stack if recon_context else None,
                     cache_mode=None,  # Agent fallback: no cache to ensure fresh results
+                    authorized_scope=authorized_scope,
                 )
                 for f in fallback:
                     norm = self._normalize_finding(f, f.get("source_tool", "fallback"))
@@ -869,8 +954,7 @@ class Orchestrator:
                 scan_mode,
             )
             tech_stack: list[str] | None = getattr(recon_context, "tech_stack", None) if recon_context else None
-            findings = execute_scan_pipeline(
-                self,
+            findings = self._run_deterministic_pipeline(
                 targets,
                 budget,
                 scan_aggressiveness,
@@ -1170,8 +1254,7 @@ class Orchestrator:
                 )
             tech_stack: list[str] | None = getattr(recon_context, "tech_stack", None) if recon_context else None
             deterministic_findings = (
-                execute_scan_pipeline(
-                    self,
+                self._run_deterministic_pipeline(
                     safety_targets,
                     budget,
                     aggressiveness,
@@ -1248,21 +1331,13 @@ class Orchestrator:
             agent_full_fallback_count = len(remaining_targets)
             result: list[dict] = []
             if remaining_targets:
-                # Deterministic fallback via DeterministicRuntime
-                from runtime import DeterministicRuntime
-
-                dr = DeterministicRuntime(
-                    self,
-                    execution_engine=self._execution_engine
-                    if hasattr(self, "_execution_engine")
-                    else None,
-                )
+                # Same shared entry point as every other deterministic path.
                 tech_stack_dr: list[str] | None = getattr(recon_context, "tech_stack", None) if recon_context else None
-                result = dr.run(
-                    targets=remaining_targets,
-                    budget=budget,
-                    aggressiveness=aggressiveness,
-                    auth_config=auth_config,
+                result = self._run_deterministic_pipeline(
+                    remaining_targets,
+                    budget,
+                    aggressiveness,
+                    auth_config,
                     tech_stack=tech_stack_dr,
                     skip_tools=None,
                     recon_context=recon_context,

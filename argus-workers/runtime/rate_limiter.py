@@ -15,6 +15,8 @@ Cross-tool coordination (blocker 44):
     and dynamically reduces the per-host rate limit when backpressure is detected.
 """
 
+import contextlib
+import contextvars
 import logging
 import re
 import threading
@@ -218,3 +220,41 @@ class PerHostRateLimiter:
 
 # Module-level singleton — shared across all tools (blocker 44)
 PER_HOST_LIMITER = PerHostRateLimiter()
+
+
+#: True while an outer layer (``ExecutionEngine``) already took this
+#: execution's per-host slot. This is not a rate budget: it only stops one
+#: execution from taking two slots when the engine and the runner both consult
+#: the same limiter.
+_ACQUIRED_BY_CALLER: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "argus_rate_limit_acquired_by_caller", default=False
+)
+
+
+@contextlib.contextmanager
+def rate_limit_acquired_by_caller():
+    """Mark the current execution as already rate-limited by its caller.
+
+    Used by ``ExecutionEngine`` around the dispatch it has just authorized:
+    the engine middleware acquired the slot, so the ``ToolRunner`` underneath
+    must not acquire a second one. Thread-safe and async-safe because it is a
+    ``ContextVar``, and scoped to exactly one execution.
+    """
+    token = _ACQUIRED_BY_CALLER.set(True)
+    try:
+        yield
+    finally:
+        _ACQUIRED_BY_CALLER.reset(token)
+
+
+def acquire_for_execution(host: str | None) -> bool:
+    """Acquire a per-host slot unless this execution already has one.
+
+    Every tool-execution layer calls this (never a second limiter), so there is
+    one limiter, one budget, and exactly one acquisition per execution. Direct
+    ``ToolRunner`` calls — where no engine is in the path — still acquire, so
+    the standalone runner keeps its backpressure guarantee.
+    """
+    if _ACQUIRED_BY_CALLER.get():
+        return False
+    return PER_HOST_LIMITER.acquire(host)

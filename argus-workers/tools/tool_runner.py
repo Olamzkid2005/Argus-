@@ -30,7 +30,7 @@ from runtime.concurrency import (
     HIGH_COST_TOOLS,
     SUBPROCESS_SEMAPHORE,
 )
-from runtime.rate_limiter import PER_HOST_LIMITER, extract_host
+from runtime.rate_limiter import PER_HOST_LIMITER, acquire_for_execution, extract_host
 from streaming import emit_error_hint
 from tool_core._compat import UTC
 from tool_core.result import ToolStatus, UnifiedToolResult
@@ -765,9 +765,11 @@ class ToolRunner:
         # CLI flags, inject them as environment variables (TOOL_TOKEN, TOOL_SECRET).
         args, env = self._redact_sensitive_args(args, env)
 
-        # Per-host rate limiting — extract target hostname from args
+        # Per-host rate limiting — extract target hostname from args. The
+        # engine may already hold this execution's slot; acquire_for_execution
+        # keeps it to one acquisition rather than two.
         _target_host = next((extract_host(a) for a in args if extract_host(a)), None)
-        PER_HOST_LIMITER.acquire(_target_host)
+        acquire_for_execution(_target_host)
 
         # Record start time
         start_time = time.time()
@@ -1197,9 +1199,10 @@ class ToolRunner:
         # Redact sensitive args from command line (visible in /proc/pid/cmdline)
         args, env = self._redact_sensitive_args(args, env)
 
-        # Per-host rate limiting — extract target hostname from args
+        # Per-host rate limiting — extract target hostname from args. Same
+        # single-acquisition rule as run(): the engine, when present, owns it.
         _target_host = next((extract_host(a) for a in args if extract_host(a)), None)
-        PER_HOST_LIMITER.acquire(_target_host)
+        acquire_for_execution(_target_host)
 
         slog = ScanLogger("tool_runner", engagement_id=self.engagement_id or "")
         slog.tool_start(tool, [f"streaming, timeout={timeout}s"])

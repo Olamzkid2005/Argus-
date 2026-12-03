@@ -101,6 +101,9 @@ class EngagementState:
         self.hypotheses: list[dict] = []
         self._hypothesis_write_failures: int = 0
         self.tool_history: list[ToolExecutionRecord] = []
+        #: Execution ids already recorded. One execution can be observed by the
+        #: engine and by an outer layer; history records it once.
+        self._recorded_execution_ids: set[str] = set()
         self.failed_actions: list[dict] = []
         self.attack_graph: dict = {}
         self._attack_graph_instance: Any | None = attack_graph
@@ -243,7 +246,16 @@ class EngagementState:
     # ── Tool execution tracking ──
 
     def record_tool_execution(self, record: ToolExecutionRecord):
-        """Record a tool execution (replaces ad-hoc tool tracking)."""
+        """Record a tool execution (replaces ad-hoc tool tracking).
+
+        A record that carries an ``execution_id`` is stored once, whatever
+        number of layers observe the same execution.
+        """
+        execution_id = getattr(record, "execution_id", "") or ""
+        if execution_id:
+            if execution_id in self._recorded_execution_ids:
+                return
+            self._recorded_execution_ids.add(execution_id)
         self.tool_history.append(record)
         if record.success:
             self._last_agent_tried_tools.add(record.tool)

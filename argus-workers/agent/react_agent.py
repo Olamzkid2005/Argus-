@@ -2763,8 +2763,15 @@ Based on these findings, what capabilities should the next phase use?
                 )
 
             # ── Record tool execution in EngagementState ──
+            # When the execution boundary is attached it has already recorded
+            # this execution (with its own execution id); recording it again
+            # here would double the history the budget and context read.
+            _engine_owns_recording = (
+                getattr(self.registry, "execution_engine", None) is not None
+            )
             if (
-                _ff_enabled("ENGAGEMENT_STATE", default=False)
+                not _engine_owns_recording
+                and _ff_enabled("ENGAGEMENT_STATE", default=False)
                 and self.engagement_state is not None
                 and hasattr(self.engagement_state, "record_tool_execution")
             ):

@@ -46,6 +46,7 @@ _heavy_deps_patcher = patch.dict(
 )
 _heavy_deps_patcher.start()
 from orchestrator_pkg.orchestrator import Orchestrator
+from runtime.deterministic_runtime import DeterministicRuntime
 
 _heavy_deps_patcher.stop()
 
@@ -71,12 +72,11 @@ def _orch(**overrides):
     return obj
 
 
-# The orchestrator module can exist twice in the test process (loader
-# double-import): patch the namespace the running methods actually read —
-# their own __globals__ — rather than the sys.modules entry, which may point
-# at a different copy. Captured here, before any patch.object replaces the
-# class attribute (with-tuple items apply left to right).
-_ORCH_NS = Orchestrator.run_scan_with_agent.__globals__
+# The deterministic pipeline is called from DeterministicRuntime, which can
+# exist twice in the test process (loader double-import): patch the namespace
+# the running method actually reads — its own __globals__ — rather than the
+# sys.modules entry, which may point at a different copy.
+_DR_NS = DeterministicRuntime.run.__globals__
 
 
 def _raw_finding(title, endpoint, ftype="reflected_xss"):
@@ -115,7 +115,7 @@ class TestFallbackTargetTracking:
             patch(
                 "agent.create_phase_agent", side_effect=[ok_agent, RuntimeError("boom")]
             ),
-            patch.dict(_ORCH_NS, {"execute_scan_pipeline": scan_pipeline}),
+            patch.dict(_DR_NS, {"execute_scan_pipeline": scan_pipeline}),
             patch("feature_flags.is_enabled", return_value=False),
             patch("orchestrator_pkg.orchestrator.emit_thinking"),
         ):
@@ -143,7 +143,7 @@ class TestSafetyNetExclusion:
             patch.object(
                 Orchestrator, "run_scan_with_agent", side_effect=fake_agent_scan
             ),
-            patch.dict(_ORCH_NS, {"execute_scan_pipeline": scan_pipeline}),
+            patch.dict(_DR_NS, {"execute_scan_pipeline": scan_pipeline}),
             patch.object(Orchestrator, "_run_swarm_specialists", return_value=[]),
             patch("feature_flags.is_enabled", return_value=False),
             patch("orchestrator_pkg.orchestrator.emit_thinking"),
@@ -182,7 +182,7 @@ class TestSafetyNetExclusion:
             patch.object(
                 Orchestrator, "run_scan_with_agent", side_effect=fake_agent_scan
             ),
-            patch.dict(_ORCH_NS, {"execute_scan_pipeline": scan_pipeline}),
+            patch.dict(_DR_NS, {"execute_scan_pipeline": scan_pipeline}),
             patch.object(Orchestrator, "_run_swarm_specialists", return_value=[]),
             patch("feature_flags.is_enabled", return_value=False),
             patch("orchestrator_pkg.orchestrator.emit_thinking"),

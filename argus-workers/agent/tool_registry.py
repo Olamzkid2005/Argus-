@@ -18,6 +18,8 @@ class ToolRegistry:
     def __init__(self):
         self._tools: dict[str, Callable] = {}
         self._tool_metadata: dict[str, dict] = {}
+        #: When set, every call is dispatched through this boundary.
+        self._execution_engine = None
 
     def register(self, name: str, func: Callable, metadata: dict = None):
         """Register a callable tool function."""
@@ -100,7 +102,30 @@ class ToolRegistry:
                     f"Tool '{name}' parameter '{pname}' value {value} below min {min_val}"
                 )
 
+    def set_execution_engine(self, engine) -> None:
+        """Route every call through the shared execution boundary.
+
+        The engine owns authorization, dispatch, normalisation and recording;
+        ``dispatch`` below stays the innermost step so schema validation and
+        the tool's own auth/session handling are unchanged.
+        """
+        self._execution_engine = engine
+
+    @property
+    def execution_engine(self):
+        return self._execution_engine
+
     def call(self, name: str, timeout: float | None = None, **kwargs) -> AgentResult:
+        """Call a tool by name, through the boundary when one is attached."""
+        if self._execution_engine is not None:
+            return self._execution_engine.execute(
+                name, args=[], timeout=timeout, **kwargs
+            )
+        return self.dispatch(name, kwargs, timeout)
+
+    def dispatch(
+        self, name: str, kwargs: dict, timeout: float | None = None
+    ) -> AgentResult:
         """Call a tool function by name with arguments.
 
         ``timeout`` is the execution timeout, not a tool parameter. It stayed in
