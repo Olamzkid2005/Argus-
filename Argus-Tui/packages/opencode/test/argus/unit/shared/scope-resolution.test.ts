@@ -10,6 +10,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { PROJECT_ROOT } from "../../../../src/argus/shared/path"
+import { resetTargetValidator } from "../../../../src/argus/shared/target-validator"
 
 const ENV_MODE = "ARGUS_SCOPE_MODE"
 const ENV_TARGETS = "ARGUS_ALLOWED_TARGETS"
@@ -25,6 +26,12 @@ beforeEach(() => {
   // Default to a directory with no argus.config.yaml so the file path is not a
   // variable in most of these tests.
   process.chdir(import.meta.dir)
+  // `TargetValidator.load()` caches the first scope it reads, and
+  // `scopeEnvironment()` reads through the process-wide singleton. Without this
+  // reset a test that sets ARGUS_SCOPE_MODE=allowlist leaves `allowlist` +
+  // empty allowlist cached for every later test file in this process, which
+  // then refuses targets no test configured.
+  resetTargetValidator()
 })
 
 afterEach(() => {
@@ -33,6 +40,7 @@ afterEach(() => {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
   }
+  resetTargetValidator()
 })
 
 async function loadScope() {
