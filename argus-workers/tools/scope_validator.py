@@ -1321,3 +1321,172 @@ def _inherited_port(
         if _host_matches_permission(permission.hostname, parsed.hostname):
             return permission.port
     return None
+
+
+class ExecutionScopeValidator:
+    """The scope decision AEE enforces for one orchestrator's executions.
+
+    The engine needs one validator, but a run can be authorized by two
+    authorities: the engagement's recorded scope (or the environment allowlist)
+    and the scope the orchestrator published from the job payload. Combining
+    them here means the engine authorizes at most what the lower-level
+    ``ToolRunner`` guard authorizes — never more — and that deterministic-only
+    runs, which have no explicit ``authorized_scope`` argument, still carry the
+    engagement's effective authorization.
+
+    Sources, in order:
+
+    1. an explicit ``authorized_scope`` (the caller already resolved it);
+    2. :func:`tools.effective_scope.resolve_effective_scope` — recorded scope,
+       environment allowlist, explicit unscoped override, or deny-all;
+    3. the published run scope (``mode``/``allowed_targets``/``blocked_targets``).
+
+    An unreadable authority stays fail-closed: the run scope is not consulted,
+    because an outage must not turn into a different authorization source.
+    """
+
+    def __init__(
+        self,
+        engagement_id: str,
+        *,
+        authorized_scope: dict | None = None,
+        run_scope: dict | None = None,
+    ) -> None:
+        from tools.effective_scope import (
+            POLICY_ALLOWLIST,
+            POLICY_UNSCOPED,
+            resolve_effective_scope,
+            scope_fingerprint,
+        )
+        from tools.scope_config import normalize_scope
+
+        self.engagement_id = engagement_id or ""
+        self._legacy: ScopeValidator | None = None
+        self._run_scope: tuple[str, list[str], list[str]] | None = None
+        self._unscoped = False
+        self._deny_reason = ""
+        self.source = ""
+        key_parts: list[str] = []
+
+        if authorized_scope:
+            self._legacy = ScopeValidator(
+                self.engagement_id,
+                authorized_scope,
+                scope_resolved=True,
+                policy=POLICY_ALLOWLIST,
+            )
+            self.source = "explicit_authorized_scope"
+            key_parts.append(
+                "explicit:"
+                + scope_fingerprint(
+                    POLICY_ALLOWLIST, normalize_scope(authorized_scope)
+                )
+            )
+        else:
+            effective = resolve_effective_scope(self.engagement_id)
+            self.source = effective.source
+            key_parts.append(effective.fingerprint)
+            if effective.unavailable:
+                self._deny_reason = (
+                    "the engagement's authorization could not be read: "
+                    + (effective.error or "unknown error")
+                )
+            elif effective.policy == POLICY_UNSCOPED:
+                self._unscoped = True
+            elif effective.policy == POLICY_ALLOWLIST and (
+                effective.scope.get("domains") or effective.scope.get("ipRanges")
+            ):
+                self._legacy = ScopeValidator(
+                    self.engagement_id,
+                    effective.scope,
+                    scope_resolved=True,
+                    policy=POLICY_ALLOWLIST,
+                )
+            # deny_all: the engagement states nothing. A published run scope may
+            # still state an authorization (the local/TUI path), checked below.
+
+        if run_scope:
+            mode = str(run_scope.get("mode") or "allowlist").strip().lower()
+            allowed = [str(item) for item in (run_scope.get("allowed_targets") or [])]
+            blocked = [str(item) for item in (run_scope.get("blocked_targets") or [])]
+            if allowed or blocked or mode in ("open", "warn"):
+                self._run_scope = (mode, allowed, blocked)
+                key_parts.append(
+                    "run:"
+                    + json.dumps(
+                        {
+                            "mode": mode,
+                            "allowed": sorted(allowed),
+                            "blocked": sorted(blocked),
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
+
+        self.cache_key = "|".join(key_parts)
+
+    def _check_run_scope(self, target: str) -> None:
+        mode, allowed, blocked = self._run_scope  # type: ignore[misc]
+        if not validate_target_scope(
+            target,
+            self.engagement_id,
+            mode=mode,
+            allowed_targets=allowed,
+            blocked_targets=blocked,
+        ):
+            raise ScopeViolationError(
+                f"Target '{target}' is not authorized by this run's scope "
+                f"(mode={mode})."
+            )
+
+    def validate_target(self, target: str) -> bool:
+        if not target:
+            return True
+        if self._deny_reason:
+            raise ScopeViolationError(
+                f"Target '{target}' rejected: {self._deny_reason}"
+            )
+        if self._legacy is not None:
+            self._legacy.validate_target(target)
+        if self._run_scope is not None:
+            self._check_run_scope(target)
+        if self._legacy is None and self._run_scope is None and not self._unscoped:
+            raise ScopeViolationError(
+                f"Target '{target}' rejected: no authorized scope is configured "
+                f"for engagement {self.engagement_id!r}."
+            )
+        return True
+
+    def validate_safe_target(self, target: str) -> bool:
+        if self._deny_reason:
+            raise ScopeViolationError(
+                f"Target '{target}' rejected: {self._deny_reason}"
+            )
+        if self._legacy is not None:
+            # Scope plus SSRF/scheme checks on the engagement authority.
+            self._legacy.validate_safe_target(target)
+        else:
+            # No engagement authority to check; keep the SSRF/scheme guard
+            # without reopening scope (validate_target below decides scope).
+            ScopeValidator(
+                self.engagement_id,
+                {},
+                scope_resolved=True,
+                policy="unscoped_override",
+            ).validate_safe_target(target)
+        return self.validate_target(target)
+
+
+def build_execution_scope_validator(
+    engagement_id: str,
+    *,
+    authorized_scope: dict | None = None,
+    run_scope: dict | None = None,
+) -> ExecutionScopeValidator:
+    """Build the scope validator every AEE-managed path runs behind."""
+    return ExecutionScopeValidator(
+        engagement_id,
+        authorized_scope=authorized_scope,
+        run_scope=run_scope,
+    )

@@ -12,6 +12,8 @@ from __future__ import annotations
 import time
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from models.recon_context import ReconContext
 from orchestrator_pkg.orchestrator import Orchestrator
 from runtime.deterministic_runtime import DeterministicRuntime
@@ -79,6 +81,11 @@ def _orch(tool_runner=None):
     orch = object.__new__(Orchestrator)
     orch.engagement_id = "aee-deterministic-paths"
     orch.tool_runner = tool_runner or FakeToolRunner()
+    # The run scope the orchestrator publishes from the job payload. Without it
+    # the resolved authority is deny-all and the engine correctly blocks.
+    orch.scope_mode = "allowlist"
+    orch.allowed_targets = ["example.com"]
+    orch.blocked_targets = []
     orch.trace_id = None
     orch.start_time = time.time()
     orch.bug_bounty_mode = False
@@ -221,3 +228,172 @@ class TestSafetyNet:
 
         assert spy.runners == [orch.tool_runner]
         assert not hasattr(orch, "_execution_engine")
+
+
+class TestExecutionScopeAuthorization:
+    """The engine's scope authority is the real one, on every deterministic path.
+
+    Each test drives the orchestrator method and then inspects whether the
+    inner runner was reached: an unauthorized target must be stopped at the
+    engine boundary, not merely produce a finding-less result downstream.
+    """
+
+    def test_unauthorized_deterministic_only_target_is_never_dispatched(self):
+        orch = _orch()
+        spy = PipelineSpy()
+
+        with (
+            patch.dict(_DR_NS, {"execute_scan_pipeline": spy}),
+            patch("feature_flags.is_enabled", side_effect=_flags(True)),
+            patch("orchestrator_pkg.custom_rules.CustomRulesService"),
+            patch("orchestrator_pkg.orchestrator.emit_thinking"),
+            patch.object(Orchestrator, "_publish_scope", return_value=None),
+        ):
+            orch.run_scan(
+                {
+                    "type": "scan",
+                    "targets": ["https://evil.test"],
+                    "budget": {},
+                    "recon_context": ReconContext(target_url="https://evil.test"),
+                    "scan_mode": "deterministic",
+                }
+            )
+
+        assert spy.runners, "the deterministic pipeline never ran"
+        assert spy.runners[0]._engine.scope_validator is not None
+        assert orch.tool_runner.calls == []
+        last = orch.engagement_state.tool_history[-1]
+        assert last.tool == "nuclei"
+        assert last.success is False
+        assert last.status == "scope_error"
+
+    def test_unauthorized_per_target_fallback_target_is_never_dispatched(self):
+        orch = _orch()
+        agent = MagicMock()
+        agent.run.side_effect = RuntimeError("llm unavailable")
+        spy = PipelineSpy()
+
+        with (
+            patch("agent.create_phase_agent", return_value=agent),
+            patch.dict(_DR_NS, {"execute_scan_pipeline": spy}),
+            patch("feature_flags.is_enabled", side_effect=_flags(True)),
+            patch("orchestrator_pkg.orchestrator.emit_thinking"),
+        ):
+            orch.run_scan_with_agent(
+                ["https://evil.test"],
+                ReconContext(target_url="https://evil.test"),
+                "high",
+            )
+
+        assert orch._agent_fallback_targets == {"https://evil.test"}
+        assert spy.runners, "the fallback pipeline never ran"
+        assert orch.tool_runner.calls == []
+        assert orch.engagement_state.tool_history[-1].status == "scope_error"
+
+    def test_unauthorized_safety_net_target_is_never_dispatched(self):
+        orch = _orch()
+
+        def fake_agent_scan(*args, **kwargs):
+            orch._agent_fallback_targets = set()
+            orch._agent_tried_tools_by_target = {"https://evil.test": {"nuclei"}}
+            orch._agent_tried_tools = {"nuclei"}
+            return []
+
+        spy = PipelineSpy()
+        with (
+            patch.object(
+                Orchestrator, "run_scan_with_agent", side_effect=fake_agent_scan
+            ),
+            patch.dict(_DR_NS, {"execute_scan_pipeline": spy}),
+            patch.object(Orchestrator, "_run_swarm_specialists", return_value=[]),
+            patch("feature_flags.is_enabled", side_effect=_flags(True)),
+            patch("orchestrator_pkg.orchestrator._emit_scan_metrics"),
+            patch("orchestrator_pkg.orchestrator.emit_thinking"),
+        ):
+            orch._run_scan_with_fallback(
+                ["https://evil.test"],
+                ReconContext(target_url="https://evil.test"),
+                {},
+                "high",
+                {},
+            )
+
+        assert spy.runners, "the safety-net pipeline never ran"
+        assert spy.runners[0]._engine.scope_validator is not None
+        assert orch.tool_runner.calls == []
+        assert orch.engagement_state.tool_history[-1].status == "scope_error"
+
+    def test_scope_change_rebuilds_the_engine_instead_of_reusing_it(self):
+        orch = _orch()
+        with patch("feature_flags.is_enabled", side_effect=_flags(True)):
+            first = orch._pipeline_execution_engine()
+        assert first.scope_validator.validate_target("https://example.com")
+
+        orch.allowed_targets = ["other.test"]
+        with patch("feature_flags.is_enabled", side_effect=_flags(True)):
+            second = orch._pipeline_execution_engine()
+
+        assert second is not first
+        assert second.scope_validator.validate_target("https://other.test")
+        with pytest.raises(Exception):
+            second.scope_validator.validate_target("https://example.com")
+
+    def test_no_configured_authority_denies_before_dispatch(self, monkeypatch):
+        for name in (
+            "ARGUS_ALLOW_UNSCOPED",
+            "ARGUS_SCOPE_MODE",
+            "ARGUS_ALLOWED_TARGETS",
+            "ARGUS_BLOCKED_TARGETS",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        orch = _orch()
+        orch.allowed_targets = None
+        orch.blocked_targets = None
+        orch.scope_mode = "allowlist"
+
+        with patch("feature_flags.is_enabled", side_effect=_flags(True)):
+            engine = orch._pipeline_execution_engine()
+        result = EngineToolRunner(engine).run(
+            "nuclei", ["https://example.com"], timeout=5
+        )
+
+        assert result.success is False
+        assert result.status == ToolStatus.SCOPE_ERROR
+        assert orch.tool_runner.calls == []
+
+    def test_streaming_is_authorized_before_the_inner_runner(self):
+        orch = _orch()
+        with patch("feature_flags.is_enabled", side_effect=_flags(True)):
+            engine = orch._pipeline_execution_engine()
+        lines: list[str] = []
+
+        result = EngineToolRunner(engine).run_streaming(
+            "nuclei", ["https://evil.test"], 5, lines.append
+        )
+
+        assert result.success is False
+        assert result.status == ToolStatus.SCOPE_ERROR
+        assert orch.tool_runner.calls == []
+        assert lines == []
+
+    def test_agent_and_deterministic_paths_share_one_resolved_validator(self):
+        orch = _orch()
+        agent = MagicMock()
+        agent.run.return_value = []
+
+        with (
+            patch("agent.create_phase_agent", return_value=agent),
+            patch("feature_flags.is_enabled", side_effect=_flags(True)),
+            patch("orchestrator_pkg.orchestrator.emit_thinking"),
+        ):
+            orch.run_scan_with_agent(
+                ["https://example.com"],
+                ReconContext(target_url="https://example.com"),
+                "high",
+            )
+
+        agent_engine = agent.registry.set_execution_engine.call_args.args[0]
+        assert agent_engine.scope_validator is orch._execution_engine.scope_validator
+        assert agent_engine.scope_validator.validate_target("https://example.com") is True
+        with pytest.raises(Exception):
+            agent_engine.scope_validator.validate_target("https://evil.test")

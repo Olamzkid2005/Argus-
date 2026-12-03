@@ -497,12 +497,42 @@ class Orchestrator:
         )
         return svc.save(findings)
 
+    def _execution_scope_validator(self, authorized_scope=None):
+        """One scope authority for every AEE-managed execution in this run.
+
+        Deterministic-only scans, the per-target fallback and the safety net
+        do not carry an ``authorized_scope`` argument; the agent pass may. They
+        all resolve through here so the engine enforces the engagement's
+        effective authorization plus the run scope the orchestrator published,
+        instead of falling back to a scope-less boundary. An unreadable
+        authority is a deny-all validator, never a wider fallback.
+        """
+        from tools.scope_validator import build_execution_scope_validator
+
+        allowed = getattr(self, "allowed_targets", None)
+        blocked = getattr(self, "blocked_targets", None)
+        mode = getattr(self, "scope_mode", None)
+        run_scope = None
+        if allowed is not None or blocked is not None or mode in ("open", "warn"):
+            run_scope = {
+                "mode": mode or "allowlist",
+                "allowed_targets": allowed,
+                "blocked_targets": blocked,
+            }
+        return build_execution_scope_validator(
+            self.engagement_id,
+            authorized_scope=authorized_scope,
+            run_scope=run_scope,
+        )
+
     def _pipeline_execution_engine(self, authorized_scope=None):
         """The engine every deterministic pipeline execution runs behind.
 
-        One instance per orchestrator: the deterministic-only scan, the
-        per-target fallback and the safety net all reach ``execute_scan_pipeline``
-        through it, so none of them can dispatch a tool around the boundary.
+        One instance per orchestrator scope: the deterministic-only scan, the
+        per-target fallback and the safety net all reach
+        ``execute_scan_pipeline`` through it, so none of them can dispatch a
+        tool around the boundary. The engine is rebuilt when the effective
+        scope changes, so a stale authorization cannot carry into a later run.
         Returns ``None`` when CLEAN_ORCHESTRATOR is off — that is the legacy
         direct-pipeline path, deliberately preserved as a real fallback.
         """
@@ -510,13 +540,23 @@ class Orchestrator:
 
         if not _ff_enabled("CLEAN_ORCHESTRATOR", default=False):
             return None
+
+        scope_validator = self._execution_scope_validator(authorized_scope)
+        cache_key = scope_validator.cache_key
         engine = getattr(self, "_execution_engine", None)
-        if engine is not None:
+        if engine is not None and (
+            getattr(self, "_execution_engine_scope_key", None) == cache_key
+        ):
             return engine
+        if engine is not None:
+            logger.info(
+                "Rebuilding execution engine: scope authority changed (%s -> %s)",
+                getattr(self, "_execution_engine_scope_key", ""),
+                cache_key,
+            )
 
         from runtime import ExecutionEngine
         from runtime.rate_limiter import PER_HOST_LIMITER
-        from tools.scope_validator import ScopeValidator
 
         state = getattr(self, "engagement_state", None)
         if state is None:
@@ -527,12 +567,11 @@ class Orchestrator:
 
         self._execution_engine = ExecutionEngine(
             tool_runner=self.tool_runner,
-            scope_validator=ScopeValidator(self.engagement_id, authorized_scope)
-            if authorized_scope
-            else None,
+            scope_validator=scope_validator,
             engagement_state=state,
             rate_limiter=PER_HOST_LIMITER,
         )
+        self._execution_engine_scope_key = cache_key
         return self._execution_engine
 
     def _run_deterministic_pipeline(
@@ -639,6 +678,12 @@ class Orchestrator:
                         _state = EngagementState(self.engagement_id)
                         self.engagement_state = _state
 
+                    # One resolved authority for the agent pass and every
+                    # deterministic fallback that follows it.
+                    _scope_validator = self._execution_scope_validator(
+                        authorized_scope
+                    )
+
                     # The registry is only the innermost dispatcher now: it
                     # keeps schema validation and tool auth, while the engine
                     # owns authorization, dispatch, timeout and recording.
@@ -646,11 +691,7 @@ class Orchestrator:
                         dispatcher=lambda name, _args, kwargs, timeout, _registry=agent.registry: (
                             _registry.dispatch(name, kwargs, timeout)
                         ),
-                        scope_validator=ScopeValidator(
-                            self.engagement_id, authorized_scope
-                        )
-                        if authorized_scope
-                        else None,
+                        scope_validator=_scope_validator,
                         engagement_state=_state,
                         rate_limiter=_PER_HOST_LIMITER,
                     )
@@ -661,14 +702,11 @@ class Orchestrator:
                     # borrowing the registry dispatcher.
                     self._execution_engine = ExecutionEngine(
                         tool_runner=self.tool_runner,
-                        scope_validator=ScopeValidator(
-                            self.engagement_id, authorized_scope
-                        )
-                        if authorized_scope
-                        else None,
+                        scope_validator=_scope_validator,
                         engagement_state=_state,
                         rate_limiter=_PER_HOST_LIMITER,
                     )
+                    self._execution_engine_scope_key = _scope_validator.cache_key
                 else:
                     # Legacy scope validation wrapper (backward compatible)
                     if authorized_scope:
