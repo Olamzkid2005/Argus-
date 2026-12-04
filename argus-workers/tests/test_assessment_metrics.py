@@ -1,12 +1,10 @@
-"""Phase 5 v1 assessment metrics: fixture-row tests.
+"""Phase 5 v1 assessment metrics: fixture-row and contract tests.
 
-Every case seeds rows into the real schema and reads them through the module.
-No engagement is scanned: the value of these tests is the contract, not a scan.
-Two cases use a recording cursor instead of PostgreSQL: one for a malformed
-``reproduced`` row (the DB CHECK refuses to store it) and one to prove the module
-issues only SELECT statements.
-
-Skipped when no PostgreSQL is reachable; ``pg_dsn`` starts an ephemeral cluster.
+The fixture cases seed rows into the real schema (marked ``requires_db``). The
+contract cases drive the same code through a recording cursor, so the full-suite
+job — which deselects database tests — still exercises every classification
+rule. Two of those cases cannot use PostgreSQL at all: a malformed ``reproduced``
+row (the DB CHECK refuses to store it) and the read-only statement check.
 """
 
 from __future__ import annotations
@@ -22,7 +20,7 @@ from database.migrations.runner import run_migrations
 from metrics.assessment_metrics import compute_assessment_metrics
 from tests.continuity_support import active_dsn
 
-pytestmark = [pytest.mark.integration, pytest.mark.requires_db]
+pytestmark = [pytest.mark.integration]
 
 TARGET_PREFIX = "metrics-test"
 NULL_TOOL_PREFIX = "metrics-test-null"
@@ -109,7 +107,7 @@ class _Seed:
         """Insert a finding and return its UUID.
 
         The default endpoint is unique per row: the dedup key includes it, and
-        five findings on one endpoint would collapse into one row.
+        several findings on one endpoint would collapse into one row.
         """
         finding_id = str(uuid.uuid4())
         if endpoint is None:
@@ -221,6 +219,291 @@ class _Seed:
             )
 
 
+class _FakeRows:
+    """The rows the module would read, for a database-free contract test."""
+
+    def __init__(
+        self,
+        *,
+        engagement: tuple[datetime | None, datetime | None] | None = None,
+        findings: list[tuple[str, str, str]] | None = None,
+        attempts: list[tuple] | None = None,
+        tools: list[tuple] | None = None,
+        unscoped: tuple[int] = (0,),
+        budget: tuple | None = None,
+    ) -> None:
+        self.engagement = engagement
+        self.findings = findings or []
+        self.attempts = attempts or []
+        self.tools = tools or []
+        self.unscoped = unscoped
+        self.budget = budget
+        self.statements: list[str] = []
+
+    def __call__(self, *args, **kwargs):
+        outer = self
+
+        class Cursor:
+            def execute(self, sql, params=None):
+                self.statement = " ".join(str(sql).split()).upper()
+                outer.statements.append(self.statement)
+
+            def fetchone(self):
+                if "FROM ENGAGEMENTS" in self.statement:
+                    return outer.engagement
+                if "ENGAGEMENT_ID IS NULL" in self.statement:
+                    return outer.unscoped
+                if "FROM ENGAGEMENT_BUDGET_USAGE" in self.statement:
+                    return outer.budget
+                return None
+
+            def fetchall(self):
+                if "FROM FINDINGS" in self.statement:
+                    return outer.findings
+                if "FROM VERIFICATION_RESULTS" in self.statement:
+                    return outer.attempts
+                if "FROM TOOL_METRICS" in self.statement:
+                    return outer.tools
+                return []
+
+        @contextmanager
+        def factory():
+            yield Cursor()
+
+        return factory()
+
+
+def _full_rows() -> _FakeRows:
+    """Rows for one engagement that exercise every rule and every metric."""
+    now = datetime.now(UTC)
+    return _FakeRows(
+        engagement=(now - timedelta(seconds=120), None),
+        findings=[
+            ("f-verified", "https://API.Example.Test/a", "PENDING"),
+            ("f-rejected", "https://api.example.test/b", "PENDING"),
+            ("f-not-measured", "not a url", "PENDING"),
+            ("f-suspected", "", "PENDING"),
+            ("f-claim", "https://api.example.test/c", "CONFIRMED"),
+        ],
+        attempts=[
+            (
+                "f-verified",
+                "reproduced",
+                "sql-injection-differential-response",
+                "1",
+                "finding_verifier.sqli_differential",
+                "1",
+                now - timedelta(seconds=60),
+            ),
+            (
+                "f-rejected",
+                "not_reproduced",
+                "sql-injection-differential-response",
+                "1",
+                "finding_verifier.sqli_differential",
+                "1",
+                now,
+            ),
+            ("f-not-measured", "blocked", "", "", "", "", now),
+            (
+                "",
+                "reproduced",
+                "sql-injection-differential-response",
+                "1",
+                "finding_verifier.sqli_differential",
+                "1",
+                now,
+            ),
+        ],
+        tools=[("nuclei", 2, 1), ("ffuf", 1, 1)],
+        unscoped=(1,),
+        budget=(3, 1, 0, 0, 600, 400, 0.42, True),
+    )
+
+
+class TestContractWithoutDatabase:
+    """Drive compute() through its real response path without PostgreSQL."""
+
+    def test_a_full_report_uses_every_recorded_row(self):
+        metrics = compute_assessment_metrics(
+            "5f2b1a2e-0000-4000-8000-000000000003",
+            cursor_factory=_full_rows(),
+        )
+
+        assert metrics.available is True
+        part = metrics.findings
+        assert (part.verified, part.rejected, part.not_measured, part.suspected) == (
+            1,
+            1,
+            1,
+            2,
+        )
+        assert part.total == 5
+        assert part.claims_without_attempt == 1
+        assert part.unverified_rejected_claims == 0
+        assert part.rejected_with_other_attempts == 0
+        assert part.orphan_attempts == 1
+        assert part.invalid_reproduced_attempts == 0
+        assert part.status_counts == {"PENDING": 4, "CONFIRMED": 1}
+        assert (
+            part.verified + part.rejected + part.not_measured + part.suspected
+            == part.total
+        )
+
+    def test_the_full_report_measures_the_remaining_metrics(self):
+        metrics = compute_assessment_metrics(
+            "5f2b1a2e-0000-4000-8000-000000000004",
+            cursor_factory=_full_rows(),
+        )
+
+        # Every engagement attempt qualifies, including the orphan one: the
+        # rate is about validator outcomes, not about the finding it names.
+        validation = metrics.validation_success_rate
+        assert validation.available is True
+        assert validation.value == pytest.approx(2 / 3)
+        assert validation.numerator == 2
+        assert validation.denominator == 3
+
+        assert metrics.attempt_mix.total == 4
+        assert metrics.attempt_mix.available is True
+        assert metrics.attempt_mix.counts["reproduced"] == 2
+        assert metrics.attempt_mix.share("blocked") == pytest.approx(0.25)
+
+        surfaces = {row.host: row for row in metrics.surfaces.rows}
+        assert surfaces["api.example.test"].total == 3
+        assert surfaces["api.example.test"].verified == 1
+        assert surfaces["unparsed"].total == 2
+
+        tools = {row.tool_name: row for row in metrics.tools.rows}
+        assert tools["nuclei"].success_rate == pytest.approx(0.5)
+        assert tools["ffuf"].success_rate == pytest.approx(1.0)
+        assert metrics.tools.unscoped.value == 1
+
+        assert metrics.tokens.value == 1000
+        assert metrics.cost_usd.value == pytest.approx(0.42)
+        assert metrics.cost_usd.complete is True
+        assert metrics.fallback_rate.value == pytest.approx(1 / 3)
+        assert metrics.tokens_per_verified_finding.value == pytest.approx(1000.0)
+        assert metrics.tokens_per_verified_finding.label == (
+            "aggregate_engagement_tokens_per_verified_finding"
+        )
+        assert 55 <= metrics.time_to_first_verified_seconds.value <= 65
+        assert metrics.verification_scope == "agent_path"
+        assert "VerificationAgent" in metrics.verification_scope_note
+        assert metrics.unsupported_metrics
+
+    def test_an_empty_engagement_is_available_not_unavailable(self):
+        now = datetime.now(UTC)
+        rows = _FakeRows(engagement=(now, None))
+
+        metrics = compute_assessment_metrics(
+            "5f2b1a2e-0000-4000-8000-000000000005",
+            cursor_factory=rows,
+        )
+
+        assert metrics.available is True
+        assert metrics.findings.available is True
+        assert metrics.findings.total == 0
+        assert metrics.findings.status_counts == {}
+        assert metrics.attempt_mix.available is False
+        assert metrics.attempt_mix.reason == "no_attempts"
+        assert metrics.surfaces.available is True
+        assert metrics.surfaces.rows == ()
+        assert metrics.tools.available is False
+        assert metrics.tools.reason == "no_tool_metric_rows"
+        assert metrics.tokens.available is False
+        assert metrics.tokens.reason == "no_budget_row"
+        assert metrics.time_to_first_verified_seconds.reason == ("no_verified_finding")
+
+    def test_an_unknown_engagement_is_unavailable(self):
+        rows = _FakeRows(engagement=None)
+
+        metrics = compute_assessment_metrics(
+            "5f2b1a2e-0000-4000-8000-000000000006",
+            cursor_factory=rows,
+        )
+
+        assert metrics.available is False
+        assert metrics.reason == "engagement_not_found"
+        assert metrics.findings.verified is None
+
+    def test_a_malformed_reproduced_row_is_refused(self):
+        rows = _FakeRows(
+            engagement=(datetime.now(UTC), None),
+            findings=[("f-1", "https://a.test/x", "PENDING")],
+            attempts=[("f-1", "reproduced", "", "", "", "", datetime.now(UTC))],
+        )
+
+        part = compute_assessment_metrics(
+            "5f2b1a2e-0000-4000-8000-000000000001",
+            cursor_factory=rows,
+        ).findings
+
+        assert part.verified == 0
+        assert part.invalid_reproduced_attempts == 1
+        assert part.not_measured == 1
+        assert part.suspected == 0
+
+    def test_the_module_issues_only_select_statements(self):
+        rows = _full_rows()
+        compute_assessment_metrics(
+            "5f2b1a2e-0000-4000-8000-000000000007",
+            cursor_factory=rows,
+        )
+
+        assert rows.statements
+        for statement in rows.statements:
+            assert statement.startswith("SELECT"), statement
+            for keyword in ("INSERT", "UPDATE", "DELETE", "UPSERT"):
+                assert keyword not in statement, statement
+
+    def test_a_local_engagement_id_never_touches_the_store(self):
+        rows = _FakeRows()
+
+        metrics = compute_assessment_metrics("ENG-mx4emgog-27", cursor_factory=rows)
+
+        assert metrics.available is False
+        assert metrics.reason == "engagement_id_not_uuid"
+        assert rows.statements == []
+
+    def test_a_local_run_never_touches_the_store(self):
+        rows = _FakeRows()
+
+        metrics = compute_assessment_metrics(
+            "5f2b1a2e-0000-4000-8000-000000000008",
+            local_mode=True,
+            cursor_factory=rows,
+        )
+
+        assert metrics.available is False
+        assert metrics.reason == "local_mode_has_no_verification_results"
+        assert metrics.findings.verified is None
+        assert metrics.validation_success_rate.value is None
+        assert metrics.attempt_mix.available is False
+        assert metrics.surfaces.rows == ()
+        assert metrics.surfaces.available is False
+        assert metrics.tools.rows == ()
+        assert metrics.tools.available is False
+        assert metrics.tokens.value is None
+        assert metrics.cost_usd.value is None
+        assert metrics.fallback_rate.value is None
+        assert metrics.tokens_per_verified_finding.value is None
+        assert metrics.time_to_first_verified_seconds.value is None
+        assert metrics.unscoped_tool_metric_rows.value is None
+        assert metrics.verification_scope == "agent_path"
+        assert "VerificationAgent" in metrics.verification_scope_note
+        assert rows.statements == []
+
+    def test_a_missing_engagement_id_is_unavailable(self):
+        rows = _FakeRows()
+
+        metrics = compute_assessment_metrics("", cursor_factory=rows)
+
+        assert metrics.available is False
+        assert metrics.reason == "engagement_id_missing"
+        assert rows.statements == []
+
+
 @pytest.fixture(scope="module")
 def database(pg_dsn):
     """Activate the test DSN for the module and migrate it once."""
@@ -237,53 +520,7 @@ def seed(database, pg_dsn):
     rows.close()
 
 
-class _RecordingFactory:
-    """A cursor factory that returns fixed rows and records the statements."""
-
-    def __init__(self) -> None:
-        self.statements: list[str] = []
-
-    def __call__(self, *args, **kwargs):
-        outer = self
-
-        class Cursor:
-            def execute(self, sql, params=None):
-                self.statement = " ".join(str(sql).split()).upper()
-                outer.statements.append(self.statement)
-
-            def fetchone(self):
-                if "FROM ENGAGEMENTS" in self.statement:
-                    return (None, None)
-                if "ENGAGEMENT_ID IS NULL" in self.statement:
-                    return (0,)
-                if "FROM ENGAGEMENT_BUDGET_USAGE" in self.statement:
-                    return None
-                return None
-
-            def fetchall(self):
-                if "FROM FINDINGS" in self.statement:
-                    return [("f-1", "https://a.test/x", "PENDING")]
-                if "FROM VERIFICATION_RESULTS" in self.statement:
-                    return [
-                        (
-                            "f-1",
-                            "reproduced",
-                            "",
-                            "",
-                            "",
-                            "",
-                            datetime.now(UTC),
-                        )
-                    ]
-                return []
-
-        @contextmanager
-        def factory():
-            yield Cursor()
-
-        return factory()
-
-
+@pytest.mark.requires_db
 class TestFindingPartition:
     def test_categories_are_exhaustive_and_disjoint(self, seed):
         engagement = seed.engagement()
@@ -386,18 +623,6 @@ class TestFindingPartition:
         assert part.suspected == 1
         assert part.unverified_rejected_claims == 1
 
-    def test_a_malformed_reproduced_row_is_refused(self):
-        factory = _RecordingFactory()
-        metrics = compute_assessment_metrics(
-            "5f2b1a2e-0000-4000-8000-000000000001", cursor_factory=factory
-        )
-
-        part = metrics.findings
-        assert part.verified == 0
-        assert part.invalid_reproduced_attempts == 1
-        assert part.not_measured == 1
-        assert part.suspected == 0
-
     def test_an_orphan_attempt_is_counted_not_bucketed(self, seed):
         engagement = seed.engagement()
         seed.attempt(engagement, "", "blocked")
@@ -414,6 +639,7 @@ class TestFindingPartition:
         )
 
 
+@pytest.mark.requires_db
 class TestValidationAndBudget:
     def test_validation_excludes_non_negative_attempts(self, seed):
         engagement = seed.engagement()
@@ -515,6 +741,7 @@ class TestValidationAndBudget:
         assert metrics.tokens.value == 10
 
 
+@pytest.mark.requires_db
 class TestToolHealth:
     def test_tool_success_rate_excludes_and_counts_unscoped_rows(self, seed):
         engagement = seed.engagement(
@@ -546,6 +773,7 @@ class TestToolHealth:
         assert tools.rows == ()
 
 
+@pytest.mark.requires_db
 class TestTimeToFirstVerified:
     def test_time_is_measured_from_execution_start(self, seed):
         started = datetime.now(UTC) - timedelta(seconds=120)
@@ -587,15 +815,8 @@ class TestTimeToFirstVerified:
         assert metric.value is None
         assert metric.reason.startswith("inconsistent_clock:")
 
-    def test_no_verified_finding_is_unavailable(self, seed):
-        engagement = seed.engagement(started_at=datetime.now(UTC))
 
-        metric = compute_assessment_metrics(engagement).time_to_first_verified_seconds
-
-        assert metric.available is False
-        assert metric.reason == "no_verified_finding"
-
-
+@pytest.mark.requires_db
 class TestSurfaces:
     def test_findings_group_by_normalized_host(self, seed):
         engagement = seed.engagement()
@@ -614,6 +835,7 @@ class TestSurfaces:
         assert surfaces.available is True
 
 
+@pytest.mark.requires_db
 class TestScopeAndAvailability:
     def test_repeated_computation_is_identical(self, seed):
         engagement = seed.engagement()
@@ -641,33 +863,6 @@ class TestScopeAndAvailability:
         assert (two.findings.verified, two.findings.suspected) == (0, 1)
         assert two.tokens.available is False
         assert two.tokens.reason == "no_budget_row"
-
-    def test_local_mode_is_unavailable_not_zero(self, seed):
-        engagement = seed.engagement()
-        finding = seed.finding(engagement)
-        seed.attempt(engagement, finding, "reproduced")
-
-        metrics = compute_assessment_metrics(engagement, local_mode=True)
-
-        assert metrics.available is False
-        assert metrics.reason == "local_mode_has_no_verification_results"
-        assert metrics.findings.verified is None
-        assert metrics.findings.total is None
-        assert metrics.validation_success_rate.value is None
-        assert metrics.validation_success_rate.available is False
-        assert metrics.attempt_mix.available is False
-        assert metrics.surfaces.rows == ()
-        assert metrics.surfaces.available is False
-        assert metrics.tools.rows == ()
-        assert metrics.tools.available is False
-        assert metrics.tokens.value is None
-        assert metrics.cost_usd.value is None
-        assert metrics.fallback_rate.value is None
-        assert metrics.tokens_per_verified_finding.value is None
-        assert metrics.time_to_first_verified_seconds.value is None
-        assert metrics.unscoped_tool_metric_rows.value is None
-        assert metrics.verification_scope == "agent_path"
-        assert "VerificationAgent" in metrics.verification_scope_note
 
     def test_an_empty_engagement_is_available_with_zero_findings(self, seed):
         engagement = seed.engagement()
@@ -697,18 +892,6 @@ class TestScopeAndAvailability:
         assert metrics.reason == "engagement_not_found"
         assert metrics.findings.verified is None
 
-    def test_a_local_engagement_id_is_unavailable(self):
-        metrics = compute_assessment_metrics("ENG-mx4emgog-27")
-
-        assert metrics.available is False
-        assert metrics.reason == "engagement_id_not_uuid"
-
-    def test_an_empty_engagement_id_is_unavailable(self):
-        metrics = compute_assessment_metrics("")
-
-        assert metrics.available is False
-        assert metrics.reason == "engagement_id_missing"
-
     def test_deferred_metrics_are_named_not_guessed(self, seed):
         engagement = seed.engagement()
 
@@ -718,16 +901,3 @@ class TestScopeAndAvailability:
         assert any(item.startswith("per_pass_metrics") for item in deferred)
         assert any(item.startswith("provider_model_breakdown") for item in deferred)
         assert any(item.startswith("per_finding_tokens") for item in deferred)
-
-    def test_the_module_issues_only_select_statements(self):
-        factory = _RecordingFactory()
-        compute_assessment_metrics(
-            "5f2b1a2e-0000-4000-8000-000000000002",
-            cursor_factory=factory,
-        )
-
-        assert factory.statements
-        for statement in factory.statements:
-            assert statement.startswith("SELECT"), statement
-            for keyword in ("INSERT", "UPDATE", "DELETE", "UPSERT"):
-                assert keyword not in statement, statement
