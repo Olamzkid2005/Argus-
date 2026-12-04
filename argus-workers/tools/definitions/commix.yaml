@@ -12,6 +12,8 @@ parameters:
     description: "Target URL"
     required: true
     flag: "--url"
+heads_up:
+  - "--crawl=2 makes the tool fetch up to two levels of the target's pages to find injection points"
 capabilities:
   - command_injection
 signal_quality: PROBABLE

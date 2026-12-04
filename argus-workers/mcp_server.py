@@ -369,6 +369,7 @@ class ToolDefinition:
         target_kind: str = "any",
         phases: list[str] = None,
         pipeline_step: bool = False,
+        heads_up: tuple[str, ...] = (),
         disabled_reason: str | None = None,
         execution_state_assessed: bool = False,
     ):
@@ -415,6 +416,12 @@ class ToolDefinition:
         #: True when this entry names an in-process pipeline step rather than an
         #: executable (see tool_definitions.is_pipeline_step).
         self.pipeline_step = pipeline_step
+        #: Operational warnings for the planner: the authored `heads_up`
+        #: entries from the tool's YAML, plus the notes derived from the
+        #: declarative fields. The merged registry assigns these from
+        #: ``tool_definitions.ToolDefinition.heads_up_notes()`` so the MCP
+        #: listing and ``docs/llms.txt`` cannot disagree about a tool.
+        self.heads_up = tuple(heads_up or ())
         #: True when the caller just recomputed execution state from the
         #: filesystem/PATH (the MCP bridge's re-registration path). A fresh
         #: assessment is allowed to *clear* a stale ``disabled_reason``;
@@ -487,6 +494,11 @@ class ToolDefinition:
         }
         if self.disabled_reason:
             result["disabled_reason"] = self.disabled_reason
+        # Published so the planner sees the same warnings as the discovery
+        # document: a tool that sends traffic, needs credentials or produces
+        # unverified observations must not look harmless in this listing.
+        if self.heads_up:
+            result["heads_up"] = list(self.heads_up)
         if self.phases:
             result["phases"] = self.phases
         # Strip None values for cleaner output
@@ -988,6 +1000,7 @@ class MCPServer:
                     priority=data.get("priority"),
                     cost=data.get("cost"),
                     risk_level=data.get("risk_level"),
+                    heads_up=tuple(data.get("heads_up") or ()),
                 )
                 self.register_tool(tool)
                 logger.info("Loaded tool definition: %s", tool.name)
@@ -1067,6 +1080,10 @@ class MCPServer:
             # must not keep a reason stamped by an earlier registration.
             reason = tool_unavailability_reason(name)
             tool.disabled_reason = reason
+            # The declarative registry owns the warning derivation; copying its
+            # answer here is what keeps the MCP listing and docs/llms.txt
+            # identical instead of growing a second set of rules.
+            tool.heads_up = tuple(declared.heads_up_notes())
             if reason:
                 disabled.append(name)
 
@@ -1107,6 +1124,8 @@ class MCPServer:
                 tool.optional_env = existing.optional_env
             if not tool.dependencies:
                 tool.dependencies = existing.dependencies
+            if not tool.heads_up:
+                tool.heads_up = existing.heads_up
         self._tools[tool.name] = tool
         self._execution_stats[tool.name] = {
             "calls": 0,

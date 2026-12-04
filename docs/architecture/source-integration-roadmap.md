@@ -351,7 +351,7 @@ reliability and measurement (1, 5) must exist before any autonomy claim (10, 3) 
 | Phase | Status | Branch | PR | CI | Notes |
 |---|---|---|---|---|---|
 | 0 — Audit | **Complete** (2026-12-04) | — | — | — | This document |
-| 8 — Tool discovery | Not started | | | | First in the proposed order |
+| 8 — Tool discovery | **Complete** | `feat/phase-8-agent-tool-discovery` | | | `heads_up` on `ToolDefinition` + `heads_up_notes()`; authored YAML entries in 15 definitions; MCP listing publishes the same notes; generated `docs/llms.txt`; CI drift check; 3 test modules |
 | 4 — Command surface | Not started | | | | |
 | 5 — Metrics | Not started | | | | |
 | 6 — Engagement policy | Not started | | | | Foundational security gap |

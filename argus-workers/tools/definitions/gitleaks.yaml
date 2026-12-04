@@ -21,6 +21,8 @@ parameters:
     required: false
     flag: "--max-target-megabytes"
 target_kind: path
+heads_up:
+  - "read-only: analyses local files and sends no traffic to the target host"
 capabilities:
   - secret_detection
 signal_quality: CONFIRMED

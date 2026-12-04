@@ -616,6 +616,9 @@ jobs:
       - name: Validate tool definition alignment (Python vs TUI)
         run: python3 scripts/validate_tool_alignment.py --check
 
+      - name: Check the agent discovery document matches the tool registry
+        run: python3 scripts/generate_llms_txt.py --check
+
   fixture-smoke:
     name: Python Workers (fixture smoke)
     # Run independently of python-tests — fixture smoke tests verify fixture web app

@@ -185,6 +185,7 @@ _register(ToolDefinition(
     priority=70,
     cost="low",
     risk_level="low",
+    heads_up=("read-only: analyses local files and sends no traffic to the target host",),
 ))
 
 # ── brakeman (from brakeman.yaml) ──
@@ -205,6 +206,7 @@ _register(ToolDefinition(
     priority=65,
     cost="low",
     risk_level="low",
+    heads_up=("read-only: analyses local files and sends no traffic to the target host",),
 ))
 
 # ── browser_security_operator (from browser_security_operator.yaml) ──
@@ -309,6 +311,7 @@ _register(ToolDefinition(
     priority=70,
     cost="medium",
     risk_level="high",
+    heads_up=("--crawl=2 makes the tool fetch up to two levels of the target's pages to find injection points",),
 ))
 
 # ── dalfox (from dalfox.yaml) ──
@@ -382,6 +385,7 @@ _register(ToolDefinition(
     priority=60,
     cost="low",
     risk_level="low",
+    heads_up=("read-only: analyses local files and sends no traffic to the target host",),
 ))
 
 # ── evidence_intelligence_engine (from evidence_intelligence_engine.yaml) ──
@@ -528,6 +532,7 @@ _register(ToolDefinition(
     priority=85,
     cost="medium",
     risk_level="low",
+    heads_up=("read-only: analyses local files and sends no traffic to the target host",),
 ))
 
 # ── gosec (from gosec.yaml) ──
@@ -548,6 +553,7 @@ _register(ToolDefinition(
     priority=65,
     cost="low",
     risk_level="low",
+    heads_up=("read-only: analyses local files and sends no traffic to the target host",),
 ))
 
 # ── gospider (from gospider.yaml) ──
@@ -742,6 +748,7 @@ _register(ToolDefinition(
     priority=50,
     cost="high",
     risk_level="high",
+    heads_up=("raw sockets need root or CAP_NET_RAW; without them the shim falls back to naabu (TCP connect)",),
 ))
 
 # ── naabu (from naabu.yaml) ──
@@ -812,6 +819,7 @@ _register(ToolDefinition(
     priority=50,
     cost="low",
     risk_level="low",
+    heads_up=("read-only: reads the manifest and queries the public package registry, not the target host",),
 ))
 
 # ── nuclei (from nuclei.yaml) ──
@@ -851,6 +859,7 @@ _register(ToolDefinition(
     priority=60,
     cost="low",
     risk_level="low",
+    heads_up=("read-only: analyses local files and sends no traffic to the target host",),
 ))
 
 # ── pip-audit (from pip-audit.yaml) ──
@@ -871,6 +880,7 @@ _register(ToolDefinition(
     priority=55,
     cost="low",
     risk_level="low",
+    heads_up=("read-only: reads the manifest and queries the public package registry, not the target host",),
 ))
 
 # ── playwright-bola (from playwright-bola.yaml) ──
@@ -1019,6 +1029,7 @@ _register(ToolDefinition(
     priority=80,
     cost="medium",
     risk_level="low",
+    heads_up=("read-only: analyses local files and sends no traffic to the target host",),
 ))
 
 # ── session_hijack (from session_hijack.yaml) ──
@@ -1054,6 +1065,7 @@ _register(ToolDefinition(
     priority=45,
     cost="medium",
     risk_level="low",
+    heads_up=("mass-resolves through the bundled resolver list (wordlists/resolvers.txt)",),
 ))
 
 # ── sn1per (from sn1per.yaml) ──
@@ -1091,6 +1103,7 @@ _register(ToolDefinition(
     priority=60,
     cost="low",
     risk_level="low",
+    heads_up=("read-only: analyses local files and sends no traffic to the target host",),
 ))
 
 # ── sqli_polyglot (from sqli_polyglot.yaml) ──
@@ -1125,6 +1138,7 @@ _register(ToolDefinition(
     priority=70,
     cost="medium",
     risk_level="high",
+    heads_up=("declares the database_exfiltration capability: treat any extracted data as sensitive evidence",),
 ))
 
 # ── subfinder (from subfinder.yaml) ──
@@ -1196,6 +1210,7 @@ _register(ToolDefinition(
     priority=75,
     cost="medium",
     risk_level="medium",
+    heads_up=("read-only: analyses local files and sends no traffic to the target host",),
 ))
 
 # ── uncover (from uncover.yaml) ──

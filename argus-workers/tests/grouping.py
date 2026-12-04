@@ -129,6 +129,9 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_pip_audit.py": ("tools", "scanning"),
     "test_jwt_tool.py": ("tools", "security"),
     "test_install_tools.py": ("tools",),
+    # The generated agent discovery page and the heads-up warnings it prints.
+    "test_llms_txt.py": ("tools",),
+    "test_mcp_tool_heads_up.py": ("mcp", "tools"),
     "test_delegate_shim.py": ("tools",),
     "test_developer_fix_assistant.py": ("tools",),
     "test_poc_generator.py": ("intelligence", "scanning"),

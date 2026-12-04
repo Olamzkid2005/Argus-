@@ -200,6 +200,17 @@ def _build_tool_registration(data: dict) -> str:
         lines.append(_indent(f'cost="{cost}",'))
     risk_level = data.get("risk_level") or ("medium" if cost == "high" else "low")
     lines.append(_indent(f'risk_level="{risk_level}",'))
+    # Operational warnings an agent must see before selecting the tool. Only
+    # what a human authored goes here: the notes that follow from the
+    # declarative fields are derived by `ToolDefinition.heads_up_notes()`.
+    heads_up = [
+        str(v).replace('"', '\\"')
+        for v in (data.get("heads_up") or [])
+        if str(v).strip()
+    ]
+    if heads_up:
+        notes = ", ".join(f'"{v}"' for v in heads_up)
+        lines.append(_indent(f"heads_up=({notes},),"))
     # The YAML explanation is what the worker publishes for a tool it cannot
     # dispatch; dropping it here made every disabled tool report the generic
     # "no execution phase" sentence instead of its real reason.

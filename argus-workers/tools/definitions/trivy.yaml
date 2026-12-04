@@ -19,6 +19,8 @@ parameters:
     flag: "--scanners"
     default: "vuln,misconfig,secret"
 target_kind: path
+heads_up:
+  - "read-only: analyses local files and sends no traffic to the target host"
 capabilities:
   - sca
   - vulnerability_scanning
