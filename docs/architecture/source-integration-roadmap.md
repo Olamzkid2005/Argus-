@@ -398,7 +398,7 @@ than a performance problem.
 | 10 — Verification orchestration | Not started | | | | Foundational verification gap |
 | 3 — Memory | Not started | | | | |
 | 2 — Threat intelligence | Not started | | | | |
-| 1 — Testing | **In progress** | `test/phase-1-testing-and-reliability` | #47 | Python checks green at `f5912654`; `unit (linux)` red only on the inherited TUI expectation fixed in #48 | Eight failures root-caused and fixed; timing baseline recorded; mock-boundary invariants added; isolation reviewed. Not declared complete until #47 and #48 are green and merged |
+| 1 — Testing | **In progress** | `test/phase-1-testing-and-reliability` | #47 | Python checks green at `f5912654`; TUI roster fix and provider-egress guard folded in at `cda43892`; waiting on the full run | Eight failures root-caused and fixed; timing baseline recorded; mock-boundary invariants added; isolation reviewed; live model calls blocked in both suites. Not declared complete until #47 is fully green and merged |
 | 11 — Hardening | Blocked | | | | Requires 3, 6, 10 |
 
 Update this table at the end of every phase with: implemented capabilities, files and services
@@ -437,18 +437,19 @@ CI on #47 at `fb4eaa0e`: `Python Workers (tests)` **pass** (5m57s), `full-suite 
 ruff, tool-definition drift, YAML and graph/PostgreSQL **pass**. The only red job is
 `unit (linux)`, on the inherited TUI expectation.
 
-### Inherited TUI failure — isolated in #48
+### Inherited TUI failure — initially isolated in #48, folded into #47
 
 `securityAgentsCheck > names all four roles with the surface derived from their ruleset`
 asserts the pre-`b305ed84` roster. The derived surface now contains `shuffledns`
 (recon/vuln-scan/verifier) and `masscan` (vuln-scan). The identical failure is present on both
 earlier `master` runs and on #47.
 
-Per the Phase 1 boundary rule, this is **not** mixed into #47: branch
-`fix/tui-security-agent-surface` (PR #48, based on `master`) updates only the expected string.
-No production code, no permission change, and the sibling test that proves the surface is
-*derived from the ruleset* still passes. Local: `bun test test/argus/unit/commands/doctor.test.ts`
-→ 25 pass, 0 fail.
+The first attempt isolated it in `fix/tui-security-agent-surface` (PR #48, based on `master`).
+That created a circular dependency: #48 inherited the eight red Python jobs from `master`, so it
+could never be green on its own, while #47 could never be green without the fix. #48 was closed
+and the test-only commit cherry-picked into #47 as `cda43892`; no production code or permission
+change is involved, and the sibling test that proves the surface is *derived from the ruleset*
+still passes. Local: `bun test test/argus/unit/commands/doctor.test.ts` → 25 pass, 0 fail.
 
 ### Phase 1A — timing baseline
 
