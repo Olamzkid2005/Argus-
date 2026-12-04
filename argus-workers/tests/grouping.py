@@ -236,6 +236,8 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_aee_persistence.py": ("workers", "database", "security"),
     "test_aee_agent_integration.py": ("agent", "workers", "mcp", "integration"),
     "test_aee_swarm.py": ("swarm", "workers", "security"),
+    # Mocks must not bypass scope authorization or the execution boundary.
+    "test_mock_boundary_invariants.py": ("security", "workers", "agent"),
     # MCP / control plane.
     "test_control_plane_bridge.py": ("mcp",),
     "test_opencode_server_client.py": ("mcp",),
