@@ -185,6 +185,11 @@ async def verify_xss(
     The Python path has no browser execution oracle, so a reflected payload is
     ``suspected`` and a non-reflected payload is ``not_reproduced``; neither is
     ``reproduced``. The TypeScript ``StoredXSSVerifier`` is the real verifier.
+
+    Capability is resolved before authorization: with no Python oracle the
+    verdict is ``unsupported`` even for a target the scope guard would block,
+    because no request can ever be attempted. ``blocked`` would describe an
+    authorization decision on a request this implementation cannot make.
     """
     slog = ScanLogger("finding_verifier", engagement_id=engagement_id)
     slog.tool_start("verify_xss", [endpoint[:60]])
@@ -196,18 +201,6 @@ async def verify_xss(
             "confidence": "low",
             "reason": "Verification disabled (feature flag off)",
             "proof_status": ProofStatus.UNSUPPORTED.value,
-        }
-
-    try:
-        _validate_verification_url(endpoint)
-    except ValueError as exc:
-        slog.warn("XSS verification blocked: %s", exc)
-        return {
-            "verified": False,
-            "confidence": "low",
-            "reason": f"Blocked: {exc}",
-            "proof_status": ProofStatus.BLOCKED.value,
-            "blocked_reason": str(exc),
         }
 
     contract = resolve_contract("xss", implementation="python")
@@ -222,6 +215,18 @@ async def verify_xss(
                 "verifier (TypeScript)"
             ),
             "proof_status": ProofStatus.UNSUPPORTED.value,
+        }
+
+    try:
+        _validate_verification_url(endpoint)
+    except ValueError as exc:
+        slog.warn("XSS verification blocked: %s", exc)
+        return {
+            "verified": False,
+            "confidence": "low",
+            "reason": f"Blocked: {exc}",
+            "proof_status": ProofStatus.BLOCKED.value,
+            "blocked_reason": str(exc),
         }
 
     # A Python contract for XSS would still have to prove execution; until then

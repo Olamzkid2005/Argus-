@@ -106,6 +106,7 @@ markers = [
     "smoke: marks tests as smoke tests (fast, critical-path verification)",
     "benchmark: False-negative rate benchmark tests against known-vulnerable fixtures",
     "soak: Long-run soak / drift detection tests for memory leak, cost drift, quality degradation",
+    "live_llm: marks a test that may reach a live model provider (the conftest guard refuses one otherwise)",
     "requires_db: marks tests that require psycopg2 database connection",
     "requires_redis: marks tests that require redis connection",
     "timeout: marks tests that verify timeout behavior",

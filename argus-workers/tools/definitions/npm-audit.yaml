@@ -10,6 +10,8 @@ parameters:
     description: "Target project directory (must contain package.json)"
     required: true
 target_kind: path
+heads_up:
+  - "read-only: reads the manifest and queries the public package registry, not the target host"
 capabilities:
   - sca
   - vulnerability_scanning

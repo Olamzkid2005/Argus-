@@ -213,6 +213,15 @@ class ToolDefinition:
     #: Risk level of running the tool (low, medium, high, critical)
     risk_level: str | None = None
 
+    #: Operational warnings an agent must see before selecting this tool —
+    #: "requires explicit authorisation", "read-only", "may generate network
+    #: traffic", "requires authentication", "produces unverified observations",
+    #: "requires human approval". Authored per tool in
+    #: ``tools/definitions/*.yaml``; ``heads_up_notes()`` adds the warnings
+    #: that follow from the declarative fields below, so the advisory and the
+    #: behaviour it describes cannot drift apart.
+    heads_up: tuple[str, ...] = ()
+
     #: Estimated cost per invocation in USD
     estimated_cost: float | None = None
 
@@ -239,6 +248,51 @@ class ToolDefinition:
 
     #: Optional static metadata (vendor, version, download URL, etc.)
     metadata: ToolMetadata | None = None
+
+    def heads_up_notes(self) -> tuple[str, ...]:
+        """Return this tool's operational warnings, authored entries first.
+
+        The authored ``heads_up`` entries come first, followed by the warnings
+        that follow from the declarative fields. Every derived note restates a
+        field (``required_env``, ``signal_quality``, ``target_kind``,
+        ``parallel_safe``, ``scope_sensitivity``, ``rate_limit_impact``,
+        ``disabled_reason``); none asserts anything those fields do not, so a
+        tool cannot claim to be authorised-free or read-only here without the
+        registry actually saying so.
+        """
+        notes = list(self.heads_up)
+        if self.required_env:
+            notes.append(
+                "requires credentials in the environment: "
+                + ", ".join(self.required_env)
+            )
+        if self.signal_quality == SignalQuality.CANDIDATE:
+            notes.append("produces unverified observations that need investigation")
+        if self.target_kind in ("url", "host"):
+            notes.append("sends network traffic to the target")
+        elif self.target_kind == "any":
+            # "any" means the kind is unconstrained, not that the tool is
+            # local: it includes network targets, so the warning is hedged
+            # rather than omitted. `path` is the only kind that rules traffic
+            # out.
+            notes.append("may send network traffic to the target")
+        if not self.parallel_safe:
+            notes.append("not parallel-safe: runs serially with other tools")
+        if self.scope_sensitivity == "high":
+            notes.append(
+                "scope-sensitive: refuses an out-of-scope target instead of probing it"
+            )
+        if self.rate_limit_impact == "high":
+            notes.append("contributes heavily to the engagement rate limit")
+        if self.disabled_reason:
+            notes.append(f"not dispatchable: {self.disabled_reason}")
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for note in notes:
+            if note not in seen:
+                seen.add(note)
+                ordered.append(note)
+        return tuple(ordered)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -339,6 +393,12 @@ def _register(tool: ToolDefinition) -> None:
                 continue
             _written_value = getattr(tool, f.name, None)
             _declared_value = getattr(existing, f.name, None)
+            if f.name == "heads_up":
+                # () is the unset default: an inline block that says nothing
+                # about warnings must not drop the YAML's authored ones.
+                if not _written_value and _declared_value:
+                    filled[f.name] = _declared_value
+                continue
             if f.name == "target_kind":
                 # "any" is the unset/lenient default: a YAML path/url/host
                 # restriction survives an inline block that does not restate

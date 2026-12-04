@@ -1623,21 +1623,35 @@ class TestWorkerToolStatePublishedOverMCP:
             assert "disabled" in entry, entry["name"]
             assert isinstance(entry["disabled"], bool), entry["name"]
 
-    def test_a_tool_with_no_phase_states_the_real_reason(self):
-        by_name = {t["name"]: t for t in self._server().get_tools()}
-        # These are `phases=[]` in the registry while their YAML says enabled.
-        # The planner prints disabled_reason verbatim into the run log, so it
-        # must name the actual obstacle, not "no execution phase".
-        expected = {
-            "masscan": "root or CAP_NET_RAW",
-            "shuffledns": "resolver list",
+    def test_a_tool_with_no_phase_states_the_real_reason(self, tmp_path, monkeypatch):
+        """The planner prints disabled_reason verbatim into the run log.
+
+        masscan and shuffledns used to be the live examples here; both are
+        runnable now, so the contract is exercised against an isolated
+        definition instead of a shipped tool that would have to be disabled
+        again to satisfy it.
+        """
+        import yaml
+
+        import mcp_server as ms
+
+        monkeypatch.setattr(ms.socket, "getaddrinfo", lambda *_a, **_kw: None)
+        spec = {
+            "name": "needs-root",
+            "command": "needs-root",
+            "disabled": True,
+            "disabled_reason": "requires root or CAP_NET_RAW",
         }
-        for name, fragment in expected.items():
-            entry = by_name[name]
-            assert entry["disabled"] is True, name
-            reason = entry["disabled_reason"]
-            assert fragment in reason, (name, reason)
-            assert "no execution phase" not in reason, (name, reason)
+        (tmp_path / "root.yaml").write_text(yaml.safe_dump(spec), encoding="utf-8")
+
+        by_name = {
+            t["name"]: t for t in ms.MCPServer(tools_dir=str(tmp_path)).get_tools()
+        }
+
+        entry = by_name["needs-root"]
+        assert entry["disabled"] is True
+        assert entry["disabled_reason"] == "requires root or CAP_NET_RAW"
+        assert "no execution phase" not in entry["disabled_reason"]
 
     def test_dnsx_and_gospider_are_runnable_again(self):
         """Both were disabled for fixable reasons and are now provisioned.
@@ -2134,11 +2148,19 @@ class TestDisabledFlagInYaml:
         })
         assert 'optional_env=("GITHUB_TOKEN",)' in registration
 
-    def test_shuffledns_and_masscan_are_disabled_in_the_live_registry(self):
+    def test_shuffledns_and_masscan_were_re_enabled_deliberately(self):
+        """b305ed84 re-enabled both behind shims; this pins that state.
+
+        This test asserted `phases == []` long after the fix that made both
+        runnable, so it only passed against a registry that had been rolled
+        back. Disabling a working scanner to satisfy it would delete coverage,
+        so it now fails if either is disabled again without a decision.
+        """
         import tool_definitions
 
         for name in ("shuffledns", "masscan"):
-            assert tool_definitions.TOOLS[name].phases == [], name
+            assert tool_definitions.TOOLS[name].phases == ["recon"], name
+            assert tool_definitions.TOOLS[name].disabled_reason is None, name
 
     def test_api_key_tools_no_longer_gate_on_credentials(self):
         import tool_definitions
@@ -2301,7 +2323,30 @@ class TestDisabledToolState:
         assert entry["disabled_reason"] == "installed but intentionally off"
         assert entry["available"] is True
 
-    def test_masscan_and_shuffledns_stay_discoverable_and_disabled(self, monkeypatch):
+    def test_a_disabled_tool_stays_discoverable(self, tmp_path, monkeypatch):
+        """A deliberate disablement is reported, never hidden from the planner."""
+        import yaml
+
+        import mcp_server as ms
+
+        monkeypatch.setattr(ms.socket, "getaddrinfo", lambda *_a, **_kw: None)
+        spec = {
+            "name": "off-by-config",
+            "command": "off-by-config",
+            "disabled": True,
+            "disabled_reason": "disabled by configuration",
+        }
+        (tmp_path / "off.yaml").write_text(yaml.safe_dump(spec), encoding="utf-8")
+
+        entry = {
+            t["name"]: t for t in ms.MCPServer(tools_dir=str(tmp_path)).get_tools()
+        }["off-by-config"]
+
+        assert entry["disabled"] is True
+        assert entry["disabled_reason"]
+
+    def test_masscan_and_shuffledns_stay_discoverable_and_runnable(self, monkeypatch):
+        """b305ed84 provisioned both behind shims, so neither is disabled."""
         import mcp_server as ms
 
         monkeypatch.setattr(ms.socket, "getaddrinfo", lambda *_a, **_kw: None)
@@ -2309,8 +2354,8 @@ class TestDisabledToolState:
 
         for name in ("masscan", "shuffledns"):
             assert name in by_name
-            assert by_name[name]["disabled"] is True
-            assert by_name[name]["disabled_reason"]
+            assert by_name[name]["disabled"] is False
+            assert "disabled_reason" not in by_name[name]
 
 
 class TestPythonScriptDefinitionsAreLoadable:

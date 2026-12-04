@@ -14,6 +14,8 @@ parameters:
     required: false
     flag: "--config"
 target_kind: path
+heads_up:
+  - "read-only: analyses local files and sends no traffic to the target host"
 capabilities:
   - sast
   - vulnerability_scanning

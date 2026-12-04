@@ -13,6 +13,8 @@ parameters:
     description: "Filesystem path to scan"
     required: true
     flag: "--target"
+heads_up:
+  - "read-only: analyses local files and sends no traffic to the target host"
 phases:
   - repo_scan
 capabilities:

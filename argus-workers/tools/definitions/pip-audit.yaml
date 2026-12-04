@@ -13,6 +13,8 @@ parameters:
     description: "Filesystem path to scan"
     required: false
     flag: "--target"
+heads_up:
+  - "read-only: reads the manifest and queries the public package registry, not the target host"
 phases:
   - repo_scan
 capabilities:

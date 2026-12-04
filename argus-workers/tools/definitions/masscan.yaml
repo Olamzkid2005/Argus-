@@ -18,6 +18,8 @@ parameters:
     description: "Port range (e.g. 80,443 or 1-65535)"
     required: false
     flag: "-p"
+heads_up:
+  - "raw sockets need root or CAP_NET_RAW; without them the shim falls back to naabu (TCP connect)"
 capabilities:
   - port_scanning
 signal_quality: CANDIDATE

@@ -110,6 +110,9 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # Tests for the grouping tooling itself (runner selection, inventory
     # freshness); runs in every group for the same reason.
     "test_test_tooling.py": GROUPS,
+    # The guard that stops a test reaching a live model provider: it applies to
+    # the whole suite, so it belongs to every group.
+    "test_model_independence.py": GROUPS,
     # Masked scanners and their parsers: tool wrappers plus the scan pipeline
     # that consumes their output.
     "test_benchmark_false_negatives.py": ("scanning",),
@@ -129,6 +132,9 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_pip_audit.py": ("tools", "scanning"),
     "test_jwt_tool.py": ("tools", "security"),
     "test_install_tools.py": ("tools",),
+    # The generated agent discovery page and the heads-up warnings it prints.
+    "test_llms_txt.py": ("tools",),
+    "test_mcp_tool_heads_up.py": ("mcp", "tools"),
     "test_delegate_shim.py": ("tools",),
     "test_developer_fix_assistant.py": ("tools",),
     "test_poc_generator.py": ("intelligence", "scanning"),
@@ -230,6 +236,8 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_aee_persistence.py": ("workers", "database", "security"),
     "test_aee_agent_integration.py": ("agent", "workers", "mcp", "integration"),
     "test_aee_swarm.py": ("swarm", "workers", "security"),
+    # Mocks must not bypass scope authorization or the execution boundary.
+    "test_mock_boundary_invariants.py": ("security", "workers", "agent"),
     # MCP / control plane.
     "test_control_plane_bridge.py": ("mcp",),
     "test_opencode_server_client.py": ("mcp",),

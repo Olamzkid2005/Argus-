@@ -11,6 +11,7 @@ these tests assert on the exact argv that *would* run.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from tests.grouping import (  # noqa: E402 - path set above
 )
 
 INVENTORY_DOC = REPO_ROOT / "docs" / "testing" / "test-inventory.md"
+TIMING_BASELINE = REPO_ROOT / "docs" / "testing" / "timing-baseline.json"
 
 
 @pytest.fixture
@@ -159,3 +161,26 @@ def test_published_inventory_is_current() -> None:
         "docs/testing/test-inventory.md is stale: run "
         "python scripts/test_inventory.py --write-doc"
     )
+
+
+def test_timing_baseline_records_measurements_not_gates() -> None:
+    """The baseline stays a measurement: a seed, durations, no thresholds."""
+    assert TIMING_BASELINE.exists(), (
+        "missing docs/testing/timing-baseline.json: run "
+        "python scripts/test_timing.py"
+    )
+    baseline = json.loads(TIMING_BASELINE.read_text(encoding="utf-8"))
+
+    assert baseline["schema_version"] == 1
+    assert baseline["marker"]
+    assert "seed" in baseline, "the order must be reproducible from the baseline"
+    assert isinstance(baseline["totals"]["seconds"], (int, float))
+    assert baseline["groups"], "per-group timing is the point of the file"
+    assert set(baseline["groups"]) <= set(GROUPS)
+
+    for name, entry in baseline["groups"].items():
+        assert {"tests", "seconds", "failed", "skipped", "slowest"} <= set(entry), name
+        assert isinstance(entry["seconds"], (int, float)), name
+        # Timing is recorded, never enforced: a wall-clock threshold on a
+        # shared runner fails for reasons unrelated to the code under test.
+        assert "threshold" not in entry, name

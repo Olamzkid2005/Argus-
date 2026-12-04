@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -348,6 +349,45 @@ from tests.grouping import (  # noqa: E402 - after fixtures
 )
 
 TESTS_ROOT = Path(__file__).resolve().parent
+
+
+#: Hosts that serve a model provider. A test must not reach them unless it says
+#: so: the result would depend on a live model, a network round trip and an API
+#: key, so it would be slow, flaky and billable. The guard blocks the hostname
+#: lookup, which is what every HTTP client performs first, so it catches a live
+#: call whichever library makes it rather than only the one this repo uses today.
+LIVE_MODEL_HOSTS = (
+    "api.openai.com",
+    "api.anthropic.com",
+    "openrouter.ai",
+    "generativelanguage.googleapis.com",
+)
+
+
+@pytest.fixture(autouse=True)
+def _refuse_live_model_calls(request, monkeypatch):
+    """Fail a test that reaches a model provider without opting in.
+
+    Opt out with ``@pytest.mark.live_llm`` for a test that genuinely needs a
+    provider. Loopback and every other host are untouched, so the fixture web
+    apps keep working.
+    """
+    if request.node.get_closest_marker("live_llm") is not None:
+        return
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def guarded_getaddrinfo(host, *args, **kwargs):
+        if isinstance(host, (str, bytes)):
+            name = host.decode() if isinstance(host, bytes) else host
+            if name.lower().rstrip(".") in LIVE_MODEL_HOSTS:
+                raise RuntimeError(
+                    f"test reached the live model provider {name!r}: mark the "
+                    "test with @pytest.mark.live_llm, or mock the client"
+                )
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", guarded_getaddrinfo)
 
 
 def pytest_collection_modifyitems(config, items):

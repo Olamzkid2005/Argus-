@@ -1,0 +1,710 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-12-04T16:18:21+00:00",
+  "seed": 2097625523,
+  "python": "3.11.15",
+  "platform": "macOS-15.8.3-x86_64-i386-64bit",
+  "marker": "not requires_db and not requires_redis and not e2e and not docker",
+  "command": [
+    "python",
+    "-m",
+    "pytest",
+    "tests/",
+    "-m",
+    "not requires_db and not requires_redis and not e2e and not docker",
+    "--randomly-seed=2097625523"
+  ],
+  "wall_seconds": null,
+  "exit_code": null,
+  "totals": {
+    "tests": 7808,
+    "seconds": 292.027,
+    "failed": 0,
+    "skipped": 364
+  },
+  "groups": {
+    "orchestrator": {
+      "tests": 1007,
+      "seconds": 48.167,
+      "failed": 0,
+      "skipped": 75,
+      "slowest": [
+        {
+          "seconds": 6.565,
+          "test": "test_bola_workflow_regression.py::test_finding_types_match"
+        },
+        {
+          "seconds": 6.065,
+          "test": "test_bola_workflow_regression.py::test_bopla_finding_count_parity"
+        },
+        {
+          "seconds": 6.065,
+          "test": "test_bola_workflow_regression.py::test_bola_finding_count_parity"
+        },
+        {
+          "seconds": 5.609,
+          "test": "test_bola_workflow_integration.py::test_bopla_still_executes_when_user_b_auth_fails"
+        },
+        {
+          "seconds": 5.11,
+          "test": "test_bola_workflow_integration.py::test_bola_workflow_detects_cross_account_access"
+        },
+        {
+          "seconds": 5.109,
+          "test": "test_bola_workflow_regression.py::test_workflow_completes_without_crash"
+        },
+        {
+          "seconds": 5.109,
+          "test": "test_bola_workflow_unit.py::test_execute_returns_workflow_result"
+        },
+        {
+          "seconds": 5.105,
+          "test": "test_bola_workflow_unit.py::test_sessions_closed_in_finally"
+        }
+      ]
+    },
+    "agent": {
+      "tests": 762,
+      "seconds": 7.307,
+      "failed": 0,
+      "skipped": 23,
+      "slowest": [
+        {
+          "seconds": 5.001,
+          "test": "test_opencode_agents.py::test_generator_retries_retryable_failure_once"
+        },
+        {
+          "seconds": 0.209,
+          "test": "test_agent_continuity_compaction.py::test_fresh_python_process_restores_equivalent_state"
+        },
+        {
+          "seconds": 0.191,
+          "test": "test_agent_continuity_journal.py::test_journal_survives_a_completely_new_python_process"
+        },
+        {
+          "seconds": 0.167,
+          "test": "test_test_tooling.py::test_published_inventory_is_current"
+        },
+        {
+          "seconds": 0.059,
+          "test": "test_test_grouping.py::test_every_test_module_is_classified"
+        },
+        {
+          "seconds": 0.058,
+          "test": "test_aee_agent_integration.py::test_second_execution_observes_new_results"
+        },
+        {
+          "seconds": 0.057,
+          "test": "test_test_grouping.py::test_no_group_is_the_whole_suite"
+        },
+        {
+          "seconds": 0.056,
+          "test": "test_test_grouping.py::test_every_group_is_non_empty"
+        }
+      ]
+    },
+    "swarm": {
+      "tests": 159,
+      "seconds": 1.017,
+      "failed": 0,
+      "skipped": 46,
+      "slowest": [
+        {
+          "seconds": 0.17,
+          "test": "test_swarm_lab_integration.py::test_each_real_specialist_runs_on_discovered_lab_signals"
+        },
+        {
+          "seconds": 0.167,
+          "test": "test_test_tooling.py::test_published_inventory_is_current"
+        },
+        {
+          "seconds": 0.109,
+          "test": "test_swarm_memory.py::test_concurrent_read_write_no_crash"
+        },
+        {
+          "seconds": 0.088,
+          "test": "test_aee_swarm.py::test_simultaneous_tasks_keep_separate_workspaces"
+        },
+        {
+          "seconds": 0.061,
+          "test": "test_swarm_lab_integration.py::test_orchestrator_completes_all_three_specialists_and_emits_events"
+        },
+        {
+          "seconds": 0.059,
+          "test": "test_test_grouping.py::test_every_test_module_is_classified"
+        },
+        {
+          "seconds": 0.057,
+          "test": "test_test_grouping.py::test_no_group_is_the_whole_suite"
+        },
+        {
+          "seconds": 0.056,
+          "test": "test_test_grouping.py::test_every_group_is_non_empty"
+        }
+      ]
+    },
+    "workers": {
+      "tests": 1049,
+      "seconds": 24.65,
+      "failed": 0,
+      "skipped": 81,
+      "slowest": [
+        {
+          "seconds": 4.187,
+          "test": "test_soak_long_run.py::test_memory_returns_to_baseline_after_idle"
+        },
+        {
+          "seconds": 3.014,
+          "test": "test_aee_backend.py::test_timeout_terminates_the_whole_process_group"
+        },
+        {
+          "seconds": 2.282,
+          "test": "test_soak_long_run.py::test_full_soak_run"
+        },
+        {
+          "seconds": 2.209,
+          "test": "test_soak_long_run.py::test_no_significant_memory_growth"
+        },
+        {
+          "seconds": 2.143,
+          "test": "test_soak_long_run.py::test_finding_quality_does_not_degrade"
+        },
+        {
+          "seconds": 1.863,
+          "test": "test_soak_long_run.py::test_cost_does_not_drift_upward"
+        },
+        {
+          "seconds": 0.859,
+          "test": "test_soak_long_run.py::test_smoke"
+        },
+        {
+          "seconds": 0.501,
+          "test": "test_emit_events.py::test_empty_engagement_id_skips_publish"
+        }
+      ]
+    },
+    "tools": {
+      "tests": 1703,
+      "seconds": 26.346,
+      "failed": 0,
+      "skipped": 20,
+      "slowest": [
+        {
+          "seconds": 4.187,
+          "test": "test_soak_long_run.py::test_memory_returns_to_baseline_after_idle"
+        },
+        {
+          "seconds": 3.014,
+          "test": "test_aee_backend.py::test_timeout_terminates_the_whole_process_group"
+        },
+        {
+          "seconds": 2.282,
+          "test": "test_soak_long_run.py::test_full_soak_run"
+        },
+        {
+          "seconds": 2.209,
+          "test": "test_soak_long_run.py::test_no_significant_memory_growth"
+        },
+        {
+          "seconds": 2.143,
+          "test": "test_soak_long_run.py::test_finding_quality_does_not_degrade"
+        },
+        {
+          "seconds": 1.863,
+          "test": "test_soak_long_run.py::test_cost_does_not_drift_upward"
+        },
+        {
+          "seconds": 1.004,
+          "test": "test_tool_runner.py::test_run_enforces_timeout"
+        },
+        {
+          "seconds": 1.003,
+          "test": "test_sandbox.py::test_subprocess_timeout"
+        }
+      ]
+    },
+    "mcp": {
+      "tests": 367,
+      "seconds": 6.745,
+      "failed": 0,
+      "skipped": 7,
+      "slowest": [
+        {
+          "seconds": 1.003,
+          "test": "test_mcp_bridge_e2e.py::test_list_tools_returns_list"
+        },
+        {
+          "seconds": 0.451,
+          "test": "test_mcp_server_integration.py::test_list_tools_on_real_server_returns_tools"
+        },
+        {
+          "seconds": 0.32,
+          "test": "test_mcp_server_integration.py::test_call_tool_unknown_tool_on_real_server"
+        },
+        {
+          "seconds": 0.303,
+          "test": "test_control_plane_bridge.py::test_bridge_timeout_is_a_timeout_error"
+        },
+        {
+          "seconds": 0.202,
+          "test": "test_mcp_bridge_e2e.py::test_notification_no_response"
+        },
+        {
+          "seconds": 0.201,
+          "test": "test_plan_call_deadline.py::test_slow_call_is_abandoned_not_awaited"
+        },
+        {
+          "seconds": 0.167,
+          "test": "test_test_tooling.py::test_published_inventory_is_current"
+        },
+        {
+          "seconds": 0.155,
+          "test": "test_mcp_server.py::test_every_python_script_definition_loads_from_the_tools_tree"
+        }
+      ]
+    },
+    "database": {
+      "tests": 641,
+      "seconds": 1.758,
+      "failed": 0,
+      "skipped": 110,
+      "slowest": [
+        {
+          "seconds": 0.182,
+          "test": "test_aee_persistence.py::test_quarantined_session_cannot_execute_again"
+        },
+        {
+          "seconds": 0.181,
+          "test": "test_aee_persistence.py::test_persistence_failure_quarantines_instead_of_reporting_success"
+        },
+        {
+          "seconds": 0.167,
+          "test": "test_test_tooling.py::test_published_inventory_is_current"
+        },
+        {
+          "seconds": 0.105,
+          "test": "test_graph_repository.py::test_worker_modules_do_not_import_the_graph_write_surface"
+        },
+        {
+          "seconds": 0.059,
+          "test": "test_test_grouping.py::test_every_test_module_is_classified"
+        },
+        {
+          "seconds": 0.057,
+          "test": "test_test_grouping.py::test_no_group_is_the_whole_suite"
+        },
+        {
+          "seconds": 0.056,
+          "test": "test_test_grouping.py::test_every_group_is_non_empty"
+        },
+        {
+          "seconds": 0.033,
+          "test": "test_aee_persistence.py::test_finalization_is_idempotent"
+        }
+      ]
+    },
+    "intelligence": {
+      "tests": 1609,
+      "seconds": 47.278,
+      "failed": 0,
+      "skipped": 69,
+      "slowest": [
+        {
+          "seconds": 6.699,
+          "test": "test_all_tool_verification.py::test_contract_is_accounted_for[npm-audit]"
+        },
+        {
+          "seconds": 3.008,
+          "test": "test_ai_explainer.py::test_retry_logic"
+        },
+        {
+          "seconds": 3.007,
+          "test": "test_ai_explainer.py::test_retry_logic"
+        },
+        {
+          "seconds": 3.007,
+          "test": "test_ai_explainer.py::test_all_retries_fail"
+        },
+        {
+          "seconds": 3.006,
+          "test": "test_ai_explainer.py::test_timeout"
+        },
+        {
+          "seconds": 3.006,
+          "test": "test_ai_explainer.py::test_exception_during_generation_returns_error_explanation"
+        },
+        {
+          "seconds": 3.006,
+          "test": "test_ai_explainer.py::test_exception_during_generation_returns_error_explanation"
+        },
+        {
+          "seconds": 1.003,
+          "test": "test_verification_contracts_p6.py::test_a_redirect_out_of_scope_is_not_followed"
+        }
+      ]
+    },
+    "recon": {
+      "tests": 280,
+      "seconds": 19.782,
+      "failed": 0,
+      "skipped": 2,
+      "slowest": [
+        {
+          "seconds": 7.572,
+          "test": "test_ai_vuln_endpoint_hints.py::test_gated_endpoint_without_credentials_yields_no_ai_finding"
+        },
+        {
+          "seconds": 4.148,
+          "test": "test_request_surface_integration.py::test_sqli_graphql_template_detected"
+        },
+        {
+          "seconds": 2.06,
+          "test": "test_ai_vuln_endpoint_hints.py::test_hint_with_password_logs_in_then_probes_authenticated"
+        },
+        {
+          "seconds": 2.058,
+          "test": "test_ai_vuln_endpoint_hints.py::test_hint_with_token_probes_gated_endpoint_authenticated"
+        },
+        {
+          "seconds": 2.058,
+          "test": "test_ai_vuln_endpoint_hints.py::test_authorization_probe_is_sent_without_the_engagement_token"
+        },
+        {
+          "seconds": 0.506,
+          "test": "test_request_surface_integration.py::test_get_shim_probe_is_authenticated"
+        },
+        {
+          "seconds": 0.167,
+          "test": "test_test_tooling.py::test_published_inventory_is_current"
+        },
+        {
+          "seconds": 0.124,
+          "test": "test_request_surface_integration.py::test_sqli_error_differential_post_form"
+        }
+      ]
+    },
+    "scanning": {
+      "tests": 952,
+      "seconds": 145.394,
+      "failed": 0,
+      "skipped": 14,
+      "slowest": [
+        {
+          "seconds": 30.002,
+          "test": "test_web_scanner.py::test_exhausted_pool_falls_back_to_ad_hoc_session"
+        },
+        {
+          "seconds": 11.163,
+          "test": "test_web_scanner.py::test_ssl_error_retries"
+        },
+        {
+          "seconds": 7.572,
+          "test": "test_ai_vuln_endpoint_hints.py::test_gated_endpoint_without_credentials_yields_no_ai_finding"
+        },
+        {
+          "seconds": 6.565,
+          "test": "test_bola_workflow_regression.py::test_finding_types_match"
+        },
+        {
+          "seconds": 6.065,
+          "test": "test_bola_workflow_regression.py::test_bopla_finding_count_parity"
+        },
+        {
+          "seconds": 6.065,
+          "test": "test_bola_workflow_regression.py::test_bola_finding_count_parity"
+        },
+        {
+          "seconds": 5.609,
+          "test": "test_bola_workflow_integration.py::test_bopla_still_executes_when_user_b_auth_fails"
+        },
+        {
+          "seconds": 5.11,
+          "test": "test_bola_workflow_integration.py::test_bola_workflow_detects_cross_account_access"
+        }
+      ]
+    },
+    "security": {
+      "tests": 972,
+      "seconds": 52.096,
+      "failed": 0,
+      "skipped": 0,
+      "slowest": [
+        {
+          "seconds": 44.463,
+          "test": "test_scope_integration.py::test_passes_safe_public_target"
+        },
+        {
+          "seconds": 3.014,
+          "test": "test_aee_backend.py::test_timeout_terminates_the_whole_process_group"
+        },
+        {
+          "seconds": 0.554,
+          "test": "test_dual_auth_scanner.py::test_auth_b_failure_still_reports_bopla"
+        },
+        {
+          "seconds": 0.554,
+          "test": "test_dual_auth_scanner.py::test_no_discovered_resources"
+        },
+        {
+          "seconds": 0.52,
+          "test": "test_auth_boundaries.py::test_two_identities_never_share_credentials_on_the_wire"
+        },
+        {
+          "seconds": 0.221,
+          "test": "test_orchestrator_scope.py::test_run_recon_no_scope_leaves_attrs_unset"
+        },
+        {
+          "seconds": 0.182,
+          "test": "test_aee_persistence.py::test_quarantined_session_cannot_execute_again"
+        },
+        {
+          "seconds": 0.181,
+          "test": "test_aee_persistence.py::test_persistence_failure_quarantines_instead_of_reporting_success"
+        }
+      ]
+    },
+    "reporting": {
+      "tests": 428,
+      "seconds": 2.964,
+      "failed": 0,
+      "skipped": 8,
+      "slowest": [
+        {
+          "seconds": 0.469,
+          "test": "test_fixture_comprehensive.py::test_scan_does_not_crash_on_unreachable_target"
+        },
+        {
+          "seconds": 0.187,
+          "test": "test_report.py::test_smtp_failure_falls_to_sendgrid"
+        },
+        {
+          "seconds": 0.167,
+          "test": "test_test_tooling.py::test_published_inventory_is_current"
+        },
+        {
+          "seconds": 0.157,
+          "test": "test_pdf_report.py::test_missing_endpoint_shows_na"
+        },
+        {
+          "seconds": 0.103,
+          "test": "test_report.py::test_basic_execution"
+        },
+        {
+          "seconds": 0.103,
+          "test": "test_report.py::test_returns_correct_type"
+        },
+        {
+          "seconds": 0.103,
+          "test": "test_report.py::test_basic_execution"
+        },
+        {
+          "seconds": 0.103,
+          "test": "test_report.py::test_returns_correct_type"
+        }
+      ]
+    },
+    "continuity": {
+      "tests": 347,
+      "seconds": 2.341,
+      "failed": 0,
+      "skipped": 17,
+      "slowest": [
+        {
+          "seconds": 0.369,
+          "test": "test_continuity_lifecycle.py::test_a_completely_new_python_process_continues_the_same_session"
+        },
+        {
+          "seconds": 0.209,
+          "test": "test_agent_continuity_compaction.py::test_fresh_python_process_restores_equivalent_state"
+        },
+        {
+          "seconds": 0.191,
+          "test": "test_agent_continuity_journal.py::test_journal_survives_a_completely_new_python_process"
+        },
+        {
+          "seconds": 0.167,
+          "test": "test_test_tooling.py::test_published_inventory_is_current"
+        },
+        {
+          "seconds": 0.059,
+          "test": "test_test_grouping.py::test_every_test_module_is_classified"
+        },
+        {
+          "seconds": 0.057,
+          "test": "test_test_grouping.py::test_no_group_is_the_whole_suite"
+        },
+        {
+          "seconds": 0.056,
+          "test": "test_test_grouping.py::test_every_group_is_non_empty"
+        },
+        {
+          "seconds": 0.034,
+          "test": "test_agent_continuity_compaction.py::test_oversized_mandatory_state_fails_explicitly"
+        }
+      ]
+    },
+    "integration": {
+      "tests": 298,
+      "seconds": 65.005,
+      "failed": 0,
+      "skipped": 25,
+      "slowest": [
+        {
+          "seconds": 44.463,
+          "test": "test_scope_integration.py::test_passes_safe_public_target"
+        },
+        {
+          "seconds": 5.609,
+          "test": "test_bola_workflow_integration.py::test_bopla_still_executes_when_user_b_auth_fails"
+        },
+        {
+          "seconds": 5.11,
+          "test": "test_bola_workflow_integration.py::test_bola_workflow_detects_cross_account_access"
+        },
+        {
+          "seconds": 4.148,
+          "test": "test_request_surface_integration.py::test_sqli_graphql_template_detected"
+        },
+        {
+          "seconds": 1.003,
+          "test": "test_cli_integration.py::test_health_output_all"
+        },
+        {
+          "seconds": 1.001,
+          "test": "test_websocket_scanner_integration.py::test_returns_findings_when_flag_on"
+        },
+        {
+          "seconds": 0.506,
+          "test": "test_request_surface_integration.py::test_get_shim_probe_is_authenticated"
+        },
+        {
+          "seconds": 0.451,
+          "test": "test_mcp_server_integration.py::test_list_tools_on_real_server_returns_tools"
+        }
+      ]
+    },
+    "e2e": {
+      "tests": 137,
+      "seconds": 2.169,
+      "failed": 0,
+      "skipped": 24,
+      "slowest": [
+        {
+          "seconds": 1.003,
+          "test": "test_mcp_bridge_e2e.py::test_list_tools_returns_list"
+        },
+        {
+          "seconds": 0.269,
+          "test": "test_full_scan_pipeline_e2e.py::test_chain_error_report_raises"
+        },
+        {
+          "seconds": 0.202,
+          "test": "test_mcp_bridge_e2e.py::test_notification_no_response"
+        },
+        {
+          "seconds": 0.167,
+          "test": "test_test_tooling.py::test_published_inventory_is_current"
+        },
+        {
+          "seconds": 0.109,
+          "test": "test_lab_fixture_contract.py::test_target_side_request_log_records_identity_and_status"
+        },
+        {
+          "seconds": 0.059,
+          "test": "test_test_grouping.py::test_every_test_module_is_classified"
+        },
+        {
+          "seconds": 0.057,
+          "test": "test_test_grouping.py::test_no_group_is_the_whole_suite"
+        },
+        {
+          "seconds": 0.056,
+          "test": "test_test_grouping.py::test_every_group_is_non_empty"
+        }
+      ]
+    }
+  },
+  "unclassified": {},
+  "slowest": [
+    {
+      "seconds": 44.463,
+      "test": "tests.test_scope_integration.TestWebScannerScope::test_passes_safe_public_target"
+    },
+    {
+      "seconds": 30.002,
+      "test": "tests.test_web_scanner.TestSessionPoolConcurrency::test_exhausted_pool_falls_back_to_ad_hoc_session"
+    },
+    {
+      "seconds": 11.163,
+      "test": "tests.test_web_scanner.TestConnectionErrors::test_ssl_error_retries"
+    },
+    {
+      "seconds": 7.572,
+      "test": "tests.test_ai_vuln_endpoint_hints::test_gated_endpoint_without_credentials_yields_no_ai_finding"
+    },
+    {
+      "seconds": 6.699,
+      "test": "tests.test_all_tool_verification.TestEveryGeneratedTool::test_contract_is_accounted_for[npm-audit]"
+    },
+    {
+      "seconds": 6.565,
+      "test": "tests.test_bola_workflow_regression.TestBolaWorkflowRegression::test_finding_types_match"
+    },
+    {
+      "seconds": 6.065,
+      "test": "tests.test_bola_workflow_regression.TestBolaWorkflowRegression::test_bopla_finding_count_parity"
+    },
+    {
+      "seconds": 6.065,
+      "test": "tests.test_bola_workflow_regression.TestBolaWorkflowRegression::test_bola_finding_count_parity"
+    },
+    {
+      "seconds": 5.609,
+      "test": "tests.test_bola_workflow_integration.TestBolaWorkflowIntegration::test_bopla_still_executes_when_user_b_auth_fails"
+    },
+    {
+      "seconds": 5.11,
+      "test": "tests.test_bola_workflow_integration.TestBolaWorkflowIntegration::test_bola_workflow_detects_cross_account_access"
+    },
+    {
+      "seconds": 5.109,
+      "test": "tests.test_bola_workflow_regression.TestBolaWorkflowRegression::test_workflow_completes_without_crash"
+    },
+    {
+      "seconds": 5.109,
+      "test": "tests.test_bola_workflow_unit.TestBolaWorkflow::test_execute_returns_workflow_result"
+    },
+    {
+      "seconds": 5.105,
+      "test": "tests.test_bola_workflow_unit.TestBolaWorkflow::test_sessions_closed_in_finally"
+    },
+    {
+      "seconds": 5.001,
+      "test": "tests.test_opencode_agents::test_generator_retries_retryable_failure_once"
+    },
+    {
+      "seconds": 4.187,
+      "test": "tests.test_soak_long_run.TestMemoryLeakDetection::test_memory_returns_to_baseline_after_idle"
+    },
+    {
+      "seconds": 4.148,
+      "test": "tests.test_request_surface_integration::test_sqli_graphql_template_detected"
+    },
+    {
+      "seconds": 3.014,
+      "test": "tests.test_aee_backend::test_timeout_terminates_the_whole_process_group"
+    },
+    {
+      "seconds": 3.008,
+      "test": "tests.test_ai_explainer.TestGenerateWithHttpx::test_retry_logic"
+    },
+    {
+      "seconds": 3.007,
+      "test": "tests.test_ai_explainer.TestGenerateWithSDKClient::test_retry_logic"
+    },
+    {
+      "seconds": 3.007,
+      "test": "tests.test_ai_explainer.TestGenerateWithSDKClient::test_all_retries_fail"
+    }
+  ]
+}

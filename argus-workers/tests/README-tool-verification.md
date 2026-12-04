@@ -259,7 +259,11 @@ Every definition must have a spec, enforced by
    - `extra_args` the entrypoint requires,
    - the `expected_finding_type` its output must produce,
      `expect_json_keys` for a structured result, or `accept_returncodes` when
-     a non-zero exit is part of the tool's contract.
+     a non-zero exit is part of the tool's contract,
+   - `expect_stdout` for an enumeration tool that emits entries rather than
+     findings (`list`): its live stdout must equal the documented listing.
+     This is only for tools with no finding contract; a scanner must be
+     verified through a parser, never through a golden string.
 2. If the engine is not installable here, add it to `_SAMPLES` with its
    documented output and the expected finding type: the test then proves the
    output → parser → finding path instead of skipping. Tools without a parser
@@ -290,7 +294,10 @@ Rules for keeping it that way:
 2. **Skips stay environmental.** A skip means "could not run here" (engine
    not installed, binary name collision, documented non-zero `--help`) with
    the reason recorded — never "does not work". A tool that is broken on
-   this machine is a fail, not a skip.
+   this machine is a fail, not a skip. A shim whose engine is absent exits
+   `127` and names the engine on stderr; the execution probe records that as
+   an environmental skip, never as a pass. A shim that raises a traceback
+   instead is a tool defect.
 3. **Allowlists need citations.** Entries in `_HELP_EXITS_NON_ZERO` (and any
    future equivalent) must cite the upstream behavior they encode. A listing
    without a citation is a guess and should be rejected in review.

@@ -22,6 +22,8 @@ parameters:
     description: "Wordlist for brute forcing"
     required: false
     flag: "-w"
+heads_up:
+  - "mass-resolves through the bundled resolver list (wordlists/resolvers.txt)"
 capabilities:
   - web_recon
 signal_quality: CANDIDATE
