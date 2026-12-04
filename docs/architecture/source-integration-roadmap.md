@@ -142,26 +142,29 @@ introduce a second authorisation path.
 
 ### Phase 5 — Harness performance and model evaluation (S7)
 
-Design: the metric contract is complete and awaiting review — see
-`docs/architecture/phase-5-metrics.md`. No metrics code is implemented.
+Design: the metric contract is approved and v1 is implemented in
+`metrics/assessment_metrics.py` (read-only, engagement-scoped, no schema change). See
+`docs/architecture/phase-5-metrics.md` for the contract and its implementation record.
 
 | Principle | Existing implementation | Status |
 |---|---|---|
-| Findings per pass / per surface | `findings.endpoint` (surface), `verification_results` (verified) | **Partial** — per-surface computable; per-pass needs a pass id (deferred, contract §5) |
-| Verified findings per pass | `verification_results.proof_status`, written only by the verification agent | **Partial** — verified per engagement computable; per pass deferred |
-| Tokens per finding | `engagement_budget_usage` (engagement totals); `agent_decisions` (per call) | **Not measurable** — aggregate tokens per verified finding only; no per-finding link |
-| Tool success/failure rates | `tool_metrics.success`, `ToolMetricsRepository.record_metric` | **Partial** — scoped by engagement; only worker-recorded runs |
-| Time to first verified finding, total duration | `engagements.started_at` + earliest `reproduced` row | **Partial** — engagement-level measured; per pass deferred |
+| Findings per pass / per surface | `findings.endpoint` (surface), `verification_results` (verified) | **Implemented** per surface (`surfaces`); per-pass needs a pass id (deferred, contract §5) |
+| Verified findings per pass | `verification_results.proof_status`, written only by the verification agent | **Implemented** per engagement (`findings` partition, agent-path scope); per pass deferred |
+| Tokens per finding | `engagement_budget_usage` (engagement totals); `agent_decisions` (per call) | **Implemented** as an explicitly aggregate engagement ratio; per-finding attribution not measurable |
+| Tool success/failure rates | `tool_metrics.success`, `ToolMetricsRepository.record_metric` | **Implemented** — scoped by engagement; only worker-recorded runs |
+| Time to first verified finding, total duration | `engagements.started_at` + earliest `reproduced` row | **Implemented** at engagement level; per pass deferred |
 | Model/provider comparison per stage | `llm_client.py` is provider-agnostic; no provider/model column on `agent_decisions` | **Missing** |
 | EVMBench evaluation-gap investigation | None. `tests/` has `benchmark` and `soak` markers; `test_fixtures/` holds vulnerable apps | **Partial** — fixture corpus exists, no benchmark methodology |
 | Structured comparison reports | `trends` command, `sqlite_trends.py` | **Partial** |
 
-**Gap to close:** the metric contract in `docs/architecture/phase-5-metrics.md` defines what is
-computable now (per-engagement finding outcomes from `verification_results`, per-surface counts from
-`findings.endpoint`, tool success from `tool_metrics`, budget from `engagement_budget_usage`), what is
-deferred (per-pass, duplicate rate, provider/model, per-finding tokens) and why. The layer must be
-read-only, engagement-scoped and free of schema change; implementation starts only after the contract's
-review gates are approved, and the plan explicitly forbids inventing benchmark numbers.
+**Implementation:** `metrics/assessment_metrics.py` computes per-engagement finding outcomes from
+`verification_results`, per-surface counts from `findings.endpoint`, tool success from `tool_metrics` and
+the budget from `engagement_budget_usage`, all by synchronous read-only queries. Verified counts are
+labelled agent-path only; blocked/unsupported/inconclusive attempts are `not_measured`, never
+`rejected`; malformed `reproduced` rows are refused; a missing row is unavailable with a reason, never
+`0`. Per-pass, duplicate rate, provider/model and per-finding tokens remain deferred. 40 tests (31
+PostgreSQL fixtures + 9 database-free contract cases, 92% line coverage) pass, as do ruff and the
+`reporting`/`database` groups; CI is green at `c0c6560b`.
 
 ---
 
@@ -269,7 +272,7 @@ Phase 0  (this document)
   ├─ Wave A — no prerequisites, additive and low risk
   │    ├─ Phase 8  llms.txt + Heads-up field          (docs + registry only)
   │    ├─ Phase 4  command wrappers over existing services
-  │    └─ Phase 5  metrics layer (contract written; read-only, no schema change)
+  │    └─ Phase 5  metrics layer (v1 implemented; read-only, no schema change)
   │
   ├─ Wave B — depends on Wave A
   │    ├─ Phase 1  model-independence guard, CI marker assertion
@@ -397,7 +400,7 @@ than a performance problem.
 | 0 — Audit | **Complete** (2026-12-04) | — | — | — | This document |
 | 8 — Tool discovery | **Complete** | `feat/phase-8-agent-tool-discovery` | #46 | | `heads_up` on `ToolDefinition` + `heads_up_notes()`; authored YAML entries in 15 definitions; MCP listing publishes the same notes; generated `docs/llms.txt`; CI drift check; 3 test modules. Stacked on #45 |
 | 4 — Command surface | Not started | | | | |
-| 5 — Metrics | **Contract complete, awaiting review** | `feat/phase-5-assessment-metrics` | #50 (draft) | — | `docs/architecture/phase-5-metrics.md`: per-metric contract (source, calculation, denominator, PostgreSQL/SQLite availability, blind spots, unavailable behaviour), strict four-category finding partition, every verification entry point audited; per-pass, duplicate rate, provider/model and per-finding tokens deferred |
+| 5 — Metrics | **Implemented v1, awaiting review** | `feat/phase-5-assessment-metrics` | #50 (draft) | All checks green at `c0c6560b` | `metrics/assessment_metrics.py`: read-only, engagement-scoped SQL over `verification_results`/`findings`/`tool_metrics`/`engagement_budget_usage`; verified labelled agent-path; blocked/unsupported/inconclusive never rejected; malformed reproductions refused; missing data unavailable with a reason. 40 tests (31 PostgreSQL fixtures + 9 database-free contract); 92% line coverage; per-pass, duplicate rate, provider/model and per-finding tokens deferred |
 | 6 — Engagement policy | Not started | | | | Foundational security gap |
 | 7 — Lifecycle | Not started | | | | |
 | 9 — Coverage taxonomy | Not started | | | | Requires source inspection |
