@@ -408,7 +408,7 @@ than a performance problem.
 | 10 — Verification orchestration | Not started | | | | Foundational verification gap |
 | 3 — Memory | Not started | | | | |
 | 2 — Threat intelligence | Not started | | | | |
-| 1 — Testing | **Ready for review** | `test/phase-1-testing-and-reliability` | #47 | All checks green at `50fd9f15` (lint, full suite, randomized 101/202/303, `unit (linux)`, typecheck); #48 closed | Eight failures root-caused and fixed; timing baseline recorded; mock-boundary invariants added; isolation reviewed; live model calls blocked in both suites. Awaiting review and merge |
+| 1 — Testing | **Complete** | `test/phase-1-testing-and-reliability` | #47 (merged) | Merged to `master` at `65c4636c`; PR-head CI green at `8c1494e3` | Eight failures root-caused and fixed; timing baseline recorded; mock-boundary invariants added; isolation reviewed; live model calls blocked in both suites. Phase 0 (#45) and Phase 8 (#46) landed as its ancestors |
 | 11 — Hardening | Blocked | | | | Requires 3, 6, 10 |
 
 Update this table at the end of every phase with: implemented capabilities, files and services
@@ -530,7 +530,7 @@ Phase 1A.
 
 ### Phase 1 verification
 
-| Check | Result at `50fd9f15` |
+| Check | Result at `8c1494e3` (PR head) |
 |---|---|
 | `lint (javascript)` | pass |
 | `Python Workers (tests)` (full suite) | pass |
@@ -539,14 +539,47 @@ Phase 1A.
 | `typecheck`, `smoke`, ruff, tool definitions, YAML, lockfile, graph/PostgreSQL | pass |
 | DB/Redis/E2E and fixture full-matrix jobs | skipped by their opt-in condition, unchanged from `master` |
 
-`mergeStateStatus` is `CLEAN`. The two skipped jobs also skip on `master`; they are not
-required checks. Nothing is merged — review and merge stay with the PR owner. The TUI suite
-also ran to completion locally with zero provider-egress trips, but a local run is not the CI
-result: the table above is the CI record.
+`mergeStateStatus` was `CLEAN` on the PR head. The two skipped jobs also skip on `master`;
+they are not required checks. The TUI suite also ran to completion locally with zero
+provider-egress trips, but a local run is not the CI result: the table above is the CI record.
 
 One limitation stands: the local TUI suite run in this session did not print its final
 summary (the process exited without the `Ran ...` line), so its completeness is inferred from
 the test output reaching the last file and the zero guard trips, not from a summary line.
+That inference is not a substitute for the CI record above.
+
+### Phase 1 was merged
+
+`master` at `65c4636c` (`merge: Phase 1 testing and reliability`) contains Phase 0, Phase 8 and
+Phase 1. #45 and #46 were stacked below #47, so their commits were already ancestors of #47's
+head: merging #47 landed them in the only order they had ever been built in (Phase 0 → Phase 8
+→ Phase 1), and GitHub marked both merged at the same time. That is why the phase numbers are
+not the merge order — the dependency was in the commit graph, not in PR creation order.
+
+**Live-LLM isolation fix.** `b6476ac3` (`test(tui): block live model providers in the unit
+suite`) closes the one real credit-spend path: the Bun preload now deletes `LLM_API_KEY` and
+`LLM_PROVIDER` and throws on any provider host in `fetch` unless `ARGUS_TEST_ALLOW_LIVE_LLM=1`.
+The Python suite already refused live calls through `tests/conftest.py`; no test in either
+suite is marked `live_llm`. Locally the affected TUI files passed 47/47, lint reported 0
+errors, and the full `test/argus` run logged zero guard trips.
+
+**`master` CI.** The full-suite job passed. The `lint` run first ended in the documented
+external `exit 143` (no failing assertion, killed mid-file — see
+`docs/testing/tui-unit-ci-termination.md`), then on rerun reported a single 97-second timeout
+in `evidence-flow.test.ts` — a filesystem test that takes ~5 ms. That file passed 10/10 locally
+at ~1.3 s per run, so the runner, not the test, was starved; the workflow was re-dispatched
+per the runbook and the final result is recorded below.
+
+| `master` check | Result |
+|---|---|
+| `Python Workers (full suite)` | pass |
+| `lint` workflow after re-dispatch | pass |
+| DB/Redis/E2E and fixture full-matrix jobs | **skipped by their opt-in condition, unchanged** |
+
+**Limitation preserved.** The DB/Redis/E2E and fixture full-matrix jobs skip on `master` too.
+They need services or a trigger that this workflow does not provide, and they are not required
+checks. Nothing in this phase claims they ran, and the metrics work must not treat their
+silence as evidence.
 
 ### Phase 1 close-out — #48
 
