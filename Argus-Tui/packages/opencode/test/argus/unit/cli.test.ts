@@ -1,4 +1,5 @@
-import { describe, expect, test, mock, beforeEach, afterEach } from "bun:test"
+import { describe, expect, test, mock, beforeEach, afterEach, spyOn } from "bun:test"
+import { EngagementStore } from "../../../src/argus/engagement/store"
 import { settleWithin } from "../helpers/deadline"
 
 // NOTE: This file does NOT use mock.module() to avoid cross-file leakage.
@@ -156,9 +157,18 @@ describe("resume handler", () => {
 
 describe("verify handler", () => {
   test("does not throw for non-existent finding", async () => {
-    await expect(
-      cmdDefs.verify.handler({ findingId: "find-nonexistent" }),
-    ).resolves.toBeUndefined()
+    // On a developer machine (or after another test) the shared on-disk store
+    // can contain a finding with this ID. If it does, verifyCommand proceeds
+    // into a real network/browser run instead of exercising the not-found
+    // branch. Pin the lookup so the smoke test is deterministic and offline.
+    const lookup = spyOn(EngagementStore.prototype, "getFindingEngagementId").mockReturnValue(null)
+    try {
+      await expect(
+        cmdDefs.verify.handler({ findingId: "find-nonexistent" }),
+      ).resolves.toBeUndefined()
+    } finally {
+      lookup.mockRestore()
+    }
   })
 })
 
