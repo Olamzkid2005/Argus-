@@ -196,12 +196,25 @@ class TestVerifyXss:
         assert "disabled" in result["reason"]
         assert result["proof_status"] == ProofStatus.UNSUPPORTED.value
 
-    async def test_blocks_internal_endpoints(self):
+    async def test_an_internal_endpoint_is_unsupported_before_it_is_blocked(
+        self, monkeypatch
+    ):
+        """P6-15 pins capability precedence: no Python oracle -> unsupported.
+
+        ``blocked`` would describe an authorization decision on a request this
+        implementation can never make. The guard still runs for every category
+        with a real oracle (SQLi and open redirect are covered above), so this
+        only moves the verdict, never the control.
+        """
+
+        async def _never(*args, **kwargs):
+            raise AssertionError("verify_xss must not attempt a request")
+
+        monkeypatch.setattr("tools.finding_verifier._run", _never)
         result = await verify_xss("http://127.0.0.1", "<script>alert(1)</script>")
 
         assert result["verified"] is False
-        assert "Blocked" in result["reason"]
-        assert result["proof_status"] == ProofStatus.BLOCKED.value
+        assert result["proof_status"] == ProofStatus.UNSUPPORTED.value
 
     async def test_reflection_cannot_be_reproduced_on_the_python_path(self):
         result = await verify_xss(

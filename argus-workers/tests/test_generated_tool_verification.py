@@ -407,6 +407,12 @@ _HELP_EXITS_NON_ZERO: dict[str, str] = {
     "masscan": "masscan prints its usage for --help and exits 1",
 }
 
+#: POSIX "command not found". Every shim in this tree exits 127 when the engine
+#: it delegates to is absent, so a shim that starts and returns 127 has
+#: reported precisely which engine is missing. The tool itself was not
+#: exercised, so the level is skipped for that stated reason, never passed.
+_MISSING_ENGINE_EXIT = 127
+
 
 def _missing_python_module(output: str) -> str | None:
     """The module named by a ModuleNotFoundError in tool output, if any."""
@@ -597,6 +603,18 @@ class GenericVerificationSteps:
             )
         output = f"{proc.stdout}\n{proc.stderr}".strip()
         traceback_seen = "Traceback (most recent call last)" in output
+        if (
+            proc.returncode == _MISSING_ENGINE_EXIT
+            and bool(output.strip())
+            and not traceback_seen
+        ):
+            return VerificationResult.skip(
+                self.tool_name,
+                "execution_test",
+                VerificationLevel.EXECUTION,
+                f"engine not installed: {output.strip()[:200]}",
+                entrypoint=self.tool.entrypoint_argv(),
+            )
         started_ok = proc.returncode == 0 and not traceback_seen
         # A documented non-zero ``--help`` exit still proves the entrypoint
         # starts and runs its own help path.

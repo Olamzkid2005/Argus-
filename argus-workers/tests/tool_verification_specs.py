@@ -26,9 +26,11 @@ Adding a tool means adding a spec entry, not writing a new verifier block.
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from tests.test_generated_tool_verification import (
@@ -38,7 +40,6 @@ from tests.test_generated_tool_verification import (
     all_tools,
 )
 from tests.tool_verification_support import (
-    command_output,
     finding_shape_problems,
     parse_tool_output,
     parser_for,
@@ -333,6 +334,10 @@ class ToolSpec:
     accept_returncodes: tuple[int, ...] = (0,)
     sample_output: str | None = None
     structured_sample: bool = False
+    #: Documented stdout for an enumeration tool that emits entries rather
+    #: than findings (``list``). Only for tools with no finding contract: a
+    #: tool that claims findings must be verified through its parser instead.
+    documented_output: str | None = None
     notes: str = ""
     #: Live-run cap for this tool. SAST delegates run several semgrep scans
     #: (canary packs plus target, ~27s each on CPU) inside one invocation, so
@@ -367,6 +372,7 @@ class _Live:
     expected: str | None = None
     json_keys: tuple[str, ...] = ()
     returncodes: tuple[int, ...] = (0,)
+    expect_stdout: str | None = None
     notes: str = ""
     live_timeout: float = 90
 
@@ -389,6 +395,21 @@ def _file(path: str = _SAST_FILE, **kwargs: Any) -> _Live:
 def _host(host: str, **kwargs: Any) -> _Live:
     """Run against a plain hostname."""
     return _Live(target_literal=host, **kwargs)
+
+
+def _directory_listing(path: str) -> str:
+    """The output ``list --path <path>`` documents: entries, dirs with ``/``.
+
+    Computed from the directory the shim will read, so the expectation tracks
+    the repository instead of hard-coding a listing that ages out.
+    """
+    target = Path(path)
+    if not target.is_absolute():
+        target = REPO_ROOT / target
+    return "\n".join(
+        name + ("/" if (target / name).is_dir() else "")
+        for name in sorted(os.listdir(target))
+    )
 
 
 _LIVE: dict[str, _Live] = {
@@ -435,7 +456,7 @@ _LIVE: dict[str, _Live] = {
     "wpscan": _web("/", expected="WPSCAN_NEGATIVE"),
     "ai-surface": _web("/", expected="AI_SURFACE_NEGATIVE"),
     "dnsx": _host("localhost", expected="DNS_RESOLUTION_NEGATIVE"),
-    "list": _file("contracts"),
+    "list": _file("contracts", expect_stdout=_directory_listing("contracts")),
     "finding_verifier": _web(
         "/user?id=1",
         extra_args=("--finding-type", "sqli"),
@@ -609,6 +630,7 @@ def build_specs() -> dict[str, ToolSpec]:
             accept_returncodes=live.returncodes,
             sample_output=sample[0] if sample else None,
             structured_sample=bool(sample) and parser_for(name) is None,
+            documented_output=live.expect_stdout,
             notes=live.notes or _NO_OFFLINE.get(name, ""),
             live_timeout=live.live_timeout,
         )
@@ -620,7 +642,7 @@ TOOL_SPECS: dict[str, ToolSpec] = build_specs()
 
 # ── Live-run plumbing ───────────────────────────────────────────────────
 
-_RUN_CACHE: dict[str, tuple[int, str]] = {}
+_RUN_CACHE: dict[str, tuple[int, str, str]] = {}
 
 
 def _target_argv(tool) -> list[str]:
@@ -645,8 +667,8 @@ _LLM_FAST_FALLBACK = {
 _LLM_PINNED = ("llm_polyglot", "sqli_polyglot")
 
 
-def _run_live(spec: ToolSpec) -> tuple[int, str] | None:
-    """Run the tool against its target once per session; cache the output."""
+def _run_live(spec: ToolSpec) -> tuple[int, str, str] | None:
+    """Run the tool once per session; cache (returncode, stdout, stderr)."""
     if spec.name in _RUN_CACHE:
         return _RUN_CACHE[spec.name]
 
@@ -664,7 +686,9 @@ def _run_live(spec: ToolSpec) -> tuple[int, str] | None:
     )
     if result is None:
         return None
-    _RUN_CACHE[spec.name] = (result.returncode, command_output(result))
+    # Keep the streams separate: a JSON stdout contract must not be judged on
+    # the tool's stderr logging (finding_verifier logs to stderr by design).
+    _RUN_CACHE[spec.name] = (result.returncode, result.stdout or "", result.stderr or "")
     return _RUN_CACHE[spec.name]
 
 
@@ -715,7 +739,8 @@ class ToolRunVerifier:
             _, reason = all_tools()[self.tool_name].available()
             return self._skip(VerificationLevel.INTEGRATION, "integration_test", reason)
 
-        returncode, output = run
+        returncode, stdout, stderr = run
+        output = f"{stdout}\n{stderr}".strip()
         traceback_seen = "Traceback (most recent call last)" in output
         passed = (
             returncode in self.spec.accept_returncodes
@@ -761,7 +786,7 @@ class ToolRunVerifier:
         if run is None:
             _, reason = all_tools()[self.tool_name].available()
             return self._skip(VerificationLevel.END_TO_END, "end_to_end_test", reason)
-        return self._verify_live_output(run[1])
+        return self._verify_live_output(run[1], run[2])
 
     # ── output → finding ────────────────────────────────────────────────
 
@@ -790,9 +815,18 @@ class ToolRunVerifier:
             findings, "documented output", "documented output -> parser -> finding"
         )
 
-    def _verify_live_output(self, output: str) -> VerificationResult:
+    def _verify_live_output(self, stdout: str, stderr: str) -> VerificationResult:
+        if self.spec.documented_output is not None:
+            return self._judge_documented_output(stdout)
+
+        # A JSON contract is about the tool's stdout: a human-readable log line
+        # on stderr (ScanLogger's own output) must not invalidate it.
         if self.spec.expect_json_keys:
-            return self._judge_json_contract(output)
+            return self._judge_json_contract(stdout)
+
+        # Text parsers may legitimately need stderr (many scanners log their
+        # findings there), so they keep seeing the combined output.
+        output = f"{stdout}\n{stderr}".strip()
 
         findings = parse_tool_output(self.tool_name, output)
         if not findings:
@@ -863,6 +897,35 @@ class ToolRunVerifier:
             finding_types=types,
             parsed_findings=len(records),
             path=path,
+        )
+
+    def _judge_documented_output(self, output: str) -> VerificationResult:
+        """An enumeration tool's stdout must be its documented listing.
+
+        ``list`` prints directory entries and has no finding parser; its
+        documented contract is the listing itself (directories suffixed with
+        ``/``). Comparing against an independently computed listing proves path
+        resolution and rendering, not a finding, and is never used for a tool
+        that claims findings.
+        """
+        live = [line.strip() for line in output.splitlines() if line.strip()]
+        documented = [
+            line for line in (self.spec.documented_output or "").splitlines() if line
+        ]
+        if live != documented:
+            return self._fail(
+                VerificationLevel.END_TO_END,
+                "end_to_end_test",
+                f"live listing {live[:10]} != documented entries {documented[:10]}",
+                live_head=live[:20],
+                documented_head=documented[:20],
+            )
+        return VerificationResult.ok(
+            self.tool_name,
+            "end_to_end_test",
+            VerificationLevel.END_TO_END,
+            entries=len(live),
+            path="live run -> documented listing",
         )
 
     def _judge_json_contract(self, output: str) -> VerificationResult:
