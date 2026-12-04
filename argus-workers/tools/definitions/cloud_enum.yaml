@@ -1,16 +1,18 @@
 name: cloud_enum
-command: cloud_enum
+command: python3
 description: "Cloud asset enumeration tool (AWS, Azure, GCP)"
-# cloud_enum is argparse-based and has no --json; passing it produced
-# "usage: cloud_enum [-h] (-k KEYWORD | -kf KEYFILE) ..." and no scan.
-# The keyword is the only required input, so `-k <target>` alone is correct.
-args: []
+# cloud_enum has no --json and its pip package ships no data: a bare `-k`
+# exits with "Cannot access mutations file: enum_tools/fuzz.txt". The shim
+# resolves the repo wordlist to an absolute path (worker and TUI run from
+# different cwds) and adds -qs, then passes stdout through.
+args:
+  - "argus-workers/tools/scripts/cloud_enum_shim.py"
 parameters:
   - name: target
     type: string
     description: "Target domain or keyword"
     required: true
-    flag: "-k"
+    flag: "--target"
 capabilities:
   - web_recon
   - cloud_enum

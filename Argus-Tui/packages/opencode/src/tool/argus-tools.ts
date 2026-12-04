@@ -14,6 +14,7 @@
  * test pins the parity cases.
  */
 import { join, dirname, delimiter } from "path"
+import { homedir } from "os"
 import { fileURLToPath } from "url"
 import { accessSync, constants } from "fs"
 import { execFile, execFileSync } from "child_process"
@@ -492,6 +493,10 @@ const OPERATIONAL_ENV_VARS: readonly string[] = [
   ALLOWED_TARGETS_ENV_VAR,
   BLOCKED_TARGETS_ENV_VAR,
   "ARGUS_ALLOW_INTERNAL_TARGETS",
+  // The documented unscoped opt-in: when the native gate allowed a target only
+  // because ARGUS_ALLOW_UNSCOPED was set, the child guard sees no allowlist and
+  // would otherwise fail closed on the very target the gate just approved.
+  "ARGUS_ALLOW_UNSCOPED",
 ]
 
 /**
@@ -547,6 +552,26 @@ export function isSensitiveEnvName(name: string): boolean {
   return SENSITIVE_ENV_PATTERN.test(upper)
 }
 
+/**
+ * Remove credential values from text that may reach an operator or the LLM.
+ *
+ * Tools can print their own environment (usage banners, debug dumps, a
+ * traceback that echoes argv). Only values belonging to sensitive variable
+ * names are replaced, so ordinary diagnostics survive; the child's own stderr
+ * is still the primary error text, just with secrets blanked out.
+ */
+export function redactSensitiveEnvValues(
+  text: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  let out = text
+  for (const [name, value] of Object.entries(env)) {
+    if (!value || value.length < 4 || !isSensitiveEnvName(name)) continue
+    out = out.split(value).join("[REDACTED]")
+  }
+  return out
+}
+
 /** The variables a spec explicitly declared, deduplicated, declaration order. */
 function declaredEnvNames(spec: RegistryToolSpec): string[] {
   const names: string[] = []
@@ -582,20 +607,54 @@ export function buildNativeToolEnv(
     const value = parentEnv[name]
     if (value !== undefined && value !== "") env[name] = value
   }
+  // Put the repo venv and the tool install dirs ahead of the inherited PATH.
+  // The worker resolves every binary (`python3` included) through the same
+  // augmented dirs, so without this a `python3` shim ran under the system
+  // interpreter — which lacks the repo's dependencies (`requests`, `httpx`, …)
+  // — and failed with an ImportError the worker path never sees.
+  env["PATH"] = augmentedNativePath(parentEnv["PATH"] ?? env["PATH"] ?? "")
   return env
 }
 
-/** Resolve the working directory for a spec (repo root for .py shims). */
-function resolveSpecCwd(spec: RegistryToolSpec): { cwd: string } | { error: string } {
-  if (!spec.args.some((a) => a.endsWith(".py"))) return { cwd: process.cwd() }
+/** Inherited PATH with the repo venv and tool install dirs prepended. */
+function augmentedNativePath(parentPath: string): string {
+  const dirs: string[] = []
   const root = findProjectRoot()
-  if (!root) {
-    return {
-      error:
-        "Could not locate Argus project root (expected argus-workers/mcp_server.py in parent directories)",
-    }
+  if (root) dirs.push(join(root, "argus-workers", "venv", "bin"))
+  dirs.push(
+    join(homedir(), "go", "bin"),
+    join(homedir(), ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+  )
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const dir of [...dirs, ...parentPath.split(delimiter)]) {
+    if (!dir || seen.has(dir)) continue
+    seen.add(dir)
+    out.push(dir)
   }
-  return { cwd: root }
+  return out.join(delimiter)
+}
+
+/**
+ * Keep Bun-based children from auto-loading `.env` from the repository root.
+ *
+ * The native runner now chdirs to the repo root so repository-relative scripts
+ * resolve. Bun, used as a test fixture or as a tool runtime, silently reads
+ * `.env` from the cwd before the process starts — which would re-introduce the
+ * exact secrets `buildNativeToolEnv` just excluded. `--no-env-file` disables
+ * that automatic load; the explicit, scoped environment stays authoritative.
+ */
+function isolateBunEnvironment(command: string, argv: string[]): string[] {
+  const base = command.replaceAll("\\", "/").split("/").pop()?.toLowerCase() ?? command.toLowerCase()
+  return base === "bun" || base === "bun.exe" ? ["--no-env-file", ...argv] : argv
+}
+
+/** Resolve the working directory for a spec. */
+function resolveSpecCwd(_spec: RegistryToolSpec): { cwd: string } | { error: string } {
+  const root = findProjectRoot()
+  return { cwd: root ?? process.cwd() }
 }
 
 /** Shared pre-flight: scope gate, then availability. Refusals never spawn. */
@@ -667,7 +726,7 @@ export function runRegistryInvocation(
     return { success: false, data: "", error: cwdResult.error, durationMs: Date.now() - start }
   }
 
-  const argv = buildRegistryArgv(spec, params)
+  const argv = isolateBunEnvironment(spec.command, buildRegistryArgv(spec, params))
   const launcher = isLauncherTool(spec)
   try {
     const stdout = execFileSync(spec.command, argv, {
@@ -678,6 +737,12 @@ export function runRegistryInvocation(
       // Explicit, per-tool environment: the child never inherits the TUI's
       // process environment (see buildNativeToolEnv).
       env: buildNativeToolEnv(spec),
+      // Close stdin immediately. ProjectDiscovery tools (httpx, alterx, dnsx,
+      // ...) switch to "read targets from stdin" whenever stdin is any pipe at
+      // all, even an idle one, and then never exit because no EOF arrives.
+      // The worker subprocess path passes DEVNULL for the same reason; an
+      // empty `input` gives the child an immediate EOF.
+      input: "",
     })
     if (launcher) return shapeLauncherOutput(stdout, start, false, "")
     return { success: true, data: stdout, error: "", durationMs: Date.now() - start }
@@ -692,10 +757,12 @@ export function runRegistryInvocation(
     } else if (isFindingsExit(spec, e.status, stdout)) {
       return { success: true, data: stdout, error: "", durationMs: Date.now() - start }
     }
+    const errStderr = typeof e.stderr === "string" ? e.stderr.trim() : ""
+    const errText = redactSensitiveEnvValues(errStderr ? `${e.message}\n${errStderr}` : e.message)
     return {
       success: false,
       data: stdout,
-      error: e.message,
+      error: errText,
       durationMs: Date.now() - start,
     }
   }
@@ -727,10 +794,10 @@ export function runRegistryInvocationAsync(
     })
   }
 
-  const argv = buildRegistryArgv(spec, params)
+  const argv = isolateBunEnvironment(spec.command, buildRegistryArgv(spec, params))
   const launcher = isLauncherTool(spec)
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       spec.command,
       argv,
       {
@@ -741,7 +808,7 @@ export function runRegistryInvocationAsync(
         // Same scoped environment as the synchronous path.
         env: buildNativeToolEnv(spec),
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         const out = typeof stdout === "string" ? stdout : String(stdout ?? "")
         if (!error) {
           if (launcher) resolve(shapeLauncherOutput(out, start, false, ""))
@@ -750,9 +817,16 @@ export function runRegistryInvocationAsync(
         }
         const err = error as any
         const errStdout = typeof err.stdout === "string" ? err.stdout : out
+        // Surface the child's own stderr (scope denials, usage errors) instead
+        // of execFile's bare "Command failed: <cmd>", which hid the reason.
+        const errText = redactSensitiveEnvValues(
+          typeof stderr === "string" && stderr.trim()
+            ? `${err.message}\n${stderr.trim()}`
+            : err.message,
+        )
         if (launcher) {
           try {
-            resolve(shapeLauncherOutput(errStdout, start, true, err.message))
+            resolve(shapeLauncherOutput(errStdout, start, true, errText))
             return
           } catch {
             // fall through to the generic failure below
@@ -764,11 +838,15 @@ export function runRegistryInvocationAsync(
         resolve({
           success: false,
           data: errStdout,
-          error: err.message,
+          error: errText,
           durationMs: Date.now() - start,
         })
       },
     )
+    // Close stdin so tools that switch to stdin-input mode (httpx, alterx,
+    // dnsx, ...) get an immediate EOF instead of blocking for all eternity on
+    // an open, idle pipe. Matches the worker's `stdin=subprocess.DEVNULL`.
+    child.stdin?.end()
   })
 }
 

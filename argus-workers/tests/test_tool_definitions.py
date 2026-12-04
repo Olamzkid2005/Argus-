@@ -998,3 +998,18 @@ class TestOptionalHelpersAreNotHardDependencies:
                 assert declared == set(), f"{name} must not require optional helpers"
             else:
                 assert dependency in declared, f"{name} must require {dependency}"
+
+
+class TestWhatwebRemainsExecutable:
+    """WhatWeb availability must describe the real implementation.
+
+    Regression: `whatweb` was in `NATIVE_ONLY_TOOLS`, so a host with only the
+    Python console script (no native Go/Rust binary) reported it unavailable
+    even though the installed wrapper runs. Resolution still prefers a native
+    binary when one exists; the fix only stops rejecting the usable one.
+    """
+
+    def test_whatweb_is_not_native_only(self):
+        from tools.tool_utils import NATIVE_ONLY_TOOLS
+
+        assert "whatweb" not in NATIVE_ONLY_TOOLS

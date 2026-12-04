@@ -342,7 +342,6 @@ NATIVE_ONLY_TOOLS = frozenset(
         "testssl",
         "uncover",
         "waybackurls",
-        "whatweb",
         "wpscan",
     }
 )

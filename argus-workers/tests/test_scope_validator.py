@@ -229,6 +229,34 @@ class TestValidateTargetScope:
         )
         assert result is False
 
+    def test_unscoped_opt_in_does_not_reopen_an_explicitly_empty_scope(self, monkeypatch):
+        """None means "no scope supplied"; {} means deny-all and must stay denied."""
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+        result = validate_target_scope(
+            target="https://anything.com",
+            authorized_scope={},
+        )
+        assert result is False
+
+    def test_unscoped_opt_in_does_not_reopen_an_empty_published_scope(self, monkeypatch):
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+        monkeypatch.delenv("ARGUS_SCOPE_MODE", raising=False)
+        monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
+        monkeypatch.setattr(
+            "tools.scope_validator.process_scope", lambda _id: {"domains": [], "ipRanges": []}
+        )
+
+        assert validate_target_scope("https://anything.com", engagement_id="eng-empty") is False
+
+    def test_an_authoritative_allowlist_mode_with_no_entries_is_deny_all(self, monkeypatch):
+        """ARGUS_SCOPE_MODE=allowlist with no entries is a scope decision, not absence."""
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+        monkeypatch.setenv("ARGUS_SCOPE_MODE", "allowlist")
+        monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
+        monkeypatch.setattr("tools.scope_validator.process_scope", lambda _id: None)
+
+        assert validate_target_scope("https://anything.com", engagement_id="eng-allowlist") is False
+
     def test_glob_pattern_matching_in_allowed(self):
         """Glob patterns in allowed_targets should match correctly"""
         result = validate_target_scope(

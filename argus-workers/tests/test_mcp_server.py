@@ -2648,3 +2648,51 @@ class TestSuccessfulEmptyResultIsNotAFailure:
 
         assert result["isError"] is True
         assert result["content"][0]["text"].strip() != ""
+
+
+class TestMCPWorkerPythonInterpreter:
+    """MCP python3 launchers must use the server's own interpreter.
+
+    Regression: a definition's literal `python3` resolved off PATH, which on
+    this host selected a system interpreter without the repo's dependencies
+    (`requests`, `httpx`). The call failed with ImportError inside the worker
+    while a direct venv run succeeded.
+    """
+
+    def test_call_tool_runs_python3_definition_under_sys_executable(self, monkeypatch):
+        import subprocess
+        import sys
+
+        from mcp_server import MCPServer, ToolDefinition
+
+        monkeypatch.setattr(
+            "tools.tool_utils.is_tool_available", lambda *_a, **_kw: True
+        )
+        monkeypatch.setattr(
+            "mcp_server.resolve_tool_binary", lambda *_a, **_kw: sys.executable
+        )
+        monkeypatch.setattr(
+            "mcp_server.MCPServer._binary_on_path", lambda *_a, **_kw: sys.executable
+        )
+        server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
+        server.register_tool(
+            ToolDefinition(
+                name="python-probe",
+                command="python3",
+                args=["-c", "print('ok')"],
+                parameters=[],
+            )
+        )
+        captured = {}
+
+        def fake_run(cmd, **_kwargs):
+            captured["cmd"] = cmd
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        monkeypatch.setattr("mcp_server.subprocess.run", fake_run)
+
+        result = server.call_tool("python-probe", {}, cache_mode="no_cache")
+
+        assert result["isError"] is False
+        assert captured["cmd"][0] == sys.executable
+        assert captured["cmd"][0] != "python3"

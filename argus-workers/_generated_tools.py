@@ -263,9 +263,11 @@ _register(ToolDefinition(
 _register(ToolDefinition(
     name="cloud_enum",
     description="Cloud asset enumeration tool (AWS, Azure, GCP)",
+    binary="python3",
     phases=["recon", "scan"],
+    default_args=["argus-workers/tools/scripts/cloud_enum_shim.py"],
     parameters=[
-    ToolParameter(name="target", description="Target domain or keyword", required=True, flag="-k"),
+    ToolParameter(name="target", description="Target domain or keyword", required=True, flag="--target"),
 ],
     timeout=300,
     signal_quality=SignalQuality.CANDIDATE,

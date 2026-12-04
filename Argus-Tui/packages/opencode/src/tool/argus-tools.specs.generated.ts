@@ -223,9 +223,9 @@ export const ChaosToolSpec: RegistryToolSpec = {
 export const CloudEnumToolSpec: RegistryToolSpec = {
     id: "cloud-enum",
     toolName: "cloud_enum",
-    command: "cloud_enum",
-    args: [],
-    params: [{ name: "target", flag: "-k" }],
+    command: "python3",
+    args: ["argus-workers/tools/scripts/cloud_enum_shim.py"],
+    params: [{ name: "target", flag: "--target" }],
     timeoutMs: 300000,
     requiredEnv: [],
     optionalEnv: [],

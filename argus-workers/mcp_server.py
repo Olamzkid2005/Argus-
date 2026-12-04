@@ -1393,7 +1393,11 @@ class MCPServer:
             ).to_dict()
 
         # Build command line from tool definition + arguments
-        cmd = [tool.command]
+        # Python launchers must run under the interpreter that already has the
+        # repo's dependencies (this server's venv). Resolving `python3` off PATH
+        # can select a system interpreter without `requests`/`httpx`, which the
+        # worker never sees but a bare `python3` tool definition did.
+        cmd = [sys.executable if tool.command == "python3" else tool.command]
         # Resolve relative paths in static args against the server's directory
         server_dir = os.path.dirname(os.path.abspath(__file__))
         project_dir = os.path.dirname(server_dir)  # parent of argus-workers/

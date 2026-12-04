@@ -14,7 +14,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs"
 import { tmpdir } from "os"
-import { join } from "path"
+import { delimiter, join } from "path"
 import { REGISTRY_GENERATED_TOOLS } from "../../../../src/tool/argus-tools.generated"
 import { REGISTRY_TOOL_SPECS } from "../../../../src/tool/argus-tools.specs.generated"
 import {
@@ -24,6 +24,7 @@ import {
   checkNativeScope,
   formatRegistryResult,
   isSensitiveEnvName,
+  findProjectRoot,
   runRegistryInvocation,
   runRegistryInvocationAsync,
   type RegistryToolSpec,
@@ -257,7 +258,11 @@ describe("buildNativeToolEnv", () => {
       optionalEnv: ["GITHUB_TOKEN"],
     })
     const env = buildNativeToolEnv(spec, parent)
-    expect(env["PATH"]).toBe("/usr/bin")
+    // Fix 6: the repo venv and tool dirs are prepended to the inherited PATH so
+    // `python3` resolves to the interpreter that has the repo's dependencies.
+    const dirs = env["PATH"]!.split(delimiter)
+    expect(dirs[0]).toBe(join(findProjectRoot(), "argus-workers", "venv", "bin"))
+    expect(dirs).toContain("/usr/bin")
     expect(env["HOME"]).toBe("/home/tester")
     // Declared and present — copied.
     expect(env["GITHUB_TOKEN"]).toBe("ghp_fixture_declared")
@@ -546,5 +551,95 @@ describe("hard dependencies", () => {
     const testssl = REGISTRY_TOOL_SPECS.find((spec) => spec.id === "testssl")
     expect(testssl).toBeDefined()
     expect(testssl?.dependencies ?? []).toEqual([])
+  })
+})
+
+describe("native child I/O and environment boundaries", () => {
+  test("closes stdin so stdin-reading tools receive an immediate EOF", () => {
+    // ProjectDiscovery tools switch to stdin mode whenever stdin is a pipe,
+    // even an idle one. An empty `input` is the contract that gives EOF.
+    const code = [
+      'let data=""',
+      'process.stdin.on("data", (chunk) => { data += chunk })',
+      'process.stdin.on("end", () => { process.stdout.write(data === "" ? "stdin-eof" : "stdin-data"); process.exit(0) })',
+      "setTimeout(() => process.exit(4), 1000)",
+    ].join(";")
+
+    const result = runRegistryInvocation(
+      { ...KATANA_LIKE, command: process.execPath, args: ["-e", code] },
+      { target: FIXTURE_TARGET },
+    )
+
+    expect(result.success).toBe(true)
+    expect(result.data).toContain("stdin-eof")
+  })
+
+  test("async native path closes stdin too", async () => {
+    const code = [
+      'const done = () => { process.stdout.write("async-stdin-eof"); process.exit(0) }',
+      'process.stdin.on("end", done)',
+      // Reading the pipe is what makes the stream emit `end`; attaching the
+      // listener alone leaves it paused and the test would be measuring that.
+      "process.stdin.resume()",
+      // A failure guard, not a timing assumption: if EOF never arrives the
+      // child exits non-zero instead of hanging the suite.
+      "setTimeout(() => process.exit(4), 10000)",
+    ].join(";")
+
+    const result = await runRegistryInvocationAsync(
+      { ...KATANA_LIKE, command: process.execPath, args: ["-e", code] },
+      { target: FIXTURE_TARGET },
+    )
+
+    expect(result.success).toBe(true)
+    expect(result.data).toContain("async-stdin-eof")
+  })
+
+  test("surfaces child stderr instead of only 'Command failed'", () => {
+    const code = 'process.stderr.write("fatal: fixture denied\\n"); process.exit(2)'
+
+    const result = runRegistryInvocation(
+      { ...KATANA_LIKE, command: process.execPath, args: ["-e", code] },
+      { target: FIXTURE_TARGET },
+    )
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain("fatal: fixture denied")
+  })
+
+  test("redacts sensitive environment values from child stderr", () => {
+    withEnv({ ARGUS_TEST_SECRET_TOKEN: "fixture-only-super-secret" }, () => {
+      const code = 'process.stderr.write(process.env.ARGUS_TEST_SECRET_TOKEN); process.exit(2)'
+      const spec = envFixtureSpec({
+        args: ["-e", code],
+        requiredEnv: ["ARGUS_TEST_SECRET_TOKEN"],
+      })
+
+      const result = runRegistryInvocation(spec, { target: FIXTURE_TARGET })
+
+      expect(result.success).toBe(false)
+      expect(result.error).not.toContain("fixture-only-super-secret")
+      expect(result.error).toContain("[REDACTED]")
+    })
+  })
+
+  test("runs every native tool from the repository root", () => {
+    const result = runRegistryInvocation(
+      { ...KATANA_LIKE, command: process.execPath, args: ["-e", "process.stdout.write(process.cwd())"] },
+      { target: FIXTURE_TARGET },
+    )
+
+    expect(result.success).toBe(true)
+    expect(result.data.trim()).toBe(findProjectRoot())
+  })
+
+  test("prepends the repository venv to the child PATH", () => {
+    const result = runRegistryInvocation(
+      { ...KATANA_LIKE, command: process.execPath, args: ["-e", "process.stdout.write(process.env.PATH ?? '')"] },
+      { target: FIXTURE_TARGET },
+    )
+
+    expect(result.success).toBe(true)
+    expect(result.data.split(delimiter)).toContain(join(findProjectRoot(), "argus-workers", "venv", "bin"))
   })
 })

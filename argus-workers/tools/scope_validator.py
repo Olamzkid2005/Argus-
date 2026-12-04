@@ -1109,18 +1109,14 @@ def validate_target_scope(
     # -- Legacy DB-based path (caller provided authorized_scope explicitly) --
     if authorized_scope is not None:
         if not authorized_scope:
-            _unscoped = os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in ("1", "true")
-            if _unscoped:
-                logger.warning(
-                    "authorized_scope is empty — ALLOWING ALL TARGETS (ARGUS_ALLOW_UNSCOPED=1). "
-                    "This is acceptable only for development/testing. "
-                    "For production, set authorized_scope with domains/IP ranges."
-                )
-                return True
+            # An explicitly empty scope is a deny-all decision, not "no scope
+            # supplied". The unscoped opt-in must never reopen it: callers that
+            # mean "no scope was supplied" pass None, and only that path may
+            # consult ARGUS_ALLOW_UNSCOPED.
             logger.warning(
                 "authorized_scope is empty — REJECTING ALL TARGETS. "
-                "Set authorized_scope with domains/IP ranges, or set "
-                "ARGUS_ALLOW_UNSCOPED=1 to allow scanning without scope."
+                "An explicitly empty scope is deny-all; pass authorized_scope=None "
+                "to mean that no scope was supplied."
             )
             return False
 
@@ -1141,10 +1137,12 @@ def validate_target_scope(
     # call would deny every target under the default allowlist mode.
     if allowed_targets is None and blocked_targets is None:
         published = process_scope(engagement_id)
-        if published:
+        if published is not None:
+            # An empty published scope is still an authoritative deny-all:
+            # only a published scope of None means "nothing was supplied".
             mode = published.get("mode", mode)
-            allowed_targets = published.get("allowed_targets")
-            blocked_targets = published.get("blocked_targets")
+            allowed_targets = published.get("allowed_targets") or []
+            blocked_targets = published.get("blocked_targets") or []
         else:
             # Tool execution happens in a subprocess, so an in-process
             # publication never reaches the guard that runs inside it. The run's
@@ -1164,8 +1162,29 @@ def validate_target_scope(
                 mode = "allowlist"
             elif env_mode in ("allowlist", "warn", "open"):
                 mode = env_mode
-            if env_scope["domains"] or env_scope["ipRanges"]:
+            if env_mode in ("enforce", "allowlist", "warn", "open"):
+                # A mode in the environment is an authoritative scope decision
+                # even when the allowlist is empty: that is deny-all, not
+                # "no scope supplied", so the unscoped opt-in must not fire.
                 allowed_targets = env_scope["domains"] + env_scope["ipRanges"]
+
+    # No scope arrived from any source (no published run scope, no environment
+    # allowlist, no blocked list). The documented development opt-in must still
+    # work here: the legacy path above honours ARGUS_ALLOW_UNSCOPED but the
+    # config-based path used to fall through to the default allowlist mode and
+    # reject everything, so setting the variable had no effect when the caller
+    # passed no scope — which is exactly how tool subprocess guards call it.
+    if (
+        allowed_targets is None
+        and blocked_targets is None
+        and os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in ("1", "true")
+    ):
+        logger.warning(
+            "No scope configured — allowing %s (ARGUS_ALLOW_UNSCOPED=1). "
+            "Development/test only; set authorized_scope for production.",
+            target,
+        )
+        return True
 
     # A target that cannot be parsed cannot be authorized, in any mode: the
     # old code let an unparseable string fall through to string matching, where
