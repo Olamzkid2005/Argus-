@@ -404,6 +404,32 @@ than a performance problem.
 Update this table at the end of every phase with: implemented capabilities, files and services
 changed, tests executed and their results, commit SHA, pull request, CI status and remaining issues.
 
+### CI status at 2026-12-04 — `master` is red, so merge is blocked
+
+`master` at `5c9e96bb` fails its own required checks: `Python Workers (full suite)`
+(run 47338329475 on the previous commit, 47338506726 at HEAD) and `lint`. The last green
+full suite was `660ea4df`, which is the commit *before* the re-enable. So "CI must pass
+before merging" cannot be satisfied by any branch until those failures are resolved; it is a
+property of `master`, not of the change being reviewed.
+
+| Failure | On `master` | On #47 (Phase 1) | Cause |
+|---|---|---|---|
+| `test_mcp_server` masscan/shuffledns enabled (3 tests) | ✗ fails | ✓ fixed | Stale assertions predating `b305ed84` |
+| `test_all_tool_verification[finding_verifier]` (contract, end-to-end) | ✗ fails | ✗ fails | `b305ed84` re-enable |
+| `test_all_tool_verification[list]` (contract, end-to-end) | ✗ fails | ✗ fails | `b305ed84` added the `list` tool |
+| `test_all_tool_verification[shuffledns]` (contract, execution) | ✗ fails | ✗ fails | `b305ed84` re-enable |
+| `test_tool_verification_generic[shuffledns]` | ✗ fails | ✗ fails | `b305ed84` re-enable |
+| `test_verification_contracts_p6` xss returns `blocked`, expected `unsupported` | ✗ fails | ✗ fails | Proof-status change |
+
+Measured: #47's full suite is **8 failed, 7,475 passed, 345 skipped**. The same eight fail on
+`master`; the twelve listed there include the three `test_mcp_server` tests that #47 fixes.
+
+The eight that remain are not stale assertions. They say the re-enabled scanners cannot be
+*verified* in CI: `shuffledns` needs a resolver list and outbound DNS, and `list` and
+`finding_verifier` have contracts that no longer hold. Resolving them needs a decision about
+whether those tools are actually verifiable in CI — not a relaxed test, and not a disabled tool.
+That decision is the Phase 1 blocker in front of Phase 5.
+
 ### Known pre-existing failures (not caused by, and not hidden by, this work)
 
 - `tests/test_mcp_server.py::TestDisabledFlagInYaml::test_shuffledns_and_masscan_are_disabled_in_the_live_registry`
