@@ -1,13 +1,16 @@
 name: shuffledns
-command: shuffledns
+command: python3
 description: "Mass DNS resolver for resolved subdomain enumeration"
 # `-json` does not exist on this build; -silent is the only modifier it needs.
 args:
+  - "argus-workers/tools/scripts/shuffledns_shim.py"
   - "-silent"
-# Disabled: shuffledns is a massdns wrapper and refuses to run without a
-# resolvers file (-r), which Argus does not ship or request. It failed with a
-# resolvers error on every run. Re-enable by adding a resolvers file default.
-disabled: true
+  - "-mode"
+  - "bruteforce"
+  - "-w"
+  - "argus-workers/wordlists/common.txt"
+  - "-r"
+  - "argus-workers/wordlists/resolvers.txt"
 parameters:
   - name: target
     type: string
@@ -26,5 +29,4 @@ risk_level: low
 priority: 45
 cost: medium
 # Not dispatchable here: needs a public resolver list (-r) to mass-resolve; without one the installed build exits 0 having resolved nothing
-disabled_reason: "needs a public resolver list (-r) to mass-resolve; without one the installed build exits 0 having resolved nothing"
 timeout: 300

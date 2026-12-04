@@ -149,8 +149,9 @@ class TestGetToolsForPhase:
             names = []
             for phase in ALL_PHASES:
                 names.extend(t.name for t in get_tools_for_phase(phase))
-            # masscan needs root for raw sockets, so it stays phase-less.
-            assert "masscan" not in names
+            # masscan is enabled (shim falls back to naabu unprivileged),
+            # so it now has a recon phase like the other port scanners.
+            assert "masscan" in names
             # nmap is enabled now that its XML parser is in the registry.
             assert "nmap" in names
 

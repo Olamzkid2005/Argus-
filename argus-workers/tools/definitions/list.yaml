@@ -1,0 +1,18 @@
+name: list
+command: python3
+description: "List the immediate entries of a directory (dirs suffixed with /)"
+args:
+  - "argus-workers/tools/scripts/list_shim.py"
+parameters:
+  - name: target
+    type: string
+    description: "Directory path to list (default: .)"
+    required: false
+    flag: "--path"
+capabilities:
+  - web_recon
+signal_quality: CONFIRMED
+priority: 60
+cost: low
+risk_level: low
+timeout: 30

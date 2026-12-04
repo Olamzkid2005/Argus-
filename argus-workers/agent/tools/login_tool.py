@@ -219,9 +219,13 @@ def run_login(
 
         try:
             method = fields.get("form_method", "POST")
-            action_url = fields.get("form_action", login_url)
+            action_url = fields.get("form_action") or login_url
             if action_url and not action_url.startswith("http"):
-                action_url = target.rstrip("/") + "/" + action_url.lstrip("/")
+                # Resolve relative form actions against the page they were
+                # found on (origin-relative), not the target directory.
+                from urllib.parse import urljoin
+
+                action_url = urljoin(login_url or target, action_url)
 
             if method == "GET":
                 resp = http_session.get(

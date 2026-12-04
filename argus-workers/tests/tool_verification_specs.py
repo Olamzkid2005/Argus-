@@ -435,6 +435,7 @@ _LIVE: dict[str, _Live] = {
     "wpscan": _web("/", expected="WPSCAN_NEGATIVE"),
     "ai-surface": _web("/", expected="AI_SURFACE_NEGATIVE"),
     "dnsx": _host("localhost", expected="DNS_RESOLUTION_NEGATIVE"),
+    "list": _file("contracts"),
     "finding_verifier": _web(
         "/user?id=1",
         extra_args=("--finding-type", "sqli"),
@@ -565,6 +566,7 @@ _FAMILY_OVERRIDES: dict[str, Family] = {
     "nmap": Family.NETWORK,
     "naabu": Family.NETWORK,
     "masscan": Family.NETWORK,
+    "list": Family.RECON,
     "nuclei": Family.SCANNER,
     "nikto": Family.SCANNER,
     "sn1per": Family.SCANNER,

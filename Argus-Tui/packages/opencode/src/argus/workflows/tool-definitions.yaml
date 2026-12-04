@@ -878,7 +878,7 @@ tools:
     timeout_seconds: 120
     version_cmd: 'chaos -version'
     version_regex: '\d+\.\d+\.\d+'
-    min_version: "1.0.0"
+    min_version: "0.5.2"
     scoring:
       confidence_score: 50
       coverage_score: 55
@@ -929,7 +929,7 @@ tools:
     timeout_seconds: 120
     version_cmd: 'alterx -version'
     version_regex: '\d+\.\d+\.\d+'
-    min_version: "1.0.0"
+    min_version: "0.1.0"
     scoring:
       confidence_score: 40
       coverage_score: 50

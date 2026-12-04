@@ -5091,7 +5091,15 @@ class WebScanner(AbstractTool):
             )
             return
 
-        context = ssl.create_default_context()
+        # Trust the certifi CA bundle (same roots requests uses) rather than the
+        # platform default store, which is unpopulated on some macOS/Python
+        # builds and yields false SSL_ERROR findings on otherwise valid certs.
+        try:
+            import certifi
+
+            context = ssl.create_default_context(cafile=certifi.where())
+        except Exception:  # pragma: no cover - certifi is a hard requests dep
+            context = ssl.create_default_context()
         sock = None
         ssock = None
 

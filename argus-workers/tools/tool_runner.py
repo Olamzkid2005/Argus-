@@ -453,8 +453,21 @@ class ToolRunner:
             if user_site and os.path.isdir(user_site):
                 python_paths.append(user_site)
 
-            # 3. Running interpreter's sys.path (catches editable installs, .pth files)
-            python_paths.extend(p for p in sys.path if p and os.path.isdir(p))
+            # 3. Running interpreter's sys.path (catches editable installs, .pth
+            #    files). Skip stdlib dirs: the child may be a *different*
+            #    Python version (e.g. `python3` -> 3.15 while the worker venv is
+            #    3.11), and putting 3.11 stdlib on PYTHONPATH makes the child
+            #    mix stdlib versions (`_sre` mismatch), breaking `import re`.
+            def _is_stdlib_dir(p: str) -> bool:
+                if "site-packages" in p:
+                    return False
+                return p.startswith(sys.base_prefix) or "/lib/python3" in p
+
+            python_paths.extend(
+                p
+                for p in sys.path
+                if p and os.path.isdir(p) and not _is_stdlib_dir(p)
+            )
 
             # Deduplicate while preserving order
             seen: set[str] = set()

@@ -130,7 +130,7 @@ async def verify_sqli(
     slog = ScanLogger("finding_verifier", engagement_id=engagement_id)
     slog.tool_start("verify_sqli", [endpoint[:60]])
 
-    if not is_enabled("FINDING_VERIFICATION"):
+    if not is_enabled("FINDING_VERIFICATION", True):
         slog.info("SQLi verification disabled (feature flag off)")
         return {
             "verified": False,
@@ -189,7 +189,7 @@ async def verify_xss(
     slog = ScanLogger("finding_verifier", engagement_id=engagement_id)
     slog.tool_start("verify_xss", [endpoint[:60]])
 
-    if not is_enabled("FINDING_VERIFICATION"):
+    if not is_enabled("FINDING_VERIFICATION", True):
         slog.info("XSS verification disabled (feature flag off)")
         return {
             "verified": False,
@@ -245,7 +245,7 @@ async def verify_open_redirect(
     slog = ScanLogger("finding_verifier", engagement_id=engagement_id)
     slog.tool_start("verify_open_redirect", [endpoint[:60]])
 
-    if not is_enabled("FINDING_VERIFICATION"):
+    if not is_enabled("FINDING_VERIFICATION", True):
         slog.info("Open redirect verification disabled (feature flag off)")
         return {
             "verified": False,
@@ -297,7 +297,7 @@ async def verify_lfi(
     slog = ScanLogger("finding_verifier", engagement_id=engagement_id)
     slog.tool_start("verify_lfi", [endpoint[:60]])
 
-    if not is_enabled("FINDING_VERIFICATION"):
+    if not is_enabled("FINDING_VERIFICATION", True):
         slog.info("LFI verification disabled (feature flag off)")
         return {
             "verified": False,
@@ -352,7 +352,7 @@ async def verify_jwt(
     slog = ScanLogger("finding_verifier", engagement_id=engagement_id)
     slog.tool_start("verify_jwt", [endpoint[:60]])
 
-    if not is_enabled("FINDING_VERIFICATION"):
+    if not is_enabled("FINDING_VERIFICATION", True):
         slog.info("JWT verification disabled (feature flag off)")
         return {
             "verified": False,
@@ -409,7 +409,7 @@ async def verify_csrf(
     slog = ScanLogger("finding_verifier", engagement_id=engagement_id)
     slog.tool_start("verify_csrf", [endpoint[:60]])
 
-    if not is_enabled("FINDING_VERIFICATION"):
+    if not is_enabled("FINDING_VERIFICATION", True):
         slog.info("CSRF verification disabled (feature flag off)")
         return {
             "verified": False,

@@ -83,7 +83,15 @@ def _ctx() -> ssl.SSLContext:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         return ctx
-    return ssl.create_default_context()
+    # Trust the certifi bundle rather than the platform default store, which
+    # is unpopulated on some macOS/Python builds and made every baseline probe
+    # look "unreachable" (TLS verify failure) on otherwise valid certificates.
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:  # pragma: no cover - certifi is a hard requests dep
+        return ssl.create_default_context()
 
 
 class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):

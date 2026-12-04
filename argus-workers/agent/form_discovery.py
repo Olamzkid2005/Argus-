@@ -217,8 +217,25 @@ def _scan_common_paths(
     probes = 0
     failures = 0
 
+    # Probe the target URL itself first when it carries a path: callers
+    # commonly pass the exact login/register page (e.g. https://app/login),
+    # and the joined common paths alone would only ever try
+    # .../login/login, .../login/register. A bare-root target is skipped so
+    # the ordered common paths keep their usual precedence.
+    from urllib.parse import urlparse
+
+    candidates: list[str] = []
+    _target_path = urlparse(target).path
+    if _target_path and _target_path != "/":
+        candidates.append(target)
     for path in paths:
-        url = f"{target.rstrip('/')}/{path.lstrip('/')}"
+        candidates.append(f"{target.rstrip('/')}/{path.lstrip('/')}")
+
+    seen: set[str] = set()
+    for url in candidates:
+        if url in seen:
+            continue
+        seen.add(url)
         try:
             probes += 1
             resp = session.get(url, timeout=5)

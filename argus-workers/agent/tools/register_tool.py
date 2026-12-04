@@ -200,9 +200,11 @@ def run_register(
 
             # Determine action URL and method
             method = fields.get("form_method", "POST")
-            action_url = fields.get("form_action", register_url)
+            action_url = fields.get("form_action") or register_url
             if action_url and not action_url.startswith("http"):
-                action_url = target.rstrip("/") + "/" + action_url.lstrip("/")
+                from urllib.parse import urljoin
+
+                action_url = urljoin(register_url or target, action_url)
 
             try:
                 if method == "GET":
@@ -451,9 +453,11 @@ def _try_login(
         body_data = {k: v for k, v in payload.items() if k != "_is_json"}
 
         # Resolve action URL (form action may differ from the discovered login URL)
-        action_url = fields.get("form_action", login_url)
+        action_url = fields.get("form_action") or login_url
         if action_url and not action_url.startswith("http"):
-            action_url = target.rstrip("/") + "/" + action_url.lstrip("/")
+            from urllib.parse import urljoin
+
+            action_url = urljoin(login_url or target, action_url)
 
         try:
             resp = session.post(
