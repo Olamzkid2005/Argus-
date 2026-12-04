@@ -110,6 +110,9 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # Tests for the grouping tooling itself (runner selection, inventory
     # freshness); runs in every group for the same reason.
     "test_test_tooling.py": GROUPS,
+    # The guard that stops a test reaching a live model provider: it applies to
+    # the whole suite, so it belongs to every group.
+    "test_model_independence.py": GROUPS,
     # Masked scanners and their parsers: tool wrappers plus the scan pipeline
     # that consumes their output.
     "test_benchmark_false_negatives.py": ("scanning",),

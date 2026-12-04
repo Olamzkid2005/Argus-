@@ -64,11 +64,11 @@ not confirm a behaviour, the row says so instead of guessing. Searches excluded 
 | Unit / integration / subsystem / e2e separation | Enforced by `pytest` markers and `tests/grouping.py`, which assigns `group_*` markers at collection time | **Implemented** |
 | Critical security controls have regression tests | `test_scope_validator.py`, `test_execution_scope_authority.py`, `test_orchestrator_deterministic_boundary.py`, `test_feature_flags.py::TestAutonomousModeDoesNotRelaxScope` | **Implemented** |
 | Deterministic failure and recovery tests | `test_agent_continuity_memory.py`, `test_agent_continuity_compaction.py` (interrupted reconstruction, high-water mark) | **Implemented** |
-| Model-independent behaviour tests | `llm_parser_fallback.py` and parser tests run without live LLM calls | **Partial** — the fallback path is testable, but there is no systematic guard that a test cannot reach a live model |
+| Model-independent behaviour tests | `llm_parser_fallback.py` and parser tests run without live LLM calls | **Partial** — the fallback path is testable, but there is no guard that a test cannot reach a live model: `tests/conftest.py` blocks no sockets and `pytest-socket` is not a dependency |
 | Mocks cannot bypass security boundaries | No enforcement found | **Missing** |
-| Test speed without coverage loss | `tests/grouping.py` + `make test-<group>` allow focused runs | **Partial** — no measured baseline in this audit |
+| Test speed without coverage loss | `tests/grouping.py` + `make test-<group>` allow focused runs | **Partial** — measured 2026-12-04: `-m group_tools` takes ~197–207s for 1,683–1,695 tests, so the subsystem groups are a working lever, but one run exceeded 600s (see the investigation below) |
 | Concurrency / persistence / recovery tests | `runtime/concurrency.py` tests, `test_continuity_lifecycle.py`, `test_graph_repository.py` | **Implemented** |
-| Unclassified tests cannot silently vanish from CI | `--strict-markers` is set, so an unregistered marker fails collection | **Partial** — strict markers stop unknown markers, but an unmarked test is still collected and no check enforces that every test carries a semantic marker |
+| Unclassified tests cannot silently vanish from CI | `tests/grouping.py` classifies every module by explicit entry, path rule or import; `tests/test_test_grouping.py` fails on an unassigned module, and `--strict-markers` fails an unregistered marker | **Implemented** — corrected 2026-12-04: adding a test module failed collection with `test module is not assigned to any group`, which is exactly the enforcement this row had doubted |
 
 **Gap to close:** a model-independence guard (block network egress or live-provider clients in unit
 runs) and a CI assertion that every test file maps to a subsystem group.
@@ -346,12 +346,50 @@ reliability and measurement (1, 5) must exist before any autonomy claim (10, 3) 
 
 ---
 
-## 7. Tracker
+## 7. Testing limitations investigated (2026-12-04)
+
+### The three `test_mcp_server.py` failures are pre-existing
+
+| Evidence | Result |
+|---|---|
+| Fail against the committed `tool_definitions.py` | Yes — identical three failures with the working change stashed |
+| Last modified by | `660ea4df` (2026-12-04), confirmed an ancestor of `b305ed84` by `git merge-base --is-ancestor` |
+| What `b305ed84` changed | Its own message: "masscan/shuffledns: re-enable behind shims (sudo-or-naabu fallback, bundled public resolvers), ports optional for masscan" |
+| What the tests assert | `TOOLS["masscan"].phases == []`, `disabled is True`, and a `disabled_reason` naming "root or CAP_NET_RAW" / "resolver list" |
+
+So the tests predate the re-enable and were never updated with it. They now pin the
+re-enabled state instead, and the "a tool with no phase states the real reason" contract was
+moved to an isolated YAML definition, because no shipped tool is any longer
+disabled-with-a-reason. Neither scanner was disabled.
+
+### Why one `group_tools` run exceeded ten minutes
+
+| Run | Order | Result |
+|---|---|---|
+| 1 | randomised | exceeded 600s, killed by the command timeout |
+| 2 | `-p no:randomly` | 207s, 1,683 passed, 2 failed (one was the stale inventory) |
+| 3 | randomised | 197s, 1,695 passed, 1 failed (the stale inventory, since regenerated) |
+
+About 200s for 1,695 tests is ~0.12s per test, which is expected for a suite that
+imports the orchestration stack and touches the filesystem. The 600s outlier did not
+reproduce in two subsequent runs, one randomised and one fixed-order.
+
+**Not proven:** the ordering that produced the outlier was not captured, so the cause is not
+established. It is consistent with the collection-order contamination the documentation
+already flags, and `docs/README.md` records that the randomised collection-order CI job is
+deliberately non-blocking for exactly that reason. Phase 1 should record the seed and the
+ordering of every timed run so a slow ordering can be reproduced rather than guessed at.
+
+**What the slow run did find that mattered:** `docs/testing/test-inventory.md` was stale once
+the two new test modules landed. It is regenerated, so that failure was expected work rather
+than a performance problem.
+
+## 8. Tracker
 
 | Phase | Status | Branch | PR | CI | Notes |
 |---|---|---|---|---|---|
 | 0 — Audit | **Complete** (2026-12-04) | — | — | — | This document |
-| 8 — Tool discovery | **Complete** | `feat/phase-8-agent-tool-discovery` | | | `heads_up` on `ToolDefinition` + `heads_up_notes()`; authored YAML entries in 15 definitions; MCP listing publishes the same notes; generated `docs/llms.txt`; CI drift check; 3 test modules |
+| 8 — Tool discovery | **Complete** | `feat/phase-8-agent-tool-discovery` | #46 | | `heads_up` on `ToolDefinition` + `heads_up_notes()`; authored YAML entries in 15 definitions; MCP listing publishes the same notes; generated `docs/llms.txt`; CI drift check; 3 test modules. Stacked on #45 |
 | 4 — Command surface | Not started | | | | |
 | 5 — Metrics | Not started | | | | |
 | 6 — Engagement policy | Not started | | | | Foundational security gap |
@@ -360,7 +398,7 @@ reliability and measurement (1, 5) must exist before any autonomy claim (10, 3) 
 | 10 — Verification orchestration | Not started | | | | Foundational verification gap |
 | 3 — Memory | Not started | | | | |
 | 2 — Threat intelligence | Not started | | | | |
-| 1 — Testing | Continuous | | | | Runs alongside every phase |
+| 1 — Testing | **In progress** | `test/phase-1-testing-and-reliability` | | | Stale `test_mcp_server` assertions updated to the re-enabled state; provider-egress guard added. Runs alongside every phase |
 | 11 — Hardening | Blocked | | | | Requires 3, 6, 10 |
 
 Update this table at the end of every phase with: implemented capabilities, files and services
