@@ -398,7 +398,7 @@ than a performance problem.
 | 10 — Verification orchestration | Not started | | | | Foundational verification gap |
 | 3 — Memory | Not started | | | | |
 | 2 — Threat intelligence | Not started | | | | |
-| 1 — Testing | **In progress** | `test/phase-1-testing-and-reliability` | #47 | Python checks green at `f5912654`; TUI roster fix and provider-egress guard folded in at `cda43892`; waiting on the full run | Eight failures root-caused and fixed; timing baseline recorded; mock-boundary invariants added; isolation reviewed; live model calls blocked in both suites. Not declared complete until #47 is fully green and merged |
+| 1 — Testing | **Ready for review** | `test/phase-1-testing-and-reliability` | #47 | All checks green at `50fd9f15` (lint, full suite, randomized 101/202/303, `unit (linux)`, typecheck); #48 closed | Eight failures root-caused and fixed; timing baseline recorded; mock-boundary invariants added; isolation reviewed; live model calls blocked in both suites. Awaiting review and merge |
 | 11 — Hardening | Blocked | | | | Requires 3, 6, 10 |
 
 Update this table at the end of every phase with: implemented capabilities, files and services
@@ -517,3 +517,31 @@ Grouped `security`, `workers`, `agent`; the published inventory was regenerated.
 No collection-order contamination was observed in the three CI seeds or the local per-group
 runs. The earlier >10-minute `group_tools` outlier remains unexplained; see the limitation in
 Phase 1A.
+
+### Phase 1 verification
+
+| Check | Result at `50fd9f15` |
+|---|---|
+| `lint (javascript)` | pass |
+| `Python Workers (tests)` (full suite) | pass |
+| `Python Workers` randomized 101 / 202 / 303 | pass |
+| `unit (linux)` | pass (25/25 after `cda43892`; was the inherited roster expectation) |
+| `typecheck`, `smoke`, ruff, tool definitions, YAML, lockfile, graph/PostgreSQL | pass |
+| DB/Redis/E2E and fixture full-matrix jobs | skipped by their opt-in condition, unchanged from `master` |
+
+`mergeStateStatus` is `CLEAN`. The two skipped jobs also skip on `master`; they are not
+required checks. Nothing is merged — review and merge stay with the PR owner. The TUI suite
+also ran to completion locally with zero provider-egress trips, but a local run is not the CI
+result: the table above is the CI record.
+
+One limitation stands: the local TUI suite run in this session did not print its final
+summary (the process exited without the `Ran ...` line), so its completeness is inferred from
+the test output reaching the last file and the zero guard trips, not from a summary line.
+
+### Phase 1 close-out — #48
+
+`fix/tui-security-agent-surface` (#48) was closed with its test-only commit cherry-picked
+into #47 as `cda43892`, and its local branch and worktree were removed. It could not pass on
+its own: based on the then-red `master`, it inherited the eight Python failures for its whole
+life. Keeping the fix in #47 makes the phase branch self-contained and avoids an ordering
+dependency between two open PRs.
