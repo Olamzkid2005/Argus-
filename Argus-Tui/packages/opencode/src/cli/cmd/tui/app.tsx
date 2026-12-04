@@ -224,6 +224,22 @@ export function tui(input: TuiInput): TuiHandle {
     unguard,
     cleanup: async () => {
       unregisterKeymap()
+      // Quitting the TUI must quit the assessment too: stop in-flight runs and
+      // close any engagement left open, so a dead process cannot leave the
+      // dashboard showing RUNNING work. Then kill the cached Python worker and
+      // its subprocesses rather than orphaning them.
+      try {
+        const { shutdownTuiAssessments } = await import("@/argus/tui/assessment-run")
+        await shutdownTuiAssessments()
+      } catch {
+        // Best-effort; shutdown must not prevent the terminal from restoring.
+      }
+      try {
+        const { disposeSharedWorkers } = await import("@/argus/bridge/shared-worker")
+        await disposeSharedWorkers()
+      } catch {
+        // Best-effort; the worker may never have been spawned.
+      }
       // Argus sessions keep a CPU-bound local model resident in Ollama; unload
       // it here so every exit path (`/exit`, `/quit`, signal) returns the
       // machine to idle. Best-effort, Argus-gated, never throws.

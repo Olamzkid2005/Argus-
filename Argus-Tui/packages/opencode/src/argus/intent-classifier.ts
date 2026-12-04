@@ -128,6 +128,50 @@ function containsDomain(text: string): boolean {
 }
 
 /**
+ * File extensions that look like TLDs to a naive domain regex.
+ *
+ * A pasted report routinely cites paths like ``mcp_server.py:1114`` or
+ * ``CURRENT-REMAINING-GAPS.md:288``. Treating those as scan targets launched an
+ * assessment against a source file; the report's security vocabulary supplied
+ * the rest of the catch-all. Real hostnames never end in these.
+ */
+const FILE_EXTENSION_TLDS = new Set([
+  "py", "js", "jsx", "ts", "tsx", "mjs", "cjs",
+  "json", "jsonc", "md", "mdx", "txt", "rst",
+  "yaml", "yml", "toml", "ini", "cfg", "conf", "lock", "env", "log",
+  "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd",
+  "rs", "go", "java", "kt", "kts", "rb", "php", "cs", "swift",
+  "c", "h", "cc", "cpp", "cxx", "hpp", "m", "mm",
+  "sql", "html", "htm", "css", "scss", "less", "xml", "svg",
+  "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "zip", "tar", "gz",
+])
+
+/**
+ * Reject a regex candidate that is a file reference rather than a hostname.
+ *
+ * Hostnames may not contain underscores, and source filenames end in a known
+ * extension. Both checks are deliberately narrow: real domains such as
+ * ``sub.example.com`` pass, ``mcp_server.py:1114`` does not.
+ */
+function isFileReference(raw: string, text: string, index: number): boolean {
+  const host = raw.split(":", 1)[0]!.split("/", 1)[0]!
+  const tld = host.split(".").pop()?.toLowerCase() ?? ""
+  if (FILE_EXTENSION_TLDS.has(tld)) return true
+  if (host.includes("_")) return true
+  const before = text.slice(Math.max(0, index - 1), index)
+  return /[\/\\@]/.test(before)
+}
+
+/**
+ * Natural-language assessment requests are short instructions, not pasted
+ * reports. Long multi-line analysis must go to chat even when it cites a real
+ * domain and contains security vocabulary.
+ */
+function isInstructionSized(text: string): boolean {
+  return text.length <= 600 && text.split("\n").length <= 6
+}
+
+/**
  * Count how many unique security-assessment-related keywords match in text.
  */
 function countSecurityKeywords(text: string): number {
@@ -161,6 +205,10 @@ const LLM_PASSTHROUGH = [
   /^(?:thanks|thank\s+you|cheers|bye|goodbye)\b/i,
   /^(?:write|create|make|build|implement|code|program|script)\s+/i,
   /^(?:refactor|fix|debug|optimize)\s+/i,
+  // Meta questions about a pasted report or claim are chat, not a new scan.
+  /^(?:i\s+said\s+)?(?:is|was)\s+(?:this|that)\b.*\b(?:valid|correct|accurate|true|right)\b/i,
+  /^(?:review|validate|check|analy[sz]e)\s+(?:this|that|the\s+following)\b/i,
+  /^(?:can|could|would)\s+you\s+(?:review|validate|check|analy[sz]e)\s+(?:this|that)\b/i,
 ]
 
 /**
@@ -183,6 +231,7 @@ function extractUrl(text: string): string | null {
   const domainMatch = text.match(/(?:\w[\w-]*\.)+[a-zA-Z]{2,}(?::\d+)?(?:\/[\w\-./]*)?/)
   if (domainMatch) {
     const raw = domainMatch[0]
+    if (isFileReference(raw, text, domainMatch.index ?? 0)) return null
     // Filter out things like "hello.world" or "test.file.name" that aren't domains
     const parts = raw.split(".")
     const tld = parts[parts.length - 1]
@@ -221,14 +270,14 @@ export function classify(input: string): ClassifiedIntent {
   // Stage 2: Check assessment patterns (exact match first)
   const target = extractUrl(trimmed)
 
-  // Check exact patterns
-  for (const pattern of ASSESSMENT_PATTERNS) {
-    if (pattern.test(trimmed)) {
-      if (target) {
+  // Check exact patterns. A pasted report can contain an assessment phrase and
+  // a real domain; only short instructions are requests.
+  if (target && isInstructionSized(trimmed)) {
+    for (const pattern of ASSESSMENT_PATTERNS) {
+      if (pattern.test(trimmed)) {
         const useLLM = /^assess\b/i.test(trimmed) && !/deterministic/i.test(trimmed)
         return { type: "assessment", target, useLLM }
       }
-      break
     }
   }
 
@@ -237,7 +286,7 @@ export function classify(input: string): ClassifiedIntent {
   // intend an assessment (e.g. "I need to test example.com for vulns").
   // Requiring 2+ keywords reduces false positives from casual chat
   // that happens to mention a domain and a single security term.
-  if (target && containsDomain(trimmed) && countSecurityKeywords(trimmed) >= 2) {
+  if (target && isInstructionSized(trimmed) && containsDomain(trimmed) && countSecurityKeywords(trimmed) >= 2) {
     return { type: "assessment", target, useLLM: true }
   }
 

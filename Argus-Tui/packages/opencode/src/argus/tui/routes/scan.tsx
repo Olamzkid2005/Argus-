@@ -340,6 +340,7 @@ export function ScanDashboard() {
             paddingY={1}
             marginBottom={1}
           >
+            <scrollbox maxHeight={10} stickyScroll stickyStart="bottom" viewportCulling>
             <box flexDirection="column" gap={1}>
               <box flexDirection="row" gap={1}>
                 <Show when={scanState.llmPlanningStatus === "running"}>
@@ -356,24 +357,25 @@ export function ScanDashboard() {
                 </Show>
               </box>
               <Show when={scanState.llmPlanningTargetAnalysis && scanState.llmPlanningTargetAnalysis.length > 0}>
-                <text fg={theme.textMuted}>{`${scanState.llmPlanningTargetAnalysis ?? ""}`}</text>
+                <text fg={theme.textMuted} wrapMode="word">{`${scanState.llmPlanningTargetAnalysis ?? ""}`}</text>
               </Show>
               <Show when={scanState.llmPlanningError}>
-                <text fg={theme.error}>{`${scanState.llmPlanningError ?? ""}`}</text>
+                <text fg={theme.error} wrapMode="word">{`${scanState.llmPlanningError ?? ""}`}</text>
               </Show>
               <Show when={scanState.llmPlanningSuggestions.length > 0}>
                 <For each={scanState.llmPlanningSuggestions}>
                   {(suggestion) => (
                     <box flexDirection="column" gap={0} paddingLeft={1}>
-                      <text fg={theme.text}>{`${pad(`→ ${(suggestion.capabilities ?? []).join(", ")}`)}`}</text>
+                      <text fg={theme.text} wrapMode="word">{`→ ${(suggestion.capabilities ?? []).join(", ")}`}</text>
                       <Show when={suggestion.reasoning && suggestion.reasoning.length > 0}>
-                        <text fg={theme.textMuted}>{`${pad(`  ${clip(suggestion.reasoning ?? "", 280)}`)}`}</text>
+                        <text fg={theme.textMuted} wrapMode="word">{`  ${clip(suggestion.reasoning ?? "", 280)}`}</text>
                       </Show>
                     </box>
                   )}
                 </For>
               </Show>
             </box>
+            </scrollbox>
           </box>
         </Show>
 
@@ -387,6 +389,7 @@ export function ScanDashboard() {
             paddingY={1}
             marginBottom={1}
           >
+            <scrollbox maxHeight={10} stickyScroll stickyStart="bottom" viewportCulling>
             <box flexDirection="column" gap={1}>
               <box flexDirection="row" gap={1}>
                 <text fg={theme.warning}>{"⟳ LLM Replan"}</text>
@@ -396,17 +399,18 @@ export function ScanDashboard() {
                 {(entry, idx) => (
                   <box flexDirection="column" gap={0} paddingLeft={1}>
                     <Show when={entry.stopAssessment}>
-                      <text fg={theme.success}>{`${pad(`■ Stop recommended`)}`}</text>
-                      <text fg={theme.textMuted}>{`${pad(`  ${clip(entry.reasoning, 280)}`)}`}</text>
+                      <text fg={theme.success} wrapMode="word">{`■ Stop recommended`}</text>
+                      <text fg={theme.textMuted} wrapMode="word">{`  ${clip(entry.reasoning, 280)}`}</text>
                     </Show>
                     <Show when={!entry.stopAssessment && (entry.suggestedCapabilities ?? []).length > 0}>
-                      <text fg={theme.primary}>{`${pad(`→ ${(entry.suggestedCapabilities ?? []).join(", ")}`)}`}</text>
-                      <text fg={theme.textMuted}>{`${pad(`  ${clip(entry.reasoning, 280)}`)}`}</text>
+                      <text fg={theme.primary} wrapMode="word">{`→ ${(entry.suggestedCapabilities ?? []).join(", ")}`}</text>
+                      <text fg={theme.textMuted} wrapMode="word">{`  ${clip(entry.reasoning, 280)}`}</text>
                     </Show>
                   </box>
                 )}
               </For>
             </box>
+            </scrollbox>
           </box>
         </Show>
 

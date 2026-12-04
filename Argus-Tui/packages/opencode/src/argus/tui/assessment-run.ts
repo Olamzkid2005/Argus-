@@ -120,6 +120,37 @@ export function isAssessmentRunning(target?: string): boolean {
   return controls.has(target.trim().toLowerCase())
 }
 
+/**
+ * Stop assessments and close every open engagement during TUI shutdown.
+ *
+ * A quit must not orphan the assessment in the background. Requesting a stop
+ * lets an in-flight run reach its phase boundary and write INTERRUPTED; the
+ * short grace period avoids hanging the exit on a wedged phase. Any row still
+ * open after that is closed explicitly, because the process is about to
+ * disappear and no later status write can happen.
+ */
+export async function shutdownTuiAssessments(graceMs = 2000): Promise<string[]> {
+  requestAssessmentStop()
+  const runs = Array.from(new Set(inFlight.values()))
+  if (runs.length > 0) {
+    await Promise.race([
+      Promise.allSettled(runs).then(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, graceMs)),
+    ])
+  }
+
+  let closed: string[] = []
+  try {
+    const { EngagementStore } = await import("../engagement/store")
+    const store = new EngagementStore()
+    closed = store.closeOpenEngagements("Argus exited before the assessment completed")
+    store.close()
+  } catch {
+    // Best-effort: shutdown must not fail because the store is unavailable.
+  }
+  return closed
+}
+
 export function runTuiAssessment(
   request: AssessmentRequest,
   options: TuiAssessmentOptions = {},

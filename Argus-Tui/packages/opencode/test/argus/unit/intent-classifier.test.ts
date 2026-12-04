@@ -252,6 +252,36 @@ describe("classify — edge cases", () => {
     expect(classify("what do you think about security")).toEqual({ type: "chat" })
   })
 
+  test("a pasted report with file references is chat, not an assessment", () => {
+    const report = [
+      "Recon capability vs. harness reality — authorised assessment notes",
+      "Read-only pass. No shell tool exists in this harness, so evidence below is read/glob/grep output.",
+      "mcp_server.py:1114 lists httpx available; CURRENT-REMAINING-GAPS.md:288 documents the credential gap.",
+      "The recommendation is a security audit and a vulnerability assessment of the worker surface.",
+      "Every item is marked VERIFIED or INFERRED; nothing was executed.",
+    ].join("\n")
+    expect(classify(report)).toEqual({ type: "chat" })
+  })
+
+  test("a long analysis mentioning a real domain is not a new assessment", () => {
+    const prose =
+      "The report discusses example.com, a vulnerability assessment and a security audit in detail. " +
+      "It is an analysis of prior work, not an instruction to scan anything. ".repeat(12)
+    expect(classify(prose)).toEqual({ type: "chat" })
+  })
+
+  test("source file references are never extracted as scan targets", () => {
+    expect(classify("scan mcp_server.py:1114")).toEqual({ type: "chat" })
+    expect(classify("assess CURRENT-REMAINING-GAPS.md:288")).toEqual({ type: "chat" })
+    expect(classify("check src/argus/tool/argus-tools.ts for vulnerabilities")).toEqual({ type: "chat" })
+  })
+
+  test("a short explicit request with a real domain still starts an assessment", () => {
+    const result = classify("scan example.com")
+    expect(isAssessment(result)).toBe(true)
+    if (isAssessment(result)) expect(result.target).toBe("https://example.com/")
+  })
+
   test("URL with port number is detected (with dot-separated domain)", () => {
     const result = classify("scan example.com:8080")
     expect(isAssessment(result)).toBe(true)

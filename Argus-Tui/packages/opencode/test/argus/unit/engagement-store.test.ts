@@ -819,6 +819,31 @@ describe("EngagementStore — getFindingCountsByEngagementIds", () => {
     expect(counts.confirmed).toBe(0)
     cleanup()
   })
+
+  test("closeOpenEngagements closes only non-terminal rows", () => {
+    const { store, cleanup } = makeStore()
+    const created = store.createEngagement("https://created.com", "assessment")
+    const running = store.createEngagement("https://running.com", "assessment")
+    store.updateStatus(running.id, "RUNNING")
+    const paused = store.createEngagement("https://paused.com", "assessment")
+    store.updateStatus(paused.id, "PAUSED")
+    const completed = store.createEngagement("https://done.com", "assessment")
+    store.updateStatus(completed.id, "COMPLETED")
+    const failed = store.createEngagement("https://failed.com", "assessment")
+    store.updateStatus(failed.id, "FAILED")
+
+    const closed = store.closeOpenEngagements("test exit")
+
+    expect(new Set(closed)).toEqual(new Set([created.id, running.id, paused.id]))
+    const byId = new Map(store.listEngagements().map((eng) => [eng.id, eng.status]))
+    expect(byId.get(created.id)).toBe("INTERRUPTED")
+    expect(byId.get(running.id)).toBe("INTERRUPTED")
+    expect(byId.get(paused.id)).toBe("INTERRUPTED")
+    // Terminal outcomes are never rewritten by shutdown.
+    expect(byId.get(completed.id)).toBe("COMPLETED")
+    expect(byId.get(failed.id)).toBe("FAILED")
+    cleanup()
+  })
 })
 
 

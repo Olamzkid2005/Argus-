@@ -1238,6 +1238,31 @@ export class EngagementStore implements IEngagementStore {
   }
 
   /**
+   * Close every engagement that is still open (CREATED/RUNNING/PAUSED).
+   *
+   * A TUI exit kills the process that owns the assessment, so no later status
+   * write can happen. Marking these rows INTERRUPTED (resumable) in the same
+   * cleanup keeps the dashboard from showing dead work as active, and never
+   * rewrites a terminal outcome.
+   * Returns the ids that were closed.
+   */
+  closeOpenEngagements(reason = "Argus exited before the assessment completed"): string[] {
+    const open: ReadonlySet<string> = new Set(["CREATED", "RUNNING", "PAUSED"])
+    const closed: string[] = []
+    for (const eng of this.listEngagements()) {
+      if (!open.has(eng.status)) continue
+      try {
+        this.updateStatus(eng.id, "INTERRUPTED")
+        this.appendAuditLog(eng.id, "TUI_EXIT", reason)
+        closed.push(eng.id)
+      } catch {
+        // Best-effort: a locked row must not block the rest of shutdown.
+      }
+    }
+    return closed
+  }
+
+  /**
    * A run killed mid-planning (SIGKILL, OOM, box death) never reaches its own
    * status update, so the row lingers as RUNNING with zero phases — exactly
    * the silent-death signature. Reap those rows as INTERRUPTED (resumable)

@@ -53,6 +53,8 @@ export interface IEngagementStore {
   saveEngagement(engagement: EngagementState): void
   updateStatus(id: string, status: EngagementStatus): void
   listEngagements(): EngagementState[]
+  /** Mark CREATED/RUNNING/PAUSED rows INTERRUPTED on exit; returns their ids. */
+  closeOpenEngagements(reason?: string): string[]
 
   // ── Checkpoints (per-engagement DB, Stage 6.2) ──
   saveCheckpoint(checkpoint: import("./checkpoint").EngagementCheckpoint): void
