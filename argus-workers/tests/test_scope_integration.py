@@ -386,6 +386,10 @@ class TestSandboxScope:
         runner = AsyncToolRunner(engagement_id="eng-test")
         mock_runner = mock.MagicMock()
         mock_runner.is_dangerous.return_value = False
+        # Required-env refusal runs before the scope decision in the async path.
+        # These tests are about scope/SSRF, so the mock must report credentials
+        # present instead of letting a truthy MagicMock short-circuit the run.
+        mock_runner._missing_required_env.return_value = None
         mock_runner._locked_env.return_value = {}
         mock_runner._redact_sensitive_args.return_value = ([], {})
         mock_runner.is_tool_available.return_value = True

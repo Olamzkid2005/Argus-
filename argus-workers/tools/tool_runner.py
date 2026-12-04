@@ -38,8 +38,8 @@ from tools.circuit_breaker import (
     CircuitOpenError,
     ToolCircuitBreakerManager,
 )
-from tools.tool_utils import env_for_declared_vars
 from tools.process_ownership import get_process_registry
+from tools.tool_utils import env_for_declared_vars
 from tracing import ExecutionSpan, StructuredLogger
 from utils.error_hints import build_error_hint
 from utils.logging_utils import ScanLogger
@@ -372,6 +372,25 @@ class ToolRunner:
             return None
         return _TOOLS.get(tool)
 
+    def _with_declared_default_args(self, tool: str, args: list[str]) -> list[str]:
+        """Prepend the definition's static launcher/flags to caller arguments.
+
+        The MCP and TUI paths already build argv from ``default_args``; the
+        direct ``ToolRunner`` path used by the worker's real executor did not.
+        A shim declaration therefore lost its script and ran ``python3`` against
+        the caller's flags, while scanners lost their required static flags.
+        """
+        declared = self._declared_tool(tool)
+        defaults = [str(part) for part in (getattr(declared, "default_args", ()) or ())]
+        if not defaults:
+            return list(args)
+        return defaults + [str(part) for part in args]
+
+    def _is_path_target_tool(self, tool: str) -> bool:
+        """Whether this tool scans filesystem paths rather than network hosts."""
+        declared = self._declared_tool(tool)
+        return getattr(declared, "target_kind", None) == "path"
+
     def _missing_required_env(self, tool: str) -> list[str]:
         """Required process credentials this tool declares but cannot receive."""
         declared = self._declared_tool(tool)
@@ -612,6 +631,14 @@ class ToolRunner:
         # entrypoint; the shim path stays in the args.
         shim_runner = self._shim_runner(tool)
         if shim_runner:
+            # A Python shim must use the interpreter running this worker. The
+            # augmented PATH deliberately puts ~/go/bin and the inherited PATH
+            # ahead of the venv, so resolving the literal "python3" here picks
+            # the system interpreter — which lacks the repo's dependencies and
+            # can even have a mismatched stdlib. MCP already runs launchers under
+            # sys.executable; the direct ToolRunner path must agree.
+            if shim_runner == "python3":
+                return sys.executable
             from tools.tool_utils import resolve_tool_binary
 
             resolved_runner = resolve_tool_binary(shim_runner)
@@ -735,6 +762,8 @@ class ToolRunner:
             SecurityError: If dangerous payload detected
             subprocess.TimeoutExpired: If execution times out
         """
+        args = self._with_declared_default_args(tool, args)
+
         # Egress policy — decided before the process exists, because an external
         # tool's own connections cannot be intercepted once it is running. It
         # comes first so a tool that can never meet the policy says so, instead
@@ -768,7 +797,7 @@ class ToolRunner:
         # MUST run before cache check to prevent stale-cached results from
         # bypassing scope enforcement when the authorized scope changes.
         target = self._extract_target(args)
-        if target:
+        if target and not self._is_path_target_tool(tool):
             block_reason = self._scope_block_reason(target)
             if block_reason:
                 result = UnifiedToolResult(
@@ -1244,7 +1273,7 @@ class ToolRunner:
 
         # Scope validation — mirror run()'s scope guard
         target = self._extract_target(args)
-        if target:
+        if target and not self._is_path_target_tool(tool):
             block_reason = self._scope_block_reason(target)
             if block_reason:
                 return UnifiedToolResult(

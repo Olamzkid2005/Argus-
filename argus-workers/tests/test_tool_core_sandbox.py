@@ -55,6 +55,7 @@ class TestAsyncToolRunnerRun:
         with patch.object(runner, "_get_runner") as mock_get_runner:
             mock_runner = MagicMock()
             mock_runner.is_dangerous.return_value = False
+            mock_runner._missing_required_env.return_value = None
             mock_get_runner.return_value = mock_runner
             with patch(
                 "tool_core.validators.scope.validate_target_scope", return_value=False
@@ -72,6 +73,7 @@ class TestAsyncToolRunnerRun:
         with patch.object(runner, "_get_runner") as mock_get_runner:
             mock_runner = MagicMock()
             mock_runner.is_dangerous.return_value = False
+            mock_runner._missing_required_env.return_value = None
             mock_runner.is_tool_available.return_value = False  # circuit breaker open
             mock_get_runner.return_value = mock_runner
             with patch(
@@ -90,6 +92,7 @@ class TestAsyncToolRunnerRun:
         with patch.object(runner, "_get_runner") as mock_get_runner:
             mock_runner = MagicMock()
             mock_runner.is_dangerous.return_value = False
+            mock_runner._missing_required_env.return_value = None
             mock_runner.is_tool_available.return_value = True
             mock_runner._resolve_tool_path.return_value = "/usr/bin/echo"
             mock_runner._locked_env.return_value = {"PATH": "/usr/bin"}
@@ -130,6 +133,7 @@ class TestAsyncToolRunnerRun:
         with patch.object(runner, "_get_runner") as mock_get_runner:
             mock_runner = MagicMock()
             mock_runner.is_dangerous.return_value = False
+            mock_runner._missing_required_env.return_value = None
             mock_runner.is_tool_available.return_value = True
             mock_runner._resolve_tool_path.return_value = "/usr/bin/sleep"
             mock_runner._locked_env.return_value = {"PATH": "/usr/bin"}

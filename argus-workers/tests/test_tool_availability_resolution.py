@@ -237,6 +237,7 @@ def test_async_runner_cannot_execute_the_python_shadow(
     async_runner = AsyncToolRunner()
     fake_runner = MagicMock()
     fake_runner.is_dangerous.return_value = False
+    fake_runner._missing_required_env.return_value = None
     fake_runner.is_tool_available.return_value = True
     # The canonical execution resolver: a console-script shadow is refused.
     fake_runner._resolve_tool_path.return_value = None

@@ -144,7 +144,12 @@ def request(
                 headers={key.lower(): value for key, value in response.headers.items()},
             )
     except urllib.error.HTTPError as exc:
-        raw = exc.read(200_000) if hasattr(exc, "read") else b""
+        try:
+            raw = exc.read(200_000) if hasattr(exc, "read") else b""
+        except OSError:
+            # Some servers reset the connection while sending an error body.
+            # The status is still authoritative; the body is simply absent.
+            raw = b""
         return Reply(
             status=exc.code,
             body=raw.decode("utf-8", "replace") if raw else "",

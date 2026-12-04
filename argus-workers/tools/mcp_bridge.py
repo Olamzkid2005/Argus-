@@ -65,7 +65,11 @@ class MCPToolBridge:
         existence plus PATH resolution (see ``tool_launch_problem``).
         """
         from tool_definitions import TOOLS as _DECLARED_TOOLS
-        from tool_definitions import is_pipeline_step, tool_unavailability_kind, tool_unavailability_reason
+        from tool_definitions import (
+            is_pipeline_step,
+            tool_unavailability_kind,
+            tool_unavailability_reason,
+        )
         from tools.tool_utils import is_tool_available
 
         slog = ScanLogger("mcp_bridge", engagement_id=self.engagement_id or "")

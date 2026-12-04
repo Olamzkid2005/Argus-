@@ -3,12 +3,31 @@
 import os
 from unittest.mock import patch
 
+import pytest
+
+from config.llm_env import set_worker_llm_config
 from llm_client import (
     LLMClient,
     LLMResponse,
     LLMUnavailableError,
     load_llm_setting,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_llm_configuration(monkeypatch):
+    """No developer `.env` or prior test may choose this client's provider."""
+    for name in (
+        "LLM_PROVIDER",
+        "LLM_MODEL",
+        "LLM_API_URL",
+        "LLM_API_KEY",
+        "ARGUS_ALLOW_AMBIENT_LLM_ENV",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    set_worker_llm_config(None)
+    yield
+    set_worker_llm_config(None)
 
 
 class TestLLMResponse:

@@ -187,10 +187,33 @@ def extract_tool_findings(
     """
     normalized = [str(part) for part in argv]
     if tool == "eslint" and "--format" in normalized:
-        return parse_eslint_json(stdout)
+        parsed = parse_eslint_json(stdout)
+        if parsed:
+            return parsed
     if tool == "semgrep" and "--json" in normalized:
         return parse_semgrep_json(stdout)
-    return []
+    # Shim-backed tools (eslint/bandit/... when the native binary is absent)
+    # already emit the shared finding envelope as a JSON list. Parse that
+    # envelope instead of treating a successful shim run as a clean empty scan.
+    import json as _json
+
+    try:
+        data = _json.loads(str(stdout or ""))
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    findings = [
+        dict(item)
+        for item in data
+        if isinstance(item, dict)
+        and item.get("title")
+        and item.get("severity")
+    ]
+    for item in findings:
+        item.setdefault("source_tool", tool)
+        item.setdefault("type", "SAST_FINDING")
+    return findings
 
 
 def _asset_observations_from_result(

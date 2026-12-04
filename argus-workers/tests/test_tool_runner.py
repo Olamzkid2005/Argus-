@@ -127,7 +127,13 @@ class TestToolRunner:
             replace(declared, required_env=("ARGUS_TEST_UNSET_KEY",)),
         )
 
-        with patch("tools.tool_runner.subprocess.run") as spawn:
+        # This test isolates the missing-credential refusal. Without an
+        # explicit scope the runner correctly fails the target closed first, so
+        # authorize it here rather than masking the credential check.
+        with (
+            patch("tools.scope_validator.validate_target_scope", return_value=True),
+            patch("tools.tool_runner.subprocess.run") as spawn,
+        ):
             result = self.runner.run(
                 "github-endpoints", ["-d", "example.com"], timeout=5
             )

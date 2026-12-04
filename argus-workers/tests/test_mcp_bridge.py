@@ -414,7 +414,8 @@ class TestFreshAssessmentReplacesStaleExecutionState:
 
     def test_invocation_only_reregistration_keeps_the_execution_state(self):
         """A legacy caller that supplies no assessment must not clear a verdict."""
-        from mcp_server import MCPServer, ToolDefinition as MCPToolDefinition
+        from mcp_server import MCPServer
+        from mcp_server import ToolDefinition as MCPToolDefinition
 
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
         server.register_tool(

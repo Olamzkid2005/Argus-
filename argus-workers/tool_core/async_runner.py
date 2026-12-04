@@ -145,7 +145,13 @@ class AsyncToolRunner:
             return result
 
         # 2. Scope validation (fail-closed — out-of-scope/SSRF targets are denied)
-        if target and eng_id:
+        _is_path_tool = getattr(runner, "_is_path_target_tool", None)
+        # MagicMock runners return another MagicMock here; only a literal True
+        # from the real ToolRunner may skip the scope gate.
+        _path_target = (
+            _is_path_tool(tool) is True if callable(_is_path_tool) else False
+        )
+        if target and eng_id and not _path_target:
             from urllib.parse import urlparse
 
             from tool_core.validators.scope import ScopeValidator, validate_target_scope
@@ -341,7 +347,13 @@ class AsyncToolRunner:
             return result
 
         # 2. Scope validation (SSRF + scope)
-        if target and eng_id:
+        _is_path_tool = getattr(runner, "_is_path_target_tool", None)
+        # MagicMock runners return another MagicMock here; only a literal True
+        # from the real ToolRunner may skip the scope gate.
+        _path_target = (
+            _is_path_tool(tool) is True if callable(_is_path_tool) else False
+        )
+        if target and eng_id and not _path_target:
             from urllib.parse import urlparse
 
             from tool_core.validators.scope import ScopeValidator, validate_target_scope

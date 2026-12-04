@@ -27,6 +27,8 @@ from typing import Any
 
 import pytest
 
+pytestmark = [pytest.mark.timeout(600), pytest.mark.e2e]
+
 # Ensure parent directory is on sys.path (matching conftest.py pattern)
 _src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _src_dir not in sys.path:
@@ -126,17 +128,42 @@ def run_argus_scan(target_url: str, timeout: int = FIXTURE_SCAN_TIMEOUT) -> dict
     """
     import shutil
 
-    argus_cli = shutil.which("argus")
-    if not argus_cli:
-        pytest.skip("argus CLI not found on PATH")
-
-    # Try with --no-cache for clean results
-    cmd = [argus_cli, "scan", target_url, "--no-cache", "--format", "json"]
+    repo_root = Path(__file__).resolve().parent.parent
+    # Run the repository's Python CLI directly. A developer machine may have a
+    # different `argus` wrapper on PATH (the TUI front end), which does not
+    # expose the worker's scan subcommand.
+    if (repo_root / "cli" / "main.py").is_file():
+        cmd = [
+            sys.executable,
+            "-m",
+            "cli",
+            "scan",
+            target_url,
+            "--no-cache",
+            "--format",
+            "json",
+        ]
+        cwd = str(repo_root)
+    else:
+        argus_cli = shutil.which("argus")
+        if not argus_cli:
+            pytest.skip("argus CLI not found on PATH")
+        cmd = [argus_cli, "scan", target_url, "--no-cache", "--format", "json"]
+        cwd = None
     logger.info("Running: %s", " ".join(cmd))
 
+    # The fixture apps are loopback targets; the scan is explicitly scoped to
+    # them by the test, so opt in to internal targets for this child only.
+    child_env = dict(os.environ)
+    child_env.setdefault("ARGUS_ALLOW_INTERNAL_TARGETS", "1")
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=cwd,
+            env=child_env,
         )
     except subprocess.TimeoutExpired:
         logger.error("Scan timed out after %ds", timeout)

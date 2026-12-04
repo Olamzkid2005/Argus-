@@ -53,7 +53,19 @@ def no_db_or_redis():
 
 
 @pytest.fixture(autouse=True)
-def clear_run_config():
+def clear_run_config(monkeypatch):
+    """Keep the developer's .env and prior tests out of this module."""
+    for name in (
+        "LLM_PROVIDER",
+        "LLM_MODEL",
+        "LLM_API_URL",
+        "LLM_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "ARGUS_ALLOW_AMBIENT_LLM_ENV",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    set_worker_llm_config(None)
     yield
     set_worker_llm_config(None)
 

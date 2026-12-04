@@ -104,9 +104,21 @@ NO_SOURCE = "no source files for this language"
 
 
 def _run(cmd: list[str], timeout: int = TIMEOUT) -> tuple[int, str, str]:
+    # An external engine may be a Python console script on a different
+    # interpreter. Forwarding this worker's PYTHONPATH makes that interpreter
+    # import this venv's modules, which fails with e.g. "No module named
+    # semgrep" even though the engine itself is installed correctly. The
+    # launcher environment is for this process, not its grandchildren.
+    child_env = dict(os.environ)
+    child_env.pop("PYTHONPATH", None)
     try:
         proc = subprocess.run(  # noqa: S603 — fixed binaries, target is one argv element
-            cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=child_env,
         )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired as exc:

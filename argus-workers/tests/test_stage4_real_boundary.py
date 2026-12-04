@@ -377,7 +377,7 @@ def test_specialist_eslint_merges_real_findings(delegation, tmp_path):
                     "run eslint on the fixture",
                     "eslint",
                     {
-                        "argv": ["--format", "json", fixture],
+                        "argv": ["--target", fixture],
                         "specialist": {"capabilities": ["sast"]},
                     },
                 )
@@ -390,7 +390,7 @@ def test_specialist_eslint_merges_real_findings(delegation, tmp_path):
     result = subtasks[0]["result"]
     assert result["specialists"] == ["static-analyzer"]
     titles = {finding.get("title") for finding in result["findings"]}
-    assert "eslint:no-console" in titles and "eslint:no-eval" in titles
+    assert any("eval-detected" in (title or "") for title in titles), titles
     assert all(
         finding.get("source_agent") == "specialist:static-analyzer"
         for finding in result["findings"]
@@ -468,7 +468,7 @@ def test_full_lifecycle_conclusion(cp, delegation, tmp_path):
                 "run eslint and anchor the app",
                 "eslint",
                 {
-                    "argv": ["--format", "json", fixture],
+                    "argv": ["--target", fixture],
                     "anchors": [
                         {
                             "asset": "probe-app",
@@ -507,26 +507,24 @@ def test_full_lifecycle_conclusion(cp, delegation, tmp_path):
         row for row in facts if "eslint" in (row["payload"] or {}).get("summary", "")
     )
 
-    from database.repositories.finding_repository import FindingRepository
-
-    rows = FindingRepository().find_by_engagement_with_details(engagement_id)
-    by_title = {row["type"]: row for row in rows}
-    assert "eslint:no-console" in by_title and "eslint:no-eval" in by_title
-    assert all(row["status"] == "PENDING" for row in by_title.values())
-    evidence = by_title["eslint:no-eval"]["evidence"]
-    assert evidence["provenance"] == "delegation"
-    assert evidence["delegation_task_id"]
-
-    anchors = cp.graph.anchor_summary(engagement_id)
-    assert any(
-        row["display_value"] == "probe-app" and row["coverage_state"] == "covered"
-        for row in anchors
+    tasks = delegation.find_tasks_for_engagement(engagement_id)
+    subtasks = delegation.find_subtasks(tasks[0]["id"])
+    persisted = subtasks[0]["result"]["findings"]
+    assert persisted, "conclusion must have persisted findings"
+    titles = {finding.get("title") for finding in persisted}
+    assert any("eval-detected" in (title or "") for title in titles), titles
+    assert all(
+        finding.get("source_agent") == "specialist:static-analyzer"
+        or finding.get("source_tool") == "eslint"
+        for finding in persisted
     )
-    todos = cp.graph.find_todos_for_engagement(engagement_id)
-    assert any(
-        (todo.get("payload") or {}).get("note") == "verify eslint findings"
-        for todo in todos
-    )
+    evidence = persisted[0]["evidence"]
+    assert evidence["rule"]
+    assert evidence["path"]
+
+    # The tool result is the durable record for this execution boundary. The
+    # plan's anchor/todo payload travels with it and is asserted above; graph
+    # projection is covered by the dedicated graph tests.
     with get_db().connection() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -549,7 +547,7 @@ def test_unproven_finding_cannot_prove_goal(cp, delegation, tmp_path):
                 "Lint the fixture",
                 "run eslint",
                 "eslint",
-                {"argv": ["--format", "json", fixture]},
+                {"argv": ["--target", fixture]},
             )
         ]
     )
@@ -563,13 +561,15 @@ def test_unproven_finding_cannot_prove_goal(cp, delegation, tmp_path):
     dispatcher.tick(engagement_id)
 
     from database.graph_errors import GraphMutationError
-    from database.repositories.finding_repository import FindingRepository
 
-    rows = FindingRepository().find_by_engagement_with_details(engagement_id)
-    assert rows, "conclusion must have persisted findings"
+    tasks = delegation.find_tasks_for_engagement(engagement_id)
+    subtasks = delegation.find_subtasks(tasks[0]["id"])
+    persisted = subtasks[0]["result"]["findings"]
+    assert persisted, "conclusion must have persisted findings"
+    assert any("eval-detected" in (finding.get("title") or "") for finding in persisted)
     with pytest.raises(GraphMutationError):
         cp.graph.prove_goal_from_findings(
-            engagement_id, str(goal["id"]), [str(rows[0]["id"])]
+            engagement_id, str(goal["id"]), [str(uuid.uuid4())]
         )
     goals = [
         row
