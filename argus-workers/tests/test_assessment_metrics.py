@@ -17,7 +17,10 @@ import psycopg2
 import pytest
 
 from database.migrations.runner import run_migrations
-from metrics.assessment_metrics import compute_assessment_metrics
+from metrics.assessment_metrics import (
+    AssessmentMetrics,
+    compute_assessment_metrics,
+)
 from tests.continuity_support import active_dsn
 
 pytestmark = [pytest.mark.integration]
@@ -413,7 +416,9 @@ class TestContractWithoutDatabase:
         assert metrics.tools.reason == "no_tool_metric_rows"
         assert metrics.tokens.available is False
         assert metrics.tokens.reason == "no_budget_row"
-        assert metrics.time_to_first_verified_seconds.reason == ("no_verified_finding")
+        assert metrics.time_to_first_verified_seconds.reason == "no_verified_finding"
+        assert metrics.unscoped_tool_metric_rows.available is True
+        assert metrics.unscoped_tool_metric_rows.value == 0
 
     def test_an_unknown_engagement_is_unavailable(self):
         rows = _FakeRows(engagement=None)
@@ -502,6 +507,116 @@ class TestContractWithoutDatabase:
         assert metrics.available is False
         assert metrics.reason == "engagement_id_missing"
         assert rows.statements == []
+
+    def test_unavailable_metrics_keep_their_labels(self):
+        """A missing value must still say which metric it belongs to."""
+        no_budget = compute_assessment_metrics(
+            "5f2b1a2e-0000-4000-8000-00000000000a",
+            cursor_factory=_FakeRows(engagement=(datetime.now(UTC), None)),
+        )
+
+        assert no_budget.tokens.label == "engagement_tokens"
+        assert no_budget.cost_usd.label == "engagement_cost_usd"
+        assert no_budget.fallback_rate.label == "llm_fallback_rate"
+        assert no_budget.tokens_per_verified_finding.label == (
+            "aggregate_engagement_tokens_per_verified_finding"
+        )
+        assert no_budget.validation_success_rate.label == (
+            "attempt_level_validation_success_rate"
+        )
+
+        local = compute_assessment_metrics(
+            "5f2b1a2e-0000-4000-8000-00000000000b",
+            local_mode=True,
+            cursor_factory=_FakeRows(),
+        )
+
+        assert local.validation_success_rate.label == (
+            "attempt_level_validation_success_rate"
+        )
+        assert local.tokens.label == "engagement_tokens"
+        assert local.cost_usd.label == "engagement_cost_usd"
+        assert local.fallback_rate.label == "llm_fallback_rate"
+        assert local.tokens_per_verified_finding.label == (
+            "aggregate_engagement_tokens_per_verified_finding"
+        )
+        assert local.time_to_first_verified_seconds.label == (
+            "engagement_time_to_first_verified"
+        )
+        assert local.unscoped_tool_metric_rows.label == (
+            "unscoped_tool_metric_rows"
+        )
+
+    def test_a_missing_start_is_unavailable_not_zero(self):
+        """An unstarted engagement cannot window unscoped rows."""
+        rows = _FakeRows(
+            engagement=(None, None),
+            findings=[("f-1", "https://a.test/x", "PENDING")],
+            attempts=[
+                (
+                    "f-1",
+                    "reproduced",
+                    "sql-injection-differential-response",
+                    "1",
+                    "finding_verifier.sqli_differential",
+                    "1",
+                    datetime.now(UTC),
+                )
+            ],
+        )
+
+        metrics = compute_assessment_metrics(
+            "5f2b1a2e-0000-4000-8000-00000000000c", cursor_factory=rows
+        )
+
+        assert metrics.available is True
+        assert metrics.findings.verified == 1
+        assert metrics.unscoped_tool_metric_rows.available is False
+        assert metrics.unscoped_tool_metric_rows.reason == "started_at_missing"
+        assert metrics.unscoped_tool_metric_rows.value is None
+        assert metrics.time_to_first_verified_seconds.reason == (
+            "started_at_missing"
+        )
+
+    def test_a_database_error_is_unavailable_not_zero(self):
+        """An unreachable store must never read as an empty measurement."""
+
+        def failing(*args, **kwargs):
+            raise RuntimeError("connection refused")
+
+        metrics = compute_assessment_metrics(
+            "5f2b1a2e-0000-4000-8000-00000000000d",
+            local_mode=False,
+            cursor_factory=failing,
+        )
+
+        assert metrics.available is False
+        assert metrics.reason.startswith("database_unavailable: ")
+        assert "connection refused" in metrics.reason
+        assert metrics.findings.verified is None
+        assert metrics.tokens.value is None
+        assert metrics.tokens.reason.startswith("database_unavailable: ")
+        assert metrics.time_to_first_verified_seconds.value is None
+
+    def test_default_metrics_keep_their_labels(self):
+        """A default-constructed report still names every metric."""
+        metrics = AssessmentMetrics(engagement_id="x", available=True)
+
+        assert metrics.validation_success_rate.label == (
+            "attempt_level_validation_success_rate"
+        )
+        assert metrics.tokens.label == "engagement_tokens"
+        assert metrics.cost_usd.label == "engagement_cost_usd"
+        assert metrics.fallback_rate.label == "llm_fallback_rate"
+        assert metrics.tokens_per_verified_finding.label == (
+            "aggregate_engagement_tokens_per_verified_finding"
+        )
+        assert metrics.time_to_first_verified_seconds.label == (
+            "engagement_time_to_first_verified"
+        )
+        assert metrics.unscoped_tool_metric_rows.label == (
+            "unscoped_tool_metric_rows"
+        )
 
 
 @pytest.fixture(scope="module")

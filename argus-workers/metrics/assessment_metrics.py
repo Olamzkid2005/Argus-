@@ -241,7 +241,9 @@ class ToolHealth:
     available: bool = True
     reason: str = ""
     unscoped: MetricValue = field(
-        default_factory=lambda: MetricValue.unavailable(REASON_NOT_COMPUTED)
+        default_factory=lambda: MetricValue.unavailable(
+            REASON_NOT_COMPUTED, label="unscoped_tool_metric_rows"
+        )
     )
 
 
@@ -260,7 +262,9 @@ class AssessmentMetrics:
     verification_scope: str = AGENT_PATH_SCOPE
     verification_scope_note: str = AGENT_PATH_NOTE
     validation_success_rate: MetricValue = field(
-        default_factory=lambda: MetricValue.unavailable(REASON_NOT_COMPUTED)
+        default_factory=lambda: MetricValue.unavailable(
+            REASON_NOT_COMPUTED, label="attempt_level_validation_success_rate"
+        )
     )
     attempt_mix: AttemptMix = field(
         default_factory=lambda: AttemptMix(available=False, reason=REASON_NOT_COMPUTED)
@@ -272,22 +276,35 @@ class AssessmentMetrics:
         default_factory=lambda: ToolHealth(available=False, reason=REASON_NOT_COMPUTED)
     )
     tokens: MetricValue = field(
-        default_factory=lambda: MetricValue.unavailable(REASON_NOT_COMPUTED)
+        default_factory=lambda: MetricValue.unavailable(
+            REASON_NOT_COMPUTED, label="engagement_tokens"
+        )
     )
     cost_usd: MetricValue = field(
-        default_factory=lambda: MetricValue.unavailable(REASON_NOT_COMPUTED)
+        default_factory=lambda: MetricValue.unavailable(
+            REASON_NOT_COMPUTED, label="engagement_cost_usd"
+        )
     )
     fallback_rate: MetricValue = field(
-        default_factory=lambda: MetricValue.unavailable(REASON_NOT_COMPUTED)
+        default_factory=lambda: MetricValue.unavailable(
+            REASON_NOT_COMPUTED, label="llm_fallback_rate"
+        )
     )
     tokens_per_verified_finding: MetricValue = field(
-        default_factory=lambda: MetricValue.unavailable(REASON_NOT_COMPUTED)
+        default_factory=lambda: MetricValue.unavailable(
+            REASON_NOT_COMPUTED,
+            label="aggregate_engagement_tokens_per_verified_finding",
+        )
     )
     time_to_first_verified_seconds: MetricValue = field(
-        default_factory=lambda: MetricValue.unavailable(REASON_NOT_COMPUTED)
+        default_factory=lambda: MetricValue.unavailable(
+            REASON_NOT_COMPUTED, label="engagement_time_to_first_verified"
+        )
     )
     unscoped_tool_metric_rows: MetricValue = field(
-        default_factory=lambda: MetricValue.unavailable(REASON_NOT_COMPUTED)
+        default_factory=lambda: MetricValue.unavailable(
+            REASON_NOT_COMPUTED, label="unscoped_tool_metric_rows"
+        )
     )
     unsupported_metrics: tuple[str, ...] = DEFERRED_METRICS
 
@@ -352,16 +369,24 @@ def _unavailable(engagement_id: str, reason: str) -> AssessmentMetrics:
         available=False,
         reason=reason,
         findings=FindingPartition(available=False, reason=reason),
-        validation_success_rate=MetricValue.unavailable(reason),
+        validation_success_rate=MetricValue.unavailable(
+            reason, label="attempt_level_validation_success_rate"
+        ),
         attempt_mix=AttemptMix(available=False, reason=reason),
         surfaces=Surfaces(available=False, reason=reason),
         tools=ToolHealth(available=False, reason=reason),
-        tokens=MetricValue.unavailable(reason),
-        cost_usd=MetricValue.unavailable(reason),
-        fallback_rate=MetricValue.unavailable(reason),
-        tokens_per_verified_finding=MetricValue.unavailable(reason),
-        time_to_first_verified_seconds=MetricValue.unavailable(reason),
-        unscoped_tool_metric_rows=MetricValue.unavailable(reason),
+        tokens=MetricValue.unavailable(reason, label="engagement_tokens"),
+        cost_usd=MetricValue.unavailable(reason, label="engagement_cost_usd"),
+        fallback_rate=MetricValue.unavailable(reason, label="llm_fallback_rate"),
+        tokens_per_verified_finding=MetricValue.unavailable(
+            reason, label="aggregate_engagement_tokens_per_verified_finding"
+        ),
+        time_to_first_verified_seconds=MetricValue.unavailable(
+            reason, label="engagement_time_to_first_verified"
+        ),
+        unscoped_tool_metric_rows=MetricValue.unavailable(
+            reason, label="unscoped_tool_metric_rows"
+        ),
     )
 
 
@@ -650,19 +675,28 @@ def _budget_metrics(
 
     ``llm_calls`` counts every recorded call, including failed and fallback
     calls, so it is the fallback-rate denominator. ``llm_failures`` includes
-    every fallback and is therefore reported only where a fallback count is
-    asked for; ``llm_malformed`` is a subset of ``llm_fallbacks``.
+    every fallback and ``llm_malformed`` is a subset of ``llm_fallbacks``;
+    neither is exposed as its own metric, so a reader cannot add either one to
+    a fallback count.
 
     ``cost_known = False`` means at least one call had no known price: the cost
     is then a lower bound (``complete=False``), never exact.
     """
     if budget is None:
-        missing = MetricValue.unavailable("no_budget_row")
         return {
-            "tokens": missing,
-            "cost_usd": MetricValue.unavailable("no_budget_row"),
-            "fallback_rate": MetricValue.unavailable("no_budget_row"),
-            "tokens_per_verified_finding": MetricValue.unavailable("no_budget_row"),
+            "tokens": MetricValue.unavailable(
+                "no_budget_row", label="engagement_tokens"
+            ),
+            "cost_usd": MetricValue.unavailable(
+                "no_budget_row", label="engagement_cost_usd"
+            ),
+            "fallback_rate": MetricValue.unavailable(
+                "no_budget_row", label="llm_fallback_rate"
+            ),
+            "tokens_per_verified_finding": MetricValue.unavailable(
+                "no_budget_row",
+                label="aggregate_engagement_tokens_per_verified_finding",
+            ),
         }
 
     llm_calls = int(budget[0] or 0)
@@ -686,7 +720,9 @@ def _budget_metrics(
         label="engagement_cost_usd",
     )
     if llm_calls <= 0:
-        fallback_rate = MetricValue.unavailable("no_llm_calls")
+        fallback_rate = MetricValue.unavailable(
+            "no_llm_calls", label="llm_fallback_rate"
+        )
     else:
         fallback_rate = MetricValue(
             value=llm_fallbacks / llm_calls,
