@@ -142,20 +142,26 @@ introduce a second authorisation path.
 
 ### Phase 5 — Harness performance and model evaluation (S7)
 
+Design: the metric contract is complete and awaiting review — see
+`docs/architecture/phase-5-metrics.md`. No metrics code is implemented.
+
 | Principle | Existing implementation | Status |
 |---|---|---|
-| Findings per pass / per surface | `database/repositories/finding_repository.py`, `graph_repository.py` | **Partial** — data exists, no per-pass/per-surface rollup |
-| Verified findings per pass | Verification proof statuses persisted | **Partial** |
-| Tokens per finding | `ai_explainability_repository.py` stores `token_count` per explanation; `llm_client.py` records usage | **Partial** — no per-finding attribution |
-| Tool success/failure rates | `tool_core/registry.py` availability, `health_server.py`, `dead_letter_queue.py` | **Partial** |
-| Time to first verified finding, total duration | `phases.py` estimates, engagement timing | **Partial** — estimates, not measurements |
-| Model/provider comparison per stage | `llm_client.py` is provider-agnostic; no comparison harness | **Missing** |
+| Findings per pass / per surface | `findings.endpoint` (surface), `verification_results` (verified) | **Partial** — per-surface computable; per-pass needs a pass id (deferred, contract §5) |
+| Verified findings per pass | `verification_results.proof_status`, written only by the verification agent | **Partial** — verified per engagement computable; per pass deferred |
+| Tokens per finding | `engagement_budget_usage` (engagement totals); `agent_decisions` (per call) | **Not measurable** — aggregate tokens per verified finding only; no per-finding link |
+| Tool success/failure rates | `tool_metrics.success`, `ToolMetricsRepository.record_metric` | **Partial** — scoped by engagement; only worker-recorded runs |
+| Time to first verified finding, total duration | `engagements.started_at` + earliest `reproduced` row | **Partial** — engagement-level measured; per pass deferred |
+| Model/provider comparison per stage | `llm_client.py` is provider-agnostic; no provider/model column on `agent_decisions` | **Missing** |
 | EVMBench evaluation-gap investigation | None. `tests/` has `benchmark` and `soak` markers; `test_fixtures/` holds vulnerable apps | **Partial** — fixture corpus exists, no benchmark methodology |
 | Structured comparison reports | `trends` command, `sqlite_trends.py` | **Partial** |
 
-**Gap to close:** a metrics layer that attributes tokens and outcomes to an assessment pass and an
-attack surface, and a reproducible model-comparison run. Acceptance requires real runs; the plan
-explicitly forbids inventing benchmark numbers.
+**Gap to close:** the metric contract in `docs/architecture/phase-5-metrics.md` defines what is
+computable now (per-engagement finding outcomes from `verification_results`, per-surface counts from
+`findings.endpoint`, tool success from `tool_metrics`, budget from `engagement_budget_usage`), what is
+deferred (per-pass, duplicate rate, provider/model, per-finding tokens) and why. The layer must be
+read-only, engagement-scoped and free of schema change; implementation starts only after the contract's
+review gates are approved, and the plan explicitly forbids inventing benchmark numbers.
 
 ---
 
@@ -263,7 +269,7 @@ Phase 0  (this document)
   ├─ Wave A — no prerequisites, additive and low risk
   │    ├─ Phase 8  llms.txt + Heads-up field          (docs + registry only)
   │    ├─ Phase 4  command wrappers over existing services
-  │    └─ Phase 5  metrics layer (needs a labelling convention, nothing else)
+  │    └─ Phase 5  metrics layer (contract written; read-only, no schema change)
   │
   ├─ Wave B — depends on Wave A
   │    ├─ Phase 1  model-independence guard, CI marker assertion
@@ -391,7 +397,7 @@ than a performance problem.
 | 0 — Audit | **Complete** (2026-12-04) | — | — | — | This document |
 | 8 — Tool discovery | **Complete** | `feat/phase-8-agent-tool-discovery` | #46 | | `heads_up` on `ToolDefinition` + `heads_up_notes()`; authored YAML entries in 15 definitions; MCP listing publishes the same notes; generated `docs/llms.txt`; CI drift check; 3 test modules. Stacked on #45 |
 | 4 — Command surface | Not started | | | | |
-| 5 — Metrics | **Architecture prepared** | — | — | — | `docs/architecture/phase-5-metrics.md`: metric-to-table map, verified/suspected vocabulary, two missing links (pass id, finding→decision) |
+| 5 — Metrics | **Contract complete, awaiting review** | `feat/phase-5-assessment-metrics` | #50 (draft) | — | `docs/architecture/phase-5-metrics.md`: per-metric contract (source, calculation, denominator, PostgreSQL/SQLite availability, blind spots, unavailable behaviour), strict four-category finding partition, every verification entry point audited; per-pass, duplicate rate, provider/model and per-finding tokens deferred |
 | 6 — Engagement policy | Not started | | | | Foundational security gap |
 | 7 — Lifecycle | Not started | | | | |
 | 9 — Coverage taxonomy | Not started | | | | Requires source inspection |
