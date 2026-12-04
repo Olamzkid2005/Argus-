@@ -7,6 +7,7 @@ import pytest
 from tools.scope_validator import (
     ScopeValidator,
     ScopeViolationError,
+    authorize_target,
     validate_target_scope,
 )
 
@@ -256,6 +257,38 @@ class TestValidateTargetScope:
         monkeypatch.setattr("tools.scope_validator.process_scope", lambda _id: None)
 
         assert validate_target_scope("https://anything.com", engagement_id="eng-allowlist") is False
+
+    def test_unscoped_opt_in_accepts_a_valid_target_when_no_scope_exists(self, monkeypatch):
+        """The opt-in still works for its documented purpose: no scope at all."""
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+        monkeypatch.delenv("ARGUS_SCOPE_MODE", raising=False)
+        monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
+        monkeypatch.setattr("tools.scope_validator.process_scope", lambda _id: None)
+
+        assert validate_target_scope("https://lab.example.com/api", engagement_id="eng-none") is True
+
+    def test_unscoped_opt_in_never_bypasses_target_parsing(self, monkeypatch):
+        """The opt-in authorizes an absent scope, not a malformed target."""
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+        monkeypatch.delenv("ARGUS_SCOPE_MODE", raising=False)
+        monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
+        monkeypatch.setattr("tools.scope_validator.process_scope", lambda _id: None)
+
+        assert validate_target_scope("example.com/path", engagement_id="eng-none") is False
+        assert authorize_target("example.com/path", "eng-none").authorized is False
+
+    def test_unscoped_opt_in_never_bypasses_blocked_targets(self, monkeypatch):
+        """Blocked patterns are checked before the opt-in can allow the target."""
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+        monkeypatch.delenv("ARGUS_SCOPE_MODE", raising=False)
+        monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
+        monkeypatch.setattr("tools.scope_validator.process_scope", lambda _id: None)
+
+        assert validate_target_scope(
+            "https://evil.example/api",
+            engagement_id="eng-none",
+            blocked_targets=["*evil.example*"],
+        ) is False
 
     def test_glob_pattern_matching_in_allowed(self):
         """Glob patterns in allowed_targets should match correctly"""

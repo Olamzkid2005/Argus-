@@ -1089,7 +1089,9 @@ def validate_target_scope(
 
     **Fail-Closed**: If scope validation encounters an error (DB unavailable,
     malformed scope JSON, network timeout), the target is considered
-    **OUT of scope**. Only when no scope is configured do we allow-all.
+    **OUT of scope**. Only when no scope is configured *and* the documented
+    ``ARGUS_ALLOW_UNSCOPED`` opt-in is set is a valid target allowed; target
+    parsing and blocked-target checks still run first.
 
     R-03: DB lookup is wrapped in a thread with a configurable timeout
     (SCOPE_VALIDATION_TIMEOUT) to prevent scope validation from blocking
@@ -1170,21 +1172,9 @@ def validate_target_scope(
 
     # No scope arrived from any source (no published run scope, no environment
     # allowlist, no blocked list). The documented development opt-in must still
-    # work here: the legacy path above honours ARGUS_ALLOW_UNSCOPED but the
-    # config-based path used to fall through to the default allowlist mode and
-    # reject everything, so setting the variable had no effect when the caller
-    # passed no scope — which is exactly how tool subprocess guards call it.
-    if (
-        allowed_targets is None
-        and blocked_targets is None
-        and os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in ("1", "true")
-    ):
-        logger.warning(
-            "No scope configured — allowing %s (ARGUS_ALLOW_UNSCOPED=1). "
-            "Development/test only; set authorized_scope for production.",
-            target,
-        )
-        return True
+    # work here, but only after the target has passed parsing and the blocked
+    # check below: the opt-in authorizes an absence of scope, never a malformed
+    # or explicitly blocked target.
 
     # A target that cannot be parsed cannot be authorized, in any mode: the
     # old code let an unparseable string fall through to string matching, where
@@ -1197,6 +1187,18 @@ def validate_target_scope(
 
     if _check_blocked(target, blocked_targets):
         return False
+
+    if (
+        allowed_targets is None
+        and blocked_targets is None
+        and os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in ("1", "true")
+    ):
+        logger.warning(
+            "No scope configured — allowing %s (ARGUS_ALLOW_UNSCOPED=1). "
+            "Development/test only; set authorized_scope for production.",
+            target,
+        )
+        return True
 
     if mode == "open":
         return True
