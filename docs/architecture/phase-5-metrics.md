@@ -1,147 +1,139 @@
-# Phase 5 — Metrics architecture (prepared, not implemented)
+# Phase 5 — trustworthy assessment metrics: audit and proposed design
 
-Status: **prepared 2026-12-04**. Phase 1 is still the gate; nothing here is
-implemented yet. This document maps every requested metric to the data Argus
-actually persists today, and names the two storage links that do not exist yet.
-It is deliberately a measurement design, not a dashboard design.
+Status: **audit complete, design proposed, no implementation**. Phase 1 is merged
+(`master` `65c4636c`). Nothing here is a metric yet; this document records what the
+persisted data can and cannot support, and the smallest architecture that can produce
+numbers a reviewer can trust.
 
-## 1. Measurement source
+## 1. The rule this design is held to
 
-Only persisted assessment data counts. No metric may be computed from an
-in-memory counter, a log line, or a provider response that was not stored — a
-resumed engagement, a second worker or a crash must produce the same numbers.
+- Every number is computed from rows Argus already persists. No in-memory counters, no
+  log scraping, no provider response that was not stored.
+- **Verified is not suspected.** A suspicion produced by a model or a scanner is never
+  counted as a verified finding, and the two are never added together.
+- No parallel tracking system. If a metric needs data that is not persisted, the answer is
+  either "not measured" or a single additive write on the existing path — never a second
+  ledger that can disagree with the first.
+- A metric that cannot be computed reliably is reported as unavailable, not estimated.
 
-| Store | Table | What it already records |
-|---|---|---|
-| PostgreSQL (`database/repositories/`) | `findings` | `engagement_id`, `type`, `severity`, `confidence`, `status`, `endpoint`, `phase`, `source_tool`, `created_at` |
-| PostgreSQL | `verification_results` (migration `048`) | `engagement_id`, `finding_id`, `proof_status`, `contract_id`, `verifier_id`, `reproduced`, `supported`, `completed`, `evidence_refs`, `control_refs`, `created_at` |
-| PostgreSQL | `agent_decisions` (migration `012`) | `engagement_id`, `phase`, `iteration`, `tool_selected`, `was_fallback`, `input_tokens`, `output_tokens`, `cost_usd`, `created_at` |
-| PostgreSQL | `engagement_budget_usage` (migration `027`) | cumulative `llm_calls`, `llm_failures`, `llm_fallbacks`, `input_tokens`, `output_tokens`, `cost_usd`, `tool_calls` |
-| PostgreSQL | `tool_metrics` | `tool_name`, `duration_ms`, `success`, `engagement_id`, `created_at` |
-| SQLite (`--local`) | `findings` | same finding columns; metrics must hold here too |
+## 2. What already exists (inspected, with the write path)
 
-Existing read paths worth reusing instead of writing parallel queries:
-`FindingRepository.get_summary_by_engagement`,
-`VerificationRepository.count_by_status`,
-`ToolMetricsRepository.get_performance_stats`,
-`AgentDecisionRepository.get_stats_since`.
-
-## 2. Vocabulary (suspected ≠ verified)
-
-The canonical proof vocabulary already exists
-(`tools/verification/proof_status.py`, migration `048`):
-
-| Bucket | Definition | Never counted as |
-|---|---|---|
-| **Verified** | a `verification_results` row with `proof_status = 'reproduced'`, a non-empty `contract_id`/`verifier_id`, and at least one evidence or control ref (the provenance constraint in `048` enforces this) | — |
-| **Suspected** | a finding with no reproduced verification: `status = 'PENDING'`, or only `suspected`/`inconclusive` attempts | verified |
-| **Rejected** | `proof_status = 'not_reproduced'` on a completed attempt | verified |
-| **Not measured** | `blocked` / `unsupported` | verified, and excluded from the validation denominator |
-
-`blocked`, `unsupported` and `inconclusive` are outcomes, not negatives. A
-metric that divides by "all verification attempts" would silently punish a
-correctly blocked out-of-scope request; the validation denominator is only
-`reproduced + not_reproduced + inconclusive`.
-
-## 3. Metric definitions
-
-| Metric | Definition | Source today | Computable now? |
+| Store | Table / module | What it records | Written by |
 |---|---|---|---|
-| Findings per assessment pass | distinct `findings` rows attributed to one pass | `findings` has no pass column | **No — needs pass id** |
-| Verified findings per pass | distinct reproduced findings attributed to one pass | `verification_results.finding_id`, but no pass column | **No — needs pass id** |
-| Findings per attack surface | findings grouped by the normalized host of `findings.endpoint` | `findings.endpoint` | Yes |
-| Tokens per finding | input + output tokens consumed before the finding was first persisted | `agent_decisions` tokens; no finding→decision link | **No — needs link** |
-| Tokens per verified finding | same, for reproduced findings | same | **No — needs link** |
-| Tool success rate | `SUM(success) / COUNT(*)` per `tool_name` | `tool_metrics` (`get_performance_stats`) | Yes |
-| Validation success rate | `reproduced / (reproduced + not_reproduced + inconclusive)` | `verification_results` (`count_by_status`) | Yes |
-| Duplicate finding rate | `1 − distinct canonical findings / all finding reports` | dedup key not persisted | **No — needs dedup key** |
-| Time to first verified finding | `MIN(verification_results.created_at where reproduced) − engagements.started_at` | both stored | Yes |
-| Model/provider performance | tokens, cost, fallback rate per model/provider | `agent_decisions`/`engagement_budget_usage`; **no provider or model column** | **Partial — needs provider/model** |
+| PostgreSQL `001` | `findings` | `engagement_id`, `type`, `severity`, `confidence`, `status`, `endpoint`, `evidence` (JSONB), `source_tool`, `phase`, `created_at`; unique `(engagement_id, endpoint, type, source_tool)` | `FindingRepository.create_finding` via `FindingPersistenceService` |
+| SQLite (`--local`) | `findings` | same identity columns, `evidence` as JSON text, `status` default `UNVERIFIED`; same unique key | `sqlite_backend.create_finding` |
+| PostgreSQL `048` | `verification_results` | `proof_status` (6-value CHECK), `contract_id/version`, `verifier_id/version`, `evidence_refs`, `control_refs`, `artifacts`, `payload_digest`, `created_at`; provenance CHECK for `reproduced` | `VerificationRepository.record`, called only by `VerificationAgent._persist_result` |
+| PostgreSQL `012` | `agent_decisions` | `phase`, `iteration`, `tool_selected`, `was_fallback`, `input_tokens`, `output_tokens`, `cost_usd`, `created_at` | `AgentDecisionRepository.log_decision` from the ReAct loop |
+| PostgreSQL `027` | `engagement_budget_usage` | one cumulative row per engagement: `llm_calls`, `llm_failures`, `llm_fallbacks`, `input_tokens`, `output_tokens`, `cost_usd`, `cost_known`, `tool_calls`, `request_count` | `PostgresBudgetLedgerStore.save` (UPSERT) |
+| PostgreSQL `005`/`010` | `tool_metrics` | `tool_name`, `success`, `duration_ms`, `engagement_id`, `created_at` | `ToolMetricsRepository.record_metric` from `ToolRunner` |
+| PostgreSQL `001` | `engagements` | `started_at`, `completed_at`, `status`, `target` | engagement lifecycle |
 
-### 3.1 What "assessment pass" means
+The canonical proof vocabulary is already shared: `tools/verification/proof_status.py`
+(`suspected`, `reproduced`, `not_reproduced`, `inconclusive`, `unsupported`, `blocked`) and
+`database/verification_provenance.py`, which downgrades a `CONFIRMED`/`VERIFIED` finding to
+`PENDING` unless its evidence records a verifier. Findings written by neither verifier are
+suspicions by construction.
 
-A pass is one bounded execution of a scan phase for one target — the unit the
-planner already advances (`agent_decisions.phase` + `iteration`, and
-`findings.phase`). Deriving it from timestamps after the fact is not acceptable:
-two workers can write in the same second, and a resumed engagement can reuse a
-phase name. The pass identity must be written with the row.
+## 3. Gaps that block trustworthy metrics
 
-### 3.2 The two storage links Phase 5 needs
+1. **No pass identity.** Nothing in `findings`, `verification_results` or `agent_decisions`
+   names the bounded execution ("assessment pass") that produced the row. `phase` is reused
+   on resume and timestamps cannot separate two workers writing in the same second. Any
+   per-pass metric built without a pass id would be inferred, not measured.
+2. **No token↔finding link.** `engagement_budget_usage` is exact per engagement and
+   `agent_decisions` per call, but neither names the finding a call produced. "Tokens per
+   finding" cannot be computed today.
+3. **Two verification paths, one audit row.** The orchestrator first runs the
+   `finding_verifier` HTTP probes, then hands the same candidates to `VerificationAgent`,
+   which is the only production caller of `VerificationRepository.record`. A direct
+   `argus verify` (`cli/cmd/verify.py`) or the `run_finding_verifier` script can verify a
+   finding without writing a `verification_results` row. A metric that reads only that table
+   would silently undercount results produced outside the agent path.
+4. **Duplicate rate is not measurable.** `create_finding` relies on the database unique key
+   to merge duplicates; only the surviving row is stored and the key is not a column. The
+   earlier draft of this document wrongly assumed a persisted `dedup_key`. Counting
+   duplicates would require recording every report attempt — a write, not a query.
+5. **No provider/model on decisions.** The values exist at call time in `llm_client.py` but
+   are only logged. Per-model/per-provider performance is therefore partial.
+6. **Local mode is narrower.** SQLite has no `verification_results` and no budget table, and
+   non-UUID engagement ids keep the ledger in memory. Verified metrics are PostgreSQL-only
+   and must say so instead of returning zero.
 
-1. **Pass identity.** Add `assessment_passes` (`id`, `engagement_id`, `phase`,
-   `target`, `started_at`, `completed_at`, `status`) and a nullable
-   `pass_id UUID REFERENCES assessment_passes(id)` on `findings` and
-   `verification_results`. Writers that do not know a pass leave it `NULL`, and
-   the metric excludes `NULL` rather than guessing.
-2. **Finding provenance for tokens.** Either write `pass_id` on
-   `agent_decisions` and attribute tokens by pass, or add
-   `finding_id`/`decision_id` to the decision that produced the finding. The
-   pass-level attribution is cheaper and survives a finding that is merged as a
-   duplicate; the finding-level one is exact. Choose per metric: per-pass
-   tokens use the pass, "tokens per finding" needs the finding link.
+## 4. Proposed smallest architecture
 
-`duplicate finding rate` additionally needs the canonical dedup key that
-`FindingRepository.create_finding` already computes for merging, stored on the
-surviving row (`dedup_key`), so the rate is `1 − COUNT(DISTINCT dedup_key) /
-COUNT(*)` over the same window.
+One read-only module, `argus-workers/metrics/assessment_metrics.py`, exposing
+`compute_assessment_metrics(engagement_id) -> AssessmentMetrics`. It queries the existing
+tables/repositories in one engagement scope and returns a report with named buckets. It
+writes nothing, caches nothing, and introduces no new table, event stream or counter in
+version 1.
 
-`model/provider performance` needs `provider` and `model` columns on
-`agent_decisions` (both are known at call time in `llm_client.py` and are
-currently only in logs), plus the existing `was_fallback`, token and cost
-fields.
+### 4.1 Version 1 — computable from persisted rows today
 
-## 4. Query shapes (against the current schema, for the metrics that exist)
+| Metric | Definition (single engagement) | Source |
+|---|---|---|
+| `verified` | distinct `finding_id` with at least one `proof_status = 'reproduced'` attempt | `verification_results` |
+| `suspected` | findings with no `reproduced` attempt (includes `PENDING`/`UNVERIFIED` and probe-only confirmations) | `findings` LEFT JOIN `verification_results` |
+| `rejected` | distinct findings whose latest completed attempt is `not_reproduced` and no later `reproduced` | `verification_results` |
+| `not_measured` | distinct findings whose attempts are only `blocked`, `unsupported` or `inconclusive` | `verification_results` |
+| `unassigned` | findings not linked to any attempt; reported separately, never merged into another bucket | `findings` |
+| `validation_success_rate` | `reproduced / (reproduced + not_reproduced + inconclusive)` over attempts | `verification_results` |
+| `time_to_first_verified` | `MIN(reproduced.created_at) − engagements.started_at` | both |
+| `findings_per_surface` | findings grouped by the normalized host of `findings.endpoint` | `findings` |
+| `tool_success_rate` | successes / executions per `tool_name` | `tool_metrics` |
+| `tokens`, `cost`, `llm_fallbacks` | cumulative values and `cost_known` for the engagement | `engagement_budget_usage` |
+| `fallback_rate` | `llm_fallbacks / llm_calls` (unavailable when `llm_calls = 0`) | `engagement_budget_usage` |
 
-```sql
--- findings per attack surface (host normalized the same way the tool layer does)
-SELECT split_part(regexp_replace(endpoint, '^[a-z]+://', ''), '/', 1) AS host,
-       COUNT(*) AS findings
-FROM findings
-WHERE engagement_id = %s
-GROUP BY host
-ORDER BY findings DESC;
+`blocked`, `unsupported` and `inconclusive` are outcomes, not negatives: they stay out of the
+validation denominator, exactly as `ProofStatus.NON_NEGATIVE_STATUSES` defines. `suspected`
+is derived by absence of a reproduced attempt, so verified and suspected are disjoint by
+construction rather than by a caller remembering to subtract.
 
--- validation success rate: blocked/unsupported are not attempts
-SELECT COUNT(*) FILTER (WHERE proof_status = 'reproduced') AS reproduced,
-       COUNT(*) FILTER (WHERE proof_status IN
-           ('reproduced', 'not_reproduced', 'inconclusive')) AS attempts
-FROM verification_results
-WHERE engagement_id = %s;
+### 4.2 Version 2 — requires one additive migration (not in v1)
 
--- time to first verified finding
-SELECT MIN(v.created_at) - e.started_at
-FROM verification_results v
-JOIN engagements e ON e.id = v.engagement_id
-WHERE v.engagement_id = %s AND v.proof_status = 'reproduced';
+Only if the per-pass and per-finding token metrics are still wanted after v1:
 
--- per-tool success (existing helper; do not duplicate the SQL)
-SELECT * FROM tool_metrics WHERE engagement_id = %s;
-```
+1. `assessment_passes (id, engagement_id, phase, target, started_at, completed_at, status)`
+   plus nullable `pass_id` on `findings` and `verification_results`. Writers that do not
+   know a pass write `NULL`; the metric reports those rows as unassigned. It never guesses.
+2. `provider` and `model` on `agent_decisions`, written at call time.
 
-All queries are engagement-scoped; the existing org-scoped variants
-(`tool_metrics.get_performance_stats(org_id=...)`) are the only cross-engagement
-read and stay behind the same authorization as today.
+Per-finding token attribution needs either `pass_id` on `agent_decisions` (cheap, exact per
+pass) or a `finding_id`/`decision_id` link on the decision that produced the finding
+(exact per finding). Choose one per metric; do not add both speculatively.
 
-## 5. Invariants the implementation must keep
+**Duplicate finding rate** is deferred indefinitely unless report attempts are worth storing
+for their own sake. Persisted survivors cannot reconstruct how many duplicates were merged,
+and a timestamp-based guess would violate the rule in §1.
 
-1. **One source.** Metrics read the repositories above; no second accounting
-   system, and no metric computed from a different definition of "verified"
-   than `proof_status`.
-2. **Idempotent.** Recomputing a report from the same rows yields the same
-   numbers; a resumed engagement must not double-count cumulative budget usage.
-3. **No inferred passes.** A `NULL` pass id is reported as unassigned, never
-   bucketed into a nearby pass.
-4. **Suspected stays separate.** Verified counts come only from reproduced
-   verification results with provenance; everything else is reported in its own
-   bucket.
-5. **Local mode parity.** The same metrics work against SQLite `--local`; a
-   metric that only exists in PostgreSQL is documented as such, not silently
-   missing.
+### 4.3 Explicit non-goals for v1
 
-## 6. Suggested order once Phase 1 closes
+No dashboard, no TUI surface, no metrics event bus, no model latency, no "AI confidence" as
+a verification signal, and no metric that scores an engagement on suspicions.
 
-1. Persist `assessment_passes` + `pass_id` (write path first, metrics second).
-2. Read-only metrics module over the repositories, with tests on fixture rows
-   (no live engagement required).
-3. Only then expose them in a surface; the numbers must be trustworthy before
-   they are displayed.
+## 5. Invariants the implementation must test
+
+1. `verified ∩ suspected = ∅` for the same finding.
+2. A `reproduced` row without contract/verifier provenance cannot exist (DB CHECK) and is
+   rejected by the reader if it appears anyway.
+3. `blocked`/`unsupported`/`inconclusive` never enter the negative denominator.
+4. Computing twice over the same rows returns identical numbers (no clock, no counters).
+5. PostgreSQL returns numbers; SQLite returns an explicit `unavailable` for verified metrics,
+   not `0`.
+6. Every query is engagement-scoped; no cross-engagement read without the existing org
+   authorization.
+
+## 6. Implementation order (after approval)
+
+1. `assessment_metrics` read-only module + unit tests on fixture rows (PostgreSQL test
+   setup already exists; no live engagement required).
+2. A CLI/report surface only if requested separately; the module is the deliverable.
+3. Version 2 as its own migration/PR, with the pass id written before any per-pass metric is
+   exposed.
+
+## 7. What the audit changes about the earlier plan
+
+The earlier sketch in this file assumed a stored `dedup_key`, a single verification write
+path, and pass derivation from `phase` + timestamps. All three are wrong: the key is a
+database constraint with no column, the probe path does not persist audit rows, and pass
+identity does not exist. Version 1 is therefore narrower than the sketch and honest about
+what it cannot measure.
