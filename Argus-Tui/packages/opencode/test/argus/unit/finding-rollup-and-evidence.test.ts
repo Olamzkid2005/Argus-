@@ -223,11 +223,23 @@ describe("EngagementStore — inventory rows and response evidence", () => {
     }
 
     const store = new EngagementStore(rootPath)
-    const eng = store.createEngagement("https://www.hisdayspringfamily.org", "assessment")
-    store.saveFindings(eng.id, [
-      finding({ id: "legacy-1", title: "Missing security headers", severity: Severity.MEDIUM }),
-    ])
-    store.close()
+    // The constructor syncs encryption from the real project config, and an
+    // earlier test may have left a master key in the per-process keychain.
+    // Then the engagement DB is encrypted and the raw Bun.sqlite rewind below
+    // reports "file is not a database". This test is about the plaintext schema
+    // migration, so pin the store to plaintext for the setup write.
+    const encryption = EngagementStore.encryptionEnabled
+    EngagementStore.encryptionEnabled = false
+    let eng
+    try {
+      eng = store.createEngagement("https://www.hisdayspringfamily.org", "assessment")
+      store.saveFindings(eng.id, [
+        finding({ id: "legacy-1", title: "Missing security headers", severity: Severity.MEDIUM }),
+      ])
+    } finally {
+      EngagementStore.encryptionEnabled = encryption
+      store.close()
+    }
 
     // Rewind the per-engagement DB to the schema the church-site run wrote:
     // findings had a url column but no response_evidence column.
