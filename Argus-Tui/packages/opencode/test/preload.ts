@@ -93,6 +93,8 @@ delete process.env["AWS_PROFILE"]
 delete process.env["AWS_REGION"]
 delete process.env["AWS_BEARER_TOKEN_BEDROCK"]
 delete process.env["OPENROUTER_API_KEY"]
+delete process.env["LLM_API_KEY"]
+delete process.env["LLM_PROVIDER"]
 delete process.env["LLM_GATEWAY_API_KEY"]
 delete process.env["GROQ_API_KEY"]
 delete process.env["MISTRAL_API_KEY"]
@@ -125,3 +127,41 @@ void Log.init({
 })
 
 initProjectors()
+
+// ── Provider egress guard ──
+// A test must never spend credits, depend on a live model, or fail because a
+// provider rate limit was hit. This mirrors the Python suite's guard: the
+// known provider hosts are blocked unless a test explicitly opts in with
+// ARGUS_TEST_ALLOW_LIVE_LLM=1. Everything else (localhost fixtures, the
+// opencode test server) keeps working.
+const LIVE_LLM_HOSTS = [
+  "api.openai.com",
+  "api.anthropic.com",
+  "generativelanguage.googleapis.com",
+  "openrouter.ai",
+  "api.groq.com",
+  "api.mistral.ai",
+  "api.together.xyz",
+  "api.deepseek.com",
+  "opencode.ai",
+] as const
+
+if (process.env["ARGUS_TEST_ALLOW_LIVE_LLM"] !== "1") {
+  const realFetch = globalThis.fetch
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.href : input?.url
+    let host = ""
+    try {
+      host = new URL(url).hostname.toLowerCase()
+    } catch {
+      /* not a URL: let fetch report it */
+    }
+    if (LIVE_LLM_HOSTS.some((blocked) => host === blocked || host.endsWith(`.${blocked}`))) {
+      throw new Error(
+        `test reached the live model provider ${host}: mock the client, or set ARGUS_TEST_ALLOW_LIVE_LLM=1`,
+      )
+    }
+    return realFetch(input, init)
+  }) as typeof fetch
+}
