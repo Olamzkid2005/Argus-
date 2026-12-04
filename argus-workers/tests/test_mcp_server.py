@@ -5,6 +5,8 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from mcp_server import (
     MCPServer,
     MCPToolResult,
@@ -1644,6 +1646,10 @@ class TestWorkerToolStatePublishedOverMCP:
         dnsx_shim.py, which supplies both); gospider's older build segfaulted
         and v1.1.6 does not, so its recon phase is back.
         """
+        from tools.tool_utils import is_tool_available
+
+        if not all(is_tool_available(name) for name in ("dnsx", "gospider")):
+            pytest.skip("dnsx/gospider are not installed on this host")
         by_name = {t["name"]: t for t in self._server().get_tools()}
         for name in ("dnsx", "gospider"):
             entry = by_name[name]
@@ -1652,8 +1658,13 @@ class TestWorkerToolStatePublishedOverMCP:
             assert "recon" in entry["phases"], name
 
     def test_a_runnable_tool_is_not_disabled(self):
+        from tools.tool_utils import is_tool_available
+
+        names = ("httpx", "nuclei", "katana", "nmap")
+        if not all(is_tool_available(name) for name in names):
+            pytest.skip("one or more scanners are not installed on this host")
         by_name = {t["name"]: t for t in self._server().get_tools()}
-        for name in ("httpx", "nuclei", "katana", "nmap"):
+        for name in names:
             assert by_name[name]["disabled"] is False, name
             assert "disabled_reason" not in by_name[name], name
 

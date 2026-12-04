@@ -40,9 +40,8 @@ class TestAgentConstants:
         assert isinstance(LLM_AGENT_ZERO_FINDING_STOP, int)
 
     def test_agent_model_default(self):
-        """The configured model is the env value, or the documented default."""
-        expected = os.getenv("LLM_AGENT_MODEL", "gpt-4o-mini")
-        assert expected == LLM_AGENT_MODEL
+        """Default model should be gpt-4o-mini."""
+        assert LLM_AGENT_MODEL == "gpt-4o-mini"
 
     def test_cost_constants_non_negative(self):
         """All cost constants should be non-negative."""

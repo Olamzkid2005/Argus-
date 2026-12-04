@@ -38,6 +38,9 @@ class TestMCPToolBridgeAuthorization:
         monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
         monkeypatch.delenv("ARGUS_SCOPE_MODE", raising=False)
         monkeypatch.delenv("ARGUS_ALLOW_UNSCOPED", raising=False)
+        # This test is about authorization, not this host's scanner inventory.
+        monkeypatch.setattr("tools.tool_utils.is_tool_available", lambda *_a, **_k: True)
+        monkeypatch.setattr("tools.tool_utils.resolve_tool_binary", lambda name: f"/bin/{name}")
 
         bridge = MCPToolBridge(ToolRunner(), engagement_id="ENG-unscoped")
 

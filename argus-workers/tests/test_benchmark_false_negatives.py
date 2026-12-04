@@ -27,7 +27,14 @@ from typing import Any
 
 import pytest
 
-pytestmark = [pytest.mark.timeout(600), pytest.mark.e2e]
+pytestmark = [
+    pytest.mark.timeout(600),
+    pytest.mark.e2e,
+    pytest.mark.skipif(
+        not os.getenv("ARGUS_RUN_BENCHMARKS"),
+        reason="opt-in benchmark: set ARGUS_RUN_BENCHMARKS=1",
+    ),
+]
 
 # Ensure parent directory is on sys.path (matching conftest.py pattern)
 _src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

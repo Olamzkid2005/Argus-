@@ -559,8 +559,18 @@ def _mcp_cache_key(
                 ),
             )
         )
+    # Tool-command environment that changes argv must invalidate the cache:
+    # otherwise a call under one template/wordlist directory replays the result
+    # produced for another. Scope is checked before the cache, so it does not
+    # need to be part of the key.
+    command_env = (
+        os.environ.get("ARGUS_NUCLEI_TEMPLATES", ""),
+        os.environ.get("ARGUS_FFUF_WORDLIST", ""),
+        os.environ.get("ARGUS_EXTRA_PATH", ""),
+    )
     key_data = (
-        f"mcp:{name}:{definition}:{json.dumps(arguments or {}, sort_keys=True)}"
+        f"mcp:{name}:{definition}:{command_env!r}:"
+        f"{json.dumps(arguments or {}, sort_keys=True)}"
     )
     return hashlib.sha256(key_data.encode()).hexdigest()[:16]
 
