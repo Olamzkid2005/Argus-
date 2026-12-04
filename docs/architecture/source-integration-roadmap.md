@@ -391,53 +391,127 @@ than a performance problem.
 | 0 — Audit | **Complete** (2026-12-04) | — | — | — | This document |
 | 8 — Tool discovery | **Complete** | `feat/phase-8-agent-tool-discovery` | #46 | | `heads_up` on `ToolDefinition` + `heads_up_notes()`; authored YAML entries in 15 definitions; MCP listing publishes the same notes; generated `docs/llms.txt`; CI drift check; 3 test modules. Stacked on #45 |
 | 4 — Command surface | Not started | | | | |
-| 5 — Metrics | Not started | | | | |
+| 5 — Metrics | **Architecture prepared** | — | — | — | `docs/architecture/phase-5-metrics.md`: metric-to-table map, verified/suspected vocabulary, two missing links (pass id, finding→decision) |
 | 6 — Engagement policy | Not started | | | | Foundational security gap |
 | 7 — Lifecycle | Not started | | | | |
 | 9 — Coverage taxonomy | Not started | | | | Requires source inspection |
 | 10 — Verification orchestration | Not started | | | | Foundational verification gap |
 | 3 — Memory | Not started | | | | |
 | 2 — Threat intelligence | Not started | | | | |
-| 1 — Testing | **In progress** | `test/phase-1-testing-and-reliability` | | | Stale `test_mcp_server` assertions updated to the re-enabled state; provider-egress guard added. Runs alongside every phase |
+| 1 — Testing | **In progress** | `test/phase-1-testing-and-reliability` | #47 | Python checks green at `f5912654`; `unit (linux)` red only on the inherited TUI expectation fixed in #48 | Eight failures root-caused and fixed; timing baseline recorded; mock-boundary invariants added; isolation reviewed. Not declared complete until #47 and #48 are green and merged |
 | 11 — Hardening | Blocked | | | | Requires 3, 6, 10 |
 
 Update this table at the end of every phase with: implemented capabilities, files and services
 changed, tests executed and their results, commit SHA, pull request, CI status and remaining issues.
 
-### CI status at 2026-12-04 — `master` is red, so merge is blocked
+### CI baseline — `master` was red, and what was inherited
 
-`master` at `5c9e96bb` fails its own required checks: `Python Workers (full suite)`
-(run 47338329475 on the previous commit, 47338506726 at HEAD) and `lint`. The last green
-full suite was `660ea4df`, which is the commit *before* the re-enable. So "CI must pass
-before merging" cannot be satisfied by any branch until those failures are resolved; it is a
-property of `master`, not of the change being reviewed.
+`master` at `5c9e96bb` failed its own required checks: `Python Workers (full suite)`
+(runs 47338329475 and 47338506726) and `unit (linux)`. The last green full suite was
+`660ea4df`, the commit before `b305ed84`. Measured on #47 before the fixes: **8 failed,
+7,475 passed, 345 skipped** — the same eight failing on `master`.
 
-| Failure | On `master` | On #47 (Phase 1) | Cause |
-|---|---|---|---|
-| `test_mcp_server` masscan/shuffledns enabled (3 tests) | ✗ fails | ✓ fixed | Stale assertions predating `b305ed84` |
-| `test_all_tool_verification[finding_verifier]` (contract, end-to-end) | ✗ fails | ✗ fails | `b305ed84` re-enable |
-| `test_all_tool_verification[list]` (contract, end-to-end) | ✗ fails | ✗ fails | `b305ed84` added the `list` tool |
-| `test_all_tool_verification[shuffledns]` (contract, execution) | ✗ fails | ✗ fails | `b305ed84` re-enable |
-| `test_tool_verification_generic[shuffledns]` | ✗ fails | ✗ fails | `b305ed84` re-enable |
-| `test_verification_contracts_p6` xss returns `blocked`, expected `unsupported` | ✗ fails | ✗ fails | Proof-status change |
+Two of the inherited failures were stale expectations, not product defects: the three
+`test_mcp_server` assertions that pinned the *disabled* scanners, and the TUI doctor test
+that pinned the pre-re-enable security surface. The other eight required code or harness
+fixes. All of them are now resolved on their own branches.
 
-Measured: #47's full suite is **8 failed, 7,475 passed, 345 skipped**. The same eight fail on
-`master`; the twelve listed there include the three `test_mcp_server` tests that #47 fixes.
+### The eight failures: determination and resolution (2026-12-04)
 
-The eight that remain are not stale assertions. They say the re-enabled scanners cannot be
-*verified* in CI: `shuffledns` needs a resolver list and outbound DNS, and `list` and
-`finding_verifier` have contracts that no longer hold. Resolving them needs a decision about
-whether those tools are actually verifiable in CI — not a relaxed test, and not a disabled tool.
-That decision is the Phase 1 blocker in front of Phase 5.
+| Failure | Determination | Evidence | Resolution | Files |
+|---|---|---|---|---|
+| `test_all_tool_verification[finding_verifier]`, `test_contract_is_accounted_for[finding_verifier]` | **Probe defect** | The tool writes one JSON document to stdout; the ANSI line is `ScanLogger` output on **stderr**. `command_output()` merged both streams and then required the merged text to be JSON. | `_run_live()` keeps `(returncode, stdout, stderr)`; the JSON contract judges stdout only. Text parsers still see both streams. | `tests/tool_verification_specs.py` |
+| `test_all_tool_verification[list]`, `test_contract_is_accounted_for[list]` | **Undefined contract** | `list` has no parser and emits no finding; `b305ed84` added it without an end-to-end contract. | Added `expect_stdout` / `documented_output` for enumeration tools: live stdout must equal the listing computed independently from the target directory. No finding is fabricated and no skip is used. | `tests/tool_verification_specs.py`, `tests/README-tool-verification.md` |
+| `test_all_tool_verification[shuffledns]`, `test_tool_verification_generic[shuffledns]`, `test_contract_is_accounted_for[shuffledns]` | **Unavailable binary + shim crash** | CI log: `FileNotFoundError` at `subprocess.call(["shuffledns", ...])`; the Go binary is not on the runner (it is on this workstation). | The shim reports `engine 'shuffledns' is not installed on PATH` and exits `127`; the execution probe records a stated skip (`_MISSING_ENGINE_EXIT`) with that reason. Locally, with the engine present, execution still passes. The tool stays enabled. | `tools/scripts/shuffledns_shim.py`, `tests/test_generated_tool_verification.py` |
+| `test_verification_contracts_p6::TestP615NoPlaceholderProof[xss]` | **Implementation precedence regression** | `verify_xss` ran `_validate_verification_url` before `resolve_contract`. With no Python oracle the only honest verdict is `unsupported`; `blocked` describes an authorization decision on a request this path can never make. P6-15 requires `unsupported`. | Capability resolution precedes the scope guard in `verify_xss` only. The guard stays covered for SQLi and open redirect; the older XSS blocklist expectation was outdated and now pins `UNSUPPORTED` plus “no request attempted”. | `tools/finding_verifier.py`, `tests/test_tool_finding_verifier.py` |
 
-### Known pre-existing failures (not caused by, and not hidden by, this work)
+No tool was disabled, no verification assertion was relaxed, and no unsupported capability is
+reported as success. Every skip carries its reason and stays visible with `pytest -rs`.
 
-- `tests/test_mcp_server.py::TestDisabledFlagInYaml::test_shuffledns_and_masscan_are_disabled_in_the_live_registry`
-- `tests/test_mcp_server.py::TestDisabledToolState::test_masscan_and_shuffledns_stay_discoverable_and_disabled`
-- `tests/test_mcp_server.py::TestWorkerToolStatePublishedOverMCP::test_a_tool_with_no_phase_states_the_real_reason`
+Local verification after the fixes: 20 passed / 1 skipped for the three tools, 26 passed for
+the P6 + XSS modules, and the same tests pass with `shuffledns` removed from `PATH` (the
+execution level reports the stated skip instead of a traceback).
 
-All three assert that `masscan` and `shuffledns` are disabled, while the live registry enables them
-with `phases=["recon"]`. They fail identically with the committed `tool_definitions.py` (verified by
-stashing the change), so commit `b305ed84` — which re-enabled disabled scanners — left them behind.
-They belong to the Phase 1 work, not to Phase 8, and fixing them is a decision about whether those
-scanners should be enabled, not a test to relax.
+CI on #47 at `fb4eaa0e`: `Python Workers (tests)` **pass** (5m57s), `full-suite (ubuntu)`
+**pass** (7m58s), collection-order randomized 101/202/303 **pass** (6m23s / 6m0s / 6m2s),
+ruff, tool-definition drift, YAML and graph/PostgreSQL **pass**. The only red job is
+`unit (linux)`, on the inherited TUI expectation.
+
+### Inherited TUI failure — isolated in #48
+
+`securityAgentsCheck > names all four roles with the surface derived from their ruleset`
+asserts the pre-`b305ed84` roster. The derived surface now contains `shuffledns`
+(recon/vuln-scan/verifier) and `masscan` (vuln-scan). The identical failure is present on both
+earlier `master` runs and on #47.
+
+Per the Phase 1 boundary rule, this is **not** mixed into #47: branch
+`fix/tui-security-agent-surface` (PR #48, based on `master`) updates only the expected string.
+No production code, no permission change, and the sibling test that proves the surface is
+*derived from the ruleset* still passes. Local: `bun test test/argus/unit/commands/doctor.test.ts`
+→ 25 pass, 0 fail.
+
+### Phase 1A — timing baseline
+
+`scripts/test_timing.py` runs the CI-equivalent selection once with a recorded
+`pytest-randomly` seed, parses the JUnit XML and attributes every test's duration to each
+group its module belongs to (a module in several groups counts in each). It writes
+`docs/testing/timing-baseline.json`. There are **no thresholds** — a wall-clock gate on a
+shared runner fails for reasons unrelated to the code — and `tests/test_test_tooling.py`
+pins that shape (seed present, per-group durations, no `threshold` key).
+
+Baseline generated from the #47 CI JUnit report:
+
+| Field | Value |
+|---|---|
+| Seed | `2097625523` (the seed the job actually used; recorded in the job log) |
+| Marker | `not requires_db and not requires_redis and not e2e and not docker` |
+| Totals | 7,808 tests, 0 failed, 364 skipped, 292.0s of attributed test time |
+| Slowest groups | scanning 145.4s / 952 tests; integration 65.0s / 298; security 52.1s / 972; orchestrator 48.2s / 1007; intelligence 47.3s / 1609; tools 26.4s / 1703 |
+| All other groups | workers 24.7s, recon 19.8s, agent 7.3s, mcp 6.8s, reporting 3.0s, continuity 2.3s, e2e 2.2s, database 1.8s, swarm 1.0s |
+
+Reproduce with the `command` array in the file (same seed, same marker). The tool supports
+`--junit` to re-summarise an existing report and `--groups` to record a subset.
+
+**Limitations.** The full 7.5k-test suite takes far longer on this workstation than on CI and
+was not completed locally in this session, so the baseline comes from the CI report of the
+same commit. That report predates the mock-invariant module, so those 14 tests (~0.5s) are
+absent until the file is regenerated; the shape test enforces structure, not counts. The
+earlier >600s `group_tools` outlier is still unreproduced — the seed and per-group durations
+now make the next occurrence replayable, which is not a claim that its cause is fixed.
+
+### Phase 1B — security-boundary mock invariant
+
+`tests/test_mock_boundary_invariants.py` (14 tests, ~0.5s locally) proves that a mocked
+success cannot turn an unauthorized request into a dispatch, and that authorization stays
+deterministic when the model and the tool are both mocked.
+
+| Path | Assertion |
+|---|---|
+| Out-of-scope host | `SCOPE_ERROR`, tool never called, one failed execution recorded |
+| Positional target | blocked before dispatch |
+| Non-string target (a model can emit `12345`) | `SCOPE_ERROR`, never dispatched |
+| Validator raises instead of deciding | fail closed, never dispatched |
+| Middleware returns `None` | fail closed, never dispatched |
+| `authorize()` only | returns the block, never dispatches |
+| Repeated calls | same verdict each time, no dispatch |
+| Authorized call | dispatched exactly once, one successful execution recorded |
+| Streaming adapter | same decision as `execute()` |
+| Model-emitted tool call via `ToolRegistry` | out-of-scope refused three times; in-scope runs once |
+| Foreign + metadata targets | never reach the mock |
+
+Grouped `security`, `workers`, `agent`; the published inventory was regenerated.
+
+### Phase 1C — test isolation review
+
+| Area | Finding | Evidence |
+|---|---|---|
+| Continuity journal | Session-scoped autouse fixture points `ARGUS_CONTINUITY_DB` at a per-session temp file and resets it once. Tests share the journal, so engagement ids must stay unique; nothing truncates between tests. | `tests/conftest.py::_isolate_continuity_database` |
+| PostgreSQL | `pg_dsn` drops and recreates an isolated schema at setup and teardown, and `assert_isolated` refuses a DSN that is not recognisably a test database. | `tests/conftest.py`, `tests/continuity_support.py` |
+| Model egress | Autouse fixture blocks provider hostnames unless the test opts in with `live_llm`, so a mocked model is never silently replaced by a live one. | `tests/conftest.py::_refuse_live_model_calls` |
+| Env leakage | No session-wide `os.environ` scrubbing beyond the continuity DB; tests that set scope/auth env vars use `monkeypatch` (auto-restored). | spot-check of `test_execution_scope_authority.py`, `test_mcp_server.py` |
+| Order independence | `pytest-randomly` is a declared dev dependency; CI runs the suite three times with seeds 101/202/303 in separate processes. | `requirements-dev.txt`, `.github/workflows/lint.yml` |
+| Group independence | Each group runs in its own pytest process via `scripts/run_test_groups.py`; measured locally: security 986 passed / 69s, agent 773 passed + 5 skipped / 64s, mcp 362 passed + 5 skipped / 27s (the single failure in security/mcp was the timing-baseline test before its file existed). | `scripts/run_test_groups.py`, this run |
+
+No collection-order contamination was observed in the three CI seeds or the local per-group
+runs. The earlier >10-minute `group_tools` outlier remains unexplained; see the limitation in
+Phase 1A.
