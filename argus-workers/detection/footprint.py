@@ -120,7 +120,14 @@ def _cve_entries(findings: list[dict]) -> list[dict]:
             allowed, _reason = cve_verification_allowed(finding, cve)
             entries[cve] = {
                 "cve_id": cve,
+                # This finding's own match, never the CVE's best match.
                 "applicability": str(pick("applicability") or ""),
+                "applicability_basis": str(pick("applicability_basis") or ""),
+                "registry_applicability": str(
+                    pick("registry_applicability") or ""
+                ),
+                "matched_product": str(pick("matched_product") or ""),
+                "matched_version": str(pick("matched_version") or ""),
                 "cvss_score": nested("cvss", "score") or pick("cvss_score"),
                 "cvss_version": nested("cvss", "version")
                 or pick("cvss_version"),

@@ -217,8 +217,13 @@ class TestEvidenceMerge:
         assert enriched["evidence"]["cve_id"] == "CVE-2021-44228"
         block = enriched["evidence"]["threat_intel"]
         assert block["cve_id"] == "CVE-2021-44228"
-        assert block["applicability"] == "confirmed_version_match"
-        assert block["match_confidence"] == 0.9
+        # The finding names the CVE but produced no product match of its own,
+        # so its applicability is not stated as confirmed. The CVE's own best
+        # match is carried separately, for context only.
+        assert block["applicability"] == "unknown"
+        assert block["applicability_basis"] == "explicit_cve_identifier"
+        assert block["registry_applicability"] == "confirmed_version_match"
+        assert block["match_confidence"] == 0.4
         assert block["source_url"].endswith("CVE-2021-44228")
         assert block["retrieved_at"]
         assert block["latest"]["epss"]["score"] == 0.97
@@ -688,7 +693,14 @@ class TestProductDerivedCves:
 
         block = outcome.findings[0]["evidence"]["threat_intel"]
         assert block["cve_id"] == "CVE-2021-44228"
-        assert block["latest"]["applicability"] == "confirmed_version_match"
+        # This report shape lists the CVE against the exact product/version but
+        # carries no per-product applicability, so the finding gets the
+        # association without a claim it cannot support.
+        assert block["applicability"] == "unknown"
+        assert block["applicability_basis"] == "legacy_product_listing"
+        assert block["registry_applicability"] == "confirmed_version_match"
+        assert block["latest"]["matched_product"] == "log4j"
+        assert block["latest"]["matched_version"] == "2.14.1"
         assert "cve_id" not in finding["evidence"]
 
     def test_product_cve_is_not_widened_to_an_unrelated_finding(self):
@@ -873,6 +885,144 @@ class TestProductDerivedCves:
         assert outcome.applied == []
         assert "threat_intel" not in outcome.findings[0]["evidence"]
         assert "threat_intel" not in outcome.findings[1]["evidence"]
+
+    @staticmethod
+    def _two_product_report(
+        *, second_applicability: str = "potential",
+        second_version: str = "1.18.0",
+    ) -> dict:
+        """One CVE matched by two products with deliberately different strength."""
+        return _report(
+            # The finder publishes only the best applicability for the CVE.
+            _vuln(
+                applicability="confirmed_version_match",
+                affected_versions=["versionEndExcluding=2.15.0"],
+            ),
+            discovered=[
+                {
+                    "product": "log4j",
+                    "detected_version": "2.14.1",
+                    "cve_ids": ["CVE-2021-44228"],
+                    "cve_matches": [
+                        {
+                            "cve_id": "CVE-2021-44228",
+                            "product": "log4j",
+                            "version": "2.14.1",
+                            "applicability": "confirmed_version_match",
+                            "affected_versions": ["versionEndExcluding=2.15.0"],
+                        }
+                    ],
+                },
+                {
+                    "product": "nginx",
+                    "detected_version": second_version,
+                    "cve_ids": ["CVE-2021-44228"],
+                    "cve_matches": [
+                        {
+                            "cve_id": "CVE-2021-44228",
+                            "product": "nginx",
+                            "version": second_version,
+                            "applicability": second_applicability,
+                            "affected_versions": ["versionStartIncluding=1.18.0"],
+                        }
+                    ],
+                },
+            ],
+        )
+
+    def test_each_product_keeps_its_own_applicability_for_one_cve(self):
+        """A CVE matched by two products is not confirmed for both."""
+        log4j = _technology_finding("httpx", {"technologies": ["log4j:2.14.1"]})
+        nginx = _technology_finding("whatweb", {"plugins": {"nginx": "1.18.0"}})
+        outcome = enrich_findings(
+            [log4j, nginx],
+            enabled=True,
+            finder=StubFinder(self._two_product_report()),
+            now="2026-12-01T00:00:00+00:00",
+        )
+
+        confirmed = outcome.findings[0]["evidence"]["threat_intel"]
+        potential = outcome.findings[1]["evidence"]["threat_intel"]
+        assert confirmed["applicability"] == "confirmed_version_match"
+        assert potential["applicability"] == "potential"
+        assert confirmed["latest"]["matched_product"] == "log4j"
+        assert potential["latest"]["matched_product"] == "nginx"
+        assert confirmed["affected_versions"] == ["versionEndExcluding=2.15.0"]
+        assert potential["affected_versions"] == ["versionStartIncluding=1.18.0"]
+        # Both still see the CVE's own best match, clearly separated.
+        assert confirmed["registry_applicability"] == "confirmed_version_match"
+        assert potential["registry_applicability"] == "confirmed_version_match"
+        assert {entry["applicability"] for entry in outcome.applied} == {
+            "confirmed_version_match",
+            "potential",
+        }
+
+    def test_refreshing_one_product_does_not_change_another(self):
+        log4j = _technology_finding("httpx", {"technologies": ["log4j:2.14.1"]})
+        nginx = _technology_finding("whatweb", {"plugins": {"nginx": "1.18.0"}})
+        first = enrich_findings(
+            [log4j, nginx],
+            enabled=True,
+            finder=StubFinder(self._two_product_report()),
+            now="2026-12-01T00:00:00+00:00",
+        ).findings
+        nginx_before = copy.deepcopy(first[1]["evidence"]["threat_intel"])
+
+        # Refresh only the confirmed finding, after the window.
+        refreshed_log4j = enrich_findings(
+            [first[0]],
+            enabled=True,
+            finder=StubFinder(self._two_product_report()),
+            now="2026-12-05T00:00:00+00:00",
+            refresh_after_s=0,
+        ).findings[0]
+
+        assert (
+            refreshed_log4j["evidence"]["threat_intel"]["latest"]["retrieved_at"]
+            == "2026-12-05T00:00:00+00:00"
+        )
+        # The other product's record was never in the refresh, so neither its
+        # applicability, its history nor its timestamps moved.
+        assert first[1]["evidence"]["threat_intel"] == nginx_before
+        assert nginx_before["applicability"] == "potential"
+        assert nginx_before["retrieval_count"] == 1
+        assert nginx_before["retrieved_at"] == "2026-12-01T00:00:00+00:00"
+
+        # Re-reading both inside the refresh window must not touch either
+        # record, so the second product keeps exactly what it had.
+        merged = enrich_findings(
+            [refreshed_log4j, first[1]],
+            enabled=True,
+            finder=StubFinder(self._two_product_report()),
+            now="2026-12-05T00:00:00+00:00",
+            refresh_after_s=10 * 86400,
+        )
+        assert merged.findings[1]["evidence"]["threat_intel"] == nginx_before
+        assert merged.findings[0]["evidence"]["threat_intel"]["applicability"] == (
+            "confirmed_version_match"
+        )
+        assert merged.applied == []
+
+    def test_a_global_best_match_cannot_promote_another_product(self):
+        """The finder's confirmed match belongs to log4j, not to nginx.
+
+        nginx's own match is a weak ``potential``; copying the CVE's global
+        best applicability onto it would claim a confirmed version match that
+        nginx never produced.
+        """
+        nginx = _technology_finding("whatweb", {"plugins": {"nginx": "1.18.0"}})
+        report = self._two_product_report()
+        report["discovered_products"] = report["discovered_products"][1:]
+        report["vulnerabilities"][0]["applicability"] = "confirmed_version_match"
+
+        outcome = enrich_findings(
+            [nginx], enabled=True, finder=StubFinder(report)
+        )
+
+        block = outcome.findings[0]["evidence"]["threat_intel"]
+        assert block["applicability"] == "potential"
+        assert block["match_confidence"] == 0.5
+        assert block["registry_applicability"] == "confirmed_version_match"
 
     def test_two_cves_survive_a_single_cve_refresh(self):
         finding = _cve_finding(

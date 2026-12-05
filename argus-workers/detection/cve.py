@@ -286,6 +286,19 @@ def _record(cve_id: str, vuln: dict, retrieved_at: str) -> dict:
         "source_url": f"https://nvd.nist.gov/vuln/detail/{cve_id}",
         "retrieved_at": retrieved_at,
         "applicability": applicability,
+        # The match this *finding* produced. ``registry_applicability`` is the
+        # finder's best match across every product it evaluated; it is context
+        # for the CVE, not a statement about this finding, so the two are
+        # stored separately and never substituted for one another.
+        "applicability_basis": str(vuln.get("applicability_basis") or ""),
+        "registry_applicability": str(
+            vuln.get("registry_applicability") or applicability
+        ).strip(),
+        "matched_product": str(vuln.get("product") or ""),
+        "matched_version": str(vuln.get("version") or ""),
+        "affected_versions": [
+            str(item) for item in (vuln.get("affected_versions") or []) if str(item)
+        ],
         "match_confidence": round(
             APPLICABILITY_CONFIDENCE.get(applicability, 0.4), 2
         ),
@@ -318,6 +331,10 @@ _RECORD_FIELDS = (
     "source",
     "source_url",
     "applicability",
+    "applicability_basis",
+    "registry_applicability",
+    "matched_product",
+    "matched_version",
     "match_confidence",
 )
 
@@ -329,6 +346,10 @@ _NESTED_RECORD_FIELDS = {
     "epss": ("score", "percentile", "date"),
     "cisa_kev": ("listed", "date_added", "due_date", "required_action"),
 }
+
+#: List-valued record fields. They are compared as tuples so a changed set of
+#: affected versions is a material change and appends a retrieval.
+_LIST_RECORD_FIELDS = ("affected_versions",)
 
 
 def _block(value: Any) -> dict:
@@ -346,6 +367,9 @@ def _same_values(left: dict, right: dict) -> bool:
     """
     for key in _RECORD_FIELDS:
         if left.get(key) != right.get(key):
+            return False
+    for key in _LIST_RECORD_FIELDS:
+        if list(left.get(key) or []) != list(right.get(key) or []):
             return False
     for name, keys in _NESTED_RECORD_FIELDS.items():
         left_block = _block(left.get(name))
@@ -463,18 +487,25 @@ def cve_owner_indexes(
     pending: list[int],
     report: dict,
     lookup: dict[str, dict],
-) -> dict[str, set[int]]:
-    """Map each returned CVE to the findings whose own product it matched.
+) -> dict[str, dict[int, dict]]:
+    """Map each returned CVE to the findings that own it, and to that match.
 
     The finder evaluates every product, so one CVE can belong to several
-    findings. Only a finding whose own (product, version) fingerprint produced
-    that exact match receives the intelligence: a match is never widened to
-    another version or an unrelated finding. Every association carries its
-    own applicability, and ``not_applicable`` never becomes an applicable
-    product match. An explicit CVE identifier already on a finding keeps its
-    previous behaviour. There is deliberately no product-name fallback: a
-    name alone cannot say which version is affected, so the only ways to own
-    a CVE are that exact per-product match or the finding naming the CVE.
+    findings with *different* applicability. The value recorded here is the
+    match that this finding's own (product, version) fingerprint produced —
+    ``applicability``, ``affected_versions`` and the matched product/version —
+    so enrichment never copies the finder's global best applicability onto a
+    finding that only matched weakly. A match is never widened to another
+    version or an unrelated finding, and ``not_applicable`` never becomes an
+    applicable product match.
+
+    Where a report shape cannot establish this finding's own applicability
+    (an older report naming a product and its CVE ids but no per-product
+    result, or a finding that merely names the CVE), the association is kept
+    but its applicability is ``unknown``: the report is still useful, and the
+    CVE's own best match is carried as ``registry_applicability`` instead of
+    being presented as this finding's result. There is deliberately no
+    product-name fallback: a name alone cannot say which version is affected.
     """
     own: dict[int, set[tuple[str, str]]] = {
         index: {
@@ -483,8 +514,13 @@ def cve_owner_indexes(
         }
         for index in pending
     }
-    owners: dict[str, set[int]] = {}
+    owners: dict[str, dict[int, dict]] = {}
     applicable = {"confirmed_version_match", "likely_applicable", "potential"}
+
+    def _own(text: str, index: int, match: dict) -> None:
+        # A precise product match always wins over a later, vaguer association.
+        owners.setdefault(text, {}).setdefault(index, match)
+
     for entry in report.get("discovered_products") or []:
         if not isinstance(entry, dict):
             continue
@@ -499,7 +535,8 @@ def cve_owner_indexes(
                     continue
                 if text not in lookup:
                     continue
-                if str(match.get("applicability") or "unknown") not in applicable:
+                applicability = str(match.get("applicability") or "unknown")
+                if applicability not in applicable:
                     continue
                 match_key = _product_key(
                     {
@@ -512,28 +549,64 @@ def cve_owner_indexes(
                     continue
                 for index, keys in own.items():
                     if key in keys:
-                        owners.setdefault(text, set()).add(index)
+                        _own(
+                            text,
+                            index,
+                            {
+                                "applicability": applicability,
+                                "affected_versions": [
+                                    str(item)
+                                    for item in (match.get("affected_versions") or [])
+                                    if str(item)
+                                ],
+                                "product": str(match.get("product") or ""),
+                                "version": str(match.get("version") or ""),
+                                "applicability_basis": "product_match",
+                            },
+                        )
             continue
 
         # Older report shape: the entry names cve_ids but no per-product
-        # applicability. Use the CVE's own record and still require the
-        # finding's product/version to be this exact discovered product.
+        # applicability. They still belong to this exact product/version, but
+        # the report cannot say how strong the match was for it.
         for cve in entry.get("cve_ids") or []:
             text = str(cve or "").strip().upper()
             if not CVE_ID_RE.match(text):
                 continue
             if text not in lookup:
                 continue
-            if str(lookup[text].get("applicability") or "unknown") not in applicable:
+            if str(lookup[text].get("applicability") or "unknown") == (
+                "not_applicable"
+            ):
                 continue
             for index, keys in own.items():
                 if key in keys:
-                    owners.setdefault(text, set()).add(index)
+                    _own(
+                        text,
+                        index,
+                        {
+                            "applicability": "unknown",
+                            "affected_versions": [],
+                            "product": key[0],
+                            "version": key[1],
+                            "applicability_basis": "legacy_product_listing",
+                        },
+                    )
 
     for index in pending:
         for cve in finding_cve_ids(findings[index]):
             if cve in lookup:
-                owners.setdefault(cve, set()).add(index)
+                _own(
+                    cve,
+                    index,
+                    {
+                        "applicability": "unknown",
+                        "affected_versions": [],
+                        "product": "",
+                        "version": "",
+                        "applicability_basis": "explicit_cve_identifier",
+                    },
+                )
     return owners
 
 
@@ -591,6 +664,11 @@ def merge_intel(
     entry["source_url"] = record["source_url"]
     entry["retrieved_at"] = record["retrieved_at"]
     entry["applicability"] = record["applicability"]
+    entry["applicability_basis"] = record["applicability_basis"]
+    entry["registry_applicability"] = record["registry_applicability"]
+    entry["matched_product"] = record["matched_product"]
+    entry["matched_version"] = record["matched_version"]
+    entry["affected_versions"] = list(record["affected_versions"])
     entry["match_confidence"] = record["match_confidence"]
     entry["sources"] = sorted(
         {str(item) for item in (entry.get("sources") or [])} | set(record["sources"])
@@ -611,6 +689,11 @@ def merge_intel(
         "source_url",
         "retrieved_at",
         "applicability",
+        "applicability_basis",
+        "registry_applicability",
+        "matched_product",
+        "matched_version",
+        "affected_versions",
         "match_confidence",
         "sources",
     ):
@@ -918,13 +1001,19 @@ def enrich_findings(
     applied: list[dict] = []
     for index in pending:
         finding = items[index]
+        owned = {
+            cve: matches[index]
+            for cve, matches in owners.items()
+            if index in matches
+        }
         # The weakest match is merged first so the strongest record ends up
-        # in ``latest`` when one finding matches several CVEs.
+        # in ``latest`` when one finding matches several CVEs. The ranking uses
+        # this finding's own match, not the finder's best match for the CVE.
         matched = sorted(
-            (cve for cve in lookup if index in owners.get(cve, set())),
+            owned,
             key=lambda cve: (
                 _RETRIEVAL_RANK.get(
-                    str(lookup[cve].get("applicability") or "unknown"), 3
+                    str(owned[cve].get("applicability") or "unknown"), 3
                 ),
                 float((lookup[cve].get("cvss") or {}).get("score") or 0.0),
             ),
@@ -933,10 +1022,24 @@ def enrich_findings(
             continue
         updated = finding
         for cve in matched:
-            updated = merge_intel(
-                updated, cve, lookup[cve], retrieved_at=retrieved_at
+            # The CVE's own metadata (CVSS, EPSS, KEV, sources) is global; the
+            # applicability, affected versions and matched product/version come
+            # from the match this finding produced, so one finding's match is
+            # never presented as another's.
+            record_input = {**lookup[cve], **owned[cve]}
+            record_input["registry_applicability"] = str(
+                lookup[cve].get("applicability") or "unknown"
             )
-            applied.append({"finding_index": index, "cve_id": cve})
+            updated = merge_intel(
+                updated, cve, record_input, retrieved_at=retrieved_at
+            )
+            applied.append(
+                {
+                    "finding_index": index,
+                    "cve_id": cve,
+                    "applicability": owned[cve].get("applicability", "unknown"),
+                }
+            )
         enriched[index] = updated
 
     return EnrichmentOutcome(

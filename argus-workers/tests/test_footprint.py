@@ -144,6 +144,37 @@ class TestFootprintDerivation:
         assert cve["cisa_kev_listed"] is True
         assert cve["exploitation_evidence"] is False
 
+    def test_footprint_separates_this_findings_match_from_the_cve_best_match(self):
+        """A weak product match is reported as weak, with the CVE best alongside."""
+        findings = _findings()
+        findings[5]["evidence"]["threat_intel"] = {
+            "cve_id": "CVE-2021-44228",
+            "applicability": "potential",
+            "applicability_basis": "product_match",
+            "registry_applicability": "confirmed_version_match",
+            "matched_product": "nginx",
+            "matched_version": "1.18.0",
+            "latest": {
+                "cve_id": "CVE-2021-44228",
+                "applicability": "potential",
+                "applicability_basis": "product_match",
+                "registry_applicability": "confirmed_version_match",
+                "matched_product": "nginx",
+                "matched_version": "1.18.0",
+                "source": "nvd",
+                "retrieved_at": "2026-12-05T00:00:00+00:00",
+            },
+        }
+
+        cve = build_footprint("https://app.example/", findings)["vulnerabilities"][
+            "known_cves"
+        ][0]
+        assert cve["applicability"] == "potential"
+        assert cve["applicability_basis"] == "product_match"
+        assert cve["registry_applicability"] == "confirmed_version_match"
+        assert cve["matched_product"] == "nginx"
+        assert cve["matched_version"] == "1.18.0"
+
     def test_latest_intelligence_wins_over_legacy_flat_fields(self):
         findings = _findings()
         findings[5]["evidence"]["threat_intel"] = {
