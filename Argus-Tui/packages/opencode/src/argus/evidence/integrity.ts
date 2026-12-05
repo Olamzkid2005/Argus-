@@ -1,5 +1,5 @@
 import { readFileSync, existsSync, createReadStream, statSync } from "fs"
-import { createHash } from "crypto"
+import { createHash, timingSafeEqual } from "crypto"
 import { join } from "path"
 import type {
   AuthenticityStatus,
@@ -16,6 +16,23 @@ import {
   type SigningKeyInput,
 } from "./signing"
 import { EncryptedFileHandle } from "../storage/encrypted-file"
+
+function digestsEqual(aHex: string, bHex: string): boolean {
+  if (
+    typeof aHex !== "string" ||
+    typeof bHex !== "string" ||
+    aHex.length === 0 ||
+    aHex.length !== bHex.length ||
+    aHex.length % 2 !== 0 ||
+    !/^[0-9a-fA-F]+$/.test(aHex) ||
+    !/^[0-9a-fA-F]+$/.test(bHex)
+  ) {
+    return false
+  }
+  const a = Buffer.from(aHex, "hex")
+  const b = Buffer.from(bHex, "hex")
+  return a.length === b.length && timingSafeEqual(a, b)
+}
 
 function hashFile(filePath: string): Promise<string> {
   return new Promise<string>((resolve, reject) => {
@@ -247,9 +264,11 @@ export async function verifyPackage(
         `${description} but no signing key is available — set ${EVIDENCE_HMAC_KEY_ENV} to verify it`,
       )
     } else {
-      const matched = keys.find(
-        (candidate) =>
-          computePackageHash(manifest, manifest.artifacts, candidate.key) === manifest.package_hash,
+      const matched = keys.find((candidate) =>
+        digestsEqual(
+          computePackageHash(manifest, manifest.artifacts, candidate.key),
+          manifest.package_hash,
+        ),
       )
 
       if (matched) {
@@ -282,8 +301,9 @@ export async function verifyPackage(
     authenticity = "unproven"
 
     if (keyProblem) {
-      warnings.push(
-        `Package is unsigned and the configured signing key is unusable (${keyProblem}); integrity was checked without authentication`,
+      authenticity = "unavailable"
+      errors.push(
+        `Package is unsigned and the configured signing key is unusable (${keyProblem}); failing closed`,
       )
     } else if (keys.length > 0) {
       warnings.push(
@@ -297,7 +317,7 @@ export async function verifyPackage(
   // is not enough to call an unsigned package trustworthy there, but it is
   // reported as intact rather than tampered.
   const unsignedInKeyedEnvironment = algorithm === HASH_ALGORITHM_PLAIN && keys.length > 0 && !keyProblem
-  const valid = integrity === "verified" && !unsignedInKeyedEnvironment
+  const valid = integrity === "verified" && !unsignedInKeyedEnvironment && !keyProblem
 
   return {
     valid,

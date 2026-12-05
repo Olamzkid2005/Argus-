@@ -535,3 +535,87 @@ describe("secret containment", () => {
     expect(onDisk).not.toContain(PASSPHRASE)
   })
 })
+
+describe("verification fail-closed and constant-time comparison", () => {
+  it("accepts an intact unsigned package in an unkeyed environment", async () => {
+    setPrimary(undefined)
+    await new ArtifactStore(baseDir).createPackage("eng-unkeyed", "find-1", [])
+
+    const result = await verifyPackage(baseDir, "eng-unkeyed", "find-1")
+    expect(result.valid).toBe(true)
+    expect(result.integrity).toBe("verified")
+    expect(result.authenticity).toBe("unproven")
+  })
+
+  it("rejects an intact unsigned package when a valid HMAC key is configured", async () => {
+    setPrimary(undefined)
+    await new ArtifactStore(baseDir).createPackage("eng-unsigned-keyed", "find-1", [])
+
+    setPrimary(HEX_KEY)
+    const result = await verifyPackage(baseDir, "eng-unsigned-keyed", "find-1")
+    expect(result.valid).toBe(false)
+    expect(result.integrity).toBe("verified")
+    expect(result.authenticity).toBe("unproven")
+  })
+
+  it("fails closed for an intact unsigned package when the configured HMAC key is malformed", async () => {
+    setPrimary(undefined)
+    await new ArtifactStore(baseDir).createPackage("eng-unsigned-malformed", "find-1", [])
+
+    setPrimary("hex:not-valid-hex")
+    const result = await verifyPackage(baseDir, "eng-unsigned-malformed", "find-1")
+    expect(result.valid).toBe(false)
+    expect(result.integrity).toBe("verified")
+    expect(result.authenticity).toBe("unavailable")
+    expect(result.errors.join(" ")).toContain("unusable")
+  })
+
+  it("fails closed for an intact unsigned package when the configured HMAC key is too short", async () => {
+    setPrimary(undefined)
+    await new ArtifactStore(baseDir).createPackage("eng-unsigned-short", "find-1", [])
+
+    setPrimary("too-short")
+    const result = await verifyPackage(baseDir, "eng-unsigned-short", "find-1")
+    expect(result.valid).toBe(false)
+    expect(result.integrity).toBe("verified")
+    expect(result.authenticity).toBe("unavailable")
+    expect(result.errors.join(" ")).toContain("unusable")
+  })
+
+  it("verifies a correctly signed package with the correct key", async () => {
+    setPrimary(HEX_KEY)
+    await new ArtifactStore(baseDir).createPackage("eng-signed-ok", "find-1", [])
+
+    const result = await verifyPackage(baseDir, "eng-signed-ok", "find-1")
+    expect(result.valid).toBe(true)
+    expect(result.integrity).toBe("verified")
+    expect(result.authenticity).toBe("verified")
+    expect(result.authenticated).toBe(true)
+  })
+
+  it("rejects a signed package with an incorrect key", async () => {
+    setPrimary(HEX_KEY)
+    await new ArtifactStore(baseDir).createPackage("eng-signed-wrong", "find-1", [])
+
+    setPrimary(OTHER_HEX_KEY)
+    const result = await verifyPackage(baseDir, "eng-signed-wrong", "find-1")
+    expect(result.valid).toBe(false)
+    expect(result.authenticity).toBe("failed")
+    expect(result.authenticated).toBe(false)
+  })
+
+  it("handles a malformed stored digest without throwing", async () => {
+    setPrimary(HEX_KEY)
+    await new ArtifactStore(baseDir).createPackage("eng-bad-digest", "find-1", [])
+
+    const path = manifestPath("eng-bad-digest", "find-1")
+    const stored = JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>
+    stored.package_hash = "not-valid-hex-digest!"
+    writeFileSync(path, JSON.stringify(stored, null, 2))
+
+    const result = await verifyPackage(baseDir, "eng-bad-digest", "find-1")
+    expect(result.valid).toBe(false)
+    expect(result.authenticity).toBe("failed")
+    expect(result.authenticated).toBe(false)
+  })
+})
