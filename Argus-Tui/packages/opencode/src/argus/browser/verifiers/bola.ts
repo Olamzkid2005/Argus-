@@ -5,6 +5,7 @@ import type { ControlReference } from "../../shared/types"
 import { authenticateSession, isAccessDenied, detectAuthChallenge, logAuthChallenge } from "../login"
 import type { AuthTokens } from "../login"
 import type { EvidenceCollector } from "../../evidence/collector"
+import { packageProvenance } from "../../evidence/custody"
 import type { CredentialEntry } from "../../engagement/credentials"
 import { ObjectAccessPlanError } from "../bola-plan"
 import type { ObjectAccessIdentity, ObjectAccessPlan } from "../bola-plan"
@@ -303,6 +304,15 @@ export class BOLAVerifier implements VerificationScenario {
     // Persist screenshots and requests/responses through the EvidenceCollector if available
     const collectedArtifacts: import("../../evidence/types").ArtifactEntry[] = []
     let computedHash = ""
+    let manifest: import("../../evidence/types").EvidenceManifest | null = null
+    // Who collected this package, in which phase, against which endpoint, for
+    // which finding — the chain-of-custody record travels with the evidence.
+    const custody = {
+      source_tool: this.name,
+      phase: "verify",
+      target_url: this.resourceUrl,
+      parent_finding_id: this.findingId,
+    }
     if (this.collector && this.engagementId && this.findingId) {
       for (const shot of this.capturedScreenshots) {
         const entry = await this.collector.captureScreenshot(this.engagementId, this.findingId, shot.data).catch(() => null)
@@ -322,7 +332,7 @@ export class BOLAVerifier implements VerificationScenario {
         collectedArtifacts.push(...harArtifacts)
       }
       // Capture the real package_hash from the persisted manifest
-      const manifest = await this.collector.createPackage(this.engagementId, this.findingId, collectedArtifacts).catch(() => null)
+      manifest = await this.collector.createPackage(this.engagementId, this.findingId, collectedArtifacts, custody).catch(() => null)
       if (manifest) computedHash = manifest.package_hash
     }
 
@@ -348,6 +358,7 @@ export class BOLAVerifier implements VerificationScenario {
           ],
       packageHash: computedHash,
       createdAt: new Date().toISOString(),
+      ...packageProvenance(manifest, custody),
     }
   }
 

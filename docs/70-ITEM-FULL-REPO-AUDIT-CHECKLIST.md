@@ -20,8 +20,8 @@
 
 ## Self-Attack-Surface Hardening (4–6)
 
-4. **✅ CONFIRMED (plan created)** — Replace the bare-subprocess "sandbox" in chain-exploit verification with real isolation.
-   `chain_exploit_generator.py` uses `subprocess.run()` with `shell=False` for curl, Python, and generic command verification, with a locked-down environment blocking sensitive env vars. Created `docs/sandbox-isolation-plan.md` with full Docker/container isolation design: SandboxClient class, Dockerfile, phased implementation plan (7-10 days), and graceful fallback to subprocess.
+4. **✅ FIXED (implemented 2026-12-05 re-check)** — Replace the bare-subprocess "sandbox" in chain-exploit verification with real isolation.
+   Implemented as `argus-workers/tool_core/sandbox/` (`__init__.py`, `client.py`, `runner.py`, `Dockerfile`, `Makefile`): `SandboxClient` spawns a disposable Docker container per verification, honours `SANDBOX_ENABLED` / `SANDBOX_IMAGE` / `SANDBOX_TIMEOUT`, disables container networking unless egress is explicitly allowed, and falls back to the locked-down `subprocess.run(..., shell=False)` path when Docker is unavailable. `chain_exploit_generator.verify_chain_in_sandbox()` calls it for curl, Python and generic steps, and `tests/test_sandbox.py` (237 lines) plus `tests/test_tool_core_sandbox.py` and `tests/test_chain_sandbox_network.py` cover the behaviour. `docs/sandbox-isolation-plan.md` remains the design record.
 
 5. **✅ FIXED** — **Add pacing/backoff to credential-spray attempts in `_replay_password`.**
    2s base pacing with exponential backoff (1.5x, capped at 15s) added between password replay attempts in `post_exploitation.py`. Previously had no delay between attempts.
@@ -106,7 +106,7 @@
 29. **✅ CONFIRMED safe** — **Check that `test_fixtures/simple-web-app` isn't reachable from production.**
     `test_fixtures` only referenced from `tests/conftest.py`. Not in Dockerfile, docker-compose, or any production deployment path.
 
-30. **✅ CONFIRMED** — **Audit the 65 tool definitions for `risk_level`/`signal_quality` accuracy.**
+30. **✅ CONFIRMED** — **Audit the 65 tool definitions for `risk_level`/`signal_quality` accuracy** (the registry has since grown to 74 YAML definitions / 82 registered tools; the audit conclusion below still applies).
     All 65+ tools in `_generated_tools.py` have `signal_quality` and `risk_level` set. High-risk tools (`masscan`, `sn1per`, `sqlmap`) correctly have `risk_level="high"`. Auto-generated from YAML via `generate_tool_defs.py`.
 
 ## Reporting & Evidence Integrity (31–36)
@@ -231,8 +231,8 @@
 66. 🔍 **INCONCLUSIVE (templates created)** — **Define insurance/liability posture.**
     Insurance coverage recommendations and risk mitigation strategies created in `docs/governance/process-templates.md`.
 
-67. **✅ FIXED** — **Implement chain-of-custody for evidence.**
-    Complete SHA256 evidence chain-of-custody: `EvidenceManifest` with `package_hash`, `computePackageHash()` with HMAC-SHA256 support, `verifyPackage()` with stream-based integrity verification, `EvidenceCollector` hashes every artifact (requests, responses, screenshots). ADR-010 documents design. **Added metadata fields:** `operator`, `source_tool`, `phase`, `target_url`, `parent_finding_id`, `previous_package_hash` to `EvidenceManifest` and `EvidencePackage` types for full traceability.
+67. **✅ FIXED, with a stated limit** — **Implement chain-of-custody for evidence.**
+    `EvidenceManifest` with `package_hash`, `computePackageHash()` (plain SHA-256, or HMAC-SHA256 when `ARGUS_EVIDENCE_HMAC_KEY` is set), `verifyPackage()` reporting integrity and authenticity separately, and `EvidenceCollector` hashing every artifact (requests, responses, screenshots). ADR-010 documents design. `operator`, `source_tool`, `phase`, `target_url`, `parent_finding_id` and `previous_package_hash` are written by `evidence/custody.ts` and covered by the hash; signed manifests record a non-secret `signing_key_id`. **Limit:** linked hashes over the package directory, not an append-only ledger — deleting or re-linking packages is not detectable (§10 of `CURRENT-REMAINING-GAPS.md`).
 
 68. 🔍 **INCONCLUSIVE (infrastructure ready)** — **Benchmark false-negative rate against known-vulnerable corpus.**
     `tests/test_benchmark_false_negatives.py` created with ground-truth manifest discovery, FN rate computation, fixture lifecycle management, and per-fixture parametrized tests. Needs `manifest.json` files in fixture directories and a real scan run. Run: `pytest tests/test_benchmark_false_negatives.py -v --benchmark`.

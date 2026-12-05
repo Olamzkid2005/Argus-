@@ -10,7 +10,7 @@ All three monolithic files plus the optional bridge refactoring have been split 
 
 **Before:** 2,867 lines, 22 phase activation functions + 22 phase tool builders + core planner class in one file.
 
-**After:** Core planner (~200 lines) + 26-file `phases/` package:
+**After:** Core planner (799 lines today, 2026-12-05) + 27-file `phases/` package (26 modules + `__init__.py`):
 
 ```
 planning/
@@ -81,7 +81,7 @@ cli/
 
 **Before:** 2,113 lines, 22 test classes in one file.
 
-**After:** 23-file `tests/test_adaptive_planner/` package:
+**After:** `tests/test_adaptive_planner/` package (26 entries today, 2026-12-05):
 
 ```
 tests/test_adaptive_planner/

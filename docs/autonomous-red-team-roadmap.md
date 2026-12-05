@@ -19,6 +19,12 @@
 | 5. DB Schema Alignment | 2 sub-phases | 8 of 8 | ✅ Complete |
 
 > **Historical total:** 50 of 50 items were recorded as implemented at the time of this roadmap update. This is not the current readiness status. Current verification still identifies unresolved autonomy, integration, operational, and environment-dependent test gaps; see `autonomous-red-team-readiness-review.md` and `autonomy-blockers.md`.
+>
+> **File/line references below are from 2026-07-03** and have drifted since. The symbols were
+> re-confirmed on 2026-12-05 — `get_attack_graph`, `REPLAN_INSERTABLE`, `plan_next_phase()` all
+> still exist — but `generate_plan_from_graph()` now lives in
+> `argus-workers/attack_composition/planner.py:29`, not `attack_graph.py:809`. Treat the row
+> status as code-existence evidence, not as a line-number map.
 
 ---
 

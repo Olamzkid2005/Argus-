@@ -37,7 +37,18 @@ The following entry points are considered stable public contracts that Argus mod
 ### TypeScript (tsconfig paths)
 Argus modules import from `@argus/` prefix which maps to `src/argus/`. Any attempt to import from `../../opencode/` will be caught during code review and CI.
 
-### ESLint (if configured)
+### Lint enforcement (not currently configured)
+The repo lints with **oxlint** (`Argus-Tui/.oxlintrc.json`), and that config carries no
+`no-restricted-imports` / `restrictedImports` rule, so nothing mechanically enforces this
+boundary today (checked 2026-12-05). `Argus-Tui/packages/opencode/.eslintrc.json` exists but is
+not the configured linter. The rule below is a proposal, not a live gate.
+
+Also note: `src/argus/` does import OpenCode internals through the `@/session` and `@/provider`
+aliases (counted 2026-12-05), so the "Argus imports only the `@opencode/runtime` surface"
+contract is aspirational. What does exist is the `@opencode/runtime` alias itself in
+`Argus-Tui/packages/opencode/tsconfig.json` (`"@opencode/runtime": ["./src/opencode-runtime.ts"]`)
+plus `@argus/*` → `./src/argus/*`.
+
 ```json
 {
   "no-restricted-imports": ["error", {

@@ -5,6 +5,25 @@
 All file paths and line numbers verified against the actual codebase.
 Not based on roadmap documents — based on reading the source code.
 
+> **Re-verified against `master` (`87c7ffcd`) on 2026-12-05.** The gap list below is the
+> original audit. These items have since been closed in code and the sections that describe
+> them are kept as history:
+>
+> - **§1.1 / §1.4 — verification now executes and promotes.**
+>   `Orchestrator.run_verification()` (`orchestrator_pkg/orchestrator.py:1803`) runs the
+>   HTTP `finding_verifier` pass, then a Phase 1b verification agent that promotes findings to
+>   `CONFIRMED`/`VERIFIED` and persists the attempt. Severity comparison is rank-based
+>   (`_severity_rank`), so name-vs-number severities no longer raise `TypeError`.
+> - **§7 — sandbox exit-code map has moved and gained entries.** It now lives on
+>   `AsyncToolRunner` in `tool_core/async_runner.py` (`FINDINGS_EXIT_CODES`: `semgrep`,
+>   `bandit`, `gitleaks`, `dalfox`, `trivy`, `pip-audit`, **`nuclei`**). `dependency_check`
+>   is still absent from the map.
+> - **§3 — chain detection feeds verification.** `chain_exploit_generator.verify_chain_in_sandbox()`
+>   runs generated chain steps inside a disposable container (`tool_core/sandbox/`), so a
+>   detected chain can be verified rather than only modelled.
+>
+> Items in §9–§13 and §2 that are not named above are still open as written.
+
 ---
 
 ## Table of Contents
@@ -359,7 +378,7 @@ The `_replan()` method creates an `LLMClient`, builds session context, and calls
 
 ### 4.1 Playwright YAML Spec Doesn't Match Python Script
 
-**Files:** `Argus-Tui/packages/opencode/src/argus/tools/definitions/playwright-xss.yaml`, `argus-workers/tools/scripts/playwright_xss.py`
+**Files:** `argus-workers/tools/definitions/playwright-xss.yaml` (the definition lives in the Python worker's registry, not under the TUI's `src/argus/tools/definitions/`), `argus-workers/tools/scripts/playwright_xss.py`
 
 The YAML declares the script path as `tools/scripts/playwright_xss.py`, but the MCP server can't find it because the path resolution doesn't account for the Python worker's container filesystem.
 
@@ -369,14 +388,29 @@ The YAML declares the script path as `tools/scripts/playwright_xss.py`, but the 
 
 If nuclei, nmap, sqlmap, subfinder, httpx, or whatweb are missing, the tool is silently marked as invalid and skipped. No degraded-mode logging, no "recommended tools missing" warning in the report, and no fallback using alternative tools.
 
-**Fix:** Add a pre-flight check that warns the operator at startup which tools are missing. Add an `--enforce-tools` flag that aborts if critical tools are unavailable.
+> **Closed since (re-checked 2026-12-05):** `argus-workers/runtime/preflight.py` is a consolidated
+> startup preflight with nine checks — critical tools, placeholder credentials,
+> `SETTINGS_ENCRYPTION_KEY`, `AUTH_CHECKPOINT_KEY`, scope config, DNS, LLM keys, `DATABASE_URL` and
+> tool-binary health — that reports warnings and never blocks startup on its own; severity is
+> escalated to `ERROR` when `ARGUS_AUTONOMOUS` is set. There is no `--enforce-tools` flag; the
+> env-gated escalation is the equivalent. Missing tools are also no longer silent at dispatch: the
+> worker publishes `disabled` / `disabled_reason` / `available` per tool over MCP and the TS
+> registry refuses them (see `CURRENT-REMAINING-GAPS.md` §3).
 
 ### 4.3 `FINDINGS_EXIT_CODES` Missing Critical Tools
 
-**File:** `argus-workers/tool_core/sandbox.py`, line 55
+**File:** `argus-workers/tool_core/async_runner.py`, `FINDINGS_EXIT_CODES` (was
+`tool_core/sandbox.py` before the runner was split out; `tool_core/sandbox/` is now the Docker
+sandbox package, which is a different thing)
 **File:** `argus-workers/mcp_server.py`, line 468
 
-The dict mapping tool names to findings-bearing exit codes is missing `nuclei` and `dependency_check`. When these tools find vulnerabilities and exit with their standard code, the sandbox treats it as a crash/error rather than a successful finding.
+The dict mapping tool names to findings-bearing exit codes now covers `nuclei` (plus `semgrep`,
+`bandit`, `gitleaks`, `dalfox`, `trivy`, `pip-audit`), at
+`tool_core/async_runner.py:55-63`. It does not list `dependency_check`, but that is not a missing
+entry: `dependency_check` is no longer a tool in this repository (no YAML definition, no
+registration — re-verified 2026-12-05), and SCA is covered by `pip-audit` and `trivy`. Those tools
+exit `1` when they have findings, and the runner maps that exit code to a findings-bearing success
+rather than an error (`async_runner.py:274`).
 
 ### 4.4 Tool Cache Returns Stale Results on Phase Rerun
 

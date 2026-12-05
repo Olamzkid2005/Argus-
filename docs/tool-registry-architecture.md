@@ -23,7 +23,7 @@ Argus has **two independent tool registries** — one on the Python side (worker
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │  Layer 1: YAML Source of Truth                                  │
-│  tools/definitions/*.yaml (68 files verified 2026-09-01)                            │
+│  tools/definitions/*.yaml (74 files verified 2026-12-05)                            │
 │                                                                 │
 │  Each file defines a tool's name, command, args, parameters,    │
 │  timeout, signal_quality, and optional requires gate.           │
@@ -70,7 +70,7 @@ Argus has **two independent tool registries** — one on the Python side (worker
 
 #### Layer 1 — YAML Definitions
 
-**Location:** `argus-workers/tools/definitions/*.yaml` (68 files verified 2026-09-01)
+**Location:** `argus-workers/tools/definitions/*.yaml` (74 files verified 2026-12-05)
 
 Each YAML file defines a tool:
 

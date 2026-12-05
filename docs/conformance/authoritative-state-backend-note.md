@@ -1,7 +1,12 @@
 # Authoritative state backend plan — graph first-pass decision
 
 **Updated:** 23 November 2026  
-**Status:** First graph write path reviewed and repaired; integration verification still blocked by the missing PostgreSQL, not by implementation.
+**Status:** First graph write path reviewed and repaired. The "integration verification blocked
+by the missing PostgreSQL" caveat was true on 23–24 November 2026; it is **no longer current**.
+PostgreSQL 16.2 was provisioned, and the later records in this directory ran against it:
+`integrated-e2e-results.md` (9 passed, 25 Nov), `control-plane-conformance.md` (40 passed,
+26 Nov) and `task-delegation-conformance.md` (25 Nov). Re-verified 2026-12-05 — the graph write
+path files named below are all present on `master`.
 
 ## 1. What is done now
 

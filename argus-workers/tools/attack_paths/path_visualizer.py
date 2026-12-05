@@ -41,6 +41,20 @@ def render_mermaid(ranked_paths: list[dict]) -> str:
 
     for rp in ranked_paths[:5]:
         path = rp.get("path", [])
+        if not path:
+            continue
+
+        # A single-node path (entry point and crown jewel on the same host) has
+        # no edge to draw; render the node itself instead of an empty diagram.
+        if len(path) == 1:
+            node = path[0]
+            if node not in node_map:
+                counter += 1
+                node_map[node] = f"N{counter}"
+                label = node.replace("host:", "").replace("page:", "/")
+                lines.append(f'    {node_map[node]}["{label}"]')
+            continue
+
         for i in range(len(path) - 1):
             src = path[i]
             dst = path[i + 1]

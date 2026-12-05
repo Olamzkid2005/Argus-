@@ -11,7 +11,12 @@
 
 **Status:** ✅ Confirmed absent by design
 
-After an exhaustive codebase search, no `pause_project`, `infra_lifecycle`, or similar engagement-pausing functionality was found anywhere in the codebase.
+Correction (2026-12-05): there is **no pause *control*** — no `pause_project`,
+`infra_lifecycle`, `pause_engagement` endpoint, and no `PAUSED` transition in the Python
+`EngagementStateMachine`. But `PAUSED` **is** a status the TUI's engagement store can hold:
+`src/argus/engagement/types.ts:7` declares it, `store.ts:1250` counts it as open for closeout,
+and `recovery.ts:12` treats it as resumable. So the accurate statement is "no command sets a
+live engagement to PAUSED", not "the state does not exist".
 
 ### Rationale
 
@@ -23,6 +28,7 @@ The Argus engagement lifecycle is intentionally **fire-and-forget**:
 | `running` | Active | Orchestrator actively executing tools |
 | `complete` | Terminal | All phases completed successfully |
 | `failed`  | Terminal | Fatal error during execution |
+| `paused`  | Resumable | TUI store status only (`PAUSED`); no command sets it and the Python state machine has no pause transition |
 
 There is intentionally **no `paused` state** for the full engagement lifecycle because:
 

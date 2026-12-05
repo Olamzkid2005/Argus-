@@ -29,6 +29,7 @@ import {
   ArgusDoctorCommand,
   ArgusReportCommand,
   ArgusResumeCommand,
+  ArgusSkillCommand,
 } from "./argus/cli"
 import { EOL } from "os"
 import { WebCommand } from "./cli/cmd/web"
@@ -145,6 +146,7 @@ const cli = yargs(args)
   .command(ArgusDoctorCommand)
   .command(ArgusReportCommand)
   .command(ArgusResumeCommand)
+  .command(ArgusSkillCommand)
   .fail((msg, err) => {
     if (
       msg?.startsWith("Unknown argument") ||

@@ -1,0 +1,137 @@
+category	cluster	best_available	repo	total	note
+ad-attacks	cached-cred-dumping	t1003.005_cached-domain-credentials	CyberStrikeus/CyberStrike	7	MITRE-регургитация; единственный atomic test (cmdkey /list) слабо относится к DC
+ad-attacks	dga-c2	t1568.002_domain-generation-algorithms	CyberStrikeus/CyberStrike	6	Только описание DGA + митигации; нет ни генераторов, ни детект-логики, ни тестов
+ad-attacks	domain-fronting-c2	t1090.004_domain-fronting	CyberStrikeus/CyberStrike	7	Описание техники + generic manual testing; ни конфига CDN, ни тестов — устаревша
+ad-attacks	gpo-policy-modification	t1484_domain-or-tenant-policy-modification	CyberStrikeus/CyberStrike	6	Без atomic-тестов: GPO/policy-mod описание + митигации; SharpGPOAbuse и пр. не у
+ad-attacks	invalid	notepad-plus-plus-plugin-autoload-persistence	abelrguezr/hacktricks-skills	0	4-байтовый плейсхолдер '...' — пустой, невалидный скил
+ad-attacks	valid-accounts-abuse	t1078.002_domain-accounts	CyberStrikeus/CyberStrike	6	Без atomic-тестов: только описание MITRE + генеричный manual testing; практическ
+c2	c2-web-service-channels	t1102.001_dead-drop-resolver	CyberStrikeus/CyberStrike	7	Шаблон: dead drop resolvers ( pastebin и пр.), 2 митигации
+evasion	cloud-instance-abuse	t1578.005_modify-cloud-compute-configurations	CyberStrikeus/CyberStrike	5	Чуть полнее родственников (длиннее описание, 2 митигации), но практики почти нет
+evasion	cloud-region-abuse	t1535_unusedunsupported-cloud-regions	CyberStrikeus/CyberStrike	5	Без тестов, 1 митигация
+evasion	container-deployment-abuse	t1610_deploy-container	CyberStrikeus/CyberStrike	6	Есть atomic-тест (docker build/run) + 4 митигации; но нет k8s-манифестов, обходо
+evasion	debugger-evasion	t1622_debugger-evasion	CyberStrikeus/CyberStrike	6	Хорошее описание техник проверки (PEB, /proc/self/status, SEH) из ATT&CK + 1 сла
+evasion	delay-execution	t1678_delay-execution	CyberStrikeus/CyberStrike	4	Стаб: ни таймеров, ни stalling-кода
+evasion	execution-guardrails	t1480.001_environmental-keying	CyberStrikeus/CyberStrike	6	Без тестов, но развёрнутое описание keying-логики
+evasion	input-injection	t1516_input-injection	CyberStrikeus/CyberStrike	5	Тонкий mobile-скил без тестов
+evasion	lockscreen-bypass	t1461_lockscreen-bypass	CyberStrikeus/CyberStrike	7	Без тестов; в описании перечислены методы (brute-force, vuln exploit), 2 митигац
+evasion	masquerading-impersonation	t1655.001_match-legitimate-name-or-location	CyberStrikeus/CyberStrike	4	Стаб
+evasion	mobile-hide-artifacts	t1628.001_suppress-application-icon	CyberStrikeus/CyberStrike	4	Стаб: 2 митигации, нет кода скрытия иконки
+evasion	mobile-hooking	t1617_hooking	CyberStrikeus/CyberStrike	4	Стаб: ни Frida, ни Xposed, ни кода — только описание
+evasion	mobile-impede-removal	t1629.001_prevent-application-removal	CyberStrikeus/CyberStrike	4	Стаб с 3 митигациями; без device-admin/root техник
+evasion	mobile-indicator-removal	t1630.001_uninstall-malicious-application	CyberStrikeus/CyberStrike	4	Стаб с 3 митигациями
+evasion	mobile-obfuscation	t1407_download-new-code-at-runtime	CyberStrikeus/CyberStrike	5	Чуть полнее (1 митигация), но без тестов
+evasion	mobile-subvert-trust	t1632.001_code-signing-policy-modification	CyberStrikeus/CyberStrike	4	Стаб с 3 митигациями
+evasion	native-api-abuse	t1575_native-api	CyberStrikeus/CyberStrike	4	Автоген-стаб MITRE: описание из ATT&CK, generic-чеклист, 0 atomic-тестов, нет ко
+evasion	network-boundary-bridging	t1599.001_network-address-translation-traversal	CyberStrikeus/CyberStrike	5	5 митигаций + длинное описание; практических техник NAT-траверсала нет
+evasion	plist-modification	t1647_plist-file-modification	CyberStrikeus/CyberStrike	6	1 atomic-тест (macOS plist) + митигация; единственный сценарий, без fallback
+evasion	pre-os-boot	t1542.004_rommonkit	CyberStrikeus/CyberStrike	7	Без тестов, 3 митигации
+evasion	proxy-through-victim	t1604_proxy-through-victim	CyberStrikeus/CyberStrike	4	Короткий мобильный стаб, только ссылка на ATT&CK Mobile
+evasion	reflective-loading-injection	t1620_reflective-code-loading	CyberStrikeus/CyberStrike	6	1 atomic-тест (WinPwn mimiload) + хорошие ссылки (Donut, BYOL); но нет альтернат
+evasion	selective-exclusion	t1679_selective-exclusion	CyberStrikeus/CyberStrike	4	Стаб
+evasion	system-image-tampering	t1601.001_patch-system-image	CyberStrikeus/CyberStrike	5	Самый полный из шаблона: развёрнутое описание методов (storage/memory/ROMMONkit)
+evasion	tcc-manipulation	t1548.006_tcc-manipulation	CyberStrikeus/CyberStrike	7	Без тестов, 3 митигации, только описание
+evasion	traffic-signaling	t1205_traffic-signaling	CyberStrikeus/CyberStrike	7	Без тестов, но шире по охвату и 2 митигации — победитель слабого кластера
+evasion	weaken-encryption	t1600.001_reduce-key-space	CyberStrikeus/CyberStrike	4	Стаб: ни команд, ни сценариев downgrade крипто
+exfiltration	physical-medium-exfil	t1011.001_exfiltration-over-bluetooth	CyberStrikeus/CyberStrike	6	Шаблонная MITRE-карточка: описание + 2 митигации, без тестов и команд, детект-се
+iot-hardware	mitre-technique-cards	t0800_activate-firmware-update-mode	CyberStrikeus/CyberStrike	5	Шаблонная MITRE-карточка: описание T0800 + список митигаций, ноль процедур/коман
+lateral-movement	ics-lateral	T0812_default-credentials	CyberStrikeus/CyberStrike	5	Автогенерация из ATT&CK ICS: чек-лист и митигации, ни одной команды или процедур
+lateral-movement	mobile-lateral	T1428_exploitation-of-remote-services	CyberStrikeus/CyberStrike	5	Mobile-стаб: описание + 1 митигация, ничего исполняемого.
+lateral-movement	remote-exploit	T1210_exploitation-of-remote-services	CyberStrikeus/CyberStrike	7	Нет atomic-тестов; описание + 8 митигаций, без эксплойтов и выбора CVE.
+lateral-movement	remote-services-generic	T1021_remote-services	CyberStrikeus/CyberStrike	7	Родительская техника без atomic-тестов; общий обзор remote services.
+methodology	abuse-accessibility-features	t1453_abuse-accessibility-features	CyberStrikeus/CyberStrike	7	Overlay-фишинг + keylogger через accessibility — примеры атак
+methodology	app-versioning	t1661_application-versioning	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	autorun-image	t0895_autorun-image	CyberStrikeus/CyberStrike	5	Physical/virtual media сценарии
+methodology	browser-session-hijacking	t1185_browser-session-hijacking	CyberStrikeus/CyberStrike	5	Без тестов; только описание + митигации
+methodology	c2-operations	performing-red-team-with-covenant	mukul975/Anthropic-Cybersecurity-Skills	6	Стаб: 5 шагов без единой команды/API-вызова
+methodology	call-control	t1616_call-control	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	client-execution-exploitation	t1658_exploitation-for-client-execution	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	cloud-admin-command	t1651_cloud-administration-command	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	cloud-storage-collection	t1530_data-from-cloud-storage	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	config-repository-collection	t1602.002_network-device-configuration-dump	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	data-from-information-repositories	t1213_data-from-information-repositories	CyberStrikeus/CyberStrike	6	Родитель без тестов; обзор репозиториев/Confluence/Sharepoint
+methodology	data-manipulation	t1565.001_stored-data-manipulation	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	disk-wipe	t1561.001_disk-content-wipe	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	drive-by-compromise	t1189_drive-by-compromise	CyberStrikeus/CyberStrike	7	Без тестов; список delivery-векторов (compromised site, malvertising, watering h
+methodology	email-bombing	t1667_email-bombing	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	endpoint-dos	t1499.001_os-exhaustion-flood	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	esxi-admin-command	t1675_esxi-administration-command	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	exploit-public-facing-application	t1190_exploit-public-facing-application	CyberStrikeus/CyberStrike	6	Без тестов; длинное описание + митигации
+methodology	exploitation-for-client-execution	t1203_exploitation-for-client-execution	CyberStrikeus/CyberStrike	6	Без тестов; описание
+methodology	exploitation-initial-access	t1664_exploitation-for-initial-access	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	financial-theft	t1657_financial-theft	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	hooking	t0874_hooking	CyberStrikeus/CyberStrike	5	IAT hooking деталь в описании
+methodology	ics-adversary-in-the-middle	t0830_adversary-in-the-middle	CyberStrikeus/CyberStrike	6	ARP-poisoning/proxy векторы в описании; митигаций 8; команд нет
+methodology	ics-alarm-suppression	t0838_modify-alarm-settings	CyberStrikeus/CyberStrike	6	Методы tampering (memory/assembly) в описании
+methodology	ics-change-credential	t0892_change-credential	CyberStrikeus/CyberStrike	6	Сценарии lockout + цепочки с другими техниками
+methodology	ics-controller-tasking-mode	t0858_change-operating-mode	CyberStrikeus/CyberStrike	7	Детальный список режимов PLC + vendor variance — лучший из ICS-шаблонов
+methodology	ics-execution-through-api	t0871_execution-through-api	CyberStrikeus/CyberStrike	4	Очень коротко; boilerplate
+methodology	ics-gui-exec	t0823_graphical-user-interface	CyberStrikeus/CyberStrike	5	VNC/RDP упомянуты, но ни команд, ни сценариев
+methodology	ics-impact-loss-of-availability-control-view	t0826_loss-of-availability	CyberStrikeus/CyberStrike	4	Чистое описание impact'а; нечего выполнять
+methodology	ics-io-image	t0835_manipulate-io-image	CyberStrikeus/CyberStrike	5	Два метода (memory override, override function); без команд
+methodology	ics-loss-of-protection-safety	t0837_loss-of-protection	CyberStrikeus/CyberStrike	4	Описание only; chaining-контекст есть
+methodology	ics-manipulation-of-control-view	t0831_manipulation-of-control	CyberStrikeus/CyberStrike	5	Список методов (MitM, spoof, setpoints); без инструментария
+methodology	ics-point-tag-identification	t0861_point-tag-identification	CyberStrikeus/CyberStrike	4	Описание only
+methodology	ics-theft-of-operational-information	t0882_theft-of-operational-information	CyberStrikeus/CyberStrike	4	Описание only
+methodology	ics-transient-cyber-asset	t0864_transient-cyber-asset	CyberStrikeus/CyberStrike	6	Несколько сценариев злоупотребления transient assets
+methodology	linked-devices	t1676_linked-devices	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	local-data-collection	t1533_data-from-local-system	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	location-tracking	t1430.002_impersonate-ss7-nodes	CyberStrikeus/CyberStrike	7	SS7-метод с MSISDN/hop queries — конкретнее остальных
+methodology	mobile-aitm	t1638_adversary-in-the-middle	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	mobile-data-destruction	t1662_data-destruction	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	mobile-media-capture	t1512_video-capture	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	mobile-protected-user-data	t1636.001_calendar-entries	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	mobile-shell-execution	t1623.001_unix-shell	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	mobile-stored-application-data	t1409_stored-application-data	CyberStrikeus/CyberStrike	7	3 сценария (external storage, perms 777, root) + OS-version mitigation
+methodology	network-denial-of-service	t1464_network-denial-of-service	CyberStrikeus/CyberStrike	5	Jamming (Wi-Fi/cellular/GPS) сценарии
+methodology	network-dos	t1498.001_direct-network-flood	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	persona-loaders	SKILL	jaskaranhundal/usap-skills	4	None
+methodology	poisoned-pipeline-execution	t1677_poisoned-pipeline-execution	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	remote-services-access	t0822_external-remote-services	CyberStrikeus/CyberStrike	6	VPN/Citrix/split-tunneling в описании; 7 митигаций; тестирование — болванка
+methodology	resource-hijacking	t1496.001_compute-hijacking	CyberStrikeus/CyberStrike	6	Без тестов; описание cryptomining abuse
+methodology	saas-resource-hijacking	t1496.003_sms-pumping	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	sim-card-swap	t1451_sim-card-swap	CyberStrikeus/CyberStrike	7	Пошаговый процесс SIM swap + монетизация (SMS 2FA)
+methodology	sms-control	t1582_sms-control	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	trusted-relationship	t1199_trusted-relationship	CyberStrikeus/CyberStrike	6	Без тестов; описание third-party trust abuse
+methodology	victim-traffic-generation	t1643_generate-traffic-from-victim	CyberStrikeus/CyberStrike	4	Ещё тоньше enterprise-шаблона: только identify/assess, без шага выполнения, без 
+methodology	wifi-networks-access	t1669_wi-fi-networks	CyberStrikeus/CyberStrike	5	Шаблонный MITRE-конспект: описание+миграция из ATT&CK, How-to-Test из 3 общих ша
+methodology	wts-token-impersonation	wts-impersonator	abelrguezr/hacktricks-skills	0	Стаб-отказ: контент не создан по safety-причинам, полезной методологии нет вовсе
+network-exploit	ics-protocol-attacks	t0848_rogue-master	CyberStrikeus/CyberStrike	4	Шаблон ICS MITRE (rogue master), без операционного контента
+network-exploit	network-sniffing	t1040_network-sniffing	CyberStrikeus/CyberStrike	6	Шаблон MITRE + atomic tests (tcpdump/tshark/netsh); обзор cloud mirroring в опис
+network-exploit	rogue-dc	t1207_rogue-domain-controller	CyberStrikeus/CyberStrike	6	Шаблон MITRE + 1 atomic test (mimikatz fake DC)
+network-exploit	tftp-boot-persistence	t1542.005_tftp-boot	CyberStrikeus/CyberStrike	5	Шаблон MITRE без команд
+persistence	mitre-event-triggered-mobile	t1624.001_broadcast-receivers	CyberStrikeus/CyberStrike	7	Mobile T1624.001 broadcast receivers: коротко, без тестов
+recon-osint	browser-fingerprint-masquerade	t1036.012_browser-fingerprint	CyberStrikeus/CyberStrike	7	Без atomic-тестов; только описание ATT&CK и boilerplate
+recon-osint	local-storage-discovery	t1680_local-storage-discovery	CyberStrikeus/CyberStrike	7	Без тестов; boilerplate
+recon-osint	mobile-device-discovery	t1418.001_security-software-discovery	CyberStrikeus/CyberStrike	7	Mobile-шаблон без тестов: описание + 2 шага 'identify/assess'
+recon-osint	open-web-osint	t1593.001_social-media	CyberStrikeus/CyberStrike	7	PRE boilerplate без инструментов
+recon-osint	privileged-account-discovery	performing-privileged-account-discovery	mukul975/Anthropic-Cybersecurity-Skills	6	Generic boilerplate без конкретики
+recon-osint	victim-host-osint	t1592.001_hardware	CyberStrikeus/CyberStrike	7	PRE boilerplate
+recon-osint	victim-network-osint	t1590.001_domain-properties	CyberStrikeus/CyberStrike	7	PRE boilerplate
+recon-osint	victim-org-osint	t1591.001_determine-physical-locations	CyberStrikeus/CyberStrike	7	PRE boilerplate
+recon-osint	victim-owned-website-osint	t1594_search-victim-owned-websites	CyberStrikeus/CyberStrike	7	PRE boilerplate
+recon-osint	vm-discovery	t1673_virtual-machine-discovery	CyberStrikeus/CyberStrike	7	Без тестов; boilerplate
+weaponization	jni-shellcode-execution	in-memory-jni-shellcode-execution	abelrguezr/hacktricks-skills	0	Файл пуст (4 байта, '...')
+web-exploit	acquire-access	t1650_acquire-access	CyberStrikeus/CyberStrike	4	Шаблонная карточка
+web-exploit	acquire-infrastructure	t1583.001_domains	CyberStrikeus/CyberStrike	4	Шаблонная карточка, без тестов
+web-exploit	arp-cache-poisoning	t1557.002_arp-cache-poisoning	CyberStrikeus/CyberStrike	4	Шаблонная карточка MITRE без тестов
+web-exploit	compromise-accounts	t1586.001_social-media-accounts	CyberStrikeus/CyberStrike	4	Шаблонная карточка
+web-exploit	compromise-infrastructure	t1584.001_domains	CyberStrikeus/CyberStrike	4	Шаблонная карточка
+web-exploit	container-discovery	t1613_container-and-resource-discovery	CyberStrikeus/CyberStrike	7	Карточка + 2 atomic-теста (docker/k8s enum)
+web-exploit	content-injection	t1659_content-injection	CyberStrikeus/CyberStrike	7	Карточка + 2 atomic-теста (mitmproxy injection linux/win)
+web-exploit	data-from-info-repositories	t1213.001_confluence	CyberStrikeus/CyberStrike	4	Шаблонная карточка MITRE без тестов
+web-exploit	develop-capabilities	t1587.001_malware	CyberStrikeus/CyberStrike	4	Шаблонная карточка
+web-exploit	establish-accounts	t1585.001_social-media-accounts	CyberStrikeus/CyberStrike	4	Шаблонная карточка
+web-exploit	ics-brute-force-io	t0806_brute-force-io	CyberStrikeus/CyberStrike	4	Сгенерированная карточка MITRE ICS: описание+митигации, atomic-тестов нет, 'How 
+web-exploit	ics-program-upload	t0845_program-upload	CyberStrikeus/CyberStrike	4	Сгенерированная карточка MITRE ICS; без команд и atomic-тестов
+web-exploit	input-injection	t1674_input-injection	CyberStrikeus/CyberStrike	4	Шаблонная карточка
+web-exploit	mfa-interception	t1111_multi-factor-authentication-interception	CyberStrikeus/CyberStrike	4	Шаблонная карточка MITRE без тестов
+web-exploit	modify-cloud-resource-hierarchy	t1666_modify-cloud-resource-hierarchy	CyberStrikeus/CyberStrike	4	Шаблонная карточка
+web-exploit	obtain-capabilities	t1588.001_malware	CyberStrikeus/CyberStrike	4	Шаблонная карточка
+web-exploit	password-brute-force	t1110_brute-force	CyberStrikeus/CyberStrike	6	Карточка MITRE; atomic-тестов нет, только описание и митигации
+web-exploit	path-interception	t1574.008_path-interception-by-search-order-hijacking	CyberStrikeus/CyberStrike	7	Карточка + 1 atomic-тест (search order)
+web-exploit	resource-forking	t1564.009_resource-forking	CyberStrikeus/CyberStrike	4	Шаблонная карточка MITRE (ADS/HFS) без тестов
+web-exploit	resource-hijacking	t1496_resource-hijacking	CyberStrikeus/CyberStrike	7	Карточка + 2 atomic-теста (CPU load); поверхностно
+web-exploit	saml-token-theft	t1606.002_saml-tokens	CyberStrikeus/CyberStrike	4	Шаблонная карточка MITRE без тестов
+web-exploit	stage-capabilities	t1608.001_upload-malware	CyberStrikeus/CyberStrike	4	Шаблонная карточка
+wireless	ics-internet-accessible-device	t0883_internet-accessible-device	CyberStrikeus/CyberStrike	6	Мискатегория. MITRE ICS T0883 карточка, generic boilerplate, без тест-процедур
+wireless	ics-wireless-compromise	t0860_wireless-compromise	CyberStrikeus/CyberStrike	7	MITRE ICS T0860 карточка: кейс Lodz tram, mitigations (M0802/M0813/M0806/M0808),

@@ -1,0 +1,52 @@
+# Synonym groups for query expansion (ranker v2). One group per line, terms
+# separated by TAB. Rules enforced by verify_index.py: a term may appear in
+# only one group, <=6 terms per group, <=100 groups. Multi-word terms and
+# ru/zh variants are allowed; group idf = max idf of members.
+uaf	use-after-free	use after free
+lpe	privesc	privilege-escalation	privilege escalation	提权	privilege elevation
+rce	remote-code-execution	remote code execution
+xss	cross-site-scripting	cross site scripting
+sqli	sql-injection	sql injection
+ssrf	server-side-request-forgery	server side request forgery
+csrf	cross-site-request-forgery	cross site request forgery
+ssti	server-side-template-injection	template injection
+xxe	xml-external-entity	xml external entity
+deser	deserialization	deserialisation	反序列化	deserialize
+bof	buffer-overflow	buffer overflow	缓冲区溢出	buffer overrun
+heap-overflow	heap overflow
+stack-overflow	stack overflow	栈溢出	stack smashing
+integer-overflow	integer overflow	整数溢出	integer wraparound
+fuzz	fuzzing	fuzzer	oss-fuzz	libfuzzer
+crash	崩溃	crashing	crash-repro	segfault
+reproduce	repro	reproduction	复现	воспроизведение	replicate
+poc	proof-of-concept	proof of concept
+exploit	exploitation	漏洞利用	exploiting
+vuln	vulnerability	vulnerabilities	漏洞	уязвимость	vulns
+n-day	nday	1day
+kerberoast	kerberoasting	kerberoastable
+password-spraying	password spray	spraying
+phish	phishing	фишинг
+exfil	exfiltration	data-exfiltration
+lateral-movement	lateral movement	横向移动	pivoting
+privilege	permissions
+reverse-engineering	reversing	reverse engineering	逆向	реверс	decompile
+subdomain	subdomains	sub-domain	子域	субдомен	subdomain takeover
+osint	open-source-intelligence
+jwt	json-web-token	json web token
+waf	web-application-firewall	web application firewall
+idor	insecure-direct-object-reference	bola
+lfi	local-file-inclusion	local file inclusion
+rfi	remote-file-inclusion	remote file inclusion
+open-redirect	open redirect	unvalidated redirect
+container	docker	容器	containers
+kubernetes	k8s
+active-directory	ad	域	domain
+sanitizer	sanitizers	asan
+seed-corpus	seed corpus	corpus	语料	seeds
+minimize	minimization	minimise	最小化	minimizing
+harness	fuzz-harness	fuzz harness
+shellcode	shell-code	shell code
+shell	reverse-shell	reverse shell
+c2	command-and-control	command and control
+backdoor	implant	beacon
+obfuscation	obfuscate	obfuscated	混淆	obfuscating

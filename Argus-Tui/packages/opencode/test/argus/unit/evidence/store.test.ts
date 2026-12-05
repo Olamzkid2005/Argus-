@@ -64,6 +64,8 @@ describe("ArtifactStore", () => {
         artifacts,
         created_at: manifest.created_at,
         engagement_id: "eng-1",
+        hash_algorithm: "sha256",
+        operator: manifest.operator,
         package_hash: "",
         package_id: "find-2",
       }
@@ -72,6 +74,56 @@ describe("ArtifactStore", () => {
       const expectedHash = createHash("sha256").update(expectedStr).digest("hex")
 
       expect(manifest.package_hash).toBe(expectedHash)
+    }))
+  })
+
+  describe("chain of custody", () => {
+    it("records the operator, source tool, phase, target and parent finding", withTempDir(async (baseDir) => {
+      const store = new ArtifactStore(baseDir)
+      const manifest = await store.createPackage("eng-coc", "find-a", [], {
+        source_tool: "sqlmap",
+        phase: "verify",
+        target_url: "https://example.com/api/users?id=1",
+        parent_finding_id: "find-a",
+      })
+
+      expect(manifest.operator).toBeTruthy()
+      expect(manifest.source_tool).toBe("sqlmap")
+      expect(manifest.phase).toBe("verify")
+      expect(manifest.target_url).toBe("https://example.com/api/users?id=1")
+      expect(manifest.parent_finding_id).toBe("find-a")
+      expect(manifest.previous_package_hash).toBeUndefined()
+
+      const written = JSON.parse(readFileSync(join(baseDir, "eng-coc", "artifacts", "find-a", "manifest.json"), "utf-8"))
+      expect(written.source_tool).toBe("sqlmap")
+      expect(written.operator).toBe(manifest.operator)
+    }))
+
+    it("honours an explicit operator label", withTempDir(async (baseDir) => {
+      const store = new ArtifactStore(baseDir)
+      const manifest = await store.createPackage("eng-coc", "find-b", [], { operator: "ci-nightly" })
+      expect(manifest.operator).toBe("ci-nightly")
+    }))
+
+    it("links each package to the previous package hash in the engagement", withTempDir(async (baseDir) => {
+      const store = new ArtifactStore(baseDir)
+      const first = await store.createPackage("eng-chain", "find-1", [])
+      const second = await store.createPackage("eng-chain", "find-2", [])
+      const third = await store.createPackage("eng-chain", "find-3", [])
+
+      expect(first.previous_package_hash).toBeUndefined()
+      expect(second.previous_package_hash).toBe(first.package_hash)
+      expect(third.previous_package_hash).toBe(second.package_hash)
+    }))
+
+    it("rewriting a package links it to the package before it, not to itself", withTempDir(async (baseDir) => {
+      const store = new ArtifactStore(baseDir)
+      const first = await store.createPackage("eng-chain", "find-1", [])
+      const second = await store.createPackage("eng-chain", "find-2", [])
+      const rewritten = await store.createPackage("eng-chain", "find-1", [])
+
+      expect(rewritten.package_hash).not.toBe(first.package_hash)
+      expect(rewritten.previous_package_hash).toBe(second.package_hash)
     }))
   })
 

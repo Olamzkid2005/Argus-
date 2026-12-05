@@ -1,0 +1,114 @@
+repo	default_branch	source_url	local_file	detected_license	status
+02loveslollipop/OpenCROW	main	https://raw.githubusercontent.com/02loveslollipop/OpenCROW/main/LICENSE	upstream-licenses/02loveslollipop__OpenCROW.txt	Apache-2.0	found
+0rangec3t/Black-cat	master				no-license-file
+0xGhostCAT/claude-ai-cyber-security-skills	main	https://raw.githubusercontent.com/0xGhostCAT/claude-ai-cyber-security-skills/main/LICENSE	upstream-licenses/0xGhostCAT__claude-ai-cyber-security-skills.txt	MIT	found
+1ikeadragon/awesome-offsec-claude	main				no-license-file
+AeonDave/malskill	main				no-license-file
+Ap6pack/outrider-recon	main	https://raw.githubusercontent.com/Ap6pack/outrider-recon/main/LICENSE	upstream-licenses/Ap6pack__outrider-recon.txt	MIT	found
+Arenbai/SecSkills	v1.3.0	https://raw.githubusercontent.com/Arenbai/SecSkills/v1.3.0/LICENSE	upstream-licenses/Arenbai__SecSkills.txt	MIT	found
+ArianHobson333/claude-bug-bounty-stack	main	https://raw.githubusercontent.com/ArianHobson333/claude-bug-bounty-stack/main/LICENSE	upstream-licenses/ArianHobson333__claude-bug-bounty-stack.txt	MIT	found
+BrownFineSecurity/iothackbot	master	https://raw.githubusercontent.com/BrownFineSecurity/iothackbot/master/LICENSE	upstream-licenses/BrownFineSecurity__iothackbot.txt	MIT	found
+Cyb3rDudu/pi-pen-kit	main				no-license-file
+CyberStrikeus/CyberStrike	main	https://raw.githubusercontent.com/CyberStrikeus/CyberStrike/main/LICENSE	upstream-licenses/CyberStrikeus__CyberStrike.txt	AGPL-3.0	found
+DM20911/HackingWebbyDM20911	main				no-license-file
+DouglasRao/Claude-Pentest-Skills	main	https://raw.githubusercontent.com/DouglasRao/Claude-Pentest-Skills/main/LICENSE	upstream-licenses/DouglasRao__Claude-Pentest-Skills.txt	MIT	found
+DragonJAR/Android-Pentesting-Skill	main	https://raw.githubusercontent.com/DragonJAR/Android-Pentesting-Skill/main/LICENSE	upstream-licenses/DragonJAR__Android-Pentesting-Skill.txt	Apache-2.0	found
+Evaluris-Solutions/claude-active-directory	main	https://raw.githubusercontent.com/Evaluris-Solutions/claude-active-directory/main/LICENSE	upstream-licenses/Evaluris-Solutions__claude-active-directory.txt	MIT	found
+Eyadkelleh/awesome-skills-security	main				no-license-file
+Gabson0x/bountyforge	main				no-license-file
+H-mmer/pentest-agents	main				no-license-file
+HankLEE-1/security-skills-consolidated	main				no-license-file
+Herrius/wifi-audit-skill	main				no-license-file
+LunaticQuasimodo/ctf-master-skills					repository-error: Command '['git', 'ls-remote', '--symref', 'https://github.com/LunaticQuasimodo/ctf-master-skills.git', 'HEAD']' returned non-zero exit status 128.
+Masriyan/Claude-Code-CyberSecurity-Skill	main	https://raw.githubusercontent.com/Masriyan/Claude-Code-CyberSecurity-Skill/main/LICENSE	upstream-licenses/Masriyan__Claude-Code-CyberSecurity-Skill.txt	MIT	found
+MingyiSecLab/pentest-skills	main				no-license-file
+Orizon-eu/claude-code-pentest	main	https://raw.githubusercontent.com/Orizon-eu/claude-code-pentest/main/LICENSE	upstream-licenses/Orizon-eu__claude-code-pentest.txt	MIT	found
+Photon-Security/agentic-offensive-security					repository-error: Command '['git', 'ls-remote', '--symref', 'https://github.com/Photon-Security/agentic-offensive-security.git', 'HEAD']' returned non-zero exit status 128.
+Prohao42/aimy-skill	main	https://raw.githubusercontent.com/Prohao42/aimy-skill/main/LICENSE	upstream-licenses/Prohao42__aimy-skill.txt	MIT	found
+Pwnote/skills	main	https://raw.githubusercontent.com/Pwnote/skills/main/LICENSE	upstream-licenses/Pwnote__skills.txt	MIT	found
+Qiu-Sec/pentest-web-plugin	master				no-license-file
+RajChowdhury240/AD-Red-Teaming-Claude-Skill	main				no-license-file
+SOsintOps/claudii-exploratores	main	https://raw.githubusercontent.com/SOsintOps/claudii-exploratores/main/LICENSE	upstream-licenses/SOsintOps__claudii-exploratores.txt	AGPL-3.0	found
+SnailSploit/Claude-Red	main	https://raw.githubusercontent.com/SnailSploit/Claude-Red/main/LICENSE	upstream-licenses/SnailSploit__Claude-Red.txt	MIT	found
+Tardfyou/dvwa-skills	main				no-license-file
+Tencent/AI-Infra-Guard	main	https://raw.githubusercontent.com/Tencent/AI-Infra-Guard/main/LICENSE	upstream-licenses/Tencent__AI-Infra-Guard.txt	Apache-2.0	found
+Unclecheng-li/VulnClaw	main	https://raw.githubusercontent.com/Unclecheng-li/VulnClaw/main/LICENSE	upstream-licenses/Unclecheng-li__VulnClaw.txt	MIT	found
+VenTheZone/skill-Strix	main	https://raw.githubusercontent.com/VenTheZone/skill-Strix/main/LICENSE	upstream-licenses/VenTheZone__skill-Strix.txt	Apache-2.0	found
+Wh4l3X/claude-code-pentest-arsenal	main				no-license-file
+Yenn503/Net-Runners	main				no-license-file
+Yxmura/bountybot	main				no-license-file
+ZhuSheng-0807/reverse-engineering-skill	main	https://raw.githubusercontent.com/ZhuSheng-0807/reverse-engineering-skill/main/LICENSE	upstream-licenses/ZhuSheng-0807__reverse-engineering-skill.txt	MIT	found
+abelrguezr/hacktricks-skills	main				no-license-file
+akashrpatil/awesome-offensive-security-skills	main	https://raw.githubusercontent.com/akashrpatil/awesome-offensive-security-skills/main/LICENSE	upstream-licenses/akashrpatil__awesome-offensive-security-skills.txt	Apache-2.0	found
+aloc999/ExploitNinja	master	https://raw.githubusercontent.com/aloc999/ExploitNinja/master/LICENSE	upstream-licenses/aloc999__ExploitNinja.txt	MIT	found
+asdfgh1445/ctf-super-hub	main	https://raw.githubusercontent.com/asdfgh1445/ctf-super-hub/main/LICENSE	upstream-licenses/asdfgh1445__ctf-super-hub.txt	Apache-2.0	found
+bhuvangupta/vapt-claude	main	https://raw.githubusercontent.com/bhuvangupta/vapt-claude/main/LICENSE	upstream-licenses/bhuvangupta__vapt-claude.txt	MIT	found
+bob-reis/claude-pentest-skills	main				no-license-file
+bpnrockstar/UnifiedBugHunter					repository-error: Command '['git', 'ls-remote', '--symref', 'https://github.com/bpnrockstar/UnifiedBugHunter.git', 'HEAD']' returned non-zero exit status 128.
+brovar/10x-pentest	main	https://raw.githubusercontent.com/brovar/10x-pentest/main/LICENSE	upstream-licenses/brovar__10x-pentest.txt	Apache-2.0	found
+canyoleri/skycenter-claude					repository-error: Command '['git', 'ls-remote', '--symref', 'https://github.com/canyoleri/skycenter-claude.git', 'HEAD']' returned non-zero exit status 128.
+chillguyk5/elite-hacker	main				no-license-file
+crazyMarky/pentest-skills	main	https://raw.githubusercontent.com/crazyMarky/pentest-skills/main/LICENSE	upstream-licenses/crazyMarky__pentest-skills.txt	Apache-2.0	found
+d0gesec/pownie	main	https://raw.githubusercontent.com/d0gesec/pownie/main/LICENSE	upstream-licenses/d0gesec__pownie.txt	MIT	found
+dailyyarn/CTF-agent	main	https://raw.githubusercontent.com/dailyyarn/CTF-agent/main/LICENSE	upstream-licenses/dailyyarn__CTF-agent.txt	MIT	found
+dcbz/exploit_skillz	main	https://raw.githubusercontent.com/dcbz/exploit_skillz/main/LICENSE	upstream-licenses/dcbz__exploit_skillz.txt	MIT	found
+disciple-zarrin/Claude-Red					repository-error: Command '['git', 'ls-remote', '--symref', 'https://github.com/disciple-zarrin/Claude-Red.git', 'HEAD']' returned non-zero exit status 128.
+do-whilefor/Jase-SecKit	main	https://raw.githubusercontent.com/do-whilefor/Jase-SecKit/main/LICENSE	upstream-licenses/do-whilefor__Jase-SecKit.txt	MIT	found
+elementalsouls/Claude-BugHunter	main	https://raw.githubusercontent.com/elementalsouls/Claude-BugHunter/main/LICENSE	upstream-licenses/elementalsouls__Claude-BugHunter.txt	MIT	found
+elementalsouls/Claude-OSINT	main	https://raw.githubusercontent.com/elementalsouls/Claude-OSINT/main/LICENSE	upstream-licenses/elementalsouls__Claude-OSINT.txt	MIT	found
+eppser/elite-0day-researcher	main				no-license-file
+fatboyer/linux-vuln-discovery	main	https://raw.githubusercontent.com/fatboyer/linux-vuln-discovery/main/LICENSE	upstream-licenses/fatboyer__linux-vuln-discovery.txt	MIT	found
+fogazi42/security-skill	master	https://raw.githubusercontent.com/fogazi42/security-skill/master/LICENSE	upstream-licenses/fogazi42__security-skill.txt	MIT	found
+gadievron/raptor	main	https://raw.githubusercontent.com/gadievron/raptor/main/LICENSE	upstream-licenses/gadievron__raptor.txt	MIT	found
+hatrickkkk/ctf-claude	main				no-license-file
+hypnguyen1209/offensive-claude	main	https://raw.githubusercontent.com/hypnguyen1209/offensive-claude/main/LICENSE	upstream-licenses/hypnguyen1209__offensive-claude.txt	MIT	found
+incogbyte/android-reverse-engineering-claude-skill	main	https://raw.githubusercontent.com/incogbyte/android-reverse-engineering-claude-skill/main/LICENSE	upstream-licenses/incogbyte__android-reverse-engineering-claude-skill.txt	Unlicense	found
+incogbyte/iOS-reverse-engineering-claude-skill	main	https://raw.githubusercontent.com/incogbyte/iOS-reverse-engineering-claude-skill/main/LICENSE	upstream-licenses/incogbyte__iOS-reverse-engineering-claude-skill.txt	Unlicense	found
+jackbreak66/js-audit-skills	main				no-license-file
+jaskaranhundal/usap-skills	main	https://raw.githubusercontent.com/jaskaranhundal/usap-skills/main/LICENSE	upstream-licenses/jaskaranhundal__usap-skills.txt	Apache-2.0	found
+jinyimeng01/mastermind-bug-bounty	main				no-license-file
+jinyimeng01/net-code-audit-skill-master	main	https://raw.githubusercontent.com/jinyimeng01/net-code-audit-skill-master/main/LICENSE	upstream-licenses/jinyimeng01__net-code-audit-skill-master.txt	MulanPSL-2.0	found
+kartikus/kartoos					repository-error: Command '['git', 'ls-remote', '--symref', 'https://github.com/kartikus/kartoos.git', 'HEAD']' returned non-zero exit status 128.
+ljagiello/ctf-skills	main	https://raw.githubusercontent.com/ljagiello/ctf-skills/main/LICENSE	upstream-licenses/ljagiello__ctf-skills.txt	MIT	found
+m0s30/skill-play	main				no-license-file
+mahmutka/cybersecurity-claude-skills	master	https://raw.githubusercontent.com/mahmutka/cybersecurity-claude-skills/master/LICENSE	upstream-licenses/mahmutka__cybersecurity-claude-skills.txt	MIT	found
+mahuttha/offensive-recon	main	https://raw.githubusercontent.com/mahuttha/offensive-recon/main/LICENSE	upstream-licenses/mahuttha__offensive-recon.txt	MIT	found
+morodomi/redteam-skills	main	https://raw.githubusercontent.com/morodomi/redteam-skills/main/LICENSE	upstream-licenses/morodomi__redteam-skills.txt	MIT	found
+mukul975/Anthropic-Cybersecurity-Skills	main	https://raw.githubusercontent.com/mukul975/Anthropic-Cybersecurity-Skills/main/LICENSE	upstream-licenses/mukul975__Anthropic-Cybersecurity-Skills.txt	Apache-2.0	found
+mukul975/Threatswarm	main	https://raw.githubusercontent.com/mukul975/Threatswarm/main/LICENSE	upstream-licenses/mukul975__Threatswarm.txt	MIT	found
+mystro0040/bug_bounty_workspace					repository-error: Command '['git', 'ls-remote', '--symref', 'https://github.com/mystro0040/bug_bounty_workspace.git', 'HEAD']' returned non-zero exit status 128.
+mystro0040/pentest_workspace					repository-error: Command '['git', 'ls-remote', '--symref', 'https://github.com/mystro0040/pentest_workspace.git', 'HEAD']' returned non-zero exit status 128.
+myugan/k8s-security-skills	main				no-license-file
+nat20infosec/osint-recon	master	https://raw.githubusercontent.com/nat20infosec/osint-recon/master/LICENSE	upstream-licenses/nat20infosec__osint-recon.txt	MIT	found
+not-narleeek/ctf-skills	main	https://raw.githubusercontent.com/not-narleeek/ctf-skills/main/LICENSE	upstream-licenses/not-narleeek__ctf-skills.txt	MIT	found
+p3g4sus008/Pentesting-Skill-For-Ai-Agent	main				no-license-file
+paokuwansui/red-team-skills	main	https://raw.githubusercontent.com/paokuwansui/red-team-skills/main/LICENSE	upstream-licenses/paokuwansui__red-team-skills.txt	MIT	found
+punitdarji/AI-AWS-Cloud-Pentest	main				no-license-file
+razor-ai/openhunt	main	https://raw.githubusercontent.com/razor-ai/openhunt/main/LICENSE	upstream-licenses/razor-ai__openhunt.txt	AGPL-3.0	found
+rib3ye/infosec	main	https://raw.githubusercontent.com/rib3ye/infosec/main/LICENSE	upstream-licenses/rib3ye__infosec.txt	MIT	found
+roodlicht/accans-sec-skills	main	https://raw.githubusercontent.com/roodlicht/accans-sec-skills/main/LICENSE	upstream-licenses/roodlicht__accans-sec-skills.txt	Apache-2.0	found
+securityfortech/hacking-skills	main				no-license-file
+shuvonsec/claude-bug-bounty	main	https://raw.githubusercontent.com/shuvonsec/claude-bug-bounty/main/LICENSE	upstream-licenses/shuvonsec__claude-bug-bounty.txt	MIT	found
+shuvonsec/web3-bug-bounty-hunting-ai-skills	main	https://raw.githubusercontent.com/shuvonsec/web3-bug-bounty-hunting-ai-skills/main/LICENSE	upstream-licenses/shuvonsec__web3-bug-bounty-hunting-ai-skills.txt	MIT	found
+smixs/osint-skill	main	https://raw.githubusercontent.com/smixs/osint-skill/main/LICENSE	upstream-licenses/smixs__osint-skill.txt	MIT	found
+spiderxploit/spiderclaw					repository-error: Command '['git', 'ls-remote', '--symref', 'https://github.com/spiderxploit/spiderclaw.git', 'HEAD']' returned non-zero exit status 128.
+sunminemei/kerberos-pentest	main				no-license-file
+theteatoast/offsec-skills	main	https://raw.githubusercontent.com/theteatoast/offsec-skills/main/LICENSE	upstream-licenses/theteatoast__offsec-skills.txt	MIT	found
+tr4m0ryp/shor	main	https://raw.githubusercontent.com/tr4m0ryp/shor/main/LICENSE	upstream-licenses/tr4m0ryp__shor.txt	PolyForm-Noncommercial-1.0	found
+transilienceai/communitytools	main	https://raw.githubusercontent.com/transilienceai/communitytools/main/LICENSE	upstream-licenses/transilienceai__communitytools.txt	MIT	found
+trilwu/secskills	main	https://raw.githubusercontent.com/trilwu/secskills/main/LICENSE	upstream-licenses/trilwu__secskills.txt	MIT	found
+txluck/secweb	main	https://raw.githubusercontent.com/txluck/secweb/main/LICENSE	upstream-licenses/txluck__secweb.txt	MIT	found
+ubercylon8/f0_pentest	main	https://raw.githubusercontent.com/ubercylon8/f0_pentest/main/LICENSE	upstream-licenses/ubercylon8__f0_pentest.txt	Apache-2.0	found
+uphiago/recon-skills	main	https://raw.githubusercontent.com/uphiago/recon-skills/main/LICENSE	upstream-licenses/uphiago__recon-skills.txt	MIT	found
+useosint/osint-skills	main	https://raw.githubusercontent.com/useosint/osint-skills/main/LICENSE	upstream-licenses/useosint__osint-skills.txt	MIT	found
+vasanth15-hts/offensive-security-skills	main				no-license-file
+vulncheck-oss/agent-tools	main	https://raw.githubusercontent.com/vulncheck-oss/agent-tools/main/LICENSE	upstream-licenses/vulncheck-oss__agent-tools.txt	Apache-2.0	found
+wgpsec/AboutSecurity	master				no-license-file
+x-cookie/cbughunter-k2	main				no-license-file
+x-glacier/kali-pentest	main	https://raw.githubusercontent.com/x-glacier/kali-pentest/main/LICENSE	upstream-licenses/x-glacier__kali-pentest.txt	Apache-2.0	found
+xAmirHamza77/PenKit51	main	https://raw.githubusercontent.com/xAmirHamza77/PenKit51/main/LICENSE	upstream-licenses/xAmirHamza77__PenKit51.txt	Apache-2.0	found
+xiarongwen/cybersec-skill-router	main	https://raw.githubusercontent.com/xiarongwen/cybersec-skill-router/main/LICENSE	upstream-licenses/xiarongwen__cybersec-skill-router.txt	MIT	found
+xiuxiu-codex/run-security-pentest	main	https://raw.githubusercontent.com/xiuxiu-codex/run-security-pentest/main/LICENSE	upstream-licenses/xiuxiu-codex__run-security-pentest.txt	Apache-2.0	found
+yaklang/hack-skills	main	https://raw.githubusercontent.com/yaklang/hack-skills/main/LICENSE	upstream-licenses/yaklang__hack-skills.txt	MIT	found
+yoanbernabeu/supabase-pentest-skills	main	https://raw.githubusercontent.com/yoanbernabeu/supabase-pentest-skills/main/LICENSE	upstream-licenses/yoanbernabeu__supabase-pentest-skills.txt	MIT	found
+zhaoxuya520/reverse-skill	main	https://raw.githubusercontent.com/zhaoxuya520/reverse-skill/main/LICENSE	upstream-licenses/zhaoxuya520__reverse-skill.txt	MIT	found

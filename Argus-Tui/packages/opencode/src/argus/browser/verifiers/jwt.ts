@@ -2,6 +2,7 @@ import type { BrowserEngine } from "../engine"
 import type { VerificationScenario, VerifierResult, EvidencePackage } from "../types"
 import { Confidence } from "../../shared/types"
 import type { EvidenceCollector } from "../../evidence/collector"
+import { packageProvenance, resolveTargetUrl } from "../../evidence/custody"
 import { randomUUID, createHash } from "crypto"
 import { tmpdir } from "os"
 import { join } from "path"
@@ -184,6 +185,15 @@ export class JWTVerifier implements VerificationScenario {
   async collectEvidence(): Promise<EvidencePackage> {
     const collectedArtifacts: import("../../evidence/types").ArtifactEntry[] = []
     let computedHash = ""
+    let manifest: import("../../evidence/types").EvidenceManifest | null = null
+    // Who collected this package, in which phase, against which endpoint, for
+    // which finding — the chain-of-custody record travels with the evidence.
+    const custody = {
+      source_tool: this.name,
+      phase: "verify",
+      target_url: resolveTargetUrl(this.targetUrl, this.protectedEndpoint),
+      parent_finding_id: this.findingId,
+    }
     if (this.collector && this.engagementId && this.findingId) {
       for (const shot of this.capturedScreenshots) {
         const entry = await this.collector.captureScreenshot(this.engagementId, this.findingId, shot.data).catch(() => null)
@@ -201,7 +211,7 @@ export class JWTVerifier implements VerificationScenario {
         const harArtifacts = await this.collector.ingestHarFiles(this.engagementId, this.findingId, this.harDir).catch(() => [])
         collectedArtifacts.push(...harArtifacts)
       }
-      const manifest = await this.collector.createPackage(this.engagementId, this.findingId, collectedArtifacts).catch(() => null)
+      manifest = await this.collector.createPackage(this.engagementId, this.findingId, collectedArtifacts, custody).catch(() => null)
       if (manifest) computedHash = manifest.package_hash
     }
 
@@ -222,6 +232,7 @@ export class JWTVerifier implements VerificationScenario {
           ],
       packageHash: computedHash,
       createdAt: new Date().toISOString(),
+      ...packageProvenance(manifest, custody),
     }
   }
 }

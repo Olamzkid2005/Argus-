@@ -3,7 +3,7 @@
 # Sandbox Isolation Plan — Subprocess → Docker/Container
 
 > **Objective:** Harden `chain_exploit_generator.py` and other subprocess-based tool execution against escape and resource exhaustion.
-> **Status:** 📋 Plan defined — implementation requires architectural investment
+> **Status:** ✅ Implemented (2026-12-05 re-check) — the `SandboxClient` this plan specifies lives in `argus-workers/tool_core/sandbox/client.py`, with `runner.py`, `Dockerfile` and a locked-down subprocess fallback. `chain_exploit_generator.verify_chain_in_sandbox()` calls it for curl, Python and generic steps. The `sandbox/` path named below was superseded by `tool_core/sandbox/`; the seccomp phase is still not implemented.
 > **Item reference:** Audit Item 4
 > **Last updated:** 2026-07-17
 
@@ -154,7 +154,7 @@ if __name__ == "__main__":
 
 **New files:**
 - `argus-workers/sandbox/Dockerfile` — Sandbox container image
-- `argus-workers/sandbox/sandbox_runner.py` — Entrypoint script
+- `argus-workers/tool_core/sandbox/runner.py` — Entrypoint script
 - `argus-workers/sandbox/Makefile` — Build/push helpers
 - `argus-workers/tests/test_sandbox.py` — Sandbox integration tests
 
