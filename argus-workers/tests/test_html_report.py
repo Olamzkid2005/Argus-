@@ -263,3 +263,52 @@ class TestThreatFootprintSection:
         assert "<script>alert(1)</script>" not in html
         assert "&lt;script&gt;" in html
         assert "&lt;b&gt;not proof&lt;/b&gt;" in html
+
+    def test_renders_applicability_scores_and_retrieval(self):
+        from detection.cve import merge_intel
+        from detection.footprint import build_footprint
+
+        enriched = merge_intel(
+            {
+                "type": "KNOWN_VULNERABILITY",
+                "source_tool": "vulnerability_knowledge_engine",
+                "endpoint": "https://app.example/",
+                "evidence": {
+                    "cve_id": "CVE-2021-44228",
+                    "applicability": "confirmed_version_match",
+                },
+            },
+            "CVE-2021-44228",
+            {
+                "applicability": "confirmed_version_match",
+                "cvss": {
+                    "version": "3.1",
+                    "score": 10.0,
+                    "severity": "CRITICAL",
+                    "vector": "AV:N",
+                },
+                "epss": {
+                    "score": 0.97,
+                    "percentile": 0.99,
+                    "date": "2026-12-01",
+                },
+                "cisa_kev": {
+                    "listed": True,
+                    "date_added": "2021-12-10",
+                    "due_date": "2021-12-24",
+                },
+                "sources": ["nvd", "epss", "cisa_kev"],
+            },
+            retrieved_at="2026-12-05T00:00:00+00:00",
+        )
+        html = render_html_report(
+            threat_footprint=build_footprint("https://app.example/", [enriched])
+        )
+
+        assert "confirmed_version_match" in html
+        assert "<td>10.0</td>" in html
+        assert "<td>0.97</td>" in html
+        assert "<td>yes</td>" in html
+        assert "<td>nvd</td>" in html
+        assert "<td>2026-12-05T00:00:00+00:00</td>" in html
+        assert "<td>no</td>" in html

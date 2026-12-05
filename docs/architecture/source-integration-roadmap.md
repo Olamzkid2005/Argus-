@@ -112,12 +112,20 @@ endpoint or hostname. `detection/cve.py` enriches CVE findings through the exist
 `CveEpssCache` only when `ARGUS_THREAT_INTEL_CVE_ENRICHMENT` is truthy (off by default). It sends only
 CVE ids and vendor/product/version strings, writes only `findings.evidence.threat_intel`, preserves
 every other evidence field and the previous retrieval history, and never changes severity, status or
-verification. `cve_verification_allowed` refuses to verify a CVE without reproduced evidence
-associated with that specific CVE.
+verification. A product-derived CVE is attached only to the finding whose own fingerprint produced the
+matching product; an explicit CVE identifier keeps its previous association. `cve_verification_allowed`
+refuses to verify a CVE without reproduced evidence explicitly associated with that CVE — captured
+`request`/`response` artifacts plus a scanner-supplied identifier do not count. The JSON report keeps
+`threat.observations` and `threat.inferences` separate, and the HTML/PDF CVE tables render
+applicability, CVSS, EPSS, KEV, source and retrieval timestamp.
 
 `detection/footprint.py` builds the footprint report from stored findings only, names what it does not
 claim, and renders Markdown for `reporting/exporter.py`. `finding_repository.py::merge_threat_intel`
-merges the intel block into `evidence` without touching any other column.
+merges the intel block into `evidence` without touching any other column. Both stores preserve the
+stored block and its retrieval history across whole-evidence batch upserts: the Postgres batch reads
+the row `FOR UPDATE` inside the transaction and the SQLite batch opens `BEGIN IMMEDIATE`, both merge
+through `detection.cve.merge_blocks`, and the SQL write guard re-attaches `threat_intel` when a
+re-emitted row does not carry one. A refresh that finds the same values adds no history entry.
 
 **Deviation from hard constraint 3.** Phase 2 proceeded before Phase 9 at the user's direction. The
 two taxonomies are now kept separate rather than merged: Phase 2's vocabulary is a

@@ -144,6 +144,40 @@ class TestFootprintDerivation:
         assert cve["cisa_kev_listed"] is True
         assert cve["exploitation_evidence"] is False
 
+    def test_latest_intelligence_wins_over_legacy_flat_fields(self):
+        findings = _findings()
+        findings[5]["evidence"]["threat_intel"] = {
+            "latest": {
+                "cve_id": "CVE-2021-44228",
+                "applicability": "confirmed_version_match",
+                "cvss": {
+                    "version": "4.0",
+                    "score": 9.8,
+                    "severity": "CRITICAL",
+                    "vector": "AV:N/AC:L",
+                },
+                "epss": {
+                    "score": 0.5,
+                    "percentile": 0.6,
+                    "date": "2026-12-04",
+                },
+                "cisa_kev": {"listed": False},
+                "source": "nvd",
+                "retrieved_at": "2026-12-05T00:00:00+00:00",
+            }
+        }
+
+        cve = build_footprint("https://app.example/", findings)["vulnerabilities"][
+            "known_cves"
+        ][0]
+        assert cve["epss_score"] == 0.5
+        assert cve["epss_percentile"] == 0.6
+        assert cve["cvss_version"] == "4.0"
+        assert cve["cisa_kev_listed"] is False
+        assert cve["intelligence_source"] == "nvd"
+        assert cve["intelligence_retrieved_at"] == "2026-12-05T00:00:00+00:00"
+        assert cve["exploitation_evidence"] is False
+
     def test_reproduced_finding_becomes_an_observed_mapping(self):
         footprint = build_footprint("https://app.example/", _findings())
         assert footprint["vulnerabilities"]["reproduced_findings"] == 1

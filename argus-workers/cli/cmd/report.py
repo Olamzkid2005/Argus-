@@ -95,6 +95,54 @@ def _threat_footprint(
         return None
 
 
+def _mapping_entry(mapping: dict) -> dict:
+    """One ATT&CK mapping in the JSON threat section.
+
+    Observed and inferred entries keep their kind, so a reader cannot mistake
+    an inferred mapping for proof. ``evidence_refs`` names stored evidence
+    fields only; no payload or endpoint is added here.
+    """
+    tactics = [str(t) for t in (mapping.get("tactics") or []) if str(t)]
+    return {
+        "technique_id": mapping.get("technique_id", ""),
+        "tactic": tactics[0] if tactics else "",
+        "tactics": tactics,
+        "mapping_kind": mapping.get("mapping_kind", ""),
+        "rule_id": mapping.get("rule_id", ""),
+        "rule_version": mapping.get("rule_version", ""),
+        "vocabulary_version": mapping.get("vocabulary_version", ""),
+        "evidence_refs": list(mapping.get("evidence_refs") or []),
+    }
+
+
+def _threat_section(footprint: dict | None) -> dict | None:
+    """The JSON ``threat`` block, built from the derived footprint only.
+
+    ``observations`` holds only observed mappings and ``inferences`` only
+    inferred ones, so the distinction survives serialisation. The block
+    repeats what the footprint does not claim, so an inferred technique is
+    never read as proof.
+    """
+    if not isinstance(footprint, dict) or not footprint:
+        return None
+    attack = footprint.get("attack") or {}
+    return {
+        "vocabulary_version": attack.get("vocabulary_version", ""),
+        "attack_version": attack.get("attack_version", ""),
+        "observations": [
+            _mapping_entry(mapping)
+            for mapping in attack.get("observed") or []
+        ],
+        "inferences": [
+            _mapping_entry(mapping)
+            for mapping in attack.get("inferred") or []
+        ],
+        "unsupported_conclusions": list(
+            footprint.get("unsupported_conclusions") or []
+        ),
+    }
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     """Generate a report from existing findings.
 
@@ -227,6 +275,11 @@ def cmd_report(args: argparse.Namespace) -> int:
             "summary": summary,
             "findings": findings,
         }
+        threat = _threat_section(
+            _threat_footprint(args.engagement_id, summary, findings)
+        )
+        if threat is not None:
+            report["threat"] = threat
 
         if fmt == "markdown":
             from reporting.exporter import save_report

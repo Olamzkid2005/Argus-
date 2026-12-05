@@ -648,15 +648,19 @@ def _footprint_section(footprint: dict | None) -> str:
         "<tr>"
         f"<td>{_escape(cve.get('cve_id'))}</td>"
         f"<td>{_escape(cve.get('applicability') or 'unknown')}</td>"
+        f"<td>{_escape(cve.get('cvss_score'))}</td>"
         f"<td>{_escape(cve.get('epss_score'))}</td>"
         f"<td>{'yes' if cve.get('cisa_kev_listed') else 'no'}</td>"
+        f"<td>{_escape(cve.get('intelligence_source') or 'unknown')}</td>"
+        f"<td>{_escape(cve.get('intelligence_retrieved_at'))}</td>"
         f"<td>{'yes' if cve.get('exploitation_evidence') else 'no'}</td>"
         "</tr>"
         for cve in (vulns.get("known_cves") or [])[:20]
     )
     cve_html = (
-        "<table><thead><tr><th>CVE</th><th>Applicability</th><th>EPSS</th>"
-        "<th>KEV</th><th>Exploitation evidence</th></tr></thead>"
+        "<table><thead><tr><th>CVE</th><th>Applicability</th><th>CVSS</th>"
+        "<th>EPSS</th><th>KEV</th><th>Source</th><th>Retrieved</th>"
+        "<th>Exploitation evidence</th></tr></thead>"
         f"<tbody>{cve_rows}</tbody></table>"
         if cve_rows
         else '<div class="summary">No CVE was reported.</div>'

@@ -42,6 +42,8 @@ _CAVEATS = (
     "vulnerability, not evidence about this target.",
     "An inferred ATT&CK mapping describes possible adversary behaviour; it is "
     "not observed activity, not detection coverage and not an instruction to act.",
+    "A CVE has exploitation evidence only when reproduced evidence is "
+    "explicitly associated with that CVE; a version match alone never is.",
 )
 
 _UNVERSIONED_CAVEAT = (
@@ -65,31 +67,80 @@ def _contains_any(text: str, keywords: tuple[str, ...]) -> bool:
 
 
 def _cve_entries(findings: list[dict]) -> list[dict]:
+    """Known-CVE entries, using the latest retrieval when one is stored.
+
+    ``evidence.threat_intel.latest`` is the current per-CVE intelligence; the
+    older top-level evidence fields remain the documented fallback for rows
+    enriched by an earlier writer. A CVE has exploitation evidence only when
+    reproduced evidence is explicitly associated with that CVE: a generic
+    request/response plus a scanner-supplied identifier never is.
+    """
+    from .cve import cve_verification_allowed, finding_cve_ids
+
     entries: dict[str, dict] = {}
     for finding in findings:
         evidence = evidence_of(finding)
         intel = evidence.get("threat_intel")
         intel = intel if isinstance(intel, dict) else {}
-        latest = intel.get("latest") if isinstance(intel.get("latest"), dict) else {}
-        raw_ids: list[Any] = []
-        for key in ("cve_id", "cve", "cve_ids", "cves"):
-            value = evidence.get(key)
-            if isinstance(value, str):
-                raw_ids.extend(part for part in value.split(",") if part.strip())
-            elif isinstance(value, (list, tuple)):
-                raw_ids.extend(value)
-        for raw_id in raw_ids:
-            cve = str(raw_id or "").strip().upper()
-            if not cve.startswith("CVE-") or cve in entries:
+        for cve in finding_cve_ids(finding):
+            if cve in entries:
                 continue
+            latest = intel.get("latest")
+            latest = (
+                latest
+                if isinstance(latest, dict)
+                and str(latest.get("cve_id") or "").strip().upper() == cve
+                else {}
+            )
+
+            def pick(key: str, default: Any = None) -> Any:
+                value = latest.get(key)
+                if value not in (None, ""):
+                    return value
+                value = evidence.get(key)
+                return default if value in (None, "") else value
+
+            def nested(block: str, key: str, default: Any = None) -> Any:
+                for source in (latest, evidence):
+                    value = source.get(block)
+                    if isinstance(value, dict) and value.get(key) not in (None, ""):
+                        return value[key]
+                return default
+
+            allowed, _reason = cve_verification_allowed(finding, cve)
             entries[cve] = {
                 "cve_id": cve,
-                "applicability": str(evidence.get("applicability") or ""),
-                "cvss_score": evidence.get("cvss_score"),
-                "epss_score": evidence.get("epss_score"),
-                "cisa_kev_listed": bool(evidence.get("cisa_kev_listed")),
-                "exploitation_evidence": proof_status_of(finding) == "reproduced",
-                "intelligence_retrieved_at": latest.get("retrieved_at", ""),
+                "applicability": str(
+                    pick("applicability") or intel.get("applicability") or ""
+                ),
+                "cvss_score": nested("cvss", "score") or pick("cvss_score"),
+                "cvss_version": nested("cvss", "version")
+                or pick("cvss_version"),
+                "cvss_severity": nested("cvss", "severity")
+                or pick("cvss_severity"),
+                "epss_score": nested("epss", "score") or pick("epss_score"),
+                "epss_percentile": nested("epss", "percentile")
+                or pick("epss_percentile"),
+                "cisa_kev_listed": bool(
+                    nested(
+                        "cisa_kev",
+                        "listed",
+                        evidence.get("cisa_kev_listed", False),
+                    )
+                ),
+                "kev_date_added": nested("cisa_kev", "date_added")
+                or pick("kev_date_added"),
+                "kev_due_date": nested("cisa_kev", "due_date")
+                or pick("kev_due_date"),
+                "exploitation_evidence": allowed,
+                "intelligence_source": str(
+                    latest.get("source") or intel.get("source") or ""
+                ),
+                "intelligence_retrieved_at": str(
+                    latest.get("retrieved_at")
+                    or intel.get("retrieved_at")
+                    or ""
+                ),
             }
     return [entries[cve] for cve in sorted(entries)]
 

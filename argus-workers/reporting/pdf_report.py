@@ -221,7 +221,9 @@ def _draw_threat_footprint(pdf: Any, footprint: dict) -> None:
         _line(
             f"{cve.get('cve_id')} "
             f"applicability={cve.get('applicability') or 'unknown'} "
-            f"epss={cve.get('epss_score')} kev={kev} "
+            f"cvss={cve.get('cvss_score')} epss={cve.get('epss_score')} "
+            f"kev={kev} source={cve.get('intelligence_source') or 'unknown'} "
+            f"retrieved={cve.get('intelligence_retrieved_at') or 'unknown'} "
             f"exploitation_evidence={exploited}"
         )
     if not cves:
