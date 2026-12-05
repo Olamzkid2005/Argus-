@@ -571,6 +571,36 @@ class FindingRepository(BaseRepository):
                 (Json(llm_result), finding_id),
             )
 
+    def merge_threat_intel(self, finding_id: str, intel: dict) -> None:
+        """Merge a threat-intel block into ``evidence``, preserving the rest.
+
+        Only ``evidence.threat_intel`` is replaced, and the caller passes the
+        already-merged block (including its retrieval history), so a refresh
+        appends rather than overwrites. Every other evidence key and every
+        severity/status/verification column is left untouched: intelligence is
+        context, not a verdict.
+
+        Args:
+            finding_id: Finding ID.
+            intel: The merged ``threat_intel`` block for that finding.
+
+        Raises:
+            ValueError: ``intel`` is not a dict.
+        """
+        if not isinstance(intel, dict):
+            raise ValueError("threat intel must be a dict")
+        with self.db_operation(commit=True) as (conn, cursor):
+            cursor.execute(
+                """
+                UPDATE findings
+                SET evidence = COALESCE(evidence, '{}'::jsonb)
+                    || jsonb_build_object('threat_intel', %s::jsonb),
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (Json(intel), finding_id),
+            )
+
     def get_top_findings_for_hypothesis(
         self,
         engagement_id: str,

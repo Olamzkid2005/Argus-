@@ -1,0 +1,349 @@
+"""Tests for detection.cve — opt-in enrichment that never verifies.
+
+Every test injects a stub finder, so a normal unit run makes no external
+request. The tests prove the opt-in gate, the external payload boundary, the
+preserved evidence fields, the retained retrieval history and the rule that
+intelligence cannot verify a CVE finding.
+"""
+
+import copy
+import json
+
+import pytest
+
+from detection.cve import (
+    ENRICHMENT_ENV,
+    EnrichmentOutcome,
+    cve_verification_allowed,
+    enrich_findings,
+    is_enrichment_enabled,
+    merge_intel,
+)
+from detection.products import collect_products
+
+
+def _vuln(**overrides) -> dict:
+    vuln = {
+        "cve_id": "CVE-2021-44228",
+        "applicability": "confirmed_version_match",
+        "cvss": {"version": "3.1", "score": 10.0, "severity": "CRITICAL", "vector": "AV:N"},
+        "epss": {"score": 0.97, "percentile": 0.99, "date": "2026-12-01"},
+        "cisa_kev": {"listed": True, "date_added": "2021-12-10", "due_date": "2021-12-24"},
+        "sources": ["nvd", "epss", "cisa_kev"],
+    }
+    vuln.update(overrides)
+    return vuln
+
+
+def _report(*vulns: dict, status: str = "success") -> dict:
+    return {
+        "lookup_status": {"nvd": status, "epss": status, "cisa_kev": status},
+        "vulnerabilities": list(vulns),
+    }
+
+
+class StubFinder:
+    """Records the call and returns a canned report; never touches a network."""
+
+    def __init__(self, report: dict | None = None, error: Exception | None = None):
+        self.report = report or _report()
+        self.error = error
+        self.calls: list[dict] = []
+
+    def find(self, target, products=None, cve_ids=None):
+        self.calls.append(
+            {"target": target, "products": products, "cve_ids": cve_ids}
+        )
+        if self.error is not None:
+            raise self.error
+        return self.report
+
+
+def _cve_finding(**overrides) -> dict:
+    finding = {
+        "type": "KNOWN_VULNERABILITY",
+        "severity": "HIGH",
+        "endpoint": "https://example.test/",
+        "source_tool": "vulnerability_knowledge_engine",
+        "status": "PENDING",
+        "verified": False,
+        "evidence": {
+            "cve_id": "CVE-2021-44228",
+            "applicability": "confirmed_version_match",
+            "cvss_score": 10.0,
+            "verification_status": "not_exploit_verified",
+            "evidence_strength": "high",
+        },
+    }
+    finding.update(overrides)
+    return finding
+
+
+def _technology_finding(tool: str, evidence: dict) -> dict:
+    return {
+        "type": "TECHNOLOGY_DETECTED" if tool == "whatweb" else "TECH_DETECTED",
+        "severity": "INFO",
+        "endpoint": "https://secret.example/path?token=abc",
+        "source_tool": tool,
+        "evidence": evidence,
+    }
+
+
+class TestOptIn:
+    """Off by default, explicit to turn on, and never implicit."""
+
+    def test_disabled_by_default_sends_nothing(self, monkeypatch):
+        monkeypatch.delenv(ENRICHMENT_ENV, raising=False)
+        finder = StubFinder()
+        finding = _cve_finding()
+        outcome = enrich_findings([finding], finder=finder)
+        assert isinstance(outcome, EnrichmentOutcome)
+        assert outcome.enabled is False
+        assert outcome.findings == [finding]
+        assert outcome.applied == []
+        assert finder.calls == []
+        assert outcome.external_data["sent"] == []
+        assert "nothing was sent externally" in outcome.note
+
+    def test_default_finder_is_never_built_when_disabled(self, monkeypatch):
+        monkeypatch.delenv(ENRICHMENT_ENV, raising=False)
+
+        def _explode():
+            raise AssertionError("the default finder must not be built")
+
+        monkeypatch.setattr("detection.cve._default_finder", _explode)
+        outcome = enrich_findings([_cve_finding()], enabled=False)
+        assert outcome.enabled is False
+
+    @pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", "on"])
+    def test_truthy_flag_values(self, monkeypatch, value):
+        monkeypatch.setenv(ENRICHMENT_ENV, value)
+        assert is_enrichment_enabled() is True
+
+    @pytest.mark.parametrize("value", ["", "0", "false", "no", "off", "maybe"])
+    def test_other_flag_values_stay_off(self, monkeypatch, value):
+        monkeypatch.setenv(ENRICHMENT_ENV, value)
+        assert is_enrichment_enabled() is False
+
+    def test_explicit_flag_overrides_the_environment(self, monkeypatch):
+        monkeypatch.delenv(ENRICHMENT_ENV, raising=False)
+        finder = StubFinder(_report(_vuln()))
+        outcome = enrich_findings([_cve_finding()], enabled=True, finder=finder)
+        assert outcome.enabled is True
+        assert finder.calls
+
+
+class TestExternalPayload:
+    """Only CVE identifiers and vendor/product/version leave the process."""
+
+    def test_products_exclude_the_endpoint_and_target(self):
+        products = collect_products(
+            [
+                _technology_finding(
+                    "whatweb", {"plugins": {"Apache": "2.4.49", "IP": "10.0.0.1"}}
+                ),
+                _technology_finding(
+                    "httpx",
+                    {"technologies": ["Flask:2.0.1"], "webserver": "nginx/1.18.0"},
+                ),
+            ]
+        )
+        dumped = json.dumps(products)
+        assert "secret.example" not in dumped
+        assert "10.0.0.1" not in dumped
+        assert "token=abc" not in dumped
+        assert {product["product"] for product in products} == {
+            "apache",
+            "flask",
+            "nginx",
+        }
+        allowed = {
+            "vendor",
+            "product",
+            "component",
+            "version",
+            "evidence_source",
+            "vendor_hint",
+        }
+        assert all(set(product) <= allowed for product in products)
+
+    def test_lookup_is_called_without_a_target(self):
+        finder = StubFinder(_report(_vuln()))
+        enrich_findings(
+            [_cve_finding(), _technology_finding("httpx", {"tech": ["Flask:2.0.1"]})],
+            enabled=True,
+            finder=finder,
+        )
+        call = finder.calls[0]
+        assert call["target"] == ""
+        assert "example.test" not in json.dumps(call)
+
+    def test_outcome_documents_what_is_sent(self):
+        finder = StubFinder(_report(_vuln()))
+        outcome = enrich_findings([_technology_finding("httpx", {"tech": ["Flask:2.0.1"]})], enabled=True, finder=finder)
+        assert outcome.external_data["sent"] == [
+            "cve_id",
+            "vendor",
+            "product",
+            "component",
+            "version",
+        ]
+        note = outcome.external_data["note"].lower()
+        assert "no target" in note
+        assert "endpoint" in note
+
+
+class TestEvidenceMerge:
+    def test_writes_under_evidence_threat_intel_and_preserves_other_evidence(self):
+        finding = _cve_finding()
+        before = copy.deepcopy(finding)
+        finder = StubFinder(_report(_vuln()))
+        outcome = enrich_findings([finding], enabled=True, finder=finder)
+
+        enriched = outcome.findings[0]
+        assert finding == before, "the input finding must not be mutated"
+        assert enriched["evidence"]["evidence_strength"] == "high"
+        assert enriched["evidence"]["cve_id"] == "CVE-2021-44228"
+        block = enriched["evidence"]["threat_intel"]
+        assert block["cve_id"] == "CVE-2021-44228"
+        assert block["applicability"] == "confirmed_version_match"
+        assert block["match_confidence"] == 0.9
+        assert block["source_url"].endswith("CVE-2021-44228")
+        assert block["retrieved_at"]
+        assert block["latest"]["epss"]["score"] == 0.97
+        assert block["latest"]["cisa_kev"]["listed"] is True
+
+    def test_severity_status_and_verification_do_not_change(self):
+        finding = _cve_finding()
+        finder = StubFinder(_report(_vuln()))
+        enriched = enrich_findings(
+            [finding], enabled=True, finder=finder, now="2026-12-05T00:00:00+00:00"
+        ).findings[0]
+        for key in ("severity", "status", "verified", "proof_status"):
+            assert enriched.get(key) == finding.get(key)
+        assert enriched["evidence"]["verification_status"] == (
+            "not_exploit_verified"
+        )
+        block = enriched["evidence"]["threat_intel"]
+        assert block["verification_effect"] == "none"
+        assert "never change severity" in block["note"]
+
+    def test_refresh_appends_history_and_keeps_the_first_retrieval(self):
+        finding = _cve_finding()
+        first = enrich_findings(
+            [finding],
+            enabled=True,
+            finder=StubFinder(_report(_vuln(epss={"score": 0.5}))),
+            now="2026-12-01T00:00:00+00:00",
+        ).findings[0]
+        second = enrich_findings(
+            [first],
+            enabled=True,
+            finder=StubFinder(_report(_vuln())),
+            now="2026-12-05T00:00:00+00:00",
+        ).findings[0]
+
+        block = second["evidence"]["threat_intel"]
+        assert block["retrieval_count"] == 2
+        assert block["first_retrieved_at"] == "2026-12-01T00:00:00+00:00"
+        assert block["retrievals"][0]["epss"]["score"] == 0.5
+        assert block["retrievals"][0]["retrieved_at"] == (
+            "2026-12-01T00:00:00+00:00"
+        )
+        assert block["latest"]["epss"]["score"] == 0.97
+
+    def test_merge_keeps_an_unrecognised_legacy_block(self):
+        finding = _cve_finding(evidence={"cve_id": "CVE-2021-44228", "threat_intel": {"legacy_note": "keep me"}})
+        merged = merge_intel(finding, "CVE-2021-44228", _vuln(), retrieved_at="2026-12-05T00:00:00+00:00")
+        block = merged["evidence"]["threat_intel"]
+        assert block["legacy_note"] == "keep me"
+        assert block["retrieval_count"] == 1
+
+    def test_duplicate_retrieval_is_not_recorded_twice(self):
+        payload = _vuln()
+        finding = _cve_finding()
+        merged = merge_intel(finding, "CVE-2021-44228", payload, retrieved_at="2026-12-05T00:00:00+00:00")
+        again = merge_intel(merged, "CVE-2021-44228", payload, retrieved_at="2026-12-05T00:00:00+00:00")
+        assert again["evidence"]["threat_intel"]["retrieval_count"] == 1
+
+    def test_lookup_failure_leaves_findings_unchanged(self):
+        finding = _cve_finding()
+        finder = StubFinder(error=RuntimeError("network down"))
+        outcome = enrich_findings([finding], enabled=True, finder=finder)
+        assert outcome.findings == [finding]
+        assert outcome.errors == ["lookup failed: network down"]
+        assert "threat_intel" not in outcome.findings[0]["evidence"]
+
+    def test_degraded_source_is_reported(self):
+        finder = StubFinder(_report(_vuln(), status="failed"))
+        outcome = enrich_findings([_cve_finding()], enabled=True, finder=finder)
+        assert "nvd lookup failed" in outcome.errors
+
+    def test_nothing_to_look_up_skips_the_finder(self):
+        finder = StubFinder()
+        outcome = enrich_findings(
+            [{"type": "CUSTOM_TYPE", "evidence": {}}], enabled=True, finder=finder
+        )
+        assert finder.calls == []
+        assert "No technology version or CVE identifier" in outcome.note
+
+
+def _verified(**overrides) -> dict:
+    evidence = {
+        "proof_status": "reproduced",
+        "contract_id": "sql-injection-differential-response",
+        "cve_id": "CVE-2021-44228",
+        "request": {"url": "https://example.test/search?q=%27"},
+        "response": {"status": 200},
+    }
+    evidence.update(overrides)
+    return {
+        "type": "SQL_INJECTION",
+        "severity": "HIGH",
+        "endpoint": "https://example.test/search",
+        "source_tool": "finding_verifier",
+        "evidence": evidence,
+    }
+
+
+class TestCveVerificationGate:
+    """Only reproduced evidence for that specific CVE may verify it."""
+
+    def test_unverified_cve_finding_cannot_be_verified(self):
+        allowed, reason = cve_verification_allowed(_cve_finding(), "CVE-2021-44228")
+        assert allowed is False
+        assert "no reproduced evidence" in reason
+
+    def test_reproduced_evidence_for_another_cve_does_not_verify(self):
+        allowed, reason = cve_verification_allowed(
+            _verified(cve_id="CVE-2023-1111"), "CVE-2021-44228"
+        )
+        assert allowed is False
+        assert "not associated" in reason
+
+    def test_reproduced_evidence_without_artifacts_does_not_verify(self):
+        allowed, reason = cve_verification_allowed(
+            _verified(request=None), "CVE-2021-44228"
+        )
+        assert allowed is False
+        assert "missing captured artifacts" in reason
+
+    def test_reproduced_evidence_for_the_cve_can_verify(self):
+        allowed, reason = cve_verification_allowed(_verified(), "CVE-2021-44228")
+        assert allowed is True
+        assert "reproduced evidence" in reason
+
+    def test_high_epss_and_kev_never_verify(self):
+        finding = merge_intel(
+            _cve_finding(),
+            "CVE-2021-44228",
+            _vuln(epss={"score": 0.99}, cisa_kev={"listed": True}),
+            retrieved_at="2026-12-05T00:00:00+00:00",
+        )
+        allowed, _reason = cve_verification_allowed(finding, "CVE-2021-44228")
+        assert allowed is False
+
+    def test_non_cve_identifier_is_refused(self):
+        allowed, reason = cve_verification_allowed(_verified(), "not-a-cve")
+        assert allowed is False
+        assert "not a CVE identifier" in reason
