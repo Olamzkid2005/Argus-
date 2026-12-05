@@ -470,6 +470,9 @@ class ReActAgent:
         self._degradation_awareness = degradation_awareness
         # Adaptive plan text from the orchestrator's WorkflowPlanner
         self._adaptive_plan_text: str = ""
+        # Untrusted methodology guidance selected by the planner for this phase.
+        # Rendered into the selection prompt as delimited reference data only.
+        self._skill_guidance: str = ""
         # Stage 5.1: whole-action identity, bounded revisits and coverage.
         self.action_policy = ActionPolicy()
         self.coverage_policy = CoveragePolicy()
@@ -726,6 +729,15 @@ class ReActAgent:
     def request_stop(self) -> None:
         """Ask the loop to stop; honoured only when coverage is complete."""
         self._stop_requested = True
+
+    def set_skill_guidance(self, guidance: str) -> None:
+        """Attach planner-selected, sanitised skill reference material.
+
+        The text is already bounded and labelled untrusted by
+        `agent_prompts.build_skill_guidance`. It informs reasoning; it is not
+        added to the system prompt and cannot alter the tool catalogue.
+        """
+        self._skill_guidance = guidance or ""
 
     def set_required_coverage(self, tools: list[str]) -> None:
         self.coverage_policy = CoveragePolicy(tools)
@@ -1309,6 +1321,7 @@ class ReActAgent:
             memory_context=_memory_context,
             hypotheses=_hypotheses,
             adaptive_plan=self._adaptive_plan_text,
+            skill_guidance=self._skill_guidance,
         )
 
         system_prompt = self._get_system_prompt(recon_context)

@@ -122,6 +122,64 @@ class ToolCost:
 
 logger = logging.getLogger(__name__)
 
+#: Bounds for planner-selected skill guidance travelling through ``agent_init``.
+#: The TypeScript loader already caps each document; these are the worker's own
+#: last line of defence so a malformed or oversized payload cannot flood the
+#: planning prompt.
+_MAX_SKILLS_PER_PHASE = 5
+_MAX_SKILL_BODY_CHARS = 20_000
+_MAX_SKILL_CONTEXT_CHARS = 60_000
+
+
+def _normalise_skill_context(raw: Any) -> list[dict]:
+    """Validate and bound planner-supplied skill guidance.
+
+    Skill documents are third-party reference material. They are accepted here
+    as plain data with a small, fixed shape. Nothing in this function can add a
+    tool, change scope or alter authorization: the worker's tool registry and
+    the AEE remain the only sources of execution authority.
+    """
+    if not isinstance(raw, list):
+        return []
+    skills: list[dict] = []
+    total = 0
+    for item in raw[:_MAX_SKILLS_PER_PHASE]:
+        if not isinstance(item, dict):
+            continue
+        body = item.get("body")
+        skill_id = item.get("id")
+        if not isinstance(body, str) or not isinstance(skill_id, str) or not skill_id:
+            logger.warning("Dropping malformed skill entry from agent_init context")
+            continue
+        body = body[:_MAX_SKILL_BODY_CHARS]
+        if total + len(body) > _MAX_SKILL_CONTEXT_CHARS:
+            logger.warning(
+                "Skill context budget spent; dropping %s from planning context",
+                skill_id,
+            )
+            continue
+        total += len(body)
+        source = item.get("source") if isinstance(item.get("source"), dict) else {}
+        skills.append(
+            {
+                "id": skill_id,
+                "library_version": str(item.get("libraryVersion", "")),
+                "content_hash": str(item.get("contentHash", "")),
+                "name": str(item.get("name", skill_id)),
+                "category": str(item.get("category", "")),
+                "reason": str(item.get("reason", "")),
+                "truncated": bool(item.get("truncated", False)),
+                "source": {
+                    "repository": str(source.get("repository", "")),
+                    "licence": str(source.get("licence", "")),
+                    "pinned_commit": str(source.get("pinnedCommit", "")),
+                    "link": str(source.get("link", "")),
+                },
+                "body": body,
+            }
+        )
+    return skills
+
 #: A URL with an explicit scheme (``http://``, ``https://``, ``ftp://``, ...).
 #: Only scheme-bearing URLs are rejected for ``target_kind == "path"``: bare
 #: host-shaped values ARE valid path-kind targets for some tools (trivy takes
@@ -1960,6 +2018,21 @@ class MCPServer:
                 session_id,
             )
 
+        # ── Planner-selected skill guidance ──
+        # The TS planner attaches version-pinned skill references to the phase;
+        # the executor loads and hash-verifies them and sends bounded bodies
+        # here. They are methodology guidance only — reference material, never
+        # instructions with authority over policy, scope or tool eligibility.
+        skill_context = _normalise_skill_context(context.get("skills"))
+        if skill_context:
+            self.session_store.set_skills(session_id, skill_context)
+            logger.info(
+                "Session %s: received %d skill document(s) as reference guidance: %s",
+                session_id,
+                len(skill_context),
+                ", ".join(skill["id"] for skill in skill_context),
+            )
+
         # ── Stage 3: durable continuity recovery ─────────────────────────────
         # A restarted worker rebuilds this session from the journal instead of
         # starting a second engagement: plan, position and outstanding action
@@ -2340,6 +2413,18 @@ class MCPServer:
         recon_context = self._recon_context_for(session)
         task = f"{session.phase}: {session.target}"
 
+        # Planner-selected skills are delivered as untrusted methodology
+        # guidance. They inform *which* existing tool is used and *how* an
+        # observation is interpreted; they cannot extend the registry (the
+        # agent only ever sees `registry.list_tools()`).
+        if getattr(session, "skills", None):
+            try:
+                from agent.agent_prompts import build_skill_guidance
+
+                agent.set_skill_guidance(build_skill_guidance(session.skills))
+            except Exception as exc:  # guidance is optional
+                logger.warning("Could not attach skill guidance: %s", exc)
+
         deadline = (
             time.monotonic() + _PLAN_BUDGET_SECONDS
             if _PLAN_BUDGET_SECONDS > 0
@@ -2424,6 +2509,7 @@ class MCPServer:
             "reasoning": "; ".join(reasons)[:500]
             or f"Engine chose {engine_chosen} tool(s)",
             "source": "llm",
+            "skill_ids": list(getattr(session, "skill_ids", []) or []),
         }
 
     def _record_plan_step(
@@ -2499,6 +2585,7 @@ class MCPServer:
             "sources": ["deterministic"] * len(tool_order),
             "reasoning": f"Deterministic plan for {session.phase}: {len(tool_order)} tools",
             "source": "deterministic",
+            "skill_ids": list(getattr(session, "skill_ids", []) or []),
         }
 
     def _bounded_plan_step(
