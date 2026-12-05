@@ -899,6 +899,14 @@ class CveFinder:
         # Applicability per product × CVE (version matching is critical).
         vulnerabilities: list[dict[str, Any]] = []
         product_cves: dict[int, set[str]] = {}
+        product_matches: dict[int, list[dict[str, Any]]] = {}
+        rank = {
+            "confirmed_version_match": 0,
+            "likely_applicable": 1,
+            "potential": 2,
+            "unknown": 3,
+            "not_applicable": 4,
+        }
         for cve_id, record in records.items():
             best = ("unknown", [])
             best_product: dict[str, Any] | None = None
@@ -910,16 +918,32 @@ class CveFinder:
             )
             for idx, product in ordered:
                 _ident = cpe_of.get(idx, {})
+                product_version = _clean_version(product.get("version"))
+                product_name = str(
+                    product.get("product") or product.get("component") or ""
+                ).strip()
                 applicability, ranges = evaluate_applicability(
                     record,
                     str(product.get("vendor", "") or ""),
-                    str(product.get("product", "") or product.get("component", "") or ""),
-                    _clean_version(product.get("version")),
+                    product_name,
+                    product_version,
                     cpe_confidence=float(_ident.get("confidence", 0.0)),
                     cpe_ambiguous=bool(_ident.get("ambiguous", False)),
                 )
-                rank = {"confirmed_version_match": 0, "likely_applicable": 1, "potential": 2, "unknown": 3, "not_applicable": 4}
-                if applicability != "unknown":
+                # Every association keeps the product, version, applicability
+                # and affected-version evidence it was evaluated with. A
+                # not-applicable match may be reported, but it must never be
+                # added to the product's applicable cve_ids.
+                product_matches.setdefault(idx, []).append(
+                    {
+                        "cve_id": cve_id,
+                        "product": product_name,
+                        "version": product_version,
+                        "applicability": applicability,
+                        "affected_versions": list(ranges),
+                    }
+                )
+                if applicability not in ("unknown", "not_applicable"):
                     product_cves.setdefault(idx, set()).add(cve_id)
                 if best_product is None or rank[applicability] < rank[best[0]]:
                     best = (applicability, ranges)
@@ -954,15 +978,19 @@ class CveFinder:
         # Publish each product's own CVE matches and best applicability. A
         # caller associates a CVE with the finding that produced that product,
         # so a returned CVE is not lost when it has no explicit CVE finding.
-        order = {"confirmed_version_match": 0, "likely_applicable": 1, "potential": 2, "unknown": 3, "not_applicable": 4}
         for idx, entry in enumerate(discovered):
             cves = sorted(product_cves.get(idx, set()))
+            matches = sorted(
+                product_matches.get(idx, []),
+                key=lambda match: (match["cve_id"], match["applicability"]),
+            )
             entry["cve_ids"] = cves
+            entry["cve_matches"] = matches
             related = [v for v in vulnerabilities if v["cve_id"] in cves]
             if related:
                 entry["applicability"] = min(
                     (v["applicability"] for v in related),
-                    key=lambda value: order.get(value, 4),
+                    key=lambda value: rank.get(value, 4),
                 )
 
         # Step D — enrichment (EPSS + KEV). Failures degrade, never abort.

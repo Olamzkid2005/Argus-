@@ -315,6 +315,58 @@ def test_multiple_products(live, monkeypatch):
     assert by_id["CVE-2014-0160"]["applicability"] == "not_applicable"
 
 
+def test_two_versions_of_one_product_keep_their_own_applicability(live):
+    products = [
+        dict(LOG4J_PRODUCT),
+        dict(LOG4J_PRODUCT, version="2.17.0"),
+    ]
+    report = CveFinder().find("https://example.com", products=products)
+    by_version = {
+        entry["detected_version"]: entry
+        for entry in report["discovered_products"]
+    }
+
+    affected = by_version["2.14.1"]
+    fixed = by_version["2.17.0"]
+    assert "CVE-2021-44228" in affected["cve_ids"]
+    assert "CVE-2021-44228" not in fixed["cve_ids"]
+    fixed_match = next(
+        match
+        for match in fixed["cve_matches"]
+        if match["cve_id"] == "CVE-2021-44228"
+    )
+    assert fixed_match["applicability"] == "not_applicable"
+    assert fixed_match["version"] == "2.17.0"
+    assert fixed_match["affected_versions"]
+
+
+def test_two_products_can_differ_for_the_same_cve(live):
+    products = [
+        dict(LOG4J_PRODUCT),
+        {"vendor": "nginx", "product": "nginx", "version": "1.18.0"},
+    ]
+    report = CveFinder().find(
+        "https://example.com", products=products, cve_ids=["CVE-2021-44228"]
+    )
+    by_product = {
+        entry["product"]: entry for entry in report["discovered_products"]
+    }
+
+    log4j = next(
+        match
+        for match in by_product["Log4j"]["cve_matches"]
+        if match["cve_id"] == "CVE-2021-44228"
+    )
+    nginx = next(
+        match
+        for match in by_product["nginx"]["cve_matches"]
+        if match["cve_id"] == "CVE-2021-44228"
+    )
+    assert log4j["applicability"] == "confirmed_version_match"
+    assert nginx["applicability"] in ("not_applicable", "unknown")
+    assert "CVE-2021-44228" not in by_product["nginx"]["cve_ids"]
+
+
 # ── Test 8: CVE chaining ──
 
 

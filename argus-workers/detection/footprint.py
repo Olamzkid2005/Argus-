@@ -75,33 +75,43 @@ def _cve_entries(findings: list[dict]) -> list[dict]:
     reproduced evidence is explicitly associated with that CVE: a generic
     request/response plus a scanner-supplied identifier never is.
     """
-    from .cve import cve_verification_allowed, finding_cve_ids
+    from .cve import cve_verification_allowed, finding_cve_ids, intel_blocks_for
 
     entries: dict[str, dict] = {}
     for finding in findings:
         evidence = evidence_of(finding)
         intel = evidence.get("threat_intel")
         intel = intel if isinstance(intel, dict) else {}
+        records = intel_blocks_for(finding)
         for cve in finding_cve_ids(finding):
             if cve in entries:
                 continue
-            latest = intel.get("latest")
-            latest = (
-                latest
-                if isinstance(latest, dict)
-                and str(latest.get("cve_id") or "").strip().upper() == cve
-                else {}
-            )
+            record = records.get(cve, {})
+            latest = record.get("latest")
+            latest = latest if isinstance(latest, dict) else {}
+            # A legacy top-level latest belongs only to the CVE it names.
+            if not latest:
+                candidate = intel.get("latest")
+                if (
+                    isinstance(candidate, dict)
+                    and str(candidate.get("cve_id") or "").strip().upper()
+                    == cve
+                ):
+                    latest = candidate
 
             def pick(key: str, default: Any = None) -> Any:
-                value = latest.get(key)
-                if value not in (None, ""):
-                    return value
-                value = evidence.get(key)
-                return default if value in (None, "") else value
+                for source in (latest, record, intel, evidence):
+                    if not isinstance(source, dict):
+                        continue
+                    value = source.get(key)
+                    if value not in (None, ""):
+                        return value
+                return default
 
             def nested(block: str, key: str, default: Any = None) -> Any:
-                for source in (latest, evidence):
+                for source in (latest, record, intel, evidence):
+                    if not isinstance(source, dict):
+                        continue
                     value = source.get(block)
                     if isinstance(value, dict) and value.get(key) not in (None, ""):
                         return value[key]
@@ -110,9 +120,7 @@ def _cve_entries(findings: list[dict]) -> list[dict]:
             allowed, _reason = cve_verification_allowed(finding, cve)
             entries[cve] = {
                 "cve_id": cve,
-                "applicability": str(
-                    pick("applicability") or intel.get("applicability") or ""
-                ),
+                "applicability": str(pick("applicability") or ""),
                 "cvss_score": nested("cvss", "score") or pick("cvss_score"),
                 "cvss_version": nested("cvss", "version")
                 or pick("cvss_version"),
@@ -133,14 +141,8 @@ def _cve_entries(findings: list[dict]) -> list[dict]:
                 "kev_due_date": nested("cisa_kev", "due_date")
                 or pick("kev_due_date"),
                 "exploitation_evidence": allowed,
-                "intelligence_source": str(
-                    latest.get("source") or intel.get("source") or ""
-                ),
-                "intelligence_retrieved_at": str(
-                    latest.get("retrieved_at")
-                    or intel.get("retrieved_at")
-                    or ""
-                ),
+                "intelligence_source": str(pick("source") or ""),
+                "intelligence_retrieved_at": str(pick("retrieved_at") or ""),
             }
     return [entries[cve] for cve in sorted(entries)]
 

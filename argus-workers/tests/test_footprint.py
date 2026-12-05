@@ -178,6 +178,59 @@ class TestFootprintDerivation:
         assert cve["intelligence_retrieved_at"] == "2026-12-05T00:00:00+00:00"
         assert cve["exploitation_evidence"] is False
 
+    def test_every_cve_in_one_finding_is_exposed_with_its_own_intel(self):
+        finding = {
+            "type": "KNOWN_VULNERABILITY",
+            "endpoint": "https://app.example/",
+            "source_tool": "vulnerability_knowledge_engine",
+            "evidence": {
+                "cve_ids": ["CVE-2021-44228", "CVE-2021-45046"],
+                "threat_intel": {
+                    "cves": {
+                        "CVE-2021-44228": {
+                            "cve_id": "CVE-2021-44228",
+                            "retrieved_at": "2026-12-05T00:00:00+00:00",
+                            "latest": {
+                                "cve_id": "CVE-2021-44228",
+                                "applicability": "confirmed_version_match",
+                                "epss": {"score": 0.97, "percentile": 0.99},
+                                "source": "nvd",
+                                "retrieved_at": "2026-12-05T00:00:00+00:00",
+                            },
+                        },
+                        "CVE-2021-45046": {
+                            "cve_id": "CVE-2021-45046",
+                            "retrieved_at": "2026-12-04T00:00:00+00:00",
+                            "latest": {
+                                "cve_id": "CVE-2021-45046",
+                                "applicability": "likely_applicable",
+                                "epss": {"score": 0.42, "percentile": 0.6},
+                                "source": "nvd",
+                                "retrieved_at": "2026-12-04T00:00:00+00:00",
+                            },
+                        },
+                    }
+                },
+            },
+        }
+
+        known = build_footprint("https://app.example/", [finding])["vulnerabilities"][
+            "known_cves"
+        ]
+
+        assert [entry["cve_id"] for entry in known] == [
+            "CVE-2021-44228",
+            "CVE-2021-45046",
+        ]
+        assert {entry["cve_id"]: entry["epss_score"] for entry in known} == {
+            "CVE-2021-44228": 0.97,
+            "CVE-2021-45046": 0.42,
+        }
+        assert {entry["cve_id"]: entry["applicability"] for entry in known} == {
+            "CVE-2021-44228": "confirmed_version_match",
+            "CVE-2021-45046": "likely_applicable",
+        }
+
     def test_reproduced_finding_becomes_an_observed_mapping(self):
         footprint = build_footprint("https://app.example/", _findings())
         assert footprint["vulnerabilities"]["reproduced_findings"] == 1

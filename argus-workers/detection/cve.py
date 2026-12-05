@@ -159,20 +159,85 @@ def _refresh_seconds(refresh_after_s: float | None) -> float:
         return DEFAULT_REFRESH_SECONDS
 
 
-def intel_is_fresh(
-    finding: dict, *, now: datetime, refresh_after_s: float
-) -> bool:
-    """Whether a finding's intelligence was refreshed inside the window."""
-    block = evidence_of(finding).get("threat_intel")
+def _intel_blocks_in(block: Any) -> dict[str, dict]:
+    """Every per-CVE record in one stored threat-intel block."""
     if not isinstance(block, dict):
+        return {}
+    records: dict[str, dict] = {}
+    raw = block.get("cves")
+    if isinstance(raw, dict):
+        entries = raw.items()
+    elif isinstance(raw, list):
+        entries = (
+            (entry.get("cve_id"), entry)
+            for entry in raw
+            if isinstance(entry, dict)
+        )
+    else:
+        entries = ()
+    for key, value in entries:
+        if not isinstance(value, dict):
+            continue
+        cve = str(key or value.get("cve_id") or "").strip().upper()
+        if not CVE_ID_RE.match(cve):
+            continue
+        records[cve] = value
+
+    primary = str(block.get("cve_id") or "").strip().upper()
+    if not primary and isinstance(block.get("latest"), dict):
+        primary = str(block["latest"].get("cve_id") or "").strip().upper()
+    if primary and primary not in records and (
+        isinstance(block.get("latest"), dict) or block.get("retrievals")
+    ):
+        records[primary] = block
+    return records
+
+
+def intel_blocks_for(finding: dict) -> dict[str, dict]:
+    """Every current per-CVE intelligence record on a finding, keyed by CVE."""
+    block = evidence_of(finding).get("threat_intel")
+    return _intel_blocks_in(block)
+
+
+def _intel_blocks(finding: dict) -> dict[str, dict]:
+    return intel_blocks_for(finding)
+
+
+def _primary_cve(block: Any) -> str:
+    if not isinstance(block, dict):
+        return ""
+    cve = str(block.get("cve_id") or "").strip().upper()
+    if not cve and isinstance(block.get("latest"), dict):
+        cve = str(block["latest"].get("cve_id") or "").strip().upper()
+    return cve if CVE_ID_RE.match(cve) else ""
+
+
+def intel_is_fresh(
+    finding: dict,
+    *,
+    now: datetime,
+    refresh_after_s: float,
+    cve_id: str | None = None,
+) -> bool:
+    """Whether every stored CVE record was refreshed inside the window.
+
+    When *cve_id* is passed, only that CVE's own record decides freshness.
+    A timestamp on one CVE never stands in for another CVE's retrieval time.
+    """
+    records = _intel_blocks(finding)
+    if cve_id is not None:
+        wanted = str(cve_id or "").strip().upper()
+        records = {wanted: records[wanted]} if wanted in records else {}
+    if not records:
         return False
-    stamp = _parse_instant(block.get("retrieved_at"))
-    latest = block.get("latest")
-    if stamp is None and isinstance(latest, dict):
-        stamp = _parse_instant(latest.get("retrieved_at"))
-    if stamp is None:
-        return False
-    return (now - stamp).total_seconds() < refresh_after_s
+    for record in records.values():
+        latest = record.get("latest")
+        stamp = _parse_instant(record.get("retrieved_at"))
+        if stamp is None and isinstance(latest, dict):
+            stamp = _parse_instant(latest.get("retrieved_at"))
+        if stamp is None or (now - stamp).total_seconds() >= refresh_after_s:
+            return False
+    return True
 
 
 def _cve_ids_from(value: Any) -> list[str]:
@@ -198,7 +263,10 @@ def finding_cve_ids(finding: dict) -> list[str]:
         ids.extend(_cve_ids_from(evidence.get(key)))
     intel = evidence.get("threat_intel")
     if isinstance(intel, dict):
-        ids.extend(_cve_ids_from(intel.get("cve_id")))
+        for key in ("cve_id", "cve_ids"):
+            ids.extend(_cve_ids_from(intel.get(key)))
+        for key in _intel_blocks(finding):
+            ids.extend(_cve_ids_from(key))
     seen: list[str] = []
     for cve_id in ids:
         if cve_id not in seen:
@@ -288,21 +356,12 @@ def _same_values(left: dict, right: dict) -> bool:
     return sorted(left.get("sources") or []) == sorted(right.get("sources") or [])
 
 
-def merge_blocks(stored: Any, incoming: Any) -> dict:
-    """Merge a stored threat-intel block with a newly generated one.
-
-    The persistence layer calls this inside the same transaction as the
-    upsert: a scan that re-emits a finding without its old block keeps the
-    stored one, and a scan that refreshed it keeps the earlier retrievals.
-    ``incoming`` wins for ``latest``; history is the union, appended in
-    retrieval order, and ``first_retrieved_at`` never moves.
-    """
-    previous = copy.deepcopy(stored) if isinstance(stored, dict) else {}
-    current = copy.deepcopy(incoming) if isinstance(incoming, dict) else {}
+def _merge_intel_record(previous: dict, current: dict) -> dict:
+    """Merge one CVE's stored record with one newly generated record."""
     if not current:
-        return previous
+        return copy.deepcopy(previous)
     if not previous:
-        return current
+        return copy.deepcopy(current)
 
     retrievals: list[dict] = []
     existing = previous.get("retrievals")
@@ -334,6 +393,56 @@ def merge_blocks(stored: Any, incoming: Any) -> dict:
     return merged
 
 
+def merge_blocks(stored: Any, incoming: Any) -> dict:
+    """Merge a stored threat-intel block with a newly generated one.
+
+    The persistence layer calls this inside the same transaction as the
+    upsert: a scan that re-emits a finding without its old block keeps the
+    stored one, and a scan that refreshed it keeps the earlier retrievals.
+    Each CVE is merged independently, so refreshing one CVE cannot overwrite
+    another CVE's record or history. ``incoming`` wins the top-level legacy
+    fields; history is the union, appended in retrieval order, and
+    ``first_retrieved_at`` never moves.
+    """
+    previous = copy.deepcopy(stored) if isinstance(stored, dict) else {}
+    current = copy.deepcopy(incoming) if isinstance(incoming, dict) else {}
+    if not current:
+        return previous
+    if not previous:
+        return current
+
+    prior_records = _intel_blocks_in(previous)
+    current_records = _intel_blocks_in(current)
+    merged_records: dict[str, dict] = {}
+    for cve in sorted(set(prior_records) | set(current_records)):
+        merged_records[cve] = _merge_intel_record(
+            prior_records.get(cve, {}), current_records.get(cve, {})
+        )
+
+    merged = {**previous, **current}
+    merged["cves"] = merged_records
+    merged["cve_ids"] = sorted(merged_records)
+    primary = _primary_cve(current) or _primary_cve(previous)
+    if primary in merged_records:
+        record = merged_records[primary]
+        for key in (
+            "cve_id",
+            "latest",
+            "retrievals",
+            "retrieval_count",
+            "first_retrieved_at",
+            "source",
+            "source_url",
+            "retrieved_at",
+            "applicability",
+            "match_confidence",
+            "sources",
+        ):
+            if key in record:
+                merged[key] = copy.deepcopy(record[key])
+    return merged
+
+
 def _product_key(
     product: dict, *, discovered: bool = False
 ) -> tuple[str, str]:
@@ -358,12 +467,14 @@ def cve_owner_indexes(
     """Map each returned CVE to the findings whose own product it matched.
 
     The finder evaluates every product, so one CVE can belong to several
-    findings. Only a finding whose own technology fingerprint produced the
-    matching product receives the intelligence: a product match is never
-    widened to an unrelated finding. An explicit CVE identifier already on a
-    finding keeps its previous behaviour, and when the finder returns no
-    per-product matches (an older report shape) the best-match ``asset`` is
-    used as the fallback association.
+    findings. Only a finding whose own (product, version) fingerprint produced
+    that exact match receives the intelligence: a match is never widened to
+    another version or an unrelated finding. Every association carries its
+    own applicability, and ``not_applicable`` never becomes an applicable
+    product match. An explicit CVE identifier already on a finding keeps its
+    previous behaviour. The best-match ``asset`` fallback runs only for a
+    CVE with no per-product evidence at all (an older report shape), so it
+    cannot override newer per-product applicability.
     """
     own: dict[int, set[tuple[str, str]]] = {
         index: {
@@ -373,19 +484,60 @@ def cve_owner_indexes(
         for index in pending
     }
     owners: dict[str, set[int]] = {}
+    per_product: set[str] = set()
+    applicable = {"confirmed_version_match", "likely_applicable", "potential"}
     for entry in report.get("discovered_products") or []:
         if not isinstance(entry, dict):
             continue
         key = _product_key(entry, discovered=True)
-        for index, keys in own.items():
-            if key not in keys:
+        matches = entry.get("cve_matches")
+        if isinstance(matches, list) and matches:
+            for match in matches:
+                if not isinstance(match, dict):
+                    continue
+                text = str(match.get("cve_id") or "").strip().upper()
+                if not CVE_ID_RE.match(text):
+                    continue
+                per_product.add(text)
+                if text not in lookup:
+                    continue
+                if str(match.get("applicability") or "unknown") not in applicable:
+                    continue
+                match_key = _product_key(
+                    {
+                        "product": match.get("product"),
+                        "detected_version": match.get("version"),
+                    },
+                    discovered=True,
+                )
+                if match_key != key:
+                    continue
+                for index, keys in own.items():
+                    if key in keys:
+                        owners.setdefault(text, set()).add(index)
+            continue
+
+        # Older report shape: the entry names cve_ids but no per-product
+        # applicability. Use the CVE's own record and still require the
+        # finding's product/version to be this exact discovered product.
+        for cve in entry.get("cve_ids") or []:
+            text = str(cve or "").strip().upper()
+            if not CVE_ID_RE.match(text):
                 continue
-            for cve in entry.get("cve_ids") or []:
-                text = str(cve or "").strip().upper()
-                if text in lookup:
+            per_product.add(text)
+            if text not in lookup:
+                continue
+            if str(lookup[text].get("applicability") or "unknown") not in applicable:
+                continue
+            for index, keys in own.items():
+                if key in keys:
                     owners.setdefault(text, set()).add(index)
 
     for cve, vuln in lookup.items():
+        if cve in per_product:
+            continue
+        if str(vuln.get("applicability") or "unknown") not in applicable:
+            continue
         asset = str(vuln.get("asset") or "").strip().lower()
         if not asset:
             continue
@@ -429,33 +581,56 @@ def merge_intel(
 
     existing = evidence.get("threat_intel")
     block = copy.deepcopy(existing) if isinstance(existing, dict) else {}
-    retrievals = block.get("retrievals")
+    records = _intel_blocks_in(block)
+    record = _record(cve, vuln if isinstance(vuln, dict) else {}, timestamp)
+
+    entry = copy.deepcopy(records.get(cve, {}))
+    retrievals = entry.get("retrievals")
     retrievals = (
-        [dict(entry) for entry in retrievals if isinstance(entry, dict)]
+        [dict(item) for item in retrievals if isinstance(item, dict)]
         if isinstance(retrievals, list)
         else []
     )
-    if not retrievals and isinstance(block.get("latest"), dict):
+    if not retrievals and isinstance(entry.get("latest"), dict):
         # Seeded by an earlier version of this writer: keep its record.
-        retrievals.append(dict(block["latest"]))
-
-    record = _record(cve, vuln if isinstance(vuln, dict) else {}, timestamp)
-    if not any(_same_values(entry, record) for entry in retrievals):
+        retrievals.append(dict(entry["latest"]))
+    if not any(_same_values(item, record) for item in retrievals):
         retrievals.append(record)
 
-    block["cve_id"] = cve
-    block["latest"] = record
-    block["retrievals"] = retrievals
-    block["retrieval_count"] = len(retrievals)
-    block.setdefault("first_retrieved_at", record["retrieved_at"])
-    block["source"] = record["source"]
-    block["source_url"] = record["source_url"]
-    block["retrieved_at"] = record["retrieved_at"]
-    block["applicability"] = record["applicability"]
-    block["match_confidence"] = record["match_confidence"]
-    block["sources"] = sorted(
-        {str(item) for item in (block.get("sources") or [])} | set(record["sources"])
+    entry["cve_id"] = cve
+    entry["latest"] = record
+    entry["retrievals"] = retrievals
+    entry["retrieval_count"] = len(retrievals)
+    entry.setdefault("first_retrieved_at", record["retrieved_at"])
+    entry["source"] = record["source"]
+    entry["source_url"] = record["source_url"]
+    entry["retrieved_at"] = record["retrieved_at"]
+    entry["applicability"] = record["applicability"]
+    entry["match_confidence"] = record["match_confidence"]
+    entry["sources"] = sorted(
+        {str(item) for item in (entry.get("sources") or [])} | set(record["sources"])
     )
+    records[cve] = entry
+
+    block["cves"] = records
+    block["cve_ids"] = sorted(records)
+    # Keep the legacy top-level fields pointing at the CVE just merged, so
+    # readers that only know the old shape still find current intelligence.
+    for key in (
+        "cve_id",
+        "latest",
+        "retrievals",
+        "retrieval_count",
+        "first_retrieved_at",
+        "source",
+        "source_url",
+        "retrieved_at",
+        "applicability",
+        "match_confidence",
+        "sources",
+    ):
+        if key in entry:
+            block[key] = copy.deepcopy(entry[key])
     block["verification_effect"] = "none"
     block["note"] = INTELLIGENCE_NOTE
     evidence["threat_intel"] = block
@@ -543,11 +718,64 @@ def cve_verification_allowed(finding: dict, cve_id: str) -> tuple[bool, str]:
             f"the evidence-to-CVE association names contract {declared!r}, "
             f"not {contract!r}"
         )
+    # The association must name the verifier that actually ran this CVE-specific
+    # proof; scanner/LLM metadata on its own is not that provenance.
+    generated_by = str(association.get("generated_by") or "").strip()
+    verifier_id = str(evidence.get("verifier_id") or "").strip()
+    if not verifier_id or generated_by != verifier_id:
+        return False, (
+            "the evidence-to-CVE association was not generated by the "
+            "verifier that ran the proof"
+        )
+    declared_verifier = str(association.get("verifier_id") or "").strip()
+    if declared_verifier and declared_verifier != verifier_id:
+        return False, (
+            f"the evidence-to-CVE association names verifier {declared_verifier!r}, "
+            f"not {verifier_id!r}"
+        )
+    declared_version = str(association.get("verifier_version") or "").strip()
+    proof_version = str(evidence.get("verifier_version") or "").strip()
+    if declared_version and proof_version and declared_version != proof_version:
+        return False, "the evidence-to-CVE association names another verifier version"
+
+    # A generic reproduction contract has no CVE-specific procedure. The
+    # contract id (or one of its declared aliases) must explicitly name this
+    # CVE, so a passing SQLi/lfi verifier cannot verify a Log4j CVE merely
+    # because the reproduction happened to work.
+    if cve.lower() not in contract.lower():
+        return False, (
+            f"contract {contract!r} is not a CVE-specific verification "
+            f"procedure for {cve}"
+        )
+
     refs = association.get("evidence_refs")
     if isinstance(refs, str):
         refs = [refs]
     if not isinstance(refs, list) or not refs:
         return False, "the evidence-to-CVE association names no evidence reference"
+    def _ref_list(value: Any) -> list[Any]:
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, (list, tuple, set)):
+            return list(value)
+        return []
+
+    current_refs = {
+        str(ref).strip()
+        for ref in _ref_list(evidence.get("proof_evidence_refs"))
+        + _ref_list(evidence.get("proof_control_refs"))
+        if str(ref).strip()
+    }
+    not_current = [
+        str(ref)
+        for ref in refs
+        if str(ref).strip() not in current_refs
+    ]
+    if not_current:
+        return False, (
+            "the evidence-to-CVE association names evidence that is not part "
+            f"of the current verification result: {', '.join(not_current)}"
+        )
     unresolved = [
         str(ref) for ref in refs if not _evidence_ref_present(evidence, ref)
     ]

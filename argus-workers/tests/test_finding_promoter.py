@@ -7,12 +7,20 @@ failed/inconclusive/unsupported verification cannot be promoted by calling the
 promoter again.
 """
 
+from dataclasses import replace
+
 import pytest
 
 from tools.verification.contracts import contract_by_id
 from tools.verification.finding_promoter import promote_finding
 
 SQLI_CONTRACT = contract_by_id("sql-injection-differential-response")
+CVE_CONTRACT = replace(
+    SQLI_CONTRACT,
+    contract_id="cve-2021-44228-reproduction",
+    category="CVE-2021-44228",
+    aliases=("cve-2021-44228",),
+)
 
 
 def make_finding() -> dict:
@@ -159,34 +167,67 @@ class TestCvePromotionNeedsItsOwnAssociation:
         assert promoted["verification"] == "NEEDS_REVIEW"
         assert promoted["proof_status"] == "reproduced"
 
-    def test_explicit_association_confirms_the_cve(self):
+    def test_the_verifier_writes_the_association_for_a_cve_specific_contract(self):
+        """The positive path goes through promotion, never a supplied block."""
+        finding = make_cve_finding()
+        assert "cve_evidence" not in finding["evidence"]
+
+        promoted = promote_finding(
+            finding,
+            confidence=0.5,
+            reproduced=True,
+            evidence_refs=["request", "response"],
+            contract=CVE_CONTRACT,
+        )
+
+        assert promoted["status"] == "CONFIRMED"
+        assert promoted["verification"] == "REPRODUCED"
+        assert promoted["verification_contract_id"] == CVE_CONTRACT.contract_id
+        associations = promoted["evidence"]["cve_evidence"]
+        assert [item["cve_id"] for item in associations] == ["CVE-2021-44228"]
+        assert associations[0]["generated_by"] == CVE_CONTRACT.verifier_id
+        assert associations[0]["contract_id"] == CVE_CONTRACT.contract_id
+        assert associations[0]["evidence_refs"] == ["request", "response"]
+
+    def test_a_stale_association_from_another_run_is_not_reused(self):
+        """Only this run's provenance survives, even on a matching CVE."""
+        promoted = promote_finding(
+            make_cve_finding(
+                history={"recorded_at": "2020-01-01T00:00:00+00:00"},
+                cve_evidence=[
+                    {
+                        "cve_id": "CVE-2021-44228",
+                        "contract_id": CVE_CONTRACT.contract_id,
+                        "generated_by": CVE_CONTRACT.verifier_id,
+                        "evidence_refs": ["request", "response"],
+                        "recorded_at": "2020-01-01T00:00:00+00:00",
+                    }
+                ],
+            ),
+            confidence=0.5,
+            reproduced=True,
+            evidence_refs=["request"],
+            contract=CVE_CONTRACT,
+        )
+
+        assert promoted["status"] == "CONFIRMED"
+        association = promoted["evidence"]["cve_evidence"][0]
+        assert association["evidence_refs"] == ["request"]
+        assert association["recorded_at"] != "2020-01-01T00:00:00+00:00"
+        assert promoted["evidence"]["history"] == {
+            "recorded_at": "2020-01-01T00:00:00+00:00"
+        }
+
+    def test_generic_contract_does_not_confirm_a_cve(self):
         promoted = promote_finding(
             make_cve_finding(
                 cve_evidence=[
                     {
                         "cve_id": "CVE-2021-44228",
-                        "contract_id": "sql-injection-differential-response",
-                        "evidence_refs": ["request", "response"],
-                    }
-                ]
-            ),
-            confidence=0.5,
-            reproduced=True,
-            evidence_refs=["evidence/pkg-1/har.har"],
-            contract=SQLI_CONTRACT,
-        )
-
-        assert promoted["status"] == "CONFIRMED"
-        assert promoted["verification"] == "REPRODUCED"
-
-    def test_association_for_another_cve_does_not_confirm(self):
-        promoted = promote_finding(
-            make_cve_finding(
-                cve_evidence=[
-                    {
-                        "cve_id": "CVE-2023-1111",
-                        "contract_id": "sql-injection-differential-response",
-                        "evidence_refs": ["request", "response"],
+                        "contract_id": SQLI_CONTRACT.contract_id,
+                        "verifier_id": SQLI_CONTRACT.verifier_id,
+                        "generated_by": SQLI_CONTRACT.verifier_id,
+                        "evidence_refs": ["evidence/pkg-1/har.har"],
                     }
                 ]
             ),
@@ -198,6 +239,37 @@ class TestCvePromotionNeedsItsOwnAssociation:
 
         assert promoted["status"] == "PENDING"
         assert promoted["verification"] == "NEEDS_REVIEW"
+
+    def test_a_second_cve_without_its_own_contract_blocks_confirmation(self):
+        promoted = promote_finding(
+            make_cve_finding(
+                cve_ids=["CVE-2021-44228", "CVE-2023-1111"],
+            ),
+            confidence=0.5,
+            reproduced=True,
+            evidence_refs=["request", "response"],
+            contract=CVE_CONTRACT,
+        )
+
+        assert promoted["status"] == "PENDING"
+        assert promoted["verification"] == "NEEDS_REVIEW"
+
+    def test_no_catalogue_contract_can_verify_a_cve_today(self):
+        """Argus has no CVE-specific verifier, so a CVE stays PENDING.
+
+        When one is added it must arrive as a catalogue contract whose id,
+        category or aliases name the CVE; the promoter then writes the
+        association itself. Nothing here confirms on scanner metadata alone.
+        """
+        from tools.verification.contracts import contracts
+
+        labels = [
+            label
+            for contract in contracts()
+            for label in (contract.contract_id, contract.category, *contract.aliases)
+            if "cve-" in label.lower()
+        ]
+        assert labels == []
 
 
 class TestProofTravelsWithTheRow:
