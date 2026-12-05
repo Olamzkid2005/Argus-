@@ -402,7 +402,7 @@ to the module total.
 - `tests/test_finding_dedup.py`
 - `tests/test_finding_persistence_service.py`
 - `tests/test_finding_promoter.py`
-- `tests/test_finding_repository.py`
+- `tests/test_finding_repository.py` — needs PostgreSQL
 - `tests/test_graph_claims.py`
 - `tests/test_graph_ingestion.py`
 - `tests/test_graph_repository.py`
