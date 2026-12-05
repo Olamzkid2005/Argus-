@@ -1,0 +1,333 @@
+{
+  "schema_version": 1,
+  "vocabulary_id": "argus-threat-vocabulary",
+  "vocabulary_version": "1.0.0",
+  "scope": "Threat-intelligence vocabulary: a curated subset of MITRE ATT&CK Enterprise techniques and the deterministic rules that connect a finding to one. It is not a coverage taxonomy, not a detection-success record and not an execution plan.",
+  "mapping_semantics": {
+    "observed": "The captured evidence shows the behaviour the technique describes actually happening against the target during this assessment: a verifier reproduced the issue under a named verification contract and captured the artifacts that contract requires.",
+    "inferred": "The finding shows a condition an adversary could use. It is not proof that the technique occurred, not proof that the target is exploitable, not a detection success, and never authorisation to act.",
+    "forbidden_in_inferred": [
+      "proof",
+      "detection_success",
+      "exploit_instructions",
+      "recommended_actions",
+      "automatic_execution"
+    ]
+  },
+  "phase_9_interface": {
+    "taxonomy_owner": "Phase 9 (security coverage and vulnerability gap analysis)",
+    "rule": "Phase 9 defines its own coverage taxonomy. This file is a threat-intelligence vocabulary and must not be used as, or merged into, a coverage taxonomy.",
+    "consumption": "Phase 9 may reference a mapping by technique_id, vocabulary_version, rule_id and rule_version. It must not re-derive techniques from its coverage categories, and it must not treat an inferred mapping as coverage.",
+    "status": "Phase 9 is not implemented by this vocabulary."
+  },
+  "attack": {
+    "domain": "enterprise-attack",
+    "version": "20.1",
+    "released": "2026-11-05",
+    "source": {
+      "repository": "https://github.com/mitre-attack/attack-stix-data",
+      "ref": "v20.1",
+      "commit": "f59b03ecf828579d5f9e93683ce25b7e2e5fd9d7",
+      "bundle": "enterprise-attack/enterprise-attack-20.1.json",
+      "bundle_url": "https://github.com/mitre-attack/attack-stix-data/blob/v20.1/enterprise-attack/enterprise-attack-20.1.json",
+      "pinned_at": "2026-12-05"
+    },
+    "licence": {
+      "name": "MITRE ATT&CK Terms of Use",
+      "url": "https://attack.mitre.org/resources/terms-of-use/",
+      "grant": "The MITRE Corporation grants a non-exclusive, royalty-free licence to use ATT&CK for research, development and commercial purposes.",
+      "attribution": "© 2026 The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation.",
+      "disclaimer": "MITRE does not claim ATT&CK enumerates all possibilities for the types of actions and behaviours documented as part of its adversary model. Using ATT&CK to address or cover full categories of techniques does not guarantee full defensive coverage."
+    }
+  },
+  "tactics": [
+    { "id": "reconnaissance", "name": "Reconnaissance" },
+    { "id": "resource-development", "name": "Resource Development" },
+    { "id": "initial-access", "name": "Initial Access" },
+    { "id": "execution", "name": "Execution" },
+    { "id": "persistence", "name": "Persistence" },
+    { "id": "privilege-escalation", "name": "Privilege Escalation" },
+    { "id": "defense-evasion", "name": "Defense Evasion" },
+    { "id": "credential-access", "name": "Credential Access" },
+    { "id": "discovery", "name": "Discovery" },
+    { "id": "lateral-movement", "name": "Lateral Movement" },
+    { "id": "collection", "name": "Collection" },
+    { "id": "command-and-control", "name": "Command and Control" },
+    { "id": "exfiltration", "name": "Exfiltration" },
+    { "id": "impact", "name": "Impact" }
+  ],
+  "techniques": [
+    { "technique_id": "T1595", "name": "Active Scanning", "tactics": ["reconnaissance"] },
+    { "technique_id": "T1595.002", "name": "Vulnerability Scanning", "tactics": ["reconnaissance"] },
+    { "technique_id": "T1592", "name": "Gather Victim Host Information", "tactics": ["reconnaissance"] },
+    { "technique_id": "T1592.002", "name": "Software", "tactics": ["reconnaissance"] },
+    { "technique_id": "T1590", "name": "Gather Victim Network Information", "tactics": ["reconnaissance"] },
+    { "technique_id": "T1590.005", "name": "IP Addresses", "tactics": ["reconnaissance"] },
+    { "technique_id": "T1594", "name": "Search Victim-Owned Websites", "tactics": ["reconnaissance"] },
+    { "technique_id": "T1593", "name": "Search Open Websites/Domains", "tactics": ["reconnaissance"] },
+    { "technique_id": "T1596", "name": "Search Open Technical Databases", "tactics": ["reconnaissance"] },
+    { "technique_id": "T1598", "name": "Phishing for Information", "tactics": ["reconnaissance"] },
+    { "technique_id": "T1190", "name": "Exploit Public-Facing Application", "tactics": ["initial-access"] },
+    { "technique_id": "T1189", "name": "Drive-by Compromise", "tactics": ["initial-access"] },
+    { "technique_id": "T1566", "name": "Phishing", "tactics": ["initial-access"] },
+    { "technique_id": "T1133", "name": "External Remote Services", "tactics": ["initial-access", "persistence"] },
+    { "technique_id": "T1078", "name": "Valid Accounts", "tactics": ["initial-access", "persistence", "privilege-escalation", "defense-evasion"] },
+    { "technique_id": "T1078.001", "name": "Default Accounts", "tactics": ["initial-access", "persistence", "privilege-escalation", "defense-evasion"] },
+    { "technique_id": "T1059", "name": "Command and Scripting Interpreter", "tactics": ["execution"] },
+    { "technique_id": "T1059.004", "name": "Unix Shell", "tactics": ["execution"] },
+    { "technique_id": "T1059.007", "name": "JavaScript", "tactics": ["execution"] },
+    { "technique_id": "T1203", "name": "Exploitation for Client Execution", "tactics": ["execution"] },
+    { "technique_id": "T1505.003", "name": "Web Shell", "tactics": ["persistence"] },
+    { "technique_id": "T1068", "name": "Exploitation for Privilege Escalation", "tactics": ["privilege-escalation"] },
+    { "technique_id": "T1548", "name": "Abuse Elevation Control Mechanism", "tactics": ["privilege-escalation", "defense-evasion"] },
+    { "technique_id": "T1552", "name": "Unsecured Credentials", "tactics": ["credential-access"] },
+    { "technique_id": "T1110", "name": "Brute Force", "tactics": ["credential-access"] },
+    { "technique_id": "T1040", "name": "Network Sniffing", "tactics": ["credential-access", "discovery"] },
+    { "technique_id": "T1046", "name": "Network Service Discovery", "tactics": ["discovery"] },
+    { "technique_id": "T1083", "name": "File and Directory Discovery", "tactics": ["discovery"] },
+    { "technique_id": "T1018", "name": "Remote System Discovery", "tactics": ["discovery"] },
+    { "technique_id": "T1518", "name": "Software Discovery", "tactics": ["discovery"] },
+    { "technique_id": "T1005", "name": "Data from Local System", "tactics": ["collection"] },
+    { "technique_id": "T1213", "name": "Data from Information Repositories", "tactics": ["collection"] },
+    { "technique_id": "T1530", "name": "Data from Cloud Storage", "tactics": ["collection"] },
+    { "technique_id": "T1071.001", "name": "Web Protocols", "tactics": ["command-and-control"] },
+    { "technique_id": "T1105", "name": "Ingress Tool Transfer", "tactics": ["command-and-control"] },
+    { "technique_id": "T1571", "name": "Non-Standard Port", "tactics": ["command-and-control"] },
+    { "technique_id": "T1573", "name": "Encrypted Channel", "tactics": ["command-and-control"] },
+    { "technique_id": "T1090", "name": "Proxy", "tactics": ["command-and-control"] },
+    { "technique_id": "T1041", "name": "Exfiltration Over C2 Channel", "tactics": ["exfiltration"] },
+    { "technique_id": "T1567", "name": "Exfiltration Over Web Service", "tactics": ["exfiltration"] },
+    { "technique_id": "T1070", "name": "Indicator Removal", "tactics": ["defense-evasion"] },
+    { "technique_id": "T1027", "name": "Obfuscated Files or Information", "tactics": ["defense-evasion"] },
+    { "technique_id": "T1055", "name": "Process Injection", "tactics": ["defense-evasion", "privilege-escalation"] },
+    { "technique_id": "T1611", "name": "Escape to Host", "tactics": ["privilege-escalation"] },
+    { "technique_id": "T1613", "name": "Container and Resource Discovery", "tactics": ["discovery"] }
+  ],
+  "rules": [
+    {
+      "rule_id": "argus.attack.rule.public-app-exploitation-reproduced",
+      "rule_version": "1.0.0",
+      "technique_id": "T1190",
+      "mapping_kind": "observed",
+      "confidence": 0.75,
+      "summary": "A verifier reproduced exploitation of the public-facing application under a named contract and captured the request and the response.",
+      "match": {
+        "finding_types_any": ["SQL_INJECTION", "SQLI", "LFI", "JWT_ALG_NONE", "JWT_HMAC_ALGORITHM"],
+        "requires": [
+          { "kind": "proof_status_in", "values": ["reproduced"] },
+          {
+            "kind": "contract_id_in",
+            "values": [
+              "sql-injection-differential-response",
+              "lfi-path-traversal-differential",
+              "jwt-none-algorithm-http"
+            ]
+          },
+          { "kind": "evidence_key_all", "keys": ["request", "response"] }
+        ]
+      },
+      "evidence_refs": [
+        "evidence.proof_status",
+        "evidence.contract_id",
+        "evidence.request",
+        "evidence.response"
+      ]
+    },
+    {
+      "rule_id": "argus.attack.rule.public-app-vulnerability-present",
+      "rule_version": "1.0.0",
+      "technique_id": "T1190",
+      "mapping_kind": "inferred",
+      "confidence": 0.4,
+      "summary": "A weakness that an adversary could exploit through the public-facing application was reported without reproduction evidence.",
+      "match": {
+        "finding_types_any": [
+          "SQL_INJECTION",
+          "SQLI",
+          "LFI",
+          "JWT_ALG_NONE",
+          "JWT_HMAC_ALGORITHM",
+          "JWT_PRIVILEGE_ESCALATION",
+          "JWT_ALGORITHM_CONFUSION",
+          "CSRF",
+          "OPEN_REDIRECT",
+          "UNVALIDATED_REDIRECT",
+          "SSRF",
+          "XXE",
+          "COMMAND_INJECTION",
+          "SSTI",
+          "IDOR",
+          "BOLA",
+          "API_BOLA",
+          "API_AUTH_BYPASS",
+          "API_MASS_ASSIGNMENT",
+          "MASS_ASSIGNMENT",
+          "NOSQL_INJECTION",
+          "LDAP_INJECTION",
+          "XPATH_INJECTION",
+          "HTTP_REQUEST_SMUGGLING",
+          "CACHE_POISONING",
+          "HOST_HEADER_INJECTION",
+          "AUTH_BYPASS",
+          "MISSING_AUTH",
+          "MISSING_AUTHENTICATION",
+          "PROTOTYPE_POLLUTION",
+          "WEBSOCKET_INJECTION",
+          "WEBSOCKET_NO_AUTH",
+          "WEBSOCKET_ORIGIN_BYPASS"
+        ],
+        "requires": []
+      },
+      "evidence_refs": ["finding.type"]
+    },
+    {
+      "rule_id": "argus.attack.rule.known-vulnerability-applicable",
+      "rule_version": "1.0.0",
+      "technique_id": "T1190",
+      "mapping_kind": "inferred",
+      "confidence": 0.45,
+      "summary": "A CVE matched the detected version. Applicability is a match, not proof of exploitation: CVSS, EPSS and KEV membership never make this mapping observed.",
+      "match": {
+        "finding_types_any": ["KNOWN_VULNERABILITY"],
+        "requires": []
+      },
+      "evidence_refs": ["evidence.cve_id", "evidence.applicability"]
+    },
+    {
+      "rule_id": "argus.attack.rule.known-vulnerability-software-version",
+      "rule_version": "1.0.0",
+      "technique_id": "T1592.002",
+      "mapping_kind": "inferred",
+      "confidence": 0.3,
+      "summary": "A CVE match implies the software version is knowable, which is what a host-information gathering technique seeks; it is not evidence that the gathering occurred.",
+      "match": {
+        "finding_types_any": ["KNOWN_VULNERABILITY"],
+        "requires": []
+      },
+      "evidence_refs": ["evidence.cve_id"]
+    },
+    {
+      "rule_id": "argus.attack.rule.unsecured-credentials-present",
+      "rule_version": "1.0.0",
+      "technique_id": "T1552",
+      "mapping_kind": "inferred",
+      "confidence": 0.5,
+      "summary": "A secret or credential was exposed in a response. Exposure is a condition, not evidence that anyone collected the credential.",
+      "match": {
+        "finding_types_any": [
+          "EXPOSED_SECRET",
+          "HARDCODED_CREDENTIAL",
+          "SECRET_EXPOSURE"
+        ],
+        "requires": []
+      },
+      "evidence_refs": ["finding.type"]
+    },
+    {
+      "rule_id": "argus.attack.rule.default-accounts-present",
+      "rule_version": "1.0.0",
+      "technique_id": "T1078.001",
+      "mapping_kind": "inferred",
+      "confidence": 0.45,
+      "summary": "Default credentials were reported. Accepting them is a possible use of valid default accounts, not evidence that an adversary signed in.",
+      "match": {
+        "finding_types_any": ["DEFAULT_CREDENTIALS"],
+        "requires": []
+      },
+      "evidence_refs": ["finding.type"]
+    },
+    {
+      "rule_id": "argus.attack.rule.software-fingerprint-detected",
+      "rule_version": "1.0.0",
+      "technique_id": "T1592.002",
+      "mapping_kind": "inferred",
+      "confidence": 0.5,
+      "summary": "A technology fingerprint names software and, when the tool reported one, its version. The fingerprint is a condition an adversary could gather.",
+      "match": {
+        "finding_types_any": ["TECHNOLOGY_DETECTED", "TECH_DETECTED"],
+        "requires": []
+      },
+      "evidence_refs": ["evidence.plugins", "evidence.technologies"]
+    },
+    {
+      "rule_id": "argus.attack.rule.api-schema-exposed",
+      "rule_version": "1.0.0",
+      "technique_id": "T1592.002",
+      "mapping_kind": "inferred",
+      "confidence": 0.4,
+      "summary": "An API schema or introspection response was exposed. It describes the software surface an adversary could gather.",
+      "match": {
+        "finding_types_any": [
+          "EXPOSED_OPENAPI_SPEC",
+          "GRAPHQL_INTROSPECTION_ENABLED"
+        ],
+        "requires": []
+      },
+      "evidence_refs": ["finding.endpoint"]
+    },
+    {
+      "rule_id": "argus.attack.rule.web-surface-discovered",
+      "rule_version": "1.0.0",
+      "technique_id": "T1594",
+      "mapping_kind": "inferred",
+      "confidence": 0.4,
+      "summary": "An endpoint, hidden path or parameter was discovered on the target's own site. The discovery shows the surface exists, not that an adversary searched it.",
+      "match": {
+        "finding_types_any": [
+          "HTTP_ENDPOINT",
+          "HIDDEN_ENDPOINT",
+          "PARAMETER_DISCOVERY",
+          "PARAMETER_BEARING_URL"
+        ],
+        "requires": []
+      },
+      "evidence_refs": ["finding.endpoint"]
+    },
+    {
+      "rule_id": "argus.attack.rule.network-footprint-discovered",
+      "rule_version": "1.0.0",
+      "technique_id": "T1590",
+      "mapping_kind": "inferred",
+      "confidence": 0.4,
+      "summary": "A subdomain or DNS record was discovered by an existing recon tool. The record exists; it is not evidence that an adversary enumerated it.",
+      "match": {
+        "finding_types_any": [],
+        "source_tools_any": ["amass", "subfinder", "dnsx"],
+        "requires": []
+      },
+      "evidence_refs": ["finding.endpoint"]
+    },
+    {
+      "rule_id": "argus.attack.rule.open-service-discovered",
+      "rule_version": "1.0.0",
+      "technique_id": "T1046",
+      "mapping_kind": "inferred",
+      "confidence": 0.35,
+      "summary": "A port or service was found open by an existing recon tool. An open service could be discovered by an adversary; the mapping is inferred.",
+      "match": {
+        "finding_types_any": ["OPEN_PORT", "UNENCRYPTED_SERVICE"],
+        "source_tools_any": ["naabu", "nmap", "masscan"],
+        "requires": []
+      },
+      "evidence_refs": ["finding.evidence"]
+    },
+    {
+      "rule_id": "argus.attack.rule.file-or-directory-exposed",
+      "rule_version": "1.0.0",
+      "technique_id": "T1083",
+      "mapping_kind": "inferred",
+      "confidence": 0.4,
+      "summary": "A sensitive file, directory listing or verbose error exposes file and directory structure. Exposure is a condition, not evidence of enumeration.",
+      "match": {
+        "finding_types_any": [
+          "EXPOSED_SENSITIVE_FILE",
+          "DIRECTORY_LISTING",
+          "INFO_LEAKAGE",
+          "VERBOSE_API_ERROR"
+        ],
+        "requires": []
+      },
+      "evidence_refs": ["finding.endpoint"]
+    }
+  ]
+}
