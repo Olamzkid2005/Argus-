@@ -38,8 +38,8 @@ the surviving list, newest evidence first.
    through `previous_package_hash`; the package hash covers those fields, so re-attributing evidence
    fails `verifyPackage()`. When `ARGUS_EVIDENCE_HMAC_KEY` is set, the hash is HMAC-SHA256 rather
    than plain SHA-256, the manifest records the algorithm and a non-secret `signing_key_id`, and
-   `verifyPackage()` requires a matching key: a signed package checked without one is
-   `UNVERIFIABLE`, with the wrong one is `AUTHENTICATION FAILED`, and an unsigned package in a keyed
+   `verifyPackage()` requires a matching key: a package carrying an HMAC, checked without one, is
+   `UNVERIFIABLE`; with the wrong one it is `AUTHENTICATION FAILED`; an unsigned package in a keyed
    environment is `INTACT (UNAUTHENTICATED)` rather than tampered. Retired keys in
    `ARGUS_EVIDENCE_HMAC_KEYS` keep older packages verifiable after a rotation. Still open: no
    append-only event log exists — the chain is reconstructed by scanning the package directory
@@ -639,7 +639,8 @@ after collection makes `verifyPackage()` report `Package hash does not match com
 Since 2026-12-05 that hash can also be keyed, which turns it from an integrity check into an
 authenticity claim. The mechanism is HMAC-SHA256 — a message authentication code under a shared
 secret, not a public-key signature: anyone who can verify a package can also forge one, so the key
-is as sensitive as the evidence. `evidence/signing.ts` is the only module that reads key material,
+is as sensitive as the evidence. (Where this document says "signed" it means "carries an
+HMAC-SHA256", not a digital signature.) `evidence/signing.ts` is the only module that reads key material,
 and both writers plus every verification entry point go through it. `ARGUS_EVIDENCE_HMAC_KEY` is
 decoded deterministically: `hex:`/`utf8:` prefixes, `0x`-hex, bare 64 hex characters (exactly what
 `openssl rand -hex 32` prints, i.e. 32 bytes), otherwise UTF-8 passphrase bytes — anything under 16
@@ -675,7 +676,7 @@ Per item:
 - parent-finding relationships — `parent_finding_id` written by the verification paths,
 - append-only and auditable event history — still absent: the chain is reconstructed by scanning
   `artifacts/*/manifest.json`, and there is no ledger of insertions, reads or exports,
-- signed authenticity rather than integrity-only hashes — wired as described above: setting
+- HMAC authenticity rather than integrity-only hashes — wired as described above: setting
   `ARGUS_EVIDENCE_HMAC_KEY` makes every new package HMAC-SHA256-authenticated and verification
   require the key, with `ARGUS_EVIDENCE_HMAC_KEYS` for retired keys and a `signing_key_id` on every
   signed manifest; packages collected before signing was enabled are reported as unproven, not
