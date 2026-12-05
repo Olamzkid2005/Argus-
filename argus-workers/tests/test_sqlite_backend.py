@@ -457,3 +457,45 @@ class TestSQLiteFindingRepo:
         all_f, total = finding_repo.get_findings_by_engagement(eng_id)
         assert total == 5
         assert {f["type"] for f in all_f} == {f[0] for f in findings_data}
+
+
+class TestSQLiteThreatIntelMerge:
+    """merge_threat_intel writes one block and preserves everything else."""
+
+    @pytest.fixture
+    def eng_repo(self):
+        r = SQLiteEngagementRepo(":memory:")
+        yield r
+        r.close()
+
+    @pytest.fixture
+    def finding_repo(self):
+        r = SQLiteFindingRepo(":memory:")
+        yield r
+        r.close()
+
+    @pytest.fixture
+    def eng_id(self, eng_repo):
+        return _seed_engagement(eng_repo)["id"]
+
+    def test_merge_preserves_other_evidence(self, finding_repo, eng_id):
+        f_id = _seed_finding(finding_repo, eng_id)
+        intel = {"cve_id": "CVE-2021-44228", "retrievals": []}
+
+        assert finding_repo.merge_threat_intel(f_id, intel) is True
+
+        findings, _ = finding_repo.get_findings_by_engagement(eng_id)
+        evidence = findings[0]["evidence"]
+        assert evidence["payload"] == "' OR 1=1 --"
+        assert evidence["status"] == 500
+        assert evidence["threat_intel"] == intel
+        assert findings[0]["severity"] == "HIGH"
+        assert findings[0]["status"] == "UNVERIFIED"
+
+    def test_unknown_finding_returns_false(self, finding_repo):
+        assert finding_repo.merge_threat_intel("missing-id", {}) is False
+
+    def test_non_dict_raises(self, finding_repo, eng_id):
+        f_id = _seed_finding(finding_repo, eng_id)
+        with pytest.raises(ValueError):
+            finding_repo.merge_threat_intel(f_id, "nope")

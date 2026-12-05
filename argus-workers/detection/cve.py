@@ -48,6 +48,11 @@ ENRICHMENT_ENV = "ARGUS_THREAT_INTEL_CVE_ENRICHMENT"
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
+#: Intelligence older than this is refreshed. A re-save inside the window
+#: reuses the stored record instead of paying for another lookup.
+REFRESH_ENV = "ARGUS_THREAT_INTEL_REFRESH_SECONDS"
+DEFAULT_REFRESH_SECONDS = 86400.0
+
 CVE_ID_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
 
 #: How a version match translates into a match confidence. The same scale the
@@ -102,13 +107,54 @@ def is_enrichment_enabled(environ: dict | None = None) -> bool:
     return str(raw or "").strip().lower() in _TRUTHY
 
 
-def _now_iso(now: Any) -> str:
+def _parse_instant(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _now(now: Any) -> datetime:
     if now is None:
-        return datetime.now(UTC).isoformat(timespec="seconds")
+        return datetime.now(UTC)
     if isinstance(now, datetime):
-        moment = now if now.tzinfo else now.replace(tzinfo=UTC)
-        return moment.isoformat(timespec="seconds")
-    return str(now).strip()
+        return now if now.tzinfo else now.replace(tzinfo=UTC)
+    return _parse_instant(now) or datetime.now(UTC)
+
+
+def _now_iso(now: Any) -> str:
+    return _now(now).isoformat(timespec="seconds")
+
+
+def _refresh_seconds(refresh_after_s: float | None) -> float:
+    """The refresh window: explicit, from the environment, or one day."""
+    if refresh_after_s is not None:
+        return max(0.0, float(refresh_after_s))
+    raw = os.environ.get(REFRESH_ENV, "")
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_REFRESH_SECONDS
+
+
+def intel_is_fresh(
+    finding: dict, *, now: datetime, refresh_after_s: float
+) -> bool:
+    """Whether a finding's intelligence was refreshed inside the window."""
+    block = evidence_of(finding).get("threat_intel")
+    if not isinstance(block, dict):
+        return False
+    stamp = _parse_instant(block.get("retrieved_at"))
+    latest = block.get("latest")
+    if stamp is None and isinstance(latest, dict):
+        stamp = _parse_instant(latest.get("retrieved_at"))
+    if stamp is None:
+        return False
+    return (now - stamp).total_seconds() < refresh_after_s
 
 
 def _cve_ids_from(value: Any) -> list[str]:
@@ -178,15 +224,21 @@ def _record(cve_id: str, vuln: dict, retrieved_at: str) -> dict:
     }
 
 
-def _same_retrieval(left: dict, right: dict) -> bool:
-    """Whether two retrievals are the same fetch of the same values."""
+def _same_values(left: dict, right: dict) -> bool:
+    """Whether two retrievals carry the same intelligence.
+
+    The timestamp is deliberately excluded: a refresh that finds the same
+    values updates ``latest`` and ``retrieved_at`` but adds no history entry,
+    so repeated saves cannot grow a record without a change.
+    """
     return (
-        left.get("retrieved_at") == right.get("retrieved_at")
-        and left.get("cve_id") == right.get("cve_id")
+        left.get("cve_id") == right.get("cve_id")
+        and left.get("applicability") == right.get("applicability")
         and (left.get("epss") or {}).get("score") == (right.get("epss") or {}).get("score")
         and (left.get("cisa_kev") or {}).get("listed")
         == (right.get("cisa_kev") or {}).get("listed")
-        and left.get("applicability") == right.get("applicability")
+        and (left.get("cvss") or {}).get("score")
+        == (right.get("cvss") or {}).get("score")
     )
 
 
@@ -201,8 +253,11 @@ def merge_intel(
 
     Only ``evidence.threat_intel`` changes. Every other evidence field, the
     severity, the status and the verification fields are preserved. Previous
-    retrievals are kept in ``retrievals``; a refresh appends rather than
-    overwrites, and ``first_retrieved_at`` never moves.
+    retrievals are kept in ``retrievals``; a refresh that changes the values
+    appends rather than overwrites, and ``first_retrieved_at`` never moves.
+    A refresh that finds the same values updates ``latest`` and
+    ``retrieved_at`` without adding a duplicate, so repeated saves cannot grow
+    the history.
     """
     cve = str(cve_id or "").strip().upper()
     if not CVE_ID_RE.match(cve):
@@ -227,7 +282,7 @@ def merge_intel(
         retrievals.append(dict(block["latest"]))
 
     record = _record(cve, vuln if isinstance(vuln, dict) else {}, timestamp)
-    if not any(_same_retrieval(entry, record) for entry in retrievals):
+    if not any(_same_values(entry, record) for entry in retrievals):
         retrievals.append(record)
 
     block["cve_id"] = cve
@@ -275,14 +330,23 @@ def cve_verification_allowed(finding: dict, cve_id: str) -> tuple[bool, str]:
 
 
 def _unchanged(
-    findings: list[dict], *, enabled: bool, note: str, errors: list[str] | None = None
+    findings: list[dict],
+    *,
+    enabled: bool,
+    note: str,
+    errors: list[str] | None = None,
+    sent: list[str] | None = None,
 ) -> EnrichmentOutcome:
     return EnrichmentOutcome(
         enabled=enabled,
         findings=list(findings),
         errors=list(errors or []),
         external_data={
-            "sent": list(EXTERNAL_DATA_FIELDS) if enabled else [],
+            "sent": (
+                list(sent)
+                if sent is not None
+                else (list(EXTERNAL_DATA_FIELDS) if enabled else [])
+            ),
             "note": EXTERNAL_DATA_NOTE,
         },
         note=note,
@@ -302,6 +366,7 @@ def enrich_findings(
     enabled: bool | None = None,
     finder: Any = None,
     now: Any = None,
+    refresh_after_s: float | None = None,
 ) -> EnrichmentOutcome:
     """Enrich CVE findings with threat intelligence, only when opted in.
 
@@ -311,6 +376,9 @@ def enrich_findings(
         finder: Optional object with ``find(target, products=, cve_ids=)``; the
             tests pass a stub so no request is made.
         now: Optional retrieval timestamp (ISO string or datetime).
+        refresh_after_s: Optional freshness window in seconds (defaults to
+            ``ARGUS_THREAT_INTEL_REFRESH_SECONDS`` or one day). Intelligence
+            younger than the window is reused instead of looked up again.
 
     Returns:
         An :class:`EnrichmentOutcome`. When disabled, or when the lookup
@@ -329,9 +397,28 @@ def enrich_findings(
             ),
         )
 
-    products = collect_products(items)
+    moment = _now(now)
+    window = _refresh_seconds(refresh_after_s)
+    pending = [
+        index
+        for index, finding in enumerate(items)
+        if not intel_is_fresh(finding, now=moment, refresh_after_s=window)
+    ]
+    if not pending:
+        return _unchanged(
+            items,
+            enabled=True,
+            note=(
+                "Intelligence is already fresh for every finding; nothing was "
+                "looked up."
+            ),
+            sent=[],
+        )
+
+    pending_findings = [items[index] for index in pending]
+    products = collect_products(pending_findings)
     cve_ids: list[str] = []
-    for finding in items:
+    for finding in pending_findings:
         for cve_id in finding_cve_ids(finding):
             if cve_id not in cve_ids:
                 cve_ids.append(cve_id)
@@ -341,10 +428,11 @@ def enrich_findings(
             items,
             enabled=True,
             note="No technology version or CVE identifier to look up.",
+            sent=[],
         )
 
-    active_finder = finder or _default_finder()
     try:
+        active_finder = finder or _default_finder()
         report = active_finder.find("", products=products, cve_ids=cve_ids)
     except Exception as exc:  # enrichment must never break an assessment
         logger.warning("CVE enrichment failed: %s", exc)
@@ -353,6 +441,7 @@ def enrich_findings(
             enabled=True,
             note="The CVE lookup failed; findings were left unchanged.",
             errors=[f"lookup failed: {exc}"],
+            sent=[],
         )
 
     errors = [
@@ -368,10 +457,11 @@ def enrich_findings(
         if CVE_ID_RE.match(cve):
             lookup[cve] = vuln
 
-    retrieved_at = _now_iso(now)
+    retrieved_at = moment.isoformat(timespec="seconds")
     enriched = list(items)
     applied: list[dict] = []
-    for index, finding in enumerate(items):
+    for index in pending:
+        finding = items[index]
         matched = [cve for cve in finding_cve_ids(finding) if cve in lookup]
         if not matched:
             continue

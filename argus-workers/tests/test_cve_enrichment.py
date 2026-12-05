@@ -347,3 +347,67 @@ class TestCveVerificationGate:
         allowed, reason = cve_verification_allowed(_verified(), "not-a-cve")
         assert allowed is False
         assert "not a CVE identifier" in reason
+
+
+class TestRefreshWindow:
+    """Fresh intelligence is reused; a value change adds one history entry."""
+
+    @staticmethod
+    def _first(epss_score: float = 0.97) -> dict:
+        return enrich_findings(
+            [_cve_finding()],
+            enabled=True,
+            finder=StubFinder(_report(_vuln(epss={"score": epss_score}))),
+            now="2026-12-01T00:00:00+00:00",
+        ).findings[0]
+
+    def test_fresh_intelligence_is_not_looked_up_again(self):
+        first = self._first()
+        finder = StubFinder()
+        outcome = enrich_findings(
+            [first],
+            enabled=True,
+            finder=finder,
+            now="2026-12-01T01:00:00+00:00",
+        )
+        assert finder.calls == []
+        assert outcome.findings == [first]
+        assert "already fresh" in outcome.note
+
+    def test_stale_intelligence_is_refreshed(self):
+        first = self._first()
+        finder = StubFinder(_report(_vuln()))
+        outcome = enrich_findings(
+            [first],
+            enabled=True,
+            finder=finder,
+            now="2026-12-05T00:00:00+00:00",
+        )
+        assert finder.calls
+        assert outcome.enriched_findings == 1
+
+    def test_unchanged_values_do_not_grow_the_history(self):
+        first = self._first()
+        second = enrich_findings(
+            [first],
+            enabled=True,
+            finder=StubFinder(_report(_vuln())),
+            now="2026-12-05T00:00:00+00:00",
+        ).findings[0]
+        block = second["evidence"]["threat_intel"]
+        assert block["retrieval_count"] == 1
+        assert block["first_retrieved_at"] == "2026-12-01T00:00:00+00:00"
+        assert block["retrieved_at"] == "2026-12-05T00:00:00+00:00"
+
+    def test_explicit_window_can_force_a_refresh(self):
+        first = self._first()
+        finder = StubFinder(_report(_vuln()))
+        outcome = enrich_findings(
+            [first],
+            enabled=True,
+            finder=finder,
+            now="2026-12-01T00:00:01+00:00",
+            refresh_after_s=0,
+        )
+        assert finder.calls
+        assert outcome.enriched_findings == 1

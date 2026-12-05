@@ -393,6 +393,48 @@ class SQLiteFindingRepo:
         # callers (they only check if failures == total for abort decision)
         return 0, len(findings)
 
+    def merge_threat_intel(self, finding_id: str, intel: dict) -> bool:
+        """Merge a threat-intel block into evidence, preserving the rest.
+
+        Only ``evidence.threat_intel`` is replaced; every other evidence key
+        and every severity/status/verification column is left untouched. The
+        caller passes the already-merged block (including its retrieval
+        history), so a refresh appends rather than overwrites.
+
+        Args:
+            finding_id: Finding ID.
+            intel: The merged ``threat_intel`` block for that finding.
+
+        Returns:
+            True when the finding exists and was updated.
+
+        Raises:
+            ValueError: ``intel`` is not a dict.
+        """
+        if not isinstance(intel, dict):
+            raise ValueError("threat intel must be a dict")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT evidence FROM findings WHERE id = ?", (finding_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            evidence = row["evidence"]
+            if isinstance(evidence, str):
+                try:
+                    evidence = json.loads(evidence)
+                except (json.JSONDecodeError, TypeError):
+                    evidence = {}
+            if not isinstance(evidence, dict):
+                evidence = {}
+            evidence["threat_intel"] = intel
+            self._conn.execute(
+                "UPDATE findings SET evidence = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(evidence), _now(), finding_id),
+            )
+            self._conn.commit()
+            return True
+
     def get_findings_by_engagement(
         self,
         engagement_id: str,
