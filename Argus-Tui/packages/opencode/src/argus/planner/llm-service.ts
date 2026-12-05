@@ -45,6 +45,7 @@ import {
   type PlannerTransport,
   type ServerModelRef,
 } from "./opencode-server"
+import { SkillRegistry } from "../skills/registry"
 
 // The transport policy lives with the transport (opencode-server.ts) because
 // the worker handoff must make the same decision; re-exported here so the
@@ -166,6 +167,23 @@ const REPLAN_JSON_SCHEMA = {
 // Re-exported so callers have one import site for planner helpers; the
 // implementation lives with the transport that receives the text.
 export { parseJsonObject } from "./opencode-server"
+
+/**
+ * Live count of imported skill documents for the planner's self-description.
+ *
+ * Derived from the library index at prompt-build time, so the number the model
+ * is told can never drift from what Argus actually holds (the old hard-coded
+ * figure went stale on the last import). The library is statically cached after
+ * first read, so this is cheap per call. Returns undefined when no library is
+ * installed — planning still works without one.
+ */
+function skillDocumentCount(): number | undefined {
+  try {
+    return SkillRegistry.tryLoad()?.skillCount
+  } catch {
+    return undefined
+  }
+}
 
 // ── LLM Planner Service ──────────────────────────────────────────────
 
@@ -409,12 +427,13 @@ export class LLMPlannerService {
           `the capability in suggested_phases (e.g. the GraphQL scanner for a GraphQL target).`,
         ]
       : []
+    const skillDocs = skillDocumentCount()
     const systemPrompt = [
       `You are a security assessment planning assistant integrated into Argus, a penetration testing platform.`,
       `Argus is a complete offensive-security platform, not a single scanner: 74 executable tools run`,
       `through one authoritative execution boundary; 13 machine-checkable verification contracts prove`,
       `findings (SQLi, reflected/stored XSS, BOLA, SSRF, LFI and path traversal, JWT tampering and`,
-      `alg:none, CSRF, secrets exposure, privilege escalation); 665 curated skill documents cover`,
+      `alg:none, CSRF, secrets exposure, privilege escalation); ${skillDocs ? skillDocs + " curated skill documents cover" : "a library of curated skill documents covers"}`,
       `methodology and per-framework playbooks; a pinned MITRE ATT&CK subset (14 tactics, 45 techniques)`,
       `plus CVE/EPSS enrichment; persistent engagement memory with checkpoint/recovery; evidence with`,
       `chain-of-custody and HMAC authentication; and JSON, HTML and PDF reporting with an attack graph.`,
@@ -579,10 +598,11 @@ export class LLMPlannerService {
           toolCatalogue,
         ]
       : []
+    const skillDocs = skillDocumentCount()
     const systemPrompt = [
       `You are a security assessment replanning assistant for the Argus penetration testing platform.`,
       `Argus is a complete offensive-security platform: 74 executable tools behind one execution boundary,`,
-      `13 machine-checkable verification contracts, 665 curated skills, a pinned MITRE ATT&CK subset`,
+      `13 machine-checkable verification contracts, ${skillDocs ? skillDocs + " curated skills" : "a curated skill library"}, a pinned MITRE ATT&CK subset`,
       `(14 tactics, 45 techniques) with CVE/EPSS enrichment, persistent engagement memory, evidence with`,
       `HMAC-authenticated provenance, and JSON/HTML/PDF reporting with an attack graph.`,
       `Replan like a senior consultant: ask what each finding unlocks, prefer the cheapest decisive check`,
