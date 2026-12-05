@@ -17,6 +17,21 @@ import { resolveSigningKey, type SigningKeyInput } from "./signing"
  * module is the single writer for them, and `buildManifest()` is now the one
  * place a package hash is computed — over the provenance as well, so the record
  * cannot be edited without breaking the hash.
+ *
+ * Provenance is taken from trusted execution context. Callers pass the
+ * identity of the component that ran (a verifier's own `name`, the CLI
+ * command, the collector's environment) and the finding/engagement it was run
+ * for. Nothing here reads a finding's description, an LLM response, or any
+ * model-authored text: a finding cannot name its own operator, tool or parent.
+ *
+ * ## What this does and does not provide
+ *
+ * A `previous_package_hash` link plus an optional HMAC proves that a package
+ * was written by the key holder and that it extended a package whose hash it
+ * records. It is **not** an append-only ledger: there is no independently
+ * protected record of the chain tip, so packages can be deleted or truncated
+ * and a chain can be re-linked by anyone holding the key. Treat it as tamper
+ * evidence for individual packages, not as an immutable audit log.
  */
 
 /**
@@ -67,10 +82,17 @@ interface PackageLink {
  * The package hash this package extends: the most recently created *other*
  * package in the same engagement.
  *
+ * Ordering is a total order — `created_at` ascending, ties broken by
+ * `package_id` — so two runs over the same directory pick the same predecessor
+ * regardless of readdir order. It is deterministic, not authoritative: if two
+ * packages share a millisecond, the lexicographically greater id is treated as
+ * later even if it finished first, and nothing prevents a package from being
+ * deleted after the fact.
+ *
  * A rewrite of the same package (verification re-collects into the same
  * package id) is excluded so it links to the package before it rather than to
- * its own stale copy. Unreadable or unsigned manifests are skipped: a broken
- * record must not break the new one.
+ * its own stale copy. Unreadable manifests are skipped: a broken record must
+ * not break the new one.
  */
 export async function previousPackageHash(
   baseDir: string,
@@ -113,12 +135,15 @@ export async function previousPackageHash(
 
 export interface ManifestBuildOptions {
   /**
-   * Key used to sign the package hash.
+   * Key used to authenticate the package hash.
    *
    * Omitted (the normal path) means "use the configured key", i.e.
    * `ARGUS_EVIDENCE_HMAC_KEY` via `resolveSigningKey()`. An explicit `null`
    * forces an unsigned package even when a key is configured, which tests and
    * imports of historical evidence need.
+   *
+   * A configured key that is unusable throws: writing an unsigned package in a
+   * key-configured environment would be a silent downgrade.
    */
   signingKey?: SigningKeyInput | null
 }
@@ -128,11 +153,11 @@ export interface ManifestBuildOptions {
  *
  * The hash is computed last on purpose: `verifyPackage()` recomputes it from
  * the stored manifest, so any provenance written after hashing would mark the
- * package as tampered. `hash_algorithm` is written before hashing for the same
- * reason — it is part of what the hash covers, so a signed package cannot be
- * relabelled as unsigned to skip signature verification.
+ * package as tampered. `hash_algorithm` and `signing_key_id` are written before
+ * hashing for the same reason — they are part of what the hash covers, so a
+ * signed package cannot be relabelled as unsigned to skip authentication.
  *
- * Signing is not optional-by-accident: when `ARGUS_EVIDENCE_HMAC_KEY` is set
+ * Authentication is not optional-by-accident: when a signing key is resolved
  * the digest is an HMAC over the same bytes, and the manifest says so.
  */
 export async function buildManifest(
@@ -144,8 +169,9 @@ export async function buildManifest(
   options: ManifestBuildOptions = {},
 ): Promise<EvidenceManifest> {
   const previous = await previousPackageHash(baseDir, engagementId, packageId)
-  const signingKey =
-    options.signingKey === undefined ? resolveSigningKey() : options.signingKey
+  // undefined → environment, null → explicit opt-out, value → that key.
+  // Throws SigningKeyError for a configured key that cannot be used.
+  const signingKey = resolveSigningKey(options.signingKey)
 
   const manifest: EvidenceManifest = {
     package_id: packageId,
@@ -156,13 +182,14 @@ export async function buildManifest(
     hash_algorithm: signingKey ? HASH_ALGORITHM_HMAC : HASH_ALGORITHM_PLAIN,
     operator: resolveOperator(custody.operator),
   }
+  if (signingKey) manifest.signing_key_id = signingKey.keyId
   if (custody.source_tool) manifest.source_tool = custody.source_tool
   if (custody.phase) manifest.phase = custody.phase
   if (custody.target_url) manifest.target_url = custody.target_url
   if (custody.parent_finding_id) manifest.parent_finding_id = custody.parent_finding_id
   if (previous) manifest.previous_package_hash = previous
 
-  manifest.package_hash = computePackageHash(manifest, artifacts, signingKey ?? null)
+  manifest.package_hash = computePackageHash(manifest, artifacts, signingKey?.key ?? null)
   return manifest
 }
 
@@ -170,6 +197,10 @@ export async function buildManifest(
  * camelCase provenance for the in-memory `EvidencePackage` (shared/types.ts),
  * taken from the persisted manifest when there is one so the two records cannot
  * disagree.
+ *
+ * Every provenance field the manifest carries is mapped here. A field that is
+ * persisted but dropped in this conversion is provenance that silently
+ * disappears from reports even though the hash still covers it.
  */
 export function packageProvenance(
   manifest: EvidenceManifest | null,
@@ -179,13 +210,17 @@ export function packageProvenance(
   sourceTool?: string
   phase?: string
   targetUrl?: string
+  parentFindingId?: string
   previousPackageHash?: string
+  signingKeyId?: string
 } {
   return {
     operator: manifest?.operator ?? resolveOperator(custody.operator),
     sourceTool: manifest?.source_tool ?? custody.source_tool,
     phase: manifest?.phase ?? custody.phase,
     targetUrl: manifest?.target_url ?? custody.target_url,
+    parentFindingId: manifest?.parent_finding_id ?? custody.parent_finding_id,
     previousPackageHash: manifest?.previous_package_hash,
+    signingKeyId: manifest?.signing_key_id,
   }
 }

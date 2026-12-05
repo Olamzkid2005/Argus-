@@ -149,8 +149,14 @@ export interface EvidencePackage {
   phase?: string
   /** Target URL the evidence relates to. */
   targetUrl?: string
-  /** Previous package_id hash for chain-of-custody linkage. */
+  /** Finding this package supports. Persisted as `parent_finding_id`. */
+  parentFindingId?: string
+  /** Previous package hash for chain-of-custody linkage. Persisted as
+   *  `previous_package_hash`; a link, not an append-only ledger. */
   previousPackageHash?: string
+  /** Non-secret key id of the HMAC that authenticated the persisted package,
+   *  when one was signed. */
+  signingKeyId?: string
 }
 
 export type ArtifactType = "screenshot" | "request" | "response" | "har" | "log"
