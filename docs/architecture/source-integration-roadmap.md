@@ -77,20 +77,54 @@ runs) and a CI assertion that every test file maps to a subsystem group.
 
 ### Phase 2 — Threat intelligence and detection vocabulary (S4)
 
+> **Status change (2026-12-05):** architecture approved and implemented on
+> `feat/phase-2-threat-intelligence`. The table keeps the audit's observations; rows are updated
+> where this phase closed them, and the implementation record below says exactly what landed.
+
 | Principle | Existing implementation | Status |
 |---|---|---|
-| Structured threat vocabulary | `intelligence_engine.py`, `orchestrator_pkg/engagement/`, graph claim/goal/intent tables | **Partial** — observations and findings are structured, but there is no threat-category vocabulary |
-| Map detection categories to MITRE ATT&CK | None. MITRE appears only in docs (`advanced-tools-implementation-plan.md` mentions CWE/NVD lookups) | **Missing** |
+| Structured threat vocabulary | `contracts/threat_vocabulary.json` (techniques + rules as data); `detection/vocabulary.py` loads it fail-closed | **Implemented** |
+| Map detection categories to MITRE ATT&CK | `detection/mapping.py` evaluates `contracts/threat_vocabulary.json` at read time; no mapping table, no new finding system | **Implemented** — pinned to ATT&CK Enterprise v20.1 (STIX `v20.1`, commit `f59b03e`) |
 | Reusable detection rules | `custom_rules/`, `semgrep_rules/`, `tools/definitions/*.yaml` | **Partial** — tool rules, not threat detection rules |
-| Threat footprint reporting | `attack_graph.py`, `attack_graph_db.py` model relationships | **Partial** — graph, not a footprint report |
+| Threat footprint reporting | `detection/footprint.py::build_footprint` / `render_markdown`, built only from stored findings; savable through `reporting/exporter.py` (`fmt="markdown"`) | **Implemented** |
 | Associate observations with threat categories | `finding_repository.py`, `models/confidence_scorer.py` score by category (xss, misconfiguration, …) | **Partial** |
-| Separate observed behaviour from inferred threat | Verification contracts distinguish `suspected` from `reproduced` | **Partial** — proof status separates confirmed from unconfirmed, not observed from inferred |
+| Separate observed behaviour from inferred threat | `detection/mapping.py` labels every mapping `observed` or `inferred`; only a captured reproduction under a named verification contract can be observed | **Implemented** — 11 regression tests hold the boundary |
 | Rules updatable independently of the LLM | Tool YAMLs are data, loaded without model involvement | **Implemented** |
-| Rule versioning and provenance | `contracts/verification_contracts.json` carries `version`, `verifier_id`, `verifier_version`; `verification_provenance.py` | **Partial** — verified for verification contracts only, not for detection rules |
+| Rule versioning and provenance | Vocabulary version, `rule_id`, `rule_version` and `attack_version` on every mapping; the loader refuses a short commit or an observed rule without evidence | **Implemented** — extends the verification-contract shape to detection rules |
 | Detections reproducible and independently verifiable | Verification contracts + `verify` command | **Implemented** |
 
-**Gap to close:** a versioned threat-category vocabulary (ATT&CK technique ids as data, not model
-output), and rule versioning extended from verification contracts to detection rules.
+**Implementation record (2026-12-05).** `contracts/threat_vocabulary.json` pins ATT&CK Enterprise
+v20.1 (STIX tag `v20.1`, commit `f59b03ecf828579d5f9e93683ce25b7e2e5fd9d7`, released 2026-11-05)
+and records the MITRE Terms of Use, the licence grant and the required attribution. It holds the
+technique subset and the mapping rules as data, and records the Phase 9 interface.
+`detection/vocabulary.py` loads it fail-closed: a missing catalogue, a short commit, a rule citing an
+unknown technique, or an observed rule with no required evidence raises instead of degrading into an
+empty vocabulary.
+
+`detection/mapping.py` derives mappings at read time, with the vocabulary version, `rule_id` and
+`rule_version` on every mapping. `observed` requires reproduced evidence under a named verification
+contract plus the captured artifacts; everything else is `inferred`. A finding's existence, a CVE
+applicability match, CVSS, EPSS and KEV never produce an observed mapping, and an inferred mapping
+carries no proof, detection-success or execution field.
+
+`detection/products.py` translates WhatWeb/httpx fingerprints into CveFinder products without an
+endpoint or hostname. `detection/cve.py` enriches CVE findings through the existing `CveFinder` and
+`CveEpssCache` only when `ARGUS_THREAT_INTEL_CVE_ENRICHMENT` is truthy (off by default). It sends only
+CVE ids and vendor/product/version strings, writes only `findings.evidence.threat_intel`, preserves
+every other evidence field and the previous retrieval history, and never changes severity, status or
+verification. `cve_verification_allowed` refuses to verify a CVE without reproduced evidence
+associated with that specific CVE.
+
+`detection/footprint.py` builds the footprint report from stored findings only, names what it does not
+claim, and renders Markdown for `reporting/exporter.py`. `finding_repository.py::merge_threat_intel`
+merges the intel block into `evidence` without touching any other column.
+
+**Deviation from hard constraint 3.** Phase 2 proceeded before Phase 9 at the user's direction. The
+two taxonomies are now kept separate rather than merged: Phase 2's vocabulary is a
+*threat-intelligence* vocabulary, and Phase 9 defines its own *coverage* taxonomy. Phase 9 consumes a
+mapping by `technique_id`, `vocabulary_version`, `rule_id` and `rule_version`; it must not treat an
+inferred mapping as coverage or re-derive techniques from its coverage categories. That interface is
+recorded in the contract itself, not assumed.
 
 ---
 
@@ -238,6 +272,12 @@ registries. Cheap, low-risk, and it makes every other phase easier to use.
 **Gap to close:** define the taxonomy from the source before writing code (the plan forbids
 inventing categories), then express the coverage matrix as data.
 
+**Phase 2 interface (2026-12-05).** `contracts/threat_vocabulary.json` now provides the
+threat-intelligence vocabulary this phase will consume. Phase 9 still owns its coverage taxonomy: it
+references a Phase 2 mapping by `technique_id`, `vocabulary_version`, `rule_id` and `rule_version`,
+must not treat an inferred mapping as coverage, and must not re-derive techniques from its coverage
+categories. Phase 9 itself remains unimplemented, and nothing in Phase 2 implements it.
+
 ---
 
 ### Phase 10 — Verification-driven orchestration (S12)
@@ -296,8 +336,13 @@ Phase 0  (this document)
    existing deterministic scope check, not beside it.
 2. **Phase 7 (closeout) before Phase 10.** Parallel verification needs release and recovery to be
    trustworthy first.
-3. **Phase 9 before Phase 2.** Threat categories and coverage categories must agree; deriving both
-   from one taxonomy keeps them from drifting.
+3. **Phase 9 before Phase 2 — deviation approved 2026-12-05.** The user directed Phase 2 to proceed
+   first. Threat categories and coverage categories must still agree, so they are separated rather
+   than merged: Phase 2's vocabulary is a *threat-intelligence* vocabulary (ATT&CK technique ids),
+   and Phase 9 defines its own *coverage* taxonomy. Phase 9 consumes a Phase 2 mapping by
+   `technique_id` + `vocabulary_version` + `rule_id` + `rule_version`, must not treat an inferred
+   mapping as coverage, and must not re-derive techniques from its coverage categories. The drift
+   concern is why the interface is recorded in `contracts/threat_vocabulary.json`.
 4. **Phase 3 after Phase 10.** An invalidation model is only meaningful once every knowledge entry
    has a verification record to invalidate.
 5. **Phase 1 is continuous.** It must not be sequenced last; every other phase adds tests as it lands.
@@ -319,7 +364,7 @@ Phase 0  (this document)
 | 6 | 9 — coverage taxonomy | Needs source inspection first; unblocks 2 and 10 | Medium |
 | 7 | 10 — dedup and fix gate | The substantive verification improvement | **High** |
 | 8 | 3 — memory invalidation and cold reader | Depends on 10's evidence records | Medium |
-| 9 | 2 — threat vocabulary | Depends on 9's taxonomy | Medium |
+| 7 (deviation) | 2 — threat vocabulary | User-directed to proceed before 9; scoped to a threat vocabulary with a recorded Phase 9 interface and no coverage taxonomy | Medium |
 | 10 | 11 — integration and hardening | Whole-programme validation | Low |
 
 Phase 1 runs continuously alongside all of them.
