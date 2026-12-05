@@ -51,10 +51,6 @@ function manifestPath(engagementId: string, packageId: string): string {
   return join(baseDir, engagementId, "artifacts", packageId, "manifest.json")
 }
 
-function readManifest(engagementId: string, packageId: string): EvidenceManifest {
-  return JSON.parse(readFileSync(manifestPath(engagementId, packageId), "utf-8"))
-}
-
 beforeEach(() => {
   baseDir = mkdtempSync(join(tmpdir(), "evidence-signing-test-"))
   savedPrimary = process.env[EVIDENCE_HMAC_KEY_ENV]
