@@ -6,6 +6,12 @@ import { EvidenceCollector } from "../evidence/collector"
 import { verifyPackage } from "../evidence/integrity"
 import { StoragePaths } from "../storage/paths"
 import { EncryptionManager } from "../storage/encryption"
+import type { IntegrityReport } from "../evidence/types"
+
+function signatureLabel(report: IntegrityReport): string {
+  if (report.hashAlgorithm !== "hmac-sha256") return " (unsigned)"
+  return report.signed ? " (signature verified)" : " (signed, signing key unavailable)"
+}
 
 export async function evidenceCommand(
   action: "list" | "show" | "prune" | "verify-package",
@@ -68,6 +74,7 @@ export async function evidenceCommand(
       const result = await verifyPackage(evidenceBaseDir, engagementId, packageId, { masterKey })
       lines.push(`Package ID: ${result.packageId}`)
       lines.push(`Valid: ${result.valid}`)
+      lines.push(`Hash: ${result.hashAlgorithm}${signatureLabel(result)}`)
       const manifestPath = join(evidenceBaseDir, engagementId, "artifacts", packageId, "manifest.json")
       if (existsSync(manifestPath)) {
         const manifest = JSON.parse(readFileSync(manifestPath, "utf-8"))
@@ -116,7 +123,7 @@ export async function evidenceCommand(
       const masterKey = EncryptionManager.getCachedMasterKey() ?? undefined
       const result = await verifyPackage(evidenceBaseDir, engagementId, packageId, { masterKey })
       if (result.valid) {
-        lines.push(`Package ${packageId}: OK (${result.manifestHash})`)
+        lines.push(`Package ${packageId}: OK (${result.hashAlgorithm}, ${result.manifestHash})`)
       } else {
         lines.push(`Package ${packageId}: INVALID`)
         for (const err of result.errors) {

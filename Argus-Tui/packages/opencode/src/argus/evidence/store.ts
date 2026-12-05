@@ -2,7 +2,7 @@ import { readFile, readdir, writeFile, mkdir, stat } from "fs/promises"
 import { join, dirname } from "path"
 import { existsSync } from "fs"
 import type { ChainOfCustodyContext, EvidenceManifest, ArtifactEntry } from "./types"
-import { buildManifest } from "./custody"
+import { buildManifest, type ManifestBuildOptions } from "./custody"
 
 /**
  * ArtifactStore — filesystem-backed evidence storage with manifest tracking.
@@ -30,11 +30,12 @@ export class ArtifactStore {
     findingId: string,
     artifacts: ArtifactEntry[],
     custody: ChainOfCustodyContext = {},
+    options: ManifestBuildOptions = {},
   ): Promise<EvidenceManifest> {
     this.validateId(engagementId, "engagementId")
     this.validateId(findingId, "findingId")
 
-    const manifest = await buildManifest(this.baseDir, engagementId, findingId, artifacts, custody)
+    const manifest = await buildManifest(this.baseDir, engagementId, findingId, artifacts, custody, options)
 
     const pkgDir = join(this.baseDir, engagementId, "artifacts", findingId)
     await this.ensureDir(pkgDir)

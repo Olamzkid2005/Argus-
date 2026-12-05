@@ -64,6 +64,7 @@ describe("ArtifactStore", () => {
         artifacts,
         created_at: manifest.created_at,
         engagement_id: "eng-1",
+        hash_algorithm: "sha256",
         operator: manifest.operator,
         package_hash: "",
         package_id: "find-2",

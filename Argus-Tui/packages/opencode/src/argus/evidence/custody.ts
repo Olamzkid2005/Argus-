@@ -3,7 +3,8 @@ import { existsSync } from "fs"
 import { userInfo } from "os"
 import { join } from "path"
 import type { ArtifactEntry, ChainOfCustodyContext, EvidenceManifest } from "./types"
-import { computePackageHash } from "./hash"
+import { computePackageHash, HASH_ALGORITHM_HMAC, HASH_ALGORITHM_PLAIN } from "./hash"
+import { resolveSigningKey, type SigningKeyInput } from "./signing"
 
 /**
  * Chain-of-custody population.
@@ -110,12 +111,29 @@ export async function previousPackageHash(
   }
 }
 
+export interface ManifestBuildOptions {
+  /**
+   * Key used to sign the package hash.
+   *
+   * Omitted (the normal path) means "use the configured key", i.e.
+   * `ARGUS_EVIDENCE_HMAC_KEY` via `resolveSigningKey()`. An explicit `null`
+   * forces an unsigned package even when a key is configured, which tests and
+   * imports of historical evidence need.
+   */
+  signingKey?: SigningKeyInput | null
+}
+
 /**
  * Build a manifest with its chain-of-custody fields populated, then hash it.
  *
  * The hash is computed last on purpose: `verifyPackage()` recomputes it from
  * the stored manifest, so any provenance written after hashing would mark the
- * package as tampered.
+ * package as tampered. `hash_algorithm` is written before hashing for the same
+ * reason — it is part of what the hash covers, so a signed package cannot be
+ * relabelled as unsigned to skip signature verification.
+ *
+ * Signing is not optional-by-accident: when `ARGUS_EVIDENCE_HMAC_KEY` is set
+ * the digest is an HMAC over the same bytes, and the manifest says so.
  */
 export async function buildManifest(
   baseDir: string,
@@ -123,8 +141,11 @@ export async function buildManifest(
   packageId: string,
   artifacts: ArtifactEntry[],
   custody: ChainOfCustodyContext = {},
+  options: ManifestBuildOptions = {},
 ): Promise<EvidenceManifest> {
   const previous = await previousPackageHash(baseDir, engagementId, packageId)
+  const signingKey =
+    options.signingKey === undefined ? resolveSigningKey() : options.signingKey
 
   const manifest: EvidenceManifest = {
     package_id: packageId,
@@ -132,6 +153,7 @@ export async function buildManifest(
     created_at: new Date().toISOString(),
     artifacts,
     package_hash: "",
+    hash_algorithm: signingKey ? HASH_ALGORITHM_HMAC : HASH_ALGORITHM_PLAIN,
     operator: resolveOperator(custody.operator),
   }
   if (custody.source_tool) manifest.source_tool = custody.source_tool
@@ -140,7 +162,7 @@ export async function buildManifest(
   if (custody.parent_finding_id) manifest.parent_finding_id = custody.parent_finding_id
   if (previous) manifest.previous_package_hash = previous
 
-  manifest.package_hash = computePackageHash(manifest, artifacts)
+  manifest.package_hash = computePackageHash(manifest, artifacts, signingKey ?? null)
   return manifest
 }
 

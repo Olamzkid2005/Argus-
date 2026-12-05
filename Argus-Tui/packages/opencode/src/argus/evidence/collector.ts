@@ -3,7 +3,7 @@ import { join, extname } from "path"
 import { existsSync } from "fs"
 import { createHash, randomBytes } from "crypto"
 import type { ChainOfCustodyContext, EvidenceManifest, ArtifactEntry } from "./types"
-import { buildManifest } from "./custody"
+import { buildManifest, type ManifestBuildOptions } from "./custody"
 import { Confidence } from "../shared/types"
 import { EncryptedFileHandle } from "../storage/encrypted-file"
 import { EncryptionManager } from "../storage/encryption"
@@ -369,12 +369,13 @@ export class EvidenceCollector {
     findingId: string,
     artifacts: ArtifactEntry[],
     custody: ChainOfCustodyContext = {},
+    options: ManifestBuildOptions = {},
   ): Promise<EvidenceManifest> {
     this.validateId(engagementId, "engagementId")
     this.validateId(findingId, "findingId")
     if (!(await this.checkStorageLimit(engagementId))) throw new Error(`Storage limit exceeded for engagement ${engagementId}`)
-    // Provenance is written before the hash, which covers it.
-    const manifest = await buildManifest(this.baseDir, engagementId, findingId, artifacts, custody)
+    // Provenance and the hash algorithm are written before the hash, which covers them.
+    const manifest = await buildManifest(this.baseDir, engagementId, findingId, artifacts, custody, options)
 
     const manifestDir = join(this.baseDir, engagementId, "artifacts", findingId)
     await this.ensureDir(manifestDir)

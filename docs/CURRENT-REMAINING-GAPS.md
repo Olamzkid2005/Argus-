@@ -31,14 +31,17 @@ the surviving list, newest evidence first.
    verification leg refuses to confirm unproven evidence. What is still unproven is the same chain
    over a live assessment's real findings ending in reproduced evidence: with no allowlist supplied
    the supported verifier stops at `blocked`, and unsupported types stop at `unsupported` (§7).
-5. **Chain-of-custody fields are now written, but nothing signs them.** As of 2026-12-05
-   `evidence/custody.ts` populates `operator` (`ARGUS_OPERATOR`, else the OS account),
-   `source_tool`, `phase`, `target_url` and `parent_finding_id` on every package the collector or
-   store writes, and links each package to the previous package in the engagement through
-   `previous_package_hash`; the package hash covers those fields, so re-attributing evidence fails
-   `verifyPackage()`. Still open: no caller supplies `hmacKey`, so hashes prove integrity but not
-   authorship, and no append-only event log exists — the chain is reconstructed by scanning the
-   package directory rather than recorded as a ledger (§10).
+5. **Chain-of-custody fields are written and can be signed, but there is no append-only ledger.**
+   As of 2026-12-05 `evidence/custody.ts` populates `operator` (`ARGUS_OPERATOR`, else the OS
+   account), `source_tool`, `phase`, `target_url` and `parent_finding_id` on every package the
+   collector or store writes, and links each package to the previous package in the engagement
+   through `previous_package_hash`; the package hash covers those fields, so re-attributing evidence
+   fails `verifyPackage()`. When `ARGUS_EVIDENCE_HMAC_KEY` is set, the hash is HMAC-SHA256 rather
+   than plain SHA-256, the manifest records the algorithm, and `verifyPackage()` requires the same
+   key: a signed package checked without it, or with a different key, is invalid. Still open: no
+   append-only event log exists — the chain is reconstructed by scanning the package directory
+   rather than recorded as a ledger — and a single unversioned key means rotating it strands earlier
+   packages (§10).
 6. **Report cross-format consistency and SARIF schema validation.** The TypeScript `argus report`
    has no `--open` (Python does). `unit/reporting/generator.test.ts` tests each format separately
    (the closest to a cross-check is "HTML and SARIF preserve … proof metadata"), but nothing asserts
@@ -615,7 +618,7 @@ Remaining limitations include:
 - no robust blockade/deception model,
 - exploit scripts that may be generated but are not universally executed as verified actions.
 
-### 10. Evidence chain-of-custody is recorded, but not signed or append-only
+### 10. Evidence chain-of-custody is recorded and signed, but not append-only
 
 Hashing, integrity verification and provenance now exist; complete forensic-chain proof still needs
 operational validation. Re-verified 2026-12-05 against `Argus-Tui/packages/opencode/src/argus/`:
@@ -629,6 +632,23 @@ name as `source_tool`, `phase: "verify"`, the resolved endpoint as `target_url` 
 package in the engagement, so a rewritten package links to the package before it rather than to its
 own stale copy. `computePackageHash()` runs last over the populated manifest: editing `source_tool`
 after collection makes `verifyPackage()` report `Package hash does not match computed hash`.
+
+Since 2026-12-05 that hash is also keyed, which is what turns it from an integrity check into an
+authenticity claim. `evidence/signing.ts` resolves a single key — `ARGUS_EVIDENCE_HMAC_KEY`, taken as
+64 hex characters (32 bytes) or as a passphrase of at least 16 bytes, refused below that rather than
+signing with a guessable secret — and both paths use it: `buildManifest()` records
+`hash_algorithm: "hmac-sha256"` and signs with `computePackageHash()`, and `verifyPackage()` resolves
+the same key when the caller passes none, so the write and read paths cannot drift. `hash_algorithm`
+is itself inside the hashed manifest, so relabelling a signed package as `sha256` changes the digest
+instead of skipping signature verification. Verification is fail-closed in both directions: a package
+that declares `hmac-sha256` but has no key available is reported invalid
+(`no signing key is available`) with no digest, and an unsigned package checked while a key *is*
+configured is reported invalid (`authorship cannot be proven`) rather than quietly verified as if the
+key did not matter. A caller may pass key material explicitly — `signingKey` on either writer,
+`hmacKey` on `verifyPackage()` — instead of reading the environment; the signing tests pin both
+paths. `argus evidence show` prints the algorithm and whether the signature was verified alongside
+the verdict; `verify-package` includes the algorithm in its OK line and names the missing key among
+the errors when it cannot verify.
 Per item:
 
 - operator identity — written on every package: `ARGUS_OPERATOR` when set, otherwise the OS account
@@ -639,9 +659,11 @@ Per item:
 - parent-finding relationships — `parent_finding_id` written by the verification paths,
 - append-only and auditable event history — still absent: the chain is reconstructed by scanning
   `artifacts/*/manifest.json`, and there is no ledger of insertions, reads or exports,
-- signed authenticity rather than integrity-only hashes — HMAC-SHA256 support in `hash.ts` still has
-  no production caller: no `hmacKey` is supplied and no key-management story exists for it, so the
-  hash proves integrity, not authorship,
+- signed authenticity rather than integrity-only hashes — wired as described above: setting
+  `ARGUS_EVIDENCE_HMAC_KEY` makes every new package HMAC-SHA256-signed and verification require the
+  key. Residual: there is one key and no key id, so rotating it leaves packages written under the
+  previous key unverifiable, and packages collected before signing was enabled are reported as
+  unproven once a key is configured instead of being re-signed or migrated,
 - encrypted artifact lifecycle and recovery — encrypted evidence flow exists and is tested; crash
   recovery of an in-flight package is not.
 
