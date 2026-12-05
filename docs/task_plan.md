@@ -123,7 +123,7 @@ tool-definitions.yaml           ← must list nuclei
 
 #### Step 0.1 — Audit and sync tool definitions (Python → TypeScript)
 
-Compare the Python `tools/definitions/*.yaml` files (74 tools) against the TypeScript `tool-definitions.yaml` (80 tools). 
+Compare the Python `tools/definitions/*.yaml` files (74 tools) against the TypeScript `tool-definitions.yaml` (80 tools).
 
 **Missing tools to add to TypeScript `tool-definitions.yaml`:**
 
@@ -1195,7 +1195,7 @@ findings: async (args) => {
 }
 ```
 
-**Testing:** 
+**Testing:**
 - Call with known engagement ID → navigates to findings tab
 - Call with ID that has no findings → returns message, doesn't navigate
 - Call with no args when no engagements exist → returns message
@@ -1264,7 +1264,7 @@ onProgress?.({ type: "phase_start", phaseId: phase.id, name: phase.name, total: 
 
 The `ProgressCallback` is a union type — consumers (like the future ScanStore writer) handle each event variant via a switch statement. This keeps `workflow-runner.ts` free of SolidJS imports.
 
-**Testing:** 
+**Testing:**
 - Unit test that the runner emits the correct event sequence for a mock phase list
 - Assert backward compatibility: any existing code passing `(status: string) => void` still compiles (use a transitional union or cast if needed)
 
@@ -1340,7 +1340,7 @@ onMount(() => {
 })
 ```
 
-**Testing:** 
+**Testing:**
 - Mock ScanStore, emit events through writer, assert ScanStore state updates
 - Test recovery: create a RUNNING engagement in SQLite, mount ScanDashboard, assert ScanStore is pre-populated
 
@@ -1974,7 +1974,7 @@ Key decisions:
               ┌──────────────────────┼──────────────────────┐
               ▼                      ▼                      ▼
    Engagement Nav (1)     Live Workflow Viz (2)    Finding Model (3)
-   (depends on tools       (depends on tools        (depends on tools  
+   (depends on tools       (depends on tools        (depends on tools
     producing findings)     producing events)        producing findings)
               │                      │                      │
               └──────────────────────┼──────────────────────┘

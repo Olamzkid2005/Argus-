@@ -8,8 +8,8 @@
 `orchestrator_pkg/planning/hypothesis_planning_bridge.py`, and five test modules
 (`test_hypothesis_engine.py`, `test_hypothesis_pipeline.py`,
 `test_hypothesis_repository.py`, `test_hypothesis_planning_bridge.py`,
-`test_hypothesis_e2e_integration.py`) exist on `master`.  
-**Scope:** `argus-workers` Python runtime (with TypeScript-side hooks documented)  
+`test_hypothesis_e2e_integration.py`) exist on `master`.
+**Scope:** `argus-workers` Python runtime (with TypeScript-side hooks documented)
 **Primary Goal:** Replace the unused `EngagementState.hypotheses: list[str]` placeholder and the trivial CWE/type+host root-cause grouper with a real `HypothesisEngine` that emits ranked, verifiable hypotheses and drives the agent loop toward confirmation or rejection.
 
 ---
@@ -18,9 +18,9 @@
 
 The Autonomous Red Team Readiness Review (`docs/autonomous-red-team-readiness-review.md`, blocker #25) states:
 
-> **No hypothesis generation or root-cause analysis**  
-> Files: `argus-workers/runtime/engagement_state.py`, `tools/correlation/root_cause.py`, `intelligence_engine.py`  
-> Issue: `hypotheses` field is initialized but never used. Root-cause grouping is trivial tuple dedup.  
+> **No hypothesis generation or root-cause analysis**
+> Files: `argus-workers/runtime/engagement_state.py`, `tools/correlation/root_cause.py`, `intelligence_engine.py`
+> Issue: `hypotheses` field is initialized but never used. Root-cause grouping is trivial tuple dedup.
 > Fix: Add a `HypothesisEngine` that emits ranked hypotheses and verification steps.
 
 Current state confirmed by code audit:

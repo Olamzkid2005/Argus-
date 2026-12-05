@@ -2,9 +2,9 @@
 
 # Argus Plumbing Fixes & Deferred Capabilities — v4.0
 
-> **Status:** Revised after 8-question stress test (see §Grilling Decision Log)  
+> **Status:** Revised after 8-question stress test (see §Grilling Decision Log)
 > **Last verified against:** `master` branch, commit `87c7ffcd` (2026-12-05). The previously
-> stated range `a1b2c3d..e4f5g6h` was a placeholder — neither object exists in this repository.  
+> stated range `a1b2c3d..e4f5g6h` was a placeholder — neither object exists in this repository.
 > **Verification method:** Line-level source code audit (see §References for file:line citations)
 
 ---
@@ -111,10 +111,10 @@ Each item includes language-specific QA gates:
 
 #### Item 1: Circuit Breaker Config Wiring
 
-**Language:** Python  
-**Existing tests:** None — must create  
-**Pre-test:** `pytest argus-workers/tools/test_tool_runner.py` (new)  
-**Post-test:** Same  
+**Language:** Python
+**Existing tests:** None — must create
+**Pre-test:** `pytest argus-workers/tools/test_tool_runner.py` (new)
+**Post-test:** Same
 **New test files:** `argus-workers/tools/test_tool_runner.py` (≥2 tests: config injection, env isolation)
 
 **Current state:** `ToolCircuitBreakerManager` hardcoded threshold=3, cooldown=300. Config values never injected.
@@ -133,9 +133,9 @@ Each item includes language-specific QA gates:
 
 #### Item 2: Phase Indexing Fragility
 
-**Language:** TypeScript  
-**Existing tests:** `workflow-runner.test.ts`, `engagement-store.test.ts` — run pre/post  
-**Pre-test:** `bun test argus/unit/workflow-runner.test.ts` + `bun test argus/unit/engagement-store.test.ts`  
+**Language:** TypeScript
+**Existing tests:** `workflow-runner.test.ts`, `engagement-store.test.ts` — run pre/post
+**Pre-test:** `bun test argus/unit/workflow-runner.test.ts` + `bun test argus/unit/engagement-store.test.ts`
 **Post-test:** Same + new tests
 
 **Current state:** `completedPhase`/`errorPhase` resolved via array index `i`. Indices shift when replan inserts phases. Latent while replan is stub.
@@ -152,9 +152,9 @@ Each item includes language-specific QA gates:
 
 #### Item 15a: Replanning Interface Design (NEW — Week 1)
 
-**Language:** TypeScript (interface) + Python (contract)  
-**Existing tests:** None — interface-only phase, no implementation to test  
-**Pre-test:** N/A (no runtime code changed)  
+**Language:** TypeScript (interface) + Python (contract)
+**Existing tests:** None — interface-only phase, no implementation to test
+**Pre-test:** N/A (no runtime code changed)
 **Post-test:** N/A
 
 **Current state:** No cross-boundary contract for phase structure. Python receives tool names only, cannot reason about novel phase insertion.
@@ -178,9 +178,9 @@ Each item includes language-specific QA gates:
 
 #### Item 3: Cost Field Dead Metadata + Payload Count Bug
 
-**Language:** TypeScript  
-**Existing tests:** `tool-registry.ts` covered by planner executor tests  
-**Pre-test:** `bun test argus/unit/planner/`  
+**Language:** TypeScript
+**Existing tests:** `tool-registry.ts` covered by planner executor tests
+**Pre-test:** `bun test argus/unit/planner/`
 **Post-test:** Same + new tests for cost filter safety net
 
 **Current state:** `cost` field never used in `selectBest()`. Payload count bug (Bug D) also fixed here.
@@ -201,9 +201,9 @@ Each item includes language-specific QA gates:
 
 #### Item 4: Version Fields Dead in YAML + Doctor Hardcoded Checks
 
-**Language:** TypeScript + YAML  
-**Existing tests:** `doctor.ts` has no direct test file; `workflows/approval.test.ts` covers gate logic  
-**Pre-test:** `bun test argus/unit/workflows/`  
+**Language:** TypeScript + YAML
+**Existing tests:** `doctor.ts` has no direct test file; `workflows/approval.test.ts` covers gate logic
+**Pre-test:** `bun test argus/unit/workflows/`
 **Post-test:** Same + new tests for version field loading
 
 **Current state:** Only `nuclei.yaml` sets version fields. `doctor.ts` has hardcoded `TOOL_VERSION_CHECKS`.
@@ -218,9 +218,9 @@ Each item includes language-specific QA gates:
 
 #### Bug B: Streaming M-07 Investigation + Redis Adapter (conditional)
 
-**Language:** Python  
-**Existing tests:** None — must create  
-**Pre-test:** `pytest argus-workers/test_streaming.py` (new)  
+**Language:** Python
+**Existing tests:** None — must create
+**Pre-test:** `pytest argus-workers/test_streaming.py` (new)
 **Post-test:** Same
 
 **Current state:** SSE-only; Redis removed during M-07 consolidation. Comments at `streaming.py:727,777,867` confirm deliberate removal but don't state rationale.
@@ -242,9 +242,9 @@ Each item includes language-specific QA gates:
 
 #### Item 5: N+1 Queries + Dual-Mode Design for 14b
 
-**Language:** TypeScript  
-**Existing tests:** `store.test.ts` (integration), `engagement-store.test.ts` (unit)  
-**Pre-test:** `bun test argus/integration/store.test.ts` + `bun test argus/unit/engagement-store.test.ts`  
+**Language:** TypeScript
+**Existing tests:** `store.test.ts` (integration), `engagement-store.test.ts` (unit)
+**Pre-test:** `bun test argus/integration/store.test.ts` + `bun test argus/unit/engagement-store.test.ts`
 **Post-test:** Same + new tests for dual-mode
 
 **Current state:** `listEngagements()` then N×`getFindings(e.id)`. `GROUP BY` won't work under 14b.
@@ -263,9 +263,9 @@ Each item includes language-specific QA gates:
 
 #### Item 6: Skeleton Loading + `getEngagementDetail()` Transaction
 
-**Language:** TypeScript  
-**Existing tests:** `engagement-detail.tsx` test coverage unknown  
-**Pre-test:** `bun test argus/`  
+**Language:** TypeScript
+**Existing tests:** `engagement-detail.tsx` test coverage unknown
+**Pre-test:** `bun test argus/`
 **Post-test:** Same
 
 **Current state:** Binary spinner only. 4 separate DB queries on mount.
@@ -280,9 +280,9 @@ Each item includes language-specific QA gates:
 
 #### Item 7: Audit Log Filter Bar
 
-**Language:** TypeScript  
-**Existing tests:** N/A (new UI feature)  
-**Pre-test:** `bun test argus/`  
+**Language:** TypeScript
+**Existing tests:** N/A (new UI feature)
+**Pre-test:** `bun test argus/`
 **Post-test:** Same
 
 **Acceptance criterion:** Filter bar with All / Phase / Tool / Error. Client-side filtering via `createSignal`. Filter persists during session.
@@ -297,10 +297,10 @@ Each item includes language-specific QA gates:
 
 #### Item 8: Playwright BOLA + Generated Script Execution (expanded)
 
-**Language:** TypeScript + Python  
-**Existing tests:** None for credential helper — must create  
-**Pre-test:** `bun test argus/` + `pytest argus-workers/tools/test_credential_helper.py` (new)  
-**Post-test:** Same  
+**Language:** TypeScript + Python
+**Existing tests:** None for credential helper — must create
+**Pre-test:** `bun test argus/` + `pytest argus-workers/tools/test_credential_helper.py` (new)
+**Post-test:** Same
 **New test files:** `argus-workers/tools/test_credential_helper.py` (temp file creation, permissions, cleanup)
 
 **Current state:** `playwright-bola.yaml` params mismatch Python script. `ChainExploitGenerator` scripts persisted but never executed. Both need same credential execution pattern.
@@ -319,9 +319,9 @@ Each item includes language-specific QA gates:
 
 #### Item 14a: Configurable Base Path
 
-**Language:** TypeScript  
-**Existing tests:** `store.test.ts`, `engagement-store.test.ts`  
-**Pre-test:** `bun test argus/`  
+**Language:** TypeScript
+**Existing tests:** `store.test.ts`, `engagement-store.test.ts`
+**Pre-test:** `bun test argus/`
 **Post-test:** Same
 
 **Current state:** 5 hardcoded paths to `~/.argus/`.
@@ -338,10 +338,10 @@ Each item includes language-specific QA gates:
 
 #### Item 15b: Replanning Implementation (activates 15a interface)
 
-**Language:** TypeScript + Python  
-**Existing tests:** None for replanning logic — must create  
-**Pre-test:** `bun test argus/` + `pytest argus-workers/test_replan.py` (new)  
-**Post-test:** Same  
+**Language:** TypeScript + Python
+**Existing tests:** None for replanning logic — must create
+**Pre-test:** `bun test argus/` + `pytest argus-workers/test_replan.py` (new)
+**Post-test:** Same
 **New test files:** `argus-workers/test_replan.py` (phase insertion, capability detection, contract extension)
 
 **Current state:** `_replan()` stub returns `{"status": "done"}`. Phase templates exist (from 15a) but unused. Stubbed fields on `PhaseRecord` are undefined.
@@ -361,10 +361,10 @@ Each item includes language-specific QA gates:
 
 #### Item 9: Global Subprocess Concurrency (corrected)
 
-**Language:** Python  
-**Existing tests:** None — must create  
-**Pre-test:** `pytest argus-workers/test_concurrency.py` (new)  
-**Post-test:** Same  
+**Language:** Python
+**Existing tests:** None — must create
+**Pre-test:** `pytest argus-workers/test_concurrency.py` (new)
+**Post-test:** Same
 **New test files:** `argus-workers/test_concurrency.py` (semaphore behavior, high-cost tool list, per-worker limit)
 
 **Current state (corrected):** `MAX_CONCURRENT_REQUESTS=20` defined but never enforced. Independent `ThreadPoolExecutor`s in recon(8), scan(5) — these are **scheduling threads** (light, I/O-bound), not execution subprocesses. They should remain independent.
@@ -388,9 +388,9 @@ Each item includes language-specific QA gates:
 
 #### Item 10: Docker Networking
 
-**Language:** Config  
-**Existing tests:** None — manual  
-**Pre-test:** N/A  
+**Language:** Config
+**Existing tests:** None — manual
+**Pre-test:** N/A
 **Post-test:** Manual Docker test
 
 **Acceptance criterion:** `extra_hosts: ["host.docker.internal:host-gateway"]` for worker service. Requires Docker 20.10+ on Linux.
@@ -403,9 +403,9 @@ Each item includes language-specific QA gates:
 
 #### Item 11: DNS Pre-Flight Check
 
-**Language:** TypeScript  
-**Existing tests:** N/A — new doctor check  
-**Pre-test:** `bun test argus/`  
+**Language:** TypeScript
+**Existing tests:** N/A — new doctor check
+**Pre-test:** `bun test argus/`
 **Post-test:** Same
 
 **Acceptance criterion:** `doctor.ts` checks `dns.google:53` resolution; emits actionable error with remediation.
@@ -440,9 +440,9 @@ Each item includes language-specific QA gates:
 
 #### Item 14b: Per-Engagement Subdirectories + Encryption Seam
 
-**Language:** TypeScript  
-**Existing tests:** `store.test.ts` (integration), `engagement-store.test.ts` (unit)  
-**Pre-test:** `bun test argus/integration/store.test.ts`  
+**Language:** TypeScript
+**Existing tests:** `store.test.ts` (integration), `engagement-store.test.ts` (unit)
+**Pre-test:** `bun test argus/integration/store.test.ts`
 **Post-test:** Same + migration tests
 
 **Current state:** Single SQLite DB at `~/.argus/argus.db`.

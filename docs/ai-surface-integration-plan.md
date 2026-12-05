@@ -2,10 +2,10 @@
 
 # Argus × ai-surface — Comprehensive Integration Plan
 
-> **Status:** Partially implemented (re-checked 2026-12-05). Landed: `argus-workers/tools/definitions/ai-surface.yaml`, `tools/ai_surface_detector.py` (259 lines), `parsers/parsers/ai_surface.py`, the `source_analysis` phase (`orchestrator_pkg/planning/phases/ai_surface_analysis.py`), and `ai_vuln_scanner.yaml` for the active side. Not landed: the standalone `ai-surface` bridge script and the `src/ai_surface/*` detector modules this document plans to vendor — those are deliverables to be written, not existing files.  
-> **Reference repo:** [apisec-inc/AI-Surface](https://github.com/apisec-inc/AI-Surface) (v1.0.7, cloned to `Argus-repo/AI-Surface/`)  
-> **Target:** Integrate `ai-surface` as a first-class tool in Argus's scanning pipeline  
-> **Total effort (safe, detection-only):** ~4.5 days  
+> **Status:** Partially implemented (re-checked 2026-12-05). Landed: `argus-workers/tools/definitions/ai-surface.yaml`, `tools/ai_surface_detector.py` (259 lines), `parsers/parsers/ai_surface.py`, the `source_analysis` phase (`orchestrator_pkg/planning/phases/ai_surface_analysis.py`), and `ai_vuln_scanner.yaml` for the active side. Not landed: the standalone `ai-surface` bridge script and the `src/ai_surface/*` detector modules this document plans to vendor — those are deliverables to be written, not existing files.
+> **Reference repo:** [apisec-inc/AI-Surface](https://github.com/apisec-inc/AI-Surface) (v1.0.7, cloned to `Argus-repo/AI-Surface/`)
+> **Target:** Integrate `ai-surface` as a first-class tool in Argus's scanning pipeline
+> **Total effort (safe, detection-only):** ~4.5 days
 > **With bridge verification (separately gated):** ~7.5 days
 
 ---
@@ -724,7 +724,7 @@ DEFAULT_CONFIDENCE = 0.5
 def _compute_confidence(verdict: str | None, severity: str | None,
                          has_risk_indicators: bool) -> float:
     """Map ai-surface verdict to a graduated confidence score.
-    
+
     Uses severity as a scaling factor within each verdict range.
     """
     sev_rank = {"critical": 1.0, "high": 0.75, "medium": 0.5, "low": 0.25}
@@ -743,7 +743,7 @@ def _compute_confidence(verdict: str | None, severity: str | None,
 
 def _extract_endpoint(finding: dict) -> str:
     """Extract endpoint from ai-surface finding.
-    
+
     For source code findings (MCP, agents), use the file path.
     For API findings, use the method + path.
     """
@@ -758,7 +758,7 @@ def _extract_endpoint(finding: dict) -> str:
         if method and path:
             return f"{method} {path}"
         return path or files[0] if files else "UNKNOWN"
-    
+
     if files:
         return f"file:{files[0]}"
     return "UNKNOWN"
@@ -766,13 +766,13 @@ def _extract_endpoint(finding: dict) -> str:
 
 def _build_evidence(finding: dict) -> dict:
     """Build structured evidence from the ai-surface finding.
-    
+
     Passes through the full ai-surface finding detail where possible,
     with key fields extracted for easy consumption.
     """
     evidence = finding.get("evidence", {}) or {}
     audit = finding.get("audit")  # May be None
-    
+
     result: dict[str, Any] = {
         "surface": finding.get("surface", ""),
         "category": finding.get("category", ""),
@@ -786,7 +786,7 @@ def _build_evidence(finding: dict) -> dict:
         "risk_indicators": finding.get("risk_indicators", []),
         "permissions": finding.get("permissions", []),
     }
-    
+
     # Add audit details if present (deep-dive findings)
     if audit:
         result["audit"] = {
@@ -796,12 +796,12 @@ def _build_evidence(finding: dict) -> dict:
             "trust_label": audit.get("trust_label", ""),
             "owasp_mappings": audit.get("owasp_mappings", []),
         }
-    
+
     # Add bridges if present
     bridges = finding.get("bridges", [])
     if bridges:
         result["bridges"] = bridges
-    
+
     # Include raw metadata for additional context
     metadata = evidence.get("metadata", {}) or {}
     if metadata:
@@ -810,7 +810,7 @@ def _build_evidence(finding: dict) -> dict:
             k: v for k, v in metadata.items()
             if k not in ()  # Add keys to exclude here
         }
-    
+
     return result
 
 
@@ -819,10 +819,10 @@ class AISurfaceParser(BaseParser):
 
     def parse(self, raw_output: str) -> list[dict]:
         """Parse ai-surface JSON output into Argus finding dicts.
-        
+
         Args:
             raw_output: The raw JSON string from ai-surface --output json.
-            
+
         Returns:
             List of finding dicts conforming to VulnerabilityFinding schema.
         """
@@ -843,7 +843,7 @@ class AISurfaceParser(BaseParser):
             severity = SEVERITY_MAP.get(severity_raw, "INFO") if severity_raw else "INFO"
             verdict = item.get("verdict")
             risk_indicators = item.get("risk_indicators", [])
-            
+
             # Derive type from category + surface name (sanitized)
             surface = item.get("surface", "UNKNOWN")
             finding_type = f"{type_prefix}_{_sanitize_type_name(surface)}"
@@ -874,7 +874,7 @@ class AISurfaceParser(BaseParser):
 
 def _sanitize_type_name(name: str) -> str:
     """Convert a surface name to a safe type suffix.
-    
+
     Example: "MCP Server: stripe-mcp" → "MCP_SERVER_STRIPE_MCP"
     """
     import re
@@ -945,13 +945,13 @@ def test_parse_full_report(sample_fixture_path):
     raw = sample_fixture_path.read_text(encoding="utf-8")
     parser = AISurfaceParser()
     findings = parser.parse(raw)
-    
+
     data = json.loads(raw)
     expected_count = data.get("findings_count", 0)
     assert len(findings) == expected_count, (
         f"Expected {expected_count} findings, got {len(findings)}"
     )
-    
+
     # Verify required fields are present
     for finding in findings:
         assert "type" in finding
@@ -1078,12 +1078,12 @@ In `argus-workers/models/recon_context.py`:
 @dataclass
 class ReconContext:
     # ... existing fields (lines 15-42) ...
-    
+
     # ── AI/LLM surface detection fields (pre-existing) ──
     has_ai_chatbot: bool = False
     ai_endpoints: list[str] = field(default_factory=list)
     llm_provider_detected: str = ""  # e.g. "openai", "anthropic"
-    
+
     # ── AI source analysis fields (NEW) ──
     has_source_access: bool = False
     """Whether source code access is available (from engagement type or repo scan)."""
@@ -1103,7 +1103,7 @@ class ReconContext:
     """Whether model gateways (LiteLLM, etc.) were detected."""
 ```
 
-### 6.2 Update `to_llm_structured()` 
+### 6.2 Update `to_llm_structured()`
 
 The LLM agent uses `to_llm_structured()` for tool selection. Add the new fields:
 
@@ -1111,7 +1111,7 @@ The LLM agent uses `to_llm_structured()` for tool selection. Add the new fields:
 def to_llm_structured(self) -> str:
     data = {
         # ... existing fields ...
-        
+
         # AI surface analysis
         "has_source_access": self.has_source_access,
         "ai_surface_categories": (self.ai_surface_categories or [])[:5],
@@ -1138,7 +1138,7 @@ def build_and_save(
     repo_url: str,
 ) -> ReconContext | None:
     # ... existing logic ...
-    
+
     # ── AI surface analysis (NEW) ──
     ai_surface_findings = [f for f in findings if f.get("source_tool") == "ai-surface"]
     ai_categories: set[str] = set()
@@ -1148,23 +1148,23 @@ def build_and_save(
     has_agents = False
     has_vector = False
     has_gateway = False
-    
+
     for f in ai_surface_findings:
         category = f.get("ai_surface_category") or ""
         if category:
             ai_categories.add(category)
-        
+
         verdict = f.get("ai_surface_verdict")
         if verdict == "confirmed":
             confirmed_risks += 1
         elif verdict == "likely":
             likely_risks += 1
-        
+
         has_mcp = has_mcp or category == "mcp-server"
         has_agents = has_agents or category == "agent-framework"
         has_vector = has_vector or category == "vector-store"
         has_gateway = has_gateway or category == "model-gateway"
-    
+
     # ... set these on the ReconContext if they exist ...
     ctx.ai_surface_categories = sorted(ai_categories)
     ctx.ai_surface_confirmed_risk_count = confirmed_risks
@@ -1230,7 +1230,7 @@ def _render_markdown(self, findings, target, severity_breakdown, top_findings) -
         f"# Security Assessment Report: {target}",
         # ... existing header ...
     ]
-    
+
     # ── AI Attack Surface section ──
     ai_findings = [f for f in findings if f.get("source_tool") == "ai-surface"]
     if ai_findings:
@@ -1241,14 +1241,14 @@ def _render_markdown(self, findings, target, severity_breakdown, top_findings) -
             f"**Total AI surfaces detected:** {len(ai_findings)}",
             "",
         ])
-        
+
         # Group by ai-surface category
         categories = {}
         for f in ai_findings:
             evidence = f.get("evidence", {}) or {}
             cat = evidence.get("category", "unknown")
             categories.setdefault(cat, []).append(f)
-        
+
         for cat, cat_findings in sorted(categories.items()):
             display_name = cat.replace("-", " ").upper()
             lines.extend([
@@ -1264,10 +1264,10 @@ def _render_markdown(self, findings, target, severity_breakdown, top_findings) -
                     badge = "⚠️ CONFIRMED RISK"
                 elif verdict == "likely":
                     badge = "🔍 LIKELY RISK"
-                
+
                 risk_indicators = evidence.get("risk_indicators", [])
                 risk_str = " · ".join(risk_indicators) if risk_indicators else ""
-                
+
                 lines.append(f"- **[{f.get('severity', 'INFO')}]** {f.get('type', 'Unknown')}")
                 if badge:
                     lines.append(f"  {badge}")
@@ -1275,7 +1275,7 @@ def _render_markdown(self, findings, target, severity_breakdown, top_findings) -
                     lines.append(f"  ⚠ {risk_str}")
                 if f.get("endpoint"):
                     lines.append(f"  📍 {f['endpoint']}")
-                
+
                 # Add audit details if available
                 audit = evidence.get("audit")
                 if audit:
@@ -1284,7 +1284,7 @@ def _render_markdown(self, findings, target, severity_breakdown, top_findings) -
                         if rem:
                             lines.append(f"  💡 Fix: {rem}")
                 lines.append("")
-    
+
     # Rest of report follows
     lines.extend([...])
 ```
@@ -1334,7 +1334,7 @@ When ai-surface finds a `CONFIRMED_RISK` MCP server like `stripe-mcp` with `fina
        """
        Attempt a safe, non-destructive call to an MCP tool to verify
        whether the approval gate is genuinely absent at runtime.
-       
+
        Safety constraints:
        - Only read-only tools (no write/delete/refund)
        - Must pass through scope validation
@@ -1381,16 +1381,16 @@ async def verify_mcp_finding(finding: dict, scope: Scope,
                               approval_gates: bool = False) -> dict:
     """
     Attempt runtime verification of an ai-surface MCP finding.
-    
+
     Returns a dict with verification result and audit trail.
     Only runs read-only tools by default.
     """
     evidence = finding.get("evidence", {})
     metadata = (evidence or {}).get("metadata", {})
-    
+
     mcp_source = (metadata or {}).get("mcp_source", "")
     tools = (metadata or {}).get("tools", [])
-    
+
     # Safety check 1: Only read-only tools
     safe_tools = [t for t in tools if _is_read_only_tool(t)]
     if not safe_tools:
@@ -1399,21 +1399,21 @@ async def verify_mcp_finding(finding: dict, scope: Scope,
             "reason": "No read-only tools available for safe verification",
             "risk_tools": tools,
         }
-    
+
     # Safety check 2: Scope validation
     if not scope.is_allowed(mcp_source):
         return {
             "verified": False,
             "reason": f"MCP source {mcp_source} not in allowed scope",
         }
-    
+
     # Safety check 3: Approval gate
     if not approval_gates:
         return {
             "verified": False,
             "reason": "APPROVAL_GATES feature flag not enabled",
         }
-    
+
     # ... actual verification logic ...
 ```
 
