@@ -659,7 +659,9 @@ authorship claim. A signed package with no key is `UNVERIFIABLE (SIGNING KEY UNA
 computed digest; a signed package whose HMAC matches no configured key is `AUTHENTICATION FAILED`,
 which covers both edited metadata and the wrong key — the package alone cannot distinguish them, and
 the recorded key id says which key is needed. Modified artifact bytes fail `integrity` while the
-manifest can still authenticate. Keys used previously can be retained for verification only in
+manifest can still authenticate; to keep that from reading as approval, `evidence show` labels the
+MAC `verified for the manifest only` and adds `Trust: NOT TRUSTWORTHY`, and `verify-package` says
+`TAMPERED (evidence package not trustworthy: contents changed after sealing)`. Keys used previously can be retained for verification only in
 `ARGUS_EVIDENCE_HMAC_KEYS` (comma- or newline-separated), so rotating the primary key does not strand
 older packages; both variables must be backed up, because a package signed with a lost key can never
 be authenticated again. `argus evidence show` prints both answers plus the status; `verify-package`
