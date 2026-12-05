@@ -23,7 +23,11 @@ import logging
 import re
 from datetime import UTC, datetime
 
-from tools.verification.contracts import VerificationContract, check_contract_passed
+from tools.verification.contracts import (
+    VerificationContract,
+    catalogue_mismatch,
+    check_contract_passed,
+)
 from tools.verification.proof_status import (
     ProofResult,
     ProofStatus,
@@ -68,13 +72,18 @@ def _record_cve_associations(
     rather than merged, so an association left by another run cannot be reused
     to confirm a CVE this verification did not test.
 
-    A contract that names no CVE writes nothing, which leaves any CVE the
-    finding carries unverified and the row at ``PENDING``.
+    A contract that names no CVE writes nothing — it drops any association a
+    previous run left behind — which leaves any CVE the finding carries
+    unverified and the row at ``PENDING``.
     """
     from detection.cve import CVE_EVIDENCE_KEY
 
     targets = _contract_cve_targets(contract)
     if not targets:
+        # This run tested no CVE. Anything a previous run associated stays out
+        # of the current proof, so a persisted row cannot claim a CVE was
+        # verified by a procedure that did not test it.
+        evidence.pop(CVE_EVIDENCE_KEY, None)
         return
     recorded_at = datetime.now(UTC).isoformat()
     refs = [*proof.evidence_refs, *proof.control_refs]
@@ -269,6 +278,12 @@ def _confirmation_contract_error(
     """Explain why a `reproduced` claim still cannot confirm the finding."""
     if contract is None:
         return "no versioned verification contract was supplied"
+    # The contract object is caller-supplied, so it is only trustworthy when it
+    # is the catalogue's own contract. A hand-built copy — a generic procedure
+    # relabelled as a CVE reproduction, say — proves nothing a contract did.
+    drift = catalogue_mismatch(contract)
+    if drift:
+        return drift
     if not contract.supports(_PYTHON_IMPLEMENTATION):
         return (
             f"contract {contract.contract_id!r} has no Python implementation; "

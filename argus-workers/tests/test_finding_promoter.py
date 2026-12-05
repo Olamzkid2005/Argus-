@@ -15,7 +15,10 @@ from tools.verification.contracts import contract_by_id
 from tools.verification.finding_promoter import promote_finding
 
 SQLI_CONTRACT = contract_by_id("sql-injection-differential-response")
-CVE_CONTRACT = replace(
+#: A hand-built copy of the SQLi contract relabelled as a Log4Shell procedure.
+#: This is exactly what a scanner or an LLM could fabricate, so no test may
+#: treat it as a CVE-specific verification.
+FORGED_CVE_CONTRACT = replace(
     SQLI_CONTRACT,
     contract_id="cve-2021-44228-reproduction",
     category="CVE-2021-44228",
@@ -167,8 +170,14 @@ class TestCvePromotionNeedsItsOwnAssociation:
         assert promoted["verification"] == "NEEDS_REVIEW"
         assert promoted["proof_status"] == "reproduced"
 
-    def test_the_verifier_writes_the_association_for_a_cve_specific_contract(self):
-        """The positive path goes through promotion, never a supplied block."""
+    def test_the_verifier_only_writes_an_association_for_a_cve_specific_contract(
+        self,
+    ):
+        """No association is written unless a catalogued contract names the CVE.
+
+        Argus has no CVE-specific verifier in the catalogue, so this run leaves
+        the row at PENDING and records nothing a later promotion could reuse.
+        """
         finding = make_cve_finding()
         assert "cve_evidence" not in finding["evidence"]
 
@@ -177,28 +186,44 @@ class TestCvePromotionNeedsItsOwnAssociation:
             confidence=0.5,
             reproduced=True,
             evidence_refs=["request", "response"],
-            contract=CVE_CONTRACT,
+            contract=SQLI_CONTRACT,
         )
 
-        assert promoted["status"] == "CONFIRMED"
-        assert promoted["verification"] == "REPRODUCED"
-        assert promoted["verification_contract_id"] == CVE_CONTRACT.contract_id
-        associations = promoted["evidence"]["cve_evidence"]
-        assert [item["cve_id"] for item in associations] == ["CVE-2021-44228"]
-        assert associations[0]["generated_by"] == CVE_CONTRACT.verifier_id
-        assert associations[0]["contract_id"] == CVE_CONTRACT.contract_id
-        assert associations[0]["evidence_refs"] == ["request", "response"]
+        assert promoted["status"] == "PENDING"
+        assert promoted["verification"] == "NEEDS_REVIEW"
+        assert promoted["verification_contract_id"] == SQLI_CONTRACT.contract_id
+        assert "cve_evidence" not in promoted["evidence"]
+
+    def test_a_relabelled_contract_cannot_verify_a_cve(self):
+        """A SQL injection contract renamed to Log4Shell is still SQL injection.
+
+        The contract object is caller-supplied, so the promoter only trusts the
+        catalogue's own contract. A fabricated id that names the CVE otherwise
+        satisfy every string check, and confirming it would be a fabricated
+        vulnerability.
+        """
+        promoted = promote_finding(
+            make_cve_finding(),
+            confidence=0.5,
+            reproduced=True,
+            evidence_refs=["request", "response"],
+            contract=FORGED_CVE_CONTRACT,
+        )
+
+        assert promoted["status"] == "PENDING"
+        assert promoted["verification"] == "NEEDS_REVIEW"
+        assert "cve_evidence" not in promoted["evidence"]
 
     def test_a_stale_association_from_another_run_is_not_reused(self):
-        """Only this run's provenance survives, even on a matching CVE."""
+        """A previous run's CVE association does not travel into this proof."""
         promoted = promote_finding(
             make_cve_finding(
                 history={"recorded_at": "2020-01-01T00:00:00+00:00"},
                 cve_evidence=[
                     {
                         "cve_id": "CVE-2021-44228",
-                        "contract_id": CVE_CONTRACT.contract_id,
-                        "generated_by": CVE_CONTRACT.verifier_id,
+                        "contract_id": FORGED_CVE_CONTRACT.contract_id,
+                        "generated_by": FORGED_CVE_CONTRACT.verifier_id,
                         "evidence_refs": ["request", "response"],
                         "recorded_at": "2020-01-01T00:00:00+00:00",
                     }
@@ -207,13 +232,11 @@ class TestCvePromotionNeedsItsOwnAssociation:
             confidence=0.5,
             reproduced=True,
             evidence_refs=["request"],
-            contract=CVE_CONTRACT,
+            contract=SQLI_CONTRACT,
         )
 
-        assert promoted["status"] == "CONFIRMED"
-        association = promoted["evidence"]["cve_evidence"][0]
-        assert association["evidence_refs"] == ["request"]
-        assert association["recorded_at"] != "2020-01-01T00:00:00+00:00"
+        assert promoted["status"] == "PENDING"
+        assert "cve_evidence" not in promoted["evidence"]
         assert promoted["evidence"]["history"] == {
             "recorded_at": "2020-01-01T00:00:00+00:00"
         }
@@ -248,7 +271,7 @@ class TestCvePromotionNeedsItsOwnAssociation:
             confidence=0.5,
             reproduced=True,
             evidence_refs=["request", "response"],
-            contract=CVE_CONTRACT,
+            contract=FORGED_CVE_CONTRACT,
         )
 
         assert promoted["status"] == "PENDING"
@@ -270,6 +293,34 @@ class TestCvePromotionNeedsItsOwnAssociation:
             if "cve-" in label.lower()
         ]
         assert labels == []
+
+    def test_a_contract_outside_the_catalogue_never_confirms_anything(self):
+        """Catalogue membership guards every contract-backed confirmation."""
+        promoted = promote_finding(
+            make_finding(),
+            confidence=0.9,
+            reproduced=True,
+            evidence_refs=["artifacts/sqli.html"],
+            contract=replace(
+                SQLI_CONTRACT, contract_id="sql-injection-very-strong"
+            ),
+        )
+
+        assert promoted["status"] == "PENDING"
+        assert promoted["verification"] == "NEEDS_REVIEW"
+
+    def test_a_catalogued_contract_still_confirms_its_own_finding(self):
+        promoted = promote_finding(
+            make_finding(),
+            confidence=0.5,
+            reproduced=True,
+            evidence_refs=["artifacts/sqli.html"],
+            contract=SQLI_CONTRACT,
+        )
+
+        assert promoted["status"] == "CONFIRMED"
+        assert promoted["verification"] == "REPRODUCED"
+        assert promoted["verification_contract_id"] == SQLI_CONTRACT.contract_id
 
 
 class TestProofTravelsWithTheRow:

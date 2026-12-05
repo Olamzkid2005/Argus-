@@ -362,10 +362,16 @@ class TestCveVerificationGate:
         assert allowed is False
         assert "missing captured artifacts" in reason
 
-    def test_reproduced_evidence_for_the_cve_can_verify(self):
+    def test_a_well_formed_association_still_needs_a_catalogued_contract(self):
+        """Every textual check can pass and the claim is still unverified.
+
+        ``_verified()`` names a contract Argus does not ship, which is what a
+        fabricated row looks like. Until a catalogue contract actually describes
+        a CVE-specific procedure, no association can verify that CVE.
+        """
         allowed, reason = cve_verification_allowed(_verified(), "CVE-2021-44228")
-        assert allowed is True
-        assert "reproduced evidence" in reason
+        assert allowed is False
+        assert "not in the verification catalogue" in reason
 
     def test_high_epss_and_kev_never_verify(self):
         finding = merge_intel(
@@ -466,22 +472,23 @@ class TestCveEvidenceAssociation:
         assert "was not captured: raw_response" in reason
 
     def test_association_can_be_keyed_by_cve(self):
-        allowed, reason = cve_verification_allowed(
-            _verified(
-                cve_evidence={
-                    "CVE-2021-44228": {
-                        "contract_id": CVE_CONTRACT_ID,
-                        "verifier_id": CVE_VERIFIER_ID,
-                        "verifier_version": "1.0",
-                        "generated_by": CVE_VERIFIER_ID,
-                        "evidence_refs": ["request", "response"],
-                    }
+        finding = _verified(
+            cve_evidence={
+                "CVE-2021-44228": {
+                    "contract_id": CVE_CONTRACT_ID,
+                    "verifier_id": CVE_VERIFIER_ID,
+                    "verifier_version": "1.0",
+                    "generated_by": CVE_VERIFIER_ID,
+                    "evidence_refs": ["request", "response"],
                 }
-            ),
-            "CVE-2021-44228",
+            }
         )
-        assert allowed is True
-        assert "explicitly associated" in reason
+        assert cve_evidence_for(finding, "CVE-2021-44228")["contract_id"] == (
+            CVE_CONTRACT_ID
+        )
+        allowed, reason = cve_verification_allowed(finding, "CVE-2021-44228")
+        assert allowed is False
+        assert "not in the verification catalogue" in reason
 
     def test_no_association_is_reported_as_absent(self):
         finding = _verified(with_association=False)
@@ -840,6 +847,32 @@ class TestProductDerivedCves:
         )
 
         assert "threat_intel" not in outcome.findings[0]["evidence"]
+
+    def test_an_asset_name_alone_never_assigns_a_cve(self):
+        """A product name cannot say which version is affected.
+
+        A legacy report shape carries only the best match's ``asset`` name. That
+        used to attach the CVE to every finding for the same product, including
+        a fixed release. Ownership now needs the exact per-product match or an
+        explicit CVE identifier on the finding, so nothing is attached here.
+        """
+        affected = _technology_finding("httpx", {"technologies": ["log4j:2.14.1"]})
+        fixed = _technology_finding("httpx", {"technologies": ["log4j:2.17.0"]})
+        report = _report(
+            _vuln(
+                asset="log4j",
+                affected_versions=["versionEndExcluding=2.15.0"],
+            ),
+            discovered=[{"product": "log4j", "detected_version": "2.17.0"}],
+        )
+
+        outcome = enrich_findings(
+            [affected, fixed], enabled=True, finder=StubFinder(report)
+        )
+
+        assert outcome.applied == []
+        assert "threat_intel" not in outcome.findings[0]["evidence"]
+        assert "threat_intel" not in outcome.findings[1]["evidence"]
 
     def test_two_cves_survive_a_single_cve_refresh(self):
         finding = _cve_finding(

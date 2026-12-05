@@ -472,9 +472,9 @@ def cve_owner_indexes(
     another version or an unrelated finding. Every association carries its
     own applicability, and ``not_applicable`` never becomes an applicable
     product match. An explicit CVE identifier already on a finding keeps its
-    previous behaviour. The best-match ``asset`` fallback runs only for a
-    CVE with no per-product evidence at all (an older report shape), so it
-    cannot override newer per-product applicability.
+    previous behaviour. There is deliberately no product-name fallback: a
+    name alone cannot say which version is affected, so the only ways to own
+    a CVE are that exact per-product match or the finding naming the CVE.
     """
     own: dict[int, set[tuple[str, str]]] = {
         index: {
@@ -484,7 +484,6 @@ def cve_owner_indexes(
         for index in pending
     }
     owners: dict[str, set[int]] = {}
-    per_product: set[str] = set()
     applicable = {"confirmed_version_match", "likely_applicable", "potential"}
     for entry in report.get("discovered_products") or []:
         if not isinstance(entry, dict):
@@ -498,7 +497,6 @@ def cve_owner_indexes(
                 text = str(match.get("cve_id") or "").strip().upper()
                 if not CVE_ID_RE.match(text):
                     continue
-                per_product.add(text)
                 if text not in lookup:
                     continue
                 if str(match.get("applicability") or "unknown") not in applicable:
@@ -524,7 +522,6 @@ def cve_owner_indexes(
             text = str(cve or "").strip().upper()
             if not CVE_ID_RE.match(text):
                 continue
-            per_product.add(text)
             if text not in lookup:
                 continue
             if str(lookup[text].get("applicability") or "unknown") not in applicable:
@@ -532,18 +529,6 @@ def cve_owner_indexes(
             for index, keys in own.items():
                 if key in keys:
                     owners.setdefault(text, set()).add(index)
-
-    for cve, vuln in lookup.items():
-        if cve in per_product:
-            continue
-        if str(vuln.get("applicability") or "unknown") not in applicable:
-            continue
-        asset = str(vuln.get("asset") or "").strip().lower()
-        if not asset:
-            continue
-        for index, keys in own.items():
-            if any(name == asset for name, _version in keys):
-                owners.setdefault(cve, set()).add(index)
 
     for index in pending:
         for cve in finding_cve_ids(findings[index]):
@@ -686,7 +671,9 @@ def cve_verification_allowed(finding: dict, cve_id: str) -> tuple[bool, str]:
     Only reproduced evidence *explicitly associated with that CVE* qualifies.
     A generic request/response pair plus a scanner-supplied CVE identifier is
     not that association, and a CVE being applicable, exploited in the wild or
-    scored highly is not evidence about this target.
+    scored highly is not evidence about this target. The contract that produced
+    the evidence must also be a catalogued one, so a fabricated or relabelled
+    contract id cannot stand in for a CVE-specific verifier.
     """
     cve = str(cve_id or "").strip().upper()
     if not CVE_ID_RE.match(cve):
@@ -783,6 +770,16 @@ def cve_verification_allowed(finding: dict, cve_id: str) -> tuple[bool, str]:
         return False, (
             "the evidence-to-CVE association names evidence that was not "
             f"captured: {', '.join(unresolved)}"
+        )
+    # Defence in depth: the stored contract id must still name a real
+    # catalogue contract. A row written by another component, or edited after
+    # the fact, cannot invent a CVE-specific verifier that Argus never shipped.
+    from tools.verification.contracts import contract_by_id
+
+    if contract_by_id(contract) is None:
+        return False, (
+            f"contract {contract!r} is not in the verification catalogue; no "
+            "catalogued verifier ran a CVE-specific proof for this CVE"
         )
     return True, "reproduced evidence explicitly associated with this CVE was captured"
 
