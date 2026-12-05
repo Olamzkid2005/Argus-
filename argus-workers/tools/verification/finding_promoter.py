@@ -137,14 +137,36 @@ def promote_finding(
     ):
         updated["status"] = "CONFIRMED"
         updated["verification"] = "REPRODUCED"
-        logger.info(
-            "Finding %s CONFIRMED (contract=%s v%s, verifier=%s v%s)",
-            finding.get("id", "unknown"),
-            proof.contract_id,
-            proof.contract_version,
-            proof.verifier_id,
-            proof.verifier_version,
-        )
+        # A generic reproduction does not verify every CVE the finding
+        # mentions. When the finding carries CVE identifiers, the verifier
+        # must have written an explicit evidence-to-CVE association for each
+        # of them; otherwise the row stops at PENDING and does not claim the
+        # CVE was verified.
+        from detection.cve import cve_verification_allowed, finding_cve_ids
+
+        unverified = [
+            cve
+            for cve in finding_cve_ids(updated)
+            if not cve_verification_allowed(updated, cve)[0]
+        ]
+        if unverified:
+            updated["status"] = "PENDING"
+            updated["verification"] = "NEEDS_REVIEW"
+            logger.info(
+                "Finding %s not CONFIRMED: no explicit evidence-to-CVE "
+                "association for %s",
+                finding.get("id", "unknown"),
+                ", ".join(unverified),
+            )
+        else:
+            logger.info(
+                "Finding %s CONFIRMED (contract=%s v%s, verifier=%s v%s)",
+                finding.get("id", "unknown"),
+                proof.contract_id,
+                proof.contract_version,
+                proof.verifier_id,
+                proof.verifier_version,
+            )
     elif confidence >= 0.4:
         # Confidence no longer confirms on its own: metadata and error-artifact
         # scores stop at PENDING, which is why a failed verification cannot be

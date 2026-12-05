@@ -19,6 +19,22 @@ def make_finding() -> dict:
     return {"id": "f-1", "status": "PENDING", "confidence": 0.2}
 
 
+def make_cve_finding(**evidence_overrides) -> dict:
+    evidence = {
+        "cve_id": "CVE-2021-44228",
+        "contract_id": "sql-injection-differential-response",
+        "request": {"url": "https://example.test/search?q=%27"},
+        "response": {"status": 200},
+    }
+    evidence.update(evidence_overrides)
+    return {
+        "id": "f-cve",
+        "status": "PENDING",
+        "confidence": 0.2,
+        "evidence": evidence,
+    }
+
+
 class TestPromoteFindingShape:
     """Tests for the promote_finding function."""
 
@@ -125,6 +141,63 @@ class TestLowConfidenceRejection:
 
         assert promoted["status"] == "REJECTED"
         assert promoted["verification"] == "LOW_CONFIDENCE"
+
+
+class TestCvePromotionNeedsItsOwnAssociation:
+    """A reproduced request/response plus a scanner CVE is not a CVE proof."""
+
+    def test_generic_reproduction_plus_scanner_cve_stops_at_pending(self):
+        promoted = promote_finding(
+            make_cve_finding(),
+            confidence=0.5,
+            reproduced=True,
+            evidence_refs=["evidence/pkg-1/har.har"],
+            contract=SQLI_CONTRACT,
+        )
+
+        assert promoted["status"] == "PENDING"
+        assert promoted["verification"] == "NEEDS_REVIEW"
+        assert promoted["proof_status"] == "reproduced"
+
+    def test_explicit_association_confirms_the_cve(self):
+        promoted = promote_finding(
+            make_cve_finding(
+                cve_evidence=[
+                    {
+                        "cve_id": "CVE-2021-44228",
+                        "contract_id": "sql-injection-differential-response",
+                        "evidence_refs": ["request", "response"],
+                    }
+                ]
+            ),
+            confidence=0.5,
+            reproduced=True,
+            evidence_refs=["evidence/pkg-1/har.har"],
+            contract=SQLI_CONTRACT,
+        )
+
+        assert promoted["status"] == "CONFIRMED"
+        assert promoted["verification"] == "REPRODUCED"
+
+    def test_association_for_another_cve_does_not_confirm(self):
+        promoted = promote_finding(
+            make_cve_finding(
+                cve_evidence=[
+                    {
+                        "cve_id": "CVE-2023-1111",
+                        "contract_id": "sql-injection-differential-response",
+                        "evidence_refs": ["request", "response"],
+                    }
+                ]
+            ),
+            confidence=0.5,
+            reproduced=True,
+            evidence_refs=["evidence/pkg-1/har.har"],
+            contract=SQLI_CONTRACT,
+        )
+
+        assert promoted["status"] == "PENDING"
+        assert promoted["verification"] == "NEEDS_REVIEW"
 
 
 class TestProofTravelsWithTheRow:
