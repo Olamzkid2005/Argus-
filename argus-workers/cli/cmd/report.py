@@ -55,6 +55,46 @@ def _display_coverage_report(coverage: dict) -> None:
     print()
 
 
+def _severity_counts(summary: dict | None) -> dict[str, int] | None:
+    """Reduce the stored summary to the severity counts renderers expect.
+
+    ``get_summary_by_engagement`` returns ``{severity: {count, avg_*}}``, while
+    the HTML and PDF renderers expect ``{severity: count}``. Passing the raw
+    summary crashed the renderer on ``sum(severity_breakdown.values())``, so no
+    HTML or PDF report could be produced for an engagement with findings.
+    """
+    if not summary:
+        return None
+    counts: dict[str, int] = {}
+    for severity, value in summary.items():
+        key = str(severity).upper()
+        if key not in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
+            continue
+        if isinstance(value, dict):
+            counts[key] = int(value.get("count") or 0)
+        elif isinstance(value, (int, float)):
+            counts[key] = int(value)
+    return counts or None
+
+
+def _threat_footprint(
+    engagement_id: str, summary: dict | None, findings: list[dict]
+) -> dict | None:
+    """Build the footprint for a report, or None when it cannot be built.
+
+    The footprint is derived from stored findings only, so a failure here must
+    not cost the whole report; it is logged and the report renders without it.
+    """
+    try:
+        from detection.footprint import build_footprint
+
+        target = str((summary or {}).get("target_url") or engagement_id)
+        return build_footprint(target, findings)
+    except Exception as exc:
+        logger.debug("Threat footprint unavailable (non-fatal): %s", exc)
+        return None
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     """Generate a report from existing findings.
 
@@ -139,7 +179,8 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     if fmt in ("html", "pdf"):
         # Build structured report data for rendering
-        severity_breakdown = dict(summary or {}) if summary else None
+        severity_breakdown = _severity_counts(summary)
+        footprint = _threat_footprint(args.engagement_id, summary, findings)
 
         if fmt == "html":
             from reporting.html_report import render_html_report
@@ -150,6 +191,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                 findings=findings,
                 severity_breakdown=severity_breakdown,
                 executive_summary=summary.get("executive_summary", "") if summary else "",
+                threat_footprint=footprint,
             )
         else:  # pdf
             from reporting.pdf_report import render_pdf_report
@@ -160,6 +202,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                 findings=findings,
                 severity_breakdown=severity_breakdown,
                 executive_summary=summary.get("executive_summary", "") if summary else "",
+                threat_footprint=footprint,
             )
 
         from reporting.exporter import save_report

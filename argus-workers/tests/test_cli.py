@@ -568,5 +568,30 @@ class TestLocalRunReporting:
         _set_status(BrokenRepo(), "eng-1", "completed")  # must not raise
 
 
+class TestSeverityCounts:
+    """The report renderers receive counts, not the nested stored summary."""
+
+    def test_reduces_nested_summary_to_counts(self):
+        from cli.cmd.report import _severity_counts
+
+        summary = {
+            "HIGH": {"count": 2, "avg_confidence": 0.9, "avg_cvss": 8.0},
+            "LOW": {"count": 1, "avg_confidence": 0.5, "avg_cvss": 2.0},
+            "unexpected": {"count": 9},
+        }
+        assert _severity_counts(summary) == {"HIGH": 2, "LOW": 1}
+
+    def test_accepts_flat_counts(self):
+        from cli.cmd.report import _severity_counts
+
+        assert _severity_counts({"CRITICAL": 1}) == {"CRITICAL": 1}
+
+    def test_empty_summary_is_none(self):
+        from cli.cmd.report import _severity_counts
+
+        assert _severity_counts(None) is None
+        assert _severity_counts({}) is None
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

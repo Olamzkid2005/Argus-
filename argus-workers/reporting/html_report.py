@@ -545,6 +545,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
 {goal_status_html}
 
+{footprint_section}
+
 {cwe_section}
 
 {compliance_section}
@@ -601,6 +603,112 @@ function copyFix(cmd, btn) {{
 </html>"""
 
 
+def _footprint_section(footprint: dict | None) -> str:
+    """Render the threat footprint, escaping every derived value.
+
+    Nothing raw is added here: the section is a rearrangement of findings the
+    report already carries, and every value passes through :func:`_escape`, so
+    the existing redaction and escaping rules still hold. The section states
+    what it does not claim, so an inferred technique or an applicable CVE
+    cannot be read as proof of exploitability.
+    """
+    if not isinstance(footprint, dict) or not footprint:
+        return ""
+
+    derived = footprint.get("derived_from") or {}
+    assets = footprint.get("assets") or {}
+    vulns = footprint.get("vulnerabilities") or {}
+    attack = footprint.get("attack") or {}
+
+    sources = ", ".join(
+        f"{name}={count}" for name, count in (derived.get("sources") or {}).items()
+    )
+    summary = (
+        f"Derived from {int(derived.get('findings') or 0)} existing finding(s)"
+        + (f" ({sources})" if sources else "")
+        + ". Nothing was re-scanned, re-tested or verified for this section."
+    )
+
+    tech_rows = "".join(
+        "<tr>"
+        f"<td>{_escape(tech.get('product'))}</td>"
+        f"<td>{_escape(tech.get('version') or 'unknown')}</td>"
+        f"<td>{_escape(tech.get('evidence_source'))}</td>"
+        "</tr>"
+        for tech in (assets.get("technologies") or [])[:20]
+    )
+    tech_html = (
+        "<table><thead><tr><th>Product</th><th>Version</th><th>Source</th>"
+        f"</thead><tbody>{tech_rows}</tbody></table>"
+        if tech_rows
+        else '<div class="summary">No technology fingerprint recorded.</div>'
+    )
+
+    cve_rows = "".join(
+        "<tr>"
+        f"<td>{_escape(cve.get('cve_id'))}</td>"
+        f"<td>{_escape(cve.get('applicability') or 'unknown')}</td>"
+        f"<td>{_escape(cve.get('epss_score'))}</td>"
+        f"<td>{'yes' if cve.get('cisa_kev_listed') else 'no'}</td>"
+        f"<td>{'yes' if cve.get('exploitation_evidence') else 'no'}</td>"
+        "</tr>"
+        for cve in (vulns.get("known_cves") or [])[:20]
+    )
+    cve_html = (
+        "<table><thead><tr><th>CVE</th><th>Applicability</th><th>EPSS</th>"
+        "<th>KEV</th><th>Exploitation evidence</th></tr></thead>"
+        f"<tbody>{cve_rows}</tbody></table>"
+        if cve_rows
+        else '<div class="summary">No CVE was reported.</div>'
+    )
+
+    mappings = list(attack.get("observed") or []) + list(attack.get("inferred") or [])
+    mapping_rows = "".join(
+        "<tr>"
+        f"<td>{_escape(mapping.get('technique_id'))}"
+        f" {_escape(mapping.get('technique_name'))}</td>"
+        f"<td>{_escape(mapping.get('mapping_kind'))}</td>"
+        f"<td>{_escape(mapping.get('confidence'))}</td>"
+        f"<td>{_escape(mapping.get('rule_id'))}"
+        f" v{_escape(mapping.get('rule_version'))}</td>"
+        "</tr>"
+        for mapping in mappings[:20]
+    )
+    mapping_html = (
+        "<table><thead><tr><th>Technique</th><th>Kind</th><th>Confidence</th>"
+        f"<th>Rule</th></tr></thead><tbody>{mapping_rows}</tbody></table>"
+        if mapping_rows
+        else '<div class="summary">No finding mapped to a technique.</div>'
+    )
+
+    attack_summary = (
+        f"Vocabulary {attack.get('vocabulary_version')} on ATT&CK "
+        f"{attack.get('attack_version')}; observed "
+        f"{len(attack.get('observed') or [])}, inferred "
+        f"{len(attack.get('inferred') or [])}."
+    )
+
+    caveat_html = "".join(
+        f"<li>{_escape(caveat)}</li>"
+        for caveat in (footprint.get("unsupported_conclusions") or [])
+    )
+    attribution = str(footprint.get("attribution") or "").strip()
+
+    return f"""
+    <h2>🛰️ Threat Footprint</h2>
+    <div class="summary">{_escape(summary)}</div>
+    <h3>Technology</h3>
+    {tech_html}
+    <h3>Known vulnerabilities</h3>
+    {cve_html}
+    <h3>ATT&amp;CK relevance</h3>
+    <div class="summary">{_escape(attack_summary)}</div>
+    {mapping_html}
+    <h3>What this section does not claim</h3>
+    <ul>{caveat_html}</ul>
+    {f'<p>{_escape(attribution)}</p>' if attribution else ''}"""
+
+
 def _goal_status_section(goal_status: dict | None) -> str:
     """Render the operational-completion vs. proof distinction (D5).
 
@@ -653,6 +761,7 @@ def render_html_report(
     severity_breakdown: dict | None = None,
     executive_summary: str = "",
     goal_status: dict | None = None,
+    threat_footprint: dict | None = None,
 ) -> str:
     """Generate a self-contained HTML report — single file, zero external deps.
 
@@ -670,6 +779,10 @@ def render_html_report(
         scan_date: ISO-formatted date string. Auto-generated if None.
         severity_breakdown: Dict of severity -> count. Computed if None.
         executive_summary: Free-text executive summary.
+        goal_status: Optional objective-status mapping.
+        threat_footprint: Optional ``detection.footprint.build_footprint``
+            result. The section is derived from the findings above and adds no
+            new collection.
 
     Returns:
         Complete HTML string (self-contained, no external resources).
@@ -703,6 +816,7 @@ def render_html_report(
         )
 
     goal_status_html = _goal_status_section(goal_status)
+    footprint_html = _footprint_section(threat_footprint)
 
     return _HTML_TEMPLATE.format(
         title=_escape(title),
@@ -714,5 +828,6 @@ def render_html_report(
         compliance_section=compliance_html,
         executive_summary_html=executive_summary_html,
         goal_status_html=goal_status_html,
+        footprint_section=footprint_html,
         findings_rows=findings_html,
     )
