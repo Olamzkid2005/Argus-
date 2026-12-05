@@ -2359,14 +2359,17 @@ class MCPServer:
         `_call_llm_for_action` rejects any tool the registry does not know, so
         candidates are registered before the LLM is asked. Two sources:
 
-        - the phase pipeline (the tools the driver resolved for coverage), and
+        - the phase pipeline, which the driver narrows to the tools that pass
+          its own activation gates before sending it (it is an execution order
+          over eligible tools, not a coverage list), and
         - `selection_tools`, the driver-computed set of every tool eligible for
           the phase after target-type and activation gates.
 
         The second set is what lets a selected skill change *which* eligible tool
         runs, not just their order. It is still the driver's eligibility verdict:
-        the worker never invents a name, the driver rejects an unknown action
-        before dispatch, and authorization still happens on the AEE path.
+        the worker never invents a name, the driver rejects an ineligible or
+        unknown action before dispatch, and authorization still happens on the
+        AEE path.
         """
         registry = ToolRegistry()
 

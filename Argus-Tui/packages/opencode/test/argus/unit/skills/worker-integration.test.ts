@@ -30,21 +30,31 @@ function makePhase(skills?: SkillReference[]): PhaseExecutionRequest {
   }
 }
 
-function makeExecutor(bridge: Record<string, unknown>, options: { extraTools?: Array<{ name: string; capabilities: string[] }> } = {}) {
-  const baseTool = { name: "test-tool", capabilities: ["web_recon"], requires_auth: false, destructive: false, supports_api: false, supports_web: true, timeout_seconds: 30 }
-  const extras = (options.extraTools ?? []).map((tool) => ({
-    name: tool.name,
-    capabilities: tool.capabilities,
+function makeExecutor(
+  bridge: Record<string, unknown>,
+  options: {
+    extraTools?: Array<{ name: string; capabilities: string[] }>
+    /** Listed by the coverage pipeline but excluded by `selectBest()` (gate failure). */
+    gatedPipelineTools?: Array<{ name: string; capabilities: string[] }>
+  } = {},
+) {
+  const build = (name: string, capabilities: string[]) => ({
+    name,
+    capabilities,
     requires_auth: false,
     destructive: false,
     supports_api: false,
     supports_web: true,
     timeout_seconds: 30,
-  }))
+  })
+  const baseTool = build("test-tool", ["web_recon"])
+  const extras = (options.extraTools ?? []).map((tool) => build(tool.name, tool.capabilities))
+  const gated = (options.gatedPipelineTools ?? []).map((tool) => build(tool.name, tool.capabilities))
+  const allTools = [baseTool, ...extras, ...gated]
   const toolRegistry = {
-    getToolsByCapability: () => [baseTool],
+    getToolsByCapability: () => [baseTool, ...gated],
     selectBest: () => [baseTool, ...extras],
-    getTool: (name: string) => [baseTool, ...extras].find((tool) => tool.name === name),
+    getTool: (name: string) => allTools.find((tool) => tool.name === name),
     getToolTimeout: () => 120,
     listTools: () => [],
     load: () => {},
@@ -212,6 +222,40 @@ describe("worker skill delivery", () => {
     // The pipeline still names only the pre-resolved tool; the wider set is
     // explicitly a selection space, not an execution order.
     expect(captured.pipeline.map((step: any) => step.tool)).toEqual(["test-tool"])
+  })
+
+  test("a pipeline tool that fails the phase's gates is neither offered nor dispatchable", async () => {
+    let captured: any
+    const dispatched: string[] = []
+    let call = 0
+    const exec = makeExecutor(
+      {
+        agentInit: async (params: any) => {
+          captured = params
+          return { session_id: "sess-1", plan: ["gated-tool"], reasoning: "test", phase: "phase-skill-1" }
+        },
+        agentNext: async () => {
+          call++
+          // Try the gated tool once, then end the phase.
+          if (call === 1) return { session_id: "sess-1", tool: "gated-tool", reasoning: "gate bypass", done: false }
+          return { session_id: "sess-1", done: true, reasoning: "done" }
+        },
+        callTool: async (name: string) => {
+          dispatched.push(name)
+          return { success: true, data: "ok", durationMs: 5 }
+        },
+      },
+      { gatedPipelineTools: [{ name: "gated-tool", capabilities: ["web_recon"] }] },
+    )
+    exec.loadGates("test")
+    const result = await exec.execute(makePhase())
+    // The coverage pipeline still lists it locally, but the worker never sees it
+    // and the driver refuses to dispatch it.
+    const selection = (captured.selectionTools as Array<{ tool: string }>).map((entry) => entry.tool)
+    expect(selection).not.toContain("gated-tool")
+    expect(captured.pipeline.map((step: any) => step.tool)).not.toContain("gated-tool")
+    expect(dispatched).toEqual([])
+    expect(result.errors.some((error) => error.includes("not eligible for this phase"))).toBe(true)
   })
 
   test("new observations trigger mid-phase skill rediscovery on agent_next", async () => {

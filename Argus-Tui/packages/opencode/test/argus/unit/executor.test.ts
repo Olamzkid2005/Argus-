@@ -140,7 +140,7 @@ describe("InProcessExecutor fixes", () => {
         mockWorkflowRegistry as any,
       )
       executor.loadGates("test")
-      await executor.execute(makePhase({ toolExecution: "llm_driven" as const, requiredCapabilities: [] }))
+      await executor.execute(makePhase({ toolExecution: "llm_driven" as const, requiredCapabilities: [Capability.WEB_RECON] }))
       expect(capturedTimeout).toBe(600_000)
     })
 
@@ -162,7 +162,7 @@ describe("InProcessExecutor fixes", () => {
         mockWorkflowRegistry as any,
       )
       executor.loadGates("test")
-      await executor.execute(makePhase({ toolExecution: "llm_driven" as const, requiredCapabilities: [] }))
+      await executor.execute(makePhase({ toolExecution: "llm_driven" as const, requiredCapabilities: [Capability.WEB_RECON] }))
       expect(capturedTimeout).toBe(120_000)
     })
   })

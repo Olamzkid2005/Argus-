@@ -98,7 +98,18 @@ export async function skillCommand(action: Action, args: string[], options: Skil
 
 /** Non-zero exit for a failed integrity check, so CI and scripts can gate on it. */
 export function skillCommandExitCode(action: string, output: string, options: SkillCommandOptions): number {
-  if (action !== "verify" || options.json) return 0
+  if (action !== "verify") return 0
+  // The exit code must describe the verification result in both output modes:
+  // `--json` changes the rendering, never whether a failed library looks fine
+  // to a script reading `$?`.
+  if (options.json) {
+    try {
+      const report = JSON.parse(output) as { ok?: unknown }
+      return report.ok === true ? 0 : 1
+    } catch {
+      return 1
+    }
+  }
   return output.startsWith("Skill library integrity: OK") ? 0 : 1
 }
 

@@ -697,6 +697,13 @@ describe("InProcessExecutor", () => {
 
       const blockedRegistry = {
         ...mockToolRegistry,
+        // The phase's eligibility verdict (what the real `selectBest` would
+        // return): the worker-blocked tool is absent, the runnable one is
+        // present. A hybrid phase may only choose from this set.
+        selectBest: (caps: string[] = []) =>
+          ["high-sig-tool"]
+            .map((name) => mockToolRegistry.getTool(name))
+            .filter((def) => def !== undefined && caps.some((cap) => def.capabilities.includes(cap))),
         getWorkerBlockReason: (name: string) =>
           name === "test-tool" ? "binary not installed on the worker PATH" : undefined,
         isWorkerBlocked: (name: string) => name === "test-tool",

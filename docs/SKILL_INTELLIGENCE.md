@@ -161,8 +161,10 @@ sanitised (`skills/sanitize.ts`) and never contains a capability or tool grant.
    source attribution and the bounded body;
 4. send `selectionTools`: every tool `ToolRegistry.selectBest` returns for the
    phase's capabilities, with target-type and activation gates already applied.
-   The pre-resolved `pipeline` remains the coverage intent; the wider set is the
-   worker's selection space.
+   That set is the worker's whole selection space. The driver keeps its wider
+   coverage pipeline locally for capability attribution, and sends the worker a
+   pipeline narrowed to the same eligible tools — a gated-out tool has no path
+   into a plan.
 
 **Mid-phase rediscovery.** As the phase accumulates findings, the executor
 fingerprints the finding set. When it changes it re-runs discovery (excluding
@@ -190,11 +192,13 @@ and secret-redaction pass used for tool output. Skill ids are recorded in the
 plan's `skill_ids` for provenance. A phase with no skill simply has no such
 section.
 
-**Tool selection.** `_planning_registry()` registers the phase pipeline plus the
-driver's `selectionTools`, so the engine can pick a different *eligible* tool
-when a skill points at one. An unknown name is still rejected before dispatch,
-and `_replan()` re-registers the same selection space and the current skill
-guidance before it asks the model for new steps.
+**Tool selection.** `_planning_registry()` registers the phase pipeline (already
+narrowed by the driver to eligible tools) plus the driver's `selectionTools`, so
+the engine can pick a different *eligible* tool when a skill points at one. The
+driver rejects an unknown name **and** a name outside the phase's eligible set
+before dispatch, so neither the model nor the worker can widen eligibility. In
+hybrid mode `_replan()` re-registers the same selection space and the current
+skill guidance before it asks the model for new steps.
 
 ## Security boundaries
 
@@ -236,6 +240,8 @@ argus skill verify [--json]
 
 `skill verify` exits non-zero when any document is missing, hashes disagree, the
 content manifest drifts from the index, or the pinned identity is inconsistent.
+The exit code reports that verdict in both modes: `--json` changes the output
+format, not `$?`.
 
 ## Tests
 
@@ -250,7 +256,13 @@ content manifest drifts from the index, or the pinned identity is inconsistent.
   replanning, unchanged capabilities/tools, disabled mode, no library
 - `test/argus/unit/skills/worker-integration.test.ts` — delivery to
   `agent_init`, selective delivery, unresolved references, unchanged MCP
-  dispatch
+  dispatch, and a gated-out pipeline tool that is neither offered to the worker
+  nor dispatchable
+- `test/argus/unit/skills/phase-gate-context.test.ts` — `techStack` vs
+  `reconSignals` routing in the phase gate context, including configured phase
+  tech and non-technology finding titles
+- `test/argus/unit/commands/skill-command.test.ts` — `skill verify` exit code in
+  human and `--json` modes
 - `test/argus/unit/skills/security.test.ts` — no execution APIs, no authority
   imports, malicious document treated as data
 - `test/argus/unit/skills/recovery.test.ts` — checkpoint persistence, pinned

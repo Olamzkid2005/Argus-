@@ -85,26 +85,45 @@ function scopePatternMatches(target: string, pattern: string): boolean {
   return scopeGlobMatches(extractScopeHostname(target), pattern)
 }
 
-/** Recon signals + tech observed in already-completed phases. */
+/** Finding subtypes that actually identify a technology the target runs. */
+const TECHNOLOGY_SUBTYPES = new Set(["technology", "framework", "language", "cms", "server", "library"])
+
+/**
+ * Recon signals + tech observed for this phase.
+ *
+ * `techStack` and `reconSignals` gate different things in
+ * `ToolRegistry.passesGates()` (`requires.tech_contains` vs
+ * `requires.recon_signals`), so they are populated from different evidence:
+ * only technology findings and planner-supplied `phase.config.techStack`
+ * become `techStack`, and a finding titled "GraphQL introspection enabled"
+ * never claims the target runs a technology by that name. Signals keep both
+ * the finding subtypes and the tech fingerprints, matching what
+ * `planner.gateContextFor()` publishes so plan time and execution agree.
+ */
 function gateContextForPhase(phase: PhaseExecutionRequest): GateContext {
   const signals = new Set<string>()
-  const tech: string[] = []
+  const tech = new Set<string>()
   for (const result of phase.previousPhaseResults ?? []) {
     for (const finding of result.findings ?? []) {
       const subtype = (finding as { subtype?: unknown }).subtype
-      if (typeof subtype === "string" && subtype.trim() !== "") signals.add(subtype.trim().toLowerCase())
-      if (finding.title.trim() !== "") tech.push(finding.title)
+      if (typeof subtype !== "string" || subtype.trim() === "") continue
+      const normalised = subtype.trim().toLowerCase()
+      signals.add(normalised)
+      const title = typeof finding.title === "string" ? finding.title.trim() : ""
+      if (title !== "" && TECHNOLOGY_SUBTYPES.has(normalised)) tech.add(title)
     }
   }
   // Phase config may carry planner-known tech (e.g. initial techStack passthrough).
   const configuredTech = (phase.config as { techStack?: unknown }).techStack
   if (Array.isArray(configuredTech)) {
     for (const entry of configuredTech) {
-      if (typeof entry === "string" && entry.trim() !== "") signals.add(entry.trim().toLowerCase())
+      if (typeof entry === "string" && entry.trim() !== "") tech.add(entry.trim())
     }
   }
+  // Tech fingerprints are also observed signals (as in planner.gateContextFor).
+  for (const entry of tech) signals.add(entry.toLowerCase())
   return {
-    ...(tech.length > 0 ? { techStack: tech } : {}),
+    ...(tech.size > 0 ? { techStack: [...tech] } : {}),
     targetScheme: targetSchemeOf(phase.target),
     ...(signals.size > 0 ? { reconSignals: [...signals] } : {}),
   }
@@ -1213,9 +1232,12 @@ export class InProcessExecutor implements PhaseExecutor {
       }
     } else if (typeof partial.getToolsByCapability === "function") {
       // Test doubles that predate selectBest: capability lookup is the only
-      // eligibility signal available, so selection stays inside it.
+      // eligibility signal available, so selection stays inside it — minus the
+      // tools the worker has reported it cannot run, which the real selectBest
+      // also removes.
       for (const cap of phase.requiredCapabilities) {
         for (const tool of partial.getToolsByCapability(cap as any)) {
+          if (this.toolRegistry.getWorkerBlockReason?.(tool.name)) continue
           if (!byName.has(tool.name)) byName.set(tool.name, { tool: tool.name, capabilities: [...tool.capabilities] })
         }
       }
@@ -1312,11 +1334,17 @@ export class InProcessExecutor implements PhaseExecutor {
     for (const problem of skillContext.problems) errors.push(problem)
     const deliveredSkillIds = new Set(skillContext.skills.map((skill) => skill.ref.id))
     const selectionTools = this.phaseSelectionTools(phase)
+    // The worker's selectable space is exactly the driver's eligibility verdict.
+    // `pipeline` still includes tools that fail this phase's activation gates,
+    // and it exists for coverage attribution only — it must never reach the
+    // worker as a plan source, or a gated-out tool re-enters through the plan.
+    const eligibleToolNames = new Set(selectionTools.map((entry) => entry.tool))
+    const workerPipeline = pipeline.filter((step) => eligibleToolNames.has(step.tool))
     const session = await this.bridge.agentInit({
       target: phase.target,
       phase: phase.phaseId,
       techStack: phase.config?.techStack as string[] | undefined,
-      pipeline,
+      pipeline: workerPipeline,
       selectionTools,
       context: {
         previousFindings: phase.previousPhaseResults,
@@ -1477,6 +1505,32 @@ export class InProcessExecutor implements PhaseExecutor {
         const reason = `Tool ${next.tool} skipped: worker cannot run it (${workerBlock})`
         console.log(`[executor]  ◦ ${reason}`)
         nextTrigger = "stuck"
+        recordHybridOutcome({ actionId: next.action_id, tool: next.tool, capability: selectedCap, outcome: "blocked", detail: reason })
+        await this.bridge.agentObserve({
+          session_id: session.session_id,
+          action_id: next.action_id,
+          tool: next.tool,
+          arguments: { ...(next.arguments ?? {}), target: phase.target },
+          reasoning: next.reasoning,
+          identity: workerAction.identity || undefined,
+          success: false,
+          summary: reason,
+        }).catch(() => {})
+        continue
+      }
+
+      // Phase-level eligibility is the driver's, not the worker's. A name
+      // outside the phase's selection set is either invented by the model or
+      // came from the coverage pipeline that deliberately lists gated-out
+      // tools (unmet requires.tech_contains / recon_signals, wrong target
+      // type). Reject it before dispatch: the worker cannot widen eligibility
+      // by planning a tool `selectBest()` excluded.
+      if (!eligibleToolNames.has(next.tool)) {
+        const reason =
+          `Tool ${next.tool} rejected: not eligible for this phase ` +
+          `(activation gate, target type or worker availability)`
+        nextTrigger = "stuck"
+        errors.push(reason)
         recordHybridOutcome({ actionId: next.action_id, tool: next.tool, capability: selectedCap, outcome: "blocked", detail: reason })
         await this.bridge.agentObserve({
           session_id: session.session_id,
