@@ -58,7 +58,11 @@ make test-v5
 | `argus verify <finding-id>` | Re-run browser verification |
 | `argus evidence <action>` | Browse and manage evidence |
 | `argus encryption <action>` | Manage encryption at rest (init, status, on, off, export, import, decrypt) |
-| `argus decrypt --engagement <id> --output <dir>` | Emergency plaintext export of an encrypted engagement database |
+| `argus encryption decrypt --engagement <id> --output <dir>` | Emergency plaintext export of an encrypted engagement database (`ArgusDecryptCommand` in `cli.ts` exists but is **not** registered on the `argus` entry point, so the `encryption decrypt` action is the working path) |
+| `argus engagements` | List saved engagements (`--id`, `--status`, `--json`) |
+| `argus findings [id]` | List findings, latest engagement by default (`--severity`, `--status`, `--json`) |
+| `argus workflows` | List loaded workflow definitions (`--json`) |
+| `argus tools` | List registered MCP tools and capabilities |
 | `argus config` | Show configuration |
 
 ### TUI Slash Commands
@@ -67,17 +71,23 @@ Inside the interactive TUI (launched with `argus` or `bun dev`):
 
 | Command | Description |
 |---------|-------------|
-| `/assess <target>` | Run full assessment |
+| `/assess <target>` (alias `/scan`) | Run full assessment |
 | `/recon <target>` | Run reconnaissance only |
-| `/doctor` | Run health checks |
+| `/stop` | Request a cooperative stop of the running assessment |
+| `/workspace` | Open the assessment workspace |
+| `/doctor` (alias `/health`) | Run health checks |
 | `/status` | Show system status |
-| `/findings` | Browse assessment findings |
+| `/findings` | Browse findings from the current or most recent engagement |
 | `/engagements` | List saved engagements |
-| `/report <id>` | Generate report |
+| `/open <id>` | Open an engagement (`ENG-…`) or a finding (`FIND-…`) |
+| `/verify <finding-id>` | Re-run browser verification |
+| `/evidence` | Browse captured evidence |
+| `/report [id]` | Generate report |
 | `/tools` | Show registered MCP tools |
 | `/workflows` | Show workflow definitions |
 | `/config` | Show configuration |
-| `/help` | Show all commands |
+| `/encryption` (alias `/encrypt`) | Show or change encryption at rest |
+| `/help` (alias `/?`) | Show all commands |
 
 Natural language also works — type `"assess https://example.com"` or `"find vulnerabilities in example.com"`.
 
@@ -107,12 +117,12 @@ argus                         # CLI + TUI entry point
 
 argus-workers/               # Python MCP server
   ├── mcp_server.py           # MCP protocol server
-  ├── tools/definitions/      # 73 YAML tool definitions
+  ├── tools/definitions/      # 74 YAML tool definitions
   │   ├── nuclei.yaml         #  with capabilities,
   │   ├── sqlmap.yaml         #  signal_quality,
   │   ├── nmap.yaml           #  requires gates,
   │   └── ...                 #  priority, cost
-  └── tool_definitions.py     # Legacy Python registry
+  └── tool_definitions.py     # Authoritative Python registry (82 ToolDefinitions)
 ```
 
 ## Project Structure
@@ -144,7 +154,7 @@ argus-workers/               # Python MCP server
 │
 ├── argus-workers/            # Python MCP server
 │   ├── mcp_server.py              # Tool execution server
-│   └── tools/definitions/         # 73 tool YAML definitions
+│   └── tools/definitions/         # 74 tool YAML definitions
 │
 ├── start-argus.sh             # Interactive TUI/CLI launcher
 ├── stop-argus.sh              # Cleanup script
@@ -155,10 +165,11 @@ argus-workers/               # Python MCP server
 ## Development
 
 ```bash
-# TypeScript: the Argus CLI/TUI suites (~1,900 tests)
+# TypeScript: the Argus CLI/TUI suites (5,877 declared test blocks across 568
+# .test.ts / .test.tsx / .spec.ts files)
 make test-v5
 
-# Python: the worker and MCP server suite (~7,400 tests)
+# Python: the worker and MCP server suite (6,867 test functions in 508 modules)
 # Expects the DATABASE_URL / REDIS_URL from .env; without them the tests that
 # need PostgreSQL skip themselves rather than fail.
 cd argus-workers && ./venv/bin/python -m pytest tests -q

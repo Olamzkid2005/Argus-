@@ -87,7 +87,7 @@ tool-definitions.yaml           ← must list nuclei
                     ┌──────────────────────────────┐
                     │  tools/definitions/*.yaml     │
                     │  SINGLE SOURCE OF TRUTH       │
-                    │  (47 tools, full metadata)    │
+                    │  (74 tools, full metadata)    │
                     └──────────┬───────────────────┘
                                │
               ┌────────────────┼────────────────┐
@@ -109,8 +109,8 @@ tool-definitions.yaml           ← must list nuclei
 
 | Asset | File | Status |
 |-------|------|--------|
-| Python YAML tool definitions (47 tools) | `argus-workers/tools/definitions/*.yaml` | ✅ Single source candidate — full metadata, args, capabilities |
-| Python tool_definitions.py (76 registered tools at 2026-09-01) | `argus-workers/tool_definitions.py` | Layered registry; generated definitions plus intentional inline registrations |
+| Python YAML tool definitions (74 tools) | `argus-workers/tools/definitions/*.yaml` | ✅ Single source candidate — full metadata, args, capabilities |
+| Python tool_definitions.py (82 registered tools, verified 2026-12-05) | `argus-workers/tool_definitions.py` | Layered registry; generated definitions plus intentional inline registrations |
 | TypeScript tool-definitions.yaml | `Argus-Tui/.../workflows/tool-definitions.yaml` | Independent planning registry; validate overlap rather than generate blindly |
 | MCP Server (stdio JSON-RPC) | `argus-workers/mcp_server.py` | ✅ Already reads YAML directly — no change needed |
 | MCP Bridge (TS → Python) | `Argus-Tui/.../bridge/mcp-client.ts` | ✅ JSON-RPC client with circuit breaker |
@@ -123,7 +123,7 @@ tool-definitions.yaml           ← must list nuclei
 
 #### Step 0.1 — Audit and sync tool definitions (Python → TypeScript)
 
-Compare the Python `tools/definitions/*.yaml` files (47 tools) against the TypeScript `tool-definitions.yaml` (33 tools). 
+Compare the Python `tools/definitions/*.yaml` files (74 tools) against the TypeScript `tool-definitions.yaml` (80 tools). 
 
 **Missing tools to add to TypeScript `tool-definitions.yaml`:**
 
@@ -1064,7 +1064,7 @@ Replace the current flat command set with engagement-first navigation:
 |-------|------|--------|
 | `EngagementBrowser` TUI route | `src/argus/tui/routes/engagements.tsx` | ✅ Exists — simple list, click navigates to scan |
 | `EngagementStore` with full CRUD | `src/argus/engagement/store.ts` | ✅ Exists — listEngagements, getEngagement, getFindings, etc. |
-| `ArgusRoute` type including `engagement` | `src/argus/tui/navigator.ts` | ✅ Already defined but detail route not implemented |
+| `ArgusRoute` type including `engagement` | `src/argus/tui/navigator.ts` | ✅ Defined, and the detail route is implemented (`src/argus/tui/routes/engagement-detail.tsx`, mounted in `src/cli/cmd/tui/app.tsx`) |
 | `/engagements` slash command | `src/argus/tui-commands.ts` (line ~127) | ⚠️ Returns plain text, doesn't navigate to TUI route |
 | `navigateTo()` from TUI commands | `src/argus/tui/navigator.ts` | ✅ Exists as callback |
 
@@ -1222,7 +1222,7 @@ Instead of generic progress messages.
 
 | Asset | File | Status |
 |-------|------|--------|
-| `ScanStore` (SolidJS reactive store) | `src/argus/tui/scan-store.ts` | ✅ Exists but orphaned — not wired to anything |
+| `ScanStore` (SolidJS reactive store) | `src/argus/tui/scan-store.ts` | ✅ Exists and is wired: imported by `tui/assessment-run.ts`, `tui/routes/scan.tsx`, `tui-commands.ts` and `tui/scan-store-writer.ts` |
 | `ScanDashboard` TUI component | `src/argus/tui/routes/scan.tsx` | ✅ Exists, polls SQLite every 1-5s |
 | `WorkflowRunner.onProgress` callback | `src/argus/workflow-runner.ts` (line 34-36) | ✅ Exists but only passes strings |
 | Phase status tracking in SQLite | `src/argus/engagement/store.ts` | ✅ `savePhase()` updates status |
@@ -1649,9 +1649,9 @@ The `FindingAnalyzer` checks this flag. If disabled, the FindingDetail component
 |-------|------|--------|
 | `NormalizedFinding` with full metadata | `src/argus/shared/types.ts` | ✅ Has severity, confidence, CWE, OWASP, evidence, description |
 | Evidence packages + artifacts | `src/argus/engagement/store.ts` | ✅ `getEvidencePackages()`, `getArtifacts()` |
-| LLM client infrastructure | `src/argus/llm/` or via `@ai-sdk/*` deps | ⚠️ Needs verification — likely need to check what LLM provider infra exists in the opencode package |
+| LLM client infrastructure | `argus-workers/llm_client.py`, `llm_service.py`, `llm_parser_fallback.py`; TS side via the provider layer | ✅ Exists — provider selection, custom-model registry (`config/custom_models.json`), parser fallback and cost tracking |
 | `intent-classifier.ts` | `src/argus/intent-classifier.ts` | ✅ Already uses LLM for intent classification — pattern to follow |
-| CWE/OWASP knowledge base | Various locations | ⚠️ No structured KB exists yet — analysis is entirely LLM-driven |
+| CWE/OWASP knowledge base | `argus-workers/agent/bugbounty_knowledge/` (18 vulnerability files + 7 method files), `cvss_calculator.py`, `compliance_posture_scorer.py` | ✅ A structured KB exists; per-finding CWE/OWASP mapping is still partly LLM-side |
 
 ### ⚠️ Prerequisite: Audit LLM infrastructure (blocking)
 
@@ -2115,10 +2115,12 @@ Last updated: June 7, 2026 — **Phase 4 audit complete**
 **Key files modified/created:**
 - `scripts/generate_tool_defs.py` — generator from YAML to Python module
 - `argus-workers/agent/session_store.py` — AgentSessionStore dataclass + store
-- `argus-workers/bridge/tool-health.ts` — ToolHealthMonitor circuit breaker
-- `argus-workers/bridge/mcp-client.ts` — agentInit/agentNext/agentObserve methods
-- `argus-workers/planner/pipeline.ts` — dependency resolver from consumes/provides
-- `argus-workers/config/tool-config.ts` — user-configurable tool settings
+- `Argus-Tui/packages/opencode/src/argus/bridge/tool-health.ts` — ToolHealthMonitor circuit breaker
+- `Argus-Tui/packages/opencode/src/argus/bridge/mcp-client.ts` — agentInit/agentNext/agentObserve methods
+- `Argus-Tui/packages/opencode/src/argus/planner/pipeline.ts` — dependency resolver from consumes/provides
+- `Argus-Tui/packages/opencode/src/argus/config/tool-config.ts` — user-configurable tool settings
+  (these are TypeScript files and live in the TUI package, not under `argus-workers/`;
+  corrected 2026-12-05)
 - `.github/workflows/lint.yml` — added tool-defs-check CI job
 
 ---

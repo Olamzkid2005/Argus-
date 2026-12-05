@@ -2,7 +2,7 @@
 
 # Argus × ai-surface — Comprehensive Integration Plan
 
-> **Status:** Implementation blueprint  
+> **Status:** Partially implemented (re-checked 2026-12-05). Landed: `argus-workers/tools/definitions/ai-surface.yaml`, `tools/ai_surface_detector.py` (259 lines), `parsers/parsers/ai_surface.py`, the `source_analysis` phase (`orchestrator_pkg/planning/phases/ai_surface_analysis.py`), and `ai_vuln_scanner.yaml` for the active side. Not landed: the standalone `ai-surface` bridge script and the `src/ai_surface/*` detector modules this document plans to vendor — those are deliverables to be written, not existing files.  
 > **Reference repo:** [apisec-inc/AI-Surface](https://github.com/apisec-inc/AI-Surface) (v1.0.7, cloned to `Argus-repo/AI-Surface/`)  
 > **Target:** Integrate `ai-surface` as a first-class tool in Argus's scanning pipeline  
 > **Total effort (safe, detection-only):** ~4.5 days  

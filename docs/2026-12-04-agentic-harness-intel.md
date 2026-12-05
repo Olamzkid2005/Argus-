@@ -621,7 +621,7 @@ product roadmap.
 | Theme | Source | What exists in Argus | Verdict |
 |---|---|---|---|
 | Evidence per finding | S1.1 | `tools/evidence_intelligence_engine.py` (screenshots, request/response storage, artifact hashing, chain of custody, evidence scoring); `utils/sanitization.py::sanitize_evidence` | **Strong** |
-| Proof vocabulary + contracts | S1.1–1.2 | `contracts/verification_contracts.json` — 10 versioned contracts (sqli, open-redirect, reflected/stored XSS, BOLA, SSRF, LFI, JWT, secrets, priv-esc), each with required evidence, required controls, positive *and* negative oracles, limits, failure semantics | **Ahead of S1** |
+| Proof vocabulary + contracts | S1.1–1.2 | `contracts/verification_contracts.json` — 13 versioned contracts (sqli, open-redirect, reflected/stored XSS, BOLA, SSRF, LFI, JWT, secrets, priv-esc, plus three differential/CSRF additions), each with required evidence, required controls, positive *and* negative oracles, limits, failure semantics | **Ahead of S1** |
 | Separation of discovery and verification | S1.2 | `tools/verification_agent.py` — "the only path that may write verifier proof: a scanner's own 'verified' flag never reaches it as a verdict"; `tools/finding_verifier.py` refuses to confirm on reflection/status alone | **Ahead of S1** |
 | Refutation loop | S1.2 | Contract oracles encode *negative* checks (same-origin control, no-injection control, benign value) | **Partial** — oracles are negative, but there is no adversarial "disprove it" pass and no give-up detector |
 | Breadth/depth per subsystem | S1.3 | 24 planner phase modules (`orchestrator_pkg/planning/phases/`), capability-tagged tool YAMLs, `AdaptivePlanner` coverage-gap accounting, `coverage_gap_key` on todo payloads | **Partial** — depth is good, breadth is phase-driven, not system-partitioned |
@@ -630,7 +630,7 @@ product roadmap.
 | Isolated execution | S1.6 | `docs/sandbox-design-merged.md`, `docs/sandbox-isolation-plan.md`, Docker/compose, air-gap build | **Partial** — designed, per-phase ephemeral env bring-up is not a tool |
 | Knowledge retrieval with sources | S2 | `agent/bugbounty_knowledge/` — 18 vulnerability playbooks + 7 method files (recon, chaining, exploit-validation, false-positive-elimination, severity-guide, waf-bypass, audit-rules); injected via `agent_prompts.py::_load_bugbounty_context` (line 574) as **the first 2,000 characters of one file** | **Gap vs S2** — static, truncated, uncited, one file at a time |
 | Vector infrastructure | S2 | `database/services/embedding_service.py`, `database/repositories/pgvector_repository.py` (1536-dim, 0.85 threshold) | **Present but narrow** — used for finding dedup only, never for knowledge |
-| External knowledge over MCP | S2 | Argus is an MCP *server* (`argus-workers/mcp_server.py`, 4,244 lines: `agent_init`/`agent_next`/`agent_observe`, replan, budget, 73 tools) | **Gap** — no MCP *client* path for a knowledge server |
+| External knowledge over MCP | S2 | Argus is an MCP *server* (`argus-workers/mcp_server.py`, 4,244 lines: `agent_init`/`agent_next`/`agent_observe`, replan, budget, 82 tools) | **Gap** — no MCP *client* path for a knowledge server |
 | Skills as first-class artefacts | S2 | `docs/cyber-harness-plan.md` defines security subagents (recon, vuln-scan, verifier, reporter) | **Partial** — subagent roles exist as plan, no `SKILL.md`-style pack contract |
 | Checklist breadth | S3 | 24 phases vs 18 knowledge playbooks | **Mixed** — see §6, three playbooks have no phase |
 | Detection footprint / OPSEC | S4 | Tool duration/outcome metrics recorded per execution; no audit trail in the S4 field vocabulary (process tree, user agent, callback, SNI) and no per-run "what a defender saw" view | **Gap** |
@@ -970,7 +970,7 @@ it. Argus already has the machine-readable half — 73 tool YAMLs with `capabili
   what it does, what it does **not** do ("Heads-up" in S10's format), the phase it belongs to,
   and the scope/safety rules. Regenerate in CI; fail on drift (the same pattern S4 uses for its
   generated Zeek copies).
-- Acceptance: the file is generated, contains all 73 tools and 24 phases, and a test fails when
+- Acceptance: the file is generated, contains all 82 tools and 24 phases, and a test fails when
   a YAML tool is added without regenerating.
 
 ## 6. Coverage matrix — knowledge vs planner (S3's checklist, applied)
@@ -1160,8 +1160,8 @@ argus-workers/tools/verification_agent.py
 argus-workers/tools/finding_verifier.py
 argus-workers/tools/evidence_intelligence_engine.py
 argus-workers/tools/verification/finding_promoter.py
-contracts/verification_contracts.json                                 (10 versioned contracts)
-argus-workers/orchestrator_pkg/planning/phases/                       (24 phase modules + registry)
+contracts/verification_contracts.json                                 (13 versioned contracts)
+argus-workers/orchestrator_pkg/planning/phases/                       (26 phase modules + registry)
 argus-workers/orchestrator_pkg/planning/adaptive_planner.py
 argus-workers/orchestrator_pkg/planning/flags.py
 argus-workers/agent/agent_prompts.py                                  (_load_bugbounty_context, line 574)
@@ -1177,7 +1177,7 @@ argus-workers/post_finding_hooks.py
 argus-workers/llm_client.py, llm_parser_fallback.py
 argus-workers/poc_generator.py, chain_exploit_generator.py
 argus-workers/mcp_server.py                                           (4,244 lines)
-argus-workers/tools/definitions/                                      (73 YAML tools)
+argus-workers/tools/definitions/                                      (74 YAML tools)
 argus-workers/semgrep_rules/, tools/definitions/semgrep.yaml
 docs/sandbox-isolation-plan.md, docs/sandbox-design-merged.md
 docs/CURRENT-REMAINING-GAPS.md

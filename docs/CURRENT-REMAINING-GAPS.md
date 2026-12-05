@@ -2,11 +2,84 @@
 
 > **Status:** Current gap register
 >
-> **Verified:** 2026-11-15 (full Python, TypeScript, Ruff, typecheck, and lint validation)
+> **Verified:** 2026-12-05 (source re-check: registry, CLI surface, migrations, TUI routes, docs tree). Test-run counts keep their 2026-11-15 date; structure was re-counted from the tree on 2026-12-05.
 >
 > **Purpose:** Record the work that remains before Argus can honestly be described as fully autonomous, production-grade AI red-team pentesting software.
 >
 > **Evidence policy:** This document is based on current source, configuration, and test evidence. Existing plans and historical completion reports are not treated as proof. A component existing in the repository does not by itself prove that the complete end-to-end behavior works.
+
+## Verified open items — negative-claim re-check (2026-12-05)
+
+Every document in `docs/` that claimed a capability was missing, unproven or not implemented was
+re-read and checked against the source. Stale claims were corrected where they were made; this is
+the surviving list, newest evidence first.
+
+**Still genuinely outstanding**
+
+1. **No recorded end-to-end autonomy proof.** Gate A runs still finish `PARTIAL` and rely on
+   `ARGUS_ALLOW_UNSCOPED=1` / `ARGUS_AUTO_APPROVE=1`; no run reaches `COMPLETE` without them (§1).
+2. **Live specialist swarm unproven.** The harness now supports it (`REQUIRE_SWARM`,
+   `--require-swarm`, per-specialist activate/execute/complete/provenance criteria in
+   `assert-livefire.py`), but defaults are `aggressiveness: moderate` and `require_swarm` off, and
+   no recorded run with swarm required has passed (§2).
+3. **Active-defense resilience untested.** No adversarial test system exists:
+   `tests/test_adversarial_evaluation.py`, its fixture app and `docker-compose.adversarial.yml` are
+   absent (§8).
+4. **Composite-chain correctness unasserted.** `tests/test_advanced_tools_integration.py` chains
+   three pairs and asserts only `status == SUCCESS`; no test asserts the conclusion of
+   surface-map → correlation → path → verified evidence, and `attack_surface_mapper` is in none of
+   the chains (§7).
+5. **Chain-of-custody is a shape, not a record.** The evidence manifest declares `operator`,
+   `source_tool`, `phase`, `parent_finding_id` and `previous_package_hash`, and `hash.ts` supports
+   HMAC-SHA256 — but nothing outside `types.ts` writes those fields and no caller passes a key; no
+   append-only event log exists (§10).
+6. **Report cross-format consistency and SARIF schema validation.** The TypeScript `argus report`
+   has no `--open` (Python does). `unit/reporting/generator.test.ts` tests each format separately
+   (the closest to a cross-check is "HTML and SARIF preserve … proof metadata"), but nothing asserts
+   that one engagement's findings and severities come out identical in JSON, Markdown and HTML. The
+   SARIF tests assert the `sarif-schema-2.1.0` URL, driver info and result fields, not validity
+   against the published schema (§5).
+7. **Interactive attack-chain UI.** `src/argus/visualizer/` exists, but no route imports it; no
+   Python→TUI path is asserted end to end (§6).
+8. **Benchmarking.** One ground-truth manifest exists
+   (`argus-workers/test_fixtures/simple-web-app/manifest.json`); no real-target baseline results (§14).
+9. **LLM reliability at scale.** No provider failover implementation exists; rate limiting is
+   client-side only (`llm_client.py`, 60/min in-process or Redis); parser fallback exists but is
+   unproven against live providers (§11).
+10. **Tool provisioning.** 13 third-party binaries are absent in this environment; no
+    version/checksum verification step (§3).
+11. **Migration ledger does not self-heal.** `migrations/runner.py` skips recorded entries,
+    failures included; a clean rebuild under one role is a manual step (§2).
+12. **Per-pass metrics and provider attribution.** No `assessment_passes` table or `pass_id`;
+    `agent_decisions` has no `provider`/`model` column (`architecture/phase-5-metrics.md`).
+13. **Settings encryption is still ephemeral.** `argus-workers/database/settings_repository.py`
+    generates a key into `os.environ` when `SETTINGS_ENCRYPTION_KEY` is unset, and `_decrypt()`
+    swallows failures by returning the ciphertext; a second, unencrypted settings repository exists
+    at `database/repositories/settings_repository.py` with no shared callers. The preflight reports
+    it, `init` persists a key, but nothing forces the encrypted path.
+14. **TUI scope.** No settings route and no embedded terminal route; OpenCode branding remains in
+    parts of the shell (§4).
+15. **Governance.** Signed authorization, reviewer sign-off, legal/licence review, retention
+    enforcement, insurance and third-party testing are organizational actions, not code (§16).
+
+**Checked and found closed — claims corrected in place**
+
+| Claim (document) | Reality (2026-12-05) |
+|---|---|
+| Collection-order CI job is `continue-on-error: true` (this file §12) | Now blocking: `collection-order-check` runs 3 seeds, `exit $exit_code`, no `continue-on-error` |
+| Bridge halts after 3 restarts, no degraded mode (`autonomous-red-team-readiness-review.md`) | `bridge/supervisor.ts` enters degraded mode with a 60 s recovery timer; circuit breaker in `mcp-client.ts` |
+| No pre-flight tool check (`AUTONOMY-GAPS-COMPLETE.md` §4.2) | `runtime/preflight.py` — 9 checks, `ERROR` severity under `ARGUS_AUTONOMOUS` |
+| No schema migration runner (`autonomous-red-team-readiness-review.md`) | `database/migrations/runner.py`, including `rollback_last_migration()` |
+| `heads_up` warnings, `llms.txt`, docs-from-registry missing (`architecture/source-integration-roadmap.md`) | `heads_up` in 15 YAML definitions; `docs/llms.txt` generated, `--check` green |
+| ADR-024 exporter not implemented (`adr/ARCHITECTURE_AUDIT.md`) | `reporting/exporter.py` implemented |
+| Detail route absent, ScanStore orphaned, no KB, no LLM client (`task_plan.md`) | `engagement-detail.tsx` mounted; ScanStore wired in 4 modules; `agent/bugbounty_knowledge/` (18+7 files); `llm_client.py` |
+| `update_plan_from_results()` not wired (`STRENGTHENING_PLAN_5_GOALS.md`) | Called from `orchestrator.py:1063`; tested in `test_dynamic_chaining.py` |
+| Coverage gaps: MCP reconnection, doctor spawn, `ARGUS_MODE=0`, browser verifiers (`FAILURE_MODE_CHECKLIST.md`) | All four have tests (`integration/mcp-reconnection.test.ts`, `integration/doctor-flow.test.ts`, `e2e/targets.test.ts:435`, `unit/browser/verifiers/*`) |
+| `dependency_check` missing from `FINDINGS_EXIT_CODES` (`AUTONOMY-GAPS-COMPLETE.md` §4.3) | The tool itself was removed; `pip-audit`/`trivy` cover SCA and are listed |
+
+One previous entry in this section — "settings repository encryption key is stale / fixed" — was
+itself wrong: re-reading `argus-workers/database/settings_repository.py` confirms the ephemeral-key
+behaviour, so it is listed as open (item 13) rather than closed.
 
 ## Critical blockers
 
@@ -25,7 +98,7 @@
 
 A CLI smoke-test cleanup also fixed a test-order artifact: the doctor handler intentionally sets `process.exitCode = 1` when a health check fails, which previously left an otherwise all-green TypeScript unit invocation exiting nonzero. The CLI smoke tests now restore `process.exitCode = 0` after each test.
 
-The repository-workspace `bare Argus terminal` PTY gate now passes in about six seconds per workspace: it had been reading only the last 32 characters of a multi-megabyte animated repaint stream and writing `/exit\r` as one paste rather than a command plus Enter. Gate A is therefore runnable, and three cold runs passed on 2026-11-15 (`scripts/livefire/gate-a.ts`), though each ends PARTIAL and relies on the documented `ARGUS_ALLOW_UNSCOPED=1` and `ARGUS_AUTO_APPROVE=1` development paths because TUI engagements live in SQLite while the worker's scope guard reads PostgreSQL. This item stays open until a run reaches COMPLETE without either escape hatch. The service-backed half has improved: on 2026-11-15 PostgreSQL 16.2, Redis 7.2.5 (password-protected) and the Celery worker were provisioned natively, a disposable database was built from scratch by the migration runner (33 migrations, with a deliberately broken migration proven fatal), and Gate B passed 24/24 criteria on the controlled lab (`livefire-runs/livefire-lab-20261115-133508/verdict.json`). Docker and an `argus` PATH install remain unavailable to this account. `trivy` 0.76.2 and `nmap` 7.94 are installed without root by `scripts/livefire/install-tools.sh`, so the doctor's toolchain check now passes (10 passed, 3 warnings, 0 failed). The suites above were run as separate service-independent invocations because of the five-minute limit on an individual validation command.
+The repository-workspace `bare Argus terminal` PTY gate now passes in about six seconds per workspace: it had been reading only the last 32 characters of a multi-megabyte animated repaint stream and writing `/exit\r` as one paste rather than a command plus Enter. Gate A is therefore runnable, and three cold runs passed on 2026-11-15 (`scripts/livefire/gate-a.ts`), though each ends PARTIAL and relies on the documented `ARGUS_ALLOW_UNSCOPED=1` and `ARGUS_AUTO_APPROVE=1` development paths because TUI engagements live in SQLite while the worker's scope guard reads PostgreSQL. This item stays open until a run reaches COMPLETE without either escape hatch. The service-backed half has improved: on 2026-11-15 PostgreSQL 16.2, Redis 7.2.5 (password-protected) and the Celery worker were provisioned natively, a disposable database was built from scratch by the migration runner (the tree now carries 48 SQL migrations, `001`–`048`; the run itself applied the 33 that existed on that date, with a deliberately broken migration proven fatal), and Gate B passed 24/24 criteria on the controlled lab (`livefire-runs/livefire-lab-20261115-133508/verdict.json`). Docker and an `argus` PATH install remain unavailable to this account. `trivy` 0.76.2 and `nmap` 7.94 are installed without root by `scripts/livefire/install-tools.sh`, so the doctor's toolchain check now passes (10 passed, 3 warnings, 0 failed). The suites above were run as separate service-independent invocations because of the five-minute limit on an individual validation command.
 
 The prior full Python worker-suite run reported:
 
@@ -181,7 +254,16 @@ matched no form the validator accepts; and `BaseRepository.update_by_id()` handi
 (`can't adapt type 'dict'`), which silently dropped the persisted scope — and with it every
 auto-dispatched `deep_scan`, which carries no scope of its own and fails closed with 0 findings.
 
-**Open — live specialist swarm is not exercised by the harness (investigated 2026-09-30).**
+**Partly closed — the harness now has swarm opt-in (re-verified 2026-12-05).** What the
+2026-09-30 investigation asked for exists: `scripts/livefire/harness_config.py` reads
+`AGGRESSIVENESS` and `REQUIRE_SWARM`, `run-livefire.sh` validates both before dispatch, and
+`assert-livefire.py` has `--require-swarm` / `--required-specialists` with structured
+per-specialist criteria (`swarm_<domain>_activated`, `_tool_executed`, `_completed`,
+`_provenance`, read from the JSON events the specialists emit rather than log lines). The default
+is still `aggressiveness: moderate` with `require_swarm` off, and no recorded run has passed with
+swarm required — that is the remaining gap, not the missing harness support.
+
+**Original investigation (2026-09-30) — live specialist swarm is not exercised by the harness.**
 The saved run `livefire-fixture-20260930-221601` dispatched `aggressiveness=moderate`; the worker's
 specialist pass only runs at `high`/`extreme`. Its recon context also had no API/auth/parameter signals
 and only one crawled URL, so simply raising aggressiveness would still activate 0/3. The harness
@@ -347,7 +429,7 @@ a reason, and the MCP drift report is now empty on all three lists (previously
 `missing_from_registry: [finding_verifier, playwright-bola, playwright-privesc, playwright-xss]`,
 `missing_from_mcp: [post_exploitation, credential_replay, internal_probe]`, plus 5 capability gaps —
 the four live tools were added to the TS registry and the SAST/SCA capabilities aligned).
-`scripts/argus-worker-status-check.ts` reproduces that check against the real worker.
+`Argus-Tui/packages/opencode/script/argus-worker-status-check.ts` reproduces that check against the real worker.
 
 **Fixed (2026-09-30, usage-failure invocations):** the tools that failed on their own arguments are
 now either corrected or explicitly disabled, so the planner stops scheduling them:
@@ -398,49 +480,96 @@ The provisioning system exists, but deployment readiness still depends on:
 
 The TypeScript Argus layer exists, but the target architecture is not fully realized.
 
-Notably:
+Verified 2026-12-05 — the TUI is wired, and the earlier wording understated it:
 
-- `src/argus/tui/app.tsx` is absent.
-- Some routes exist as CLI alternatives rather than full TUI routes.
-- Settings, terminal, rich asset/evidence browsing, and complete report UX remain partial or deferred.
+- `src/argus/tui/routes/` holds nine route components: `dashboard`, `scan`,
+  `workspace`, `engagements`, `engagement-detail`, `findings`, `finding-detail`,
+  `evidence-viewer`, `report`, plus `navigator.ts`, `keybinding-bar.tsx`,
+  `assessment-run.ts` and the scan store. `/workspace` and `/open` sit behind them.
+- The routes **are** mounted in one app shell — `src/cli/cmd/tui/app.tsx` imports all
+  of them (lines 55–62) and renders each behind a `route.data.type` match
+  (lines 1146–1180), with route types declared in `cli/cmd/tui/context/route.tsx`.
+  There is no `src/argus/tui/app.tsx` because the shell lives in the TUI layer, not
+  because composition is missing.
+- Still absent: a settings route and an embedded terminal route.
 - OpenCode runtime remnants and branding remain in parts of the TUI.
 
 ### 5. Report export is incomplete
 
-The HTML renderer exists, but the full export architecture still needs end-to-end verification:
+Verified 2026-12-05: `argus report <engagement-id> --format` accepts
+`markdown` (default), `json`, `sarif` and `html`, and `reportCommand` switches on
+all four. The TUI has a `report` route as well.
 
-- dedicated exporter behavior,
-- complete `--format` handling,
-- `--open` browser behavior,
-- JSON/Markdown/HTML consistency.
+What exists but was understated by the previous version of this entry: there **is** a
+dedicated exporter — `argus-workers/reporting/exporter.py` with
+`save_report(content, path=None, fmt="html", open_browser=False)`, `ExportResult`,
+`_generate_filename`, `_ensure_report_dir`, `open_in_browser()` and `_open_in_browser()`,
+alongside pure renderers `html_report.render_html_report()` and
+`pdf_report.render_pdf_report()`.
 
-### 6. Attack-chain visualization is mostly a plan
+What is honestly still missing:
 
-The backend attack graph exists, but the documented interactive visualization is not fully implemented or proven:
+- the Python CLI does support `argus report --open` (`cli/main.py:124` →
+  `cli/cmd/report.py` → `save_report(..., open_browser=...)`), while the TypeScript
+  `argus report` has no `--open` flag, so the two surfaces differ,
+- cross-format consistency (same findings and severities in JSON, Markdown and HTML for one
+  engagement) is not asserted by any test,
+- SARIF output is not validated against the SARIF schema.
 
-- no proven complete Python-to-TUI visualization bridge,
-- no fully verified interactive graph UI,
-- no complete chain drill-down and evidence experience,
-- no proven real-time chain-discovery rendering.
+### 6. Attack-chain visualization is partially implemented
 
-### 7. Advanced security tools are not all implemented
+Verified 2026-12-05 — more exists than the earlier "plan" wording implied:
 
-The advanced-tools plan describes approximately 14 composite systems, including:
+- backend: graph tables arrive in migrations `033`–`037`, with
+  `attack_graph.py`, `attack_graph_db.py` and `attack_composition/planner.py`,
+- frontend: `src/argus/visualizer/` ships `attack-map.ts`, `svg-builders.ts`,
+  `drawer.ts` and `styles.css`, and `scan-store.ts` carries graph data into the
+  TUI,
+- the TUI bindings for attack paths are exposed through `bridge/mcp-client.ts`
+  and `planner/`.
 
-- browser security operator,
-- attack-surface mapper,
-- evidence intelligence engine,
-- threat-intelligence aggregator,
-- vulnerability knowledge engine,
-- finding-correlation engine,
-- attack-path generator,
-- infrastructure-security analyzer,
-- assessment orchestrator,
-- verification agent,
-- workflow analytics,
-- engagement analytics.
+Still unproven:
 
-Some primitives and similarly named modules exist, but the complete composite architecture described in the plan is not fully implemented and verified.
+- an interactive graph UI with chain drill-down into evidence,
+- live rendering of chain discovery while an assessment runs,
+- a Python→TUI path asserted end to end by a test.
+
+### 7. Advanced security tools exist, but composite behaviour is unproven
+
+Verified 2026-12-05: all twelve composite systems named by the plan are
+implemented, registered, and dispatchable — each has a YAML definition in
+`argus-workers/tools/definitions/`, an `AbstractTool` subclass in
+`argus-workers/tools/`, and a `"agent"` classification in
+`tool_definitions.py` `_TOOL_CLASSIFICATION`:
+
+| Tool | Module | Lines |
+|---|---|---|
+| `browser_security_operator` | `tools/browser_security_operator.py` | 182 |
+| `attack_surface_mapper` | `tools/attack_surface_mapper.py` | 116 |
+| `evidence_intelligence_engine` | `tools/evidence_intelligence_engine.py` | 138 |
+| `threat_intelligence_aggregator` | `tools/threat_intelligence_aggregator.py` | 140 |
+| `vulnerability_knowledge_engine` | `tools/vulnerability_knowledge_engine.py` | 213 |
+| `finding_correlation_engine` | `tools/finding_correlation_engine.py` | 72 |
+| `attack_path_generator` | `tools/attack_path_generator.py` | 72 |
+| `infrastructure_security_analyzer` | `tools/infrastructure_security_analyzer.py` | 184 |
+| `assessment_orchestrator` | `tools/assessment_orchestrator.py` | 247 |
+| `verification_agent` | `tools/verification_agent.py` | 253 |
+| `workflow_intelligence_engine` | `tools/workflow_intelligence_engine.py` | 89 |
+| `engagement_analytics_engine` | `tools/engagement_analytics_engine.py` | 66 |
+
+What remains open is not existence but composed behaviour. Re-verified 2026-12-05: the engines
+are individually invocable via `python3 tools/run_agent_tool.py <tool>`, and
+`tests/test_advanced_tools_integration.py` does chain three *pairs* —
+`test_correlation_then_attack_path`, `test_verification_then_evidence`,
+`test_knowledge_then_report` — but each assertion is only `status == SUCCESS`. No test asserts the
+conclusion of the full chain (surface map → correlation → path generation → verified evidence),
+and `attack_surface_mapper` appears in none of those chains. So the accurate statement is "chained
+success is tested; chained *correctness* is not".
+
+Ground-truth benchmarking is closer than §14 implies: one fixture manifest exists
+(`argus-workers/test_fixtures/simple-web-app/manifest.json`) and
+`tests/test_benchmark_false_negatives.py::load_ground_truth()` reads per-fixture
+`manifest.json`; the other fixtures do not have one yet.
 
 ## Security and autonomy limitations
 
@@ -471,14 +600,24 @@ Remaining limitations include:
 
 ### 10. Evidence chain-of-custody is incomplete in depth
 
-Hashing and integrity verification exist, but complete forensic-chain proof still needs operational validation for:
+Hashing and integrity verification exist, but complete forensic-chain proof still needs operational
+validation. Re-verified 2026-12-05 against
+`Argus-Tui/packages/opencode/src/argus/evidence/types.ts`: the manifest **declares** every field the
+list below asks for — `operator`, `source_tool`, `phase`, `target_url`, `parent_finding_id` and
+`previous_package_hash` (a linked hash chain) — and `hash.ts` can sign with HMAC-SHA256 when given a
+key. What is missing is that **nothing writes them**: no module outside `types.ts` sets those fields,
+and no caller passes `hmacKey`, so the chain is a documented shape rather than an enforced record.
+Per item:
 
-- operator identity,
-- source-tool and phase metadata in every path,
-- parent-finding relationships,
-- append-only and auditable event history,
-- signed authenticity rather than integrity-only hashes,
-- encrypted artifact lifecycle and recovery.
+- operator identity — field exists, never populated,
+- source-tool and phase metadata in every path — fields exist, never populated,
+- parent-finding relationships — field exists, never populated,
+- append-only and auditable event history — `verifyPackage()` exists in `integrity.ts`; no append-only
+  event log,
+- signed authenticity rather than integrity-only hashes — HMAC support exists in `hash.ts`, no
+  production caller supplies a key,
+- encrypted artifact lifecycle and recovery — encrypted evidence flow exists and is tested; crash
+  recovery of an in-flight package is not.
 
 **Encryption at rest leaks and destroys in practice (2026-09-30).** Three concrete failures, all
 reproduced locally:
@@ -560,11 +699,18 @@ Fallbacks and retry logic exist, but these areas remain insufficiently validated
 
 The randomized collection-order job is currently non-blocking:
 
+**Re-verified 2026-12-05: this is no longer true.** The job is `collection-order-check` in
+`.github/workflows/lint.yml`; it runs three independent seeds (`101`, `202`, `303`) as parallel
+shards, each with `--iterations 1`, and the step ends in `exit $exit_code` with no
+`continue-on-error` anywhere in the workflow — so a collection-order failure now blocks.
+
+The historical description (kept for context) was:
+
 ```yaml
 continue-on-error: true
 ```
 
-It reports fragility but does not block merges.
+It reported fragility but did not block merges.
 
 The standard CI path also excludes or schedules separately:
 
@@ -598,13 +744,26 @@ Infrastructure exists for:
 - long-run drift testing,
 - memory, cost, and quality monitoring.
 
-Ground-truth manifests, real target runs, and validated baseline results are still missing.
+Re-verified 2026-12-05: a ground-truth path exists but is nearly empty —
+`tests/test_benchmark_false_negatives.py` loads per-fixture `manifest.json` files, and exactly one
+fixture has one (`argus-workers/test_fixtures/simple-web-app/manifest.json`). Real target runs and
+validated baseline results are still missing, and the remaining fixtures (ai-chatbot, auth-bypass,
+html-forms) carry no expected-findings manifest, so a false-negative rate cannot be computed
+across them.
 
 ## Documentation and governance
 
-### 15. Documentation is labeled but not fully normalized
+### 15. Documentation is labeled, and was re-synced to source on 2026-12-05
 
-All current documentation files have current-status notices, but many historical documents still contain stale internal claims and counts. They are clearly labeled as historical, yet remain confusing unless individually rewritten or archived.
+Every document carries a current-status notice. On 2026-12-05 the tree was
+re-read against the code and the structural claims were corrected where they
+had drifted: tool counts (74 YAML / 82 registered), CLI surface (12 commands),
+TUI slash surface (17 commands), migration count (48), capabilities enum (37),
+and the TUI/report/visualizer/composite-engine sections above.
+
+What is still true of this item: older documents keep their own dated test-run
+numbers (for example "4,908 passed"), which are historical evidence and not
+current baselines. Treat any test count as belonging to the date next to it.
 
 ### 16. Governance is documented, not operationally enforced
 

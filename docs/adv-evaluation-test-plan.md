@@ -4,6 +4,12 @@
 
 > **Objective:** Evaluate Argus's resilience against actively defending targets (WAF, rate limiting, honeypots, deception)
 > **Status:** 📋 Plan defined — implementation required
+>
+> Not implemented as of 2026-12-05: `tests/test_adversarial_evaluation.py`,
+> `test_fixtures/adversarial-target/` and `docker-compose.adversarial.yml` do not exist. The
+> commands in §5.2 are targets, not runnable today. The closest shipped coverage is
+> `argus-workers/tests/test_sanitize_for_llm_adversarial.py` (prompt-injection sanitisation),
+> which is a different thing.
 > **Last updated:** 2026-07-17
 
 ---

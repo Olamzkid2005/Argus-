@@ -3,7 +3,7 @@
 # Argus 70-Item Audit Checklist — Verification Report
 
 > **Date:** 2026-07-16  
-> **Current-status correction (2026-09-01):** This dated report is not a current completion ledger. Current verification found stale completion claims, 68 tool-definition YAML files, 76 registered Python tools, and 3 collection-order failures in the focused E2E batch (`tasks.analyze` cache contamination).
+> **Current-status correction (2026-09-01):** This dated report is not a current completion ledger. A 2026-12-05 source re-check finds 74 tool-definition YAML files (`argus-workers/tools/definitions/`), 82 entries in `tool_definitions.TOOLS`, 48 SQL migrations, and 12 CLI commands registered in `argus/main.ts`.
 > **Method:** Codebase search and file review across 20+ search queries, 40+ file reads  
 > **Status per item:** ✅ Confirmed | ⚠️ Partially Confirmed | ❌ Refuted | 🔍 Inconclusive
 
@@ -21,7 +21,7 @@
 
 | # | Claim | Status | Evidence |
 |---|-------|--------|----------|
-| 4 | "Bare-subprocess 'sandbox' in chain-exploit verification" | ✅ **Confirmed — isolation plan created** — `chain_exploit_generator.py` uses `subprocess.run()` with `shell=False` for curl, Python, and generic command verification. Not real OS-level containerization. Created `docs/sandbox-isolation-plan.md` with full Docker/container isolation design including SandboxClient class, Dockerfile, build config, test plan, graceful fallback, and phased implementation plan (7-10 days total effort). |
+| 4 | "Bare-subprocess 'sandbox' in chain-exploit verification" | ✅ **Fixed — Docker sandbox implemented** — `argus-workers/tool_core/sandbox/` provides `SandboxClient` (disposable container per run, networking off unless egress is allowed, `SANDBOX_ENABLED`/`SANDBOX_IMAGE`/`SANDBOX_TIMEOUT` config) with a locked-down subprocess fallback. `chain_exploit_generator.verify_chain_in_sandbox()` routes curl, Python and generic steps through it. Covered by `tests/test_sandbox.py`, `tests/test_tool_core_sandbox.py`, `tests/test_chain_sandbox_network.py`. |
 | 5 | "Add pacing/backoff to credential-spray in _replay_password" | ✅ **Fixed** — Added 2s base pacing with exponential backoff (1.5x, capped at 15s) between password replay attempts in `post_exploitation.py` `_replay_password()` method. |
 | 6 | "Extend cross-tool rate limiting into Python post-exploitation loops" | ✅ **Fixed** — Wired `PER_HOST_LIMITER` from `runtime/rate_limiter.py` into `CredentialReplayEngine._try_replay()` in `post_exploitation.py`. All credential replay attempts now use the shared sliding-window rate limiter (10 req/s per host, with automatic backpressure on 429 responses). |
 
@@ -185,7 +185,7 @@ Since Argus-Tui uses Bun (bun.lock) as package manager, added `scripts/generate-
 | **Item 39:** "There are likely more remnants" | ✅ **Confirmed broader** — EVERY TUI package is `@opencode-ai` branded. Entire TUI is an OpenCode fork. |
 | **Item 40:** "CI only shows smoke job" | ✅ **Refuted by evidence** — `lint.yml` has 10+ jobs including full unit tests, typecheck, coverage, Python tests, tool-def validation. More comprehensive than claimed. |
 | **Item 17:** "~14 operational blockers" | ✅ **Confirmed** — Documented in `docs/autonomy-blockers.md` and `docs/autonomous-red-team-readiness-review.md` with status tracking. |
-| **Item 47:** "No rollback path" | ✅ **Refuted** — `rollback_last_migration()` exists in `migration/runner.py`. |
+| **Item 47:** "No rollback path" | ✅ **Refuted** — `rollback_last_migration()` exists in `database/migrations/runner.py:348`. |
 | **Item 5:** "Add pacing/backoff to credential-spray in _replay_password" | ✅ **Fixed** — Added 2s base pacing with exponential backoff (1.5x, capped at 15s) between password replay attempts in `post_exploitation.py`. |
 | **Item 28:** "LLM API keys in sanitized context" | ✅ **Fixed** — Broadened `_SECRET_REDACTION_PATTERNS` in `agent_prompts.py` with 20+ additional patterns: GitLab, Stripe, Google Cloud, HuggingFace, NPM, Azure, Telegram, SendGrid, Twilio, Docker, Pulumi, Terraform/Vault, Slack webhooks, .npmrc/.netrc, AWS session tokens, encrypted private keys, EC/DSA keys. |
 | **Item 42:** "Python dependencies pinned to exact versions" | ✅ **Fixed** — Pinned `psycopg2-binary`, `psutil`, `opentelemetry-*`, `beautifulsoup4`, `lxml`, `websockets` to exact versions in `requirements.txt`. |

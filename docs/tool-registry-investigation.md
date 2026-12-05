@@ -20,14 +20,14 @@ After file-by-file investigation, the Python-side tool-registry is an
 
 ```
 Layer 1:  YAML source of truth
-          tools/definitions/*.yaml  (68 files verified 2026-09-01)
+          tools/definitions/*.yaml  (74 files verified 2026-12-05)
           │
           ▼ (scripts/generate_tool_defs.py)
 Layer 2:  Auto-generated Python
           _generated_tools.py  (generated output; counts are not a stable current metric)
           │
 Layer 3:  from _generated_tools import *  (line 210)
-          + 60 inline _register() calls that can override generated defs
+          + 41 inline _register() calls that can override generated defs
           tool_definitions.py  (1444 lines)
           │
           ▼ imports TOOLS dict
@@ -72,7 +72,8 @@ Imports generated definitions at line 210:
 from _generated_tools import *  # noqa: F403,E402
 ```
 
-Then adds **60 inline `_register()` calls** that can intentionally override
+Then adds **41 inline `_register()` calls** (33 override a YAML entry, 8 are inline-only
+ tools) that can intentionally override
 YAML-generated definitions with richer metadata (pip-audit, dependency_check
 are documented examples). Public API functions:
 - `get_tools_for_phase(phase)` — filter tools by phase

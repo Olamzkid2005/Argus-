@@ -28,12 +28,12 @@ Every new tool must integrate with **three registration paths** (kept in sync):
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│  PATH 1: Python YAML (tools/definitions/*.yaml)        │
+│  PATH 1: Python YAML (tools/definitions/*.yaml, 74)    │
 │  → MCP Server loads at startup                          │
 │  → Builds CLI commands, validates args                  │
 ├─────────────────────────────────────────────────────────┤
 │  PATH 2: Python tool_definitions.py                    │
-│  → ReActAgent uses for LLM context (68 tools)          │
+│  → ReActAgent uses for LLM context (82 tools)          │
 │  → Provides descriptions to agent for planning          │
 ├─────────────────────────────────────────────────────────┤
 │  PATH 3: TypeScript tool-definitions.yaml              │
@@ -102,8 +102,15 @@ BrowserSecurityOperator (Python, AsyncTool)
 
 **Files to create/modify:**
 - `tools/browser_security_operator.py` (new — AsyncTool subclass)
-- `tools/browser_security_operator_auth.py` (new — auth state management)
-- `tools/browser_security_operator_verifiers.py` (new — XSS/CSRF/PrivEsc)
+
+> As built (verified 2026-12-05): the planned `_auth.py` and `_verifiers.py` split never
+> happened — there is one `argus-workers/tools/browser_security_operator.py` holding auth state
+> and the XSS/CSRF/PrivEsc verifiers together, registered from
+> `argus-workers/tools/definitions/browser_security_operator.yaml`. The planned
+> `BROWSER_SECURITY` capability was never added to
+> `Argus-Tui/packages/opencode/src/argus/shared/capabilities.ts`; instead
+> `argus-workers/tool_definitions.py:1419` registers the tool with kind `"agent"`, which is how
+> the planner sees it.
 - `tools/definitions/browser_security_operator.yaml` (new)
 - `tool_definitions.py` (add `_register()`)
 - `Argus-Tui/.../tool-definitions.yaml` (add entry)

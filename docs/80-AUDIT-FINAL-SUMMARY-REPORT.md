@@ -154,7 +154,16 @@ The Argus 70-Item Full Repo Audit assessed the codebase across 13 categories cov
 2. **Item 69** — Run soak/long-run engagement drift test: `pytest tests/test_soak_long_run.py -v --soak`
 3. **Item 64** — Run adversarial evaluation: see `docs/adv-evaluation-test-plan.md` for setup
 4. **Item 22** — Run adversarial sanitization tests: `pytest tests/test_sanitize_for_llm_adversarial.py -v`
-5. **Item 4** — Implement Docker sandbox: see `docs/sandbox-isolation-plan.md` for implementation plan
+
+### ✅ Closed since this report
+- **Item 4 — Docker sandbox: implemented.** The `SandboxClient` described by
+  `docs/sandbox-isolation-plan.md` now exists in
+  `argus-workers/tool_core/sandbox/` (with `Dockerfile`, `client.py`,
+  `runner.py`), is called by
+  `chain_exploit_generator.verify_chain_in_sandbox()`, and is covered by
+  `tests/test_sandbox.py`, `tests/test_tool_core_sandbox.py` and
+  `tests/test_chain_sandbox_network.py`. The four items above remain unrun
+  benchmarks/evaluations, not missing code.
 
 ### 📝 Organizational Items
 6. **Items 18–20, 54–60, 66, 70** — Populate templates in `docs/governance/process-templates.md` with org-specific details

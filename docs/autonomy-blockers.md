@@ -60,7 +60,7 @@ scope, no different strategy, no "try harder to get the LLM back." It just runs 
 ### 2. No Cross-Scan Learning
 
 **Location**: `runtime/memory.py:215` (`_get_long_term`), `feature_flags.py:70` (`MEMORY_RETRIEVAL`),
-`orchestrator_pkg/reporting.py` (`TargetProfileService`)
+`orchestrator_pkg/reporting/target_profile_service.py` (`TargetProfileService`) — `orchestrator_pkg/reporting/` is a package now, not a single module
 
 **Evidence**: The `MemoryRetriever` exists and supports 3-tier memory (short/medium/long-term),
 but `_get_long_term()` queries `get_by_engagement_id()` — **not** by target URL. This means every

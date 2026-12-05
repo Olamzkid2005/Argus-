@@ -8,7 +8,7 @@
 LLM-generated phase suggestions are no longer created inline. They now flow through `planner.replan()`, which means dedup, chain merging, and budget tracking all work correctly.
 
 ### 2. ✅ Independent LLM + Rule Budgets
-**`Argus-Tui/packages/opencode/src/argus/workflow-runner.ts`**, **`Argus-Tui/packages/opencode/src/argus/config/constants.ts`**
+**`Argus-Tui/packages/opencode/src/argus/workflow-runner.ts`**, **`Argus-Tui/packages/opencode/src/argus/planner/planner.ts`**
 - LLM replanning has its own budget (`llmMaxReplans`) separate from deterministic rule replanning (`maxReplans`)
 - Neither budget can starve the other
 - Configurable via `replan.llm_max_cycles` in `argus.config.yaml` and `ARGUS_LLM_MAX_REPLANS` env var

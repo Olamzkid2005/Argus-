@@ -3,7 +3,8 @@
 # Argus Plumbing Fixes & Deferred Capabilities — v4.0
 
 > **Status:** Revised after 8-question stress test (see §Grilling Decision Log)  
-> **Last verified against:** `master` branch, commit range `a1b2c3d..e4f5g6h`  
+> **Last verified against:** `master` branch, commit `87c7ffcd` (2026-12-05). The previously
+> stated range `a1b2c3d..e4f5g6h` was a placeholder — neither object exists in this repository.  
 > **Verification method:** Line-level source code audit (see §References for file:line citations)
 
 ---
@@ -54,16 +55,16 @@ The plan was subjected to an 8-question line-level stress test on 2026-06-24. Ea
 | **Replanning** (`mcp_server.py:_replan`) | ❌ Stub | Returns `{"status": "done"}` — no dynamic phase insertion |
 | **Error Feedback** (`mcp_server.py`) | ✅ Real | `agentObserve(success=False)` feeds failures back to LLM context |
 | **Circuit Breaker** (`circuit_breaker.py`) | ✅ Real | Per-tool failure tracking — **hardcoded, not configurable** |
-| **Streaming** (`streaming.py`) | ⚠️ Broken | In-process SSE only; Redis removed during M-07 consolidation (rationale unknown) |
+| **Streaming** (`streaming.py`) | ⚠️ Partial | In-process SSE only; Redis removed during M-07 consolidation (rationale unknown). Events still reach the TUI: `shared/progress.ts` defines the attack-graph snapshot event and `workflow-runner.ts` emits it |
 | **Cache** (`cache.py`) | ✅ Real | Redis + in-memory fallback with TTL |
-| **Tool Registry** (`tool_definitions.py`, `_generated_tools.py`) | ✅ Real | Exactly 65 tools with `signal_quality`, `priority`, `cost` |
+| **Tool Registry** (`tool_definitions.py`, `_generated_tools.py`) | ✅ Real | **82** entries with `signal_quality`, `priority`, `cost` (74 generated from `tools/definitions/*.yaml` + 8 inline-only tools; 41 inline `_register()` calls in total, 33 of them overrides; re-counted 2026-12-05) |
 | **MCP Server** (`mcp_server.py`) | ✅ Real | JSON-RPC `tools/list`, `tools/call`, `agent_init`, `agent_next`, `agent_observe` |
 | **WAF Detection** (`wafw00f.yaml`) | ✅ Real | Detects WAF type; **no evasion code exists** |
 | **Blockade Detection** | ❌ Missing | No `BlockadeFinding` type, no response analyzer |
 | **Adaptive Encoding** | ❌ Missing | No composable encoding pipeline |
-| **Active Exploitation** | ⚠️ Partial | BOLA real; `ChainExploitGenerator` generates **text-only** scripts (not executed) |
+| **Active Exploitation** | ⚠️ Partial | BOLA real; `ChainExploitGenerator` generates scripts and can now **execute** them for verification via `verify_chain_in_sandbox()` (`tool_core/sandbox/`, Docker with subprocess fallback) — they are still not executed as part of the live agent loop |
 | **Session Rotation** | ❌ Missing | `AuthContext` set once per engagement, reused |
-| **Dynamic Tool Generation** | ⚠️ Partial | `ChainExploitGenerator` produces scripts; **not wired to agent execution** |
+| **Dynamic Tool Generation** | ⚠️ Partial | `ChainExploitGenerator` produces scripts and verifies them in the sandbox; still **not wired to agent execution** as callable tools |
 
 ---
 
@@ -581,7 +582,7 @@ All claims verified against source code at these locations:
 | `circuit_breaker.py` | 26-119 | Circuit breaker implementation |
 | `streaming.py` | 194-341, 727, 867 | SSE-only, no Redis |
 | `cache.py` | 98-312 | Cache implementation |
-| `tool_definitions.py` | 88-167 | 65 tools with metadata |
+| `tool_definitions.py` | 88-167 | metadata registrations; `TOOLS` now holds 82 entries (74 YAML-derived + 8 pipeline) |
 | `_generated_tools.py` | 6 | Tool count confirmation |
 | `config/constants.py` | 34, 93-130 | Payload limit, GitSSRF config |
 | `chain_exploit_generator.py` | 1-11, 81-97, 100-469 | LLM exploit script generation |

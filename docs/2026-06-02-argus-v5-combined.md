@@ -128,7 +128,10 @@ import { SessionManager } from "../../opencode/sessions/manager";
 import { KeyBindings } from "../../opencode/tui/keybindings";
 ```
 
-**Enforcement** (ESLint rule in `cli/.eslintrc.json`):
+**Enforcement** (as built 2026-12-05: there is no root `cli/` package and no live ESLint
+boundary rule — the TUI lives in `Argus-Tui/packages/opencode/` and lints with oxlint, whose
+`Argus-Tui/.oxlintrc.json` carries no `no-restricted-imports` rule. The snippet below is the
+intended rule, not an enforced one):
 
 ```json
 {
@@ -1492,7 +1495,14 @@ The Python backend has a well-thought-out architecture with strong fundamentals 
 
 #### Gap B-06: Missing OpenTelemetry Integration
 
-**File:** `argus-workers/tracing.py`
+> Closed since this document was written (re-checked 2026-12-05): there is no
+> `argus-workers/tracing.py` any more. Tracing is `argus-workers/tracing/__init__.py`, which
+> builds an OpenTelemetry `TracerProvider` with `OTLPSpanExporter` + `ConsoleSpanExporter` and a
+> `BatchSpanProcessor`; `opentelemetry-api` / `opentelemetry-sdk` are pinned in
+> `argus-workers/requirements.txt`. The Postgres-span-recording cycle described below no longer
+> applies.
+
+**File:** `argus-workers/tracing.py` (historical path; now `argus-workers/tracing/`)
 
 **Problem:** Custom `ExecutionSpan` writes execution spans to the same Postgres database being traced. This creates a cycle that can mask DB outages — if the DB is slow, tracing queries make it worse. Metrics (`connection.py:_metrics`) are in-memory dicts lost on restart.
 

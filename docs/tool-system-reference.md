@@ -125,19 +125,42 @@ metadata:
 | `risk_level` | enum | | `low` \| `medium` \| `high` |
 | `metadata` | object | | Author, homepage, license |
 
-### Full tool inventory (47 tools)
+### Full tool inventory (74 YAML definitions)
 
-**Recon (19):** `whatweb`, `subfinder`, `httpx`, `dnsx`, `shuffledns`, `alterx`, `chaos`, `uncover`, `amass`, `naabu`, `waybackurls`, `gau`, `katana`, `gospider`, `ffuf`, `sn1per`, `masscan`, `github-endpoints`, `wafw00f`
+Counted from `argus-workers/tools/definitions/*.yaml` on 2026-12-05. Grouped by the
+tool's primary declaration; a tool may carry several capabilities.
 
-**Scanning (10):** `nmap`, `nikto`, `nuclei`, `wpscan`, `commix`, `jwt_tool`, `arjun`, `sqlmap`, `dalfox`, `testssl`
+**Recon / discovery (24):** `subfinder`, `httpx`, `dnsx`, `shuffledns`, `alterx`, `chaos`,
+`uncover`, `amass`, `naabu`, `waybackurls`, `gau`, `katana`, `gospider`, `ffuf`, `sn1per`,
+`masscan`, `github-endpoints`, `wafw00f`, `whatweb`, `nikto`, `list`, `s3scanner`,
+`attack_surface_mapper`, `ai-surface`
 
-**Secret/Cloud (5):** `gitleaks`, `trufflehog`, `s3scanner`, `bucket_upload`, `cloud_enum`
+**Scanning / verification (14):** `nmap`, `nuclei`, `wpscan`, `commix`, `jwt_tool`, `arjun`,
+`sqlmap`, `dalfox`, `testssl`, `graphql`, `api-spec`, `web_scanner`, `finding_verifier`,
+`ai_vuln_scanner`
 
-**SAST/SCA (9):** `semgrep`, `trivy`, `bandit`, `govulncheck`, `brakeman`, `gosec`, `eslint`, `phpcs`, `spotbugs`
+**Secrets / cloud (4):** `gitleaks`, `cloud_enum`, `bucket_upload`, `cloud_metadata_probe`
 
-**Dependency (2):** `npm-audit`, `pip-audit`
+**SAST / SCA (11):** `semgrep`, `trivy`, `bandit`, `brakeman`, `gosec`, `eslint`, `phpcs`,
+`spotbugs`, `npm-audit`, `pip-audit`, `secure_code_intelligence_engine`
 
-**Analysis (2):** `intelligence-engine`, `attack-graph`
+**Browser / auth (6):** `playwright-bola`, `playwright-privesc`, `playwright-xss`,
+`browser_security_operator`, `register`, `login`
+
+**Exploitation / polyglot (4):** `llm_exploit_sample`, `llm_polyglot`, `sqli_polyglot`,
+`session_hijack`
+
+**Analysis / orchestration engines (11):** `assessment_orchestrator`,
+`attack_path_generator`, `evidence_intelligence_engine`, `finding_correlation_engine`,
+`infrastructure_security_analyzer`, `threat_intelligence_aggregator`,
+`vulnerability_knowledge_engine`, `workflow_intelligence_engine`,
+`engagement_analytics_engine`, `executive_report_generator`, `verification_agent`
+
+`tool_definitions.TOOLS` has **82** entries: these 74 plus 8 in-process pipeline steps that
+have no YAML file (`intelligence-engine`, `attack-graph`, `post_exploitation`,
+`credential_replay`, `internal_probe`, `report-generator`, `compliance-check`,
+`ai_surface_detected`). `trufflehog`, `govulncheck` and `dependency_check`, listed by earlier
+revisions of this page, are **not** defined in the tree.
 
 ---
 
@@ -401,7 +424,7 @@ User runs: /assess https://example.com
 2. bridge.agentPlan({target, phase, techStack, previousFindings, executedTools})
    → Python ReActAgent receives context
    → ReActAgent builds prompt with:
-        - Full tool list from tool_definitions.py (76 registered tools verified 2026-09-01, with descriptions)
+        - Full tool list from tool_definitions.py (82 registered tools, verified 2026-12-05, with descriptions)
         - Current phase capabilities
         - What's already been run
         - What findings exist so far
@@ -558,7 +581,7 @@ This is the **Python-side LLM agent** — currently disconnected from the CLI/TU
          ▼
 2. Build prompt with:
    - Target info (URL, tech stack, auth state)
-   - Tool descriptions from tool_definitions.py (68 tools)
+   - Tool descriptions from tool_definitions.py (82 tools)
    - Current phase capabilities
    - Previous findings (if any)
    - Executed tools list
@@ -598,7 +621,7 @@ You are a security assessment agent. You have the following tools available:
   Parameters: target (required), ports (default: 1-1000), ...
   Signal quality: CONFIRMED
 </tool>
-... (all 68 tools)
+... (all 82 tools)
 
 Current target: https://example.com
 Tech stack: [apache, php, mysql]
