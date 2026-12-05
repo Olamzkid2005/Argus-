@@ -82,6 +82,36 @@ describe("tui-commands", () => {
     expect(help!.slashes).toContain("?")
   })
 
+  // Regression: /resume was advertised but had no handler, so it fell through
+  // to the LLM while /sessions' alias silently shadowed it.
+  it("/resume is a registered Argus command", async () => {
+    const { findArgusTuiCommand } = await import("../../../src/argus/tui-commands")
+    const cmd = findArgusTuiCommand("resume")
+    expect(cmd).toBeDefined()
+    expect(cmd!.name).toBe("resume")
+    expect(cmd!.needsTarget).toBe(true)
+  })
+
+  it("/resume with no id returns a usage message without spawning a resume", async () => {
+    const { findArgusTuiCommand } = await import("../../../src/argus/tui-commands")
+    const output = await findArgusTuiCommand("resume")!.handler("   ")
+    expect(output).toContain("Usage: /resume")
+  })
+
+  it("/resume with a session id navigates to that session without uppercasing it", async () => {
+    const { findArgusTuiCommand } = await import("../../../src/argus/tui-commands")
+    const { setNavigateHandler, clearNavigateHandler } = await import("../../../src/argus/tui/navigator")
+    let seen: { type: string; sessionID?: string } | undefined
+    setNavigateHandler((route) => { seen = route })
+    try {
+      const output = await findArgusTuiCommand("resume")!.handler("ses_abc123")
+      expect(seen).toEqual({ type: "session", sessionID: "ses_abc123" })
+      expect(output).toContain("ses_abc123")
+    } finally {
+      clearNavigateHandler()
+    }
+  })
+
   it("each command's primary name is the first slash (for backwards compatibility)", async () => {
     const { getArgusTuiCommands } = await import("../../../src/argus/tui-commands")
     const cmds = getArgusTuiCommands()
@@ -220,6 +250,7 @@ describe("tui-commands", () => {
       expect(result).toContain("/tools")
       expect(result).toContain("/workflows")
       expect(result).toContain("/config")
+      expect(result).toContain("/resume")
     })
   })
 })

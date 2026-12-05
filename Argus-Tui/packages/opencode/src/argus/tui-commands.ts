@@ -323,6 +323,35 @@ const commands: ArgusTuiCommand[] = [
     },
   },
   {
+    name: "resume",
+    title: "Resume an engagement",
+    description: "Resume a paused engagement from its saved checkpoint",
+    slashes: ["resume"],
+    needsTarget: true,
+    handler: async (args: string) => {
+      const input = args.trim()
+      if (!input) return "Usage: /resume <engagement-id | session-id>"
+      // Session ids (`ses_...`) are case-sensitive; any other argument is an
+      // engagement id and is normalized to the uppercase `ENG-` form.
+      if (input.startsWith("ses_")) {
+        navigateTo({ type: "session", sessionID: input })
+        return `Resumed session ${input}`
+      }
+      const engagementId = input.toUpperCase()
+      // Route progress into the scan dashboard like /report does, so a long
+      // resume does not spray cliProgress lines onto stderr mid-TUI.
+      const { createScanStoreWriter } = await import("./tui/scan-store-writer")
+      const write = createScanStoreWriter(engagementId)
+      // resumeCommand's emit also accepts plain strings (its CLI default);
+      // the dashboard only understands structured ProgressEvents.
+      const onProgress = (event: Parameters<typeof write>[0] | string) => {
+        if (typeof event !== "string") write(event)
+      }
+      const { resumeCommand } = await import("./commands/resume")
+      return await resumeCommand(engagementId, { onProgress })
+    },
+  },
+  {
     name: "help",
     title: "Show help",
     description: "Show all Argus commands with descriptions",
@@ -338,6 +367,7 @@ const commands: ArgusTuiCommand[] = [
         "**Assessment**",
         `  /assess <target>   ${all.find((c) => c.name === "assess")?.description ?? "Run assessment"}`,
         `  /recon <target>    ${all.find((c) => c.name === "recon")?.description ?? "Run reconnaissance"}`,
+        `  /stop              ${all.find((c) => c.name === "stop")?.description ?? "Stop the running assessment"}`,
         "",
         // System
         "**System**",
@@ -352,6 +382,7 @@ const commands: ArgusTuiCommand[] = [
         `  /engagements       ${all.find((c) => c.name === "engagements")?.description ?? "List engagements"}`,
         `  /open <id>         ${all.find((c) => c.name === "open")?.description ?? "Open engagement or finding"}`,
         `  /report <id>       ${all.find((c) => c.name === "report")?.description ?? "Generate report"} (--format markdown|json|html|sarif)`,
+        `  /resume <id>       ${all.find((c) => c.name === "resume")?.description ?? "Resume a paused engagement"}`,
         "",
         // Tools
         "**Tools**",
@@ -367,6 +398,7 @@ const commands: ArgusTuiCommand[] = [
         "**Navigation**",
         "  /help, /?  Show this help",
         "  /config    Show configuration",
+        `  /workspace ${all.find((c) => c.name === "workspace")?.description ?? "Open assessment workspace"}`,
       ]
       return lines.join("\n")
     },

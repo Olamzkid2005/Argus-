@@ -15,7 +15,9 @@ const tui: TuiPlugin = async (api) => {
         namespace: "palette",
         suggested: () => api.state.session.count() > 0,
         slashName: "sessions",
-        slashAliases: ["resume", "continue"],
+        // "resume" belongs to Argus (resume a paused engagement); keep /continue
+        // for switching sessions so the two do not shadow each other.
+        slashAliases: ["continue"],
         run() {
           api.ui.dialog.replace(() => <SessionSwitcherDialog />)
         },
