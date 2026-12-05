@@ -41,7 +41,7 @@ The Argus 70-Item Full Repo Audit assessed the codebase across 13 categories cov
 | 43 | Thread-safe DI container | Added per-container `Lock` with double-checked locking |
 | 44 | MCP network exposure guard | Added `_assert_stdio_only()` + 3 tests |
 | 61 | Tool checksum verification | Populated SHA256 from official release checksums |
-| 67 | Evidence chain-of-custody | Added metadata fields (`operator`, `source_tool`, `phase`, etc.) |
+| 67 | Evidence chain-of-custody | Metadata fields (`operator`, `source_tool`, `phase`, etc.) written and hashed; optional HMAC-SHA256 authentication with key ids and separate integrity/authenticity reporting (amended 2026-12-05). No append-only ledger. |
 
 ### ✅ Confirmed (37) — Verified Already Satisfied
 

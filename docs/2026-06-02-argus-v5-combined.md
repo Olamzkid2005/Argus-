@@ -807,6 +807,8 @@ Every failure case maps to one of: retry, skip phase, fall back, or degrade — 
 
 **Evidence chain integrity:** Each evidence package includes a `manifest.json` with SHA256 hashes of all contained artifacts, plus a `package_hash` stored in SQLite covering manifest + artifact hashes. This provides tamper detection for the entire package independent of the database.
 
+> **Amendment (2026-12-05):** the package hash is plain SHA-256 by default, or HMAC-SHA256 when `ARGUS_EVIDENCE_HMAC_KEY` is set; signed manifests record `hash_algorithm` and a non-secret `signing_key_id`, and retired keys are accepted for verification from `ARGUS_EVIDENCE_HMAC_KEYS`. Verification reports integrity (contents match the record) separately from authenticity (an HMAC proves the writer), and provenance fields below are written and covered by the hash. HMAC is a shared-secret MAC, not a public-key signature, and the chain is a linked hash over the package directory — not an append-only ledger. See ADR-010 and §10 of `CURRENT-REMAINING-GAPS.md`.
+
 ```typescript
 interface EvidenceManifest {
   package_id: string;             // e.g., "find-001-bola"
@@ -1696,7 +1698,7 @@ No circular dependencies. Coupling is moderate: commands depends on 5 modules, b
 | [ADR-007](docs/adr/ADR-007.md) | Threat Intel Caching | Redis-TTL vs in-memory vs no cache |
 | [ADR-008](docs/adr/ADR-008.md) | Future Multi-Agent Architecture | Reserved — single-agent for v5, architecture must support future delegation |
 | [ADR-009](docs/adr/ADR-009.md) | Feature Flag Strategy | Per-module activation (browser_verification, workflow_registry, engagement_store); all off by default in v5 |
-| [ADR-010](docs/adr/ADR-010.md) | Evidence Integrity | SHA256 per artifact is sufficient for v5; signature-based verification deferred until evidence sharing across orgs is required |
+| [ADR-010](docs/adr/ADR-010.md) | Evidence Integrity | SHA256 per artifact for integrity; optional HMAC-SHA256 package authentication with key ids (amended 2026-12-05); asymmetric signatures not adopted |
 | [ADR-011](docs/adr/ADR-011.md) | Credential Storage Evolution | `--creds` JSON file for v5; document future path to OS keychain, HashiCorp Vault, or encrypted secrets store |
 | [ADR-012](docs/adr/ADR-012.md) | Assessment Execution Model | Sequential workflow execution for v5; parallel DAG support reserved for v5.1 — phases execute in order, tools within a phase run concurrently when `execution: parallel` |
 | [ADR-013](docs/adr/ADR-013.md) | Capability Taxonomy | Canonical `Capability` enum in `capabilities.ts` — single source of truth: what a capability is, how it is named, how it is deprecated; YAML validation enforces enum membership |

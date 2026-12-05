@@ -233,8 +233,12 @@ Both sides contain blockers. This document provides a consolidated, severity-ran
 - **Status (2026-12-05):** `evidence/custody.ts` now writes all six fields on every package the
   collector or store creates, and the package hash covers them, so `verifyPackage()` fails when the
   provenance is edited. `evidence/signing.ts` supplies the HMAC key the hash path always accepted
-  (`ARGUS_EVIDENCE_HMAC_KEY`), so new packages are signed and verified as such when it is set. Still
-  open: no append-only audit log exists and the key has no id, so rotation strands older packages
+  (`ARGUS_EVIDENCE_HMAC_KEY`), so new packages are authenticated with HMAC-SHA256 when it is set;
+  each signed manifest records a non-secret `signing_key_id` and retired keys are accepted for
+  verification from `ARGUS_EVIDENCE_HMAC_KEYS`, so rotation no longer strands older packages.
+  Verification reports integrity and authenticity separately: an unsigned package is intact but
+  unauthenticated, not tampered. Still open: no append-only audit log exists, the key is an
+  environment variable with no keystore/HSM, and a deleted or re-linked package cannot be detected
   (see §10 of `CURRENT-REMAINING-GAPS.md`).
 
 ### 32. `EvidenceCollector` silently discards failures
@@ -987,9 +991,12 @@ This section records the most severe issues uncovered during a third, line-by-li
 - **Issue:** `computePackageHash` is a plain SHA-256 over sorted manifest + artifact hashes. An attacker with filesystem access can modify artifacts and recompute the hash.
 - **Fix:** Sign the package hash with an HMAC derived from the master key or store it in the encrypted engagement DB.
 - **Status (2026-12-05):** fixed for configured installs. `evidence/signing.ts` reads
-  `ARGUS_EVIDENCE_HMAC_KEY`; `buildManifest()` records `hash_algorithm: "hmac-sha256"` and signs the
-  digest, `verifyPackage()` resolves the same key and refuses a signed package it cannot check. The
-  engagement DB path was not taken; a key file or key-id scheme remains open.
+  `ARGUS_EVIDENCE_HMAC_KEY` (one decoder for both writers and `verifyPackage()`); `buildManifest()`
+  records `hash_algorithm: "hmac-sha256"` and `signing_key_id` and signs the digest, and
+  `verifyPackage()` refuses a signed package it cannot check. A key-id scheme and a retired-key
+  keyring (`ARGUS_EVIDENCE_HMAC_KEYS`) are in place, so rotation keeps old packages verifiable. The
+  engagement DB path was not taken; the key is still environment configuration with no keystore/HSM,
+  and deletion of whole packages remains undetectable without a ledger.
 
 ### HIGH — `StoragePaths` accepts arbitrary/relative base paths without containment check
 

@@ -231,8 +231,8 @@
 66. 🔍 **INCONCLUSIVE (templates created)** — **Define insurance/liability posture.**
     Insurance coverage recommendations and risk mitigation strategies created in `docs/governance/process-templates.md`.
 
-67. **✅ FIXED** — **Implement chain-of-custody for evidence.**
-    Complete SHA256 evidence chain-of-custody: `EvidenceManifest` with `package_hash`, `computePackageHash()` with HMAC-SHA256 support, `verifyPackage()` with stream-based integrity verification, `EvidenceCollector` hashes every artifact (requests, responses, screenshots). ADR-010 documents design. **Added metadata fields:** `operator`, `source_tool`, `phase`, `target_url`, `parent_finding_id`, `previous_package_hash` to `EvidenceManifest` and `EvidencePackage` types for full traceability.
+67. **✅ FIXED, with a stated limit** — **Implement chain-of-custody for evidence.**
+    `EvidenceManifest` with `package_hash`, `computePackageHash()` (plain SHA-256, or HMAC-SHA256 when `ARGUS_EVIDENCE_HMAC_KEY` is set), `verifyPackage()` reporting integrity and authenticity separately, and `EvidenceCollector` hashing every artifact (requests, responses, screenshots). ADR-010 documents design. `operator`, `source_tool`, `phase`, `target_url`, `parent_finding_id` and `previous_package_hash` are written by `evidence/custody.ts` and covered by the hash; signed manifests record a non-secret `signing_key_id`. **Limit:** linked hashes over the package directory, not an append-only ledger — deleting or re-linking packages is not detectable (§10 of `CURRENT-REMAINING-GAPS.md`).
 
 68. 🔍 **INCONCLUSIVE (infrastructure ready)** — **Benchmark false-negative rate against known-vulnerable corpus.**
     `tests/test_benchmark_false_negatives.py` created with ground-truth manifest discovery, FN rate computation, fixture lifecycle management, and per-fixture parametrized tests. Needs `manifest.json` files in fixture directories and a real scan run. Run: `pytest tests/test_benchmark_false_negatives.py -v --benchmark`.

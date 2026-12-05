@@ -365,6 +365,14 @@ MIT
 
 Argus supports **encryption at rest** for per-engagement data. When enabled (`argus encryption init`), engagement databases and evidence files are encrypted with AES-256-GCM before being written to disk. Only the root engagement index (`~/.argus/argus.db`) — a minimal directory of engagement IDs and statuses — remains plaintext.
 
+### Evidence Integrity & Authentication
+
+Every evidence package carries a `manifest.json` whose `package_hash` covers the manifest (including provenance) and all artifact hashes. By default that hash is plain SHA-256: it detects corruption and naive edits, but anyone with write access can recompute it.
+
+Setting `ARGUS_EVIDENCE_HMAC_KEY` (64 hex characters — `openssl rand -hex 32`) makes new packages use HMAC-SHA256 instead. The manifest records `hash_algorithm: "hmac-sha256"` and a non-secret `signing_key_id`; `argus evidence show` and `argus evidence verify-package` report **integrity** (do the bytes match the record?) separately from **authenticity** (does an HMAC prove the writer?). An unsigned or historical package is reported as intact but not authenticated, never as tampered; a signed package with no key is reported unverifiable, and one that fails its HMAC as an authentication failure.
+
+HMAC is a shared-secret message authentication code, not a public-key signature, so anyone who can verify can also forge. Keep the key secret, back it up, and use `ARGUS_EVIDENCE_HMAC_KEYS` to retain retired keys after a rotation — a package signed with a lost key can never be authenticated again. The chain link (`previous_package_hash`) is a deterministic hash reference, not an append-only ledger: deleting or re-linking packages is not detectable. See `docs/adr/ADR-010.md` and §10 of `docs/CURRENT-REMAINING-GAPS.md`.
+
 ### Cloud Sync & Backup Warnings
 
 > **⚠️ Do not place `~/.argus/` in a cloud-synced directory** (iCloud Drive, Dropbox, OneDrive, Google Drive, etc.) for high-security environments. While the encrypted data at rest is safe, the following edge cases create risk:
