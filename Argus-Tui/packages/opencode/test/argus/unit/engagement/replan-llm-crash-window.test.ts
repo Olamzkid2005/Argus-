@@ -2,7 +2,6 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
-import { spawnSync } from "child_process"
 import { EngagementStore } from "@argus/engagement/store"
 import { buildCheckpoint } from "@argus/engagement/checkpoint"
 import { scopeEntriesFor } from "@argus/browser/scope-guard"
@@ -58,18 +57,42 @@ function runChild(
   engagementId: string,
   env: Record<string, string>,
   executedOutPath?: string,
-) {
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
   const args = ["run", FIXTURE, mode, dbPath, engagementId]
   if (executedOutPath) args.push(executedOutPath)
-  return spawnSync(process.execPath, args, {
+  // Async on purpose: the fixture boots the whole Argus runtime, and a
+  // synchronous spawn freezes this process — every other test's timer and the
+  // suite's output included — for as long as that boot takes. On a cold CI
+  // runner it was measured at 120s, which made an unrelated test report a
+  // 123s timeout. Awaiting the child keeps the event loop alive.
+  const child = Bun.spawn([process.execPath, ...args], {
     cwd: PACKAGE_ROOT,
     env: { ...process.env, ...env },
-    encoding: "utf8",
-    timeout: 120_000,
+    stdout: "pipe",
+    stderr: "pipe",
   })
+  let timedOut = false
+  const killer = setTimeout(() => {
+    timedOut = true
+    child.kill("SIGKILL")
+  }, 120_000)
+  return Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ])
+    .then(([stdout, stderr, status]) => {
+      if (timedOut) {
+        throw new Error(
+          `resume fixture ${mode} was killed after 120s\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+        )
+      }
+      return { status, stdout, stderr }
+    })
+    .finally(() => clearTimeout(killer))
 }
 
-function expectCleanExit(child: ReturnType<typeof runChild>): void {
+function expectCleanExit(child: Awaited<ReturnType<typeof runChild>>): void {
   if (child.status !== 0) {
     throw new Error(
       `resume fixture exited ${child.status}\nstdout:\n${child.stdout}\nstderr:\n${child.stderr}`,
@@ -96,7 +119,7 @@ function expectExecuted(outcome: { executed: string[]; result: string }, expecte
   }
 }
 
-function expectCrashExit(child: ReturnType<typeof runChild>): void {
+function expectCrashExit(child: Awaited<ReturnType<typeof runChild>>): void {
   if (child.status !== 0) {
     throw new Error(
       `crash fixture exited ${child.status} instead of dying at the LLM-inserted phase\n` +
@@ -121,7 +144,7 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
     forgetEngagement(engagement.id)
 
     // Rule budget 0: only the LLM can account for the inserted phase.
-    const child = runChild("fresh-llm", dbPath, engagement.id, {
+    const child = await runChild("fresh-llm", dbPath, engagement.id, {
       ARGUS_MAX_REPLANS: "0",
       ARGUS_LLM_MAX_REPLANS: "1",
     })
@@ -149,7 +172,7 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
       // A new process resumes with an environment that asks for far more
       // allowance than was approved.
       const executedOut = join(workRoot, "fresh-llm-executed.json")
-      const resumed = runChild(
+      const resumed = await runChild(
         "resume-final",
         dbPath,
         engagement.id,
@@ -225,7 +248,7 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
     }))
     store.close()
 
-    const child = runChild("resume-llm", dbPath, engagement.id, {
+    const child = await runChild("resume-llm", dbPath, engagement.id, {
       ARGUS_MAX_REPLANS: "99",
       ARGUS_LLM_MAX_REPLANS: "99",
     })
@@ -245,7 +268,7 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
         .toBe("RUNNING")
 
       const executedOut = join(workRoot, "resume-llm-executed.json")
-      const resumed = runChild(
+      const resumed = await runChild(
         "resume-final",
         dbPath,
         engagement.id,

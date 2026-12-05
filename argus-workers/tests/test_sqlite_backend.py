@@ -457,3 +457,193 @@ class TestSQLiteFindingRepo:
         all_f, total = finding_repo.get_findings_by_engagement(eng_id)
         assert total == 5
         assert {f["type"] for f in all_f} == {f[0] for f in findings_data}
+
+
+class TestSQLiteThreatIntelMerge:
+    """merge_threat_intel writes one block and preserves everything else."""
+
+    @pytest.fixture
+    def eng_repo(self):
+        r = SQLiteEngagementRepo(":memory:")
+        yield r
+        r.close()
+
+    @pytest.fixture
+    def finding_repo(self):
+        r = SQLiteFindingRepo(":memory:")
+        yield r
+        r.close()
+
+    @pytest.fixture
+    def eng_id(self, eng_repo):
+        return _seed_engagement(eng_repo)["id"]
+
+    def test_merge_preserves_other_evidence(self, finding_repo, eng_id):
+        f_id = _seed_finding(finding_repo, eng_id)
+        intel = {"cve_id": "CVE-2021-44228", "retrievals": []}
+
+        assert finding_repo.merge_threat_intel(f_id, intel) is True
+
+        findings, _ = finding_repo.get_findings_by_engagement(eng_id)
+        evidence = findings[0]["evidence"]
+        assert evidence["payload"] == "' OR 1=1 --"
+        assert evidence["status"] == 500
+        assert evidence["threat_intel"] == intel
+        assert findings[0]["severity"] == "HIGH"
+        assert findings[0]["status"] == "UNVERIFIED"
+
+    def test_unknown_finding_returns_false(self, finding_repo):
+        assert finding_repo.merge_threat_intel("missing-id", {}) is False
+
+    def test_non_dict_raises(self, finding_repo, eng_id):
+        f_id = _seed_finding(finding_repo, eng_id)
+        with pytest.raises(ValueError):
+            finding_repo.merge_threat_intel(f_id, "nope")
+
+
+class TestSQLiteThreatIntelSurvivesBatchUpsert:
+    """A whole-evidence batch write cannot erase stored intelligence."""
+
+    @pytest.fixture
+    def eng_repo(self):
+        r = SQLiteEngagementRepo(":memory:")
+        yield r
+        r.close()
+
+    @pytest.fixture
+    def finding_repo(self):
+        r = SQLiteFindingRepo(":memory:")
+        yield r
+        r.close()
+
+    @pytest.fixture
+    def eng_id(self, eng_repo):
+        return _seed_engagement(eng_repo)["id"]
+
+    @staticmethod
+    def _enriched(epss_score: float = 0.97) -> dict:
+        from detection.cve import merge_intel
+
+        return merge_intel(
+            {
+                "type": "KNOWN_VULNERABILITY",
+                "evidence": {"cve_id": "CVE-2021-44228"},
+            },
+            "CVE-2021-44228",
+            {
+                "applicability": "confirmed_version_match",
+                "cvss": {
+                    "version": "3.1",
+                    "score": 10.0,
+                    "severity": "CRITICAL",
+                    "vector": "AV:N",
+                },
+                "epss": {
+                    "score": epss_score,
+                    "percentile": 0.99,
+                    "date": "2026-12-01",
+                },
+                "cisa_kev": {"listed": True},
+            },
+            retrieved_at="2026-12-01T00:00:00+00:00",
+        )
+
+    def _batch_save(self, finding_repo, eng_id, evidence: dict):
+        return finding_repo.batch_create_or_update_findings(
+            eng_id,
+            [
+                {
+                    "type": "KNOWN_VULNERABILITY",
+                    "severity": "HIGH",
+                    "endpoint": "https://app.example/",
+                    "source_tool": "vulnerability_knowledge_engine",
+                    "evidence": evidence,
+                }
+            ],
+        )
+
+    def test_reemission_without_intel_keeps_the_stored_block(
+        self, finding_repo, eng_id
+    ):
+        self._batch_save(finding_repo, eng_id, self._enriched()["evidence"])
+        self._batch_save(
+            finding_repo,
+            eng_id,
+            {"cve_id": "CVE-2021-44228", "tag": "re-emitted"},
+        )
+
+        findings, _ = finding_repo.get_findings_by_engagement(eng_id)
+        evidence = findings[0]["evidence"]
+        assert evidence["tag"] == "re-emitted"
+        block = evidence["threat_intel"]
+        assert block["retrieval_count"] == 1
+        assert block["latest"]["epss"]["score"] == 0.97
+
+    def test_changed_refresh_keeps_the_earlier_retrieval(self, finding_repo, eng_id):
+        self._batch_save(finding_repo, eng_id, self._enriched()["evidence"])
+        self._batch_save(
+            finding_repo, eng_id, self._enriched(epss_score=0.5)["evidence"]
+        )
+
+        findings, _ = finding_repo.get_findings_by_engagement(eng_id)
+        block = findings[0]["evidence"]["threat_intel"]
+        assert block["retrieval_count"] == 2
+        assert block["first_retrieved_at"] == "2026-12-01T00:00:00+00:00"
+        assert block["retrievals"][0]["epss"]["score"] == 0.97
+        assert block["latest"]["epss"]["score"] == 0.5
+
+    def test_a_second_cve_survives_a_refresh_of_the_first(
+        self, finding_repo, eng_id
+    ):
+        """One CVE's refresh must not touch another CVE's stored record."""
+        from detection.cve import merge_intel
+
+        def enriched(epss_score: float) -> dict:
+            first = merge_intel(
+                {"cve_id": "CVE-2021-44228"},
+                "CVE-2021-44228",
+                {
+                    "applicability": "confirmed_version_match",
+                    "epss": {
+                        "score": epss_score,
+                        "percentile": 0.99,
+                        "date": "2026-12-01",
+                    },
+                },
+                retrieved_at="2026-12-05T00:00:00+00:00",
+            )
+            return merge_intel(
+                first,
+                "CVE-2021-45046",
+                {
+                    "applicability": "likely_applicable",
+                    "epss": {
+                        "score": 0.42,
+                        "percentile": 0.6,
+                        "date": "2026-12-02",
+                    },
+                },
+                retrieved_at="2026-12-01T00:00:00+00:00",
+            )["evidence"]
+
+        self._batch_save(finding_repo, eng_id, enriched(0.97))
+        self._batch_save(finding_repo, eng_id, enriched(0.5))
+
+        findings, _ = finding_repo.get_findings_by_engagement(eng_id)
+        records = findings[0]["evidence"]["threat_intel"]["cves"]
+        assert set(records) == {"CVE-2021-44228", "CVE-2021-45046"}
+        assert records["CVE-2021-44228"]["retrieval_count"] == 2
+        assert records["CVE-2021-44228"]["latest"]["epss"]["score"] == 0.5
+        untouched = records["CVE-2021-45046"]
+        assert untouched["retrieval_count"] == 1
+        assert untouched["latest"]["epss"]["score"] == 0.42
+        assert untouched["retrieved_at"] == "2026-12-01T00:00:00+00:00"
+        assert untouched["first_retrieved_at"] == "2026-12-01T00:00:00+00:00"
+
+    def test_verification_fields_are_not_promoted_by_a_batch_write(
+        self, finding_repo, eng_id
+    ):
+        self._batch_save(finding_repo, eng_id, self._enriched()["evidence"])
+        findings, _ = finding_repo.get_findings_by_engagement(eng_id)
+        assert findings[0]["status"] == "UNVERIFIED"
+        assert findings[0]["verified"] is False

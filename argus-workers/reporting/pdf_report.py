@@ -48,6 +48,7 @@ def render_pdf_report(
     scan_date: str | None = None,
     severity_breakdown: dict | None = None,
     executive_summary: str = "",
+    threat_footprint: dict | None = None,
 ) -> bytes:
     """Generate a professional PDF security assessment report.
 
@@ -67,6 +68,9 @@ def render_pdf_report(
         scan_date: ISO-formatted date string. Auto-generated if None.
         severity_breakdown: Dict of severity -> count. Computed if None.
         executive_summary: Free-text executive summary.
+        threat_footprint: Optional ``detection.footprint.build_footprint``
+            result. The page is derived from the findings above and adds no
+            new collection.
 
     Returns:
         PDF document as bytes.
@@ -82,7 +86,12 @@ def render_pdf_report(
         raise
 
     findings = findings or []
-    scan_date = scan_date or datetime.datetime.now(utc).strftime("%Y-%m-%d %H:%M UTC")
+    title = _pdf_text(title)
+    target = _pdf_text(target)
+    executive_summary = _pdf_text(executive_summary)
+    scan_date = _pdf_text(
+        scan_date or datetime.datetime.now(utc).strftime("%Y-%m-%d %H:%M UTC")
+    )
 
     if severity_breakdown is None:
         severity_breakdown = {}
@@ -120,12 +129,134 @@ def render_pdf_report(
         pdf.add_page()
         _draw_executive_summary(pdf, executive_summary)
 
+    # ── Threat footprint ───────────────────────────────────────
+    if threat_footprint:
+        pdf.add_page()
+        _draw_threat_footprint(pdf, threat_footprint)
+
     # ── Findings ────────────────────────────────────────────────
     if findings:
         pdf.add_page()
         _draw_findings_table(pdf, findings)
 
     return bytes(pdf.output())
+
+
+#: Typographic characters the core fonts cannot encode, mapped to ASCII.
+_PDF_TRANSLATION = {
+    0x2014: "-",
+    0x2013: "-",
+    0x2018: "'",
+    0x2019: "'",
+    0x201C: '"',
+    0x201D: '"',
+    0x2026: "...",
+}
+
+
+def _pdf_text(value: Any) -> str:
+    """Encode a value for the PDF core fonts, replacing unsupported chars.
+
+    ``fpdf2`` raises on any character outside latin-1 for the core fonts, so a
+    caller using a typographic dash used to lose the whole report. Known
+    typography is translated and the rest is replaced rather than raising.
+    """
+    text = str(value if value is not None else "").translate(_PDF_TRANSLATION)
+    return text.encode("latin-1", "replace").decode("latin-1")
+
+
+def _draw_threat_footprint(pdf: Any, footprint: dict) -> None:
+    """Draw the threat footprint from stored findings only.
+
+    Every value is encoded for the core fonts, and the section repeats what it
+    does not claim so an inferred technique is not read as proof. Each line
+    resets x to the left margin: multi_cell leaves x at the right edge, where
+    the next write would have no room.
+    """
+    derived = footprint.get("derived_from") or {}
+    assets = footprint.get("assets") or {}
+    vulns = footprint.get("vulnerabilities") or {}
+    attack = footprint.get("attack") or {}
+
+    def _heading(value: Any) -> None:
+        pdf.ln(3)
+        pdf.set_x(pdf.l_margin)
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_text_color(230, 237, 243)
+        pdf.cell(0, 8, _pdf_text(value), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "", 9)
+        pdf.set_text_color(200, 210, 220)
+
+    def _line(value: Any) -> None:
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(0, 5, _pdf_text(value))
+        pdf.set_x(pdf.l_margin)
+
+    pdf.set_font("Helvetica", "B", 18)
+    pdf.set_text_color(230, 237, 243)
+    pdf.cell(0, 14, "Threat Footprint", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(139, 148, 158)
+    _line(
+        f"Derived from {int(derived.get('findings') or 0)} existing "
+        "finding(s). Nothing was re-scanned, re-tested or verified for this "
+        "section."
+    )
+
+    _heading("Technology")
+    technologies = (assets.get("technologies") or [])[:20]
+    for tech in technologies:
+        _line(
+            f"{tech.get('product')} {tech.get('version') or 'version unknown'} "
+            f"({tech.get('evidence_source')})"
+        )
+    if not technologies:
+        _line("No technology fingerprint recorded.")
+
+    _heading("Known vulnerabilities")
+    cves = (vulns.get("known_cves") or [])[:20]
+    for cve in cves:
+        kev = "yes" if cve.get("cisa_kev_listed") else "no"
+        exploited = "yes" if cve.get("exploitation_evidence") else "no"
+        _line(
+            f"{cve.get('cve_id')} "
+            f"applicability={cve.get('applicability') or 'unknown'} "
+            f"cvss={cve.get('cvss_score')} epss={cve.get('epss_score')} "
+            f"kev={kev} source={cve.get('intelligence_source') or 'unknown'} "
+            f"retrieved={cve.get('intelligence_retrieved_at') or 'unknown'} "
+            f"exploitation_evidence={exploited}"
+        )
+    if not cves:
+        _line("No CVE was reported.")
+
+    _heading("ATT&CK relevance")
+    _line(
+        f"Vocabulary {attack.get('vocabulary_version')} on ATT&CK "
+        f"{attack.get('attack_version')}; observed "
+        f"{len(attack.get('observed') or [])}, inferred "
+        f"{len(attack.get('inferred') or [])}."
+    )
+    mappings = list(attack.get("observed") or []) + list(attack.get("inferred") or [])
+    for mapping in mappings[:20]:
+        _line(
+            f"{mapping.get('technique_id')} {mapping.get('technique_name')} "
+            f"({mapping.get('mapping_kind')}, confidence "
+            f"{mapping.get('confidence')}, rule {mapping.get('rule_id')} "
+            f"v{mapping.get('rule_version')})"
+        )
+    if not mappings:
+        _line("No finding mapped to a technique.")
+
+    _heading("What this section does not claim")
+    for caveat in (footprint.get("unsupported_conclusions") or [])[:8]:
+        _line(f"- {caveat}")
+
+    attribution = str(footprint.get("attribution") or "").strip()
+    if attribution:
+        pdf.ln(3)
+        pdf.set_font("Helvetica", "I", 8)
+        pdf.set_text_color(88, 166, 255)
+        _line(attribution)
 
 
 def _draw_cover_page(
@@ -253,9 +384,9 @@ def _draw_findings_table(pdf: Any, findings: list[dict]) -> None:
 
     for f in findings:
         sev = (f.get("severity") or "INFO").upper()
-        finding_type = f.get("finding_type") or f.get("type") or "Unknown"
-        endpoint = f.get("endpoint") or "N/A"
-        title = f.get("title") or finding_type
+        finding_type = _pdf_text(f.get("finding_type") or f.get("type") or "Unknown")
+        endpoint = _pdf_text(f.get("endpoint") or "N/A")
+        title = _pdf_text(f.get("title") or finding_type)
 
         # Truncate long fields
         if len(title) > 45:
@@ -283,9 +414,9 @@ def _draw_findings_table(pdf: Any, findings: list[dict]) -> None:
         pdf.ln()
 
         # Description and remediation as sub-row
-        description = f.get("description") or ""
-        remediation = f.get("remediation") or ""
-        cwe = f.get("cwe_id") or ""
+        description = _pdf_text(f.get("description") or "")
+        remediation = _pdf_text(f.get("remediation") or "")
+        cwe = _pdf_text(f.get("cwe_id") or "")
         has_detail = bool(description or remediation or cwe)
 
         if has_detail:

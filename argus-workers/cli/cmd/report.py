@@ -55,6 +55,94 @@ def _display_coverage_report(coverage: dict) -> None:
     print()
 
 
+def _severity_counts(summary: dict | None) -> dict[str, int] | None:
+    """Reduce the stored summary to the severity counts renderers expect.
+
+    ``get_summary_by_engagement`` returns ``{severity: {count, avg_*}}``, while
+    the HTML and PDF renderers expect ``{severity: count}``. Passing the raw
+    summary crashed the renderer on ``sum(severity_breakdown.values())``, so no
+    HTML or PDF report could be produced for an engagement with findings.
+    """
+    if not summary:
+        return None
+    counts: dict[str, int] = {}
+    for severity, value in summary.items():
+        key = str(severity).upper()
+        if key not in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
+            continue
+        if isinstance(value, dict):
+            counts[key] = int(value.get("count") or 0)
+        elif isinstance(value, (int, float)):
+            counts[key] = int(value)
+    return counts or None
+
+
+def _threat_footprint(
+    engagement_id: str, summary: dict | None, findings: list[dict]
+) -> dict | None:
+    """Build the footprint for a report, or None when it cannot be built.
+
+    The footprint is derived from stored findings only, so a failure here must
+    not cost the whole report; it is logged and the report renders without it.
+    """
+    try:
+        from detection.footprint import build_footprint
+
+        target = str((summary or {}).get("target_url") or engagement_id)
+        return build_footprint(target, findings)
+    except Exception as exc:
+        logger.debug("Threat footprint unavailable (non-fatal): %s", exc)
+        return None
+
+
+def _mapping_entry(mapping: dict) -> dict:
+    """One ATT&CK mapping in the JSON threat section.
+
+    Observed and inferred entries keep their kind, so a reader cannot mistake
+    an inferred mapping for proof. ``evidence_refs`` names stored evidence
+    fields only; no payload or endpoint is added here.
+    """
+    tactics = [str(t) for t in (mapping.get("tactics") or []) if str(t)]
+    return {
+        "technique_id": mapping.get("technique_id", ""),
+        "tactic": tactics[0] if tactics else "",
+        "tactics": tactics,
+        "mapping_kind": mapping.get("mapping_kind", ""),
+        "rule_id": mapping.get("rule_id", ""),
+        "rule_version": mapping.get("rule_version", ""),
+        "vocabulary_version": mapping.get("vocabulary_version", ""),
+        "evidence_refs": list(mapping.get("evidence_refs") or []),
+    }
+
+
+def _threat_section(footprint: dict | None) -> dict | None:
+    """The JSON ``threat`` block, built from the derived footprint only.
+
+    ``observations`` holds only observed mappings and ``inferences`` only
+    inferred ones, so the distinction survives serialisation. The block
+    repeats what the footprint does not claim, so an inferred technique is
+    never read as proof.
+    """
+    if not isinstance(footprint, dict) or not footprint:
+        return None
+    attack = footprint.get("attack") or {}
+    return {
+        "vocabulary_version": attack.get("vocabulary_version", ""),
+        "attack_version": attack.get("attack_version", ""),
+        "observations": [
+            _mapping_entry(mapping)
+            for mapping in attack.get("observed") or []
+        ],
+        "inferences": [
+            _mapping_entry(mapping)
+            for mapping in attack.get("inferred") or []
+        ],
+        "unsupported_conclusions": list(
+            footprint.get("unsupported_conclusions") or []
+        ),
+    }
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     """Generate a report from existing findings.
 
@@ -139,7 +227,8 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     if fmt in ("html", "pdf"):
         # Build structured report data for rendering
-        severity_breakdown = dict(summary or {}) if summary else None
+        severity_breakdown = _severity_counts(summary)
+        footprint = _threat_footprint(args.engagement_id, summary, findings)
 
         if fmt == "html":
             from reporting.html_report import render_html_report
@@ -150,6 +239,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                 findings=findings,
                 severity_breakdown=severity_breakdown,
                 executive_summary=summary.get("executive_summary", "") if summary else "",
+                threat_footprint=footprint,
             )
         else:  # pdf
             from reporting.pdf_report import render_pdf_report
@@ -160,6 +250,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                 findings=findings,
                 severity_breakdown=severity_breakdown,
                 executive_summary=summary.get("executive_summary", "") if summary else "",
+                threat_footprint=footprint,
             )
 
         from reporting.exporter import save_report
@@ -184,6 +275,11 @@ def cmd_report(args: argparse.Namespace) -> int:
             "summary": summary,
             "findings": findings,
         }
+        threat = _threat_section(
+            _threat_footprint(args.engagement_id, summary, findings)
+        )
+        if threat is not None:
+            report["threat"] = threat
 
         if fmt == "markdown":
             from reporting.exporter import save_report

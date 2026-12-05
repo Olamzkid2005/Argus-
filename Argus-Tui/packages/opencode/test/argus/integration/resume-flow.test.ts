@@ -366,7 +366,29 @@ describe("resume uses the saved checkpoint", () => {
     })
     const { resumeCommand } = await import("../../../src/argus/commands/resume")
 
-    const result = await resumeCommand(eng.id, { storeOverride: store })
+    // The decision under test is the resume schedule, which is written before
+    // any phase runs. Using the test seams keeps the assertion off the real
+    // MCP worker: spawning it here made this one test wait on a worker boot
+    // (measured 119s on a CI runner versus 3s locally) and left a live child
+    // process behind that could hold the suite's output open.
+    const result = await resumeCommand(eng.id, {
+      storeOverride: store,
+      bridgeOverride: { connect: async () => {}, disconnect: async () => {} },
+      executorOverride: {
+        loadGates() {},
+        setOnProgress() {},
+        async execute(phase: { phaseId: string }) {
+          return {
+            phaseId: phase.phaseId,
+            findings: [],
+            artifacts: [],
+            errors: [],
+            durationMs: 0,
+            status: "completed",
+          } as never
+        },
+      },
+    })
 
     expect(result).not.toContain("not safe to replay")
     const audit = store.getAuditLog(eng.id)

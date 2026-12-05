@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from unittest.mock import patch
 
@@ -566,6 +567,126 @@ class TestLocalRunReporting:
                 raise RuntimeError("database gone")
 
         _set_status(BrokenRepo(), "eng-1", "completed")  # must not raise
+
+
+class TestSeverityCounts:
+    """The report renderers receive counts, not the nested stored summary."""
+
+    def test_reduces_nested_summary_to_counts(self):
+        from cli.cmd.report import _severity_counts
+
+        summary = {
+            "HIGH": {"count": 2, "avg_confidence": 0.9, "avg_cvss": 8.0},
+            "LOW": {"count": 1, "avg_confidence": 0.5, "avg_cvss": 2.0},
+            "unexpected": {"count": 9},
+        }
+        assert _severity_counts(summary) == {"HIGH": 2, "LOW": 1}
+
+    def test_accepts_flat_counts(self):
+        from cli.cmd.report import _severity_counts
+
+        assert _severity_counts({"CRITICAL": 1}) == {"CRITICAL": 1}
+
+    def test_empty_summary_is_none(self):
+        from cli.cmd.report import _severity_counts
+
+        assert _severity_counts(None) is None
+        assert _severity_counts({}) is None
+
+
+class TestReportThreatSection:
+    """argus report --json keeps observed mappings separate from inferences."""
+
+    @staticmethod
+    def _args(**overrides):
+        args = argparse.Namespace(
+            engagement_id="eng-001",
+            format="json",
+            output=None,
+            open=False,
+            local=False,
+            db=":memory:",
+            coverage=False,
+            compliance=None,
+        )
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    @staticmethod
+    def _findings() -> list[dict]:
+        return [
+            {
+                "type": "SQL_INJECTION",
+                "severity": "HIGH",
+                "endpoint": "https://secret.example/search?token=abc",
+                "source_tool": "finding_verifier",
+                "status": "CONFIRMED",
+                "evidence": {
+                    "proof_status": "reproduced",
+                    "contract_id": "sql-injection-differential-response",
+                    "request": {"url": "https://secret.example/search?token=abc"},
+                    "response": {"status": 200},
+                },
+            },
+            {
+                "type": "TECHNOLOGY_DETECTED",
+                "severity": "INFO",
+                "endpoint": "https://secret.example/",
+                "source_tool": "whatweb",
+                "evidence": {"plugins": {"Apache": "2.4.49"}},
+            },
+        ]
+
+    def _render(self, mock_repo, capsys) -> dict:
+        from cli.cmd.report import cmd_report
+
+        findings = self._findings()
+        mock_repo.return_value.get_findings_by_engagement.return_value = (
+            findings,
+            len(findings),
+        )
+        mock_repo.return_value.get_summary_by_engagement.return_value = {}
+
+        assert cmd_report(self._args()) == 0
+        return json.loads(capsys.readouterr().out)
+
+    @patch("database.sqlite_backend.SQLiteFindingRepo")
+    def test_observed_and_inferred_mappings_are_distinguishable(
+        self, mock_repo, capsys
+    ):
+        report = self._render(mock_repo, capsys)
+        threat = report["threat"]
+
+        assert threat["observations"]
+        assert threat["inferences"]
+        assert all(
+            entry["mapping_kind"] == "observed" for entry in threat["observations"]
+        )
+        assert all(
+            entry["mapping_kind"] == "inferred" for entry in threat["inferences"]
+        )
+        for entry in threat["observations"] + threat["inferences"]:
+            assert set(entry) >= {
+                "technique_id",
+                "tactic",
+                "mapping_kind",
+                "rule_id",
+                "rule_version",
+                "vocabulary_version",
+                "evidence_refs",
+            }
+            assert entry["technique_id"].startswith("T")
+            assert isinstance(entry["evidence_refs"], list)
+
+    @patch("database.sqlite_backend.SQLiteFindingRepo")
+    def test_threat_section_repeats_no_payload_or_endpoint(self, mock_repo, capsys):
+        report = self._render(mock_repo, capsys)
+        dumped = json.dumps(report["threat"])
+
+        assert "token=abc" not in dumped
+        assert "secret.example" not in dumped
+        assert "payload" not in dumped
 
 
 if __name__ == "__main__":

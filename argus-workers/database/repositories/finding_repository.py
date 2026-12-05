@@ -2,6 +2,7 @@
 Finding repository for database operations on vulnerability findings
 """
 
+import json
 import logging
 import os
 import uuid
@@ -17,6 +18,70 @@ from database.repositories.base import BaseRepository
 from exceptions import FindingCapExceededError
 
 logger = logging.getLogger(__name__)
+
+
+def _merge_stored_threat_intel(
+    cursor,
+    *,
+    engagement_id: str,
+    endpoint: str,
+    finding_type: str,
+    source_tool: str,
+    evidence: dict,
+) -> dict:
+    """Carry the stored threat-intel block into *evidence* before the upsert.
+
+    Called inside the batch transaction with the row locked, so the read and
+    the write are one atomic operation. A scan that re-emits a finding
+    without its old block keeps the stored block, and a refreshed block is
+    merged with the stored history, so neither intelligence nor retrieval
+    history is erased by the whole-evidence replacement.
+    """
+    if not isinstance(evidence, dict):
+        return evidence
+    # ``FOR UPDATE`` locks an existing row; the first write of a finding has no
+    # row to lock, so two concurrent first inserts would each merge against
+    # nothing and the loser's intelligence would be dropped by the upsert. A
+    # transaction-scoped advisory lock on the finding's identity serialises the
+    # read-merge-write for the insert case too, and is released on commit.
+    cursor.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        (
+            f"argus:threat_intel:{engagement_id}:{endpoint}:{finding_type}:"
+            f"{source_tool}",
+        ),
+    )
+    cursor.execute(
+        """
+        SELECT evidence FROM findings
+        WHERE engagement_id = %s AND endpoint = %s
+          AND type = %s AND source_tool = %s
+        FOR UPDATE
+        """,
+        (engagement_id, endpoint, finding_type, source_tool),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return evidence
+    stored = row.get("evidence") if isinstance(row, dict) else row[0]
+    if isinstance(stored, str):
+        try:
+            stored = json.loads(stored)
+        except (TypeError, ValueError):
+            stored = {}
+    if not isinstance(stored, dict):
+        return evidence
+    stored_intel = stored.get("threat_intel")
+    if not isinstance(stored_intel, dict):
+        return evidence
+
+    from detection.cve import merge_blocks
+
+    merged = dict(evidence)
+    merged["threat_intel"] = merge_blocks(
+        stored_intel, evidence.get("threat_intel")
+    )
+    return merged
 
 
 def _provenance_guard(status, evidence, *, source_tool: str = "") -> str | None:
@@ -571,6 +636,36 @@ class FindingRepository(BaseRepository):
                 (Json(llm_result), finding_id),
             )
 
+    def merge_threat_intel(self, finding_id: str, intel: dict) -> None:
+        """Merge a threat-intel block into ``evidence``, preserving the rest.
+
+        Only ``evidence.threat_intel`` is replaced, and the caller passes the
+        already-merged block (including its retrieval history), so a refresh
+        appends rather than overwrites. Every other evidence key and every
+        severity/status/verification column is left untouched: intelligence is
+        context, not a verdict.
+
+        Args:
+            finding_id: Finding ID.
+            intel: The merged ``threat_intel`` block for that finding.
+
+        Raises:
+            ValueError: ``intel`` is not a dict.
+        """
+        if not isinstance(intel, dict):
+            raise ValueError("threat intel must be a dict")
+        with self.db_operation(commit=True) as (conn, cursor):
+            cursor.execute(
+                """
+                UPDATE findings
+                SET evidence = COALESCE(evidence, '{}'::jsonb)
+                    || jsonb_build_object('threat_intel', %s::jsonb),
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (Json(intel), finding_id),
+            )
+
     def get_top_findings_for_hypothesis(
         self,
         engagement_id: str,
@@ -750,6 +845,14 @@ class FindingRepository(BaseRepository):
                 _ev_strength = f.get("evidence_strength")
                 _tool_agree = f.get("tool_agreement_level")
                 _fp_like = f.get("fp_likelihood")
+                _evidence = _merge_stored_threat_intel(
+                    cursor,
+                    engagement_id=engagement_id,
+                    endpoint=_endpoint,
+                    finding_type=_type,
+                    source_tool=_source_tool,
+                    evidence=_evidence,
+                )
                 _status = _provenance_guard(
                     f.get("status"), _evidence, source_tool=_source_tool
                 )
@@ -774,7 +877,19 @@ class FindingRepository(BaseRepository):
                         DO UPDATE SET
                             severity = EXCLUDED.severity,
                             confidence = EXCLUDED.confidence,
-                            evidence = EXCLUDED.evidence,
+                            -- A re-report without intelligence must not
+                            -- erase the stored block; the transaction
+                            -- already merged it, this is the write guard.
+                            evidence = CASE
+                                WHEN EXCLUDED.evidence -> 'threat_intel' IS NOT NULL
+                                    THEN EXCLUDED.evidence
+                                WHEN findings.evidence -> 'threat_intel' IS NOT NULL
+                                    THEN EXCLUDED.evidence || jsonb_build_object(
+                                        'threat_intel',
+                                        findings.evidence -> 'threat_intel'
+                                    )
+                                ELSE EXCLUDED.evidence
+                            END,
                             cvss_score = EXCLUDED.cvss_score,
                             owasp_category = EXCLUDED.owasp_category,
                             cwe_id = EXCLUDED.cwe_id,

@@ -286,6 +286,38 @@ def supported_categories(implementation: str = "python") -> tuple[str, ...]:
     )
 
 
+def catalogue_mismatch(contract: VerificationContract) -> str | None:
+    """Explain why *contract* is not the catalogue's own contract.
+
+    A caller can build a :class:`VerificationContract` by hand — for example by
+    relabelling the generic SQL-injection contract as a CVE reproduction. Such
+    a contract proves nothing: the catalogue is the single source of truth for
+    what a contract id means, so a diverging copy must be refused rather than
+    accepted on its own say-so.
+
+    Returns:
+        ``None`` when the contract is exactly the catalogued one, otherwise a
+        message naming the difference.
+    """
+    catalogued = contract_by_id(contract.contract_id)
+    if catalogued is None:
+        return (
+            f"contract {contract.contract_id!r} is not in the verification "
+            "catalogue"
+        )
+    if catalogued != contract:
+        differing = sorted(
+            field
+            for field in catalogued.__dataclass_fields__
+            if getattr(catalogued, field) != getattr(contract, field)
+        )
+        return (
+            f"contract {contract.contract_id!r} does not match the catalogue "
+            f"(differs in: {', '.join(differing)})"
+        )
+    return None
+
+
 def check_contract_passed(
     contract: VerificationContract,
     *,

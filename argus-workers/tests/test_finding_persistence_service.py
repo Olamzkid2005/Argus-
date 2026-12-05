@@ -647,3 +647,107 @@ class TestFireWebhooks:
         ]
         svc._fire_webhooks(findings)
         mock_fire.assert_not_called()
+
+
+class _IntelFinder:
+    """A finder stub that records the payload and sends no target."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    def find(self, target, products=None, cve_ids=None):
+        assert target == "", "the target must never be sent to a lookup"
+        self.calls.append({"products": products, "cve_ids": cve_ids})
+        return {
+            "lookup_status": {"nvd": "success"},
+            "vulnerabilities": [
+                {
+                    "cve_id": "CVE-2021-44228",
+                    "applicability": "confirmed_version_match",
+                    "epss": {"score": 0.97},
+                    "cisa_kev": {"listed": True},
+                    "sources": ["nvd"],
+                }
+            ],
+        }
+
+
+class TestOptInThreatIntelEnrichment:
+    """The live save path attaches CVE intelligence only when opted in."""
+
+    @pytest.fixture
+    def svc(self):
+        from orchestrator_pkg.persistence.finding_persistence_service import (
+            FindingPersistenceService,
+        )
+
+        return FindingPersistenceService(
+            engagement_id="eng-intel", finding_repo=MagicMock()
+        )
+
+    @staticmethod
+    def _finding() -> dict:
+        return {
+            "type": "KNOWN_VULNERABILITY",
+            "severity": "HIGH",
+            "cvss_score": 9.0,
+            "endpoint": "https://example.test/",
+            "evidence": {
+                "cve_id": "CVE-2021-44228",
+                "applicability": "confirmed_version_match",
+            },
+            "confidence": 0.9,
+            "source_tool": "vulnerability_knowledge_engine",
+        }
+
+    @patch("streaming.StreamingFindingEmitter")
+    @patch("database.services.embedding_service.EmbeddingService")
+    def test_off_by_default_never_builds_a_finder(
+        self, _embed, _emitter, svc, monkeypatch
+    ):
+        monkeypatch.delenv("ARGUS_THREAT_INTEL_CVE_ENRICHMENT", raising=False)
+
+        def _explode():
+            raise AssertionError("no finder may be built when the flag is off")
+
+        monkeypatch.setattr("detection.cve._default_finder", _explode)
+        svc.finding_repo.batch_create_or_update_findings.return_value = (1, 0)
+
+        assert svc.save([self._finding()]) == 0
+        saved = svc.finding_repo.batch_create_or_update_findings.call_args[0][1]
+        assert "threat_intel" not in saved[0]["evidence"]
+
+    @patch("streaming.StreamingFindingEmitter")
+    @patch("database.services.embedding_service.EmbeddingService")
+    def test_flag_on_attaches_intelligence_before_the_write(
+        self, _embed, _emitter, svc, monkeypatch
+    ):
+        monkeypatch.setenv("ARGUS_THREAT_INTEL_CVE_ENRICHMENT", "1")
+        finder = _IntelFinder()
+        monkeypatch.setattr("detection.cve._default_finder", lambda: finder)
+        svc.finding_repo.batch_create_or_update_findings.return_value = (1, 0)
+
+        assert svc.save([self._finding()]) == 0
+
+        assert finder.calls
+        saved = svc.finding_repo.batch_create_or_update_findings.call_args[0][1]
+        block = saved[0]["evidence"]["threat_intel"]
+        assert block["latest"]["epss"]["score"] == 0.97
+        assert saved[0]["severity"] == "HIGH"
+
+    @patch("streaming.StreamingFindingEmitter")
+    @patch("database.services.embedding_service.EmbeddingService")
+    def test_lookup_failure_does_not_fail_the_save(
+        self, _embed, _emitter, svc, monkeypatch
+    ):
+        monkeypatch.setenv("ARGUS_THREAT_INTEL_CVE_ENRICHMENT", "1")
+
+        def _boom():
+            raise RuntimeError("no network")
+
+        monkeypatch.setattr("detection.cve._default_finder", _boom)
+        svc.finding_repo.batch_create_or_update_findings.return_value = (1, 0)
+
+        assert svc.save([self._finding()]) == 0
+        saved = svc.finding_repo.batch_create_or_update_findings.call_args[0][1]
+        assert "threat_intel" not in saved[0]["evidence"]

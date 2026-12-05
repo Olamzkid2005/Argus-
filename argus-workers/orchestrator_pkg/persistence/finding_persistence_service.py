@@ -87,6 +87,11 @@ class FindingPersistenceService:
         if not findings_to_save:
             return 0
 
+        # Phase 1.5 — opt-in CVE intelligence (Phase 2). Off unless the
+        # explicit flag is set; best-effort, so a lookup failure never
+        # fails a save. It rewrites only ``evidence.threat_intel``.
+        findings_to_save = self._enrich_threat_intel(findings_to_save)
+
         non_secret, secret = self._split_secret(findings_to_save)
 
         failed_count = 0
@@ -266,6 +271,36 @@ class FindingPersistenceService:
             processed.append(finding)
 
         return processed
+
+    def _enrich_threat_intel(self, findings: list[dict]) -> list[dict]:
+        """Attach opt-in CVE intelligence before the rows are written.
+
+        The gate is inside :func:`detection.cve.enrich_findings`, so when the
+        flag is absent this returns immediately without building a finder or
+        touching the network. When the flag is set, only CVE ids and
+        vendor/product/version strings leave the process, and only
+        ``evidence.threat_intel`` is written back.
+
+        Best-effort by design: enrichment is context, not part of the save
+        contract, so any failure returns the findings unchanged.
+        """
+        try:
+            from detection.cve import enrich_findings
+
+            outcome = enrich_findings(findings)
+        except Exception as exc:
+            logger.warning("CVE enrichment skipped (non-fatal): %s", exc)
+            return findings
+        if not outcome.enabled:
+            return findings
+        if outcome.errors:
+            logger.warning(
+                "CVE enrichment degraded for %s: %s",
+                self.engagement_id,
+                "; ".join(outcome.errors),
+            )
+        logger.info("CVE enrichment for %s: %s", self.engagement_id, outcome.note)
+        return outcome.findings
 
     @staticmethod
     def _verified_status(finding: dict) -> str:

@@ -279,3 +279,117 @@ class TestRenderPdfReport:
         text = _extract_text(pdf)
         assert "Security Assessment Report" in text
         assert "scanme.org" in text
+
+
+class TestThreatFootprintPage:
+    """The PDF renders the footprint page only when one is supplied."""
+
+    @staticmethod
+    def _footprint() -> dict:
+        from detection.footprint import build_footprint
+
+        return build_footprint(
+            "https://app.example/",
+            [
+                {
+                    "type": "KNOWN_VULNERABILITY",
+                    "source_tool": "vulnerability_knowledge_engine",
+                    "endpoint": "https://app.example/",
+                    "evidence": {
+                        "cve_id": "CVE-2021-44228",
+                        "applicability": "confirmed_version_match",
+                    },
+                },
+                {
+                    "type": "SQL_INJECTION",
+                    "source_tool": "finding_verifier",
+                    "endpoint": "https://app.example/search",
+                    "evidence": {
+                        "proof_status": "reproduced",
+                        "contract_id": "sql-injection-differential-response",
+                        "request": {"url": "https://app.example/search?q=%27"},
+                        "response": {"status": 200},
+                    },
+                },
+            ],
+        )
+
+    def test_absent_without_a_footprint(self):
+        text = _extract_text(render_pdf_report(findings=[{"type": "XSS"}]))
+        assert "Threat Footprint" not in text
+
+    def test_renders_derived_values(self):
+        text = _extract_text(
+            render_pdf_report(
+                findings=[{"type": "XSS"}], threat_footprint=self._footprint()
+            )
+        )
+        assert "Threat Footprint" in text
+        assert "CVE-2021-44228" in text
+        assert "T1190" in text
+        assert "not proof" in text
+
+    def test_renders_applicability_scores_and_retrieval(self):
+        from detection.cve import merge_intel
+        from detection.footprint import build_footprint
+
+        enriched = merge_intel(
+            {
+                "type": "KNOWN_VULNERABILITY",
+                "source_tool": "vulnerability_knowledge_engine",
+                "endpoint": "https://app.example/",
+                "evidence": {
+                    "cve_id": "CVE-2021-44228",
+                    "applicability": "confirmed_version_match",
+                },
+            },
+            "CVE-2021-44228",
+            {
+                "applicability": "confirmed_version_match",
+                "cvss": {
+                    "version": "3.1",
+                    "score": 10.0,
+                    "severity": "CRITICAL",
+                    "vector": "AV:N",
+                },
+                "epss": {
+                    "score": 0.97,
+                    "percentile": 0.99,
+                    "date": "2026-12-01",
+                },
+                "cisa_kev": {
+                    "listed": True,
+                    "date_added": "2021-12-10",
+                    "due_date": "2021-12-24",
+                },
+                "sources": ["nvd", "epss", "cisa_kev"],
+            },
+            retrieved_at="2026-12-05T00:00:00+00:00",
+        )
+        text = _extract_text(
+            render_pdf_report(
+                findings=[{"type": "XSS"}],
+                threat_footprint=build_footprint("https://app.example/", [enriched]),
+            )
+        )
+
+        assert "confirmed_version_match" in text
+        assert "cvss=10.0" in text
+        assert "epss=0.97" in text
+        assert "kev=yes" in text
+        assert "source=nvd" in text
+        assert "2026-12-05T00:00:00+00:00" in text
+        assert "exploitation_evidence=no" in text
+
+    def test_typographic_title_is_encodable(self):
+        """A title with an em dash must not lose the whole PDF."""
+        text = _extract_text(
+            render_pdf_report(title="Security Assessment Report - 1234")
+        )
+        assert "Security Assessment Report" in text
+
+        pdf = render_pdf_report(
+            title="Security Assessment Report \u2014 1234",
+            findings=[{"type": "XSS"}],
+        )
+        assert pdf.startswith(b"%PDF-")

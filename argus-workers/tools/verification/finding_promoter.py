@@ -20,9 +20,14 @@ reproduced anything and stops at ``PENDING``.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, datetime
 
-from tools.verification.contracts import VerificationContract, check_contract_passed
+from tools.verification.contracts import (
+    VerificationContract,
+    catalogue_mismatch,
+    check_contract_passed,
+)
 from tools.verification.proof_status import (
     ProofResult,
     ProofStatus,
@@ -34,6 +39,67 @@ logger = logging.getLogger(__name__)
 #: Implementations this promoter accepts. The Python promoter is used by the
 #: worker verification path; a TypeScript contract is not a Python pass.
 _PYTHON_IMPLEMENTATION = "python"
+
+#: A CVE identifier as it appears in a contract id, category or alias.
+_CVE_TOKEN_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
+
+
+def _contract_cve_targets(contract: VerificationContract) -> tuple[str, ...]:
+    """CVE identifiers the contract itself declares a procedure for.
+
+    Only the contract says what a verification proves. A generic contract such
+    as ``sql-injection-differential-response`` names no CVE, so it can never
+    verify one however the finding was labelled.
+    """
+    found: list[str] = []
+    for label in (contract.contract_id, contract.category, *contract.aliases):
+        for match in _CVE_TOKEN_RE.finditer(str(label or "")):
+            cve = match.group(0).upper()
+            if cve not in found:
+                found.append(cve)
+    return tuple(found)
+
+
+def _record_cve_associations(
+    evidence: dict, *, contract: VerificationContract, proof: ProofResult
+) -> None:
+    """Record this run's evidence-to-CVE association for a CVE-specific contract.
+
+    The verifier is the only component allowed to write
+    ``evidence.cve_evidence``: it names the artifacts *this run* captured, so
+    :func:`detection.cve.cve_verification_allowed` can tell a real CVE-specific
+    reproduction from scanner- or LLM-supplied metadata. The block is replaced
+    rather than merged, so an association left by another run cannot be reused
+    to confirm a CVE this verification did not test.
+
+    A contract that names no CVE writes nothing — it drops any association a
+    previous run left behind — which leaves any CVE the finding carries
+    unverified and the row at ``PENDING``.
+    """
+    from detection.cve import CVE_EVIDENCE_KEY
+
+    targets = _contract_cve_targets(contract)
+    if not targets:
+        # This run tested no CVE. Anything a previous run associated stays out
+        # of the current proof, so a persisted row cannot claim a CVE was
+        # verified by a procedure that did not test it.
+        evidence.pop(CVE_EVIDENCE_KEY, None)
+        return
+    recorded_at = datetime.now(UTC).isoformat()
+    refs = [*proof.evidence_refs, *proof.control_refs]
+    evidence[CVE_EVIDENCE_KEY] = [
+        {
+            "cve_id": cve,
+            "contract_id": proof.contract_id,
+            "contract_version": proof.contract_version,
+            "verifier_id": proof.verifier_id,
+            "verifier_version": proof.verifier_version,
+            "generated_by": proof.verifier_id,
+            "evidence_refs": refs,
+            "recorded_at": recorded_at,
+        }
+        for cve in targets
+    ]
 
 
 def promote_finding(
@@ -137,14 +203,47 @@ def promote_finding(
     ):
         updated["status"] = "CONFIRMED"
         updated["verification"] = "REPRODUCED"
-        logger.info(
-            "Finding %s CONFIRMED (contract=%s v%s, verifier=%s v%s)",
-            finding.get("id", "unknown"),
-            proof.contract_id,
-            proof.contract_version,
-            proof.verifier_id,
-            proof.verifier_version,
-        )
+        # A generic reproduction does not verify every CVE the finding
+        # mentions. When the finding carries CVE identifiers, the verifier
+        # must have written an explicit evidence-to-CVE association for each
+        # of them; otherwise the row stops at PENDING and does not claim the
+        # CVE was verified. The current proof fields are copied onto a new
+        # evidence dict so the gate checks this run, not a stale caller field.
+        from detection.cve import cve_verification_allowed, finding_cve_ids
+
+        evidence = dict(updated.get("evidence") or {})
+        updated["evidence"] = evidence
+        if contract is not None:
+            evidence["contract_id"] = proof.contract_id
+            evidence["verification_contract_id"] = proof.contract_id
+            evidence["verifier_id"] = proof.verifier_id
+            evidence["verifier_version"] = proof.verifier_version
+            evidence["proof_evidence_refs"] = list(proof.evidence_refs)
+            evidence["proof_control_refs"] = list(proof.control_refs)
+            _record_cve_associations(evidence, contract=contract, proof=proof)
+        unverified = [
+            cve
+            for cve in finding_cve_ids(updated)
+            if not cve_verification_allowed(updated, cve)[0]
+        ]
+        if unverified:
+            updated["status"] = "PENDING"
+            updated["verification"] = "NEEDS_REVIEW"
+            logger.info(
+                "Finding %s not CONFIRMED: no explicit evidence-to-CVE "
+                "association for %s",
+                finding.get("id", "unknown"),
+                ", ".join(unverified),
+            )
+        else:
+            logger.info(
+                "Finding %s CONFIRMED (contract=%s v%s, verifier=%s v%s)",
+                finding.get("id", "unknown"),
+                proof.contract_id,
+                proof.contract_version,
+                proof.verifier_id,
+                proof.verifier_version,
+            )
     elif confidence >= 0.4:
         # Confidence no longer confirms on its own: metadata and error-artifact
         # scores stop at PENDING, which is why a failed verification cannot be
@@ -179,6 +278,12 @@ def _confirmation_contract_error(
     """Explain why a `reproduced` claim still cannot confirm the finding."""
     if contract is None:
         return "no versioned verification contract was supplied"
+    # The contract object is caller-supplied, so it is only trustworthy when it
+    # is the catalogue's own contract. A hand-built copy — a generic procedure
+    # relabelled as a CVE reproduction, say — proves nothing a contract did.
+    drift = catalogue_mismatch(contract)
+    if drift:
+        return drift
     if not contract.supports(_PYTHON_IMPLEMENTATION):
         return (
             f"contract {contract.contract_id!r} has no Python implementation; "

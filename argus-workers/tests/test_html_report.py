@@ -192,3 +192,123 @@ class TestRenderHtmlReport:
         assert "filterFindings" in html
         assert "toggleDetail" in html
         assert "copyFix" in html
+
+
+class TestThreatFootprintSection:
+    """The footprint section is opt-in, escaped and states its limits."""
+
+    @staticmethod
+    def _footprint() -> dict:
+        from detection.footprint import build_footprint
+
+        return build_footprint(
+            "https://app.example/",
+            [
+                {
+                    "type": "TECHNOLOGY_DETECTED",
+                    "source_tool": "whatweb",
+                    "endpoint": "https://app.example/",
+                    "evidence": {"plugins": {"Apache": "2.4.49"}},
+                },
+                {
+                    "type": "KNOWN_VULNERABILITY",
+                    "source_tool": "vulnerability_knowledge_engine",
+                    "endpoint": "https://app.example/",
+                    "evidence": {
+                        "cve_id": "CVE-2021-44228",
+                        "applicability": "confirmed_version_match",
+                    },
+                },
+                {
+                    "type": "SQL_INJECTION",
+                    "source_tool": "finding_verifier",
+                    "endpoint": "https://app.example/search",
+                    "evidence": {
+                        "proof_status": "reproduced",
+                        "contract_id": "sql-injection-differential-response",
+                        "request": {"url": "https://app.example/search?q=%27"},
+                        "response": {"status": 200},
+                    },
+                },
+            ],
+        )
+
+    def test_absent_without_a_footprint(self):
+        assert "Threat Footprint" not in render_html_report()
+
+    def test_renders_derived_values_and_caveats(self):
+        html = render_html_report(threat_footprint=self._footprint())
+        assert "Threat Footprint" in html
+        assert "apache" in html
+        assert "2.4.49" in html
+        assert "CVE-2021-44228" in html
+        assert "T1190" in html
+        assert "MITRE" in html
+        assert "not proof" in html
+        assert "argus.attack.rule.public-app-exploitation-reproduced" in html
+
+    def test_escapes_derived_values(self):
+        html = render_html_report(
+            threat_footprint={
+                "derived_from": {"findings": 1},
+                "assets": {
+                    "technologies": [
+                        {"product": "<script>alert(1)</script>", "version": "1.0"}
+                    ]
+                },
+                "unsupported_conclusions": ["<b>not proof</b>"],
+                "attribution": "",
+            }
+        )
+        assert "<script>alert(1)</script>" not in html
+        assert "&lt;script&gt;" in html
+        assert "&lt;b&gt;not proof&lt;/b&gt;" in html
+
+    def test_renders_applicability_scores_and_retrieval(self):
+        from detection.cve import merge_intel
+        from detection.footprint import build_footprint
+
+        enriched = merge_intel(
+            {
+                "type": "KNOWN_VULNERABILITY",
+                "source_tool": "vulnerability_knowledge_engine",
+                "endpoint": "https://app.example/",
+                "evidence": {
+                    "cve_id": "CVE-2021-44228",
+                    "applicability": "confirmed_version_match",
+                },
+            },
+            "CVE-2021-44228",
+            {
+                "applicability": "confirmed_version_match",
+                "cvss": {
+                    "version": "3.1",
+                    "score": 10.0,
+                    "severity": "CRITICAL",
+                    "vector": "AV:N",
+                },
+                "epss": {
+                    "score": 0.97,
+                    "percentile": 0.99,
+                    "date": "2026-12-01",
+                },
+                "cisa_kev": {
+                    "listed": True,
+                    "date_added": "2021-12-10",
+                    "due_date": "2021-12-24",
+                },
+                "sources": ["nvd", "epss", "cisa_kev"],
+            },
+            retrieved_at="2026-12-05T00:00:00+00:00",
+        )
+        html = render_html_report(
+            threat_footprint=build_footprint("https://app.example/", [enriched])
+        )
+
+        assert "confirmed_version_match" in html
+        assert "<td>10.0</td>" in html
+        assert "<td>0.97</td>" in html
+        assert "<td>yes</td>" in html
+        assert "<td>nvd</td>" in html
+        assert "<td>2026-12-05T00:00:00+00:00</td>" in html
+        assert "<td>no</td>" in html
