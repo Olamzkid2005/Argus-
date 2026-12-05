@@ -2,7 +2,6 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
-import { spawnSync } from "child_process"
 import { EngagementStore } from "@argus/engagement/store"
 import { buildCheckpoint } from "@argus/engagement/checkpoint"
 import { scopeEntriesFor } from "@argus/browser/scope-guard"
@@ -62,18 +61,42 @@ function runChild(
   engagementId: string,
   env: Record<string, string>,
   executedOutPath?: string,
-) {
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
   const args = ["run", FIXTURE, mode, dbPath, engagementId]
   if (executedOutPath) args.push(executedOutPath)
-  return spawnSync(process.execPath, args, {
+  // Async on purpose: the fixture boots the whole Argus runtime, and a
+  // synchronous spawn freezes this process — every other test's timer and the
+  // suite's output included — for as long as that boot takes. On a cold CI
+  // runner it was measured at 120s, which made an unrelated test report a
+  // 123s timeout. Awaiting the child keeps the event loop alive.
+  const child = Bun.spawn([process.execPath, ...args], {
     cwd: PACKAGE_ROOT,
     env: { ...process.env, ARGUS_LLM_MAX_REPLANS: "0", ...env },
-    encoding: "utf8",
-    timeout: 120_000,
+    stdout: "pipe",
+    stderr: "pipe",
   })
+  let timedOut = false
+  const killer = setTimeout(() => {
+    timedOut = true
+    child.kill("SIGKILL")
+  }, 120_000)
+  return Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ])
+    .then(([stdout, stderr, status]) => {
+      if (timedOut) {
+        throw new Error(
+          `resume fixture ${mode} was killed after 120s\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+        )
+      }
+      return { status, stdout, stderr }
+    })
+    .finally(() => clearTimeout(killer))
 }
 
-function expectCleanExit(child: ReturnType<typeof runChild>): void {
+function expectCleanExit(child: Awaited<ReturnType<typeof runChild>>): void {
   if (child.status !== 0) {
     throw new Error(
       `resume fixture exited ${child.status}\nstdout:\n${child.stdout}\nstderr:\n${child.stderr}`,
@@ -100,7 +123,7 @@ function expectExecuted(outcome: { executed: string[]; result: string }, expecte
   }
 }
 
-function expectCrashExit(child: ReturnType<typeof runChild>): void {
+function expectCrashExit(child: Awaited<ReturnType<typeof runChild>>): void {
   if (child.status !== 0) {
     throw new Error(
       `crash fixture exited ${child.status} instead of dying at the inserted phase\n` +
@@ -118,7 +141,7 @@ describe("replan crash window (hard process termination)", () => {
     store.close()
     forgetEngagement(engagement.id)
 
-    const child = runChild("fresh", dbPath, engagement.id, { ARGUS_MAX_REPLANS: "1" })
+    const child = await runChild("fresh", dbPath, engagement.id, { ARGUS_MAX_REPLANS: "1" })
     expectCrashExit(child)
 
     // Reopened from storage, not from the runner's memory.
@@ -143,7 +166,7 @@ describe("replan crash window (hard process termination)", () => {
       // A new process resumes with an environment that asks for a much larger
       // budget: the recorded limit is the approval, not the current environment.
       const executedOut = join(workRoot, "fresh-executed.json")
-      const resumed = runChild(
+      const resumed = await runChild(
         "resume-final",
         dbPath,
         engagement.id,
@@ -234,7 +257,7 @@ describe("replan crash window (hard process termination)", () => {
     store.close()
 
     // The child's environment asks for 99 cycles; the checkpoint says 1.
-    const child = runChild("resume", dbPath, engagement.id, { ARGUS_MAX_REPLANS: "99" })
+    const child = await runChild("resume", dbPath, engagement.id, { ARGUS_MAX_REPLANS: "99" })
     expectCrashExit(child)
 
     const reopened = new EngagementStore(dbPath)
@@ -256,7 +279,7 @@ describe("replan crash window (hard process termination)", () => {
 
       const insertedId = inserted[0].phaseId
       const executedOut = join(workRoot, "resumed-executed.json")
-      const resumed = runChild(
+      const resumed = await runChild(
         "resume-final",
         dbPath,
         engagement.id,
