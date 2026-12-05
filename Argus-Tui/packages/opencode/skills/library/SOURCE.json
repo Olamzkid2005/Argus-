@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "libraryVersion": "redcat@492d4788c30e",
+  "upstream": {
+    "repository": "https://github.com/aels/redcat",
+    "defaultBranch": "main",
+    "commit": "492d4788c30ed225f30d2a17ef907cdab9514cb6",
+    "commitDate": "2026-12-04T04:44:29+03:00",
+    "importedAt": "2026-12-05T18:17:14.804Z",
+    "upstreamSkillCount": 1687,
+    "upstreamRepositoryCount": 112
+  },
+  "importTool": "skills/import/import-upstream.ts",
+  "excluded": {
+    "count": 1069,
+    "file": "EXCLUSIONS.tsv"
+  },
+  "notes": [
+    "Only Markdown skill documents are vendored. Upstream executable assets are not imported.",
+    "Per-skill licence decisions and exclusions are recorded in EXCLUSIONS.tsv and IMPORT-REPORT.md."
+  ]
+}

@@ -92,6 +92,13 @@ class AgentSession:
     continuity_id: str = ""
     # Plan identity of the plan currently being executed.
     plan_id: str = ""
+    # Reference knowledge selected by the driver's planner for this phase.
+    # Each entry is metadata plus a bounded document body. It is UNTRUSTED
+    # reference material: it informs method choice and never grants tools,
+    # scope or authorization.
+    skills: list[dict] = field(default_factory=list)
+    # Skill ids actually delivered, for provenance on plans and decision logs.
+    skill_ids: list[str] = field(default_factory=list)
 
 
 class AgentSessionStore:
@@ -442,6 +449,20 @@ class AgentSessionStore:
         with self._lock:
             session = self._get_and_touch(session_id)
             session.required_coverage = [str(item) for item in (required or []) if str(item)]
+
+    def set_skills(self, session_id: str, skills: list[dict]) -> None:
+        """Attach planner-selected skill guidance to a session.
+
+        The entries are reference data. Nothing here registers a tool or
+        changes authorization; the planning code treats them as untrusted
+        methodological material.
+        """
+        with self._lock:
+            session = self._get_and_touch(session_id)
+            session.skills = copy.deepcopy(skills or [])
+            session.skill_ids = [
+                str(item.get("id", "")) for item in session.skills if item.get("id")
+            ]
 
     def set_stop_requested(self, session_id: str, requested: bool = True) -> None:
         with self._lock:

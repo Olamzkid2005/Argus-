@@ -21,6 +21,7 @@ import {
   ArgusFindingsCommand,
   ArgusWorkflowsCommand,
   ArgusToolsCommand,
+  ArgusSkillCommand,
 } from "./cli"
 
 const cli = yargs(hideBin(process.argv))
@@ -42,6 +43,7 @@ const cli = yargs(hideBin(process.argv))
   .command(ArgusFindingsCommand)
   .command(ArgusWorkflowsCommand)
   .command(ArgusToolsCommand)
+  .command(ArgusSkillCommand)
   .usage("Usage: argus <command> [options]")
   // No custom message here: yargs already renders the full command list above,
   // so a message repeating it printed the Commands section twice.

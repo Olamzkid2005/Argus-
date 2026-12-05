@@ -29,10 +29,10 @@ older report.
   **37 capabilities**.
 - `argus-workers/database/migrations/` contains **48 SQL migrations**
   (`001_base_schema.sql` … `048_verification_contracts.sql`).
-- The CLI registers **12 commands** in `argus/main.ts` (`assess`, `doctor`,
+- The CLI registers **13 commands** in `argus/main.ts` (`assess`, `doctor`,
   `report`, `resume`, `verify`, `evidence`, `config`, `encryption`,
-  `engagements`, `findings`, `workflows`, `tools`); the TUI exposes **17 slash
-  commands** in `argus/tui-commands.ts`.
+  `engagements`, `findings`, `workflows`, `tools`, `skill`); the TUI exposes
+  **17 slash commands** in `argus/tui-commands.ts`.
 - `contracts/verification_contracts.json` declares **13 verification contracts**
   (schema version 1); `docs/conformance/requirements.json` tracks **35
   requirements**, **25 control-plane requirements**, and **8 integration
@@ -51,7 +51,7 @@ checkout.
 
 | Area | Documents |
 |---|---|
-| Architecture and decisions | `ARCHITECTURE_*.md`, `adr/`, tool-registry documents |
+| Architecture and decisions | `ARCHITECTURE_*.md`, `adr/`, tool-registry documents, `SKILL_INTELLIGENCE.md` (skill subsystem) |
 | Plans and designs | `*-plan.md`, `implementation-order.txt`, design/prompts |
 | Audits and reports | `70-*`, `80-*`, `BUG_SWEEP_REPORT.md`, readiness/autonomy reports |
 | Operations and governance | `DB_VOLUME_CLEANUP.md`, `FAILURE_MODE_CHECKLIST.md`, `governance/` |

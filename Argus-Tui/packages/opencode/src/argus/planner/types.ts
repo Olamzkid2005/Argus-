@@ -256,4 +256,10 @@ export interface PlannerContext {
    * already-run work. Optional: absent means "no diagnostics collected".
    */
   executionDiagnostics?: ReplanDiagnostics
+  /**
+   * Skill ids already attached to the engagement's phases. Replanning passes
+   * them so the same document is not re-selected for a later phase; skills are
+   * guidance, and one copy is enough.
+   */
+  usedSkillIds?: string[]
 }

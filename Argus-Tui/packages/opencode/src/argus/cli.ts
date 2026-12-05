@@ -480,6 +480,35 @@ export const ArgusWorkflowsCommand = {
   },
 }
 
+export const ArgusSkillCommand = {
+  command: "skill <action> [args..]",
+  describe: "Inspect and verify the imported skill library (list, show, search, categories, provenance, verify)",
+  builder: (yargs: Argv) =>
+    yargs
+      .positional("action", {
+        describe: "Skill library action",
+        choices: ["list", "show", "search", "categories", "provenance", "verify"] as const,
+        demandOption: true,
+      })
+      .positional("args", { describe: "Arguments for the action", type: "string", array: true })
+      .option("json", { describe: "Output as JSON", type: "boolean", default: false })
+      .option("limit", { describe: "Maximum rows to print", type: "number" }),
+  handler: async (argv: Record<string, unknown>) => {
+    const { skillCommand, skillCommandExitCode } = await import("./commands/skill")
+    const action = argv.action as "list" | "show" | "search" | "categories" | "provenance" | "verify"
+    const args = (argv.args as string[] | undefined) ?? []
+    const options = { json: Boolean(argv.json), limit: argv.limit as number | undefined }
+    try {
+      const output = await skillCommand(action, args, options)
+      process.stdout.write(output)
+      process.exitCode = skillCommandExitCode(action, output, options)
+    } catch (error) {
+      process.stderr.write(`[Argus] skill ${action}: ${(error as Error).message}\n`)
+      process.exitCode = 1
+    }
+  },
+}
+
 export const ArgusToolsCommand = {
   command: "tools",
   describe: "List all registered MCP tools and their capabilities",

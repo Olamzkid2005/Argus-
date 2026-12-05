@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "description": "Redistribution decisions for upstream skill documents. Argus ships the MIT/Apache/public-domain/permissive subset only. Copyleft, non-commercial and unlicensed material is excluded and recorded in EXCLUSIONS.tsv.",
+  "decisions": [
+    {
+      "licence": "MIT",
+      "redistributable": true,
+      "reason": "MIT permits redistribution and modification provided the copyright notice and permission text are retained."
+    },
+    {
+      "licence": "Apache-2.0",
+      "redistributable": true,
+      "reason": "Apache-2.0 permits redistribution provided the licence, NOTICE and attribution are preserved."
+    },
+    {
+      "licence": "Unlicense",
+      "redistributable": true,
+      "reason": "Unlicense dedicates the work to the public domain and permits redistribution."
+    },
+    {
+      "licence": "MulanPSL-2.0",
+      "redistributable": true,
+      "reason": "MulanPSL-2.0 is a permissive licence that permits redistribution with attribution."
+    },
+    {
+      "licence": "AGPL-3.0",
+      "redistributable": false,
+      "reason": "AGPL-3.0 is strong copyleft. Vendoring AGPL documents into an MIT-licensed repository would relicense the combined distribution, which this import does not do."
+    },
+    {
+      "licence": "PolyForm-Noncommercial-1.0",
+      "redistributable": false,
+      "reason": "PolyForm Noncommercial forbids commercial use; Argus cannot redistribute it under a general-purpose licence."
+    }
+  ],
+  "statusPolicy": {
+    "no-license-file": {
+      "licence": "NOASSERTION",
+      "redistributable": false,
+      "reason": "No licence file was found upstream. Public availability is not a licence grant, so the material cannot be redistributed."
+    },
+    "repository-error": {
+      "licence": "NOASSERTION",
+      "redistributable": false,
+      "reason": "The upstream repository could not be inspected during the licence audit, so no redistribution right was verified."
+    },
+    "local": {
+      "licence": "MIT",
+      "redistributable": true,
+      "reason": "RedCat-authored skill covered by the upstream root MIT licence (upstream NOTICE.md)."
+    },
+    "unknown": {
+      "licence": "NOASSERTION",
+      "redistributable": false,
+      "reason": "Licence status could not be resolved; excluded by default."
+    }
+  }
+}
