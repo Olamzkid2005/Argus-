@@ -51,6 +51,10 @@ nikto_*.json
 task_plan.md
 findings.md
 
+# Local model selection (machine-specific; files stay on disk)
+opencode.json
+argus-workers/config/custom_models.json
+
 # Personal notes
 .commandcode/
 
