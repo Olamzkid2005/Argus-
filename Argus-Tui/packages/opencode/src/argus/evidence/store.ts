@@ -1,8 +1,8 @@
 import { readFile, readdir, writeFile, mkdir, stat } from "fs/promises"
 import { join, dirname } from "path"
 import { existsSync } from "fs"
-import type { EvidenceManifest, ArtifactEntry } from "./types"
-import { computePackageHash } from "./hash"
+import type { ChainOfCustodyContext, EvidenceManifest, ArtifactEntry } from "./types"
+import { buildManifest } from "./custody"
 
 /**
  * ArtifactStore — filesystem-backed evidence storage with manifest tracking.
@@ -29,19 +29,12 @@ export class ArtifactStore {
     engagementId: string,
     findingId: string,
     artifacts: ArtifactEntry[],
+    custody: ChainOfCustodyContext = {},
   ): Promise<EvidenceManifest> {
     this.validateId(engagementId, "engagementId")
     this.validateId(findingId, "findingId")
 
-    const manifest: EvidenceManifest = {
-      package_id: findingId,
-      engagement_id: engagementId,
-      created_at: new Date().toISOString(),
-      artifacts,
-      package_hash: "",
-    }
-
-    manifest.package_hash = computePackageHash(manifest, artifacts)
+    const manifest = await buildManifest(this.baseDir, engagementId, findingId, artifacts, custody)
 
     const pkgDir = join(this.baseDir, engagementId, "artifacts", findingId)
     await this.ensureDir(pkgDir)

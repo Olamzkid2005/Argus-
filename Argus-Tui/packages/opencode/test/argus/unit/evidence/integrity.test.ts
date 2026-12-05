@@ -1,5 +1,5 @@
 import { describe, expect, test, afterAll } from "bun:test"
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "fs"
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { createHash } from "crypto"
@@ -322,5 +322,44 @@ describe("verifyPackage", () => {
     const result = await verifyPackage(baseDir, "eng-1", pkgId)
     expect(result.valid).toBe(false)
     expect(result.errors.some((e: string) => e.includes("Artifact missing"))).toBe(true)
+  })
+})
+
+const { ArtifactStore } = await import("../../../../src/argus/evidence/store")
+
+describe("chain-of-custody provenance", () => {
+  test("a package written with custody verifies, and re-attributing it is detected as tampering", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "integrity-coc-"))
+    try {
+      const store = new ArtifactStore(dir)
+      const manifest = await store.createPackage("eng-coc", "find-1", [], {
+        operator: "operator-test",
+        source_tool: "xss",
+        phase: "verify",
+        target_url: "https://example.com/search?q=1",
+        parent_finding_id: "find-1",
+      })
+
+      const intact = await verifyPackage(dir, "eng-coc", "find-1")
+      expect(intact.valid).toBe(true)
+      expect(intact.errors).toHaveLength(0)
+
+      const manifestPath = join(dir, "eng-coc", "artifacts", "find-1", "manifest.json")
+      const stored = JSON.parse(readFileSync(manifestPath, "utf-8"))
+      expect(stored.operator).toBe("operator-test")
+      expect(stored.source_tool).toBe("xss")
+      expect(stored.target_url).toBe("https://example.com/search?q=1")
+      expect(stored.parent_finding_id).toBe("find-1")
+      expect(stored.package_hash).toBe(manifest.package_hash)
+
+      // The hash covers the provenance, so re-attributing evidence to another
+      // tool cannot pass verification.
+      writeFileSync(manifestPath, JSON.stringify({ ...stored, source_tool: "nuclei" }, null, 2))
+      const tampered = await verifyPackage(dir, "eng-coc", "find-1")
+      expect(tampered.valid).toBe(false)
+      expect(tampered.errors).toContain("Package hash does not match computed hash")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

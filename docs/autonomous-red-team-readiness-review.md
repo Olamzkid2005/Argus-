@@ -226,11 +226,14 @@ Both sides contain blockers. This document provides a consolidated, severity-ran
 - **Issue:** Reads fall back to root DB; writes create/migrate per-engagement DB. A crash between writes can leave split state.
 - **Fix:** Enforce a single storage path per engagement and remove runtime fallback.
 
-### 31. Evidence manifests lack chain-of-custody metadata
+### 31. Evidence manifests lacked chain-of-custody metadata (fields now written)
 
-- **Files:** `src/argus/evidence/types.ts`, `evidence/collector.ts`, `evidence/store.ts`
-- **Issue:** Manifests lack operator identity, source tool, phase, target URL, parent finding, and previous package reference.
-- **Fix:** Extend manifest schema and add signed audit log references.
+- **Files:** `src/argus/evidence/types.ts`, `evidence/custody.ts`, `evidence/collector.ts`, `evidence/store.ts`
+- **Issue:** Manifests lacked operator identity, source tool, phase, target URL, parent finding, and previous package reference.
+- **Status (2026-12-05):** `evidence/custody.ts` now writes all six fields on every package the
+  collector or store creates, and the package hash covers them, so `verifyPackage()` fails when the
+  provenance is edited. Still open: no HMAC key is supplied and no append-only audit log exists
+  (see §10 of `CURRENT-REMAINING-GAPS.md`).
 
 ### 32. `EvidenceCollector` silently discards failures
 

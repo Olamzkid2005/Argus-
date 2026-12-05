@@ -16,8 +16,9 @@ export interface EvidenceManifest {
   created_at: string
   artifacts: ArtifactEntry[]
   package_hash: string
-  /** Operator identity who collected this evidence (e.g., "cli_user", "autonomous_agent").
-   *  Part of chain-of-custody tracking per audit item 67. */
+  /** Operator identity who collected this evidence: `ARGUS_OPERATOR` when set,
+   *  otherwise the OS account running Argus (e.g. "cli_user", "autonomous_agent").
+   *  Written by `evidence/custody.ts` — see ChainOfCustodyContext. */
   operator?: string
   /** Source tool/verifier that generated this evidence (e.g., "xss_verifier", "sqlmap"). */
   source_tool?: string
@@ -31,6 +32,20 @@ export interface EvidenceManifest {
    *  When set, the package_hash of the prior evidence package is stored here,
    *  creating a linked chain that can be validated end-to-end. */
   previous_package_hash?: string
+}
+
+/**
+ * Provenance supplied when a package is created. `buildManifest()` writes each
+ * supplied field into the manifest; `operator` is always written (falling back
+ * to `ARGUS_OPERATOR` or the OS account), and `previous_package_hash` is
+ * resolved from the engagement's other packages.
+ */
+export interface ChainOfCustodyContext {
+  operator?: string
+  source_tool?: string
+  phase?: string
+  target_url?: string
+  parent_finding_id?: string
 }
 
 export interface IntegrityReport {

@@ -31,10 +31,14 @@ the surviving list, newest evidence first.
    verification leg refuses to confirm unproven evidence. What is still unproven is the same chain
    over a live assessment's real findings ending in reproduced evidence: with no allowlist supplied
    the supported verifier stops at `blocked`, and unsupported types stop at `unsupported` (§7).
-5. **Chain-of-custody is a shape, not a record.** The evidence manifest declares `operator`,
-   `source_tool`, `phase`, `parent_finding_id` and `previous_package_hash`, and `hash.ts` supports
-   HMAC-SHA256 — but nothing outside `types.ts` writes those fields and no caller passes a key; no
-   append-only event log exists (§10).
+5. **Chain-of-custody fields are now written, but nothing signs them.** As of 2026-12-05
+   `evidence/custody.ts` populates `operator` (`ARGUS_OPERATOR`, else the OS account),
+   `source_tool`, `phase`, `target_url` and `parent_finding_id` on every package the collector or
+   store writes, and links each package to the previous package in the engagement through
+   `previous_package_hash`; the package hash covers those fields, so re-attributing evidence fails
+   `verifyPackage()`. Still open: no caller supplies `hmacKey`, so hashes prove integrity but not
+   authorship, and no append-only event log exists — the chain is reconstructed by scanning the
+   package directory rather than recorded as a ledger (§10).
 6. **Report cross-format consistency and SARIF schema validation.** The TypeScript `argus report`
    has no `--open` (Python does). `unit/reporting/generator.test.ts` tests each format separately
    (the closest to a cross-check is "HTML and SARIF preserve … proof metadata"), but nothing asserts
@@ -611,24 +615,33 @@ Remaining limitations include:
 - no robust blockade/deception model,
 - exploit scripts that may be generated but are not universally executed as verified actions.
 
-### 10. Evidence chain-of-custody is incomplete in depth
+### 10. Evidence chain-of-custody is recorded, but not signed or append-only
 
-Hashing and integrity verification exist, but complete forensic-chain proof still needs operational
-validation. Re-verified 2026-12-05 against
-`Argus-Tui/packages/opencode/src/argus/evidence/types.ts`: the manifest **declares** every field the
-list below asks for — `operator`, `source_tool`, `phase`, `target_url`, `parent_finding_id` and
-`previous_package_hash` (a linked hash chain) — and `hash.ts` can sign with HMAC-SHA256 when given a
-key. What is missing is that **nothing writes them**: no module outside `types.ts` sets those fields,
-and no caller passes `hmacKey`, so the chain is a documented shape rather than an enforced record.
+Hashing, integrity verification and provenance now exist; complete forensic-chain proof still needs
+operational validation. Re-verified 2026-12-05 against `Argus-Tui/packages/opencode/src/argus/`:
+`evidence/types.ts` declares `operator`, `source_tool`, `phase`, `target_url`, `parent_finding_id`
+and `previous_package_hash`, and `evidence/custody.ts` is now their single writer —
+`buildManifest()` is called by both `EvidenceCollector.createPackage()` and
+`ArtifactStore.createPackage()`. The seven browser verifiers and `argus verify` pass the verifier
+name as `source_tool`, `phase: "verify"`, the resolved endpoint as `target_url` and the finding as
+`parent_finding_id`; the same provenance is copied into the in-memory `EvidencePackage`
+(`packageProvenance()`). `previous_package_hash` resolves to the most recently created *other*
+package in the engagement, so a rewritten package links to the package before it rather than to its
+own stale copy. `computePackageHash()` runs last over the populated manifest: editing `source_tool`
+after collection makes `verifyPackage()` report `Package hash does not match computed hash`.
 Per item:
 
-- operator identity — field exists, never populated,
-- source-tool and phase metadata in every path — fields exist, never populated,
-- parent-finding relationships — field exists, never populated,
-- append-only and auditable event history — `verifyPackage()` exists in `integrity.ts`; no append-only
-  event log,
-- signed authenticity rather than integrity-only hashes — HMAC support exists in `hash.ts`, no
-  production caller supplies a key,
+- operator identity — written on every package: `ARGUS_OPERATOR` when set, otherwise the OS account
+  running Argus,
+- source-tool and phase metadata in every path — written by the seven verifiers and `argus verify`;
+  the Python `evidence_intelligence_engine` records its own `chain_of_custody` block
+  (collector/timestamp/target) for worker findings,
+- parent-finding relationships — `parent_finding_id` written by the verification paths,
+- append-only and auditable event history — still absent: the chain is reconstructed by scanning
+  `artifacts/*/manifest.json`, and there is no ledger of insertions, reads or exports,
+- signed authenticity rather than integrity-only hashes — HMAC-SHA256 support in `hash.ts` still has
+  no production caller: no `hmacKey` is supplied and no key-management story exists for it, so the
+  hash proves integrity, not authorship,
 - encrypted artifact lifecycle and recovery — encrypted evidence flow exists and is tested; crash
   recovery of an in-flight package is not.
 
