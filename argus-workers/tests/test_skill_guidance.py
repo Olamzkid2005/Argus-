@@ -16,7 +16,7 @@ from agent.agent_prompts import build_skill_guidance, build_tool_selection_promp
 from agent.react_agent import ReActAgent
 from agent.session_store import AgentSessionStore
 from agent.tool_registry import ToolRegistry
-from mcp_server import _normalise_skill_context, _normalise_selection_tools
+from mcp_server import _normalise_selection_tools, _normalise_skill_context
 
 
 def make_skill(**overrides):
