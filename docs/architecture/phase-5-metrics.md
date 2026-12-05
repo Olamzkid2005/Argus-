@@ -1,9 +1,10 @@
 # Phase 5 — trustworthy assessment metrics: metric contract
 
-Status: **approved contract, implemented v1.** Phase 1 is merged (`master` `65c4636c`);
-implementation landed at `e2ae5230`, database-free contract coverage at `c0c6560b`, and the
-final review fixes at `4ba7b9dc`.
-PR #50 is a draft and all checks are green at `4ba7b9dc`.
+Status: **approved contract, implemented v1, merged and verified.** Phase 1 is merged
+(`master` `65c4636c`); implementation landed at `e2ae5230`, database-free contract coverage at
+`c0c6560b`, and the final review fixes at `4ba7b9dc`.
+PR #50 is merged into `master` at `4b8ed29b`; every CI job on that merge commit passed, with
+the two opt-in full-suite jobs skipped.
 
 This document replaces the earlier sketch. Where the two disagree, this one wins. It is the
 contract the implementation in `metrics/assessment_metrics.py` is reviewed against.
@@ -540,8 +541,8 @@ selection covers 94% of the module's lines and the full selection 96% (the full-
 diff-coverage gate is 60%); `ruff check` clean; the `reporting` and `database` groups pass
 (436/6 skipped and 617/25 skipped under
 `-m "group_<name> and not requires_db and not docker"`, each skip stating
-`TEST_DATABASE_URL not set`); the relevant verification suites pass; CI green at
-`4ba7b9dc`.
+`TEST_DATABASE_URL not set`); the relevant verification suites pass. All of it is green on
+`master` at `4b8ed29b`, the merge commit.
 
 Deviations from the sketch above, chosen for honesty and recorded here:
 

@@ -165,7 +165,8 @@ labelled agent-path only; blocked/unsupported/inconclusive attempts are `not_mea
 `0`, and every metric keeps its label in every state. Per-pass, duplicate rate, provider/model and
 per-finding tokens remain deferred. 44 tests (31 PostgreSQL fixtures + 13 database-free contract
 cases, 94% database-free line coverage and 96% overall) pass, as do ruff and the
-`reporting`/`database` groups; CI is green at `4ba7b9dc`.
+`reporting`/`database` groups. PR #50 merged to `master` at `4b8ed29b`, where every CI job
+that ran passed and the two opt-in full-suite jobs were skipped.
 
 ---
 
@@ -401,7 +402,7 @@ than a performance problem.
 | 0 — Audit | **Complete** (2026-12-04) | — | — | — | This document |
 | 8 — Tool discovery | **Complete** | `feat/phase-8-agent-tool-discovery` | #46 | | `heads_up` on `ToolDefinition` + `heads_up_notes()`; authored YAML entries in 15 definitions; MCP listing publishes the same notes; generated `docs/llms.txt`; CI drift check; 3 test modules. Stacked on #45 |
 | 4 — Command surface | Not started | | | | |
-| 5 — Metrics | **Implemented v1, awaiting review** | `feat/phase-5-assessment-metrics` | #50 (draft) | All checks green at `4ba7b9dc` | `metrics/assessment_metrics.py`: read-only, engagement-scoped SQL over `verification_results`/`findings`/`tool_metrics`/`engagement_budget_usage`; verified labelled agent-path; blocked/unsupported/inconclusive never rejected; malformed reproductions refused; missing data unavailable with a reason. 40 tests (31 PostgreSQL fixtures + 9 database-free contract); 92% line coverage; per-pass, duplicate rate, provider/model and per-finding tokens deferred |
+| 5 — Metrics | **Merged and verified** (2026-12-05) | `feat/phase-5-assessment-metrics` | #50 (merged) | Master `4b8ed29b`: every job green, 2 opt-in jobs skipped | `metrics/assessment_metrics.py`: read-only, engagement-scoped SQL over `verification_results`/`findings`/`tool_metrics`/`engagement_budget_usage`; verified labelled agent-path; blocked/unsupported/inconclusive never rejected; malformed reproductions refused; missing data unavailable with a reason. 44 tests (31 PostgreSQL fixtures + 13 database-free contract); 94% database-free line coverage, 96% overall; per-pass, duplicate rate, provider/model and per-finding tokens deferred |
 | 6 — Engagement policy | Not started | | | | Foundational security gap |
 | 7 — Lifecycle | Not started | | | | |
 | 9 — Coverage taxonomy | Not started | | | | Requires source inspection |
