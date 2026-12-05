@@ -419,6 +419,8 @@ function App(props: { onSnapshot?: () => Promise<string[]> }) {
         route.navigate({ type: "engagement-detail", engagementId: r.engagementId, tab: (r as any).tab })
       } else if (r.type === "workspace") {
         route.navigate({ type: "workspace" })
+      } else if (r.type === "session") {
+        route.navigate({ type: "session", sessionID: r.sessionID })
       }
     })
   })
@@ -636,7 +638,9 @@ function App(props: { onSnapshot?: () => Promise<string[]> }) {
         category: "Session",
         suggested: sync.data.session.length > 0,
         slashName: "sessions",
-        slashAliases: ["resume", "continue"],
+        // "resume" is deliberately not an alias here: Argus owns /resume (resume
+        // a paused engagement). The session switcher keeps /continue instead.
+        slashAliases: ["continue"],
         run: () => {
           dialog.replace(() => <DialogSessionList />)
         },

@@ -188,11 +188,23 @@ export const ArgusReportCommand = {
 
 export const ArgusResumeCommand = {
   command: "resume <engagement-id>",
-  describe: "Resume a paused or running engagement",
+  describe: "Resume a paused or running engagement (or an opencode session by ses_ id)",
   builder: (yargs: Argv) =>
-    yargs.positional("engagement-id", { describe: "Engagement ID", type: "string", demandOption: true }),
+    yargs.positional("engagement-id", { describe: "Engagement ID (ENG-...) or session ID (ses_...)", type: "string", demandOption: true }),
   handler: async (argv: Record<string, unknown>) => {
     const id = argv.engagementId as string
+    // The TUI exit banner prints the opencode session id (`ses_...`), not an
+    // engagement id. Resuming a session means relaunching the TUI attached to
+    // it; engagement resume is the checkpoint-driven workflow. The two are
+    // different records, so dispatch on the id prefix instead of failing.
+    if (id.startsWith("ses_")) {
+      const { launchTui } = await import("./launcher")
+      const child = launchTui(["--session", id]) as import("child_process").ChildProcess
+      // Keep the parent alive until the spawned TUI exits; `exitWhenDone`
+      // would otherwise terminate it immediately once the handler returns.
+      await new Promise<void>((resolve) => child.once("close", () => resolve()))
+      return
+    }
     try {
       const result = await resumeCommand(id)
       process.stdout.write(result + "\n")

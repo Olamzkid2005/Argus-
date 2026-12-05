@@ -19,6 +19,7 @@ export type ArgusRoute =
   | { type: "engagement"; engagementId: string; tab?: string }
   | { type: "report"; engagementId: string }
   | { type: "workspace" }
+  | { type: "session"; sessionID: string }
 
 /**
  * Returns true when the process is running in an interactive TTY
