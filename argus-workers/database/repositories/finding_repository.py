@@ -39,6 +39,18 @@ def _merge_stored_threat_intel(
     """
     if not isinstance(evidence, dict):
         return evidence
+    # ``FOR UPDATE`` locks an existing row; the first write of a finding has no
+    # row to lock, so two concurrent first inserts would each merge against
+    # nothing and the loser's intelligence would be dropped by the upsert. A
+    # transaction-scoped advisory lock on the finding's identity serialises the
+    # read-merge-write for the insert case too, and is released on commit.
+    cursor.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        (
+            f"argus:threat_intel:{engagement_id}:{endpoint}:{finding_type}:"
+            f"{source_tool}",
+        ),
+    )
     cursor.execute(
         """
         SELECT evidence FROM findings
