@@ -20,7 +20,7 @@
 | ADR-021 (Streaming Error Events) | ✅ Clean | Matches code exactly |
 | ADR-022 (Fixture Testing Strategy) | ⚠️ Partial | Only sub-phases 3A/3B done |
 | ADR-023 (Tool Definition Boundaries) | ✅ Clean (fixed in prior pass) | Duplicate risk check removed |
-| ADR-024 (Report Export Architecture) | ⚠️ Partial | Exporter module not implemented |
+| ADR-024 (Report Export Architecture) | ✅ Implemented | `argus-workers/reporting/exporter.py` exists (`save_report`, `ExportResult`, `open_in_browser`) — see the corrected note later in this document |
 | Pipeline tool side effects | ✅ Clean | Domain-appropriate; no architectural violations |
 
 ---
@@ -109,16 +109,21 @@ No discrepancies. Implementation matches ADR exactly.
 |-------|--------|---------------|
 | Phase 3A: Test CI infrastructure | ✅ | `requirements-dev.txt`, `lint.yml` python-tests job |
 | Phase 3B: Static JSON fixtures | ✅ | 6 fixture JSONs + 3 error output JSONs in `test_fixtures/` |
-| Phase 3C: E2E expansion using Selenium/Playwright | ❌ Not implemented | — |
-| Phase 3D: Performance benchmarks and regression gates | ❌ Not implemented | — |
+| Phase 3C: E2E expansion using Selenium/Playwright | ✅ Landed later | `tests/test_fixture_e2e_smoke.py`, `tests/test_full_scan_pipeline_e2e.py`, `tests/test_bola_workflow_e2e.py`, `scripts/e2e-test.sh`, `make e2e`, TUI `e2e/` specs |
+| Phase 3D: Performance benchmarks and regression gates | ⚠️ Partial | `tests/test_benchmark_false_negatives.py`, `tests/test_soak_long_run.py`, `docs/testing/timing-baseline.json`, `scripts/test_timing.py`; no CI regression gate on the numbers |
 | conftest.py helpers (load_fixture, get_fixture_path) | ✅ | `tests/conftest.py:18-41` |
 | Pipeline regression tests (17 tests, <5s) | ✅ | `test_fixture_pipeline.py` |
 
 ### Discrepancies
 
-ADR-022 describes all 4 sub-phases (3A-3D) as part of the fixture testing strategy. Only 3A and 3B are implemented. The ADR text explicitly mentions 3D's scope (CI comparison benchmarks, regression gates) and 3C's scope (Selenium MFA, secondary email verification), but neither exists in the codebase.
+Re-checked 2026-12-05. ADR-022 describes all 4 sub-phases (3A-3D). 3A and 3B were
+implemented when this audit was written; **3C has since landed** as real-process E2E coverage
+(see the table above and ADR-022's status line). **3D is still partial**: benchmark and soak
+tests plus a timing baseline exist, but no CI job compares a run against that baseline, so a
+regression would not fail a build.
 
-**Recommendation:** Either implement 3C/3D, or update ADR-022 to mark them as "Planned — deferred."
+**Recommendation (still open):** add the 3D regression gate, or narrow ADR-022's 3D scope to
+"baseline recorded, gate not enforced."
 
 ---
 
@@ -128,7 +133,7 @@ ADR-022 describes all 4 sub-phases (3A-3D) as part of the fixture testing strate
 
 | Claim | Status | Code Location |
 |-------|--------|---------------|
-| Python YAML = execution domain | ✅ | 65 files in `tools/definitions/*.yaml` |
+| Python YAML = execution domain | ✅ | 74 files in `tools/definitions/*.yaml` (re-counted 2026-12-05) |
 | TUI YAML = workflow domain | ✅ | `Argus-Tui/.../tool-definitions.yaml` |
 | Validate overlap, don't generate one from the other | ✅ | `validate_tool_alignment.py` |
 | Checks capabilities + risk_level consistency | ✅ | Capability diff + risk mismatch detection |
@@ -146,21 +151,25 @@ The `validate()` function in `validate_tool_alignment.py` contained a **duplicat
 | Claim | Status | Code Location |
 |-------|--------|---------------|
 | Pure renderers at library layer | ✅ | `html_report.py` — pure function, no I/O |
-| File I/O at application boundary | ❌ Not implemented | `reporting/__init__.py` exists but no `report_saver` module |
+| File I/O at application boundary | ✅ Implemented | `reporting/exporter.py` — `save_report()`, `ExportResult`, `open_in_browser()` |
 | Browser launch at CLI only | ❓ Not verifiable | CLI layer not reviewed |
 | render_html_report() is pure | ✅ | No file I/O, no subprocess calls, no browser launches |
 
 ### Discrepancies
 
-**Missing exporter module.** ADR-024 describes a `report_saver` module at the application boundary that handles:
-- File writing
-- Output path resolution
-- Format selection
-- Browser launching
+**Exporter module — since implemented.** The earlier finding here was that `reporting/` had
+only a docstring and no exporter. `argus-workers/reporting/exporter.py` now exists and provides
+exactly the abstraction this audit asked for:
 
-The `reporting/__init__.py` was created as a package but contains only a docstring with no exporter module. Meanwhile, `bugbounty_report_generator.py` performs file I/O directly in its `main()` function (`open(findings_path)`, `output_path.write_text()`). This side effect is within the CLI `main()` entry point, which is acceptable per the ADR's principle ("file I/O at application boundary"), but a dedicated exporter/report-saver module would provide a reusable abstraction.
+- file writing — `save_report(content, path=None, fmt="html", open_browser=False)`
+- output path resolution — `_generate_filename()`, `_ensure_report_dir()`
+- format selection — `fmt` validated per format, `ExportResult` returned
+- browser launching — `open_browser` / `open_in_browser()` / `_open_in_browser()`, refusing
+  non-HTML formats
 
-**Recommendation:** Create `reporting/exporter.py` with a `save_report(html: str, path: str, open_browser: bool = False)` function. This would move file I/O out of ad-hoc CLI code and into the architecture's defined boundary.
+`cli/cmd/report.py` calls `save_report(..., open_browser=getattr(args, "open", False))`, so the
+Python CLI's `--open` goes through the boundary rather than ad-hoc I/O.
+`bugbounty_report_generator.py` still writes in its own `main()`, which the ADR permits.
 
 ---
 
@@ -233,6 +242,6 @@ Beyond the flag-strip tests, the following unit tests were added in this audit p
 | 🔴 High | Implement full CLI flag mapping (`--no-cache`, `--refresh-cache`) to CacheMode | ✅ **Fixed** |
 | 🟡 Medium | Remove duplicate risk check in `validate_tool_alignment.py` | ✅ **Fixed** |
 | 🟡 Medium | Create `reporting/exporter.py` with `save_report()` function | Backlog |
-| 🟢 Low | Update ADR-018 to note CLI flags as "Planned" | Docs |
+| ✅ Done | ADR-018 CLI flags — wired, not planned; the row is stale and should be dropped | Docs |
 | 🟢 Low | Update ADR-022 to mark Phase 3C/3D as "Deferred" | Docs |
 | 🟢 Low | Document `--verbose` flag in user-facing docs | Docs |

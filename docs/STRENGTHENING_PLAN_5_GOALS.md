@@ -360,7 +360,11 @@ This may have been changed during earlier development. The senior review claimed
 
 **What's still missing vs original plan:**
 - Phase-specific tool recommendations based on tech_stack — partial (via LLM)
-- Integration with `AdaptiveWorkflowPlanner.update_plan_from_results()` — not done
+- ~~Integration with `AdaptiveWorkflowPlanner.update_plan_from_results()` — not done~~
+  — **done since (corrected 2026-12-05):** `adaptive_planner.py:539` defines it and
+  `orchestrator_pkg/orchestrator.py:1063` calls it after scan findings, mutating the plan in place;
+  covered by `tests/test_adaptive_planner/test_dynamic_chaining.py`. This matches the ✅ marking
+  earlier in this document.
 
 **Files created/modified:**
 - `reporting/llm_refiner.py` — **NEW** module (140 lines)
@@ -579,7 +583,7 @@ Tier 3 (Backlog)
 |---|---|---|
 | **1. Autonomy** | `dispatch_task.py`, `orchestrator_pkg/orchestrator.py`, `pipeline_router.py`, `intent_parser.py`, `state_machine.py`, `checkpoint_manager.py` | `argus-workers/` |
 | **2. Planning** | `orchestrator_pkg/planning/adaptive_planner.py`, `agent/swarm.py`, `intelligence_engine.py`, `tools/workflow_intelligence_engine.py`, `phases.py` | `argus-workers/` |
-| **3. Orchestration** | `tool_definitions.py`, `tool_core/registry.py`, `tools/tool_runner.py`, `tools/scope_validator.py`, `tool_core/sandbox.py`, `tools/mcp_bridge.py` | `argus-workers/` |
+| **3. Orchestration** | `tool_definitions.py`, `tool_core/registry.py`, `tools/tool_runner.py`, `tools/scope_validator.py`, `tool_core/async_runner.py` (the former `tool_core/sandbox.py`), `tools/mcp_bridge.py` | `argus-workers/` |
 
 > **✅ Tool Registry Drift Resolved (Tier 0.1):** The `risk_level` field was being silently dropped on both data paths (YAML→MCP direct loading AND declarative→bridge→MCP). Fixed by adding `risk_level` to `mcp_server.py::ToolDefinition.__init__()`, `to_dict()`, the YAML loading path `_load_yaml_tools()`, and the bridge function `build_mcp_tool_definitions()`. Remaining divergent fields (phases, parallel_safe, exploit_categories) are intentionally declarative-only. A unit test should be added to catch future bridge drift.
 | **4. Correlation** | `attack_graph_db.py`, `tools/finding_correlation_engine.py`, `tools/attack_path_generator.py`, `tools/hypothesis_engine.py`, `llm_synthesizer.py`, `compliance_posture_scorer.py` | `argus-workers/` |

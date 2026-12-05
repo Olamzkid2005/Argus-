@@ -8,13 +8,44 @@ Technical documentation and reference for the Argus security assessment platform
 
 ## Current verification snapshot
 
-- `docs/` contains **68 Markdown/text files** including 24 ADRs, governance material, and a documentation script.
-- `argus-workers` currently contains **68 tool-definition YAML files** and **76 registered Python tools**.
-- The Python generated-definition check passes: `scripts/generate_tool_defs.py --check`.
-- Python/TypeScript tool-alignment validation passes: `scripts/validate_tool_alignment.py --check`.
-- The focused regression set covers scheduled tasks, mocked Celery imports, orchestration, and the full-scan E2E path. One invocation passed **76/79**; the remaining 3 failures are the known collection-order `tasks.analyze` cache contamination (`'function' object has no attribute 'run'`) and are not being hidden by this documentation update.
-- The full worker-suite result previously recorded in this checkout was **4,908 passed, 55 skipped, 7 xfailed, 27 xpassed, and 4 failures**. Do not use older zero-failure or older test-count claims as the current baseline.
-- The randomized collection-order CI job is intentionally **non-blocking** while remaining collection-order issues are investigated.
+Verified against source on **2026-12-05** (master, commit `87c7ffcd`). Every number
+below was counted from the tree itself; nothing here is carried over from an
+older report.
+
+- `docs/` contains **101 files**: 95 Markdown, 2 text, 3 JSON, 1 Python helper,
+  including **24 ADRs** (`docs/adr/ADR-001.md`–`ADR-024.md`), governance
+  material, and `scripts/update-audit-docs.py`.
+- `argus-workers/tools/definitions/` contains **74 YAML tool definitions**;
+  `argus-workers/tool_definitions.py` exposes **82 entries** in `TOOLS`
+  (74 generated from YAML plus 8 tools that exist only as inline registrations:
+  `intelligence-engine`, `attack-graph`, `post_exploitation`,
+  `credential_replay`, `internal_probe`, `report-generator`,
+  `compliance-check`, `ai_surface_detected`). `tool_definitions.py` also carries
+  33 inline `_register()` overrides of YAML entries, 41 inline calls in total.
+- `Argus-Tui/packages/opencode/src/argus/workflows/tool-definitions.yaml` is a
+  **separate, intentional** TypeScript planning registry with **80 tools**; the
+  two registries are not generated from each other.
+- `Argus-Tui/packages/opencode/src/argus/shared/capabilities.ts` defines
+  **37 capabilities**.
+- `argus-workers/database/migrations/` contains **48 SQL migrations**
+  (`001_base_schema.sql` … `048_verification_contracts.sql`).
+- The CLI registers **12 commands** in `argus/main.ts` (`assess`, `doctor`,
+  `report`, `resume`, `verify`, `evidence`, `config`, `encryption`,
+  `engagements`, `findings`, `workflows`, `tools`); the TUI exposes **17 slash
+  commands** in `argus/tui-commands.ts`.
+- `contracts/verification_contracts.json` declares **13 verification contracts**
+  (schema version 1); `docs/conformance/requirements.json` tracks **35
+  requirements**, **25 control-plane requirements**, and **8 integration
+  requirements**.
+- Test inventory: **389 TypeScript test/spec files** under
+  `Argus-Tui/packages/opencode/test` (568 across all packages) and **508 Python test
+  modules** under `argus-workers/tests`.
+
+Historical test-run counts recorded in older documents (for example "4,908
+passed" or "76/79 focused regression") describe the environment of their own
+date and are **not** current baselines. This snapshot records structure, not a
+test run; the authoritative result is whatever `make test` prints in your
+checkout.
 
 ## Document categories
 

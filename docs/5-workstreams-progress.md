@@ -12,11 +12,11 @@
 
 | # | Workstream | Effort | Risk | Status | DoD |
 |---|-----------|--------|------|--------|-----|
-| 1 | Diff-Scoped CI Coverage | ~0.5d | 🟢 | ✅ Complete | diff-cover in CI pipeline, `requirements-dev.txt` updated, `fetch-depth: 0` added |
+| 1 | Diff-Scoped CI Coverage | ~0.5d | 🟢 | ✅ Complete | `diff-cover` runs in `.github/workflows/python-full-suite.yml` (line 129) over `coverage.xml`; `fetch-depth: 0` is set in that workflow (line 56); `diff-cover>=9.0.0` is in `argus-workers/requirements-dev.txt`. It is **not** in `.github/workflows/lint.yml` |
 | 2 | Attack Composition Consolidation | ~2-3d | 🟡 | ✅ Complete | `attack_composition/` package created, planner extracted, backward-compat re-exports, `mcp_server.py` updated |
 | 3 | Tool-Registry Resolution | ~1.5-2h | 🟢 | ✅ Complete | 4-layer architecture documented (YAML → _generated → declarations → MCP runtime), confirmed 3.3b (separate concerns) |
-| 4 | Graduated Confidence | ~2-2.5d | 🟡 | ✅ Complete | `confidence: number` added to `VerificationResult`, `confidenceScore` to `VerifierResult`, 6 verifiers with `computeConfidence()`, wired in `workflow-runner.ts` |
-| 5 | AI/LLM Surface Detection | ~2-3d | 🟢 | ✅ Complete | `ReconContext` fields, `ai_surface_detector.py` module, advisory tool registered, wired into `orchestrator.run_recon()` |
+| 4 | Graduated Confidence | ~2-2.5d | 🟡 | ✅ Complete | `confidence: Confidence` and `confidenceScore: number` on the verifier result (`browser/verifiers/runner.ts`). `computeConfidence()` is implemented in **five** verifiers — `jwt.ts`, `lfi.ts`, `priv-esc.ts`, `secrets.ts`, `ssrf.ts` — while `bola.ts`, `xss.ts` and `chained-scenario.ts` emit a confidence/confidenceScore pair without a helper of that name |
+| 5 | AI/LLM Surface Detection | ~2-3d | 🟢 | ✅ Complete | `tools/ai_surface_detector.py` + `parsers/parsers/ai_surface.py`, planning phase `orchestrator_pkg/planning/phases/ai_surface_analysis.py`, `ai-surface.yaml` / `ai_vuln_scanner.yaml` definitions, covered by `tests/test_ai_surface_detector.py`, `test_ai_surface_parser.py`, `test_ai_surface_lifecycle.py` |
 
 ## Dependency Graph
 
@@ -493,7 +493,7 @@ class VulnerabilityFinding(BaseModel):
 | **5.1** | Add AI surface detector | Add new method to `orchestrator.run_recon()` or `ReconContextService`: checks HTML for chatbot widgets (Intercom/Drift `script` tags, `data-chat` attributes), scans response headers for LLM provider names, probes common AI API paths (`/api/chat`, `/v1/completions`) |
 | **5.2** | Add fields to `ReconContext` | `models/recon_context.py`: add `has_ai_chatbot: bool = False`, `ai_endpoints: list[str] = field(default_factory=list)`, `llm_provider_detected: str = ""` |
 | **5.3** | Add `ai_surface_detected` tool definition | `tool_definitions.py`: register an advisory-only tool (severity INFO, fixed message "PyRIT manual AI red-team review recommended"). NOT an exploitation phase. |
-| **5.4** | Create test fixture | New Flask app at `tests/test_fixtures/ai-chatbot/app.py` — endpoint `/api/chat` returning streaming-like responses, HTML page with Intercom-style `script` tag |
+| **5.4** | Create test fixture | New Flask app at `argus-workers/test_fixtures/ai-chatbot/app.py` — endpoint `/api/chat` returning streaming-like responses, HTML page with Intercom-style `script` tag |
 | **5.5** | Tests | Verify against fixture: detector triggers advisory finding. Verify against non-AI fixture: zero AI finding produced. |
 
 ### ✅ Definition of Done — Complete

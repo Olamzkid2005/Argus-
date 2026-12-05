@@ -6,6 +6,68 @@ import { EvidenceCollector } from "../evidence/collector"
 import { verifyPackage } from "../evidence/integrity"
 import { StoragePaths } from "../storage/paths"
 import { EncryptionManager } from "../storage/encryption"
+import type { IntegrityReport } from "../evidence/types"
+
+/**
+ * Human-readable split of the two questions a package verification answers.
+ *
+ * "Intact" is about the bytes; "authenticated" is about who wrote them. A
+ * historical SHA-256 package can be perfectly intact without proving its
+ * author, so it must never be labelled tampered for that reason alone.
+ */
+function integrityLabel(report: IntegrityReport): string {
+  switch (report.integrity) {
+    case "verified":
+      return "verified"
+    case "failed":
+      return "failed (contents do not match the manifest)"
+    case "unknown":
+      return report.authenticity === "unavailable"
+        ? "unknown (cannot be checked without the signing key)"
+        : "unknown"
+  }
+}
+
+function authenticityLabel(report: IntegrityReport): string {
+  const key = report.keyId ? `, key id ${report.keyId}` : ""
+  switch (report.authenticity) {
+    case "verified":
+      // When the bytes no longer match, the MAC still proves only that the
+      // *manifest* is genuine — never that the package is trustworthy.
+      if (report.integrity === "failed") {
+        return `verified for the manifest only (hmac-sha256${key}) — artifact bytes were modified`
+      }
+      return `verified (hmac-sha256${key})`
+    case "unproven":
+      return "unproven (no HMAC — contents only)"
+    case "unavailable":
+      return `unavailable (signed with hmac-sha256${key}, no key configured)`
+    case "failed":
+      return `failed (HMAC does not match any configured key${key})`
+    case "unknown":
+      return "unknown"
+  }
+}
+
+/**
+ * Explicit trust statement. A verified MAC over a manifest whose artifacts no
+ * longer match must never be read as "the package is fine".
+ */
+function trustLabel(report: IntegrityReport): string | null {
+  if (report.integrity !== "failed") return null
+  return "Trust: NOT TRUSTWORTHY — evidence contents changed after the manifest was sealed"
+}
+
+/** One-line verdict that never conflates intact-but-unauthenticated with tampered. */
+function verificationStatus(report: IntegrityReport): string {
+  if (report.integrity === "failed") return "TAMPERED"
+  if (report.integrity === "verified") {
+    return report.authenticity === "verified" ? "INTACT (AUTHENTICATED)" : "INTACT (UNAUTHENTICATED)"
+  }
+  if (report.authenticity === "unavailable") return "UNVERIFIABLE (SIGNING KEY UNAVAILABLE)"
+  if (report.authenticity === "failed") return "AUTHENTICATION FAILED"
+  return "UNVERIFIABLE"
+}
 
 export async function evidenceCommand(
   action: "list" | "show" | "prune" | "verify-package",
@@ -68,6 +130,11 @@ export async function evidenceCommand(
       const result = await verifyPackage(evidenceBaseDir, engagementId, packageId, { masterKey })
       lines.push(`Package ID: ${result.packageId}`)
       lines.push(`Valid: ${result.valid}`)
+      lines.push(`Hash: ${result.hashAlgorithm}`)
+      lines.push(`Integrity: ${integrityLabel(result)}`)
+      lines.push(`Authenticity: ${authenticityLabel(result)}`)
+      const trust = trustLabel(result)
+      if (trust) lines.push(trust)
       const manifestPath = join(evidenceBaseDir, engagementId, "artifacts", packageId, "manifest.json")
       if (existsSync(manifestPath)) {
         const manifest = JSON.parse(readFileSync(manifestPath, "utf-8"))
@@ -83,8 +150,12 @@ export async function evidenceCommand(
           lines.push(`  Error: ${err}`)
         }
       }
-      const status = result.valid ? "INTACT" : "TAMPERED"
-      lines.push(`Status: ${status}`)
+      if (result.warnings.length > 0) {
+        for (const warning of result.warnings) {
+          lines.push(`  Warning: ${warning}`)
+        }
+      }
+      lines.push(`Status: ${verificationStatus(result)}`)
       break
     }
 
@@ -115,13 +186,37 @@ export async function evidenceCommand(
       // Pass encryption context if master key is cached
       const masterKey = EncryptionManager.getCachedMasterKey() ?? undefined
       const result = await verifyPackage(evidenceBaseDir, engagementId, packageId, { masterKey })
-      if (result.valid) {
-        lines.push(`Package ${packageId}: OK (${result.manifestHash})`)
+      const fingerprint = result.keyId ? `, key id ${result.keyId}` : ""
+      if (result.authenticated) {
+        lines.push(
+          `Package ${packageId}: OK — AUTHENTICATED (${result.hashAlgorithm}${fingerprint}, ${result.manifestHash})`,
+        )
+      } else if (result.integrity === "failed") {
+        // Contents no longer match the record: an artifact was edited or
+        // replaced. Distinct from "intact but unsigned".
+        lines.push(
+          `Package ${packageId}: INVALID — TAMPERED (evidence package not trustworthy: contents changed after sealing)`,
+        )
+      } else if (result.integrity === "verified") {
+        // Intact but unproven: an unsigned package in an environment without a
+        // key, or a historical package in a keyed one. Never "tampered".
+        lines.push(
+          `Package ${packageId}: OK — INTACT, NOT AUTHENTICATED (${result.hashAlgorithm}, ${result.manifestHash})`,
+        )
+      } else if (result.authenticity === "unavailable") {
+        lines.push(
+          `Package ${packageId}: UNVERIFIABLE — signed package (hmac-sha256${fingerprint}) needs its signing key`,
+        )
+      } else if (result.authenticity === "failed") {
+        lines.push(`Package ${packageId}: INVALID — AUTHENTICATION FAILED`)
       } else {
         lines.push(`Package ${packageId}: INVALID`)
-        for (const err of result.errors) {
-          lines.push(`  ${err}`)
-        }
+      }
+      for (const err of result.errors) {
+        lines.push(`  ${err}`)
+      }
+      for (const warning of result.warnings) {
+        lines.push(`  Warning: ${warning}`)
       }
       break
     }

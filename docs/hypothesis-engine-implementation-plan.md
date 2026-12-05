@@ -2,8 +2,14 @@
 
 # Implementation Plan: Hypothesis Engine
 
-**Status:** Draft — ready for implementation  
-**Scope:** `argus-workers` Python runtime (with TypeScript-side hooks documented)  
+**Status:** Implemented — the plan below describes what shipped. Migration `019_add_hypotheses.sql`
+(not `017`, which was taken), `models/hypothesis.py`,
+`database/repositories/hypothesis_repository.py`,
+`orchestrator_pkg/planning/hypothesis_planning_bridge.py`, and five test modules
+(`test_hypothesis_engine.py`, `test_hypothesis_pipeline.py`,
+`test_hypothesis_repository.py`, `test_hypothesis_planning_bridge.py`,
+`test_hypothesis_e2e_integration.py`) exist on `master`.
+**Scope:** `argus-workers` Python runtime (with TypeScript-side hooks documented)
 **Primary Goal:** Replace the unused `EngagementState.hypotheses: list[str]` placeholder and the trivial CWE/type+host root-cause grouper with a real `HypothesisEngine` that emits ranked, verifiable hypotheses and drives the agent loop toward confirmation or rejection.
 
 ---
@@ -12,9 +18,9 @@
 
 The Autonomous Red Team Readiness Review (`docs/autonomous-red-team-readiness-review.md`, blocker #25) states:
 
-> **No hypothesis generation or root-cause analysis**  
-> Files: `argus-workers/runtime/engagement_state.py`, `tools/correlation/root_cause.py`, `intelligence_engine.py`  
-> Issue: `hypotheses` field is initialized but never used. Root-cause grouping is trivial tuple dedup.  
+> **No hypothesis generation or root-cause analysis**
+> Files: `argus-workers/runtime/engagement_state.py`, `tools/correlation/root_cause.py`, `intelligence_engine.py`
+> Issue: `hypotheses` field is initialized but never used. Root-cause grouping is trivial tuple dedup.
 > Fix: Add a `HypothesisEngine` that emits ranked hypotheses and verification steps.
 
 Current state confirmed by code audit:
@@ -130,7 +136,14 @@ def validate_hypothesis(h: dict, *, source: str = "unknown") -> dict:
 
 ### 1.2 Database migration
 
-Create `argus-workers/database/migrations/017_add_hypotheses.sql`. Note: migration `011` currently has duplicates (`011_add_target_profiles_table.sql` and `011_add_assets_table.sql`). Use `017` to avoid collisions. **Separately fix the duplicate `011` migration files** — rename one to `012` and update the migration runner; otherwise fresh database setups will fail.
+Create `argus-workers/database/migrations/019_add_hypotheses.sql` (the plan originally said
+`017`; `017` was already taken by the time it landed). Note: the duplicate prefixes are still
+present in the tree — `005` (`005_add_pgvector.sql`, `005_add_tool_metrics_table.sql`), `006`
+(`006_add_finding_extra_columns.sql`, `006_add_performance_indexes.sql`), `010`
+(`010_add_tool_metrics_engagement.sql`, plus a stray `010_shadow_mode_stats.py`) and `011`
+(`011_add_assets_table.sql`, `011_add_target_profiles_table.sql`). **The duplicate-prefix
+cleanup is still outstanding** — the runner sorts by filename, so both files in a pair apply,
+but the ordering between them is alphabetical rather than intentional.
 
 ```sql
 BEGIN;
@@ -202,7 +215,7 @@ Add an optional `hypothesis_id: str | None = None` field to `models/finding.py` 
 | Create | `models/hypothesis.py` | TypedDict model with `validate_hypothesis()` helper |
 | Create | `models/finding_types.py` | Shared type-family normalization map (imported by both hypothesis_engine and intelligence_engine) |
 | Create | `database/repositories/hypothesis_repository.py` | CRUD persistence |
-| Create | `database/migrations/017_add_hypotheses.sql` | Schema (no link table in MVP) |
+| Create | `database/migrations/019_add_hypotheses.sql` | Schema (no link table in MVP) |
 | Create | `tools/hypothesis_engine.py` | Plain service class (NOT an AbstractTool) |
 | Create | `tests/test_hypothesis_engine.py` | Unit tests |
 | Modify | `database/repositories/finding_repository.py` | Add `get_top_findings_for_hypothesis()` — severity-ranked, capped query |
@@ -257,7 +270,7 @@ if is_enabled("HYPOTHESIS_ENGINE", default=False):
        """Postgres write for hypothesis create/update failed."""
        default_code = ErrorCode.DATABASE_ERROR
    ```
-3. Create `database/migrations/017_add_hypotheses.sql`.
+3. Create `database/migrations/019_add_hypotheses.sql`.
 4. Create `database/repositories/hypothesis_repository.py`.
 5. Update `database/repositories/base.py` allowlists.
 6. Run `python -m database.migrations.runner` locally to verify.
@@ -901,7 +914,8 @@ Test cases:
 
 **Phase 2 pipeline test** (can run as soon as Phase 2 is merged, no agent loop needed):
 
-Add `tests/test_hypothesis_pipeline_phase2.py`:
+Add `tests/test_hypothesis_pipeline_phase2.py` (as shipped, phases 2 and 3 live in one
+`argus-workers/tests/test_hypothesis_pipeline.py`; there is no `_phase2`/`_phase3` file):
 
 1. Seed 3 SQLi findings → `HypothesisEngine.generate()` returns 1 hypothesis with `suggested_tools=["sqlmap", "verification_agent"]`
 2. Verify hypotheses persist through `HypothesisRepository`
@@ -1032,7 +1046,7 @@ Every public method must define its error behavior. These contracts are checked 
 
 - [ ] `models/hypothesis.py` defines `Hypothesis` and `VerificationStep` as `TypedDict`s with a `validate_hypothesis()` helper for trust-boundary validation.
 - [ ] `models/finding_types.py` defines `_VERIFICATION_TOOL_MAP` and `_TYPE_TO_FAMILY` — shared SSOT imported by both `hypothesis_engine.py` and `intelligence_engine.py`.
-- [ ] Migration `017_add_hypotheses.sql` exists (no `hypothesis_findings` link table in MVP) and applies cleanly.
+- [x] Migration `019_add_hypotheses.sql` exists (no `hypothesis_findings` link table in MVP) and applies cleanly.
 - [ ] `HypothesisRepository` supports `create`, `get_by_engagement`, `update` (no `link_finding`/`get_linked_findings` in MVP).
 - [ ] `tools/hypothesis_engine.py` is a **plain service class** (NOT an `AbstractTool`) — no `execute()`/`FindingBuilder`/`UnifiedToolResult`. Hypotheses travel through `EngagementState` and Postgres, not the finding stream.
 - [ ] `HypothesisEngine.generate()` receives pre-ranked findings from `FindingRepository.get_top_findings_for_hypothesis()` — no internal sort or cap.

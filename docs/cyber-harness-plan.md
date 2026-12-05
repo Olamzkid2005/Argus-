@@ -1,7 +1,15 @@
 # Cyber Harness Plan — Source of Truth
 
-> Status: DRAFT, awaiting approval. No implementation until this doc is approved.
+> Status: **Implemented** (was DRAFT at time of writing; re-checked 2026-12-05).
 > Decided with user (2026-11-26): identity = **security console first**; agents = **keep generic + add security ones**; order = **all slices, most complex first**.
+>
+> Where it landed: `Argus-Tui/packages/opencode/src/argus/agents/security-roles.ts` is now the
+> single source of truth for the security roles and cites this document's Q-1/Q-2 decisions
+> (`vuln-scan` bash auto-allowed; `reporter` writes only under `evidence/` and `reports/`);
+> `src/agent/agent.ts` builds permission rulesets from it and
+> `src/argus/commands/doctor.ts` renders `describePermissionSurface()` from the same data.
+> Tool access is derived from the generated registry (`@/tool/argus-tools.generated`), so the
+> hand-maintained tool lists this plan worried about do not exist.
 
 ## 1. Overview
 

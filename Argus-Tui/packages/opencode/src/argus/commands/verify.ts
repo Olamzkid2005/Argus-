@@ -182,7 +182,17 @@ export async function verifyCommand(
     await page.goto(targetUrl, { waitUntil: "networkidle", timeout: 30000 })
     const shot = await engine.captureScreenshot(page)
     const screenshotArtifact = await evidenceCollector.captureScreenshot(engagementId, findingId, shot)
-    await evidenceCollector.createPackage(engagementId, findingId, screenshotArtifact ? [screenshotArtifact] : [])
+    await evidenceCollector.createPackage(
+      engagementId,
+      findingId,
+      screenshotArtifact ? [screenshotArtifact] : [],
+      {
+        source_tool: "argus-verify",
+        phase: "verify",
+        target_url: targetUrl,
+        parent_finding_id: findingId,
+      },
+    )
     await page.close()
     await ctx.close()
     lines.push(`[Argus] Evidence captured for ${findingId}`)

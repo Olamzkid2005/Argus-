@@ -225,9 +225,12 @@ $ argus --help
 - The TUI home screen (`ArgusDashboard`) now shows scan stats instead of chat prompts
 - No separate `scan-model.ts` needed — the scan-store + EngagementStore combination covers the state machine
 
-**Plan:**
+**Plan (superseded — kept for history; step 1 was deliberately not built, see the
+completed-work note above):**
 
-1. **Create `src/argus/tui/models/scan-model.ts`**
+1. ~~**Create `src/argus/tui/models/scan-model.ts`**~~ — not created. The scan-store plus
+   EngagementStore cover the state machine, so `models/scan-model.ts` does not exist in the
+   tree (verified 2026-12-05).
    - State machine:
      ```
      IDLE → CONFIGURING → SCANNING → REVIEWING → REPORTING → DONE

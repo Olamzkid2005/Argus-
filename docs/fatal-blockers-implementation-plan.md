@@ -2,6 +2,13 @@
 
 # Implementation Plan: Three Fatal Autonomy Blockers
 
+> **Status:** Implemented (re-checked 2026-12-05). Blocker #1's meta-cognition layer exists as
+> `argus-workers/runtime/degradation_awareness.py` (`DegradationStatus`, `get_status()`);
+> Blocker #3's shadow-mode convergence exists as `runtime/shadow_mode.py` + `runtime/shadow_flipper.py`
+> with the `shadow_mode_stats` table (migration `010`). Blocker #2's cross-scan learning has no
+> single named module — continuity memory (`agent/continuity_memory.py`) and
+> `runtime/memory.py` carry it. The plan below is the design record.
+>
 > **Date:** 2026-07-18  
 > **Scope:** Concrete code changes for the 3 fatal blockers identified in `docs/autonomy-blockers.md`  
 > **Files affected:** ~15 existing files, 5 new modules  

@@ -5,7 +5,7 @@
 > **Reconciliation of:** `docs/sandbox-isolation-plan.md` (design doc) × `docs/STRENGTHENING_PLAN_5_GOALS.md` Item 2.1 (plan)
 > **Location converged on:** `tool_core/sandbox/` (the plan's structural choice, since `tool_core/` already exists as the execution infrastructure package)
 > **Date:** July 20, 2026
-> **Status:** Design merged — ready for implementation as Item 2.1
+> **Status:** Implemented — `argus-workers/tool_core/sandbox/` now contains `__init__.py`, `client.py` (`SandboxClient`), `runner.py`, `Dockerfile` and `Makefile`, matching the merged decisions below. Not implemented: the Phase 3 seccomp module (`tool_core/sandbox/seccomp.py` is still absent). `chain_exploit_generator.verify_chain_in_sandbox()` is the first consumer, and `tests/test_sandbox.py`, `tests/test_tool_core_sandbox.py`, `tests/test_chain_sandbox_network.py` cover it (verified 2026-12-05).
 
 ---
 
@@ -142,7 +142,7 @@ SANDBOX_TIMEOUT = int(os.environ.get("SANDBOX_TIMEOUT", "60"))
 
 **Files to modify:**
 - `argus-workers/tools/tool_runner.py` — Check `SANDBOX_ENABLED`, route exploit/verification tools through `SandboxClient`
-- `argus-workers/tools/poc_generator.py` — Route PoC verification through sandbox
+- `argus-workers/poc_generator.py` — Route PoC verification through sandbox
 - `argus-workers/tools/_browser_scan_worker.py` — Optional: browser isolation
 
 **Selection criteria:** Only route tools whose `ToolDefinition.exploit_categories` is non-empty (i.e., tools with exploit/verification/PoC purpose). Use `bool(tool.exploit_categories)` as the heuristic — if a tool has exploit categories defined, it should be sandboxed.

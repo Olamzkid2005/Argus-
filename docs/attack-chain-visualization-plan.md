@@ -81,15 +81,19 @@ interface ChainPhasePlan {
 
 ### What's Missing
 
+Re-checked against source on 2026-12-05. Most of this table is now built; the
+gap has moved from "no component" to "no route mounts it".
+
 | Feature | Status |
 |---------|--------|
-| Python-side graph data → TS-side visualization API | ❌ No bridge exists |
-| Interactive radial cluster map rendering | ❌ No graph UI component |
-| Chain highlighting (hover/click/selections) | ❌ Missing |
-| File-path evidence browsing per node | ❌ Partial (findings list only) |
-| Drill-down drawer for chain details | ❌ Missing |
-| Theme-aware SVG rendering | ❌ Missing |
-| Real-time chain discovery streaming | ❌ Missing |
+| Python-side graph data → TS-side visualization API | ✅ `workflow-runner.ts:2052-2073` requests the attack-graph snapshot after each replan and pushes it into `tui/scan-store.ts` (`attackGraph`), with `shared/progress.ts` carrying the event |
+| Interactive radial cluster map rendering | ✅ `visualizer/attack-map.ts` builds the SVG map (`svg-builders.ts`, 207 lines) with leaf/hub/chain selectors |
+| Chain highlighting (hover/click/selections) | ✅ `wireInteraction()` handles `mouseenter`/`click` on `.node-leaf`, `.node-hub`, `.edge-chain`, plus Tab/arrow/Enter keyboard navigation |
+| File-path evidence browsing per node | ⚠️ Partial — `visualizer/drawer.ts` (`AttackDetailDrawer`) shows per-finding evidence, severity, prerequisites, chain membership; it is not wired to a route |
+| Drill-down drawer for chain details | ✅ Implemented in `drawer.ts` (open/close, overlay, panel) |
+| Theme-aware SVG rendering | ❌ Missing — no theme tokens in `visualizer/*.ts`; colours come from `svg-builders.SEV_COLORS` |
+| Real-time chain discovery streaming | ⚠️ Partial — snapshots land in the scan store per replan cycle, but no mounted route renders them live |
+| **Mounting** | ❌ **No route imports `visualizer/`** — nothing in `src/argus/tui/routes/` or `cli/cmd/tui/app.tsx` renders `AttackMap`, so the feature is built but unreachable from the UI |
 
 ### What ai-surface Brings (The Reference)
 

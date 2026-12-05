@@ -39,10 +39,10 @@ Every tool definition, regardless of origin, ends up in this single dict. It is 
 
 | Component | Location |
 |---|---|
-| YAML source files | `argus-workers/tools/definitions/*.yaml` (68 files verified 2026-09-01, 1 per tool) |
+| YAML source files | `argus-workers/tools/definitions/*.yaml` (74 files verified 2026-12-05, 1 per tool) |
 | Generator script | `argus-workers/scripts/generate_tool_defs.py` |
 | Generated output | `argus-workers/_generated_tools.py` |
-| Registrations | 65 tool definitions via `_register()` calls |
+| Registrations | 41 inline `_register()` calls today (65 when this report was written; 33 override a YAML entry, 8 are inline-only); `TOOLS` totals 82 after the 74 generated definitions are imported |
 
 Each YAML file defines one tool with its schema (parameters, args, timeout, capabilities, etc.).
 

@@ -645,6 +645,11 @@ Evidence files already have SHA-256 hashes stored in the database for integrity 
 - **SHA-256** = integrity check at the application layer (works even when the DB is closed)
 - **GCM auth tag** = integrity check at the encryption layer (verifies decryption is correct)
 
+Neither is an authenticity claim. Since 2026-12-05 the package hash can additionally be HMAC-SHA256
+under `ARGUS_EVIDENCE_HMAC_KEY` (recorded as `hash_algorithm: "hmac-sha256"` plus a non-secret
+`signing_key_id`), which proves the writer held the key; it is a shared secret, so it does not
+protect against the key holder, and encryption at rest remains a separate control.
+
 ---
 
 ## 8. What Gets Encrypted vs. What Stays Plaintext

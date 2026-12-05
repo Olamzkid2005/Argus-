@@ -418,7 +418,9 @@ MAJOR.MINOR.PATCH
 ### Version Source of Truth
 
 The canonical version is stored in:
-- `argus-workers/version.py` — `VERSION = "1.0.0"`
+- the version string — there is **no** `argus-workers/version.py` (checked 2026-12-05); the
+  released version lives in `Argus-Tui/packages/opencode/package.json` and the Python package
+  metadata, not in a `VERSION` constant
 - `Argus-Tui/packages/opencode/package.json` — `"version": "1.0.0"`
 
 ### Release Process (Solo Practitioner)
@@ -498,7 +500,8 @@ Define how engagement data is retained and disposed of when running Argus from a
 
 - Automated cleanup via `cleanup_old_checkpoints()` in `checkpoint_manager.py`
 - Manual enforcement: run `argus maintenance cleanup` at end of each engagement
-- Configurable via `config.yaml` → `retention` section
+- Configurable via `argus.config.yaml` → `retention_days` (line 13); the retention section is in
+  the root `argus.config.yaml`, not a per-worker `config.yaml`
 - **Added local responsibility:** Check `~/.argus/` directory quarterly for leftover data
 
 ### Client Data Handling

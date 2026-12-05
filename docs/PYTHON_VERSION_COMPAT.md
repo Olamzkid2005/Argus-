@@ -4,7 +4,16 @@
 
 ## Overview
 
-The `argus-workers` project **targets Python 3.11** for production (see `pyproject.toml`), but the development environment may run **Python 3.10**. This document describes the compatibility strategy, the available shims, and how to add new ones.
+The `argus-workers` project **targets Python 3.11** for production, but the development
+environment may run **Python 3.10**. This document describes the compatibility strategy, the
+available shims, and how to add new ones.
+
+Where 3.11 is actually declared (verified 2026-12-05): `pyproject.toml` sets ruff
+`target-version = "py311"` and mypy `python_version = "3.11"`, and every CI job in
+`.github/workflows/lint.yml` plus `python-full-suite.yml` pins `python-version: "3.11"`.
+There is **no** `requires-python` / `python_requires` in `pyproject.toml`, so nothing stops a
+3.9 interpreter from installing the tree — the version is enforced by convention and CI, not by
+packaging metadata.
 
 ## Version Gaps
 

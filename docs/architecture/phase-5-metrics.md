@@ -4,7 +4,9 @@ Status: **approved contract, implemented v1, merged and verified.** Phase 1 is m
 (`master` `65c4636c`); implementation landed at `e2ae5230`, database-free contract coverage at
 `c0c6560b`, and the final review fixes at `4ba7b9dc`.
 PR #50 is merged into `master` at `4b8ed29b`; every CI job on that merge commit passed, with
-the two opt-in full-suite jobs skipped.
+the two opt-in full-suite jobs skipped. `master` has since moved on to `87c7ffcd`; the module
+(`metrics/assessment_metrics.py`, 774 lines) and its tests (`tests/test_assessment_metrics.py`,
+41 test functions including the `requires_db` fixtures) are unchanged in contract.
 
 This document replaces the earlier sketch. Where the two disagree, this one wins. It is the
 contract the implementation in `metrics/assessment_metrics.py` is reviewed against.
@@ -559,15 +561,20 @@ Deviations from the sketch above, chosen for honesty and recorded here:
 5. Every metric carries its `label` in every state — measured, lower bound or unavailable — so
    a consumer rendering a missing value still knows which metric it is missing.
 
-## 7. Review gates before implementation
+## 7. Review gates (satisfied — record, not a task list)
 
-1. Approve the category predicates in §3, especially the strict `rejected` rule and its
-   `rejected_with_other_attempts` counter.
-2. Approve the excluded-path list in §2 as the honest scope of "verified", including the
-   probe pass discarding its negatives and the CLI's `FIXED` claim.
-3. Approve the aggregate-only token ratio and the `cost_known` lower-bound handling.
-4. Confirm that per-pass, duplicate rate, provider/model and per-finding tokens stay deferred
-   to their own PRs, and that no schema change is part of v1.
+All four gates below were accepted before the implementation landed on
+`feat/phase-5-assessment-metrics` and merged as PR #50. They are kept here as the
+rationale of record, not as pending work:
 
-Only after 1–4 should implementation start on `feat/phase-5-assessment-metrics`, on top of the
-existing draft PR #50. The roadmap entry is updated to point here.
+1. The category predicates in §3 were approved, including the strict `rejected`
+   rule and its `rejected_with_other_attempts` counter.
+2. The excluded-path list in §2 was approved as the honest scope of "verified",
+   including the probe pass discarding its negatives and the CLI's `FIXED` claim.
+3. The aggregate-only token ratio and the `cost_known` lower-bound handling were
+   approved.
+4. Per-pass, duplicate rate, provider/model and per-finding tokens remain deferred
+   to their own PRs, and no schema change is part of v1.
+
+The implementation that resulted is what `metrics/assessment_metrics.py` is
+reviewed against today.

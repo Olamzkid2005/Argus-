@@ -39,7 +39,7 @@ Both sides contain blockers. This document provides a consolidated, severity-ran
 
 ### 3. The planner is static and cannot chain exploits
 
-- **Files:** `src/argus/planner/planner.ts`, `src/argus/planner/replan-rules.ts`, `src/argus/planDeterministic.ts`
+- **Files:** `src/argus/planner/planner.ts`, `src/argus/planner/replan-rules.ts`, `src/argus/planner/planDeterministic.ts`
 - **Issue:** Plans are chosen from YAML workflows by target type. `replan` maps only eight finding subtypes to single capabilities. There is no attack graph traversal, conditional sequencing, or LLM-driven planning. A SQLi finding does not trigger data-exfiltration; SSRF does not trigger cloud-metadata exploitation.
 - **Why it blocks autonomy:** Autonomous red teaming requires dynamic goal generation and multi-step exploit chains.
 - **Fix:** Build a rule/LLM attack planner with prerequisite/impact edges and support `requires_findings` phase prerequisites.
@@ -103,9 +103,14 @@ Both sides contain blockers. This document provides a consolidated, severity-ran
 ### 12. Worker bridge has no true deterministic fallback when the worker dies
 
 - **Files:** `src/argus/bridge/mcp-client.ts`, `src/argus/bridge/supervisor.ts`
-- **Issue:** After three worker restarts, the bridge throws and halts. No alternative executor or degraded-mode stub exists.
-- **Why it blocks autonomy:** A persistent worker crash permanently stops the engagement.
-- **Fix:** Implement a degraded mode that returns stub results, queues work, or routes to an alternative executor.
+- **Issue as written:** after three worker restarts the bridge threw and halted, with no alternative executor.
+- **Re-verified 2026-12-05:** implemented. `bridge/supervisor.ts` caps restarts at 3 with exponential backoff, then
+  enters an explicit degraded mode (`get degraded()`, `_enterDegraded()`) and schedules a recovery attempt after
+  `ARGUS_DEGRADED_RECOVERY_COOLDOWN_MS` (default 60 s); `mcp-client.ts` adds a single-flight restart guard and a
+  circuit breaker (`resetCircuitBreaker()`). Behaviour after a persistent crash is therefore degraded-and-retry,
+  not a hard halt. What remains untested is a *full engagement* continuing to a truthful terminal state while degraded.
+- **Why it still matters:** a persistent worker crash no longer stops the process, but no run has been recorded that
+  finishes meaningfully in degraded mode.
 
 ### 13. Manual secret/key provisioning prevents zero-touch deployment
 
@@ -221,11 +226,20 @@ Both sides contain blockers. This document provides a consolidated, severity-ran
 - **Issue:** Reads fall back to root DB; writes create/migrate per-engagement DB. A crash between writes can leave split state.
 - **Fix:** Enforce a single storage path per engagement and remove runtime fallback.
 
-### 31. Evidence manifests lack chain-of-custody metadata
+### 31. Evidence manifests lacked chain-of-custody metadata (fields now written)
 
-- **Files:** `src/argus/evidence/types.ts`, `evidence/collector.ts`, `evidence/store.ts`
-- **Issue:** Manifests lack operator identity, source tool, phase, target URL, parent finding, and previous package reference.
-- **Fix:** Extend manifest schema and add signed audit log references.
+- **Files:** `src/argus/evidence/types.ts`, `evidence/custody.ts`, `evidence/collector.ts`, `evidence/store.ts`
+- **Issue:** Manifests lacked operator identity, source tool, phase, target URL, parent finding, and previous package reference.
+- **Status (2026-12-05):** `evidence/custody.ts` now writes all six fields on every package the
+  collector or store creates, and the package hash covers them, so `verifyPackage()` fails when the
+  provenance is edited. `evidence/signing.ts` supplies the HMAC key the hash path always accepted
+  (`ARGUS_EVIDENCE_HMAC_KEY`), so new packages are authenticated with HMAC-SHA256 when it is set;
+  each signed manifest records a non-secret `signing_key_id` and retired keys are accepted for
+  verification from `ARGUS_EVIDENCE_HMAC_KEYS`, so rotation no longer strands older packages.
+  Verification reports integrity and authenticity separately: an unsigned package is intact but
+  unauthenticated, not tampered. Still open: no append-only audit log exists, the key is an
+  environment variable with no keystore/HSM, and a deleted or re-linked package cannot be detected
+  (see §10 of `CURRENT-REMAINING-GAPS.md`).
 
 ### 32. `EvidenceCollector` silently discards failures
 
@@ -249,9 +263,9 @@ Both sides contain blockers. This document provides a consolidated, severity-ran
 
 ## MEDIUM / Low Blockers
 
-- **Feature flags ignore DB source** — global `FeatureFlags` is created without a DB connection (`argus-workers/feature_flags.py`).
+- **Feature flags and the DB source** — `FeatureFlags(db_connection=…)` supports a DB tier (`feature_flags.py`), but the convenience `is_enabled()` calls `get_feature_flags()` with no connection and the only non-test caller (`runtime/shadow_flipper.py:62`) does the same, so the DB tier is unreachable in practice.
 - **Config loader ignores env/CLI precedence** — `src/argus/config/loader.ts` only reads project config.
-- **No schema migration runner** — only bind-mounted init scripts.
+- **Schema migration runner** — now exists (`argus-workers/database/migrations/runner.py`, including `rollback_last_migration()`); the old "only bind-mounted init scripts" note is stale.
 - **Settings repository loses encryption key** when env var is absent.
 - **Celery global time limits** (5m soft / 10m hard) can abort long scans.
 - **Dockerfile healthcheck** only checks Celery, not dependencies.
@@ -375,10 +389,13 @@ This section captures additional blockers discovered during a second, line-by-li
 
 ### HIGH — Dependency-Check will hang or fail on NVD download
 
-- **Files:** `argus-workers/tools/definitions/dependency_check.yaml`; `argus-workers/_generated_tools.py:252-268`
+- **Files:** previously `argus-workers/tools/definitions/dependency_check.yaml`
 - **Issue:** Invoked with `--format JSON` but no `--noupdate` flag and no NVD API key. It attempts to download the NVD database on first run.
 - **Why it blocks autonomy:** First invocation can hang for many minutes or fail with NVD rate limits.
-- **Fix:** Add `--noupdate` by default, pre-seed the NVD cache in the worker image, or supply a configured NVD API key.
+- **Status (2026-12-05):** the definition no longer exists — `dependency_check` was removed from
+  `tools/definitions/` and from `_generated_tools.py`, so it cannot be dispatched. `pip-audit` and
+  `trivy` cover the SCA capability instead, and both are in
+  `AsyncToolRunner.FINDINGS_EXIT_CODES`. The NVD-hang risk is gone with the tool.
 
 ### HIGH — Cloud tools lack provider/auth parameters
 
@@ -555,10 +572,18 @@ This section captures additional blockers discovered during a second, line-by-li
 
 ### CRITICAL — Worker settings encryption key is ephemeral
 
-- **Files:** `argus-workers/database/settings_repository.py:20-30,33-44`
-- **Issue:** If `SETTINGS_ENCRYPTION_KEY` is absent, a random key is generated and stored only in `os.environ`. It is never persisted.
-- **Why it blocks autonomy:** After process restart, stored API keys/LLM credentials cannot be decrypted.
-- **Fix:** Require `SETTINGS_ENCRYPTION_KEY` at startup and source it from a sealed secret, not process env.
+- **Files:** `argus-workers/database/settings_repository.py:21-45`
+- **Issue (confirmed 2026-12-05):** `_get_cipher()` reads `SETTINGS_ENCRYPTION_KEY`; when it is absent it logs
+  `critical`, calls `Fernet.generate_key()`, stashes the result in `os.environ["SETTINGS_ENCRYPTION_KEY"]`, prints it to
+  stderr and continues — so the key is per-process and stored secrets are unreadable after a restart.
+- **What makes it worse than written:** `_encrypt()` and `_decrypt()` both `except Exception: return value`, so a
+  decryption failure returns the ciphertext as if it were plaintext instead of raising.
+- **What mitigates it:** `runtime/preflight.py::_check_settings_encryption_key()` reports the missing key as
+  `CheckSeverity.ERROR` at startup, and `cli/cmd/init.py` generates and persists the key into `.env`.
+- **Nuance found during this re-check:** a second, unrelated repository also exists at
+  `argus-workers/database/repositories/settings_repository.py` (JSONB `user_settings`, no encryption, rewritten in
+  "Phase 5.2.1"). Nothing outside the module imports the encrypted one — `get_user_api_keys()` has no callers — so the
+  defect is real but currently dormant; consolidating the two is part of the fix.
 
 ### HIGH — DB connection-pool timeout is not actually enforced
 
@@ -891,9 +916,10 @@ This section records the most severe issues uncovered during a third, line-by-li
 
 ### HIGH — `SettingsRepository` auto-generates an ephemeral encryption key
 
-- **Files:** `argus-workers/database/settings_repository.py:20-30`
-- **Issue:** If `SETTINGS_ENCRYPTION_KEY` is absent, a random key is generated and stored only in `os.environ`. The next process gets a different key; decryption failures are silently swallowed.
-- **Fix:** Require a stable key from a secret manager at startup; remove fallback key generation.
+- **Files:** `argus-workers/database/settings_repository.py:21-45`
+- **Issue (confirmed 2026-12-05):** ephemeral auto-generated key, different on every process; `_decrypt()` swallows the
+  failure and returns the ciphertext. This is the same defect as the CRITICAL entry above — recorded once in the fix
+  plan, listed twice in this review. Mitigations: the preflight reports it as an error, and `init` persists the key.
 
 ---
 
@@ -964,6 +990,13 @@ This section records the most severe issues uncovered during a third, line-by-li
 - **Files:** `Argus-Tui/packages/opencode/src/argus/evidence/hash.ts:13-28`
 - **Issue:** `computePackageHash` is a plain SHA-256 over sorted manifest + artifact hashes. An attacker with filesystem access can modify artifacts and recompute the hash.
 - **Fix:** Sign the package hash with an HMAC derived from the master key or store it in the encrypted engagement DB.
+- **Status (2026-12-05):** fixed for configured installs. `evidence/signing.ts` reads
+  `ARGUS_EVIDENCE_HMAC_KEY` (one decoder for both writers and `verifyPackage()`); `buildManifest()`
+  records `hash_algorithm: "hmac-sha256"` and `signing_key_id` and signs the digest, and
+  `verifyPackage()` refuses a signed package it cannot check. A key-id scheme and a retired-key
+  keyring (`ARGUS_EVIDENCE_HMAC_KEYS`) are in place, so rotation keeps old packages verifiable. The
+  engagement DB path was not taken; the key is still environment configuration with no keystore/HSM,
+  and deletion of whole packages remains undetectable without a ledger.
 
 ### HIGH — `StoragePaths` accepts arbitrary/relative base paths without containment check
 
