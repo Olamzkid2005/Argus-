@@ -19,4 +19,10 @@ paths = [
   '''dist''',
   '''build''',
   '''\.next''',
+  # Imported third-party skill documents. They are teaching material and
+  # contain documented *example* credentials and keys (e.g. AWS documentation's
+  # AKIAIOSFODNN7EXAMPLE). Attribution and licence text live beside them; the
+  # originals are public under permissive licences. Excluding this tree keeps
+  # scans focused on Argus-authored code instead of upstream examples.
+  '''Argus-Tui/packages/opencode/skills/library/''',
 ]
