@@ -25,10 +25,12 @@ the surviving list, newest evidence first.
 3. **Active-defense resilience untested.** No adversarial test system exists:
    `tests/test_adversarial_evaluation.py`, its fixture app and `docker-compose.adversarial.yml` are
    absent (§8).
-4. **Composite-chain correctness unasserted.** `tests/test_advanced_tools_integration.py` chains
-   three pairs and asserts only `status == SUCCESS`; no test asserts the conclusion of
-   surface-map → correlation → path → verified evidence, and `attack_surface_mapper` is in none of
-   the chains (§7).
+4. **Composite-chain correctness is asserted only over synthetic input.**
+   `tests/test_advanced_tools_integration.py` now chains surface map → correlation → attack path →
+   verification (plus three pairs) and asserts each stage's conclusion, including that the
+   verification leg refuses to confirm unproven evidence. What is still unproven is the same chain
+   over a live assessment's real findings ending in reproduced evidence: with no allowlist supplied
+   the supported verifier stops at `blocked`, and unsupported types stop at `unsupported` (§7).
 5. **Chain-of-custody is a shape, not a record.** The evidence manifest declares `operator`,
    `source_tool`, `phase`, `parent_finding_id` and `previous_package_hash`, and `hash.ts` supports
    HMAC-SHA256 — but nothing outside `types.ts` writes those fields and no caller passes a key; no
@@ -557,14 +559,25 @@ implemented, registered, and dispatchable — each has a YAML definition in
 | `workflow_intelligence_engine` | `tools/workflow_intelligence_engine.py` | 89 |
 | `engagement_analytics_engine` | `tools/engagement_analytics_engine.py` | 66 |
 
-What remains open is not existence but composed behaviour. Re-verified 2026-12-05: the engines
-are individually invocable via `python3 tools/run_agent_tool.py <tool>`, and
-`tests/test_advanced_tools_integration.py` does chain three *pairs* —
+What remains open is composed behaviour against real findings, not existence or wiring.
+Re-verified 2026-12-05: the engines are individually invocable via
+`python3 tools/run_agent_tool.py <tool>`, and
+`tests/test_advanced_tools_integration.py` chains three *pairs* —
 `test_correlation_then_attack_path`, `test_verification_then_evidence`,
-`test_knowledge_then_report` — but each assertion is only `status == SUCCESS`. No test asserts the
-conclusion of the full chain (surface map → correlation → path generation → verified evidence),
-and `attack_surface_mapper` appears in none of those chains. So the accurate statement is "chained
-success is tested; chained *correctness* is not".
+`test_knowledge_then_report` — and, since the 2026-12-05 chain rewrite, asserts each stage's
+conclusion rather than `status == SUCCESS`: the correlation summary's de-duplication counts and
+priority order, the `ATTACK_PATHS` evidence built from those ranked findings, the
+`proof_status`/`PENDING` claim carried into the evidence package, and the report's severity
+breakdown and rendered text. Two new chains put `attack_surface_mapper` in the pipeline:
+`test_surface_map_then_correlation` (a stub `ToolRunner` feeds subfinder/amass/naabu/nmap/katana
+output, and the asset graph, per-asset findings and nmap service merge are asserted before the
+graph is checked to survive correlation) and `test_full_chain_surface_to_verification`
+(surface map → correlation → path → verification, asserting the single same-host path and that the
+chain ends `PENDING`/`blocked` rather than claiming a reproduction). Strengthening the assertions
+exposed a real defect: `render_mermaid()` returned a bare `graph TD` for any single-node path, so
+the common same-host path produced no diagram; `tools/attack_paths/path_visualizer.py` now renders
+the node. Remaining open: the same chain over live-target findings that ends in *verified*
+evidence — the deterministic chains stop where the proof contract does (§1, §10).
 
 Ground-truth benchmarking is closer than §14 implies: one fixture manifest exists
 (`argus-workers/test_fixtures/simple-web-app/manifest.json`) and
