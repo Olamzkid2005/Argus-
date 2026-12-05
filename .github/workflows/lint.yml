@@ -445,6 +445,7 @@ jobs:
             tests/test_stage4_integration.py \
             tests/test_verification_persistence.py \
             tests/test_verification_persistence_p6_pg.py \
+            tests/test_finding_repository.py \
             -v --timeout=180 --tb=short --junit-xml=graph-repository-results.xml 2>&1 | tee /tmp/graph-db.txt; exit_code=${PIPESTATUS[0]}
           tail -60 /tmp/graph-db.txt
           if [ "$exit_code" -ne 0 ]; then
