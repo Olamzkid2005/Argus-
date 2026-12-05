@@ -1,0 +1,23 @@
+accans-sec-skills — dual-licensed
+
+Copyright © 2026 Accans
+
+This repository is dual-licensed:
+
+- **Catalog content** (`skills/`, `agents/`, `commands/`, `examples/`,
+  `tests/`, `assets/`, `*.md` documentation, `catalog.json`,
+  `manifest.json`) is licensed under the
+  Creative Commons Attribution-ShareAlike 4.0 International License
+  (CC BY-SA 4.0).
+  See `LICENSE-CC-BY-SA-4.0` or
+  https://creativecommons.org/licenses/by-sa/4.0/
+
+- **Code** (`bin/`, `scripts/`, `install.sh`, `web/`,
+  `.github/workflows/`, `package.json`, `.gitignore`, `.gitattributes`)
+  is licensed under the Apache License, Version 2.0.
+  See `LICENSE-Apache-2.0` or
+  http://www.apache.org/licenses/LICENSE-2.0
+
+For per-file license assignment, see `LICENSING.md`.
+
+SPDX-License-Identifier (composite): (Apache-2.0 AND CC-BY-SA-4.0)
