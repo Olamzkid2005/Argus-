@@ -3,7 +3,7 @@ import type { PlannerContext, AssessmentPlan, PhaseExecutionRequest, ChainPhaseP
 import { Capability, guessCapability } from "./capabilities"
 import { WorkflowRegistry } from "../workflows/registry"
 import { ToolRegistry } from "../workflows/tool-registry"
-import { detectTargetType, detectAuthState, determineRequiredCapabilities } from "./strategy"
+import { detectTargetType, detectAuthState, determineRequiredCapabilities, isTechnologyFindingSubtype } from "./strategy"
 import { determineNewCapabilities, capabilitiesFromHypotheses, REPLAN_INSERTABLE } from "./replan-rules"
 import { planDeterministic } from "./planDeterministic"
 import { resolvePipeline, formatPipelineGaps } from "./pipeline"
@@ -249,7 +249,7 @@ export class WorkflowPlanner {
     }
 
     const techFromFindings = plannerContext.findings
-      .filter((f) => f.subtype === "technology" || f.subtype === "framework" || f.subtype === "language")
+      .filter((f) => isTechnologyFindingSubtype(f.subtype))
       .map((f) => f.title)
     if (techFromFindings.length > 0) {
       plannerContext.techStack = [
@@ -479,6 +479,13 @@ export class WorkflowPlanner {
           pipelineSteps: pipeline?.steps,
           pipelineGaps: pipeline?.gaps,
           ...(pinnedInitial.length > 0 ? { preferredTools: pinnedInitial } : {}),
+          // Eligibility at plan time used `plannerContext.techStack`; the
+          // executor re-derives its gate context and would otherwise lose
+          // technology known before any finding recorded it, silently
+          // excluding a tool the planner had just deemed eligible.
+          ...(plannerContext.techStack && plannerContext.techStack.length > 0
+            ? { techStack: [...plannerContext.techStack] }
+            : {}),
         },
         previousPhaseResults: [],
         approvalGateName: def.approval_gate,
@@ -830,6 +837,11 @@ export class WorkflowPlanner {
                     : `Model suggested ${cap} after ${context.findings.length} accumulated finding(s)`,
             },
           ...(exploitPinned.length > 0 ? { preferredTools: exploitPinned } : {}),
+          // Same reason as the initial plan: the replan computed eligibility
+          // from `context.techStack`, so execution must see it too.
+          ...(context.techStack && context.techStack.length > 0
+            ? { techStack: [...context.techStack] }
+            : {}),
         },
         previousPhaseResults: [],
         toolExecution: "sequential" as const,

@@ -21,6 +21,7 @@ import { InProcessExecutor } from "../../../../src/argus/planner/executor"
 import { Capability } from "../../../../src/argus/planner/capabilities"
 import { ConfidenceEngine } from "../../../../src/argus/engagement/confidence"
 import type { PhaseExecutionRequest, PhaseExecutionResult } from "../../../../src/argus/planner/types"
+import type { WorkflowDefinition } from "../../../../src/argus/workflows/types"
 import { ToolRegistry } from "../../../../src/argus/workflows/tool-registry"
 import { Confidence, Severity } from "../../../../src/argus/shared/types"
 import type { NormalizedFinding } from "../../../../src/argus/shared/types"
@@ -190,6 +191,95 @@ describe("phase gate context", () => {
         makePhase([reconResult([finding({ title: "GraphQL API", subtype: "technology" })])]),
       )
       expect(selection()).toContain("graphql-tool")
+    } finally {
+      cleanup()
+    }
+  })
+})
+
+// The planner computes eligibility with its own tech context. If that context
+// stops at the plan, execution re-derives it from findings alone and drops a
+// tool the planner had just approved — so this test goes through `plan()` and
+// then hands the real phase object to the executor.
+describe("planner → executor technology context", () => {
+  const unavailableLLM = {
+    suggestPhases: async () => ({ targetAnalysis: "", suggestedPhases: [] }),
+    suggestReplan: async () => null,
+    getModelId: () => "unavailable",
+  }
+
+  function workflow(): WorkflowDefinition {
+    return {
+      name: "tech-workflow",
+      label: "Tech Workflow",
+      version: 1,
+      phases: [
+        {
+          name: "recon",
+          required_capabilities: [Capability.WEB_RECON],
+          execution: "llm_driven",
+          error_recovery: "retry_once_then_skip",
+        },
+      ],
+    } as WorkflowDefinition
+  }
+
+  test("technology known only at plan time still makes its tool eligible at execution", async () => {
+    const { WorkflowPlanner } = await import("../../../../src/argus/planner/planner")
+    const { registry, cleanup } = loadRegistry()
+    try {
+      const workflowRegistry = {
+        findByCapabilities: () => workflow(),
+        loadAll: () => [workflow()],
+      }
+      const planner = new WorkflowPlanner(workflowRegistry as any, registry, { llm: unavailableLLM as any })
+      const plan = await planner.plan("https://example.com", { techStack: ["Python 3.11"] })
+
+      const recon = plan.phases.find((phase) => phase.name === "recon")
+      expect(recon).toBeDefined()
+      // The gap this covers: the phase must carry the planner's tech context.
+      expect((recon!.config as { techStack?: string[] }).techStack).toEqual(["Python 3.11"])
+
+      const { executor, selection } = makeExecutor(registry)
+      await executor.execute(recon!)
+      expect(selection()).toContain("python-tool")
+    } finally {
+      cleanup()
+    }
+  })
+
+  test("a replanned phase keeps the replan context's technology", async () => {
+    const { WorkflowPlanner } = await import("../../../../src/argus/planner/planner")
+    const { registry, cleanup } = loadRegistry()
+    try {
+      const workflowRegistry = {
+        findByCapabilities: () => workflow(),
+        loadAll: () => [workflow()],
+      }
+      const planner = new WorkflowPlanner(workflowRegistry as any, registry, { llm: unavailableLLM as any })
+      const phases = await planner.replan({
+        target: "https://example.com",
+        targetType: "web_app",
+        authState: "none",
+        findings: [
+          {
+            ...finding({}),
+            id: "f-sqli",
+            title: "SQL injection in search",
+            subtype: "sqli_reflective",
+          },
+        ],
+        executedCapabilities: new Set(),
+        insertedPhases: new Set(),
+        replanCount: 0,
+        techStack: ["Python 3.11"],
+      } as any)
+
+      const replanned = phases ?? []
+      expect(replanned.length).toBeGreaterThan(0)
+      for (const phase of replanned) {
+        expect((phase.config as { techStack?: string[] }).techStack).toEqual(["Python 3.11"])
+      }
     } finally {
       cleanup()
     }

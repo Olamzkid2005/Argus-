@@ -1,6 +1,28 @@
 import type { TargetType, AuthState } from "./types"
 import { Capability } from "./capabilities"
 
+/**
+ * Finding subtypes that identify a technology the target runs.
+ *
+ * One list for the whole planner/executor boundary: planning extracts
+ * technology fingerprints with it, and execution builds the activation-gate
+ * `techStack` from it. Two different lists let a tool be eligible at plan time
+ * and ineligible at dispatch (or the reverse) for the same finding.
+ */
+export const TECHNOLOGY_FINDING_SUBTYPES: ReadonlySet<string> = new Set([
+  "technology",
+  "framework",
+  "language",
+  "cms",
+  "server",
+  "library",
+])
+
+/** Whether a finding's subtype describes a technology rather than a weakness. */
+export function isTechnologyFindingSubtype(subtype: unknown): boolean {
+  return typeof subtype === "string" && TECHNOLOGY_FINDING_SUBTYPES.has(subtype.trim().toLowerCase())
+}
+
 export function detectTargetType(url: string, techStack?: string[]): TargetType {
   const lowerUrl = url.toLowerCase()
   const tech = techStack?.map((t) => t.toLowerCase()) ?? []

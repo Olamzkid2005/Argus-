@@ -8,7 +8,7 @@ import type { ProgressEvent, ErrorHintData } from "../shared/progress"
 import type { ToolDef, GateContext } from "../workflows/tool-registry"
 import crypto from "crypto"
 import { Capability } from "../shared/capabilities"
-import { detectTargetType } from "./strategy"
+import { detectTargetType, isTechnologyFindingSubtype } from "./strategy"
 import { resolveWorkerLlmConfig, type WorkerLlmConfig } from "./model-registry"
 import { provenanceForAction } from "./action-provenance"
 import { SkillRegistry } from "../skills/registry"
@@ -85,9 +85,6 @@ function scopePatternMatches(target: string, pattern: string): boolean {
   return scopeGlobMatches(extractScopeHostname(target), pattern)
 }
 
-/** Finding subtypes that actually identify a technology the target runs. */
-const TECHNOLOGY_SUBTYPES = new Set(["technology", "framework", "language", "cms", "server", "library"])
-
 /**
  * Recon signals + tech observed for this phase.
  *
@@ -99,6 +96,9 @@ const TECHNOLOGY_SUBTYPES = new Set(["technology", "framework", "language", "cms
  * never claims the target runs a technology by that name. Signals keep both
  * the finding subtypes and the tech fingerprints, matching what
  * `planner.gateContextFor()` publishes so plan time and execution agree.
+ *
+ * `TECHNOLOGY_FINDING_SUBTYPES` is shared with the planner so the two cannot
+ * disagree about what a technology finding is.
  */
 function gateContextForPhase(phase: PhaseExecutionRequest): GateContext {
   const signals = new Set<string>()
@@ -107,10 +107,9 @@ function gateContextForPhase(phase: PhaseExecutionRequest): GateContext {
     for (const finding of result.findings ?? []) {
       const subtype = (finding as { subtype?: unknown }).subtype
       if (typeof subtype !== "string" || subtype.trim() === "") continue
-      const normalised = subtype.trim().toLowerCase()
-      signals.add(normalised)
+      signals.add(subtype.trim().toLowerCase())
       const title = typeof finding.title === "string" ? finding.title.trim() : ""
-      if (title !== "" && TECHNOLOGY_SUBTYPES.has(normalised)) tech.add(title)
+      if (title !== "" && isTechnologyFindingSubtype(subtype)) tech.add(title)
     }
   }
   // Phase config may carry planner-known tech (e.g. initial techStack passthrough).
