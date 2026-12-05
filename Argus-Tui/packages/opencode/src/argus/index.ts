@@ -28,6 +28,7 @@ import {
   ArgusConfigCommand,
   ArgusEncryptionCommand,
   ArgusToolsCommand,
+  ArgusSkillCommand,
   ArgusFindingsCommand,
   ArgusEngagementsCommand,
   ArgusWorkflowsCommand,
@@ -95,6 +96,7 @@ async function main(): Promise<boolean> {
       .command(ArgusConfigCommand)
       .command(ArgusEncryptionCommand)
       .command(ArgusToolsCommand)
+      .command(ArgusSkillCommand)
       .command(ArgusEngagementsCommand)
       .command(ArgusWorkflowsCommand)
       .fail((msg, err) => {

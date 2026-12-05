@@ -11,9 +11,38 @@ import { Capability } from "../shared/capabilities"
 import { detectTargetType } from "./strategy"
 import { resolveWorkerLlmConfig, type WorkerLlmConfig } from "./model-registry"
 import { provenanceForAction } from "./action-provenance"
+import { SkillRegistry } from "../skills/registry"
+import { SkillLoader } from "../skills/loader"
+import type { LoadedSkill, SkillReference } from "../skills/types"
 
 /** Shape of the LLM block sent to the worker in `agent_init`. */
 type AgentInitLlm = WorkerLlmConfig
+
+/**
+ * Skill guidance as delivered to the Python worker.
+ *
+ * `body` is third-party reference material. It travels as data in
+ * `agent_init.context`, never as a tool argument, and the worker is required to
+ * treat it as untrusted guidance rather than instructions.
+ */
+function toWorkerSkill(skill: LoadedSkill) {
+  return {
+    id: skill.ref.id,
+    libraryVersion: skill.ref.libraryVersion,
+    contentHash: skill.ref.contentHash,
+    name: skill.name,
+    category: skill.category,
+    reason: skill.ref.reason,
+    truncated: skill.truncated,
+    source: {
+      repository: skill.source.repository,
+      licence: skill.source.licence,
+      pinnedCommit: skill.source.pinnedCommit,
+      link: skill.source.link,
+    },
+    body: skill.body,
+  }
+}
 
 /** Actual URL scheme of a target (http/https/ftp...), lowercased. */
 function targetSchemeOf(target: string): string {
@@ -1121,6 +1150,48 @@ export class InProcessExecutor implements PhaseExecutor {
     return this._workerLlm ?? undefined
   }
 
+  /**
+   * Resolve the skill references the planner attached to this phase.
+   *
+   * Content is loaded here, hash-verified against the reference, and bounded by
+   * `SkillLoader`'s byte budget. A reference that cannot be resolved is reported
+   * as a problem and the phase continues without skill guidance — never with a
+   * substituted document.
+   */
+  private resolvePhaseSkills(phase: PhaseExecutionRequest): { skills: LoadedSkill[]; problems: string[] } {
+    const raw = (phase.config as { skills?: unknown } | undefined)?.skills
+    if (!Array.isArray(raw) || raw.length === 0) return { skills: [], problems: [] }
+
+    const refs: SkillReference[] = []
+    const problems: string[] = []
+    for (const entry of raw) {
+      const ref = entry as Partial<SkillReference> | null
+      if (
+        !ref ||
+        typeof ref.id !== "string" ||
+        typeof ref.libraryVersion !== "string" ||
+        typeof ref.contentHash !== "string" ||
+        typeof ref.reason !== "string"
+      ) {
+        problems.push(`phase ${phase.phaseId}: malformed skill reference rejected`)
+        continue
+      }
+      refs.push({ id: ref.id, libraryVersion: ref.libraryVersion, contentHash: ref.contentHash, reason: ref.reason })
+    }
+    if (refs.length === 0) return { skills: [], problems }
+
+    const registry = SkillRegistry.tryLoad()
+    if (!registry) {
+      problems.push(
+        `phase ${phase.phaseId}: ${refs.length} skill reference(s) recorded but no skill library is installed — continuing without skill guidance`,
+      )
+      return { skills: [], problems }
+    }
+    const bundle = new SkillLoader(registry).loadAll(refs)
+    for (const problem of bundle.problems) problems.push(`phase ${phase.phaseId}: skill unavailable — ${problem}`)
+    return { skills: bundle.skills, problems }
+  }
+
   async executeHybrid(phase: PhaseExecutionRequest, options?: ExecutionOptions): Promise<PhaseExecutionResult> {
     const execOptions = { ...this.executionOptions, ...options }
     const startTime = Date.now()
@@ -1172,12 +1243,17 @@ export class InProcessExecutor implements PhaseExecutor {
     }
 
     // 2. LLM creates plan (or deterministic default for now)
+    const skillContext = this.resolvePhaseSkills(phase)
+    for (const problem of skillContext.problems) errors.push(problem)
     const session = await this.bridge.agentInit({
       target: phase.target,
       phase: phase.phaseId,
       techStack: phase.config?.techStack as string[] | undefined,
       pipeline,
-      context: { previousFindings: phase.previousPhaseResults },
+      context: {
+        previousFindings: phase.previousPhaseResults,
+        ...(skillContext.skills.length > 0 ? { skills: skillContext.skills.map(toWorkerSkill) } : {}),
+      },
       engagementId: phase.config?.engagementId as string | undefined,
       continuityId: phase.config?.continuityId as string | undefined,
       ...(await this.workerLlm()),

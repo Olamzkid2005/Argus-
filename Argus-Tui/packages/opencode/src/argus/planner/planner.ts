@@ -11,6 +11,28 @@ import { LLMPlannerService } from "./llm-service"
 import type { LLMPhaseSuggestionResult, LLMReplanSuggestion } from "./llm-service"
 import type { ProgressEvent } from "../shared/progress"
 import type { GateContext } from "../workflows/tool-registry"
+import { phaseForCapabilities, selectSkillsForPhase } from "../skills/planner-bridge"
+
+/**
+ * Workflow phase names that map directly onto the library's phase vocabulary.
+ * Anything else (`replan-<cap>`, `exploit-<chain>`) is translated through the
+ * capabilities it exercises.
+ */
+const NAMED_PHASES = new Set([
+  "recon",
+  "auth_detection",
+  "api_discovery",
+  "vuln_scan",
+  "ai_testing",
+  "verification",
+  "reporting",
+])
+
+function skillPhaseName(phase: PhaseExecutionRequest): string {
+  return NAMED_PHASES.has(phase.name)
+    ? phase.name
+    : phaseForCapabilities(phase.requiredCapabilities.map((cap) => String(cap)))
+}
 
 /** Actual URL scheme of a target (http/https/ftp...), lowercased. */
 function targetSchemeOf(target: string): string {
@@ -175,6 +197,37 @@ export class WorkflowPlanner {
     return this.deps?.llm ?? LLMPlannerService.lazy()
   }
 
+  /**
+   * Attach skill references to phases that do not have any yet.
+   *
+   * This runs after the phase list is final. It reads the same context the
+   * planner already used and writes only `phase.config.skills` — persistable
+   * references, not document bodies. It never alters capabilities, tools,
+   * gates, scope or approval metadata, and a failure leaves the plan unchanged.
+   */
+  private attachSkills(
+    phases: PhaseExecutionRequest[],
+    context: Pick<PlannerContext, "target" | "targetType" | "findings" | "hypotheses" | "techStack">,
+    used: Set<string>,
+  ): void {
+    for (const phase of phases) {
+      if (phase.config && Array.isArray(phase.config.skills) && phase.config.skills.length > 0) continue
+      const refs = selectSkillsForPhase({
+        target: context.target,
+        targetType: context.targetType,
+        phase: skillPhaseName(phase),
+        capabilities: phase.requiredCapabilities.map((cap) => String(cap)),
+        techStack: context.techStack,
+        findings: context.findings,
+        hypotheses: context.hypotheses,
+        usedSkillIds: [...used],
+      })
+      if (refs.length === 0) continue
+      phase.config = { ...phase.config, skills: refs }
+      for (const ref of refs) used.add(ref.id)
+    }
+  }
+
   async plan(target: string, context?: Partial<PlannerContext>, options?: PlanOptions): Promise<AssessmentPlan> {
     const emitProgress = options?.onProgress
     const targetType = detectTargetType(target)
@@ -190,6 +243,7 @@ export class WorkflowPlanner {
       replanCount: context?.replanCount ?? 0,
       techStack: context?.techStack,
       hypotheses: context?.hypotheses,
+      usedSkillIds: context?.usedSkillIds,
     }
 
     const techFromFindings = plannerContext.findings
@@ -233,6 +287,7 @@ export class WorkflowPlanner {
         process.stderr.write(`Warning: Adding fail_fast phase "${p.name}" with zero available tools\n`)
         return true
       })
+      this.attachSkills(plan.phases, plannerContext, new Set(plannerContext.usedSkillIds ?? []))
       return plan
     }
 
@@ -412,6 +467,11 @@ export class WorkflowPlanner {
         errorRecovery: def.error_recovery,
       })
     }
+
+    // Skills are guidance for the work already chosen. Attaching them here —
+    // after capabilities, tools and degradations are final — keeps discovery
+    // strictly downstream of every planning and eligibility decision.
+    this.attachSkills(phases, plannerContext, new Set(plannerContext.usedSkillIds ?? []))
 
     return {
       workflow: workflow.name,
@@ -747,6 +807,22 @@ export class WorkflowPlanner {
 
     const allPhases = [...chainPhases, ...regularPhases]
     if (allPhases.length === 0) return null
+
+    // Replanning is where newly observed technology, a new finding or a new
+    // hypothesis can make a different skill relevant. Discovery runs over the
+    // context that caused this cycle; it does not add, remove or reorder
+    // phases, and it cannot make an ineligible tool eligible.
+    this.attachSkills(
+      allPhases,
+      {
+        target: context.target,
+        targetType: context.targetType,
+        findings: context.findings,
+        hypotheses: context.hypotheses,
+        techStack: context.techStack,
+      },
+      new Set(context.usedSkillIds ?? []),
+    )
 
     // ── Increment budgets independently ──
     // Each source that produced phases consumes one cycle of its own budget.

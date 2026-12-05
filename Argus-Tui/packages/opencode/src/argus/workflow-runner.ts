@@ -23,6 +23,7 @@ import { mergeFinding } from "./engagement/finding-identity"
 import { FeatureFlags, Feature } from "./config/feature-flags"
 import { detectTargetType, detectAuthState } from "./planner/strategy"
 import { synthesizeHypotheses } from "./planner/replan-rules"
+import { collectSkillIds } from "./skills/planner-bridge"
 /**
  * One cheap HEAD/GET to prove the target answers before a probe-heavy phase.
  * Any response (even 4xx/5xx) counts as alive — only transport failure fails.
@@ -2095,6 +2096,9 @@ export class WorkflowRunner {
             chainPlans,
             llmSuggestedCapabilities,
             llmReasoning: llmReasoningText,
+            // Skills already attached to earlier phases stay on the checkpoint;
+            // replanning must not re-select the same document for later work.
+            usedSkillIds: collectSkillIds(plan.phases),
             executionDiagnostics: {
               skippedReasons: [...diagSkipped].slice(-10),
               toolErrors: [...diagErrors].slice(-10),
