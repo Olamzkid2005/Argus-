@@ -104,6 +104,30 @@ class TestSkillGuidancePrompt:
         assert "REDACTED_INJECTION" in guidance
         assert "sk-live-secret-token" not in guidance
 
+    def test_long_document_keeps_relevant_late_section_not_just_the_head(self):
+        filler = "\n".join(f"## Filler section {i}\n" + ("f" * 400) for i in range(30))
+        body = (
+            "# Big Skill\n\nIntro preamble.\n\n"
+            "## When to Use\n" + ("u" * 300) + "\n\n"
+            + filler
+            + "\n## UNION BASED injection\nunionbasedflag detection payloads\n"
+        )
+        assert len(body) > 8000
+        guidance = build_skill_guidance(
+            _normalise_skill_context([make_skill(body=body, reason="union based payload")])
+        )
+        assert "unionbasedflag" in guidance
+        assert "SECTION-SELECTED" in guidance
+        assert len(guidance) < 9000
+
+    def test_long_document_without_headings_falls_back_to_head(self):
+        body = "HEADSTART " + ("z" * 9000)
+        guidance = build_skill_guidance(
+            _normalise_skill_context([make_skill(body=body, reason="anything")])
+        )
+        assert "HEADSTART" in guidance
+        assert len(guidance) < 9000
+
     def test_selection_reason_reaches_the_prompt(self):
         guidance = build_skill_guidance(_normalise_skill_context([make_skill(reason="technology: graphql")]))
         assert "why selected: technology: graphql" in guidance

@@ -320,6 +320,7 @@ tools:
     signal_quality: PROBABLE
     priority: 75
     cost: medium
+    reasoning: true
 
   - name: sqli_polyglot
     label: LLM SQLi Polyglot Probe
@@ -337,6 +338,7 @@ tools:
     signal_quality: PROBABLE
     priority: 75
     cost: medium
+    reasoning: true
 
   - name: llm_exploit_sample
     label: LLM Exploit Confirmation Sampler

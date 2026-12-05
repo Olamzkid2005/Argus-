@@ -107,6 +107,11 @@ def _llm_vector_payloads(vector: str, stack_hint: str, count: int = 8) -> list[t
         f"Return exactly {count} lines, each 'technique | payload'. "
         "Use {V} for the original value and {TOKEN} for a unique marker."
     )
+    # Planner-selected methodology, if any. Already bounded and untrusted-framed
+    # upstream; it only informs payload craft, never adds capabilities or tools.
+    _guidance = os.environ.get("ARGUS_SKILL_GUIDANCE", "").strip()
+    if _guidance:
+        prompt = f"{_guidance}\n\n{prompt}"
     body = json.dumps({
         "model": _OLLAMA_MODEL, "prompt": prompt, "stream": False,
         "options": {"num_predict": 350, "temperature": 0.7}, "keep_alive": "10m",

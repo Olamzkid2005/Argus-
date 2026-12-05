@@ -62,6 +62,13 @@ export interface ToolDef {
   consumes?: string[]
   /** Data signals this tool produces (makes available to downstream tools) */
   provides?: string[]
+  /**
+   * The tool performs its own LLM reasoning (e.g. invents payloads with a
+   * model). Deterministic phases deliver selected skill guidance to these tools
+   * via `ARGUS_SKILL_GUIDANCE`; scalar tools that only run and report are left
+   * untouched.
+   */
+  reasoning?: boolean
 }
 
 interface ToolDefsFile {

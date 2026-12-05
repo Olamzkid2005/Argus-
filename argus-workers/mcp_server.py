@@ -1742,6 +1742,16 @@ class MCPServer:
             _env.update(_tool_environment_overrides())
             _env["PYTHONDONTWRITEBYTECODE"] = "1"
 
+            # Planner-selected skill guidance for tools that reason on their own
+            # (llm_polyglot, sqli_polyglot). The planner only sets this for tools
+            # flagged `reasoning`, so scalar tools are unaffected; the payload is
+            # already hash-verified and framed as untrusted reference material on
+            # the TS side. Bounded again here so a large bundle cannot bloat the
+            # tool's LLM prompt.
+            _skill_guidance_arg = (arguments or {}).get("skill_guidance")
+            if isinstance(_skill_guidance_arg, str) and _skill_guidance_arg.strip():
+                _env["ARGUS_SKILL_GUIDANCE"] = _skill_guidance_arg[:6000]
+
             # Credentials are per-identity and per-tool: only a tool whose
             # implementation reads them receives them, and only for the
             # identity this call names (or the sole registered identity).

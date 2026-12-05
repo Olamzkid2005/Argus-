@@ -115,6 +115,9 @@ def _llm_payloads(stack_hint: str, count: int = 12) -> list[tuple[str, str]]:
         "error-based, boolean-blind, time-blind (max SLEEP(2)), union-null, comment-bypass. "
         "Example: boolean-blind | {V}' AND '1'='1"
     )
+    _guidance = os.environ.get("ARGUS_SKILL_GUIDANCE", "").strip()
+    if _guidance:
+        prompt = f"{_guidance}\n\n{prompt}"
     body = json.dumps(
         {
             "model": _OLLAMA_MODEL,

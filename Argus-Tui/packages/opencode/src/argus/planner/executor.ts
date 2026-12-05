@@ -14,6 +14,7 @@ import { provenanceForAction } from "./action-provenance"
 import { SkillRegistry } from "../skills/registry"
 import { SkillLoader } from "../skills/loader"
 import { selectSkillsForPhase } from "../skills/planner-bridge"
+import { renderPlanningSkillGuidance } from "../skills/sanitize"
 import type { LoadedSkill, SkillReference } from "../skills/types"
 
 /** Shape of the LLM block sent to the worker in `agent_init`. */
@@ -1212,6 +1213,32 @@ export class InProcessExecutor implements PhaseExecutor {
   }
 
   /**
+   * Bounded, sanitised skill guidance for a tool that reasons on its own.
+   *
+   * Deterministic scalar tools run a fixed argument set and report: there is no
+   * reader for body text there. A tool that calls an LLM internally (e.g.
+   * llm_polyglot inventing payloads) does reason, so it gets the phase's
+   * already-selected, hash-verified guidance through the subprocess environment
+   * (`ARGUS_SKILL_GUIDANCE`). The same untrusted-reference framing and
+   * verification as the ReAct path apply — this only adds a delivery point.
+   */
+  private reasoningSkillGuidance(phase: PhaseExecutionRequest): string {
+    const { skills } = this.resolvePhaseSkills(phase)
+    if (skills.length === 0) return ""
+    return renderPlanningSkillGuidance(
+      skills.map((skill) => ({
+        id: skill.ref.id,
+        name: skill.name,
+        reason: skill.ref.reason,
+        body: skill.body,
+        truncated: skill.truncated,
+        source: { repository: skill.source.repository, licence: skill.source.licence },
+      })),
+      6000,
+    )
+  }
+
+  /**
    * Every tool the registry considers eligible for this phase right now.
    *
    * This is the worker's selection space: it is wider than the pre-resolved
@@ -2104,6 +2131,12 @@ export class InProcessExecutor implements PhaseExecutor {
         };
         const extra = this.buildExtraFromCredentials(phase.config);
         if (extra) toolArgs.extra = extra;
+        // Only tools that reason on their own receive body text; scalar tools
+        // keep the exact argument set they had before.
+        if (tool.reasoning) {
+          const guidance = this.reasoningSkillGuidance(phase)
+          if (guidance) toolArgs.skill_guidance = guidance
+        }
         const credsFile = await this.buildCredsFile(tool.name, phase.config)
         if (credsFile) toolArgs.creds_file = credsFile;
         else {
