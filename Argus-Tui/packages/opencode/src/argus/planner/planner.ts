@@ -756,6 +756,12 @@ export class WorkflowPlanner {
               reason: plan.description || `Attack graph correlated ${unclaimedCaps.join(", ")} into an exploitation phase`,
               by: "worker-attack-graph",
             },
+            // Chain phases start with no previous results, so without this the
+            // executor's gate context has no technology at all and a
+            // technology-gated provider of the chain's capability is excluded.
+            ...(context.techStack && context.techStack.length > 0
+              ? { techStack: [...context.techStack] }
+              : {}),
           },
           previousPhaseResults: [],
           toolExecution: "sequential",

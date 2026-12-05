@@ -284,4 +284,53 @@ describe("planner → executor technology context", () => {
       cleanup()
     }
   })
+
+  // Chain-generated exploitation phases are built by a separate path in
+  // `replan()` and start with `previousPhaseResults: []`, so the config copy is
+  // the only technology the executor's gate context can see.
+  test("a chain-generated replan phase keeps the technology too", async () => {
+    const { WorkflowPlanner } = await import("../../../../src/argus/planner/planner")
+    const { registry, cleanup } = loadRegistry()
+    try {
+      const workflowRegistry = {
+        findByCapabilities: () => workflow(),
+        loadAll: () => [workflow()],
+      }
+      const planner = new WorkflowPlanner(workflowRegistry as any, registry, { llm: unavailableLLM as any })
+      const phases = await planner.replan({
+        target: "https://example.com",
+        targetType: "web_app",
+        authState: "none",
+        findings: [],
+        executedCapabilities: new Set(),
+        insertedPhases: new Set(),
+        replanCount: 0,
+        techStack: ["Python 3.11"],
+        chainPlans: [
+          {
+            chain_id: "chain-1",
+            name: "Exposed admin surface",
+            severity: "HIGH",
+            risk_score: 8,
+            prerequisite_finding_types: [],
+            suggested_capabilities: ["web_recon"],
+            description: "Attack graph correlated recon into an exploitation phase",
+          },
+        ],
+      } as any)
+
+      const chainPhase = (phases ?? []).find((phase) => phase.workflowName === "chain_exploitation")
+      expect(chainPhase).toBeDefined()
+      expect(chainPhase!.previousPhaseResults).toEqual([])
+      expect((chainPhase!.config as { techStack?: string[] }).techStack).toEqual(["Python 3.11"])
+
+      // Execute the planner's own phase (hybrid path so the eligibility set is
+      // observable); the config under test is unchanged.
+      const { executor, selection } = makeExecutor(registry)
+      await executor.execute({ ...chainPhase!, toolExecution: "llm_driven" })
+      expect(selection()).toContain("python-tool")
+    } finally {
+      cleanup()
+    }
+  })
 })
