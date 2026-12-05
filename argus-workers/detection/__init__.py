@@ -20,12 +20,15 @@ technique id; it must not create a competing taxonomy.
 from __future__ import annotations
 
 from .cve import (
+    CVE_EVIDENCE_KEY,
     ENRICHMENT_ENV,
     EXTERNAL_DATA_NOTE,
     EnrichmentOutcome,
+    cve_evidence_for,
     cve_verification_allowed,
     enrich_findings,
     is_enrichment_enabled,
+    merge_blocks,
     merge_intel,
 )
 from .footprint import build_footprint, render_markdown
@@ -46,6 +49,7 @@ from .vocabulary import (
 
 __all__ = [
     "CATALOG_PATH",
+    "CVE_EVIDENCE_KEY",
     "ENRICHMENT_ENV",
     "EXTERNAL_DATA_NOTE",
     "MAPPING_KINDS",
@@ -58,6 +62,7 @@ __all__ = [
     "ThreatVocabularyError",
     "build_footprint",
     "collect_products",
+    "cve_evidence_for",
     "cve_verification_allowed",
     "enrich_findings",
     "get_vocabulary",
@@ -65,6 +70,7 @@ __all__ = [
     "load_vocabulary",
     "map_finding",
     "map_findings",
+    "merge_blocks",
     "merge_intel",
     "normalize_finding_type",
     "parse_technology",

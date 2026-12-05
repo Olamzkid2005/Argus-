@@ -898,6 +898,7 @@ class CveFinder:
 
         # Applicability per product × CVE (version matching is critical).
         vulnerabilities: list[dict[str, Any]] = []
+        product_cves: dict[int, set[str]] = {}
         for cve_id, record in records.items():
             best = ("unknown", [])
             best_product: dict[str, Any] | None = None
@@ -918,6 +919,8 @@ class CveFinder:
                     cpe_ambiguous=bool(_ident.get("ambiguous", False)),
                 )
                 rank = {"confirmed_version_match": 0, "likely_applicable": 1, "potential": 2, "unknown": 3, "not_applicable": 4}
+                if applicability != "unknown":
+                    product_cves.setdefault(idx, set()).add(cve_id)
                 if best_product is None or rank[applicability] < rank[best[0]]:
                     best = (applicability, ranges)
                     best_product = product
@@ -948,19 +951,19 @@ class CveFinder:
                 }
             )
 
-        # Mark per-product best applicability for the summary.
-        for entry, product in zip(discovered, products, strict=False):
-            idx_products = [i for i, p in enumerate(products) if p is product]
-            if not idx_products:
-                continue
-            related = [
-                v
-                for v in vulnerabilities
-                if v["asset"] == str(product.get("product") or product.get("component") or "unknown")
-            ]
-            order = {"confirmed_version_match": 0, "likely_applicable": 1, "potential": 2, "unknown": 3, "not_applicable": 4}
+        # Publish each product's own CVE matches and best applicability. A
+        # caller associates a CVE with the finding that produced that product,
+        # so a returned CVE is not lost when it has no explicit CVE finding.
+        order = {"confirmed_version_match": 0, "likely_applicable": 1, "potential": 2, "unknown": 3, "not_applicable": 4}
+        for idx, entry in enumerate(discovered):
+            cves = sorted(product_cves.get(idx, set()))
+            entry["cve_ids"] = cves
+            related = [v for v in vulnerabilities if v["cve_id"] in cves]
             if related:
-                entry["applicability"] = sorted(related, key=lambda v: order[v["applicability"]])[0]["applicability"]
+                entry["applicability"] = min(
+                    (v["applicability"] for v in related),
+                    key=lambda value: order.get(value, 4),
+                )
 
         # Step D — enrichment (EPSS + KEV). Failures degrade, never abort.
         try:

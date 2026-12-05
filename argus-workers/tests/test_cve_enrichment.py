@@ -14,9 +14,11 @@ import pytest
 from detection.cve import (
     ENRICHMENT_ENV,
     EnrichmentOutcome,
+    cve_evidence_for,
     cve_verification_allowed,
     enrich_findings,
     is_enrichment_enabled,
+    merge_blocks,
     merge_intel,
 )
 from detection.products import collect_products
@@ -35,11 +37,18 @@ def _vuln(**overrides) -> dict:
     return vuln
 
 
-def _report(*vulns: dict, status: str = "success") -> dict:
-    return {
+def _report(
+    *vulns: dict,
+    status: str = "success",
+    discovered: list[dict] | None = None,
+) -> dict:
+    report = {
         "lookup_status": {"nvd": status, "epss": status, "cisa_kev": status},
         "vulnerabilities": list(vulns),
     }
+    if discovered is not None:
+        report["discovered_products"] = discovered
+    return report
 
 
 class StubFinder:
@@ -288,7 +297,7 @@ class TestEvidenceMerge:
         assert "No technology version or CVE identifier" in outcome.note
 
 
-def _verified(**overrides) -> dict:
+def _verified(*, with_association: bool = True, **overrides) -> dict:
     evidence = {
         "proof_status": "reproduced",
         "contract_id": "sql-injection-differential-response",
@@ -296,6 +305,17 @@ def _verified(**overrides) -> dict:
         "request": {"url": "https://example.test/search?q=%27"},
         "response": {"status": 200},
     }
+    if with_association:
+        # A generic reproduction plus a scanner-supplied CVE identifier is the
+        # thing the gate must reject; only this verifier-written association
+        # ties the captured artifacts to that CVE.
+        evidence["cve_evidence"] = [
+            {
+                "cve_id": "CVE-2021-44228",
+                "contract_id": "sql-injection-differential-response",
+                "evidence_refs": ["request", "response"],
+            }
+        ]
     evidence.update(overrides)
     return {
         "type": "SQL_INJECTION",
@@ -349,15 +369,89 @@ class TestCveVerificationGate:
         assert "not a CVE identifier" in reason
 
 
+class TestCveEvidenceAssociation:
+    """Evidence may verify only the CVE it is explicitly associated with."""
+
+    def test_generic_reproduction_plus_scanner_cve_does_not_verify(self):
+        allowed, reason = cve_verification_allowed(
+            _verified(with_association=False), "CVE-2021-44228"
+        )
+        assert allowed is False
+        assert "no explicit evidence-to-CVE association" in reason
+
+    def test_association_naming_another_contract_does_not_verify(self):
+        allowed, reason = cve_verification_allowed(
+            _verified(
+                cve_evidence=[
+                    {
+                        "cve_id": "CVE-2021-44228",
+                        "contract_id": "lfi-path-traversal-file-inclusion",
+                        "evidence_refs": ["request"],
+                    }
+                ]
+            ),
+            "CVE-2021-44228",
+        )
+        assert allowed is False
+        assert "names contract" in reason
+
+    def test_association_naming_uncaptured_evidence_does_not_verify(self):
+        allowed, reason = cve_verification_allowed(
+            _verified(
+                cve_evidence=[
+                    {
+                        "cve_id": "CVE-2021-44228",
+                        "contract_id": "sql-injection-differential-response",
+                        "evidence_refs": ["request", "raw_response"],
+                    }
+                ]
+            ),
+            "CVE-2021-44228",
+        )
+        assert allowed is False
+        assert "was not captured: raw_response" in reason
+
+    def test_association_can_be_keyed_by_cve(self):
+        allowed, reason = cve_verification_allowed(
+            _verified(
+                cve_evidence={
+                    "CVE-2021-44228": {
+                        "contract_id": "sql-injection-differential-response",
+                        "evidence_refs": ["request"],
+                    }
+                }
+            ),
+            "CVE-2021-44228",
+        )
+        assert allowed is True
+        assert "explicitly associated" in reason
+
+    def test_no_association_is_reported_as_absent(self):
+        finding = _verified(with_association=False)
+        assert cve_evidence_for(finding, "CVE-2021-44228") is None
+        assert cve_evidence_for(_verified(), "CVE-2021-44228") is not None
+
+
 class TestRefreshWindow:
     """Fresh intelligence is reused; a value change adds one history entry."""
 
     @staticmethod
     def _first(epss_score: float = 0.97) -> dict:
+        """A first scan whose intelligence already holds every field."""
         return enrich_findings(
             [_cve_finding()],
             enabled=True,
-            finder=StubFinder(_report(_vuln(epss={"score": epss_score}))),
+            finder=StubFinder(
+                _report(
+                    _vuln(
+                        epss={
+                            "score": epss_score,
+                            "percentile": 0.99,
+                            "date": "2026-12-01",
+                        }
+                    )
+                )
+            ),
             now="2026-12-01T00:00:00+00:00",
         ).findings[0]
 
@@ -411,3 +505,166 @@ class TestRefreshWindow:
         )
         assert finder.calls
         assert outcome.enriched_findings == 1
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"epss": {"score": 0.97, "percentile": 0.995, "date": "2026-12-01"}},
+            {"epss": {"score": 0.97, "percentile": 0.99, "date": "2026-12-04"}},
+            {
+                "cisa_kev": {
+                    "listed": True,
+                    "date_added": "2021-12-11",
+                    "due_date": "2021-12-24",
+                }
+            },
+            {
+                "cisa_kev": {
+                    "listed": True,
+                    "date_added": "2021-12-10",
+                    "due_date": "2021-12-27",
+                }
+            },
+            {
+                "cvss": {
+                    "version": "4.0",
+                    "score": 10.0,
+                    "severity": "CRITICAL",
+                    "vector": "AV:N",
+                }
+            },
+            {
+                "cvss": {
+                    "version": "3.1",
+                    "score": 10.0,
+                    "severity": "CRITICAL",
+                    "vector": "AV:N/AC:L",
+                }
+            },
+            {
+                "cvss": {
+                    "version": "3.1",
+                    "score": 10.0,
+                    "severity": "HIGH",
+                    "vector": "AV:N",
+                }
+            },
+            {"sources": ["nvd", "epss"]},
+        ],
+    )
+    def test_each_material_field_change_adds_history(self, overrides):
+        """A changed EPSS/KEV/CVSS/source value is a new retrieval."""
+        first = self._first()
+        second = enrich_findings(
+            [first],
+            enabled=True,
+            finder=StubFinder(_report(_vuln(**overrides))),
+            now="2026-12-05T00:00:00+00:00",
+        ).findings[0]
+
+        block = second["evidence"]["threat_intel"]
+        assert block["retrieval_count"] == 2
+        assert block["first_retrieved_at"] == "2026-12-01T00:00:00+00:00"
+        assert len(block["retrievals"]) == 2
+
+
+class TestProductDerivedCves:
+    """A product-derived CVE belongs only to the finding that matched it."""
+
+    @staticmethod
+    def _report_with_product() -> dict:
+        return _report(
+            _vuln(),
+            discovered=[
+                {
+                    "product": "log4j",
+                    "detected_version": "2.14.1",
+                    "cve_ids": ["CVE-2021-44228"],
+                }
+            ],
+        )
+
+    def test_technology_finding_gets_its_product_cve(self):
+        finding = _technology_finding("httpx", {"technologies": ["log4j:2.14.1"]})
+        outcome = enrich_findings(
+            [finding], enabled=True, finder=StubFinder(self._report_with_product())
+        )
+
+        block = outcome.findings[0]["evidence"]["threat_intel"]
+        assert block["cve_id"] == "CVE-2021-44228"
+        assert block["latest"]["applicability"] == "confirmed_version_match"
+        assert "cve_id" not in finding["evidence"]
+
+    def test_product_cve_is_not_widened_to_an_unrelated_finding(self):
+        log4j = _technology_finding("httpx", {"technologies": ["log4j:2.14.1"]})
+        nginx = _technology_finding("whatweb", {"plugins": {"nginx": "1.18.0"}})
+        outcome = enrich_findings(
+            [log4j, nginx], enabled=True, finder=StubFinder(self._report_with_product())
+        )
+
+        assert "threat_intel" in outcome.findings[0]["evidence"]
+        assert "threat_intel" not in outcome.findings[1]["evidence"]
+        assert [entry["finding_index"] for entry in outcome.applied] == [0]
+
+    def test_explicit_cve_identifier_still_owns_its_intelligence(self):
+        """An older report shape without per-product matches keeps working."""
+        finding = _cve_finding()
+        outcome = enrich_findings(
+            [finding], enabled=True, finder=StubFinder(_report(_vuln()))
+        )
+        block = outcome.findings[0]["evidence"]["threat_intel"]
+        assert block["cve_id"] == "CVE-2021-44228"
+
+    def test_product_with_no_returned_record_is_left_alone(self):
+        finding = _technology_finding("httpx", {"technologies": ["nginx:1.18.0"]})
+        outcome = enrich_findings(
+            [finding], enabled=True, finder=StubFinder(self._report_with_product())
+        )
+        assert "threat_intel" not in outcome.findings[0]["evidence"]
+
+
+class TestBlockMerge:
+    """The persistence transaction merges stored and incoming blocks."""
+
+    @staticmethod
+    def _enriched(epss_score: float = 0.97, retrieved_at: str = "2026-12-01T00:00:00+00:00") -> dict:
+        return merge_intel(
+            _cve_finding(),
+            "CVE-2021-44228",
+            _vuln(epss={"score": epss_score, "percentile": 0.99, "date": "2026-12-01"}),
+            retrieved_at=retrieved_at,
+        )["evidence"]["threat_intel"]
+
+    def test_reemission_without_intel_keeps_the_stored_block(self):
+        stored = self._enriched()
+        assert merge_blocks(stored, None) == stored
+        assert merge_blocks(stored, {}) == stored
+
+    def test_changed_refresh_appends_to_the_stored_history(self):
+        stored = self._enriched()
+        incoming = self._enriched(
+            epss_score=0.5, retrieved_at="2026-12-05T00:00:00+00:00"
+        )
+        merged = merge_blocks(stored, incoming)
+
+        assert merged["retrieval_count"] == 2
+        assert merged["first_retrieved_at"] == "2026-12-01T00:00:00+00:00"
+        assert merged["retrievals"][0]["epss"]["score"] == 0.97
+        assert merged["latest"]["epss"]["score"] == 0.5
+        assert merged["latest"]["retrieved_at"] == "2026-12-05T00:00:00+00:00"
+
+    def test_empty_stored_block_becomes_the_incoming_block(self):
+        incoming = self._enriched()
+        assert merge_blocks(None, incoming) == incoming
+
+    def test_disabled_enrichment_keeps_existing_intelligence(self, monkeypatch):
+        monkeypatch.delenv(ENRICHMENT_ENV, raising=False)
+        finding = merge_intel(
+            _cve_finding(),
+            "CVE-2021-44228",
+            _vuln(),
+            retrieved_at="2026-12-01T00:00:00+00:00",
+        )
+        outcome = enrich_findings([finding])
+        assert outcome.enabled is False
+        assert outcome.findings == [finding]
