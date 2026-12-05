@@ -189,6 +189,11 @@ describe("evidence show", () => {
 
     const output = await show("eng-show-tamper", "find-1")
     expect(output).toContain("Integrity: failed")
+    // The MAC still covers a genuine manifest; the label must say so without
+    // implying the package is trustworthy.
+    expect(output).toContain("Authenticity: verified for the manifest only")
+    expect(output).toContain("artifact bytes were modified")
+    expect(output).toContain("Trust: NOT TRUSTWORTHY")
     expect(output).toContain("Status: TAMPERED")
   })
 })
@@ -255,6 +260,7 @@ describe("evidence verify-package", () => {
 
     const output = await verifyCommand("eng-verify-tamper", "find-1")
     expect(output).toContain("INVALID — TAMPERED")
+    expect(output).toContain("evidence package not trustworthy")
     expect(output).toContain("Hash mismatch")
   })
 

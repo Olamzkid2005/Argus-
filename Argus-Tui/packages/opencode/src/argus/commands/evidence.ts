@@ -32,6 +32,11 @@ function authenticityLabel(report: IntegrityReport): string {
   const key = report.keyId ? `, key id ${report.keyId}` : ""
   switch (report.authenticity) {
     case "verified":
+      // When the bytes no longer match, the MAC still proves only that the
+      // *manifest* is genuine — never that the package is trustworthy.
+      if (report.integrity === "failed") {
+        return `verified for the manifest only (hmac-sha256${key}) — artifact bytes were modified`
+      }
       return `verified (hmac-sha256${key})`
     case "unproven":
       return "unproven (no HMAC — contents only)"
@@ -42,6 +47,15 @@ function authenticityLabel(report: IntegrityReport): string {
     case "unknown":
       return "unknown"
   }
+}
+
+/**
+ * Explicit trust statement. A verified MAC over a manifest whose artifacts no
+ * longer match must never be read as "the package is fine".
+ */
+function trustLabel(report: IntegrityReport): string | null {
+  if (report.integrity !== "failed") return null
+  return "Trust: NOT TRUSTWORTHY — evidence contents changed after the manifest was sealed"
 }
 
 /** One-line verdict that never conflates intact-but-unauthenticated with tampered. */
@@ -119,6 +133,8 @@ export async function evidenceCommand(
       lines.push(`Hash: ${result.hashAlgorithm}`)
       lines.push(`Integrity: ${integrityLabel(result)}`)
       lines.push(`Authenticity: ${authenticityLabel(result)}`)
+      const trust = trustLabel(result)
+      if (trust) lines.push(trust)
       const manifestPath = join(evidenceBaseDir, engagementId, "artifacts", packageId, "manifest.json")
       if (existsSync(manifestPath)) {
         const manifest = JSON.parse(readFileSync(manifestPath, "utf-8"))
@@ -178,7 +194,9 @@ export async function evidenceCommand(
       } else if (result.integrity === "failed") {
         // Contents no longer match the record: an artifact was edited or
         // replaced. Distinct from "intact but unsigned".
-        lines.push(`Package ${packageId}: INVALID — TAMPERED`)
+        lines.push(
+          `Package ${packageId}: INVALID — TAMPERED (evidence package not trustworthy: contents changed after sealing)`,
+        )
       } else if (result.integrity === "verified") {
         // Intact but unproven: an unsigned package in an environment without a
         // key, or a historical package in a keyed one. Never "tampered".
