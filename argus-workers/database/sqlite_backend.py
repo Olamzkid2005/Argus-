@@ -28,6 +28,53 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _merge_stored_threat_intel(
+    conn: sqlite3.Connection,
+    *,
+    engagement_id: str,
+    endpoint: str,
+    finding_type: str,
+    source_tool: str,
+    evidence: dict,
+) -> dict:
+    """Carry the stored threat-intel block into *evidence* before the upsert.
+
+    Called inside the batch write transaction. A scan that re-emits a finding
+    without its old block keeps the stored block, and a refreshed block is
+    merged with the stored history, so neither intelligence nor retrieval
+    history is erased by the whole-evidence replacement.
+    """
+    if not isinstance(evidence, dict):
+        return evidence
+    row = conn.execute(
+        """SELECT evidence FROM findings
+           WHERE engagement_id = ? AND endpoint = ? AND type = ?
+             AND source_tool = ?""",
+        (engagement_id, endpoint, finding_type, source_tool),
+    ).fetchone()
+    if row is None:
+        return evidence
+    stored = row["evidence"]
+    if isinstance(stored, str):
+        try:
+            stored = json.loads(stored)
+        except (json.JSONDecodeError, TypeError):
+            stored = {}
+    if not isinstance(stored, dict):
+        return evidence
+    stored_intel = stored.get("threat_intel")
+    if not isinstance(stored_intel, dict):
+        return evidence
+
+    from detection.cve import merge_blocks
+
+    merged = dict(evidence)
+    merged["threat_intel"] = merge_blocks(
+        stored_intel, evidence.get("threat_intel")
+    )
+    return merged
+
+
 def _ensure_tables(conn: sqlite3.Connection) -> None:
     """Create tables if they don't exist."""
     conn.executescript("""
@@ -345,6 +392,10 @@ class SQLiteFindingRepo:
         from database.verification_provenance import guard_persisted_status
 
         with self._lock:
+            if not self._conn.in_transaction:
+                # Lock the database before the read+write so a concurrent
+                # writer cannot slip a store between the merge and the upsert.
+                self._conn.execute("BEGIN IMMEDIATE")
             for f in findings:
                 f_id = str(uuid.uuid4())
                 f_type = f.get("type", "UNKNOWN")
@@ -355,6 +406,14 @@ class SQLiteFindingRepo:
                 f_tool = f.get("source_tool", "")
                 f_cvss = f.get("cvss_score")
                 f_title = f.get("title", "") or ""
+                f_evidence = _merge_stored_threat_intel(
+                    self._conn,
+                    engagement_id=engagement_id,
+                    endpoint=f_endpoint,
+                    finding_type=f_type,
+                    source_tool=f_tool,
+                    evidence=f_evidence,
+                )
                 f_status = guard_persisted_status(
                     f.get("status"), f_evidence, source_tool=f_tool or None
                 )
@@ -372,7 +431,26 @@ class SQLiteFindingRepo:
                        DO UPDATE SET
                            severity=excluded.severity,
                            confidence=excluded.confidence,
-                           evidence=excluded.evidence,
+                           -- A re-report without intelligence must not
+                           -- erase the stored block; the transaction
+                           -- already merged it, this is the write guard.
+                           evidence=CASE
+                               WHEN json_extract(
+                                   excluded.evidence, '$.threat_intel'
+                               ) IS NOT NULL
+                                   THEN excluded.evidence
+                               WHEN json_extract(
+                                   findings.evidence, '$.threat_intel'
+                               ) IS NOT NULL
+                                   THEN json_set(
+                                       COALESCE(excluded.evidence, '{}'),
+                                       '$.threat_intel',
+                                       json_extract(
+                                           findings.evidence, '$.threat_intel'
+                                       )
+                                   )
+                               ELSE excluded.evidence
+                           END,
                            cvss_score=excluded.cvss_score,
                            title=COALESCE(NULLIF(excluded.title, ''), title),
                            -- A re-report must not erase a verifier's verdict.
