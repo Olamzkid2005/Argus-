@@ -361,6 +361,10 @@ LIVE_MODEL_HOSTS = (
     "api.anthropic.com",
     "openrouter.ai",
     "generativelanguage.googleapis.com",
+    # Argus's own configured provider: the repo .env points here, and
+    # mcp_server.load_dotenv() loads that .env into every test process, so an
+    # unmocked call would bill a real key. Block it like any other provider.
+    "api.refuseless.com",
 )
 
 
