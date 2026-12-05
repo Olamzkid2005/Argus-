@@ -14,7 +14,9 @@
  */
 
 import { SkillDiscovery } from "./discovery"
+import { SkillLoader } from "./loader"
 import { SkillRegistry } from "./registry"
+import { renderPlanningSkillGuidance } from "./sanitize"
 import type { SkillDiscoveryContext, SkillReference } from "./types"
 
 /** Set to `1`/`true`/`off` to disable skill discovery entirely. */
@@ -121,6 +123,93 @@ export function selectSkillsForPhase(request: SkillSelectionRequest): SkillRefer
       )
     }
     return []
+  }
+}
+
+export interface PlanningSkillGuidance {
+  /** Framed, sanitised reference text for a planning prompt; "" when none. */
+  guidance: string
+  /** References for the skills actually included. */
+  refs: SkillReference[]
+  problems: string[]
+}
+
+/**
+ * Select and load bounded skill guidance for the planner's own LLM calls.
+ *
+ * This is the planning half of skill delivery: the model that suggests
+ * capabilities and eligible tools sees the same selected knowledge the worker
+ * will later use. Content is capped at two documents and 12k characters and is
+ * framed as untrusted reference material.
+ *
+ * Never throws: a missing or broken library yields empty guidance.
+ */
+export function loadSkillGuidanceForPlanning(
+  request: SkillSelectionRequest,
+  options: { maxSkills?: number; maxChars?: number } = {},
+): PlanningSkillGuidance {
+  if (!skillsEnabled()) return { guidance: "", refs: [], problems: [] }
+  try {
+    const registry = SkillRegistry.tryLoad()
+    if (!registry) return { guidance: "", refs: [], problems: [] }
+    const context: SkillDiscoveryContext = {
+      target: request.target,
+      targetType: request.targetType,
+      phase: request.phase ?? (request.capabilities ? phaseForCapabilities(request.capabilities) : undefined),
+      capabilities: request.capabilities ? [...request.capabilities] : undefined,
+      techStack: request.techStack ? [...request.techStack] : undefined,
+      findings: request.findings ? request.findings.map((f) => ({ ...f })) : undefined,
+      hypotheses: request.hypotheses ? request.hypotheses.map((h) => ({ ...h })) : undefined,
+      observations: request.observations ? [...request.observations] : undefined,
+      usedSkillIds: request.usedSkillIds ? [...request.usedSkillIds] : undefined,
+      maxSkills: options.maxSkills ?? Math.min(2, maxSkillsPerPhase()),
+    }
+    const selected = new SkillDiscovery(registry).discover(context).selected
+    if (selected.length === 0) return { guidance: "", refs: [], problems: [] }
+
+    const loader = new SkillLoader(registry, { maxBytesPerSkill: 6000 })
+    const loaded: Array<{
+      id: string
+      name: string
+      reason: string
+      body: string
+      truncated: boolean
+      source: { repository: string; licence: string }
+    }> = []
+    const refs: SkillReference[] = []
+    const problems: string[] = []
+    for (const selection of selected) {
+      try {
+        const skill = loader.load(
+          {
+            id: selection.record.id,
+            libraryVersion: registry.libraryVersion,
+            contentHash: selection.record.contentHash,
+            reason: selection.reason,
+          },
+          { maxBytesPerSkill: 6000 },
+        )
+        loaded.push({
+          id: skill.ref.id,
+          name: skill.name,
+          reason: skill.ref.reason,
+          body: skill.body,
+          truncated: skill.truncated,
+          source: { repository: skill.source.repository, licence: skill.source.licence },
+        })
+        refs.push(skill.ref)
+      } catch (error) {
+        problems.push(`${selection.record.id}: ${(error as Error).message}`)
+      }
+    }
+    const guidance = renderPlanningSkillGuidance(loaded, options.maxChars ?? 12_000)
+    return { guidance, refs, problems }
+  } catch (error) {
+    if (!warnedOnce) {
+      warnedOnce = true
+      process.stderr.write(`[argus] Planning skill guidance unavailable: ${(error as Error).message}\n`)
+    }
+    return { guidance: "", refs: [], problems: [] }
   }
 }
 

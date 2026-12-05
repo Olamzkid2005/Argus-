@@ -51,6 +51,7 @@ export { validateIndex, verifyLibrary, validateRecord } from "./validator"
 export { describeSource, attributionLines, referenceMatches } from "./provenance"
 export { checkIndexCompatibility, checkFormatCompatibility } from "./compatibility"
 export { normaliseText, tokenize } from "./text"
+export { sanitizeSkillExcerpt, renderPlanningSkillGuidance } from "./sanitize"
 
 import { SkillRegistry } from "./registry"
 import { SkillDiscovery } from "./discovery"

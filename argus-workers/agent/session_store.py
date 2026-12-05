@@ -99,6 +99,10 @@ class AgentSession:
     skills: list[dict] = field(default_factory=list)
     # Skill ids actually delivered, for provenance on plans and decision logs.
     skill_ids: list[str] = field(default_factory=list)
+    # Tools the driver's registry considers eligible for this phase (beyond the
+    # pre-resolved pipeline). Selection only: dispatch and authorization remain
+    # on the driver/AEE side.
+    selection_tools: list[dict] = field(default_factory=list)
 
 
 class AgentSessionStore:
@@ -449,6 +453,42 @@ class AgentSessionStore:
         with self._lock:
             session = self._get_and_touch(session_id)
             session.required_coverage = [str(item) for item in (required or []) if str(item)]
+
+    def merge_skills(self, session_id: str, skills: list[dict], limit: int = 5) -> list[str]:
+        """Merge mid-phase rediscovered skills into the session, deduped by id.
+
+        Returns the ids actually added. Existing documents are never replaced:
+        a skill already delivered for this phase stays the document the phase
+        started with.
+        """
+        added: list[str] = []
+        with self._lock:
+            session = self._get_and_touch(session_id)
+            known = {str(item.get("id", "")) for item in session.skills}
+            for skill in skills or []:
+                skill_id = str(skill.get("id", ""))
+                if not skill_id or skill_id in known:
+                    continue
+                if len(session.skills) >= limit:
+                    break
+                session.skills.append(copy.deepcopy(skill))
+                known.add(skill_id)
+                added.append(skill_id)
+            session.skill_ids = [
+                str(item.get("id", "")) for item in session.skills if item.get("id")
+            ]
+        return added
+
+    def set_selection_tools(self, session_id: str, tools: list[dict]) -> None:
+        """Record the driver-eligible tools this phase's worker may choose from.
+
+        The list is advisory for *selection*: the driver still dispatches and
+        authorizes every action, and an unknown tool name is rejected before
+        dispatch.
+        """
+        with self._lock:
+            session = self._get_and_touch(session_id)
+            session.selection_tools = copy.deepcopy(tools or [])
 
     def set_skills(self, session_id: str, skills: list[dict]) -> None:
         """Attach planner-selected skill guidance to a session.

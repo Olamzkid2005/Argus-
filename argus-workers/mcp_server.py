@@ -131,6 +131,39 @@ _MAX_SKILL_BODY_CHARS = 20_000
 _MAX_SKILL_CONTEXT_CHARS = 60_000
 
 
+def _normalise_selection_tools(raw: Any) -> list[dict]:
+    """Validate the driver-eligible tool list for this phase.
+
+    The driver computes this with its own ToolRegistry, target-type and
+    activation gates. The worker uses it only to widen *selection* within what
+    the driver already approved; it never registers a tool that is absent
+    here, and the driver still rejects an unknown action before dispatch.
+    """
+    if not isinstance(raw, list):
+        return []
+    tools: list[dict] = []
+    seen: set[str] = set()
+    for item in raw[:100]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("tool")
+        if not isinstance(name, str) or not name or name in seen:
+            continue
+        capabilities = item.get("capabilities")
+        seen.add(name)
+        tools.append(
+            {
+                "tool": name,
+                "capabilities": [
+                    str(cap) for cap in capabilities if isinstance(cap, str)
+                ]
+                if isinstance(capabilities, list)
+                else [],
+            }
+        )
+    return tools
+
+
 def _normalise_skill_context(raw: Any) -> list[dict]:
     """Validate and bound planner-supplied skill guidance.
 
@@ -2033,6 +2066,14 @@ class MCPServer:
                 ", ".join(skill["id"] for skill in skill_context),
             )
 
+        # The driver's registry is authoritative for eligibility. This list is
+        # the selection space the worker may choose from: wider than the phase
+        # pipeline so a skill can pick a different *eligible* tool, and already
+        # filtered by target type and activation gates on the driver side.
+        selection_tools = _normalise_selection_tools(params.get("selectionTools"))
+        if selection_tools:
+            self.session_store.set_selection_tools(session_id, selection_tools)
+
         # ── Stage 3: durable continuity recovery ─────────────────────────────
         # A restarted worker rebuilds this session from the journal instead of
         # starting a second engagement: plan, position and outstanding action
@@ -2310,26 +2351,32 @@ class MCPServer:
             ],
         }
 
-    def _planning_registry(self, pipeline: list) -> ToolRegistry:
-        """Registry holding this phase's candidate tools, for selection only.
+    def _planning_registry(
+        self, pipeline: list, selection_tools: list[dict] | None = None
+    ) -> ToolRegistry:
+        """Registry holding the tools this phase's engine may choose from.
 
         `_call_llm_for_action` rejects any tool the registry does not know, so
-        the candidates have to be registered before the LLM is asked. They are
-        the phase's pipeline steps: the set the driver is actually willing to
-        run. Offering the whole tool catalogue would let the model pick a tool
-        this phase cannot execute.
+        candidates are registered before the LLM is asked. Two sources:
+
+        - the phase pipeline (the tools the driver resolved for coverage), and
+        - `selection_tools`, the driver-computed set of every tool eligible for
+          the phase after target-type and activation gates.
+
+        The second set is what lets a selected skill change *which* eligible tool
+        runs, not just their order. It is still the driver's eligibility verdict:
+        the worker never invents a name, the driver rejects an unknown action
+        before dispatch, and authorization still happens on the AEE path.
         """
         registry = ToolRegistry()
-        for step in pipeline or []:
-            name = step.get("tool") if isinstance(step, dict) else None
-            if not name:
-                continue
+
+        def register(name: Any) -> None:
+            if not isinstance(name, str) or not name or name in registry._tools:
+                return
             tool = self._tools.get(name)
             if tool is None:
-                logger.warning(
-                    "Pipeline references unknown tool '%s', skipping", name
-                )
-                continue
+                logger.warning("Selection references unknown tool '%s', skipping", name)
+                return
             registry.register(
                 name,
                 _planning_noop,
@@ -2348,6 +2395,11 @@ class MCPServer:
                     "phases": list(tool.phases or []),
                 },
             )
+
+        for step in pipeline or []:
+            register(step.get("tool") if isinstance(step, dict) else None)
+        for entry in selection_tools or []:
+            register(entry.get("tool") if isinstance(entry, dict) else None)
         return registry
 
     def _recon_context_for(self, session):
@@ -2399,7 +2451,7 @@ class MCPServer:
             )
             return None
 
-        registry = self._planning_registry(pipeline)
+        registry = self._planning_registry(pipeline, getattr(session, "selection_tools", []))
         if not registry.list_tools():
             return None
 
@@ -2760,6 +2812,22 @@ class MCPServer:
         except ValueError:
             return {"error": f"Session {session_id} not found", "done": True}
 
+        # Mid-phase rediscovery: the driver re-ran skill discovery after new
+        # observations and attached bounded documents here. They extend the
+        # session's reference set (never replace a document already used) and
+        # only influence a replan; they cannot change scope or tool eligibility.
+        skill_updates = _normalise_skill_context(params.get("skill_updates"))
+        if skill_updates:
+            added = self.session_store.merge_skills(session_id, skill_updates)
+            if added:
+                logger.info(
+                    "Session %s: added %d rediscovered skill(s) to planning guidance: %s",
+                    session_id,
+                    len(added),
+                    ", ".join(added),
+                )
+                session = self.session_store.get(session_id)
+
         # Check if session was cancelled (blocker 38)
         if hasattr(session, '_cancelled') and session._cancelled:
             logger.info("Session %s was cancelled — returning done=True", session_id)
@@ -2989,6 +3057,37 @@ class MCPServer:
                 decision_repo=decision_repo,
                 phase=phase,
             )
+
+        # Register the driver-eligible tools beyond the phase pipeline, so a
+        # replan can act on a skill that points at a different eligible tool.
+        for entry in getattr(session, "selection_tools", []) or []:
+            name = entry.get("tool") if isinstance(entry, dict) else None
+            if not isinstance(name, str) or not name or agent.registry.get_tool(name):
+                continue
+            tool = self._tools.get(name)
+            if tool is None:
+                continue
+            agent.registry.register(
+                name,
+                _planning_noop,
+                {
+                    "name": name,
+                    "description": tool.description or "",
+                    "parameters": [],
+                    "phases": list(tool.phases or []),
+                },
+            )
+
+        # Skill guidance selected at init, plus anything rediscovered from
+        # observations during the phase. Replanning is the point where new
+        # observations can change method, so it always sees the current set.
+        if getattr(session, "skills", None):
+            try:
+                from agent.agent_prompts import build_skill_guidance
+
+                agent.set_skill_guidance(build_skill_guidance(session.skills))
+            except Exception as exc:
+                logger.warning("Could not attach skill guidance to replan: %s", exc)
 
         # The LLM branch of plan_next_action() is gated on recon_context —
         # without one the agent silently falls back to deterministic ordering

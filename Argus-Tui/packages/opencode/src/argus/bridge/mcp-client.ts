@@ -1023,6 +1023,13 @@ export class WorkersBridge {
     phase: string
     techStack?: string[]
     pipeline?: any[]
+    /**
+     * Every tool the registry considers eligible for this phase, computed with
+     * the same target-type and activation gates as the deterministic path.
+     * The worker may choose among these instead of only the pre-resolved
+     * pipeline; eligibility itself is decided here, never in the worker.
+     */
+    selectionTools?: Array<{ tool: string; capabilities: string[] }>
     context?: Record<string, any>
     engagementId?: string
     /**
@@ -1111,6 +1118,12 @@ export class WorkersBridge {
      * return that same action instead of consuming another plan step.
      */
     last_action_id?: string
+    /**
+     * Bounded skill documents discovered from observations seen during this
+     * phase. The worker merges them into session guidance and uses them only
+     * if it replans.
+     */
+    skill_updates?: unknown[]
   }): Promise<{
     action_id?: string
     tool?: string

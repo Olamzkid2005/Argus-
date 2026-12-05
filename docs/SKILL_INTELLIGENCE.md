@@ -140,6 +140,15 @@ re-runs discovery with the new findings/hypotheses and the set of skills already
 used in the engagement (`PlannerContext.usedSkillIds`), so newly discovered
 technology can surface a new skill without re-sending the same one.
 
+**Planning guidance.** Before the planner's own capability/tool suggestion call
+(`LLMPlannerService.suggestPhases` / `suggestReplan`), `loadSkillGuidanceForPlanning()`
+selects and loads up to two bounded documents (6 KB each, 12 KB total) and passes
+them as a framed `REFERENCE MATERIAL: METHODOLOGY GUIDANCE (UNTRUSTED)` block.
+The model can therefore use the knowledge when suggesting capabilities and named
+tools — but every suggested name is still validated by `ToolRegistry`, so the
+guidance informs the decision rather than authorising it. The block is
+sanitised (`skills/sanitize.ts`) and never contains a capability or tool grant.
+
 ## Worker delivery
 
 `InProcessExecutor.executeHybrid()` resolves the phase's references just before
@@ -149,7 +158,18 @@ technology can surface a new skill without re-sending the same one.
 2. load each document through `SkillLoader` (library version check, SHA-256
    verification, path safety, 64 KiB per document, 160 KiB per bundle);
 3. send `context.skills[]` with id, version, hash, name, category, reason,
-   source attribution and the bounded body.
+   source attribution and the bounded body;
+4. send `selectionTools`: every tool `ToolRegistry.selectBest` returns for the
+   phase's capabilities, with target-type and activation gates already applied.
+   The pre-resolved `pipeline` remains the coverage intent; the wider set is the
+   worker's selection space.
+
+**Mid-phase rediscovery.** As the phase accumulates findings, the executor
+fingerprints the finding set. When it changes it re-runs discovery (excluding
+already-delivered documents) and attaches up to one new bounded document to the
+next `agent_next` as `skill_updates`. The worker merges it into session guidance
+(deduped by id, capped at 5 documents); the new material is used if/when the
+worker's existing replan path runs. No second planner is created.
 
 Failures become explicit `errors[]` entries on the phase and the phase continues
 **without** skill guidance. There is no substitution and no fallback document.
@@ -169,6 +189,12 @@ The body is sanitised with the same control-character, fence, injection-pattern
 and secret-redaction pass used for tool output. Skill ids are recorded in the
 plan's `skill_ids` for provenance. A phase with no skill simply has no such
 section.
+
+**Tool selection.** `_planning_registry()` registers the phase pipeline plus the
+driver's `selectionTools`, so the engine can pick a different *eligible* tool
+when a skill points at one. An unknown name is still rejected before dispatch,
+and `_replan()` re-registers the same selection space and the current skill
+guidance before it asks the model for new steps.
 
 ## Security boundaries
 
@@ -250,5 +276,9 @@ python -m pytest tests/test_skill_guidance.py -q
   redistributable licence. This is a licensing limit, not a coverage judgement.
 - Discovery is lexical (keywords, synonyms, morphology, curated taxonomies). It
   does not embed or semantically search documents.
-- Skills are attached to every phase but only `llm_driven` phases deliver them to
-  a worker; deterministic tool phases execute a fixed pipeline.
+- Skill guidance reaches tasks executed through the LLM-driven (hybrid) path.
+  Deterministic tool phases run a fixed pipeline and have no model turn to
+  consume guidance; the planning LLM still sees skills when the plan is built.
+- Mid-phase rediscovery adds at most one document per finding-set change and is
+  consumed by the worker's next replan, not retroactively applied to an
+  already-issued plan step.

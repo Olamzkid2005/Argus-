@@ -231,3 +231,68 @@ describe("WorkflowPlanner skill integration", () => {
     expect(plan.phases.every((phase) => skillRefs(phase).length === 0)).toBe(true)
   })
 })
+
+describe("planner LLM receives skill guidance", () => {
+  function recordingPlanner(): { planner: InstanceType<typeof WorkflowPlanner>; calls: { phases: unknown[][]; replan: unknown[][] } } {
+    const calls: { phases: unknown[][]; replan: unknown[][] } = { phases: [], replan: [] }
+    const llm = {
+      suggestPhases: async (...args: unknown[]) => {
+        calls.phases.push(args)
+        return { targetAnalysis: "", suggestedPhases: [] }
+      },
+      suggestReplan: async (...args: unknown[]) => {
+        calls.replan.push(args)
+        return null
+      },
+      getModelId: () => "recording",
+    }
+    const workflow = mockWorkflow()
+    const registryDouble = { findByCapabilities: () => workflow, loadAll: () => [workflow] }
+    return { planner: new WorkflowPlanner(registryDouble as any, makeToolRegistry() as any, { llm }), calls }
+  }
+
+  test("initial planning is grounded in selected skill knowledge", async () => {
+    const { planner, calls } = recordingPlanner()
+    await planner.plan("https://api.example.com/graphql", { techStack: ["graphql"] })
+    expect(calls.phases.length).toBeGreaterThan(0)
+    const guidance = calls.phases[0][4]
+    expect(typeof guidance).toBe("string")
+    expect(guidance as string).toContain("UNTRUSTED")
+    expect(guidance as string).toContain("METHODOLOGY GUIDANCE")
+  })
+
+  test("replanning is grounded in selected skill knowledge", async () => {
+    const { planner, calls } = recordingPlanner()
+    await planner.replan(
+      makeContext({
+        findings: [
+          {
+            id: "f1",
+            title: "GraphQL introspection enabled",
+            severity: 2,
+            confidence: 2,
+            status: "PENDING",
+            description: "introspection",
+            subtype: "graphql",
+            tool: "web_scanner",
+            phase: "recon",
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:00Z",
+          } as any,
+        ],
+      }),
+    )
+    expect(calls.replan.length).toBeGreaterThan(0)
+    const guidance = calls.replan[0][5]
+    expect(typeof guidance).toBe("string")
+    expect(guidance as string).toContain("UNTRUSTED")
+  })
+
+  test("disabled skills pass no guidance to the planner LLM", async () => {
+    const { planner, calls } = recordingPlanner()
+    await withEnv({ ARGUS_SKILLS_DISABLED: "1" }, () =>
+      planner.plan("https://api.example.com/graphql", { techStack: ["graphql"] }),
+    )
+    expect(calls.phases[0][4]).toBeUndefined()
+  })
+})

@@ -135,6 +135,12 @@ Use the existing `PlannerContext` and available workflow information, such as:
 
 The planner should discover and select relevant skills as part of its existing planning process.
 
+Discovery runs at two planning points: before the capability/tool suggestion
+call (so the planning model sees the selected reference material) and after the
+plan is final (so each phase carries persistable skill references). The
+planning model is still only *suggesting* capabilities and tools; `ToolRegistry`
+validates every name exactly as before.
+
 When new observations or hypotheses change the work required, skill discovery may run again during the existing replanning process.
 
 Do not create an independent planning loop, autonomous skill agent, or competing planner.
@@ -156,6 +162,18 @@ Tool eligibility, scope, risk checks and approvals must continue to be enforced 
 Python workers should receive selected skill references or content through the narrowest appropriate existing worker initialization or phase-context boundary.
 
 Skills provide methodological guidance only.
+
+The worker receives:
+
+- the selected skill documents (bounded, hash-verified) at phase start and any
+  documents rediscovered from new observations, delivered on the existing
+  `agent_init` / `agent_next` payloads;
+- the driver-computed set of tools eligible for the phase (target-type and
+  activation gates already applied), so skill guidance can change *which*
+  eligible tool runs rather than only its order.
+
+The worker never invents a tool name, and the driver still rejects an unknown
+action before dispatch.
 
 Do not change MCP dispatch into a separate execution mechanism. Do not allow skill content to invoke tools or bypass the existing orchestration path.
 
@@ -438,3 +456,26 @@ Identify the conflict, explain the proposed adjustment, assess its effect on exi
 Small implementation details may be decided by the agent as needed, provided they do not change the responsibilities, authority boundaries, security requirements or acceptance criteria defined here.
 
 **Final principle:** The skill library makes Argus more knowledgeable. It does not make skill documents more trusted than Argus's existing planning, authorization, execution, verification or recovery systems.
+
+## 16. Deliberate widening (implementation note)
+
+The first implementation delivered skills only to `llm_driven` phases and only
+allowed the worker to reorder its pre-resolved pipeline. Review established that
+this did not meet "retrieve and apply the right expertise during an engagement",
+so the follow-up (same branch) widened delivery in three contract-preserving
+ways, recorded here under the change-control rule:
+
+1. **Planning guidance.** The planner's capability/tool suggestion call receives
+   the same bounded, untrusted, sanitised reference block. Suggested names are
+   still validated by `ToolRegistry`, so guidance cannot authorize a tool.
+2. **Eligible-tool selection.** The executor sends the phase's full
+   `ToolRegistry.selectBest` result (gates applied) as a selection space. The
+   worker may choose any of those tools; the pipeline remains the coverage
+   intent, and dispatch/authorization are unchanged.
+3. **Mid-phase rediscovery.** When new observations change the finding set, the
+   executor re-runs discovery and attaches bounded new documents to the next
+   `agent_next`. They merge into session guidance and are used on the worker's
+   existing replan path — no second planner and no new execution path.
+
+No authority moved: tools, scope, approvals, hypotheses and evidence remain
+owned by their existing components, and the new tests assert that.

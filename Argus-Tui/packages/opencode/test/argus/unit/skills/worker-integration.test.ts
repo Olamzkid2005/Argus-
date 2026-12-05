@@ -30,15 +30,21 @@ function makePhase(skills?: SkillReference[]): PhaseExecutionRequest {
   }
 }
 
-function makeExecutor(bridge: Record<string, unknown>) {
+function makeExecutor(bridge: Record<string, unknown>, options: { extraTools?: Array<{ name: string; capabilities: string[] }> } = {}) {
+  const baseTool = { name: "test-tool", capabilities: ["web_recon"], requires_auth: false, destructive: false, supports_api: false, supports_web: true, timeout_seconds: 30 }
+  const extras = (options.extraTools ?? []).map((tool) => ({
+    name: tool.name,
+    capabilities: tool.capabilities,
+    requires_auth: false,
+    destructive: false,
+    supports_api: false,
+    supports_web: true,
+    timeout_seconds: 30,
+  }))
   const toolRegistry = {
-    getToolsByCapability: () => [
-      { name: "test-tool", capabilities: ["web_recon"], requires_auth: false, destructive: false, supports_api: false, supports_web: true, timeout_seconds: 30 },
-    ],
-    getTool: (name: string) =>
-      name === "test-tool"
-        ? { name: "test-tool", capabilities: ["web_recon"], requires_auth: false, destructive: false, supports_api: false, supports_web: true, timeout_seconds: 30 }
-        : undefined,
+    getToolsByCapability: () => [baseTool],
+    selectBest: () => [baseTool, ...extras],
+    getTool: (name: string) => [baseTool, ...extras].find((tool) => tool.name === name),
     getToolTimeout: () => 120,
     listTools: () => [],
     load: () => {},
@@ -184,5 +190,56 @@ describe("worker skill delivery", () => {
     exec.loadGates("test")
     await exec.execute(makePhase(refs))
     expect(dispatched).toContain("test-tool")
+  })
+
+  test("the worker is offered every phase-eligible tool, not just the pipeline", async () => {
+    let captured: any
+    const exec = makeExecutor(
+      {
+        agentInit: async (params: any) => {
+          captured = params
+          return { session_id: "sess-1", plan: ["test-tool"], reasoning: "test", phase: "phase-skill-1" }
+        },
+        agentNext: async () => ({ session_id: "sess-1", done: true, reasoning: "done" }),
+      },
+      { extraTools: [{ name: "graphql-scanner", capabilities: ["web_recon"] }] },
+    )
+    exec.loadGates("test")
+    await exec.execute(makePhase())
+    const names = (captured.selectionTools as Array<{ tool: string }>).map((entry) => entry.tool)
+    expect(names).toContain("test-tool")
+    expect(names).toContain("graphql-scanner")
+    // The pipeline still names only the pre-resolved tool; the wider set is
+    // explicitly a selection space, not an execution order.
+    expect(captured.pipeline.map((step: any) => step.tool)).toEqual(["test-tool"])
+  })
+
+  test("new observations trigger mid-phase skill rediscovery on agent_next", async () => {
+    const nextCalls: any[] = []
+    let call = 0
+    const exec = makeExecutor({
+      agentInit: async () => ({ session_id: "sess-1", plan: ["test-tool"], reasoning: "test", phase: "phase-skill-1" }),
+      agentNext: async (params: any) => {
+        nextCalls.push(params)
+        call++
+        if (call === 1) return { session_id: "sess-1", tool: "test-tool", reasoning: "go", done: false }
+        return { session_id: "sess-1", done: true, reasoning: "done" }
+      },
+      callTool: async () => ({
+        success: true,
+        data: "GraphQL introspection enabled",
+        durationMs: 5,
+        structured: [{ title: "GraphQL introspection enabled", severity: 3, subtype: "graphql" }],
+      }),
+    })
+    exec.loadGates("test")
+    const phase = makePhase([])
+    await exec.execute(phase)
+    expect(nextCalls.length).toBeGreaterThanOrEqual(2)
+    expect(nextCalls[0].skill_updates).toBeUndefined()
+    const updates = nextCalls[1].skill_updates as Array<{ id: string; body: string }> | undefined
+    expect(Array.isArray(updates)).toBe(true)
+    expect(updates!.length).toBeGreaterThan(0)
+    expect(updates![0].id.length).toBeGreaterThan(0)
   })
 })

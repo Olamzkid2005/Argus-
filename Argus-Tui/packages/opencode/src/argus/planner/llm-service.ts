@@ -389,6 +389,7 @@ export class LLMPlannerService {
     targetType: string,
     techStack?: string[],
     toolCatalogue?: string,
+    skillGuidance?: string,
   ): Promise<LLMPhaseSuggestionResult> {
     if (!(await this.ensureInitialized()) || !this.model) {
       return { targetAnalysis: "", suggestedPhases: [], nextTools: [] }
@@ -412,6 +413,7 @@ export class LLMPlannerService {
       `You are a security assessment planning assistant integrated into Argus, a penetration testing platform.`,
       `Your task is to analyze a target and suggest relevant assessment capabilities.`,
       ...catalogueSection,
+      ...(skillGuidance ? [``, skillGuidance] : []),
       ``,
       `Available capabilities (use these exact strings):`,
       `- web_recon: Web reconnaissance (whois, DNS, subdomain enumeration)`,
@@ -521,6 +523,7 @@ export class LLMPlannerService {
       credsConfigured?: boolean
       interactive?: boolean
     }>,
+    skillGuidance?: string,
   ): Promise<LLMReplanSuggestion | null> {
     if (!(await this.ensureInitialized()) || !this.model) {
       return null
@@ -568,6 +571,7 @@ export class LLMPlannerService {
       `You are a security assessment replanning assistant for the Argus penetration testing platform.`,
       `Given accumulated findings, suggest the next assessment phases.`,
       ...catalogueSection,
+      ...(skillGuidance ? [``, skillGuidance] : []),
       ``,
       `Available capabilities (use these exact strings):`,
       `- sqli_detection: SQL injection testing`,

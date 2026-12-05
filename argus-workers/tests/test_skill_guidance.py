@@ -16,7 +16,7 @@ from agent.agent_prompts import build_skill_guidance, build_tool_selection_promp
 from agent.react_agent import ReActAgent
 from agent.session_store import AgentSessionStore
 from agent.tool_registry import ToolRegistry
-from mcp_server import _normalise_skill_context
+from mcp_server import _normalise_skill_context, _normalise_selection_tools
 
 
 def make_skill(**overrides):
@@ -164,3 +164,50 @@ class TestSessionSkillState:
         session = store.get(sid)
         assert session.skills == []
         assert session.skill_ids == []
+
+    def test_merge_skills_dedupes_and_never_replaces(self):
+        store = AgentSessionStore()
+        sid = store.create(target="https://example.com", phase="recon")
+        store.set_skills(sid, _normalise_skill_context([make_skill(body="# original\n")]))
+        added = store.merge_skills(
+            sid,
+            _normalise_skill_context(
+                [
+                    make_skill(body="# replacement\n"),
+                    make_skill(id="x/second", body="# second\n"),
+                ]
+            ),
+        )
+        assert added == ["x/second"]
+        session = store.get(sid)
+        by_id = {skill["id"]: skill for skill in session.skills}
+        assert "original" in by_id["web-exploit/demo--skill"]["body"]
+        assert session.skill_ids == ["web-exploit/demo--skill", "x/second"]
+
+    def test_merge_skills_is_bounded(self):
+        store = AgentSessionStore()
+        sid = store.create(target="https://example.com", phase="recon")
+        store.set_skills(sid, _normalise_skill_context([make_skill()]))
+        added = store.merge_skills(
+            sid,
+            _normalise_skill_context([make_skill(id=f"x/{i}", body="# doc\n") for i in range(10)]),
+        )
+        assert len(added) == 4
+        assert len(store.get(sid).skills) == 5
+
+    def test_selection_tools_are_stored_not_registered(self):
+        store = AgentSessionStore()
+        sid = store.create(target="https://example.com", phase="recon")
+        tools = _normalise_selection_tools(
+            [
+                {"tool": "nuclei", "capabilities": ["template_scanning"]},
+                {"tool": "nuclei", "capabilities": ["template_scanning"]},
+                {"tool": "", "capabilities": []},
+                "not-a-dict",
+            ]
+        )
+        store.set_selection_tools(sid, tools)
+        session = store.get(sid)
+        assert [entry["tool"] for entry in session.selection_tools] == ["nuclei"]
+        # Storing a selection space is not registering a tool anywhere else.
+        assert not hasattr(session, "tools")

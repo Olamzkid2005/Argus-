@@ -11,7 +11,7 @@ import { LLMPlannerService } from "./llm-service"
 import type { LLMPhaseSuggestionResult, LLMReplanSuggestion } from "./llm-service"
 import type { ProgressEvent } from "../shared/progress"
 import type { GateContext } from "../workflows/tool-registry"
-import { phaseForCapabilities, selectSkillsForPhase } from "../skills/planner-bridge"
+import { phaseForCapabilities, selectSkillsForPhase, loadSkillGuidanceForPlanning } from "../skills/planner-bridge"
 
 /**
  * Workflow phase names that map directly onto the library's phase vocabulary.
@@ -164,6 +164,7 @@ export interface PlannerLLM {
     targetType: string,
     techStack?: string[],
     toolCatalogue?: string,
+    skillGuidance?: string,
   ): Promise<LLMPhaseSuggestionResult>
   suggestReplan(
     target: string,
@@ -177,6 +178,7 @@ export interface PlannerLLM {
       credsConfigured?: boolean
       interactive?: boolean
     }>,
+    skillGuidance?: string,
   ): Promise<LLMReplanSuggestion | null>
   getModelId(): string
 }
@@ -314,7 +316,24 @@ export class WorkflowPlanner {
     emitProgress?.({ type: "llm_planning_start", phase: "initial" })
       try {
         const llmSvc = this.plannerLLM()
-        const result = await llmSvc.suggestPhases(target, targetType, plannerContext.techStack, toolCatalogue)
+        // Skill knowledge reaches the planning decision itself, not only the
+        // worker: capabilities and named tools are still validated by the
+        // registry below, so the guidance can inform but never authorize.
+        const planningGuidance = loadSkillGuidanceForPlanning({
+          target,
+          targetType,
+          capabilities: deterministicCaps.map((cap) => String(cap)),
+          techStack: plannerContext.techStack,
+          findings: plannerContext.findings,
+          hypotheses: plannerContext.hypotheses,
+        })
+        const result = await llmSvc.suggestPhases(
+          target,
+          targetType,
+          plannerContext.techStack,
+          toolCatalogue,
+          planningGuidance.guidance || undefined,
+        )
         if (result.suggestedPhases.length > 0) {
           for (const phase of result.suggestedPhases) {
             llmSuggested.push(...phase.capabilities)
@@ -587,7 +606,21 @@ export class WorkflowPlanner {
         const replanCatalogue = typeof describeAll === "function"
           ? describeAll.call(this.toolRegistry, replanTargetType, replanGateContext)
           : undefined
-        const llmReplan = await llmSvc.suggestReplan(context.target, context.findings, replanCatalogue, [...context.executedCapabilities], context.executionDiagnostics)
+        const llmReplan = await llmSvc.suggestReplan(
+          context.target,
+          context.findings,
+          replanCatalogue,
+          [...context.executedCapabilities],
+          context.executionDiagnostics,
+          loadSkillGuidanceForPlanning({
+            target: context.target,
+            targetType: replanTargetType,
+            capabilities: [...context.executedCapabilities],
+            techStack: context.techStack,
+            findings: context.findings,
+            hypotheses: context.hypotheses,
+          }).guidance || undefined,
+        )
         if (llmReplan && !llmReplan.stopAssessment) {
           for (const raw of llmReplan.nextCapabilities) {
             const cap = guessCapability(raw)

@@ -13,6 +13,7 @@ import { resolveWorkerLlmConfig, type WorkerLlmConfig } from "./model-registry"
 import { provenanceForAction } from "./action-provenance"
 import { SkillRegistry } from "../skills/registry"
 import { SkillLoader } from "../skills/loader"
+import { selectSkillsForPhase } from "../skills/planner-bridge"
 import type { LoadedSkill, SkillReference } from "../skills/types"
 
 /** Shape of the LLM block sent to the worker in `agent_init`. */
@@ -1192,6 +1193,70 @@ export class InProcessExecutor implements PhaseExecutor {
     return { skills: bundle.skills, problems }
   }
 
+  /**
+   * Every tool the registry considers eligible for this phase right now.
+   *
+   * This is the worker's selection space: it is wider than the pre-resolved
+   * pipeline (so skill guidance can pick a different *eligible* tool), but it is
+   * computed by `ToolRegistry.selectBest` with the same target-type and
+   * activation-gate context the deterministic path uses. A tool that fails a
+   * gate never appears here, so offering this set cannot widen eligibility.
+   */
+  private phaseSelectionTools(phase: PhaseExecutionRequest): Array<{ tool: string; capabilities: string[] }> {
+    const byName = new Map<string, { tool: string; capabilities: string[] }>()
+    const partial = this.toolRegistry as Partial<ToolRegistry>
+    const targetType = detectTargetType(phase.target)
+    const gate = gateContextForPhase(phase)
+    if (typeof partial.selectBest === "function") {
+      for (const tool of partial.selectBest(phase.requiredCapabilities as any, targetType, gate)) {
+        byName.set(tool.name, { tool: tool.name, capabilities: [...tool.capabilities] })
+      }
+    } else if (typeof partial.getToolsByCapability === "function") {
+      // Test doubles that predate selectBest: capability lookup is the only
+      // eligibility signal available, so selection stays inside it.
+      for (const cap of phase.requiredCapabilities) {
+        for (const tool of partial.getToolsByCapability(cap as any)) {
+          if (!byName.has(tool.name)) byName.set(tool.name, { tool: tool.name, capabilities: [...tool.capabilities] })
+        }
+      }
+    }
+    return [...byName.values()]
+  }
+
+  /**
+   * Rediscover skills for observations seen since the phase started.
+   *
+   * Returns bounded documents not already delivered. This is fed to the worker
+   * on the next `agent_next`, which uses it only when it replans; it cannot
+   * change the phase's capabilities or make an ineligible tool runnable.
+   */
+  private loadSkillUpdates(
+    phase: PhaseExecutionRequest,
+    findings: NormalizedFinding[],
+    delivered: Set<string>,
+  ): { skills: LoadedSkill[]; problems: string[] } {
+    if (findings.length === 0) return { skills: [], problems: [] }
+    const refs = selectSkillsForPhase({
+      target: phase.target,
+      targetType: detectTargetType(phase.target),
+      capabilities: phase.requiredCapabilities.map((cap) => String(cap)),
+      techStack: (phase.config as { techStack?: string[] } | undefined)?.techStack,
+      findings: findings.map((finding) => ({
+        title: finding.title,
+        subtype: finding.subtype,
+        description: finding.description,
+      })),
+      usedSkillIds: [...delivered],
+      maxSkills: 1,
+    })
+    const fresh = refs.filter((ref) => !delivered.has(ref.id))
+    if (fresh.length === 0) return { skills: [], problems: [] }
+    const registry = SkillRegistry.tryLoad()
+    if (!registry) return { skills: [], problems: [] }
+    const bundle = new SkillLoader(registry).loadAll(fresh)
+    return { skills: bundle.skills, problems: bundle.problems }
+  }
+
   async executeHybrid(phase: PhaseExecutionRequest, options?: ExecutionOptions): Promise<PhaseExecutionResult> {
     const execOptions = { ...this.executionOptions, ...options }
     const startTime = Date.now()
@@ -1245,11 +1310,14 @@ export class InProcessExecutor implements PhaseExecutor {
     // 2. LLM creates plan (or deterministic default for now)
     const skillContext = this.resolvePhaseSkills(phase)
     for (const problem of skillContext.problems) errors.push(problem)
+    const deliveredSkillIds = new Set(skillContext.skills.map((skill) => skill.ref.id))
+    const selectionTools = this.phaseSelectionTools(phase)
     const session = await this.bridge.agentInit({
       target: phase.target,
       phase: phase.phaseId,
       techStack: phase.config?.techStack as string[] | undefined,
       pipeline,
+      selectionTools,
       context: {
         previousFindings: phase.previousPhaseResults,
         ...(skillContext.skills.length > 0 ? { skills: skillContext.skills.map(toWorkerSkill) } : {}),
@@ -1285,6 +1353,9 @@ export class InProcessExecutor implements PhaseExecutor {
     // instead of consuming another plan step. Cleared once the dispatch returns
     // (the action is no longer "uncertain"), and by an observation.
     let pendingActionId: string | undefined
+    // Observation fingerprint at the last rediscovery, so a new finding can pull
+    // a new skill without re-running discovery on every step.
+    let skillFingerprint: string | undefined
     while (!done) {
       if (++iterations >= maxIterations) {
         errors.push(`Hybrid executor exceeded maximum iterations (${maxIterations}) — stopping`)
@@ -1292,11 +1363,23 @@ export class InProcessExecutor implements PhaseExecutor {
       }
       // 3. Get next tool from plan
       // Pass max_iterations so the Python side caps its loop (blocker 32).
+      const fingerprint = `${findings.length}:${findings.slice(-3).map((f) => f.subtype ?? "").join(",")}`
+      let skillUpdates: ReturnType<typeof toWorkerSkill>[] | undefined
+      if (skillFingerprint !== undefined && fingerprint !== skillFingerprint) {
+        const updates = this.loadSkillUpdates(phase, findings, deliveredSkillIds)
+        for (const problem of updates.problems) errors.push(`phase ${phase.phaseId}: skill update unavailable — ${problem}`)
+        if (updates.skills.length > 0) {
+          skillUpdates = updates.skills.map(toWorkerSkill)
+          for (const skill of updates.skills) deliveredSkillIds.add(skill.ref.id)
+        }
+      }
+      skillFingerprint = fingerprint
       const next = await this.bridge.agentNext({
         session_id: session.session_id,
         max_iterations: maxIterations,
         ...(pendingActionId ? { last_action_id: pendingActionId } : {}),
         ...(nextTrigger ? { trigger: nextTrigger } : {}),
+        ...(skillUpdates ? { skill_updates: skillUpdates } : {}),
       })
       if (next.done || !next.tool) {
         done = true
