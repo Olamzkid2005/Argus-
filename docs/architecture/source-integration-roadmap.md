@@ -1,15 +1,23 @@
 # Source integration roadmap — Phase 0 audit and implementation matrix
 
 > **Current-status notice (verified 2026-12-06):** This is a dated audit of the repository at
-> `master` (`5c9e96bb`), partly re-checked on `master` (`dc8895c7`). Its statuses are observations,
-> not guarantees; current source, configuration and tests are authoritative. Re-verify a row before
-> acting on it.
+> `master` (`5c9e96bb`), partly re-checked on `master` (`dc8895c7`) and after the Phase 6/7/9
+> merges at `master` (`ce248ef8`). Its statuses are observations, not guarantees; current source,
+> configuration and tests are authoritative. Re-verify a row before acting on it.
 >
 > **Re-check 2026-12-06:** the Phase 1 rows that still said "Missing"/"Partial" for the
 > model-independence guard and the mock-boundary invariant were stale and now read Implemented; the
 > Phase 2 tracker row said "Not started" while the Phase 2 section said implemented and is now
 > Merged; a Skill Intelligence row (#53/#54) and a Phase 6 row were added; the TS CLI is 13
-> commands, the Python CLI 10, and the test tree is 513 modules.
+> commands, and the test tree is 533 modules.
+>
+> **Post-merge update 2026-12-06 (`master` `ce248ef8`):** Phases 6, 7 and 9 are merged and
+> verified (PRs #56–#58; merge commits `04da9ca7`, `443311b3`, `ec994f3b`; every PR check green
+> apart from the two opt-in jobs that skip by design). The Python CLI is now 12 commands
+> (`coverage` and `lifecycle` were added) and the test tree is 533 modules. Post-merge fixes are
+> `05e9c07d` (policy enforcement and coverage gaps), `0ecd3040` (launcher cleanup assertion),
+> `074baf9f` (keychain read length and stale SQLite handles) and `ce248ef8` (doctor cold-start
+> budget).
 
 Audit date: 2026-12-04 · Branch: `master` (`5c9e96bb`) · Source plan: [`docs/Argus_Architecture_Implementation_Plan.md`](../Argus_Architecture_Implementation_Plan.md)
 
@@ -55,7 +63,7 @@ not confirm a behaviour, the row says so instead of guessing. Searches excluded 
 | Reporting | `reporting/{exporter,html_report,pdf_report,llm_refiner}.py`, `orchestrator_pkg/reporting/`, `compliance_reporting.py`, `compliance_posture_scorer.py`, `Argus-Tui/.../argus/reporting/generator.ts` | HTML/PDF/JSON export, compliance variants, TS generator |
 | Safety and governance | `runtime/preflight.py`, `runtime/governance.py`, `runtime/decision_checkpoint.py`, `agent/action_policy.py`, `feature_flags.py`, `loop_budget_manager.py`, `runtime/engagement_budget.py` | Preflight already includes `_check_scope_config` |
 | Model abstraction | `llm_client.py`, `llm_service.py`, `llm_parser_fallback.py`, `llm_synthesizer.py`, `llm_report_generator.py`, `ai_explainer.py`, `config/constants.py` | `LLMCostConfig.max_cost_usd` currently `5.00`, raised from `0.25` |
-| Testing | `argus-workers/tests/` (**513** modules, `docs/testing/test-inventory.md`), `argus-platform/tests/` | Pytest markers include `unit`, `integration`, `e2e`, `smoke`, `full`, `docker`, `requires_db`, `requires_redis`, plus `group_*` subsystem groups |
+| Testing | `argus-workers/tests/` (**533** modules, `docs/testing/test-inventory.md`), `argus-platform/tests/` | Pytest markers include `unit`, `integration`, `e2e`, `smoke`, `full`, `docker`, `requires_db`, `requires_redis`, plus `group_*` subsystem groups |
 | CI | `.github/workflows/{python-full-suite,lint,encryption-linux,encryption-macos}.yml` | Full suite runs on push/PR to `master` and `Argus-Tui`, plus a weekly schedule |
 
 ---
@@ -212,7 +220,8 @@ cold-reader pass that verifies stored evidence without the originating agent's c
 Commands that exist in `argus-workers/cli/main.py` but are not in the table above: `list`
 (recent engagements), `init` (config + preflight), `health` (tool health), `trends`
 (cross-engagement trend analysis), `graph-coverage` (graph asset coverage against approved
-scope). That is **10 Python CLI commands** total.
+scope), `coverage` (Phase 9 security-coverage report) and `lifecycle` (Phase 7 closeout and
+pre-gate status). That is **12 Python CLI commands** total.
 
 The **TypeScript CLI is a second, independent surface** and is not a wrapper over these:
 `argus/main.ts` registers **13** commands — `assess`, `doctor`, `report`, `resume`, `verify`,
@@ -270,11 +279,13 @@ that ran passed and the two opt-in full-suite jobs were skipped.
 | Pre-flight checks with refusal on failure | `runtime/preflight.py` with `CheckSeverity`, `_check_scope_config`, and 20+ checks | **Implemented** |
 | No agent output can bypass deterministic policy | `agent/action_policy.py`, `runtime/governance.py`, `test_feature_flags.py::TestAutonomousModeDoesNotRelaxScope` | **Implemented** |
 
-**Gap to close:** extend the policy object to testing windows, permitted methods and evidence
-retention, and complete a redaction audit. This is the highest-risk phase and the one the plan calls
-foundational.
+**Gap to close (as audited 2026-12-04):** extend the policy object to testing windows, permitted
+methods and evidence retention, and complete a redaction audit. This is the highest-risk phase and
+the one the plan calls foundational. The policy-object and retention parts are closed by the
+implementation below; the redaction audit remains open.
 
-**Implementation (2026-12-06, `feat/phase-6-engagement-policy-envelope`).** The structured policy now
+**Implementation (2026-12-06, `feat/phase-6-engagement-policy-envelope`; merged as PR #56 at
+`04da9ca7`).** The structured policy now
 exists as validated, versioned data — `runtime/engagement_policy.py`, stored at
 `engagements.metadata.engagement_policy` (no migration) — and is enforced at every seam listed below.
 Design notes and the deliberate coverage limits are in
@@ -301,8 +312,8 @@ Design notes and the deliberate coverage limits are in
 
 ### Phase 7 — Context isolation and assessment lifecycle (S9)
 
-**Status: implemented** on `feat/p7-context-lifecycle`. Contract and implementation matrix:
-`docs/architecture/phase-7-context-lifecycle.md`.
+**Status: implemented and merged** on `master` (PR #57, `443311b3`, 2026-12-06). Contract and
+implementation matrix: `docs/architecture/phase-7-context-lifecycle.md`.
 
 | Principle | Existing implementation | Status |
 |---|---|---|
@@ -322,8 +333,8 @@ behind the deterministic scope check and must not treat a duplicate decision as 
 
 **Integration for Phase 6:** closeout reads authorization only through
 `tools.effective_scope.resolve_effective_scope` and reports it; it never evaluates policy itself.
-When Phase 6 lands its policy envelope, only `PreGateReport.scope_reference`/`authorization_reason`
-need to carry the new reference — no Phase 7 code evaluates policy.
+Phase 6 has landed; only `PreGateReport.scope_reference`/`authorization_reason` carries the policy
+reference — no Phase 7 code evaluates policy.
 
 ---
 
@@ -348,23 +359,34 @@ registries. Cheap, low-risk, and it makes every other phase easier to use.
 
 | Principle | Existing implementation | Status |
 |---|---|---|
-| Six-gap taxonomy extracted from the source | No code, no doc. Search for `gap_taxonomy`/`coverage_matrix` returns nothing | **Missing** |
-| Gaps mapped to existing capabilities | None | **Missing** |
-| Coverage matrix (supported / partial / unsupported categories, tools, validation, evidence) | `cli/cmd/graph_coverage.py` reports discovered-vs-authorised assets; `report --coverage` reports planned-vs-executed phases | **Partial** — two narrow coverage views, not a vulnerability-category matrix |
-| CVE validation in controlled environments | `cve_finder.py`, `cve_cache.py`, `test_fixtures/` vulnerable apps, `live-testing/` | **Partial** |
-| Track discovery → identification → reproduction → validation → evidence → reporting | Verification contracts and `proof_statuses` | **Partial** |
-| Authorised bug-bounty outcomes used as real-world measure | `agent/bugbounty_knowledge/`, `bugbounty` resources | **Partial** |
+| Six-gap taxonomy extracted from the source | The six S11 failure modes (memory, hallucinations, tool use, anchoring, automation bias, loops) are documented in `docs/2026-12-04-agentic-harness-intel.md`, but they are not mapped to Argus controls as a taxonomy | **Partial** — documented, not implemented or tested as a taxonomy |
+| Gaps mapped to existing capabilities | `security_coverage/definitions/capability-mappings.yaml` maps reviewed `primary`/`contributing`/`supporting` contributions to security objectives; the six S11 failure modes have no equivalent mapping | **Partial** |
+| Coverage matrix (supported / partial / unsupported categories, tools, validation, evidence) | `security_coverage/` folds `tool_metrics`, `findings` and `verification_results` into execution states plus capability/execution/evidence/verified dimensions; `argus coverage` and the read-only `coverage_report` MCP tool expose it | **Implemented** — no composite score; derived coverage is never stored |
+| CVE validation in controlled environments | `cve_finder.py`, `cve_cache.py`, `test_fixtures/` vulnerable apps, `live-testing/` | **Partial** — untouched by Phase 9 |
+| Track discovery → identification → reproduction → validation → evidence → reporting | Objective-level coverage references finding ids, `verification_results` evidence refs and artifact paths; browser proofs outside the Python ledger report a stated reason | **Partial** — browser proofs and negative scan artifacts are not persisted as evidence |
+| Authorised bug-bounty outcomes used as real-world measure | `agent/bugbounty_knowledge/`, `bugbounty` resources | **Partial** — untouched by Phase 9 |
 | Unsubmitted findings never counted as paid results | No enforcement | **Missing** |
-| Reproducible results for researchers, not a replacement for judgement | Verification contracts require evidence and prerequisites | **Implemented** |
+| Reproducible results for researchers, not a replacement for judgement | Verification contracts require evidence and prerequisites; coverage separates execution from verification | **Implemented** |
 
-**Gap to close:** define the taxonomy from the source before writing code (the plan forbids
-inventing categories), then express the coverage matrix as data.
+**Gap to close:** the coverage matrix is delivered, but the S11 six-gap failure-mode mapping and
+the bounty/paid-result accounting above remain open. Phase 9's own deferred items are dashboard
+presentation, automatic planner consumption and a SQLite coverage ledger.
 
-**Phase 2 interface (2026-12-05).** `contracts/threat_vocabulary.json` now provides the
-threat-intelligence vocabulary this phase will consume. Phase 9 still owns its coverage taxonomy: it
+**Implementation (2026-12-06, `feature/phase-9-security-coverage-taxonomy`; merged as PR #58 at
+`ec994f3b`).** `security_coverage/` ships a versioned 14-domain, 59-objective taxonomy (39
+supported, 11 planned, 9 unsupported), pinned ATT&CK/WSTG/ASVS/API/Top 10/LLM/CWE cross-references,
+reviewed capability mappings against the Phase 8 registry, and a deterministic engine that reports
+capability, execution, evidence and verification separately, with no composite score. `argus
+coverage`, the read-only `coverage_report` MCP tool and migration `049_coverage_objective_states.sql`
+(annotations only) expose it. Focused verification: 109 coverage tests, 80 registry-compatibility
+tests and 28 test-infrastructure tests pass; ruff is clean; the 75-definition generator check
+passes. PR #58 CI was green apart from the two opt-in jobs that skip by design.
+
+**Phase 2 interface (2026-12-05).** `contracts/threat_vocabulary.json` provides the
+threat-intelligence vocabulary this phase consumes. Phase 9 owns its coverage taxonomy: it
 references a Phase 2 mapping by `technique_id`, `vocabulary_version`, `rule_id` and `rule_version`,
 must not treat an inferred mapping as coverage, and must not re-derive techniques from its coverage
-categories. Phase 9 itself remains unimplemented, and nothing in Phase 2 implements it.
+categories. The merged Phase 9 code honours that interface; nothing in Phase 2 implements Phase 9.
 
 ---
 
@@ -390,7 +412,7 @@ attempt, not a status edit) and the Python-side context reserve.
 Depends entirely on Phases 1–10. The plan's review checklist (one execution boundary, one scope
 enforcement mechanism, memory cannot bypass evidence, discovery reflects real tools) is already
 satisfied for scope and AEE, and is **not** satisfied for memory death conditions and the fix gate,
-because those do not yet exist. No work starts here until Phases 3, 6 and 10 land.
+because those do not yet exist. Phase 6 has landed; no work starts here until Phases 3 and 10 land.
 
 ---
 
@@ -415,7 +437,7 @@ Phase 0  (this document)
   │    └─ Phase 2  threat vocabulary (reuses Phase 9 taxonomy)
   │
   └─ Wave D — integration and hardening
-       └─ Phase 11 (requires Phases 3, 6, 10)
+       └─ Phase 11 (requires Phases 3 and 10; Phase 6 landed)
 ```
 
 **Hard ordering constraints**
@@ -455,7 +477,8 @@ Phase 0  (this document)
 | 7 (deviation) | 2 — threat vocabulary | User-directed to proceed before 9; scoped to a threat vocabulary with a recorded Phase 9 interface and no coverage taxonomy | Medium |
 | 10 | 11 — integration and hardening | Whole-programme validation | Low |
 
-Phase 1 runs continuously alongside all of them.
+Phase 1 runs continuously alongside all of them. Phases 2, 5, 6, 7, 8 and 9 have since been
+delivered; this table remains the record of the sequencing decision, not a current status list.
 
 This order deliberately differs from the plan's numbering. The plan's own instruction is to propose
 the safest order after the audit, not to follow its sequence blindly; the reasoning is that
@@ -477,9 +500,10 @@ reliability and measurement (1, 5) must exist before any autonomy claim (10, 3) 
    guard exist only in TypeScript. Phase 10 and Phase 6 must port behaviour, not duplicate it.
 5. **`--local` SQLite mode is the reference for testability.** Every new capability should run there
    without Docker, Postgres or Redis, or its tests will be skipped in CI.
-6. **Nothing found in this audit maps to MITRE ATT&CK, `llms.txt`, a six-gap taxonomy, memory death
-   conditions, a cold reader or a failure-to-pass gate.** Those are the real gaps, and searching for
-   them returned no implementation.
+6. **Nothing found in this audit mapped to MITRE ATT&CK, `llms.txt`, a six-gap taxonomy, memory death
+   conditions, a cold reader or a failure-to-pass gate.** Phase 2 has since delivered the ATT&CK
+   vocabulary, Phase 8 the generated `llms.txt`, and Phase 9 a coverage matrix; the six-gap
+   taxonomy, memory death conditions, the cold reader and the failure-to-pass gate remain open.
 
 ## 6. Out of scope for this roadmap
 
@@ -534,30 +558,29 @@ than a performance problem.
 |---|---|---|---|---|---|
 | 0 — Audit | **Complete** (2026-12-04) | — | — | — | This document |
 | 8 — Tool discovery | **Complete** | `feat/phase-8-agent-tool-discovery` | #46 | | `heads_up` on `ToolDefinition` + `heads_up_notes()`; authored YAML entries in 15 definitions; MCP listing publishes the same notes; generated `docs/llms.txt`; CI drift check; 3 test modules. Stacked on #45 |
-| 4 — Command surface | Not started — primitives only | | | | Python CLI has 10 commands (`assess`, `scan`, `report`, `list`, `init`, `health`, `resume`, `verify`, `trends`, `graph-coverage`); `scope`, `surface`, `recon`, `chain`, `diff`, `triage`, `remember`, `memory-gc` are still missing. TS CLI (`argus/main.ts`) exposes **13** separate commands. See the Phase 4 matrix |
+| 4 — Command surface | Not started — primitives only (two commands landed with Phases 7 and 9) | | | | Python CLI has 12 commands (`assess`, `scan`, `report`, `list`, `init`, `health`, `resume`, `verify`, `trends`, `graph-coverage`, plus Phase 9 `coverage` and Phase 7 `lifecycle`); `scope`, `surface`, `recon`, `chain`, `diff`, `triage`, `remember`, `memory-gc` are still missing. TS CLI (`argus/main.ts`) exposes **13** separate commands. See the Phase 4 matrix |
 | Skills — Native Skill Intelligence | **Merged and verified** (PRs #53 and #54) | `feat/native-skill-intelligence`, `feat/skill-intelligence-reach` | #53, #54 (merged) | green on `dc8895c7` | Pinned RedCat import (618 of 1,687 skills, licence-audited; the other 1,069 are recorded in `EXCLUSIONS.tsv`), deterministic discovery/ranking, hash-verified bounded loading, planner + worker delivery, eligible-tool selection, mid-phase rediscovery. Skills cannot add or authorize tools, change scope, or write evidence |
 | 5 — Metrics | **Merged and verified** (2026-12-05) | `feat/phase-5-assessment-metrics` | #50 (merged) | Master `4b8ed29b`: every job green, 2 opt-in jobs skipped | `metrics/assessment_metrics.py`: read-only, engagement-scoped SQL over `verification_results`/`findings`/`tool_metrics`/`engagement_budget_usage`; verified labelled agent-path; blocked/unsupported/inconclusive never rejected; malformed reproductions refused; missing data unavailable with a reason. 44 tests (31 PostgreSQL fixtures + 13 database-free contract); 94% database-free line coverage, 96% overall; per-pass, duplicate rate, provider/model and per-finding tokens deferred |
-| 6 — Engagement policy | **In progress** — `feat/phase-6-engagement-policy-envelope` | `feat/phase-6-engagement-policy-envelope` | — | — | Structured, versioned policy resolved from `engagements.metadata.engagement_policy` (`runtime/engagement_policy.py`) and enforced at `authorize_target`, tool dispatch, the AEE boundary, preflight, external transmission and evidence retention. Primitives it builds on: `agent/action_policy.py`, `tools/effective_scope.py` (fail-closed), `tools/scope_validator.py`, `tools/egress_policy.py`, `aee/manager.py::_check_scope` |
-| 7 — Lifecycle | Not started — primitives only | | | | Engagement state and checkpoints exist (`028_create_engagement_states.sql`, `043_engagement_execution_clock.sql`, `044_checkpoints.sql`, `runtime/engagement_state.py`, `checkpoint_manager.py`); the closeout step and read-only pre-gate do not |
-| 9 — Coverage taxonomy | Not started — primitives only | | | | `graph-coverage` command exists for graph asset coverage; there is no security-coverage taxonomy or coverage matrix. Requires source inspection |
+| 6 — Engagement policy | **Merged and verified** (PR #56, `04da9ca7`, 2026-12-06) | `feat/phase-6-engagement-policy-envelope` | #56 (merged) | PR #56 green; post-merge `master` green (`ce248ef8`) | Structured, versioned policy resolved from `engagements.metadata.engagement_policy` (`runtime/engagement_policy.py`) and enforced at `authorize_target`, both tool-dispatch paths, every AEE script dispatch, preflight, external transmission and evidence retention. Remaining: the redaction audit across log sites; AEE `TargetOnly` network confinement is refused as unavailable; rate limits are a lower-only clamp on the existing per-host limiter |
+| 7 — Lifecycle | **Merged and verified** (PR #57, `443311b3`, 2026-12-06) | `feat/p7-context-lifecycle` | #57 (merged) | PR #57 green; post-merge `master` green (`ce248ef8`) | Stage-scoped context (`agent/context_stages.py`, `agent/context_boundary.py`), read-only pre-gate and duplicate-work gate (`runtime/pre_gate.py`), engagement closeout with a durable retryable record (`runtime/closeout.py`, `runtime/closeout_store.py`, migration `049_engagement_closeout.sql`), terminal-path wiring, `engagement_lifecycle` MCP tool and `argus lifecycle` CLI. Cleanup persists evidence before destroying a workspace; cancellation is not completion |
+| 9 — Coverage taxonomy | **Merged and verified** (PR #58, `ec994f3b`, 2026-12-06) | `feature/phase-9-security-coverage-taxonomy` | #58 (merged) | PR #58 green; post-merge `master` green (`ce248ef8`) | 14 domains / 59 objectives (39 supported, 11 planned, 9 unsupported), pinned framework cross-references, reviewed Phase 8 capability mappings, deterministic coverage engine with separate capability/execution/evidence/verified dimensions, `argus coverage`, `coverage_report` MCP tool, migration `049_coverage_objective_states.sql`. 109 focused tests; ruff and generator check pass. Open: S11 six-gap failure-mode mapping, bounty accounting, dashboard, automatic planner consumption, SQLite ledger |
 | 10 — Verification orchestration | Partially implemented | `feat/p6-evidence-verification-contracts` (merged) | — | — | Evidence-driven verification contracts landed: `contracts/verification_contracts.json` (13 contracts), migration `048_verification_contracts.sql`, `database/verification_provenance.py`, `tools/verification_agent.py`, `docs/conformance/evidence-verification-contracts-conformance.md`. Still open per the Phase 10 matrix: the failure-to-pass gate and the Python-side 25% context reserve |
 | 3 — Memory | Not started — primitives only | | | | Journal, checkpointed continuity and compaction exist (`042`–`046` migrations, `agent/continuity_{memory,repository,compactor,context,session}.py`); the invalidation model and cold reader do not |
 | 2 — Threat intelligence | **Merged and verified** (PR #51; on `master` since `eee9a112`) | `feat/phase-2-threat-intelligence` | #51 (merged) | green on `dc8895c7` | `contracts/threat_vocabulary.json` (ATT&CK Enterprise v20.1, 45 techniques, 12 rules), `detection/{vocabulary,mapping,products,cve,footprint}.py`, per-finding CVE applicability (`474154ae`), PostgreSQL first-insert protection. No CVE-specific verification contract exists, so CVE findings correctly stop at `PENDING` |
 | 1 — Testing | **Complete** | `test/phase-1-testing-and-reliability` | #47 (merged) | Merged to `master` at `65c4636c`; PR-head CI green at `8c1494e3` | Eight failures root-caused and fixed; timing baseline recorded; mock-boundary invariants added; isolation reviewed; live model calls blocked in both suites. Phase 0 (#45) and Phase 8 (#46) landed as its ancestors |
-| 11 — Hardening | Blocked | | | | Requires 3, 6, 10 — all three are primitives-only or partial as of the rows above |
+| 11 — Hardening | Blocked | | | | Requires 3 and 10; Phase 6 is merged |
 
 Update this table at the end of every phase with: implemented capabilities, files and services
 changed, tests executed and their results, commit SHA, pull request, CI status and remaining issues.
 
-### CI baseline — current `master` is green (`dc8895c7`, 2026-12-05)
+### CI baseline — current `master` is green (`ce248ef8`, 2026-12-06)
 
 | Check | Result |
 |---|---|
-| `Python Workers (tests)` | pass — 7,653 passed, 350 skipped, 142 deselected, 14 xfailed, 0 failed |
-| `Python Workers (full suite)` (own workflow, PostgreSQL + Redis) | pass — 7,691 passed, 346 skipped, 14 xfailed, 0 failed |
-| `Python Workers (graph repository, PostgreSQL)` | pass — 267 run, 0 skipped |
-| collection-order randomized 101 / 202 / 303 | pass |
-| `unit (linux)`, `typecheck`, `lint (javascript)`, `smoke`, ruff, tool-definitions, YAML, lockfile, fixture smoke | pass |
+| `lint` workflow — Python Workers tests, graph/PostgreSQL, collection-order 101/202/303, ruff, unit (linux), typecheck, JS lint, smoke, tool definitions, YAML, lockfile, fixture smoke | pass — run [47704982663](https://github.com/Olamzkid2005/Argus-/actions/runs/47704982663) |
+| `encryption (Linux)` | pass — run [47704982623](https://github.com/Olamzkid2005/Argus-/actions/runs/47704982623) |
+| `encryption (macOS)` | pass — run [47704982606](https://github.com/Olamzkid2005/Argus-/actions/runs/47704982606) |
+| `Python Workers (full suite)` (own workflow, PostgreSQL + Redis) | pass at `05e9c07d` — run [47698480491](https://github.com/Olamzkid2005/Argus-/actions/runs/47698480491); the later commits changed only `Argus-Tui` TypeScript code and tests, so this workflow did not re-run |
 | DB/Redis/E2E full suite, fixture full matrix | **skipped by design** (`if: schedule \|\| workflow_dispatch`) — not passing evidence |
 
 The ruff `I001` failure in `tests/test_skill_guidance.py` was fixed by `84fa925d`; the
