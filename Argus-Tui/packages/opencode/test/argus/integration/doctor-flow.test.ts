@@ -8,7 +8,11 @@
  */
 import { describe, expect, test } from "bun:test"
 
-const TIMEOUT_MS = 30000
+// The first doctorCommand() call cold-probes the toolchain (version commands
+// run in small batches with a 5s cap each). On a machine with many security
+// tools installed that is slower than the 30s a warm repeat takes; later tests
+// reuse the pass/version caches. Budget for the cold pass.
+const TIMEOUT_MS = 90_000
 
 describe("doctor full-pipeline integration", () => {
   test("doctorCommand returns exactly 14 checks by default", async () => {
