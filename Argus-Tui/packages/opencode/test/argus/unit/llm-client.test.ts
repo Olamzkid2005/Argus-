@@ -26,7 +26,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function captureFetch(): { urls: string[]; bodies: Array<Record<string, unknown>> } {
   const captured = { urls: [] as string[], bodies: [] as Array<Record<string, unknown>> }
-  const handler: typeof fetch = async (input, init) => {
+  const handler = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     captured.urls.push(urlOf(input))
     const body = typeof init?.body === "string" ? init.body : "{}"
     const parsed: unknown = JSON.parse(body)
@@ -36,7 +36,9 @@ function captureFetch(): { urls: string[]; bodies: Array<Record<string, unknown>
       { status: 200, headers: { "Content-Type": "application/json" } },
     )
   }
-  globalThis.fetch = handler
+  // Bun's fetch type carries a `preconnect` member; keep it so the mock is a
+  // complete replacement without an unsafe cast (CI typecheck enforces this).
+  globalThis.fetch = Object.assign(handler, { preconnect: realFetch.preconnect })
   return captured
 }
 
