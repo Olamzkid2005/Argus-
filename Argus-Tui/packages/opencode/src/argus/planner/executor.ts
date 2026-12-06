@@ -570,6 +570,10 @@ export class InProcessExecutor implements PhaseExecutor {
   private blitzEnabled = false
   private blitzObserver: BlitzObserver | null = null
   private blitzShouldStop: (() => boolean) | null = null
+  /** One id per assessment run so its phases share a token allowance. */
+  private blitzRunId: string | null = null
+  /** Blitz fallbacks observed while executing the current phase. */
+  private blitzPhaseDegradations: string[] = []
   /** Cross-tool rate limiter (blocker 44). */
   private rateLimiter: CrossToolRateLimiter = new CrossToolRateLimiter()
   /** Target throttle tracker for 429/503 backoff (blocker 45). */
@@ -648,10 +652,16 @@ export class InProcessExecutor implements PhaseExecutor {
   }
 
   /** Activate (or deactivate) adaptive Blitz execution for this run. */
-  setBlitzMode(enabled: boolean, observer?: BlitzObserver, shouldStop?: () => boolean): void {
+  setBlitzMode(
+    enabled: boolean,
+    observer?: BlitzObserver,
+    shouldStop?: () => boolean,
+    runId?: string,
+  ): void {
     this.blitzEnabled = enabled
     this.blitzObserver = observer ?? null
     this.blitzShouldStop = shouldStop ?? null
+    this.blitzRunId = runId ?? this.blitzRunId
   }
 
   setExecutionOptions(options: ExecutionOptions): void {
@@ -798,8 +808,9 @@ export class InProcessExecutor implements PhaseExecutor {
     }
 
     if (this.blitzEnabled) {
+      this.blitzPhaseDegradations = []
       const blitzResult = await this.executeBlitz(phase, execOptions)
-      if (blitzResult) return blitzResult
+      if (blitzResult) return this.withBlitzDegradations(blitzResult)
       if (execOptions.verbose) {
         console.log(`[executor] Phase ${phase.phaseId}: Blitz did not orchestrate — running the ordinary phase`)
       }
@@ -807,7 +818,7 @@ export class InProcessExecutor implements PhaseExecutor {
 
     if (phase.toolExecution === "llm_driven") {
       if (execOptions.verbose) console.log(`[executor] Phase ${phase.phaseId}: hybrid (LLM-driven) execution`)
-      return this.executeHybrid(phase, execOptions)
+      return this.withBlitzDegradations(await this.executeHybrid(phase, execOptions))
     }
 
     this.phaseCount++
@@ -1129,7 +1140,7 @@ export class InProcessExecutor implements PhaseExecutor {
           result.skippedReason ?? result.errors[0],
         )
         if (result.failFast) {
-          return {
+          return this.withBlitzDegradations({
             phaseId: phase.phaseId,
             status: "failed",
             findings,
@@ -1137,12 +1148,12 @@ export class InProcessExecutor implements PhaseExecutor {
             errors,
             durationMs: Date.now() - startTime,
             actionRecords,
-          }
+          })
         }
       }
     }
 
-    return {
+    return this.withBlitzDegradations({
       phaseId: phase.phaseId,
       status: errors.length > 0 && findings.length > 0 ? "partial" : errors.length > 0 && findings.length === 0 ? "failed" : "completed",
       findings,
@@ -1150,7 +1161,7 @@ export class InProcessExecutor implements PhaseExecutor {
       errors,
       durationMs: Date.now() - startTime,
       actionRecords,
-    }
+    })
   }
 
   /**
@@ -1343,15 +1354,37 @@ export class InProcessExecutor implements PhaseExecutor {
   ): Promise<PhaseExecutionResult | null> {
     if (!this.blitzObserver) return null
     const remaining = this.phaseDeadline > 0 ? this.phaseDeadline - Date.now() : this.maxPhaseDurationMs
+    // One run id per executor so every phase of this assessment draws from the
+    // same shared token allowance in the worker.
+    this.blitzRunId ??= `blitz-${crypto.randomUUID()}`
+    const llm = await this.workerLlm()
     return runBlitzPhase({
       bridge: this.bridge,
       toolRegistry: this.toolRegistry,
       phase,
       remainingMs: remaining,
       emitProgress: (event) => this.emitProgress?.(event),
-      observe: (activity) => this.blitzObserver?.(activity),
+      observe: (activity) => {
+        // Keep every fallback so the phase result (and therefore the run's
+        // `degradations`) can report it, rather than only the TUI log.
+        if (activity.kind === "degraded") {
+          this.blitzPhaseDegradations.push(activity.message)
+        }
+        this.blitzObserver?.(activity)
+      },
       shouldCancel: this.blitzShouldStop ?? undefined,
+      runId: this.blitzRunId ?? undefined,
+      ...(llm?.llm ? { llm: llm.llm } : {}),
     })
+  }
+
+  /** Attach any Blitz fallbacks observed during this phase to its result. */
+  private withBlitzDegradations(result: PhaseExecutionResult): PhaseExecutionResult {
+    if (this.blitzPhaseDegradations.length > 0) {
+      const merged = [...new Set([...(result.degradations ?? []), ...this.blitzPhaseDegradations])]
+      return { ...result, degradations: merged }
+    }
+    return result
   }
 
   async executeHybrid(phase: PhaseExecutionRequest, options?: ExecutionOptions): Promise<PhaseExecutionResult> {

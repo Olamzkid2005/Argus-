@@ -76,6 +76,20 @@ export interface PhaseExecutionResult {
   hypotheses?: Hypothesis[]
   /** Tool-level provenance for the actions issued while running this phase. */
   actionRecords?: import("./executor").HybridActionRecord[]
+  /**
+   * Blitz orchestration failures that made this phase fall back to ordinary
+   * execution. Propagated into the run's `degradations` so a fallback is never
+   * reported as a clean Blitz phase.
+   */
+  degradations?: string[]
+  /** Shared token-allowance state when this phase ran through Blitz. */
+  usage?: {
+    max_total_tokens?: number
+    tokens_used?: number
+    remaining?: number
+    uncapped?: boolean
+    exhausted?: boolean
+  }
 }
 
 export interface AssessmentPlan {

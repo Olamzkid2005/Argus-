@@ -140,8 +140,37 @@ describe("InProcessExecutor Blitz mode", () => {
     const result = await executor.execute(makePhase())
 
     expect(activities.find((a) => a.kind === "degraded")?.message).toContain("provider down")
+    // The fallback must reach the phase result so the run can report it.
+    expect(result.degradations?.join(" ")).toContain("provider down")
     expect(normalCalls).toBeGreaterThan(0)
     expect(result.status).not.toBe("failed")
+  })
+
+  test("a deliberate no-delegation decision is not a degradation", async () => {
+    const bridge = makeBridge(async () => ({
+      phase: "scan",
+      activated: true,
+      degraded: false,
+      decision: { delegate: false, reasoning: "no specialist work needed", agents: [] },
+      reports: [],
+      findings: [],
+    })) as any
+    let normalCalls = 0
+    bridge.callTool = async () => {
+      normalCalls++
+      return { success: true, data: [], durationMs: 10 }
+    }
+    const executor = new InProcessExecutor(new MockToolRegistry() as any, bridge, new ConfidenceEngine())
+    executor.loadGates("test")
+    const activities: Array<{ kind: string; message: string }> = []
+    executor.setBlitzMode(true, (activity) => activities.push(activity))
+
+    const result = await executor.execute(makePhase())
+
+    expect(activities.map((a) => a.kind)).toContain("no_delegation")
+    expect(activities.map((a) => a.kind)).not.toContain("degraded")
+    expect(result.degradations ?? []).toHaveLength(0)
+    expect(normalCalls).toBeGreaterThan(0)
   })
 
   test("does not touch Blitz when the mode is off", async () => {

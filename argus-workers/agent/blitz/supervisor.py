@@ -28,6 +28,7 @@ from .models import (
     BlitzLimits,
     BlitzPhaseResult,
     BlitzPlanError,
+    UsageMeter,
 )
 from .planner import BlitzPlanner, PhaseContext
 from .synthesis import synthesize
@@ -36,16 +37,11 @@ from .synthesis import synthesize
 @dataclass
 class _RunState:
     cancelled: bool = False
-    tool_executions: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def spend(self, budget: int) -> bool:
+    def cancel(self) -> None:
         with self.lock:
-            if budget and self.tool_executions >= budget:
-                self.cancelled = True
-                return False
-            self.tool_executions += 1
-            return True
+            self.cancelled = True
 
 
 class _CancelSignal(Exception):
@@ -93,9 +89,19 @@ class PhaseSupervisor:
     phase_index: int = 0
     phase_total: int = 0
     cache_mode: str | None = None
+    #: Shared token allowance for the whole assessment. When omitted a private
+    #: meter is created so standalone use still has a usage ceiling. Every
+    #: planner, review and subagent call records into the same meter.
+    usage: UsageMeter | None = None
 
     _planner: BlitzPlanner | None = None
     _state: _RunState = field(default_factory=_RunState)
+    _deadline: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.usage is None:
+            self.usage = UsageMeter.for_limits(self.limits)
+        self._deadline = time.time() + self.limits.phase_timeout_seconds
 
     # ── construction helpers ──────────────────────────────────────────────
 
@@ -140,7 +146,9 @@ class PhaseSupervisor:
     def planner(self) -> BlitzPlanner:
         if self._planner is None:
             self._planner = BlitzPlanner(
-                llm_service=self.llm_service, limits=self.limits
+                llm_service=self.llm_service,
+                limits=self.limits,
+                usage=self.usage,
             )
         return self._planner
 
@@ -148,6 +156,8 @@ class PhaseSupervisor:
 
     def _cancelled(self) -> bool:
         if self._state.cancelled:
+            return True
+        if self._deadline and time.time() > self._deadline:
             return True
         return bool(self.should_cancel and self.should_cancel())
 
@@ -224,15 +234,17 @@ class PhaseSupervisor:
 
     # ── agent execution ───────────────────────────────────────────────────
 
-    def _record_execution(self, _record: Any) -> None:
-        """Count one tool execution against the phase-wide safeguard."""
-        if not self._state.spend(self.limits.max_tool_executions):
-            events.emit_degraded(
-                self.engagement_id,
-                self.phase,
-                "phase-wide tool execution safeguard reached — agents stop "
-                "starting new tool runs (ARGUS_BLITZ_MAX_TOOL_EXECUTIONS)",
-            )
+    def _tokens_exhausted(self) -> bool:
+        """True once the shared token allowance is spent.
+
+        Reaching it stops *new* investigation work; it never cancels completed
+        agent results or changes authorization/timeout behaviour.
+        """
+        return bool(self.usage is not None and self.usage.exhausted())
+
+    def _record_usage(self, input_tokens: int, output_tokens: int) -> None:
+        if self.usage is not None:
+            self.usage.record(input_tokens, output_tokens)
 
     def _run_agent(
         self,
@@ -252,7 +264,8 @@ class PhaseSupervisor:
             prior_findings=self.prior_findings,
             memory=self.memory,
             should_cancel=self._cancelled,
-            on_execution=self._record_execution,
+            usage=self.usage,
+            tokens_exhausted=self._tokens_exhausted,
         )
         return agent.run()
 
@@ -267,13 +280,29 @@ class PhaseSupervisor:
             return []
         workers = max(1, min(self.limits.max_concurrent_agents, len(agents)))
         reports: list[BlitzAgentReport] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(self._run_agent, spec, engine, catalogue): spec for spec in agents}
-            done: set[concurrent.futures.Future] = set()
-            try:
-                for future in concurrent.futures.as_completed(
-                    futures, timeout=max(deadline - time.time(), 1.0)
-                ):
+        # Not a context manager: `ThreadPoolExecutor.__exit__` waits for running
+        # tasks, which would make the phase deadline unenforceable. On timeout
+        # or cancellation we stop waiting, record the unfinished agents, and
+        # keep every report that already completed.
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        futures = {pool.submit(self._run_agent, spec, engine, catalogue): spec for spec in agents}
+        done: set[concurrent.futures.Future] = set()
+        stop_reason = ""
+        try:
+            pending = set(futures)
+            while pending:
+                if self._cancelled():
+                    stop_reason = "cancelled"
+                    break
+                timeout = max(deadline - time.time(), 0.0)
+                if timeout <= 0:
+                    stop_reason = "timeout"
+                    break
+                finished, pending = concurrent.futures.wait(
+                    pending, timeout=min(timeout, 1.0),
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for future in finished:
                     done.add(future)
                     spec = futures[future]
                     try:
@@ -290,26 +319,32 @@ class PhaseSupervisor:
                                 target=self.target,
                             )
                         )
-            except concurrent.futures.TimeoutError:
-                self._state.cancelled = True
-                for future, spec in futures.items():
-                    if future in done:
-                        continue
-                    future.cancel()
-                    reports.append(
-                        BlitzAgentReport(
-                            agent_id=spec.id,
-                            role=spec.role,
-                            phase=self.phase,
-                            objective=spec.objective,
-                            status="timeout",
-                            errors=[
-                                "agent exceeded the phase deadline; its finished "
-                                "evidence was not lost"
-                            ],
-                            target=self.target,
-                        )
+        finally:
+            if stop_reason:
+                self._state.cancel()
+            for future, spec in futures.items():
+                if future in done:
+                    continue
+                future.cancel()
+                reports.append(
+                    BlitzAgentReport(
+                        agent_id=spec.id,
+                        role=spec.role,
+                        phase=self.phase,
+                        objective=spec.objective,
+                        status=(
+                            "cancelled" if stop_reason == "cancelled" else "timeout"
+                        ),
+                        errors=[
+                            "agent stopped before finishing; its finished evidence "
+                            "was preserved"
+                        ],
+                        target=self.target,
                     )
+                )
+            # Do not block on in-flight threads; they stop at their next
+            # cooperative cancellation/deadline check.
+            pool.shutdown(wait=False, cancel_futures=True)
         return reports
 
     # ── public entry point ────────────────────────────────────────────────
@@ -322,7 +357,10 @@ class PhaseSupervisor:
         events.emit_phase_started(
             self.engagement_id, self.phase, self.target, self.limits.as_dict()
         )
-        deadline = started + self.limits.phase_timeout_seconds
+        deadline = started + min(
+            self.limits.phase_timeout_seconds,
+            self.limits.execution_deadline_seconds,
+        )
         resumed = self._resumed_reports(self.load_resume_state())
 
         try:
@@ -367,10 +405,26 @@ class PhaseSupervisor:
 
         wave = 0
         spawned: set[str] = set()
-        while plan.delegate and plan.agents and wave < self.limits.max_waves:
+        # No wave ceiling: the LLM decides how many waves the work needs. The
+        # engagement-wide agent/tool budgets, the overall deadline and
+        # cancellation bound the loop instead.
+        while plan.delegate and plan.agents:
             if self._cancelled() or time.time() > deadline:
                 result.cancelled = True
                 result.errors.append("phase cancelled before the next wave")
+                break
+            if self._tokens_exhausted():
+                result.errors.append(
+                    "shared token allowance reached "
+                    "(ARGUS_BLITZ_MAX_TOTAL_TOKENS) — no further investigation "
+                    "was started"
+                )
+                break
+            newly_spawned = [a for a in plan.agents if a.id not in spawned]
+            if not newly_spawned:
+                result.errors.append(
+                    "wave requested only agents that already ran; stopping"
+                )
                 break
             result.waves.append(plan)
             events.emit_wave(
@@ -380,7 +434,6 @@ class PhaseSupervisor:
                 agent_count=len(plan.agents),
                 reason=plan.reasoning or "delegation requested",
             )
-            newly_spawned = [a for a in plan.agents if a.id not in spawned]
             spawned.update(a.id for a in newly_spawned)
 
             wave_reports: list[BlitzAgentReport] = [
@@ -395,20 +448,13 @@ class PhaseSupervisor:
             self._save_checkpoint(result)
 
             wave += 1
-            if wave >= self.limits.max_waves:
+            if self._tokens_exhausted():
                 result.errors.append(
-                    f"stopped at the configured wave safeguard ({self.limits.max_waves}) — "
-                    "later investigations were not spawned"
+                    "shared token allowance reached "
+                    "(ARGUS_BLITZ_MAX_TOTAL_TOKENS) — no further investigation "
+                    "waves were started"
                 )
                 break
-
-            agents_remaining = 0
-            if self.limits.max_agents_per_phase:
-                agents_remaining = max(
-                    self.limits.max_agents_per_phase - len(spawned), 0
-                )
-            else:
-                agents_remaining = len(spawned) or 1
             if self._cancelled() or time.time() > deadline:
                 result.cancelled = True
                 break
@@ -419,7 +465,6 @@ class PhaseSupervisor:
                     reports=wave_reports,
                     synthesis=result.synthesis,
                     existing_ids=spawned,
-                    agents_remaining=agents_remaining,
                     cancelled=self._cancelled(),
                 )
             except BlitzPlanError as exc:
@@ -468,6 +513,12 @@ class PhaseSupervisor:
                 "findings": [],
                 "decision": "no_delegation",
             }
+        if self.usage is not None:
+            result.usage = self.usage.as_dict()
+            if self._tokens_exhausted():
+                result.early_stop = (
+                    "shared token allowance reached (ARGUS_BLITZ_MAX_TOTAL_TOKENS)"
+                )
         result.duration_ms = int((time.time() - started) * 1000)
         # Persist the terminal state. A cancelled phase stays resumable
         # (completed=False); a phase that ran to the end is marked complete so a

@@ -15,6 +15,7 @@ from .models import (
     BlitzPlan,
     BlitzPlanError,
     BlitzToolExecution,
+    UsageMeter,
     parse_plan,
 )
 from .planner import BlitzPlanner, PhaseContext
@@ -36,6 +37,7 @@ __all__ = [
     "BlitzPlanError",
     "BlitzPlanner",
     "BlitzToolExecution",
+    "UsageMeter",
     "PhaseContext",
     "PhaseSupervisor",
     "blitz_cancelled",

@@ -1373,6 +1373,11 @@ export class WorkersBridge {
       phase_index?: number
       phase_total?: number
       cache_mode?: string
+      run_id?: string
+      llm?: unknown
+      findings?: Array<Record<string, unknown>>
+      recon?: Record<string, unknown>
+      notes?: string[]
     },
     timeoutMs = 2_100_000,
   ): Promise<any> {

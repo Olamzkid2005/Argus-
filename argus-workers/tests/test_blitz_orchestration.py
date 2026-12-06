@@ -506,34 +506,95 @@ def test_scope_enforcement_blocks_out_of_scope_agent_actions():
     assert "scope" in (report.tool_executions[0].error or "").lower()
 
 
+def _citing_llm(*, verification_status=None):
+    """Fake LLM that executes one tool, then cites the id the prompt reports."""
+
+    import re
+
+    class CitingLLM(FakeLLM):
+        def chat_json(self, system_prompt, user_prompt, max_tokens=500, **kwargs):
+            if "one of several agents working in parallel" not in system_prompt:
+                return super().chat_json(system_prompt, user_prompt, max_tokens)
+            match = re.search(r'"execution_id": "([^"]+)"', user_prompt)
+            if match:
+                entry = {
+                    "title": "Evidence-backed finding",
+                    "type": "SQLi",
+                    "endpoint": "https://target.test",
+                    "severity": "HIGH",
+                    "confidence": 0.8,
+                    "evidence_refs": [match.group(1)],
+                }
+                if verification_status:
+                    entry["verification_status"] = verification_status
+                return decision(findings=[entry], complete=True)
+            return decision(
+                action={
+                    "tool": "httpx",
+                    "arguments": {"target": "https://target.test"},
+                }
+            )
+
+    return CitingLLM
+
+
 def test_every_execution_is_recorded_on_the_aee_boundary():
     spec = agent_payload("aee-agent")
-    llm = FakeLLM([
+    llm = _citing_llm()([
         plan_payload("recon", [spec]),
-        decision(action={"tool": "httpx", "arguments": {"target": "https://target.test"}}),
-        decision(complete=True),
         plan_payload("recon", [], delegate=False),
     ])
     executed = []
     supervisor, state = make_supervisor(llm, executed)
-    supervisor.run()
+    result = supervisor.run()
 
     assert len(state.records) == 1
     assert state.records[0].tool == "httpx"
     assert state.records[0].execution_id
+    # The evidence id in the agent report must be the *actual* AEE execution
+    # record id, not a synthetic label: it has to resolve to a persisted record.
+    report = result.reports[0]
+    assert report.tool_executions[0].execution_id == state.records[0].execution_id
+    persisted_ids = {record.execution_id for record in state.records}
+    finding = result.findings[0]
+    assert finding["evidence_refs"]
+    assert set(finding["evidence_refs"]) <= persisted_ids
+    assert finding["evidence"]["execution_ids"] == [state.records[0].execution_id]
 
 
-def test_agent_safeguards_cap_runaway_plans_and_cancellation_stops_dispatch():
-    too_many = [agent_payload(f"a-{i}") for i in range(4)]
-    llm = FakeLLM([plan_payload("recon", too_many)])
-    executed = []
-    supervisor, _ = make_supervisor(
-        llm, executed, limits=BlitzLimits(max_agents_per_phase=2)
-    )
+def test_unsupported_confirmation_claim_stays_suspected():
+    spec = agent_payload("claiming-agent")
+    llm = _citing_llm(verification_status="confirmed")([
+        plan_payload("recon", [spec]),
+        plan_payload("recon", [], delegate=False),
+    ])
+    supervisor, _ = make_supervisor(llm, [])
     result = supervisor.run()
-    assert result.degraded is True
-    assert "safeguard" in result.degraded_reason
-    assert executed == []
+
+    finding = result.findings[0]
+    # A successful tool run is evidence, not verification. The agent's own
+    # "confirmed" claim must not survive the verification boundary.
+    assert finding["verification_status"] == "suspected"
+    assert finding.get("claimed_verification_status") == "confirmed"
+    assert result.synthesis["confirmed"] == 0
+    assert result.synthesis["suspected"] >= 1
+
+
+def test_many_agents_are_allowed_and_cancellation_stops_dispatch():
+    # There is no per-phase agent ceiling: the LLM may create as many agents as
+    # the phase needs. (The shared token allowance, not an agent count, is the
+    # usage limit.)
+    many = [agent_payload(f"a-{i}") for i in range(4)]
+    llm = FakeLLM([
+        plan_payload("recon", many),
+        *[decision(complete=True) for _ in many],
+        plan_payload("recon", [], delegate=False),
+    ])
+    executed = []
+    supervisor, _ = make_supervisor(llm, executed, limits=BlitzLimits())
+    result = supervisor.run()
+    assert result.degraded is False
+    assert len(result.reports) == 4
 
     spec = agent_payload("cancel-agent")
     llm2 = FakeLLM([
@@ -546,6 +607,30 @@ def test_agent_safeguards_cap_runaway_plans_and_cancellation_stops_dispatch():
     result2 = supervisor2.run()
     assert result2.cancelled is True
     assert result2.reports == []
+
+
+def test_shared_token_allowance_stops_new_investigation_visibly():
+    from agent.blitz.models import UsageMeter
+
+    spec = agent_payload("token-agent")
+    llm = FakeLLM([
+        plan_payload("recon", [spec]),
+        decision(action={"tool": "httpx", "arguments": {"target": "https://target.test"}}),
+        decision(complete=True),
+        plan_payload("recon", [], delegate=False),
+    ])
+    meter = UsageMeter(max_total_tokens=5)
+    supervisor, _ = make_supervisor(llm, [])
+    supervisor.usage = meter
+    # The planner call already spends the allowance, so the phase must stop
+    # after planning and report why, rather than silently looking finished.
+    meter.record(10, 10)
+    result = supervisor.run()
+
+    assert result.early_stop
+    assert "token allowance" in result.early_stop.lower()
+    assert result.usage["exhausted"] is True
+    assert result.usage["tokens_used"] == 20
 
 
 def test_planning_failure_degrades_visibly():
@@ -785,3 +870,27 @@ def test_agent_runner_rejects_findings_without_evidence():
     report = agent.run()
     assert report.findings == []
     assert report.rejected_findings
+
+
+def test_usage_meter_records_provider_tokens_and_uncapped_disables_only_the_cap():
+    from agent.blitz.models import UsageMeter
+
+    class Svc:
+        def chat_json(self, system_prompt, user_prompt, max_tokens=500, on_usage=None):
+            if on_usage is not None:
+                on_usage(100, 50)
+            return {"ok": True}
+
+    capped = UsageMeter(max_total_tokens=100)
+    capped.call(Svc(), system_prompt="s", user_prompt="u", max_tokens=10)
+    assert capped.tokens_used == 150
+    assert capped.exhausted() is True
+    assert capped.remaining() == 0
+    assert capped.as_dict()["exhausted"] is True
+
+    uncapped = UsageMeter(max_total_tokens=0)
+    uncapped.call(Svc(), system_prompt="s", user_prompt="u", max_tokens=10)
+    assert uncapped.tokens_used == 150
+    assert uncapped.exhausted() is False
+    assert uncapped.remaining() == -1
+    assert uncapped.as_dict()["uncapped"] is True

@@ -12,7 +12,7 @@ import logging
 import threading
 from typing import Any
 
-from .models import BlitzLimits, BlitzPhaseResult
+from .models import BlitzLimits, BlitzPhaseResult, UsageMeter
 from .supervisor import PhaseSupervisor
 
 logger = logging.getLogger(__name__)
@@ -21,6 +21,24 @@ logger = logging.getLogger(__name__)
 #: same one the ReAct agent loop honours, so cancellation has one source.
 _CANCELLED: set[str] = set()
 _CANCEL_LOCK = threading.Lock()
+
+#: One shared token allowance per Blitz run. Phases of the same run (identified
+#: by the driver's run id) draw from the same meter, so the allowance covers the
+#: whole assessment rather than resetting per phase.
+_METERS: dict[str, UsageMeter] = {}
+_METERS_LOCK = threading.Lock()
+
+
+def _meter_for(
+    run_id: Any, engagement_id: str, limits: BlitzLimits
+) -> UsageMeter:
+    key = str(run_id or engagement_id or "blitz")
+    with _METERS_LOCK:
+        meter = _METERS.get(key)
+        if meter is None or meter.max_total_tokens != limits.max_total_tokens:
+            meter = UsageMeter.for_limits(limits)
+            _METERS[key] = meter
+        return meter
 
 
 def request_blitz_cancel(engagement_id: str) -> None:
@@ -42,17 +60,23 @@ def blitz_cancelled(engagement_id: str) -> bool:
 def _tool_catalogue(
     server: Any,
     phase: str,
-    allowed_tools: tuple[str, ...],
+    allowed_tools: tuple[str, ...] | None,
 ) -> tuple[dict[str, Any], ...]:
-    """Permitted tools for this phase, narrowed by the caller when it says so."""
+    """Permitted tools for this phase.
+
+    ``allowed_tools is None`` means the caller supplied no allowlist, so the
+    phase-compatible tools are used. An explicit allowlist (including an empty
+    one) is authoritative and fails closed: an empty list permits no tools.
+    """
     tools = getattr(server, "_tools", {}) or {}
-    allowed = set(allowed_tools)
+    allowed = None if allowed_tools is None else set(allowed_tools)
     catalogue: list[dict[str, Any]] = []
     for name, definition in tools.items():
-        if allowed and name not in allowed:
-            continue
         phases = tuple(getattr(definition, "phases", ()) or ())
-        if not allowed and phases and phase not in phases:
+        if allowed is not None:
+            if name not in allowed:
+                continue
+        elif phases and phase not in phases:
             continue
         catalogue.append(
             {
@@ -132,9 +156,14 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
             "findings": [],
         }
 
-    allowed_tools = tuple(
-        str(name) for name in (params.get("allowed_tools") or ()) if str(name).strip()
-    )
+    raw_allowed = params.get("allowed_tools")
+    # Distinguish "no allowlist supplied" (None) from "explicitly empty" (()).
+    if "allowed_tools" in params and raw_allowed is not None:
+        allowed_tools: tuple[str, ...] | None = tuple(
+            str(name) for name in raw_allowed if str(name).strip()
+        )
+    else:
+        allowed_tools = None
     capabilities = tuple(
         str(cap) for cap in (params.get("capabilities") or ()) if str(cap).strip()
     )
@@ -152,10 +181,9 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
     overrides = params.get("limits")
     if isinstance(overrides, dict):
         limits = BlitzLimits(
-            max_agents_per_phase=int(
-                overrides.get("max_agents_per_phase", limits.max_agents_per_phase)
+            max_total_tokens=int(
+                overrides.get("max_total_tokens", limits.max_total_tokens)
             ),
-            max_waves=int(overrides.get("max_waves", limits.max_waves)),
             max_concurrent_agents=int(
                 overrides.get("max_concurrent_agents", limits.max_concurrent_agents)
             ),
@@ -168,8 +196,10 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
             phase_timeout_seconds=float(
                 overrides.get("phase_timeout_seconds", limits.phase_timeout_seconds)
             ),
-            max_tool_executions=int(
-                overrides.get("max_tool_executions", limits.max_tool_executions)
+            execution_deadline_seconds=float(
+                overrides.get(
+                    "execution_deadline_seconds", limits.execution_deadline_seconds
+                )
             ),
         )
 
@@ -186,6 +216,22 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
             ),
             "findings": [],
         }
+
+    # Adopt the operator-selected model the driver handed down. The hybrid path
+    # does this in agent_init; Blitz must use the same configured provider and
+    # model instead of silently falling back to the worker's env default.
+    llm_block = params.get("llm")
+    if llm_block is not None:
+        try:
+            from config.llm_env import set_worker_llm_config
+
+            set_worker_llm_config(llm_block)
+        except Exception as exc:  # noqa: BLE001 — fall back to worker config
+            logger.warning(
+                "Ignoring invalid Blitz llm block; using this worker's LLM "
+                "configuration: %s",
+                exc,
+            )
 
     try:
         from llm_client import LLMClient
@@ -222,6 +268,7 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
         memory = None
 
     catalogue = _tool_catalogue(server, phase, allowed_tools)
+    usage = _meter_for(params.get("run_id"), engagement_id, limits)
 
     def _execute(name: str, arguments: dict[str, Any], timeout: float) -> Any:
         payload = server.call_tool(
@@ -249,6 +296,7 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
         notes=tuple(str(note) for note in notes if str(note).strip()),
         capabilities=capabilities,
         limits=limits,
+        usage=usage,
         memory=memory,
         checkpoint_manager=checkpoint_manager,
         should_cancel=lambda: blitz_cancelled(engagement_id),

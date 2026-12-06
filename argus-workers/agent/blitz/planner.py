@@ -12,7 +12,14 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from .models import BlitzAgentReport, BlitzLimits, BlitzPlan, BlitzPlanError, parse_plan
+from .models import (
+    BlitzAgentReport,
+    BlitzLimits,
+    BlitzPlan,
+    BlitzPlanError,
+    UsageMeter,
+    parse_plan,
+)
 
 #: Context handed to the planner is bounded: the plan prompt is not a dump of
 #: the entire engagement, it is the slice that changes the decision.
@@ -162,16 +169,25 @@ class BlitzPlanner:
 
     llm_service: Any
     limits: BlitzLimits = field(default_factory=BlitzLimits.from_env)
+    usage: UsageMeter | None = None
     max_tokens: int = 2400
 
     def _chat(self, system: str, user: str) -> dict[str, Any]:
         if self.llm_service is None or not self.llm_service.is_available():
             raise BlitzPlanError("LLM unavailable — no delegation plan can be made")
-        payload = self.llm_service.chat_json(
-            system_prompt=system,
-            user_prompt=user,
-            max_tokens=self.max_tokens,
-        )
+        if self.usage is not None:
+            payload = self.usage.call(
+                self.llm_service,
+                system_prompt=system,
+                user_prompt=user,
+                max_tokens=self.max_tokens,
+            )
+        else:
+            payload = self.llm_service.chat_json(
+                system_prompt=system,
+                user_prompt=user,
+                max_tokens=self.max_tokens,
+            )
         if isinstance(payload, dict) and payload.get("_fallback"):
             reason = str(payload.get("_reason") or "unknown provider failure")
             raise BlitzPlanError(f"LLM planning unavailable: {reason}")
@@ -192,11 +208,13 @@ class BlitzPlanner:
                 "",
                 budget_note
                 or (
-                    "Resource safeguards: at most "
-                    f"{self.limits.max_agents_per_phase or 'unbounded'} agents in "
-                    f"this phase, {self.limits.tool_budget_per_agent} tool executions "
-                    "per agent, and up to "
-                    f"{self.limits.max_waves} execution waves."
+                    "Resource safeguards: "
+                    f"{self.limits.tool_budget_per_agent} tool executions per agent, "
+                    "a shared token allowance for the whole assessment, and an overall "
+                    f"deadline of {self.limits.execution_deadline_seconds:.0f}s. There "
+                    "is no fixed agent count and no fixed wave count: create as many "
+                    "agents as the phase needs, and ask for another wave later if it "
+                    "is useful."
                 ),
                 "",
                 f"Produce the delegation plan for wave {wave} as JSON.",
@@ -220,15 +238,9 @@ class BlitzPlanner:
         reports: list[BlitzAgentReport],
         synthesis: dict[str, Any],
         existing_ids: set[str],
-        agents_remaining: int,
         cancelled: bool = False,
     ) -> BlitzPlan:
         """Ask whether another wave is required after reviewing a wave."""
-        if agents_remaining == 0:
-            raise BlitzPlanError(
-                "no agent allowance remains for another wave "
-                "(ARGUS_BLITZ_MAX_AGENTS_PER_PHASE)"
-            )
         rendered_reports = [
             {
                 "agent_id": report.agent_id,
@@ -267,7 +279,7 @@ class BlitzPlanner:
                 "",
                 "Do not reuse these agent ids: "
                 + ", ".join(sorted(existing_ids))
-                + f". You may spawn at most {agents_remaining} more agent(s).",
+                + ". Create as many new agents as the remaining questions justify.",
                 "Decide whether another execution wave is required. JSON only.",
             ]
         )
@@ -277,14 +289,6 @@ class BlitzPlanner:
             phase=context.phase,
             allowed_tools=context.allowed_tool_names(),
             existing_ids=set(existing_ids),
-            limits=BlitzLimits(
-                max_agents_per_phase=agents_remaining,
-                max_waves=self.limits.max_waves,
-                max_concurrent_agents=self.limits.max_concurrent_agents,
-                tool_budget_per_agent=self.limits.tool_budget_per_agent,
-                agent_timeout_seconds=self.limits.agent_timeout_seconds,
-                phase_timeout_seconds=self.limits.phase_timeout_seconds,
-                max_tool_executions=self.limits.max_tool_executions,
-            ),
+            limits=self.limits,
             wave=wave,
         )

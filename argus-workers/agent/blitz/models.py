@@ -13,6 +13,7 @@ the work.
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,15 +21,16 @@ from typing import Any
 MAX_TEXT = 4000
 #: Bound on how many catalogue tools one agent assignment may name.
 MAX_AGENT_TOOLS = 40
-#: Default system-wide safeguards. They are resource limits, not a plan shape:
-#: a phase that genuinely needs thirty agents still gets them.
-DEFAULT_MAX_AGENTS_PER_PHASE = 32
-DEFAULT_MAX_WAVES = 4
+#: Shared *token* allowance for a whole Blitz assessment. This is the only
+#: usage limit: the LLM decides how many agents and waves the work needs, and
+#: every LLM call (planner, review, subagents) draws from the same allowance.
+#: A generous default; ``0`` means uncapped.
+DEFAULT_MAX_TOTAL_TOKENS = 5_000_000
 DEFAULT_MAX_CONCURRENT_AGENTS = 8
 DEFAULT_TOOL_BUDGET_PER_AGENT = 10
 DEFAULT_AGENT_TIMEOUT_SECONDS = 600.0
 DEFAULT_PHASE_TIMEOUT_SECONDS = 1800.0
-DEFAULT_MAX_TOOL_EXECUTIONS = 240
+DEFAULT_EXECUTION_DEADLINE_SECONDS = 14400.0
 
 
 class BlitzPlanError(ValueError):
@@ -59,29 +61,28 @@ def _env_float(name: str, default: float, *, minimum: float = 1.0) -> float:
 
 @dataclass(frozen=True)
 class BlitzLimits:
-    """System-wide safeguards for one Blitz phase.
+    """Resource safeguards and the shared usage allowance for Blitz.
 
-    ``0`` means "no ceiling" for the agent/execution counts: an operator can
-    raise the safeguards, but the LLM still chooses the logical amount of work.
-    Timeouts and concurrency always apply so a runaway worker cannot hang the
-    assessment forever.
+    There is deliberately no per-phase agent-count or wave-count ceiling: the
+    LLM decides how much investigation a phase needs. The single usage limit is
+    a token allowance shared by every agent and LLM call in the assessment.
+    Concurrency, the per-agent timeout, the phase timeout and cancellation
+    always apply and are not affected by the token setting.
     """
 
-    max_agents_per_phase: int = DEFAULT_MAX_AGENTS_PER_PHASE
-    max_waves: int = DEFAULT_MAX_WAVES
+    max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
     max_concurrent_agents: int = DEFAULT_MAX_CONCURRENT_AGENTS
     tool_budget_per_agent: int = DEFAULT_TOOL_BUDGET_PER_AGENT
     agent_timeout_seconds: float = DEFAULT_AGENT_TIMEOUT_SECONDS
     phase_timeout_seconds: float = DEFAULT_PHASE_TIMEOUT_SECONDS
-    max_tool_executions: int = DEFAULT_MAX_TOOL_EXECUTIONS
+    execution_deadline_seconds: float = DEFAULT_EXECUTION_DEADLINE_SECONDS
 
     @classmethod
     def from_env(cls) -> BlitzLimits:
         return cls(
-            max_agents_per_phase=_env_int(
-                "ARGUS_BLITZ_MAX_AGENTS_PER_PHASE", DEFAULT_MAX_AGENTS_PER_PHASE
+            max_total_tokens=_env_int(
+                "ARGUS_BLITZ_MAX_TOTAL_TOKENS", DEFAULT_MAX_TOTAL_TOKENS
             ),
-            max_waves=_env_int("ARGUS_BLITZ_MAX_WAVES", DEFAULT_MAX_WAVES, minimum=1),
             max_concurrent_agents=_env_int(
                 "ARGUS_BLITZ_MAX_CONCURRENCY", DEFAULT_MAX_CONCURRENT_AGENTS, minimum=1
             ),
@@ -94,20 +95,114 @@ class BlitzLimits:
             phase_timeout_seconds=_env_float(
                 "ARGUS_BLITZ_PHASE_TIMEOUT_SECONDS", DEFAULT_PHASE_TIMEOUT_SECONDS
             ),
-            max_tool_executions=_env_int(
-                "ARGUS_BLITZ_MAX_TOOL_EXECUTIONS", DEFAULT_MAX_TOOL_EXECUTIONS
+            execution_deadline_seconds=_env_float(
+                "ARGUS_BLITZ_EXECUTION_DEADLINE_SECONDS",
+                DEFAULT_EXECUTION_DEADLINE_SECONDS,
             ),
         )
 
+    @property
+    def uncapped(self) -> bool:
+        return self.max_total_tokens <= 0
+
     def as_dict(self) -> dict[str, Any]:
         return {
-            "max_agents_per_phase": self.max_agents_per_phase,
-            "max_waves": self.max_waves,
+            "max_total_tokens": self.max_total_tokens,
             "max_concurrent_agents": self.max_concurrent_agents,
             "tool_budget_per_agent": self.tool_budget_per_agent,
             "agent_timeout_seconds": self.agent_timeout_seconds,
             "phase_timeout_seconds": self.phase_timeout_seconds,
-            "max_tool_executions": self.max_tool_executions,
+            "execution_deadline_seconds": self.execution_deadline_seconds,
+        }
+
+
+@dataclass
+class UsageMeter:
+    """Thread-safe, shared token allowance for one Blitz assessment.
+
+    Every planner, review and subagent LLM call draws from this one meter. It
+    is intentionally simple: a counter plus a lock, fed the provider-reported
+    token counts. No pricing, no per-agent sub-budgets.
+    """
+
+    max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
+    tokens_used: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    @classmethod
+    def for_limits(cls, limits: BlitzLimits) -> UsageMeter:
+        return cls(max_total_tokens=limits.max_total_tokens)
+
+    @property
+    def uncapped(self) -> bool:
+        return self.max_total_tokens <= 0
+
+    def record(self, input_tokens: int, output_tokens: int) -> None:
+        used = max(int(input_tokens or 0), 0) + max(int(output_tokens or 0), 0)
+        if used <= 0:
+            return
+        with self._lock:
+            self.tokens_used += used
+
+    def exhausted(self) -> bool:
+        if self.uncapped:
+            return False
+        with self._lock:
+            return self.tokens_used >= self.max_total_tokens
+
+    def remaining(self) -> int:
+        if self.uncapped:
+            return -1
+        with self._lock:
+            return max(self.max_total_tokens - self.tokens_used, 0)
+
+    def call(
+        self,
+        service: Any,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int,
+    ) -> Any:
+        """Call ``service.chat_json`` and record its provider-reported usage.
+
+        The real :class:`LLMService` reports usage through an ``on_usage``
+        callback. A test double that does not accept it is called normally and
+        its ``last_*_tokens`` attributes (when present) are read as a fallback.
+        """
+        import inspect
+
+        try:
+            params = inspect.signature(service.chat_json).parameters
+        except (TypeError, ValueError):  # pragma: no cover - exotic callables
+            params = {}
+        if "on_usage" in params:
+            return service.chat_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                max_tokens=max_tokens,
+                on_usage=self.record,
+            )
+        payload = service.chat_json(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            max_tokens=max_tokens,
+        )
+        self.record(
+            getattr(service, "last_input_tokens", 0) or 0,
+            getattr(service, "last_output_tokens", 0) or 0,
+        )
+        return payload
+
+    def as_dict(self) -> dict[str, Any]:
+        with self._lock:
+            used = self.tokens_used
+        return {
+            "max_total_tokens": self.max_total_tokens,
+            "tokens_used": used,
+            "remaining": -1 if self.uncapped else max(self.max_total_tokens - used, 0),
+            "uncapped": self.uncapped,
+            "exhausted": (not self.uncapped) and used >= self.max_total_tokens,
         }
 
 
@@ -192,7 +287,7 @@ def _agent_from_payload(
     *,
     index: int,
     phase: str,
-    allowed_tools: frozenset[str],
+    allowed_tools: frozenset[str] | None,
     seen_ids: set[str],
 ) -> BlitzAgentSpec:
     if not isinstance(raw, dict):
@@ -214,7 +309,9 @@ def _agent_from_payload(
         raw.get("instructions"), label=f"agents[{index}].instructions"
     )
     tools = _clean_list(raw.get("tools"), limit=MAX_AGENT_TOOLS, item_limit=120)
-    if allowed_tools:
+    # ``None`` means "no allowlist supplied"; an explicit (even empty) set is a
+    # hard restriction. An empty allowlist therefore permits no tools at all.
+    if allowed_tools is not None:
         rejected = [tool for tool in tools if tool not in allowed_tools]
         if rejected:
             raise BlitzPlanError(
@@ -278,7 +375,7 @@ def parse_plan(
     payload: Any,
     *,
     phase: str,
-    allowed_tools: frozenset[str] = frozenset(),
+    allowed_tools: frozenset[str] | None = None,
     existing_ids: set[str] | None = None,
     limits: BlitzLimits | None = None,
     wave: int = 0,
@@ -314,12 +411,6 @@ def parse_plan(
     if not delegate and raw_agents:
         raise BlitzPlanError(
             "plan says delegation is unnecessary but still requests agents"
-        )
-    if limits.max_agents_per_phase and len(raw_agents) > limits.max_agents_per_phase:
-        raise BlitzPlanError(
-            f"plan requests {len(raw_agents)} agents, above the configured "
-            f"resource safeguard of {limits.max_agents_per_phase} "
-            "(ARGUS_BLITZ_MAX_AGENTS_PER_PHASE)"
         )
     seen: set[str] = set(existing_ids or ())
     agents = tuple(
@@ -439,6 +530,10 @@ class BlitzPhaseResult:
     synthesis: dict[str, Any] = field(default_factory=dict)
     tools_executed: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    #: Shared token-allowance state at the end of the phase, and the reason the
+    #: run stopped early (empty when it ran to the LLM's chosen end).
+    usage: dict[str, Any] = field(default_factory=dict)
+    early_stop: str = ""
     duration_ms: int = 0
 
     def as_dict(self) -> dict[str, Any]:
@@ -456,5 +551,7 @@ class BlitzPhaseResult:
             "synthesis": dict(self.synthesis),
             "tools_executed": list(self.tools_executed),
             "errors": list(self.errors),
+            "usage": dict(self.usage),
+            "early_stop": self.early_stop,
             "duration_ms": self.duration_ms,
         }

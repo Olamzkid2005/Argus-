@@ -74,6 +74,16 @@ export interface BlitzPhaseResponse {
   }
   tools_executed?: string[]
   errors?: string[]
+  /** Shared token allowance at the end of the phase. */
+  usage?: {
+    max_total_tokens?: number
+    tokens_used?: number
+    remaining?: number
+    uncapped?: boolean
+    exhausted?: boolean
+  }
+  /** Why the phase stopped before the LLM chose to: e.g. allowance reached. */
+  early_stop?: string
   duration_ms?: number
 }
 
@@ -107,6 +117,10 @@ export interface BlitzPhaseDeps {
   observe: BlitzObserver
   /** Cooperative stop, polled while the worker orchestrates the phase. */
   shouldCancel?: () => boolean
+  /** Operator-selected model handoff (`workerLlm()`), so Blitz uses it too. */
+  llm?: unknown
+  /** Identifies this assessment run so phases share one token allowance. */
+  runId?: string
 }
 
 /** Env-configured RPC ceiling for one Blitz phase (default 35 minutes). */
@@ -150,7 +164,18 @@ export async function runBlitzPhase(deps: BlitzPhaseDeps): Promise<PhaseExecutio
   const allowedTools = toolRegistry
     .selectBest(capabilities as any, phase.target)
     .map((tool) => tool.name)
-  const timeout = Math.max(remainingMs, 60_000)
+  // Do not extend the configured remaining phase time with a larger minimum: if
+  // the phase budget is spent, the delegated phase does not get to overrun it.
+  const timeout = remainingMs
+  if (!Number.isFinite(timeout) || timeout <= 0) {
+    return degrade("no remaining phase budget — adaptive delegation skipped")
+  }
+
+  // Context the supervisor should see: what earlier phases found and what recon
+  // already discovered. Bounded, and only what this engagement already holds.
+  const priorFindings = boundPriorFindings(phase.previousPhaseResults)
+  const recon = boundRecon(phase)
+  const notes = boundNotes(phase)
 
   observe({
     kind: "started",
@@ -195,8 +220,13 @@ export async function runBlitzPhase(deps: BlitzPhaseDeps): Promise<PhaseExecutio
         phase_index: phase.config?.phaseIndex as number | undefined,
         phase_total: phase.config?.phaseTotal as number | undefined,
         cache_mode: phase.config?.cacheMode as string | undefined,
+        run_id: deps.runId,
+        ...(deps.llm !== undefined ? { llm: deps.llm } : {}),
+        ...(priorFindings.length > 0 ? { findings: priorFindings } : {}),
+        ...(Object.keys(recon).length > 0 ? { recon } : {}),
+        ...(notes.length > 0 ? { notes } : {}),
       },
-      Math.min(blitzRpcTimeoutMs(), timeout + 120_000),
+      Math.min(blitzRpcTimeoutMs(), Math.max(timeout, 1)),
     )
   } catch (error) {
     return degrade(`blitz RPC failed: ${(error as Error).message}`)
@@ -289,6 +319,19 @@ export async function runBlitzPhase(deps: BlitzPhaseDeps): Promise<PhaseExecutio
 
   const errors: string[] = [...(response.errors ?? [])]
   if (response.cancelled) errors.push("Blitz phase was cancelled")
+  // Make the shared usage limit and any resulting early stop visible instead of
+  // letting it look like the phase simply decided it was done.
+  if (response.early_stop) {
+    const used = response.usage?.tokens_used
+    const cap = response.usage?.max_total_tokens
+    const usageLine =
+      typeof used === "number" && typeof cap === "number"
+        ? `Blitz stopped early: ${response.early_stop} (${used}/${cap} tokens)`
+        : `Blitz stopped early: ${response.early_stop}`
+    errors.push(usageLine)
+    observe({ kind: "synthesis", phase: phase.name, message: usageLine })
+    emitProgress({ type: "blitz_activity", phaseId, kind: "synthesis", message: usageLine })
+  }
   const failedAgents = reports.filter(
     (report) => !["succeeded-with-findings", "succeeded-empty"].includes(actionOutcome(report)),
   )
@@ -341,5 +384,61 @@ export async function runBlitzPhase(deps: BlitzPhaseDeps): Promise<PhaseExecutio
     errors,
     durationMs: response.duration_ms ?? Date.now() - started,
     actionRecords,
+    ...(response.usage ? { usage: response.usage } : {}),
   }
+}
+
+/**
+ * Build a bounded view of what earlier phases found. Only fields the delegated
+ * supervisor needs to plan are kept, and the text is truncated because a
+ * discovered response body is untrusted data, not instructions.
+ */
+function boundPriorFindings(
+  results: PhaseExecutionResult[] | undefined,
+): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = []
+  for (const result of results ?? []) {
+    for (const finding of result.findings ?? []) {
+      out.push({
+        title: String(finding.title ?? "").slice(0, 200),
+        type: finding.subtype ?? finding.tool,
+        severity: finding.severity,
+        confidence: finding.confidence,
+        endpoint: finding.url,
+        tool: finding.tool,
+        phase: finding.phase,
+      })
+      if (out.length >= 80) return out
+    }
+  }
+  return out
+}
+
+/** Bounded recon context already attached to the phase configuration. */
+function boundRecon(phase: PhaseExecutionRequest): Record<string, unknown> {
+  const config = phase.config ?? {}
+  const recon: Record<string, unknown> = { target_url: phase.target }
+  const techStack = (config as { techStack?: unknown }).techStack
+  if (Array.isArray(techStack)) {
+    recon.tech_stack = techStack.filter((t) => typeof t === "string").slice(0, 40)
+  }
+  const supplied = (config as { recon?: unknown }).recon
+  if (supplied && typeof supplied === "object" && !Array.isArray(supplied)) {
+    for (const [key, value] of Object.entries(supplied as Record<string, unknown>).slice(0, 20)) {
+      if (typeof value === "string") recon[key] = value.slice(0, 500)
+      else if (Array.isArray(value)) recon[key] = value.slice(0, 40)
+      else if (typeof value === "number" || typeof value === "boolean") recon[key] = value
+    }
+  }
+  return recon
+}
+
+/** Operator/phase notes, bounded. */
+function boundNotes(phase: PhaseExecutionRequest): string[] {
+  const raw = (phase.config as { notes?: unknown } | undefined)?.notes
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((note): note is string => typeof note === "string" && note.trim().length > 0)
+    .slice(0, 10)
+    .map((note) => note.trim().slice(0, 400))
 }

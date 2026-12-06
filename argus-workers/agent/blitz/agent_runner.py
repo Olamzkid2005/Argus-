@@ -25,6 +25,7 @@ from .models import (
     BlitzAgentSpec,
     BlitzLimits,
     BlitzToolExecution,
+    UsageMeter,
 )
 
 INVESTIGATE_SYSTEM_PROMPT = """You are {role}, an independent subagent inside \
@@ -93,7 +94,10 @@ class BlitzSubAgent:
     prior_findings: tuple[dict[str, Any], ...] = ()
     memory: Any = None
     should_cancel: Callable[[], bool] | None = None
-    on_execution: Callable[[BlitzToolExecution], None] | None = None
+    #: Shared token allowance. Every decision call records into it, and the
+    #: agent stops when the allowance is spent so no new investigation starts.
+    usage: UsageMeter | None = None
+    tokens_exhausted: Callable[[], bool] | None = None
     max_tokens: int = 1600
 
     _executions: list[BlitzToolExecution] = field(default_factory=list)
@@ -102,6 +106,7 @@ class BlitzSubAgent:
     _unresolved: list[str] = field(default_factory=list)
     _errors: list[str] = field(default_factory=list)
     _iteration: int = 0
+    _usage_exhausted: bool = False
 
     # ── prompt ────────────────────────────────────────────────────────────
 
@@ -187,7 +192,6 @@ class BlitzSubAgent:
         arguments = dict(arguments)
         if "target" not in arguments:
             arguments["target"] = self.target
-        execution_id = f"blitz-{self.spec.id}-{self._iteration}-{uuid.uuid4().hex[:8]}"
         started = time.time()
         result = self.engine.execute(
             tool,
@@ -201,8 +205,20 @@ class BlitzSubAgent:
         status = str(getattr(result, "status", "") or ("success" if success else "failed"))
         output = getattr(result, "stdout", "") or getattr(result, "output", "") or ""
         error = getattr(result, "error_message", "") or getattr(result, "stderr", "") or ""
+        # The evidence reference must be the id the AEE attached to this exact
+        # execution record, never a local label: that is what lets the report
+        # resolve to a persisted execution. A result without one (a test double
+        # that bypassed the boundary) is recorded as unattributed instead of
+        # forging an id that would not resolve.
+        aee_execution_id = str(getattr(result, "execution_id", "") or "").strip()
+        if not aee_execution_id:
+            aee_execution_id = f"unattributed-{self.spec.id}-{self._iteration}-{uuid.uuid4().hex[:8]}"
+            self._errors.append(
+                f"tool {tool!r} returned no AEE execution id; its evidence will "
+                "not resolve to a persisted execution record"
+            )
         record = BlitzToolExecution(
-            execution_id=execution_id,
+            execution_id=aee_execution_id,
             tool=tool,
             args=(),
             target=str(arguments.get("target") or self.target),
@@ -216,11 +232,6 @@ class BlitzSubAgent:
             error=_bounded(error, 400),
         )
         self._executions.append(record)
-        if self.on_execution is not None:
-            try:
-                self.on_execution(record)
-            except Exception:  # noqa: BLE001 — bookkeeping must not kill the agent
-                pass
         self._publish_discoveries(findings)
         return record
 
@@ -287,9 +298,16 @@ class BlitzSubAgent:
             finding["source_agent"] = self.spec.id
             finding["source_role"] = self.spec.role
             finding["phase"] = self.phase
-            finding["verification_status"] = str(
+            # A successful tool run is *supporting evidence*, not verification.
+            # The LLM may describe what it saw, but it may not promote its own
+            # assertion to "confirmed": only Argus's independent verification
+            # contracts (browser/MCP probes) can do that downstream. Keep the
+            # claim for provenance and force the status to suspected.
+            claimed = str(
                 entry.get("verification_status") or "suspected"
-            )
+            ).strip().lower()
+            finding["claimed_verification_status"] = claimed
+            finding["verification_status"] = "suspected"
             finding["evidence"] = {
                 **(
                     dict(finding.get("evidence"))
@@ -334,11 +352,27 @@ class BlitzSubAgent:
                     cancelled = True
                     self._errors.append("cancelled before the next action")
                     break
-                payload = self.llm_service.chat_json(
-                    system_prompt=system,
-                    user_prompt=self._user_prompt(),
-                    max_tokens=self.max_tokens,
-                )
+                if self.tokens_exhausted is not None and self.tokens_exhausted():
+                    self._usage_exhausted = True
+                    status = "partial" if self._executions else "failed"
+                    self._errors.append(
+                        "shared token allowance reached; the agent stopped "
+                        "starting new investigation"
+                    )
+                    break
+                if self.usage is not None:
+                    payload = self.usage.call(
+                        self.llm_service,
+                        system_prompt=system,
+                        user_prompt=self._user_prompt(),
+                        max_tokens=self.max_tokens,
+                    )
+                else:
+                    payload = self.llm_service.chat_json(
+                        system_prompt=system,
+                        user_prompt=self._user_prompt(),
+                        max_tokens=self.max_tokens,
+                    )
                 if isinstance(payload, dict) and payload.get("_fallback"):
                     status = "partial" if self._executions else "failed"
                     self._errors.append(

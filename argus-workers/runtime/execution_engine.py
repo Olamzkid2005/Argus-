@@ -125,6 +125,18 @@ def _result_output(result: Any) -> str:
     return str(output) if output else ""
 
 
+def _attach_execution_id(result: Any, execution_id: str) -> None:
+    """Return the AEE execution id on the result for outer-layer evidence.
+
+    Best effort: a result type that forbids attribute assignment is left alone
+    rather than failing the execution it describes.
+    """
+    try:
+        result.execution_id = execution_id
+    except Exception:  # noqa: BLE001 — evidence hand-off must not fail a run
+        logger.debug("Could not attach execution id to %s", type(result).__name__)
+
+
 def _result_failure(result: Any) -> str:
     """The failure explanation of either result type.
 
@@ -496,6 +508,7 @@ class ExecutionEngine:
                 execution_id=execution_id,
                 metadata={"blocked": blocked.status},
             )
+            _attach_execution_id(result, execution_id)
             return result
 
         try:
@@ -517,6 +530,9 @@ class ExecutionEngine:
             started_at=started,
             execution_id=execution_id,
         )
+        # Hand the same id back to the caller so any evidence it records points
+        # at the one persisted execution record, not a synthetic label.
+        _attach_execution_id(result, execution_id)
         return result
 
     def _call_dispatcher(

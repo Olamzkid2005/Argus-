@@ -160,6 +160,7 @@ describe("formatFindingsSummary", () => {
       setExecutionOptions: mock(() => {}),
       setOnProgress: mock(() => {}),
       setToolConfig: mock(() => {}),
+      setBlitzMode: mock(() => {}),
       getToolHealth: mock(() => []),
     }
 
@@ -248,6 +249,30 @@ describe("formatFindingsSummary", () => {
     expect(mockBridge.disconnect).toHaveBeenCalled()
 
     expect(result.engagementId).toBe("ENG-test-001")
+  })
+
+  test("surfaces Blitz fallbacks in the run's degradations", async () => {
+    const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
+    const { mockExecutor, deps } = makeDeps()
+    deps.executor.execute = mock(() => ({
+      phaseId: "phase-0-recon",
+      status: "completed",
+      findings: [],
+      artifacts: [],
+      errors: [],
+      durationMs: 10,
+      // The executor attaches Blitz fallbacks to the phase result.
+      degradations: ["LLM planning unavailable: provider down"],
+      usage: { max_total_tokens: 1000, tokens_used: 1200, remaining: 0, exhausted: true },
+    }))
+
+    const runner = new WorkflowRunner(deps)
+    const result = await runner.run({ target: "https://example.com", blitz: true })
+
+    expect(result.degradations?.join(" ")).toContain("provider down")
+    // The shared token allowance and its exhaustion are visible on the result.
+    expect(result.blitzUsage?.exhausted).toBe(true)
+    expect(result.blitzUsage?.tokens_used).toBe(1200)
   })
 
   test("checkpoints reconcile auth identities and the worker execution ledger", async () => {
