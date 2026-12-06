@@ -22,6 +22,11 @@ cannot read as an instruction from Argus.
 
 from __future__ import annotations
 
+from agent.context_boundary import ContextBoundary
+from agent.context_stages import (
+    StageContextProfile,
+    stage_profile,
+)
 from agent.continuity_memory import ReconstructionResult
 
 UNTRUSTED_HEADER = (
@@ -62,13 +67,62 @@ def _clip(text: object, limit: int = 240) -> str:
 
 
 class ContextReconstructor:
-    """Renders a bounded, structured continuity packet for one LLM decision."""
+    """Renders a bounded, structured continuity packet for one LLM decision.
 
-    def __init__(self, *, max_chars: int = 6000, recent_event_limit: int = 8) -> None:
+    ``stage`` narrows which optional sections are rendered (Phase 7, part A).
+    ``boundary`` names the scope the packet must belong to (part C); a packet
+    about another engagement is refused rather than rendered.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_chars: int | None = None,
+        recent_event_limit: int | None = None,
+        stage: str | None = None,
+        boundary: ContextBoundary | None = None,
+    ) -> None:
+        profile = stage_profile(stage)
+        if max_chars is None:
+            max_chars = profile.max_chars if profile is not None else 6000
+        if recent_event_limit is None:
+            recent_event_limit = (
+                profile.recent_event_limit if profile is not None else 8
+            )
         if max_chars < 500:
             raise ValueError("max_chars must be at least 500 to be useful")
         self.max_chars = max_chars
         self.recent_event_limit = recent_event_limit
+        self.profile: StageContextProfile | None = profile
+        self.boundary = boundary
+
+    @classmethod
+    def for_stage(
+        cls,
+        stage: str | None,
+        *,
+        max_chars: int | None = None,
+        boundary: ContextBoundary | None = None,
+    ) -> ContextReconstructor:
+        """Build a reconstructor using the stage's documented budget."""
+        profile = stage_profile(stage)
+        return cls(
+            max_chars=max_chars
+            if max_chars is not None
+            else (profile.max_chars if profile is not None else None),
+            recent_event_limit=profile.recent_event_limit if profile else None,
+            stage=stage,
+            boundary=boundary,
+        )
+
+    def _allows(self, section: str) -> bool:
+        if self.profile is None:
+            return True
+        return self.profile.allows(section)
+
+    def _add(self, target: list[str], section: str) -> None:
+        if self._allows(section.split(":", 1)[0]):
+            target.append(section)
 
     # -- public API --
 
@@ -80,6 +134,9 @@ class ContextReconstructor:
                 Optional sections are dropped to fit; mandatory state never is.
         """
         memory = result.memory
+        if self.boundary is not None:
+            self.boundary.check_engagement(memory.engagement_id)
+            self.boundary.check_continuity(memory.continuity_id)
         header = self._header(result)
         mandatory_sections: list[str] = []
         sections: list[str] = []
@@ -106,7 +163,8 @@ class ContextReconstructor:
             )
 
         if memory.paused:
-            sections.append(
+            self._add(
+                sections,
                 _section(
                     "PAUSED",
                     [
@@ -114,7 +172,7 @@ class ContextReconstructor:
                         f"(sequence {memory.paused.get('sequence')})"
                     ],
                     untrusted=True,
-                )
+                ),
             )
 
         if memory.confirmed_findings:
@@ -123,14 +181,21 @@ class ContextReconstructor:
                 f"(sequence {item.get('sequence')}, tool={_clip(item.get('source_tool')) or 'unknown'})"
                 for item in memory.confirmed_findings
             ]
-            sections.append(_section("CONFIRMED FINDINGS", lines, untrusted=True))
+            self._add(
+                sections, _section("CONFIRMED FINDINGS", lines, untrusted=True)
+            )
 
         if memory.unverified_findings:
             lines = [
                 f"- [unverified] {_clip(item.get('title'))} (sequence {item.get('sequence')})"
                 for item in memory.unverified_findings
             ]
-            sections.append(_section("REPORTED FINDINGS (NOT YET VERIFIED)", lines, untrusted=True))
+            self._add(
+                sections,
+                _section(
+                    "REPORTED FINDINGS (NOT YET VERIFIED)", lines, untrusted=True
+                ),
+            )
 
         if memory.active_hypotheses:
             lines = [
@@ -140,7 +205,7 @@ class ContextReconstructor:
                 f"sequence {item.get('sequence')})"
                 for item in memory.active_hypotheses
             ]
-            sections.append(_section("ACTIVE HYPOTHESES", lines))
+            self._add(sections, _section("ACTIVE HYPOTHESES", lines))
 
         if memory.failed_approaches:
             lines = [
@@ -148,19 +213,26 @@ class ContextReconstructor:
                 f"(sequence {item.get('sequence')}) — do not read this as a clean result"
                 for item in memory.failed_approaches
             ]
-            sections.append(_section("FAILED APPROACHES", lines, untrusted=True))
+            self._add(
+                sections, _section("FAILED APPROACHES", lines, untrusted=True)
+            )
 
         if memory.discovered_endpoints:
-            sections.append(
+            self._add(
+                sections,
                 _section(
                     "DISCOVERED ENDPOINTS",
-                    [f"- {_clip(endpoint)}" for endpoint in memory.discovered_endpoints[-25:]],
+                    [
+                        f"- {_clip(endpoint)}"
+                        for endpoint in memory.discovered_endpoints[-25:]
+                    ],
                     untrusted=True,
-                )
+                ),
             )
 
         if memory.executed_tools:
-            sections.append(
+            self._add(
+                sections,
                 _section(
                     "COMPLETED WORK",
                     [
@@ -170,7 +242,7 @@ class ContextReconstructor:
                         f"outcome={_outcome_label(action)})"
                         for action in memory.completed_actions[-25:]
                     ],
-                )
+                ),
             )
 
         if memory.compaction_summaries:
@@ -179,21 +251,24 @@ class ContextReconstructor:
                 f"{_clip(item.get('summary'))}"
                 for item in memory.compaction_summaries[-5:]
             ]
-            sections.append(_section("COMPACTED HISTORY", lines, untrusted=True))
+            self._add(
+                sections, _section("COMPACTED HISTORY", lines, untrusted=True)
+            )
 
         recent = self._recent_section(result)
         if recent:
-            sections.append(recent)
+            self._add(sections, recent)
 
         if memory.budget:
-            sections.append(
+            self._add(
+                sections,
                 _section(
                     "BUDGET",
                     [
                         f"- {_clip(key)}: {_clip(value, 80)}"
                         for key, value in sorted(memory.budget.items())
                     ],
-                )
+                ),
             )
 
         mandatory = "\n\n".join([header, *mandatory_sections, RULES])
@@ -239,6 +314,8 @@ class ContextReconstructor:
             f"COVERED THROUGH JOURNAL SEQUENCE: {result.covered_through_sequence}",
             f"JOURNAL HIGH-WATER MARK AT RECONSTRUCTION: {result.high_water_mark}",
         ]
+        if self.profile is not None:
+            lines.append(f"STAGE: {self.profile.name} — {self.profile.purpose}")
         if result.incomplete:
             lines.append(
                 "CONTINUITY IS INCOMPLETE — treat the recovery as partial and re-check "
