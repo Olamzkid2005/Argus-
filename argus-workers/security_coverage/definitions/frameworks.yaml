@@ -1,0 +1,103 @@
+# External framework registry for the Argus security coverage taxonomy.
+#
+# This file is deliberately not a taxonomy. It records *which* external
+# framework a cross-reference points into, which version that reference was
+# taken from, and which relationship vocabulary is meaningful for that kind of
+# framework. MITRE ATT&CK describes adversary behaviour, CWE describes software
+# weaknesses and OWASP ASVS describes verification requirements; they are
+# cross-referenced from Argus objectives, never merged into one hierarchy.
+#
+# Provenance rule: a reference may only be added with a framework version that
+# existed when the mapping was reviewed. Do not bump a version to "latest"
+# without re-checking the reference id against that release.
+
+registry_version: "1.0.0"
+reviewed_at: "2026-12-06"
+
+frameworks:
+  - id: mitre-attack
+    name: MITRE ATT&CK Enterprise
+    version: "v20.1"
+    kind: adversary-behavior
+    url: "https://attack.mitre.org/versions/v20/"
+    description: >-
+      Adversary tactics and techniques. Argus references the small subset of
+      techniques that its own tests can observe or exercise; ATT&CK is not used
+      as an assessment hierarchy and objectives are never grouped by tactic.
+    allowed_relationships: [related, detects]
+    provenance: >-
+      Curated technique subset captured 2026-12-06 against ATT&CK v20.1
+      (released 2026-10-13). Technique ids are stable across ATT&CK releases;
+      re-verify the version before citing a newer technique.
+
+  - id: owasp-wstg
+    name: OWASP Web Security Testing Guide
+    version: "4.2"
+    kind: testing-guide
+    url: "https://wstg.owasp.org/v4.2/"
+    description: >-
+      Scenario-level web application testing guide. Argus objectives map to the
+      WSTG scenarios they implement, and only to those scenarios.
+    allowed_relationships: [equivalent, narrower, broader, related]
+    provenance: >-
+      WSTG v4.2 is the current stable release (released 2024-01, re-published
+      2026-12-03); v5.0 is still in development and is not cited.
+
+  - id: owasp-asvs
+    name: OWASP Application Security Verification Standard
+    version: "5.0.0"
+    kind: verification-standard
+    url: "https://asvs.owasp.org/"
+    description: >-
+      Verification requirements. References are chapter-level (for example
+      "V13" for configuration) because Argus does not implement whole chapters
+      and quoting a requirement number it does not test would overstate
+      coverage.
+    allowed_relationships: [equivalent, narrower, broader, related]
+    provenance: >-
+      ASVS 5.0.0 is the latest stable release (published 2025-05-30). Chapter
+      numbering follows 5.0; chapter-level references are marked with
+      confidence "medium" in the taxonomy.
+
+  - id: owasp-api-top10
+    name: OWASP API Security Top 10
+    version: "2023"
+    kind: risk-list
+    url: "https://owasp.org/API-Security/editions/2023/en/0x11-t10/"
+    description: API risk categories, referenced only from API-related objectives.
+    allowed_relationships: [equivalent, related]
+    provenance: "2023 edition; the current released edition as of 2026-12-06."
+
+  - id: owasp-top10
+    name: OWASP Top 10
+    version: "2021"
+    kind: risk-list
+    url: "https://owasp.org/Top10/"
+    description: Web application risk categories, referenced for supply-chain objectives.
+    allowed_relationships: [equivalent, related]
+    provenance: "2021 edition; the current released edition as of 2026-12-06."
+
+  - id: owasp-llm-top10
+    name: OWASP Top 10 for Large Language Model Applications
+    version: "2023"
+    kind: risk-list
+    url: "https://owasp.org/www-project-top-10-for-large-language-model-applications/"
+    description: LLM application risk categories used by the AI surface objectives.
+    allowed_relationships: [equivalent, related]
+    provenance: >-
+      2023 edition. The project has revised its list; this registry cites the
+      2023 entry ids and is pinned until the newer ids are reviewed.
+
+  - id: cwe
+    name: Common Weakness Enumeration
+    version: "5.0"
+    kind: weakness-catalogue
+    url: "https://cwe.mitre.org/data/"
+    description: >-
+      Software weakness identifiers. CWE ids are stable across the 4.x/5.0
+      schema change; CWE 5.0 (2026-10-28) is cited as the current release.
+    allowed_relationships: [equivalent, narrower, broader, related]
+    provenance: >-
+      CWE 5.0 with schema 8.0 (released 2026-10-28). Weaknesses cited were
+      re-checked against their stable numeric ids; the schema change does not
+      renumber them.

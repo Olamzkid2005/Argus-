@@ -116,6 +116,14 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # Masked scanners and their parsers: tool wrappers plus the scan pipeline
     # that consumes their output.
     "test_benchmark_false_negatives.py": ("scanning",),
+    # Phase 9 security coverage: definitions and invariants are security data,
+    # the coverage reports are reporting, and the loader is database access.
+    "test_security_coverage_taxonomy.py": ("security", "reporting"),
+    "test_security_coverage_mappings.py": ("security", "tools"),
+    "test_security_coverage_engine.py": ("security", "reporting"),
+    "test_security_coverage_aggregation.py": ("reporting",),
+    "test_security_coverage_security.py": ("security",),
+    "test_security_coverage_repository.py": ("database", "reporting"),
     "test_commix.py": ("tools", "scanning"),
     "test_dalfox.py": ("tools", "scanning"),
     "test_gau.py": ("tools", "recon"),

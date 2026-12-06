@@ -10,6 +10,7 @@ from pathlib import Path
 
 from cli.cmd import (
     assess,
+    coverage,
     graph_coverage,
     health,
     init,
@@ -256,6 +257,80 @@ def build_parser() -> argparse.ArgumentParser:
         help="SQLite database path",
     )
 
+    # argus coverage
+    coverage_parser = subparsers.add_parser(
+        "coverage",
+        help=(
+            "Report security coverage: what Argus can test, what it actually "
+            "tested, and what is evidenced or verified"
+        ),
+    )
+    coverage_parser.add_argument(
+        "--engagement",
+        "-e",
+        default=None,
+        help="Engagement id (UUID, or a local engagement id for annotations)",
+    )
+    coverage_parser.add_argument(
+        "--target",
+        default="",
+        help="Target used for applicability (default: read from the engagement)",
+    )
+    coverage_parser.add_argument(
+        "--target-kind",
+        action="append",
+        choices=["web", "api", "host", "network", "code", "cloud"],
+        help=(
+            "Target kind for applicability; repeat for several. Overrides "
+            "inference from --target"
+        ),
+    )
+    coverage_parser.add_argument(
+        "--run",
+        default="",
+        help=(
+            "Run label. Scopes annotations; execution rows carry no run column "
+            "(reported as a limitation)"
+        ),
+    )
+    coverage_parser.add_argument(
+        "--registry",
+        action="store_true",
+        help="Show taxonomy-wide capability availability (no engagement needed)",
+    )
+    coverage_parser.add_argument(
+        "--objective",
+        default=None,
+        help="Objective id to annotate (with --state and --reason)",
+    )
+    coverage_parser.add_argument(
+        "--state",
+        choices=["planned", "blocked", "not_applicable", "inconclusive"],
+        default=None,
+        help="Annotation state; executed/verified are not declarable",
+    )
+    coverage_parser.add_argument(
+        "--reason",
+        default=None,
+        help="Why the objective is in that state (required)",
+    )
+    coverage_parser.add_argument(
+        "--recorded-by",
+        default="",
+        help="Who recorded the annotation",
+    )
+    coverage_parser.add_argument(
+        "--json", action="store_true", help="Emit the full summary as JSON"
+    )
+    coverage_parser.add_argument(
+        "--markdown", action="store_true", help="Emit a Markdown report"
+    )
+    coverage_parser.add_argument(
+        "--fail-on-gaps",
+        action="store_true",
+        help="Exit 1 when assessable objectives are unassessed or lack evidence",
+    )
+
     # argus graph-coverage
     graph_coverage_parser = subparsers.add_parser(
         "graph-coverage",
@@ -303,6 +378,7 @@ def main() -> int:
         "verify": verify.cmd_verify,
         "init": init.cmd_init,
         "graph-coverage": graph_coverage.cmd_graph_coverage,
+        "coverage": coverage.cmd_coverage,
     }
 
     cmd_fn = commands.get(args.command)

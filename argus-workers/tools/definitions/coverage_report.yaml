@@ -1,0 +1,38 @@
+name: coverage_report
+command: python3
+description: >-
+  Read-only security coverage report for an engagement: capability, execution,
+  evidence-backed and verified coverage dimensions plus unsupported and
+  unassessed objectives. Reports measurement only; it does not run tools or
+  change scope.
+args:
+  - argus-workers/tools/scripts/coverage_report.py
+parameters:
+  - name: engagement
+    type: string
+    description: "Engagement id to report on"
+    required: true
+    flag: "--engagement"
+  - name: run
+    type: string
+    description: "Optional run label for annotation scoping"
+    required: false
+    flag: "--run"
+  - name: target
+    type: string
+    description: "Target used for applicability (optional; inferred when omitted)"
+    required: false
+    flag: "--target"
+  - name: format
+    type: string
+    description: "Output format: json (default) or markdown"
+    required: false
+    flag: "--format"
+    enum: [json, markdown]
+capabilities:
+  - coverage_analysis
+signal_quality: CONFIRMED
+risk_level: low
+priority: 70
+cost: low
+timeout: 120

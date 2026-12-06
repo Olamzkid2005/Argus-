@@ -1,0 +1,714 @@
+# Capability mappings — Argus security coverage taxonomy v1.0.0
+#
+# One reviewed mapping per objective, declaring which Phase 8 tool
+# capability contributes to it and — critically — how much it contributes.
+#
+# relationship meaning:
+#   primary       the mapped capability/tools can independently satisfy the
+#                 objective's detection; coverage of this objective can be
+#                 claimed when one such tool succeeds
+#   contributing  the capability covers part of the objective; it adds evidence
+#                 but never satisfies the objective on its own
+#   supporting    the capability only enables another check (recon that feeds a
+#                 test); it never counts as testing the objective
+#
+# Rules enforced by security_coverage/capabilities.py:
+#   * every objective exists in the taxonomy and is not deprecated;
+#   * every capability exists in the Phase 8 registry vocabulary, and every
+#     listed tool exists in the registry and declares that capability;
+#   * target_kinds is a subset of the objective's applies_to;
+#   * planned/unsupported objectives have no mappings;
+#   * supported objectives have at least one mapping;
+#   * evidence_types and permissions come from the declared vocabularies.
+#
+# A broad capability is deliberately narrowed with `tools:` (for example
+# web_recon covers a dozen different tools). Omitting `tools` means "every
+# registered tool that declares this capability", which is the right choice
+# only when the capability itself is narrow.
+#
+# No runtime component may add, widen or trust a mapping: this file is the only
+# source, and it is validated before it can be used for reporting.
+
+mapping_version: "1.0.0"
+taxonomy_version: "1.0.0"
+
+provenance:
+  source: manual-review
+  reviewed_at: "2026-12-06"
+  reviewed_by: "Argus Phase 9 implementation"
+  method: >-
+    Each mapping was derived by reading the tool's implementation and its
+    declared Phase 8 capabilities, then recording what the tool actually
+    inspects. Capability labels that are broader than the behaviour (for
+    example web_scanner's generic security_analysis) are mapped as
+    `contributing` with an explicit limitation, never as primary coverage.
+
+mappings:
+  # ------------------------------------------------------------------ RECON
+  - objective: RECON.SURFACE.SUBDOMAIN_ENUM
+    capability: web_recon
+    relationship: primary
+    tools: [subfinder, amass, chaos, dnsx, shuffledns]
+    tests: Passive certificate/DNS sources plus DNS brute force for hostnames.
+    preconditions: [Domain or organisation name in scope]
+    target_kinds: [web, network]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Wildcard DNS answers can produce false positives; results are candidates, not confirmed assets.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.SURFACE.PORT_SERVICE_DISCOVERY
+    capability: port_scanning
+    relationship: primary
+    tools: [nmap, masscan, naabu]
+    tests: TCP/UDP port state on in-scope hosts.
+    preconditions: [Host or network range in scope]
+    target_kinds: [web, host, network]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - masscan's rate can trigger network defences; rate policy is governed by the engagement, not this mapping.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.SURFACE.CONTENT_DISCOVERY
+    capability: content_discovery
+    relationship: primary
+    tools: [ffuf, katana, gospider]
+    tests: Directory/file brute force and crawling for unlinked paths.
+    preconditions: [Reachable HTTP service]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Wordlist quality bounds discovery; "not found" is not proof a path does not exist.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.SURFACE.CONTENT_DISCOVERY
+    capability: web_recon
+    relationship: contributing
+    tools: [gau, waybackurls]
+    tests: Historical URL collection from public archives.
+    preconditions: [Target domain has public archive coverage]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Archived URLs may be dead or out of scope today; each candidate must be re-checked against scope.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.SURFACE.TECHNOLOGY_FINGERPRINT
+    capability: technology_detection
+    relationship: primary
+    tools: [whatweb]
+    tests: Server, framework and CMS fingerprints from response signatures.
+    preconditions: [Reachable HTTP service]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Fingerprints are heuristic and version strings can be spoofed.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.SURFACE.TECHNOLOGY_FINGERPRINT
+    capability: http_probe
+    relationship: contributing
+    tools: [httpx]
+    tests: Response headers and TLS metadata used as a secondary fingerprint.
+    preconditions: [Reachable HTTP service]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - httpx exposes only basic server/technology hints; it cannot replace a dedicated fingerprinter.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.SURFACE.HTTP_SERVICE_PROBE
+    capability: http_probe
+    relationship: primary
+    tools: [httpx]
+    tests: HTTP status, title, content type and redirect chain per host.
+    preconditions: [Host resolves and accepts connections]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - A probe failure is not proof the service is absent; rate limits and WAFs produce the same result.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.SURFACE.ASSET_INVENTORY
+    capability: web_recon
+    relationship: contributing
+    tools: [attack_surface_mapper]
+    tests: Aggregates recon observations into asset records.
+    preconditions: [Prior recon results exist]
+    target_kinds: [web, api, network, cloud]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Inventory completeness is bounded by the discovery tools that fed it.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.SURFACE.ASSET_INVENTORY
+    capability: security_analysis
+    relationship: contributing
+    tools: [attack_surface_mapper]
+    tests: Derives application boundaries and asset relationships.
+    preconditions: [Prior recon results exist]
+    target_kinds: [web, api, network, cloud]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Relationship inference is heuristic; it is not a scope authority.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.ASSETS.CLOUD_PROVIDER_ENUM
+    capability: cloud_enum
+    relationship: primary
+    tools: [cloud_enum]
+    tests: Public cloud endpoints and storage names for a keyword or domain.
+    preconditions: [Explicit cloud enumeration authorised in scope]
+    target_kinds: [cloud]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Name-guessing can hit unrelated tenants; matches must be confirmed against scope.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.ASSETS.CLOUD_BUCKET_EXPOSURE
+    capability: s3_scanning
+    relationship: primary
+    tools: [s3scanner]
+    tests: Bucket existence and public read/list permission.
+    preconditions: [Bucket names or naming pattern in scope]
+    target_kinds: [cloud, web]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Provider-side permission changes can make a previous result stale; timestamps matter.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.ASSETS.CLOUD_BUCKET_EXPOSURE
+    capability: s3_scanning
+    relationship: contributing
+    tools: [bucket_upload]
+    tests: Anonymous write permission probe against a bucket.
+    preconditions: [Bucket explicitly authorised for write probing]
+    target_kinds: [cloud, web]
+    permissions: [write_access, high_risk_approval]
+    evidence_types: [execution, finding]
+    limitations:
+      - Write probing mutates the target bucket and always requires risk-gated approval.
+    reviewed_at: "2026-12-06"
+
+  - objective: RECON.ASSETS.AI_SURFACE_MAPPING
+    capability: ai_surface_mapping
+    relationship: primary
+    tools: [ai-surface]
+    tests: Detects LLM chat/completion surfaces and provider fingerprints.
+    preconditions: [Web or API surface reachable]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Detection is signature-based; a custom model endpoint may not be recognised.
+    reviewed_at: "2026-12-06"
+
+  # -------------------------------------------------------------- WEB.INJECT
+  - objective: WEB.INJECTION.SQL_INJECTION
+    capability: sqli_detection
+    relationship: primary
+    tools: [sqlmap, sqli_polyglot, web_scanner, llm_polyglot]
+    tests: Error, boolean and time-based SQL injection differentials.
+    preconditions: [Injectible parameter or API field reachable]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Boolean differentials can be confounded by dynamic content; a finding requires a reproducible differential.
+      - Exploitation beyond proof is not part of this objective.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.INJECTION.CROSS_SITE_SCRIPTING
+    capability: xss_detection
+    relationship: primary
+    tools: [dalfox, llm_polyglot]
+    tests: Reflected and DOM script injection probes, including unescaped reflection differentials.
+    preconditions: [Reflecting parameter reachable]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding, request_response]
+    limitations:
+      - Reflection alone is not execution proof; only the browser verifier establishes execution.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.INJECTION.CROSS_SITE_SCRIPTING
+    capability: browser_verification
+    relationship: contributing
+    tools: [playwright-xss]
+    tests: Payload execution in a real browser session (DOM and reflected).
+    preconditions: [Browser verifier available; a candidate reflection or DOM sink]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Browser proofs are not persisted to the Python verification ledger, so they cannot lift coverage to verified in this report.
+      - The verifier needs a candidate sink; it does not discover injection points on its own.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.INJECTION.CROSS_SITE_SCRIPTING
+    capability: vulnerability_scanning
+    relationship: contributing
+    tools: [web_scanner]
+    tests: Built-in reflected-payload checks in the web scanner.
+    preconditions: [Reachable web page with parameters]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - The scanner does not declare an xss_detection capability; its check is a fixed payload set and cannot be treated as primary XSS coverage.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.INJECTION.COMMAND_INJECTION
+    capability: command_injection
+    relationship: primary
+    tools: [commix, llm_polyglot]
+    tests: Shell metacharacter and timing differentials with non-destructive payloads.
+    preconditions: [Parameter plausibly passed to a shell]
+    target_kinds: [web, host]
+    permissions: [none]
+    evidence_types: [execution, finding, request_response]
+    limitations:
+      - Time-based results can be confounded by network jitter; no destructive command is ever sent.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.INJECTION.SERVER_SIDE_REQUEST_FORGERY
+    capability: ssrf_check
+    relationship: primary
+    tools: [web_scanner]
+    tests: URL and callback parameters for server-side fetch of attacker destinations.
+    preconditions: [Parameter that fetches a remote resource]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Callback-based detection needs an out-of-band listener; without one, blind SSRF is not observable.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.INJECTION.SERVER_SIDE_TEMPLATE_INJECTION
+    capability: template_scanning
+    relationship: primary
+    tools: [llm_polyglot]
+    tests: Arithmetic template differentials ({{7*7}}, ${7*7}) proving server-side evaluation.
+    preconditions: [Parameter reflected into a server-side template]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding, request_response]
+    limitations:
+      - Only the arithmetic differential is tested; object-graph access and code execution are out of scope.
+      - The template_scanning capability label is also declared by nuclei for template-based scanning; only llm_polyglot performs SSTI, so the mapping pins it explicitly.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.INJECTION.OPEN_REDIRECT
+    capability: security_analysis
+    relationship: contributing
+    tools: [web_scanner]
+    tests: Redirect parameter probing with an external destination.
+    preconditions: [Redirect-like parameter reachable]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - The capability label is generic; the check is a fixed parameter-name probe over a single page and can miss redirects elsewhere in the application.
+    reviewed_at: "2026-12-06"
+
+  # -------------------------------------------------------------- WEB.CONFIG
+  - objective: WEB.CONFIG.SECURITY_HEADERS
+    capability: security_analysis
+    relationship: contributing
+    tools: [web_scanner]
+    tests: Missing HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy and Permissions-Policy.
+    preconditions: [HTTP response reachable]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Only the root page is checked; per-route header drift is not covered.
+      - A clean page produces no persisted artifact, so a negative header result is not evidence-backed.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.CONFIG.SECURITY_MISCONFIGURATION
+    capability: vulnerability_scanning
+    relationship: primary
+    tools: [nikto, nuclei, wpscan, sn1per]
+    tests: Known default files, admin interfaces and misconfiguration templates.
+    preconditions: [Reachable HTTP service]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Template/signature coverage is a subset of configuration space; a clean scan does not prove configuration is correct.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.CONFIG.SECURITY_MISCONFIGURATION
+    capability: template_scanning
+    relationship: primary
+    tools: [nuclei]
+    tests: Versioned configuration and exposure templates.
+    preconditions: [Template set installed]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - A missing or stale template set silently narrows coverage; template version is part of the evidence.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.CONFIG.SECURITY_MISCONFIGURATION
+    capability: vulnerability_scanning
+    relationship: contributing
+    tools: [web_scanner]
+    tests: Built-in header, cookie, CORS and error-page checks.
+    preconditions: [HTTP response reachable]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Fixed built-in check set; it is not equivalent to a template-based misconfiguration scan.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.CONFIG.INFORMATION_DISCLOSURE
+    capability: vulnerability_scanning
+    relationship: contributing
+    tools: [nikto, wpscan]
+    tests: Known backup files, verbose errors and product-specific disclosure paths.
+    preconditions: [Reachable HTTP service]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Path lists are finite; unlisted disclosure paths are not tested.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.CONFIG.INFORMATION_DISCLOSURE
+    capability: template_scanning
+    relationship: contributing
+    tools: [nuclei]
+    tests: Exposure and disclosure templates.
+    preconditions: [Template set installed]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Depends entirely on the installed template subset.
+    reviewed_at: "2026-12-06"
+
+  - objective: WEB.CONFIG.CORS_POLICY
+    capability: security_analysis
+    relationship: contributing
+    tools: [web_scanner]
+    tests: Origin reflection and credentialed cross-origin response headers.
+    preconditions: [CORS headers present or reachable endpoint]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Preflight and multi-origin policy combinations are not exhaustively tested.
+    reviewed_at: "2026-12-06"
+
+  # -------------------------------------------------------------------- API
+  - objective: API.SPEC.DOCUMENTATION_EXPOSURE
+    capability: api_docs_analysis
+    relationship: primary
+    tools: [api-spec, arjun, nuclei]
+    tests: Reachable OpenAPI/Swagger and related specification documents.
+    preconditions: [API base URL in scope]
+    target_kinds: [api]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - A missing document does not prove no API exists.
+    reviewed_at: "2026-12-06"
+
+  - objective: API.SPEC.ENDPOINT_DISCOVERY
+    capability: api_probing
+    relationship: primary
+    tools: [api-spec, arjun, web_scanner]
+    tests: API route and parameter enumeration from specs, wordlists and crawled traffic.
+    preconditions: [API base URL in scope]
+    target_kinds: [api]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Discovery is bounded by the spec and wordlists available.
+    reviewed_at: "2026-12-06"
+
+  - objective: API.SPEC.GRAPHQL_TESTING
+    capability: graphql_assessment
+    relationship: primary
+    tools: [graphql, nuclei]
+    tests: Introspection availability, field suggestion and query behaviour.
+    preconditions: [GraphQL endpoint in scope]
+    target_kinds: [api]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Introspection disabled does not mean the schema is unknown to an attacker.
+    reviewed_at: "2026-12-06"
+
+  - objective: API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION
+    capability: browser_verification
+    relationship: primary
+    tools: [playwright-bola]
+    tests: Cross-identity object access in a real browser session.
+    preconditions: [Two authenticated identities within scope, or one identity plus an object identifier]
+    target_kinds: [api, web]
+    permissions: [authenticated_session, two_identities]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Browser verifier proofs are not persisted to the Python verification ledger, so verified coverage requires a Python-persisted attempt.
+    reviewed_at: "2026-12-06"
+
+  # ------------------------------------------------------------------ AUTHN
+  - objective: AUTHN.CREDENTIALS.DEFAULT_CREDENTIALS
+    capability: auth_detection
+    relationship: contributing
+    tools: [login, register]
+    tests: Form discovery and authentication with operator-supplied credentials.
+    preconditions: [Login form reachable; credentials supplied by the operator]
+    target_kinds: [web, api]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding]
+    limitations:
+      - The tool authenticates; it does not generate or test a default credential list.
+    reviewed_at: "2026-12-06"
+
+  - objective: AUTHN.CREDENTIALS.DEFAULT_CREDENTIALS
+    capability: security_analysis
+    relationship: contributing
+    tools: [web_scanner]
+    tests: A fixed default-credential list against a fixed set of login paths.
+    preconditions: [Login endpoint among the built-in paths]
+    target_kinds: [web, api]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding]
+    limitations:
+      - Only the built-in path list and credential pairs are tried; a custom login URL is out of reach.
+      - Lockout risk is governed by engagement policy and is not evaluated by the mapping.
+    reviewed_at: "2026-12-06"
+
+  - objective: AUTHN.TOKENS.JWT_WEAKNESS
+    capability: jwt_analysis
+    relationship: primary
+    tools: [jwt_tool]
+    tests: Algorithm confusion, none-algorithm acceptance and signature tampering.
+    preconditions: [JWT issued and accepted by a protected endpoint]
+    target_kinds: [web, api]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Only tokens Argus can obtain are tested.
+    reviewed_at: "2026-12-06"
+
+  # ------------------------------------------------------------------- SESS
+  - objective: SESS.COOKIES.COOKIE_ATTRIBUTES
+    capability: security_analysis
+    relationship: contributing
+    tools: [web_scanner]
+    tests: Secure, HttpOnly and SameSite attributes on issued cookies.
+    preconditions: [Session cookie issued over HTTP]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Cookies set only after authentication are not visible to an unauthenticated check.
+    reviewed_at: "2026-12-06"
+
+  - objective: SESS.LIFECYCLE.SESSION_FIXATION
+    capability: session_hijack_attempt
+    relationship: primary
+    tools: [session_hijack]
+    tests: Whether a planted session identifier is adopted by the server.
+    preconditions: [Session cookie issued]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding, request_response]
+    limitations:
+      - The probe cannot observe fixation that only occurs at an authenticated login step.
+    reviewed_at: "2026-12-06"
+
+  - objective: SESS.LIFECYCLE.SESSION_ID_PREDICTABILITY
+    capability: session_hijack_attempt
+    relationship: contributing
+    tools: [session_hijack]
+    tests: Acceptance of a neighbouring session identifier.
+    preconditions: [Session cookie issued]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - A single neighbour probe is weak evidence; it does not establish entropy or predictability.
+    reviewed_at: "2026-12-06"
+
+  # ------------------------------------------------------------------ AUTHZ
+  - objective: AUTHZ.ACCESS_CONTROL.PRIVILEGE_ESCALATION
+    capability: browser_verification
+    relationship: primary
+    tools: [playwright-privesc]
+    tests: Whether a lower-privileged browser session reaches administrative functionality.
+    preconditions: [Two authenticated identities with different roles]
+    target_kinds: [web]
+    permissions: [authenticated_session, two_identities]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Role pairs must be explicitly provisioned; Argus does not create identities.
+    reviewed_at: "2026-12-06"
+
+  # ------------------------------------------------------------------- DATA
+  - objective: DATA.PROTECTION.SECRETS_IN_SOURCE
+    capability: secret_detection
+    relationship: primary
+    tools: [gitleaks]
+    tests: Credential and key patterns in repository history and working tree.
+    preconditions: [In-scope repository checkout or git URL]
+    target_kinds: [code]
+    permissions: [local_source]
+    evidence_types: [execution, finding, verification]
+    limitations:
+      - Pattern matching misses bespoke secret formats; a clean scan is not proof of no secrets.
+    reviewed_at: "2026-12-06"
+
+  # ----------------------------------------------------------------- CRYPTO
+  - objective: CRYPTO.TRANSPORT.TLS_CONFIGURATION
+    capability: vulnerability_scanning
+    relationship: primary
+    tools: [testssl]
+    tests: Protocol version, cipher suite, certificate and HSTS configuration.
+    preconditions: [HTTPS endpoint reachable]
+    target_kinds: [web, host]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - vulnerability_scanning is a generic label; testssl is the only TLS-specific tool behind it, so this mapping pins the tool explicitly.
+      - The Python ssl probe covers protocols and certificate metadata; deep cipher enumeration needs the optional openssl binary.
+    reviewed_at: "2026-12-06"
+
+  # ------------------------------------------------------------------- CODE
+  - objective: CODE.SAST.STATIC_ANALYSIS
+    capability: sast
+    relationship: primary
+    tools: [semgrep, bandit, brakeman, gosec, phpcs, eslint, spotbugs, secure_code_intelligence_engine]
+    tests: Language-specific static rules for injection, crypto misuse and unsafe APIs.
+    preconditions: [Source code in scope; language supported by an installed analyser]
+    target_kinds: [code]
+    permissions: [local_source]
+    evidence_types: [execution, finding]
+    limitations:
+      - Rule sets differ per language; "no findings" means "no rule matched", not "no vulnerability".
+    reviewed_at: "2026-12-06"
+
+  - objective: CODE.DEPS.VULNERABLE_DEPENDENCIES
+    capability: sca
+    relationship: primary
+    tools: [trivy, npm-audit, pip-audit]
+    tests: Resolved dependency versions against vulnerability databases.
+    preconditions: [Lockfile or resolved dependency list in scope]
+    target_kinds: [code]
+    permissions: [local_source]
+    evidence_types: [execution, finding]
+    limitations:
+      - Database freshness bounds the result; an advisory published after the scan is invisible.
+    reviewed_at: "2026-12-06"
+
+  # -------------------------------------------------------------------- NET
+  - objective: NET.NETWORK.EXPOSED_SERVICES
+    capability: port_scanning
+    relationship: primary
+    tools: [nmap, masscan, naabu]
+    tests: Reachable TCP/UDP services and their open ports.
+    preconditions: [Host or CIDR in approved scope]
+    target_kinds: [host, network, web]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Firewall filtering and scan rate both change the observed result.
+    reviewed_at: "2026-12-06"
+
+  - objective: NET.NETWORK.SERVICE_VERSION_DETECTION
+    capability: port_scanning
+    relationship: contributing
+    tools: [nmap]
+    tests: Service and version banners where the scan profile enables detection.
+    preconditions: [nmap service detection enabled for the run]
+    target_kinds: [host, network]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Version detection depends on run arguments that the mapping does not control; it is not guaranteed by the capability.
+    reviewed_at: "2026-12-06"
+
+  # ------------------------------------------------------------------ CLOUD
+  - objective: CLOUD.METADATA.METADATA_SERVICE_EXPOSURE
+    capability: cloud_metadata_probe
+    relationship: primary
+    tools: [cloud_metadata_probe]
+    tests: Reachability of the instance metadata service from the assessed surface.
+    preconditions: [Explicit cloud-hosted target in scope and high-risk approval]
+    target_kinds: [cloud, host]
+    permissions: [high_risk_approval, cloud_credentials]
+    evidence_types: [execution, finding, request_response]
+    limitations:
+      - The probe must never retrieve or store credentials; only reachability is recorded.
+    reviewed_at: "2026-12-06"
+
+  - objective: CLOUD.STORAGE.STORAGE_ACCESS_CONTROL
+    capability: s3_scanning
+    relationship: primary
+    tools: [s3scanner]
+    tests: Bucket ACL/policy state for public read and list.
+    preconditions: [Bucket name in scope]
+    target_kinds: [cloud]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Policy evaluation is provider-specific; only the tested operations are covered.
+    reviewed_at: "2026-12-06"
+
+  - objective: CLOUD.STORAGE.STORAGE_ACCESS_CONTROL
+    capability: s3_scanning
+    relationship: contributing
+    tools: [bucket_upload]
+    tests: Anonymous write probe against a bucket.
+    preconditions: [Write probing explicitly approved]
+    target_kinds: [cloud]
+    permissions: [write_access, high_risk_approval]
+    evidence_types: [execution, finding]
+    limitations:
+      - Write probing mutates target state and is never part of default coverage.
+    reviewed_at: "2026-12-06"
+
+  # --------------------------------------------------------------------- AI
+  - objective: AI.SURFACE.MODEL_ENDPOINT_DISCOVERY
+    capability: ai_surface_mapping
+    relationship: primary
+    tools: [ai-surface]
+    tests: Chat/completion endpoints and provider fingerprints.
+    preconditions: [Web or API surface reachable]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Signature-based; bespoke endpoints may not be recognised.
+    reviewed_at: "2026-12-06"
+
+  - objective: AI.SURFACE.PROMPT_INJECTION_TESTING
+    capability: ai_vulnerability_testing
+    relationship: primary
+    tools: [ai_vuln_scanner]
+    tests: Instruction-override prompts against a discovered model endpoint.
+    preconditions: [Model endpoint discovered and authorised for testing]
+    target_kinds: [web, api]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding, request_response]
+    limitations:
+      - Model behaviour is non-deterministic; a single run is not proof of a stable defence.
+    reviewed_at: "2026-12-06"

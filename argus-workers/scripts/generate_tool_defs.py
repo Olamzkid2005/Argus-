@@ -54,6 +54,7 @@ CAPABILITY_TO_PHASES: dict[str, list[str]] = {
     "cloud_enum": ["recon", "scan"],
     "s3_scanning": ["scan"],
     "report_generation": ["report"],
+    "coverage_analysis": ["analyze", "report"],
     "ai_surface_mapping": ["source_analysis"],
 }
 
