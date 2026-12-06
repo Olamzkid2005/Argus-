@@ -314,6 +314,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit the closeout record as JSON"
     )
 
+    lifecycle_pre_gate = lifecycle_sub.add_parser(
+        "pre-gate",
+        help="Read-only pass over prior work and duplicate steps",
+    )
+    lifecycle_pre_gate.add_argument("engagement_id", help="Engagement id")
+    lifecycle_pre_gate.add_argument(
+        "--target", default="", help="Target the proposed steps apply to"
+    )
+    lifecycle_pre_gate.add_argument(
+        "--step",
+        action="append",
+        default=[],
+        metavar="TOOL:ENDPOINT",
+        help="Proposed step (repeatable), e.g. sqlmap:/login",
+    )
+    lifecycle_pre_gate.add_argument(
+        "--json", action="store_true", help="Emit the pre-gate report as JSON"
+    )
+
     return parser
 
 

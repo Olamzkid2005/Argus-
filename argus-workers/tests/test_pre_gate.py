@@ -16,6 +16,7 @@ operator approves an active phase:
 from __future__ import annotations
 
 import inspect
+import sqlite3
 
 import pytest
 
@@ -292,6 +293,35 @@ def test_duplicate_plan_entries_are_marked_not_dropped():
     assert plan[1]["admitted"] is True
 
 
+def test_endpoint_only_history_is_attributed_to_the_engagement_target():
+    """A path recorded as an endpoint must not become the target identity.
+
+    Findings and journal actions often store only an endpoint. If the path is
+    treated as the target, the duplicate key can never match a proposed step for
+    the same engagement and a duplicate silently reads as new work.
+    """
+    finding = {
+        "id": "f-path",
+        "status": "CONFIRMED",
+        "endpoint": "/login",
+        "source_tool": "sqlmap",
+        "evidence": {"artifact_refs": ["ev-1"], "parameter": "username"},
+    }
+    report = build_gate(findings=[finding]).run(
+        ENGAGEMENT,
+        target="example.com",
+        proposed_steps=[
+            {
+                "tool": "finding_verifier.sqli_differential",
+                "arguments": {"endpoint": "/login", "parameter": "username"},
+            }
+        ],
+    )
+    assert len(report.duplicates) == 1
+    assert report.duplicates[0].existing.target == "example.com"
+    assert "example.com" in report.duplicates[0].existing.key
+
+
 def test_evidence_backed_completion_is_required_for_findings():
     without_evidence = {
         "id": "f-4",
@@ -476,3 +506,172 @@ def test_gate_decision_requires_completed_items_for_the_slot_index():
     )
     assert decision.duplicate is False
     assert "no equivalent completed work" in decision.reason
+
+
+# ── degraded modes: unavailable is not empty ───────────────────────────
+
+
+def test_report_states_whether_the_inspection_was_complete():
+    complete = build_gate().run(ENGAGEMENT)
+    assert complete.inspection_complete is True
+    assert complete.unavailable_sources == []
+    assert complete.to_dict()["inspection_complete"] is True
+
+    partial = build_gate(reader_errors={"findings": pre_gate.StoreUnavailable("db down")}).run(
+        ENGAGEMENT
+    )
+    payload = partial.to_dict()
+    assert payload["inspection_complete"] is False
+    assert [entry["name"] for entry in payload["unavailable_sources"]] == ["findings"]
+    assert payload["unavailable_sources"][0]["reason"] == "db down"
+
+
+def test_missing_history_never_reads_as_proof_of_absence():
+    gate = build_gate(
+        reader_errors={"findings": pre_gate.StoreUnavailable("db down")}
+    )
+    report = gate.run(
+        ENGAGEMENT,
+        target="example.com",
+        proposed_steps=[{"tool": "nmap", "arguments": {"target": "example.com"}}],
+    )
+    decision = report.decisions[0]
+    assert decision.duplicate is False
+    assert decision.history_complete is False
+    assert "not proof the work was never done" in decision.reason
+    assert "findings: db down" in decision.reason
+    assert report.proposed_plan[0]["history_complete"] is False
+
+
+def test_complete_history_allows_a_plain_no_duplicate_verdict():
+    report = build_gate().run(
+        ENGAGEMENT,
+        target="example.com",
+        proposed_steps=[{"tool": "nmap", "arguments": {"target": "example.com"}}],
+    )
+    decision = report.decisions[0]
+    assert decision.history_complete is True
+    assert "recorded history" in decision.reason
+    assert "not proof" not in decision.reason
+
+
+def test_a_found_duplicate_stays_a_duplicate_when_history_is_incomplete():
+    action = {"tool": "nmap", "payload": {"arguments": {"target": "example.com"}}}
+    report = build_gate(
+        actions=[action],
+        reader_errors={"verifications": pre_gate.StoreUnavailable("no table")},
+    ).run(
+        ENGAGEMENT,
+        target="example.com",
+        proposed_steps=[{"tool": "nmap", "arguments": {"target": "example.com"}}],
+    )
+    assert len(report.duplicates) == 1
+    # Certainty about the match does not pretend the rest of the history was read.
+    assert report.duplicates[0].history_complete is False
+    assert report.inspection_complete is False
+
+
+def _local_findings_db(path, rows):
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE findings (
+                id TEXT PRIMARY KEY,
+                engagement_id TEXT NOT NULL,
+                type TEXT DEFAULT '',
+                title TEXT DEFAULT '',
+                severity TEXT DEFAULT 'INFO',
+                confidence REAL DEFAULT 0.5,
+                endpoint TEXT DEFAULT '',
+                evidence TEXT DEFAULT '{}',
+                source_tool TEXT DEFAULT '',
+                status TEXT DEFAULT 'UNVERIFIED',
+                created_at TEXT
+            )
+            """
+        )
+        conn.executemany(
+            """
+            INSERT INTO findings
+                (id, engagement_id, type, title, endpoint, evidence, source_tool,
+                 status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_local_findings_reader_reads_the_existing_sqlite_schema(tmp_path):
+    path = tmp_path / "assessments.db"
+    _local_findings_db(
+        path,
+        [
+            (
+                "f-1",
+                ENGAGEMENT,
+                "sqli",
+                "SQL injection",
+                "https://example.com/login",
+                '{"artifact_refs": ["ev-1"], "parameter": "user"}',
+                "sqlmap",
+                "CONFIRMED",
+                "2026-01-01T00:00:00",
+            ),
+            ("f-2", "ENG-other", "xss", "other engagement", "/x", "{}", "dalfox",
+             "CONFIRMED", "2026-01-01T00:00:00"),
+        ],
+    )
+    rows = pre_gate.read_sqlite_findings(ENGAGEMENT, str(path))
+    assert [row["id"] for row in rows] == ["f-1"]
+    assert rows[0]["evidence"]["artifact_refs"] == ["ev-1"]
+    items = pre_gate._finding_items(rows)
+    assert items[0].completed is True
+
+
+def test_local_findings_reader_refuses_to_guess(tmp_path):
+    with pytest.raises(pre_gate.StoreUnavailable):
+        pre_gate.read_sqlite_findings(ENGAGEMENT, str(tmp_path / "missing.db"))
+
+    empty = tmp_path / "empty.db"
+    sqlite3.connect(str(empty)).close()
+    with pytest.raises(pre_gate.StoreUnavailable) as excinfo:
+        pre_gate.read_sqlite_findings(ENGAGEMENT, str(empty))
+    assert "findings table unavailable" in str(excinfo.value)
+
+
+def test_local_findings_reader_does_not_write(tmp_path):
+    path = tmp_path / "assessments.db"
+    _local_findings_db(path, [])
+    before = path.stat().st_size
+    pre_gate.read_sqlite_findings(ENGAGEMENT, str(path))
+    assert path.stat().st_size == before
+
+
+def test_local_mode_routes_findings_to_sqlite(tmp_path, monkeypatch):
+    path = tmp_path / "assessments.db"
+    _local_findings_db(
+        path,
+        [("f-1", ENGAGEMENT, "sqli", "t", "/login", "{}", "sqlmap", "CONFIRMED", "now")],
+    )
+    import database.connection as connection
+
+    monkeypatch.setattr(connection, "local_mode_active", lambda: True)
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    monkeypatch.setenv("ARGUS_LOCAL_DB", str(path))
+    rows = pre_gate.default_findings_reader(ENGAGEMENT)
+    assert [row["id"] for row in rows] == ["f-1"]
+
+
+def test_local_mode_verification_history_is_explicitly_unavailable(monkeypatch):
+    import database.connection as connection
+
+    monkeypatch.setattr(connection, "local_mode_active", lambda: True)
+    with pytest.raises(pre_gate.StoreUnavailable) as excinfo:
+        pre_gate.default_verifications_reader(ENGAGEMENT)
+    message = str(excinfo.value)
+    assert "no verification_results table" in message
+    assert "unavailable, not empty" in message

@@ -38,9 +38,13 @@ happen *before* the operator is asked to approve an active phase.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
+import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -316,17 +320,25 @@ def to_proposed_steps(
 
 @dataclass(frozen=True)
 class DuplicateDecision:
-    """Whether one proposed step repeats completed work, and why."""
+    """Whether one proposed step repeats completed work, and how sure we can be.
+
+    ``history_complete`` is the honesty field. When a historical source could
+    not be read, "not a duplicate" means only "not found in what Argus could
+    read" — it is never evidence that the work was never done. Consumers must
+    not treat an incomplete decision as a clean bill of health.
+    """
 
     step: ProposedStep
     duplicate: bool
     reason: str
     existing: PriorWorkItem | None = None
+    history_complete: bool = True
 
     def to_dict(self) -> dict:
         payload = {
             "step": self.step.to_dict(),
             "duplicate": self.duplicate,
+            "history_complete": self.history_complete,
             "reason": self.reason,
         }
         if self.existing is not None:
@@ -343,7 +355,15 @@ class DuplicateWorkGate:
     a permission.
     """
 
-    def __init__(self, items: Iterable[PriorWorkItem]) -> None:
+    def __init__(
+        self,
+        items: Iterable[PriorWorkItem],
+        *,
+        history_complete: bool = True,
+        unavailable_reason: str = "",
+    ) -> None:
+        self._history_complete = bool(history_complete)
+        self._unavailable_reason = unavailable_reason
         self._by_key: dict[str, list[PriorWorkItem]] = {}
         self._by_slot: dict[str, list[PriorWorkItem]] = {}
         for item in items:
@@ -374,6 +394,7 @@ class DuplicateWorkGate:
                     + (f" (proof: {best.proof_status})" if best.proof_status else "")
                 ),
                 existing=best,
+                history_complete=self._history_complete,
             )
         if candidates:
             best = candidates[0]
@@ -385,6 +406,7 @@ class DuplicateWorkGate:
                     "re-testing is legitimate"
                 ),
                 existing=best,
+                history_complete=self._history_complete,
             )
         if step.parameter:
             slot = endpoint_key(
@@ -415,9 +437,24 @@ class DuplicateWorkGate:
                         f"covered by completed {best.kind} work"
                     ),
                     existing=best,
+                    history_complete=self._history_complete,
                 )
+        if self._history_complete:
+            return DuplicateDecision(
+                step=step,
+                duplicate=False,
+                reason="no equivalent completed work in the recorded history",
+                history_complete=True,
+            )
+        detail = self._unavailable_reason or "one or more historical sources"
         return DuplicateDecision(
-            step=step, duplicate=False, reason="no equivalent completed work"
+            step=step,
+            duplicate=False,
+            reason=(
+                "not found in the available history, but the inspection is "
+                f"incomplete ({detail}); this is not proof the work was never done"
+            ),
+            history_complete=False,
         )
 
     def check_all(self, steps: Sequence[ProposedStep]) -> list[DuplicateDecision]:
@@ -431,11 +468,50 @@ class StoreUnavailable(RuntimeError):
     """A read-only source could not be read; never treated as empty."""
 
 
-def _finding_items(rows: Iterable[Mapping[str, Any]]) -> list[PriorWorkItem]:
+def _looks_like_host(value: Any) -> bool:
+    """Whether a recorded value can be a target host rather than a path."""
+    raw = str(value or "").strip()
+    if not raw or raw.startswith("/"):
+        return False
+    if "://" in raw:
+        try:
+            return bool(urlsplit(raw).hostname)
+        except ValueError:
+            return False
+    host = raw.split("/", 1)[0]
+    return host == "localhost" or "." in host or ":" in host
+
+
+def _record_target(
+    explicit: Any, endpoint: Any, *, default_target: str = ""
+) -> str:
+    """Pick the target a historical record belongs to.
+
+    Findings and journal actions frequently store only an endpoint. Treating a
+    path as a target builds a duplicate key that can never match a proposed step
+    for the same engagement, which is how a duplicate silently reads as new
+    work. The engagement target is the correct fallback; a path is used only
+    when it is the only value and it is host-like.
+    """
+    for candidate in (explicit, endpoint):
+        if _looks_like_host(candidate):
+            return str(candidate)
+    if default_target:
+        return str(default_target)
+    return str(explicit or endpoint or "")
+
+
+def _finding_items(
+    rows: Iterable[Mapping[str, Any]], *, default_target: str = ""
+) -> list[PriorWorkItem]:
     items: list[PriorWorkItem] = []
     for row in rows:
         endpoint = str(row.get("endpoint") or "")
-        target = row.get("target") or row.get("target_url") or endpoint
+        target = _record_target(
+            row.get("target") or row.get("target_url"),
+            endpoint,
+            default_target=default_target,
+        )
         status = str(row.get("status") or "").upper()
         evidence = row.get("evidence")
         refs: tuple[str, ...] = ()
@@ -483,7 +559,9 @@ def _finding_items(rows: Iterable[Mapping[str, Any]]) -> list[PriorWorkItem]:
     return items
 
 
-def _verification_items(rows: Iterable[Mapping[str, Any]]) -> list[PriorWorkItem]:
+def _verification_items(
+    rows: Iterable[Mapping[str, Any]], *, default_target: str = ""
+) -> list[PriorWorkItem]:
     items: list[PriorWorkItem] = []
     for row in rows:
         status = str(row.get("proof_status") or "")
@@ -501,17 +579,20 @@ def _verification_items(rows: Iterable[Mapping[str, Any]]) -> list[PriorWorkItem
                 detail.get("parameter") or detail.get("param") or ""
             )
             method = method or str(detail.get("method") or "")
+        target = _record_target(
+            str(row.get("target") or ""), endpoint, default_target=default_target
+        )
         items.append(
             PriorWorkItem(
                 key=work_key(
                     tool=str(row.get("verifier_id") or ""),
-                    target=str(row.get("target") or ""),
+                    target=target,
                     endpoint=endpoint,
                     method=method,
                     parameter=parameter,
                 ),
                 kind="verification",
-                target=str(row.get("target") or ""),
+                target=target,
                 endpoint=endpoint,
                 method=method,
                 parameter=parameter,
@@ -527,13 +608,16 @@ def _verification_items(rows: Iterable[Mapping[str, Any]]) -> list[PriorWorkItem
     return items
 
 
-def _action_items(rows: Iterable[Mapping[str, Any]]) -> list[PriorWorkItem]:
+def _action_items(
+    rows: Iterable[Mapping[str, Any]], *, default_target: str = ""
+) -> list[PriorWorkItem]:
     items: list[PriorWorkItem] = []
     for row in rows:
         payload = row.get("payload") or {}
         arguments = payload.get("arguments") if isinstance(payload, Mapping) else {}
-        target = _step_field({"arguments": arguments or {}}, "target")
+        target = _step_field({"arguments": arguments or {}}, "target", "host")
         endpoint = _step_field({"arguments": arguments or {}}, "endpoint", "url")
+        target = _record_target(target, endpoint, default_target=default_target)
         items.append(
             PriorWorkItem(
                 key=work_key(
@@ -573,12 +657,76 @@ def _read_with(
 # ── default readers ────────────────────────────────────────────────────
 
 
+def local_findings_db_path() -> str:
+    """Where local-mode findings live (same convention as the other stores)."""
+    explicit = os.getenv("ARGUS_LOCAL_DB") or os.getenv("ARGUS_PRE_GATE_DB")
+    if explicit:
+        return explicit
+    return str(Path.home() / ".argus" / "assessments" / "assessments.db")
+
+
+def read_sqlite_findings(engagement_id: str, db_path: str | None = None) -> list[dict]:
+    """Read local-mode findings from the existing SQLite schema, read-only.
+
+    Local assessments persist findings in ``SQLiteFindingRepo``'s ``findings``
+    table. That table already exists, so the pre-gate can read it instead of
+    reporting the findings source as unavailable — no new table, no migration,
+    and the connection is opened in SQLite's read-only URI mode so the gate
+    still cannot write. A missing database, a missing table or an unreadable
+    row set is raised as :class:`StoreUnavailable`, never returned as ``[]``.
+    """
+    path = db_path or local_findings_db_path()
+    if not Path(path).is_file():
+        raise StoreUnavailable(
+            f"local findings database not found at {path}; historical findings "
+            "are unavailable, not empty"
+        )
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error as exc:
+        raise StoreUnavailable(f"could not open local findings database: {exc}") from exc
+    try:
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, type, title, status, endpoint, source_tool, evidence,
+                       created_at
+                FROM findings
+                WHERE engagement_id = ?
+                ORDER BY created_at DESC
+                LIMIT 500
+                """,
+                (engagement_id,),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise StoreUnavailable(
+                f"local findings table unavailable in {path}: {exc}"
+            ) from exc
+    finally:
+        conn.close()
+    findings: list[dict] = []
+    for row in rows:
+        record = dict(row)
+        evidence = record.get("evidence")
+        if isinstance(evidence, str):
+            try:
+                record["evidence"] = json.loads(evidence)
+            except json.JSONDecodeError:
+                # An unparseable evidence blob is not "no evidence": the finding
+                # is kept and treated as having no parseable references, which
+                # means it cannot be counted as completed work.
+                record["evidence"] = {}
+        findings.append(record)
+    return findings
+
+
 def default_findings_reader(engagement_id: str) -> list[dict]:
     """Read findings for one engagement through a read-only cursor."""
     from database.connection import db_cursor, local_mode_active
 
     if local_mode_active():
-        raise StoreUnavailable("local mode keeps findings in the SQLite store")
+        return read_sqlite_findings(engagement_id)
     with db_cursor(commit=False) as cursor:
         cursor.execute(
             """
@@ -599,7 +747,12 @@ def default_verifications_reader(engagement_id: str) -> list[dict]:
     from database.connection import db_cursor, local_mode_active
 
     if local_mode_active():
-        raise StoreUnavailable("local mode has no verification_results table")
+        # Accurate, not generic: local mode has no verification_results table at
+        # all, so "no previous verification exists" cannot be concluded.
+        raise StoreUnavailable(
+            "local mode has no verification_results table; verification history "
+            "is unavailable, not empty"
+        )
     with db_cursor(commit=False) as cursor:
         cursor.execute(
             """
@@ -660,6 +813,19 @@ class PreGateReport:
         return [decision for decision in self.decisions if decision.duplicate]
 
     @property
+    def unavailable_sources(self) -> list[SourceStatus]:
+        return [source for source in self.sources if not source.ok]
+
+    @property
+    def inspection_complete(self) -> bool:
+        """Whether every historical source could actually be read.
+
+        ``False`` means the report is a partial view. It is never evidence that
+        no findings, verifications or completed work exist.
+        """
+        return all(source.ok for source in self.sources)
+
+    @property
     def proposed_plan(self) -> list[dict]:
         """The proposed steps with duplicate ones marked, never dropped silently."""
         plan = []
@@ -669,6 +835,7 @@ class PreGateReport:
             entry["duplicate_of"] = (
                 decision.existing.finding_id if decision.existing else ""
             )
+            entry["history_complete"] = decision.history_complete
             entry["reason"] = decision.reason
             plan.append(entry)
         return plan
@@ -685,6 +852,10 @@ class PreGateReport:
             "scope_source": self.scope_source,
             "scope_reference": dict(self.scope_reference),
             "sources": [source.to_dict() for source in self.sources],
+            "inspection_complete": self.inspection_complete,
+            "unavailable_sources": [
+                source.to_dict() for source in self.unavailable_sources
+            ],
             "prior_work_count": len(self.prior_work),
             "duplicate_count": len(self.duplicates),
             "duplicates": [decision.to_dict() for decision in self.duplicates],
@@ -756,26 +927,35 @@ class ReadOnlyPreGate:
             "findings", self._findings_reader, engagement_id
         )
         sources.append(status)
-        prior.extend(_finding_items(finding_rows))
+        prior.extend(_finding_items(finding_rows, default_target=target))
 
         verification_rows, status = _read_with(
             "verification_results", self._verifications_reader, engagement_id
         )
         sources.append(status)
-        prior.extend(_verification_items(verification_rows))
+        prior.extend(
+            _verification_items(verification_rows, default_target=target)
+        )
 
         action_rows, status = _read_with(
             "continuity_journal", self._actions_reader, engagement_id
         )
         sources.append(status)
-        prior.extend(_action_items(action_rows))
+        prior.extend(_action_items(action_rows, default_target=target))
 
         for source in sources:
             if not source.ok:
                 problems.append(f"{source.name} unavailable: {source.reason}")
 
         steps = to_proposed_steps(proposed_steps, default_target=target)
-        decisions = DuplicateWorkGate(prior).check_all(steps)
+        unavailable = [source for source in sources if not source.ok]
+        decisions = DuplicateWorkGate(
+            prior,
+            history_complete=not unavailable,
+            unavailable_reason="; ".join(
+                f"{source.name}: {source.reason}" for source in unavailable
+            ),
+        ).check_all(steps)
 
         return PreGateReport(
             engagement_id=engagement_id,

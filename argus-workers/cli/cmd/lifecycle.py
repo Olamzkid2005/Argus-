@@ -2,7 +2,7 @@
 
 Phase 7, part J: the lifecycle must be understandable from the CLI.
 
-Two subcommands, both explicit:
+Three subcommands, all explicit:
 
 ``argus lifecycle status <engagement>``
     The durable closeout record, whether teardown is still pending, and (with
@@ -12,6 +12,12 @@ Two subcommands, both explicit:
 ``argus lifecycle closeout <engagement> --outcome <outcome>``
     Runs the teardown and prints what each step did. ``--dry-run`` prints the
     current state and the plan without touching anything.
+
+``argus lifecycle pre-gate <engagement> --target <target>``
+    The read-only pre-gate: what is already done, which proposed steps repeat
+    it. The output states whether the inspection was complete; when a source
+    could not be read it says so explicitly and lists the reason. A partial
+    inspection is never printed as a clean result.
 
 The command never reports a cancelled or failed outcome as a completed
 assessment: the printed block keeps ``outcome`` (what happened) and ``status``
@@ -71,6 +77,9 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
         print("error: an engagement id is required")
         return 2
 
+    if action == "pre-gate":
+        return _cmd_pre_gate(args, engagement_id)
+
     if action == "status":
         payload = EngagementCloseout().status(engagement_id)
         if getattr(args, "stale", False):
@@ -116,3 +125,59 @@ def cmd_lifecycle(args: argparse.Namespace) -> int:
         if result.already_closed:
             print("(already closed; teardown was not repeated)")
     return 0 if result.status == "completed" else 1
+
+
+def _print_pre_gate(payload: dict) -> None:
+    print(f"Engagement  : {payload.get('engagement_id')}")
+    print("Read-only   : yes (no active testing performed)")
+    print(f"Authorized  : {'yes' if payload.get('authorized') else 'no'}"
+          f"  ({payload.get('authorization_reason', '')})")
+    complete = payload.get("inspection_complete", True)
+    print(f"Inspection  : {'complete' if complete else 'INCOMPLETE — partial view only'}")
+    for source in payload.get("sources", []):
+        state = f"{source.get('rows', 0)} rows" if source.get("ok") else (
+            f"UNAVAILABLE — {source.get('reason', '')}"
+        )
+        print(f"  · {source.get('name', '?'):<20} {state}")
+    unavailable = payload.get("unavailable_sources") or []
+    if unavailable:
+        print("WARNING: this report cannot prove that no earlier work exists.")
+        print("         Unreadable sources are listed above; nothing was found in")
+        print("         the sources that were readable.")
+    print(f"Prior work  : {payload.get('prior_work_count', 0)} record(s)")
+    print(f"Duplicates  : {payload.get('duplicate_count', 0)}")
+    for entry in payload.get("proposed_plan", []):
+        verdict = "skip (already done)" if not entry.get("admitted") else "admitted"
+        note = "" if entry.get("history_complete", True) else "  [history incomplete]"
+        print(
+            f"  · [{entry.get('index')}] {entry.get('tool', '?')} "
+            f"{entry.get('endpoint', '') or entry.get('target', '')} — {verdict}{note}"
+        )
+        if entry.get("reason"):
+            print(f"      {entry['reason']}")
+
+
+def _cmd_pre_gate(args: argparse.Namespace, engagement_id: str) -> int:
+    from runtime.pre_gate import run_pre_gate
+
+    steps = []
+    for raw in getattr(args, "step", None) or []:
+        tool, _, endpoint = raw.partition(":")
+        steps.append({"tool": tool, "arguments": {"endpoint": endpoint}})
+    try:
+        report = run_pre_gate(
+            engagement_id,
+            target=getattr(args, "target", "") or "",
+            proposed_steps=steps,
+        )
+    except Exception as exc:  # noqa: BLE001 — reported, not hidden
+        print(f"error: pre-gate failed: {exc}")
+        return 2
+    payload = report.to_dict()
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+    else:
+        _print_pre_gate(payload)
+    # A partial inspection is not a success: exit non-zero so a script cannot
+    # treat an unreadable history as a clean result.
+    return 0 if payload.get("inspection_complete", True) else 1
