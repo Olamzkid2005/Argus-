@@ -175,9 +175,11 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # file spans more than one subsystem and the import fallback misclassifies
     # them (pre-gate reads the database; closeout imports agent modules).
     "test_context_stages.py": ("agent", "continuity"),
+    "test_lifecycle_boundary.py": ("continuity", "workers", "orchestrator"),
     "test_pre_gate.py": ("orchestrator", "security", "continuity"),
     "test_engagement_closeout.py": ("continuity", "workers", "agent"),
     "test_mcp_lifecycle_methods.py": ("mcp", "continuity"),
+    "test_lifecycle_cli.py": ("continuity", "workers"),
     # Worker health/heartbeat/self-healing. Caught by the import fallback only
     # because it imports tool_core._compat, which is not its subject.
     "test_health_monitor.py": ("workers",),

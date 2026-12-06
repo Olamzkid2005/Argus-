@@ -410,7 +410,11 @@ def _step_engagement_state(
                     )
                 },
             )
-        factory = lambda eng: EngagementStateMachine(eng)  # noqa: E731
+        # current_state=None lets the machine resolve the authoritative state
+        # itself. Constructing with the default "created" would make closeout
+        # act on a guess: a run that has already left "created" would attempt a
+        # transition from the wrong state.
+        factory = lambda eng: EngagementStateMachine(eng, current_state=None)  # noqa: E731
 
     try:
         machine = factory(engagement_id)
@@ -422,6 +426,27 @@ def _step_engagement_state(
         )
 
     current = str(getattr(machine, "current_state", "") or "")
+    if not current:
+        # The state decides whether a transition is allowed at all, so resolve
+        # it before deciding anything. An unreadable state is reported as
+        # unavailable, never guessed.
+        resolve = getattr(machine, "_resolve_state_if_needed", None)
+        try:
+            if resolve is not None:
+                resolve()
+            current = str(getattr(machine, "current_state", "") or "")
+        except Exception as exc:  # noqa: BLE001
+            return StepResult(
+                "engagement_state",
+                STEP_SKIPPED,
+                {"reason": f"engagement state unavailable: {exc}"},
+            )
+    if not current:
+        return StepResult(
+            "engagement_state",
+            STEP_SKIPPED,
+            {"reason": "engagement state could not be resolved"},
+        )
     if current in TERMINAL_STATES:
         return StepResult(
             "engagement_state",
@@ -719,6 +744,67 @@ def closeout_engagement(
     return (closeout or EngagementCloseout()).run(
         engagement_id, outcome=outcome, reason=reason, run_key=run_key
     )
+
+
+#: Outcome implied by each terminal engagement state. `failed` stays `failed`
+#: even when the transition reason mentions a cancellation: the state model has
+#: no separate cancelled state, and the reason (which closeout records verbatim)
+#: is what preserves "this was cancelled". Neither value is ever `completed`
+#: unless the engagement actually reached `complete`.
+TERMINAL_OUTCOMES: dict[str, str] = {
+    "complete": "completed",
+    "failed": "failed",
+}
+
+def closeout_on_terminal_state(
+    engagement_id: str,
+    state: str,
+    *,
+    reason: str = "",
+    closeout: EngagementCloseout | None = None,
+) -> CloseoutResult | None:
+    """Run engagement closeout because the engagement itself reached a terminal state.
+
+    This is the lifecycle boundary the teardown hangs from: the *engagement*
+    ending, not one of its tasks finishing. It is called after a terminal
+    transition has been committed, so it can never fire for a task that failed
+    while the engagement continued (for example a retryable lock contention or a
+    phase that hands over to the next phase).
+
+    Guarantees:
+
+    * never raises — teardown problems are recorded and logged, because a
+      caller's already-committed transition must not be undone by cleanup;
+    * idempotent — the closeout record is keyed per engagement, so a second
+      caller (the reporting task's own hook, a retried transition) returns the
+      completed record instead of repeating teardown;
+    * never rewrites the outcome — the terminal state decides it, and
+      ``EngagementCloseout`` never overwrites a terminal engagement state.
+
+    Returns ``None`` for a non-terminal state (nothing to close).
+    """
+    outcome = TERMINAL_OUTCOMES.get(str(state or "").strip().lower())
+    if outcome is None:
+        return None
+    try:
+        return (closeout or EngagementCloseout()).run(
+            engagement_id,
+            outcome=outcome,
+            reason=reason or f"engagement reached terminal state {state}",
+            # The default run key on purpose: an automatic lifecycle closeout
+            # and a manual `argus lifecycle closeout` of the same engagement are
+            # the same attempt, so whichever runs second returns the completed
+            # record instead of tearing down twice.
+            run_key=DEFAULT_RUN_KEY,
+        )
+    except Exception as exc:  # noqa: BLE001 — cleanup never breaks a transition
+        logger.warning(
+            "Engagement %s reached %s but closeout failed: %s",
+            engagement_id,
+            state,
+            exc,
+        )
+        return None
 
 
 @contextmanager

@@ -69,39 +69,55 @@ def _is_soft_timeout(exc: BaseException) -> bool:
 logger = logging.getLogger(__name__)
 
 
-def _closeout_after_phase(job_type: str, engagement_id: str, state: Any) -> None:
-    """Phase 7: engagement teardown when the terminal phase ends.
+def _closeout_after_phase(
+    job_type: str,
+    engagement_id: str,
+    state: Any,
+    *,
+    interrupted: bool = False,
+) -> None:
+    """Phase 7: close out an engagement that ended while this task ran.
 
-    The reporting phase is what ends an engagement's lifecycle, so its task
-    scaffolding runs the closeout — on the normal path and on the exceptional
-    path, because this is called from ``finally``. Teardown is idempotent (a
-    repeated call returns the completed record), so a Celery retry that reaches
-    the terminal phase twice does not repeat the work.
+    The trigger is the *engagement* being terminal at task exit, not the task
+    being a particular phase. That distinction is what keeps the guarantee
+    honest in both directions:
+
+    * a task that finishes while its engagement continues (recon → scanning, or
+      a retryable failure that never transitioned) runs **no** closeout — an
+      individual task ending is not the engagement ending;
+    * a task whose exit leaves the engagement terminal (reporting → complete, or
+      a failure/timeout/cancellation from any earlier phase → failed) runs
+      closeout, on the normal and the exceptional path, because this is called
+      from ``finally``.
+
+    The out-of-process guarantee lives in ``state_machine.transition``, which
+    runs the same idempotent closeout after a terminal transition commits. This
+    hook is the in-process one: it also covers deployments where the state
+    machine did not run in this process. Both are keyed per engagement, so the
+    second call returns the completed record instead of repeating teardown.
 
     A closeout failure never changes the task's own result: it is recorded on
-    the closeout row and logged, because a reporting task that succeeded must
-    not be re-run only because a workspace could not be removed.
+    the closeout row and logged, because a task that succeeded must not be
+    re-run only because a workspace could not be removed.
     """
-    if job_type != "report":
-        return
     try:
-        from runtime.closeout import closeout_engagement
+        from runtime.closeout import TERMINAL_OUTCOMES, closeout_engagement
 
         current = str(getattr(state, "current_state", "") or "")
-        if current == "complete":
-            outcome = "completed"
-        elif current == "failed":
-            outcome = "failed"
+        outcome = TERMINAL_OUTCOMES.get(current)
+        if outcome is None:
+            # The engagement is still active (or its state is unknown to this
+            # process). Closing it here would end an assessment that is still
+            # running, so nothing is done.
+            return
+        if interrupted and outcome == "failed":
+            # The state model has no cancelled state, so a cancellation is a
+            # failed transition. The reason is what keeps it distinguishable in
+            # the durable record; it is never recorded as a completion.
+            reason = f"{job_type} phase interrupted before completion ({current})"
         else:
-            # The engagement never reached a terminal state. Saying "completed"
-            # here would turn a stuck run into a closed one, so the closeout is
-            # recorded with an outcome that implies no state transition.
-            outcome = "unknown"
-        result = closeout_engagement(
-            engagement_id,
-            outcome=outcome,
-            reason=f"reporting phase ended in state {current or 'unknown'}",
-        )
+            reason = f"{job_type} phase ended in state {current}"
+        result = closeout_engagement(engagement_id, outcome=outcome, reason=reason)
         if result.status != "completed":
             logger.warning(
                 "Engagement %s closeout finished with status %s: %s",
@@ -232,6 +248,7 @@ def task_context(
         lock = DistributedLock(redis_url)
         _lock_acquired = False
         _state_assigned = False
+        _interrupted = False
         sm = None
         try:
             with LockContext(lock, engagement_id):
@@ -278,6 +295,7 @@ def task_context(
 
                 yield ctx
         except SoftTimeLimitExceeded:
+            _interrupted = True
             slog.error("Soft time limit exceeded — transitioning to failed")
             logger.warning(
                 "Soft time limit exceeded for %s engagement %s — transitioning to failed",
@@ -301,9 +319,12 @@ def task_context(
             slog.warning("Lock acquisition failed for %s — will retry", engagement_id)
             raise
         except Exception as e:
+            if isinstance(e, OperatorCanceled):
+                _interrupted = True
             # Catch SoftTimeLimitExceeded by name in case the imported class
             # is a dummy that doesn't match the real exception type at runtime.
             if _is_soft_timeout(e):
+                _interrupted = True
                 slog.error(
                     "Soft time limit exceeded (name-matched) — transitioning to failed"
                 )
@@ -356,11 +377,16 @@ def task_context(
                     logger.error("State transition to failed error: %s", sm_error)
             raise
         finally:
-            # Phase 7: the reporting phase ends the engagement lifecycle, so its
-            # closeout runs here — reached on the normal path and on every
-            # exceptional path. Teardown is idempotent and never raises.
+            # Phase 7: teardown runs here when this task's exit leaves the
+            # engagement terminal — reached on the normal path and on every
+            # exceptional path. A task that ends while the engagement continues
+            # is not an engagement end, and closeout is idempotent, so this can
+            # safely run alongside the state machine's own terminal hook.
             _closeout_after_phase(
-                job_type, engagement_id, sm if _state_assigned else None
+                job_type,
+                engagement_id,
+                sm if _state_assigned else None,
+                interrupted=_interrupted,
             )
 
 

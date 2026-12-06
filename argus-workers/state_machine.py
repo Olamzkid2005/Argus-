@@ -36,6 +36,38 @@ PHASE_TO_STATE_MAP: dict[str, str] = {
 }
 
 
+def _closeout_on_terminal_transition(
+    engagement_id: str, new_state: str, reason: str
+) -> None:
+    """Run engagement closeout after a committed terminal transition.
+
+    Phase 7: teardown belongs to the engagement's lifecycle, not to any single
+    phase task. Reporting is only one of the ways an engagement reaches a
+    terminal state; failure, timeout and cancellation reach it from other
+    phases, and those paths must tear down too.
+
+    Deliberately best-effort and side-effect-isolated:
+
+    * the transition is already durable, so a closeout problem is logged and
+      recorded on the closeout row, never raised back into the caller;
+    * ``runtime.closeout`` is imported lazily so the state machine keeps no
+      import-time dependency on the worker runtime;
+    * closeout is idempotent per engagement, so a second caller (for example the
+      task scaffolding's own hook) returns the completed record.
+    """
+    try:
+        from runtime.closeout import closeout_on_terminal_state
+
+        closeout_on_terminal_state(engagement_id, new_state, reason=reason)
+    except Exception:  # noqa: BLE001 — cleanup must not break an ending run
+        logger.warning(
+            "Closeout after %s reached %s could not run",
+            engagement_id,
+            new_state,
+            exc_info=True,
+        )
+
+
 def resolve_state_for_phase(phase_name: str) -> str:
     """Translate an agent phase name to the canonical state machine state.
 
@@ -357,6 +389,18 @@ class EngagementStateMachine:
             logger.debug(
                 "Failed to emit state_change event for engagement %s: %s -> %s",
                 self.engagement_id, old_state, new_state, exc_info=True,
+            )
+
+        # Phase 7: the engagement itself is ending. Closeout hangs off this
+        # boundary rather than off a particular phase task, so an assessment
+        # that fails, times out or is cancelled before reporting still tears
+        # down. Best-effort: the transition is already committed, and cleanup
+        # must never undo or re-report it.
+        if new_state in ("complete", "failed"):
+            _closeout_on_terminal_transition(
+                self.engagement_id,
+                new_state,
+                reason or f"Transition to {new_state}",
             )
 
     def _persist_state_and_budget(
@@ -708,6 +752,14 @@ class EngagementStateMachine:
 
                 self.current_state = final_state
                 assert final_state is not None
+                # Phase 7: a chain may fast-forward into a terminal state; the
+                # engagement ends there too, so the same lifecycle boundary runs.
+                if final_state in ("complete", "failed"):
+                    _closeout_on_terminal_transition(
+                        self.engagement_id,
+                        final_state,
+                        states[-1][1] or f"Transition to {final_state}",
+                    )
                 return final_state
 
             except psycopg2.Error as e:
