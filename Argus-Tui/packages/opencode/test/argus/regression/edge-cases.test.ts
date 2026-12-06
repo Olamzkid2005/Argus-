@@ -373,15 +373,22 @@ describe("WorkerSupervisor edge cases", () => {
       isHealthy: async () => true,
     }
     const supervisor = new WorkerSupervisor(bridge, 1)
-    await supervisor.restartWorker()
-    await supervisor.restartWorker()
-    await supervisor.restartWorker()
-    expect(connectCount).toBe(3)
-    // maxRestarts=1 means the restartWorker may not throw after exceeding
-    // Just verify it doesn't throw an unexpected error
-    await supervisor.restartWorker()
-    expect(connectCount).toBeGreaterThanOrEqual(3)
-  })
+    try {
+      await supervisor.restartWorker()
+      await supervisor.restartWorker()
+      await supervisor.restartWorker()
+      expect(connectCount).toBe(3)
+      // The fourth call reaches maxRestarts. It must return (degraded) rather
+      // than throw; that path schedules a recovery attempt on the 60 s cooldown,
+      // which is cancelled below so the file never carries a pending timer into
+      // a shared runner.
+      await supervisor.restartWorker()
+      expect(connectCount).toBeGreaterThanOrEqual(3)
+    } finally {
+      supervisor.cancelRecovery()
+      supervisor.resetAttempts()
+    }
+  }, 10_000)
 
   test("Worker health check that alternates healthy/unhealthy", async () => {
     let healthy = true
