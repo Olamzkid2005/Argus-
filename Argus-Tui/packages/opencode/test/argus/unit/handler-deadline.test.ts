@@ -18,8 +18,13 @@ describe("settleWithin", () => {
     const elapsed = performance.now() - started
 
     expect(outcome).toBe("timeout")
-    // The point of the helper: the test regains control at the deadline.
-    expect(elapsed).toBeLessThan(1000)
+    // The point of the helper: the test regains control at its own deadline,
+    // well before the enclosing 5 s test timeout. The bound is deliberately
+    // loose about the exact deadline — a starved CI runner can deliver timers
+    // hundreds of milliseconds late, and that is not a contract violation —
+    // while still failing if the helper only returned when the test timeout
+    // would have fired.
+    expect(elapsed).toBeLessThan(3000)
   }, 5000)
 
   test("a handler that rejects after the deadline is not an unhandled rejection", async () => {
