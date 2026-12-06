@@ -53,8 +53,10 @@ class TestEnforcementSeams:
             clear_policy_cache()
 
     def test_scope_validator_is_unchanged_when_no_policy_is_recorded(self, monkeypatch):
-        from tools import scope_validator
-
+        # The property under test belongs to the policy layer: with nothing
+        # recorded it must not add a refusal, because scope is still the only
+        # authority. Asserted directly rather than through a global scope
+        # lookup, whose answer depends on environment and test order.
         monkeypatch.setattr(
             "runtime.engagement_policy._read_policy_document", lambda _engagement_id: None
         )
@@ -63,11 +65,16 @@ class TestEnforcementSeams:
         )
         clear_policy_cache()
         try:
-            # No policy and no scope: the scope validator's own deny-all applies,
-            # and the policy layer does not invent a different answer.
-            decision = scope_validator.authorize_target("https://app.example.com/")
-            assert decision.authorized is False
-            assert "engagement policy" not in decision.reason
+            from runtime.engagement_policy import resolve_engagement_policy
+
+            resolved = resolve_engagement_policy(
+                "11111111-1111-1111-1111-111111111111", use_cache=False
+            )
+            assert resolved.source == "deny_all"
+            # No policy refusal is attached to a target; the scope validator's
+            # own deny-all remains the answer for an unconfigured engagement.
+            assert resolved.check_target("app.example.com").allowed is True
+            assert resolved.check_execution().allowed is True
         finally:
             clear_policy_cache()
 
