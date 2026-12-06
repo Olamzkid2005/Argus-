@@ -118,6 +118,42 @@ class EnrichmentOutcome:
         return len({entry["finding_index"] for entry in self.applied})
 
 
+def _engagement_transmission_veto(items: list[dict]) -> str | None:
+    """Why the engagement policy forbids this external lookup, if it does.
+
+    Returns ``None`` when there is no policy or when the policy allows external
+    transmission. Anything else — including a policy that exists but cannot be
+    read — refuses the lookup, because enrichment is optional and must never be
+    the reason a policy is bypassed.
+    """
+    engagement_id = ""
+    for item in items:
+        candidate = str(item.get("engagement_id") or "")
+        if candidate:
+            engagement_id = candidate
+            break
+    if not engagement_id:
+        return None
+    try:
+        from runtime.engagement_policy import resolve_engagement_policy
+
+        resolved = resolve_engagement_policy(engagement_id)
+    except Exception:  # noqa: BLE001 - an unevaluable policy refuses enrichment
+        return (
+            "CVE enrichment skipped: the engagement policy could not be "
+            "evaluated, so nothing was sent externally."
+        )
+    if not resolved.authorized:
+        return (
+            "CVE enrichment skipped: the engagement policy could not be "
+            f"resolved ({resolved.source}). Nothing was sent externally."
+        )
+    decision = resolved.policy.data_handling.check_external_transmission("CVE enrichment")
+    if decision.allowed:
+        return None
+    return f"CVE enrichment skipped: {decision.reason}. Nothing was sent externally."
+
+
 def is_enrichment_enabled(environ: dict | None = None) -> bool:
     """Whether the explicit opt-in flag is set to a truthy value."""
     source = environ if environ is not None else os.environ
@@ -937,6 +973,14 @@ def enrich_findings(
 
     moment = _now(now)
     window = _refresh_seconds(refresh_after_s)
+
+    # Phase 6: an engagement policy can forbid sending assessment data to an
+    # external service. That is a hard refusal, not a warning: nothing leaves
+    # the process and the findings are returned unchanged.
+    veto = _engagement_transmission_veto(items)
+    if veto is not None:
+        return _unchanged(items, enabled=True, note=veto, sent=[])
+
     pending = [
         index
         for index, finding in enumerate(items)

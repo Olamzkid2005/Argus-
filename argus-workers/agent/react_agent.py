@@ -487,6 +487,16 @@ class ReActAgent:
         self.budget = budget_ledger or self._build_budget_ledger(engagement_id)
         # Stage 5.2: identity-scoped sessions, never one shared AuthContext.
         self.auth_sessions = EngagementAuthSessions()
+        # Phase 6: publish the registry so the engagement policy can read a *safe
+        # snapshot* of the session state (identity and timing only, never a token)
+        # when it decides whether authenticated testing may start.
+        if engagement_id:
+            try:
+                from runtime.engagement_policy import register_auth_sessions
+
+                register_auth_sessions(engagement_id, self.auth_sessions)
+            except Exception:  # noqa: BLE001 - policy wiring must not block the agent
+                pass
         self._current_identity = ""
         self._active_identity = ""
         if self._degradation_awareness is None and engagement_id:

@@ -32,6 +32,9 @@ _MAX_TIMEOUT_SECONDS = 3600
 
 #: Environment variable names a profile may pass through from the worker.
 _ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+#: A registered tool name. Deliberately narrow: an identity is a registry key,
+#: not free text, a URL or a sentence explaining what the script intends.
+_TOOL_IDENTITY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,120}$")
 
 
 class AEEError(Exception):
@@ -188,9 +191,28 @@ EXECUTABLE_STATES = frozenset({SessionState.READY, SessionState.RUNNING})
 
 
 class NetworkPolicy(StrEnum):
-    """Outbound network policy attached to a profile."""
+    """Outbound network policy attached to a profile.
+
+    ``NONE`` means the script must not use the network; the backend wraps it in
+    a network namespace when the host can create one and otherwise reports that
+    it could not.
+
+    ``TARGET_ONLY_STATIC`` means the script's *statically identifiable* URLs are
+    validated against the authorized targets before it runs (host, port and
+    scheme). It is **not** a network boundary: a script that builds a URL at
+    runtime, resolves a host itself or opens a raw socket can reach anything the
+    worker's operating-system user can reach. Profiles use this value because it
+    is what the backend can actually deliver.
+
+    ``TARGET_ONLY`` means enforced confinement to the authorized targets. It is a
+    real requirement, not a label: a task whose profile declares it is refused
+    with ``IsolationUnavailable`` unless the backend reports it enforces
+    ``target_only_network``. No shipped profile claims it, because the restricted
+    subprocess backend cannot enforce it.
+    """
 
     NONE = "none"
+    TARGET_ONLY_STATIC = "target_only_static"
     TARGET_ONLY = "target_only"
 
 
@@ -488,6 +510,13 @@ class ScriptRequest:
     version: int = 0
     authorized_targets: tuple[str, ...] = ()
     environment: dict[str, str] = field(default_factory=dict)
+    #: Trusted tool identity for engagement-policy classification, set ONLY by
+    #: trusted dispatcher code that already knows which registered tool this
+    #: script body came from. It is deliberately not derived from ``purpose`` or
+    #: an environment variable: a script's own text must never be able to claim
+    #: it is an approved tool. Empty means "unclassified", and an unclassified
+    #: script is refused while the engagement restricts testing methods.
+    tool_identity: str = ""
 
     def __post_init__(self) -> None:
         require_identifier(self.script_id, "script_id")
@@ -509,6 +538,15 @@ class ScriptRequest:
             raise ContractError(f"unsupported runtime: {self.runtime!r}")
         if self.version < 0:
             raise ContractError("script version must be non-negative")
+        if not isinstance(self.tool_identity, str):
+            raise ContractError("tool_identity must be a string")
+        identity = self.tool_identity.strip()
+        if identity and not _TOOL_IDENTITY_RE.match(identity):
+            raise ContractError(
+                "tool_identity must be a registered tool name: "
+                f"{identity[:64]!r}"
+            )
+        object.__setattr__(self, "tool_identity", identity)
         cleaned_env: dict[str, str] = {}
         for key, value in (self.environment or {}).items():
             if not _ENV_NAME_RE.match(str(key)):

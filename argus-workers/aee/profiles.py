@@ -22,6 +22,11 @@ from .contracts import (
 
 #: Capability tokens that ask for isolation levels this milestone cannot
 #: guarantee. Accepting them would claim a sandbox that does not exist.
+#: ``target_only_network`` is here for the same reason: the restricted
+#: subprocess backend runs a script as the worker's own OS user with the
+#: worker's own network access, so egress cannot be confined to the authorized
+#: targets. A caller that needs that guarantee is refused rather than told it
+#: was applied.
 UNSUPPORTED_ISOLATION_CAPABILITIES = frozenset(
     {
         "container",
@@ -29,6 +34,8 @@ UNSUPPORTED_ISOLATION_CAPABILITIES = frozenset(
         "filesystem_isolation",
         "vm_isolation",
         "kernel_isolation",
+        "target_only_network",
+        "egress_isolation",
     }
 )
 
@@ -104,7 +111,8 @@ def default_profiles() -> dict[str, ExecutionProfile]:
             runtime="python3",
             approved_executables=("python3",),
             env_allowlist=("LANG", "LC_ALL"),
-            network_policy=NetworkPolicy.TARGET_ONLY,
+            # Static URL validation only; the backend cannot confine egress.
+            network_policy=NetworkPolicy.TARGET_ONLY_STATIC,
             timeout_limit=300,
             output_limit_bytes=512 * 1024,
             memory_limit_mb=512,
@@ -135,7 +143,8 @@ def default_profiles() -> dict[str, ExecutionProfile]:
             runtime="python3",
             approved_executables=("python3",),
             env_allowlist=("LANG", "LC_ALL"),
-            network_policy=NetworkPolicy.TARGET_ONLY,
+            # Static URL validation only; the backend cannot confine egress.
+            network_policy=NetworkPolicy.TARGET_ONLY_STATIC,
             timeout_limit=600,
             output_limit_bytes=1024 * 1024,
             memory_limit_mb=768,

@@ -153,6 +153,12 @@ def aee_execute_script(
             purpose=purpose,
             authorized_targets=session.authorized_targets,
             environment=environment if isinstance(environment, dict) else {},
+            # Deliberately empty. This path runs arbitrary model-written Python,
+            # and nothing in the request proves which registered tool produced
+            # it. purpose, content and environment are all model-controlled, so
+            # none of them may be promoted to an identity: a script that cannot
+            # be classified is refused while the engagement restricts methods.
+            tool_identity="",
         )
         result = manager.execute_script(session.session_id, script)
     except AEEError as exc:

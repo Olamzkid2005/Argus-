@@ -444,14 +444,25 @@ class TestPhaseFactoryDispatch:
         stub = tmp_path / "arjun"
         stub.write_text("#!/bin/sh\nexit 0\n")
         stub.chmod(0o755)
-        monkeypatch.setenv(
-            "PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", "")
-        )
+
+        # PHASE_TOOLS/_phase_tools_loaded are shared by every module that drives
+        # ReActAgent. Rebuild a valid baseline before taking this test's stubbed
+        # view, and let monkeypatch.context() put all three back on exit — even
+        # when the test fails — instead of leaving an empty cache behind for a
+        # later module under random collection order.
         ReActAgent._phase_tools_loaded = False
         ReActAgent.PHASE_TOOLS = {}
-        yield
-        ReActAgent._phase_tools_loaded = False
-        ReActAgent.PHASE_TOOLS = {}
+        ReActAgent.PHASE_AGENTS = {}
+        ReActAgent._ensure_phase_tools()
+
+        with monkeypatch.context() as patch:
+            patch.setenv(
+                "PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", "")
+            )
+            patch.setattr(ReActAgent, "_phase_tools_loaded", False)
+            patch.setattr(ReActAgent, "PHASE_TOOLS", {})
+            patch.setattr(ReActAgent, "PHASE_AGENTS", {})
+            yield
 
     def test_scan_agent_registers_login_and_register(self, _arjun_stub_on_path):
         """They are internal tools, but the factory still has to expose them."""

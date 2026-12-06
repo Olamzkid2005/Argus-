@@ -144,37 +144,106 @@ def _host_of(value: str) -> str:
     return host.lower().rstrip(".")
 
 
-def target_authorized(candidate: str, allowed: tuple[str, ...] | list[str]) -> bool:
-    """Whether *candidate* is covered by one of the authorized targets.
+def _parse_authorized_target(value: str) -> dict:
+    """Host, port and scheme for a policy check, using the one target parser.
 
-    Supports exact hosts, subdomains of a bare domain, ``*.example.com`` and
-    CIDR ranges. This mirrors the existing scope validator's matching model for
-    the offline case; when a scope validator is wired, it is consulted too.
+    Delegates to ``tools.scope_validator.parse_target`` so the policy sees the
+    same parsed target the scope decision was made about rather than a second
+    string interpretation.
     """
-    host = _host_of(candidate)
+    from tools.scope_validator import parse_target
+
+    parsed = parse_target(value)
+    return {
+        "hostname": parsed.hostname,
+        "port": parsed.port,
+        "scheme": parsed.scheme,
+    }
+
+
+def _normalized_host(value: str) -> str:
+    return (value or "").strip().lower().rstrip(".")
+
+
+def _host_matches(host: str, authorized_entry: str) -> bool:
+    """Whether *host* falls under one authorized host, wildcard or CIDR entry."""
+    host = _normalized_host(host)
+    text = str(authorized_entry).strip()
+    if not host or not text:
+        return False
+    if "/" in text and "://" not in text:
+        try:
+            return ipaddress.ip_address(host) in ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            return False
+    allowed_host = _host_of(text)
+    if not allowed_host:
+        return False
+    if allowed_host.startswith("*."):
+        suffix = allowed_host[2:]
+        return host == suffix or host.endswith(f".{suffix}")
+    return host == allowed_host or host.endswith(f".{allowed_host}")
+
+
+def _grant_parts(entry: str) -> tuple[str, int | None, str]:
+    """The host part, port and scheme one authorized entry constrains.
+
+    ``None`` for port or scheme means the entry says nothing about that
+    component and therefore does not restrict it. Entries are read with the one
+    target parser; a value it cannot parse is still usable as a host/CIDR form.
+    """
+    text = str(entry).strip()
+    if "://" not in text:
+        return (text, None, "")
+    try:
+        parsed = _parse_authorized_target(text)
+    except Exception:  # noqa: BLE001 - fall back to the host part only
+        return (text, None, "")
+    return (
+        parsed.get("hostname") or "",
+        parsed.get("port"),
+        (parsed.get("scheme") or "").lower(),
+    )
+
+
+def _covered_by(candidate: dict, allowed: tuple[str, ...] | list[str]) -> bool:
+    """Full-target containment: host, and port/scheme the grant restricts.
+
+    A grant for ``https://example.com:8443`` does not cover
+    ``https://example.com:22`` or ``http://example.com:8443``. A grant that
+    names only a host constrains only the host, which is what a scope entry or a
+    CIDR block states.
+    """
+    host = _normalized_host(candidate.get("hostname") or "")
+    port = candidate.get("port")
+    scheme = (candidate.get("scheme") or "").lower()
     if not host:
         return False
     for entry in allowed:
-        text = str(entry).strip()
-        if not text:
+        grant_host, grant_port, grant_scheme = _grant_parts(entry)
+        if not _host_matches(host, grant_host):
             continue
-        if "/" in text and "://" not in text:
-            try:
-                if ipaddress.ip_address(host) in ipaddress.ip_network(text, strict=False):
-                    return True
-            except ValueError:
-                pass
+        if grant_port is not None and grant_port != port:
             continue
-        allowed_host = _host_of(text)
-        if not allowed_host:
+        if grant_scheme and grant_scheme != scheme:
             continue
-        if allowed_host.startswith("*."):
-            suffix = allowed_host[2:]
-            if host == suffix or host.endswith(f".{suffix}"):
-                return True
-        elif host == allowed_host or host.endswith(f".{allowed_host}"):
-            return True
+        return True
     return False
+
+
+def target_authorized(candidate: str, allowed: tuple[str, ...] | list[str]) -> bool:
+    """Whether *candidate* is covered by one of the authorized targets.
+
+    Supports exact hosts, subdomains of a bare domain, ``*.example.com``, CIDR
+    ranges and origin grants that state a port and/or scheme. This mirrors the
+    existing scope validator's matching model for the offline case; when a scope
+    validator is wired, it is consulted too.
+    """
+    try:
+        parsed = _parse_authorized_target(candidate)
+    except Exception:  # noqa: BLE001 - unparseable is not authorized
+        return False
+    return _covered_by(parsed, allowed)
 
 
 class AEEManager:
@@ -312,6 +381,13 @@ class AEEManager:
                 raise PolicyViolation(
                     f"scope authority is unavailable for {request.engagement_id}: {exc}"
                 ) from exc
+
+        # Phase 6: the engagement policy is enforced at the execution boundary,
+        # not only during planning. It can only add refusals: an unreadable or
+        # malformed policy denies, an expired policy or closed window denies, and
+        # everything else is decided by the scope validator below as before.
+        self._check_engagement_policy(request)
+
         for target in request.authorized_targets:
             if not _host_of(target):
                 raise PolicyViolation(f"authorized target is not a host: {target!r}")
@@ -323,6 +399,311 @@ class AEEManager:
                         f"target {target!r} is outside the engagement scope: {exc}"
                     ) from exc
 
+    def _check_engagement_policy(self, request: ExecutionRequest) -> None:
+        """Refuse the task when the engagement policy does not permit it."""
+        try:
+            from runtime.engagement_policy import (
+                load_authentication_state,
+                record_policy_decision,
+                resolve_engagement_policy,
+            )
+
+            resolved = resolve_engagement_policy(request.engagement_id)
+        except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
+            raise PolicyViolation(
+                f"engagement policy could not be evaluated for "
+                f"{request.engagement_id}: {exc}"
+            ) from exc
+
+        execution = resolved.check_execution(
+            auth_state=load_authentication_state(request.engagement_id)
+        )
+        if not execution.allowed:
+            record_policy_decision(
+                request.engagement_id,
+                execution,
+                scope="aee.manager._check_scope",
+            )
+            raise PolicyViolation(
+                f"engagement policy refuses this task: {execution.reason}"
+            )
+
+        self._check_policy_targets(resolved, request.engagement_id, request.authorized_targets)
+
+    def _check_policy_targets(
+        self,
+        resolved: Any,
+        engagement_id: str,
+        targets: tuple[str, ...],
+        *,
+        provisioned: tuple[str, ...] | None = None,
+    ) -> None:
+        """Refuse any target the engagement policy does not authorize.
+
+        A target that cannot be parsed is refused: skipping it would let a
+        malformed value pass the policy check entirely. When ``provisioned`` is
+        given, every target must also be one the session was provisioned with —
+        a script cannot widen the target set by naming something new.
+        """
+        from runtime.engagement_policy import record_policy_decision
+
+        # An empty provisioned set means the session was authorized for no
+        # targets at all. It must never behave like "no restriction": a script
+        # that supplies its own targets cannot widen a session that has none.
+        if provisioned is not None and not tuple(provisioned):
+            raise PolicyViolation(
+                "this AEE session was provisioned with no authorized targets, so no "
+                "destination is authorized; a script cannot supply its own"
+            )
+        for target in targets:
+            try:
+                parsed = _parse_authorized_target(target)
+            except Exception as exc:  # noqa: BLE001 - unparseable is a refusal
+                raise PolicyViolation(
+                    f"engagement policy cannot evaluate target {target!r}: {exc}"
+                ) from exc
+            host = (parsed.get("hostname") or "").strip().lower().rstrip(".")
+            if not host:
+                raise PolicyViolation(
+                    f"engagement policy cannot evaluate target {target!r}: it names no host"
+                )
+            if provisioned is not None and not _covered_by(parsed, provisioned):
+                raise PolicyViolation(
+                    f"target {target!r} was not authorized when this AEE session was "
+                    "provisioned; a script cannot widen the authorized target set"
+                )
+            decision = resolved.check_target(
+                parsed.get("hostname"), port=parsed.get("port"), scheme=parsed.get("scheme")
+            )
+            if not decision.allowed:
+                record_policy_decision(
+                    engagement_id,
+                    decision,
+                    scope="aee.manager._check_scope",
+                    target=parsed.get("hostname"),
+                )
+                raise PolicyViolation(
+                    f"engagement policy refuses target {target!r}: {decision.reason}"
+                )
+
+    def _recheck_policy_before_script(
+        self, session: EnvironmentSession, script: ScriptRequest
+    ) -> None:
+        """Re-evaluate the engagement policy immediately before a script runs.
+
+        Covers expiry, testing windows, current authentication state and session
+        age, target authorization and exclusions, and the permitted/prohibited
+        method policy. The AEE path must not become a route around what
+        ``ToolRunner`` enforces.
+
+        A generic script that cannot be classified against the authored method
+        registry is **refused** while a method policy is active: guessing a
+        category would be inventing permission.
+        """
+        try:
+            from runtime.engagement_policy import (
+                load_authentication_state,
+                record_policy_decision,
+                resolve_engagement_policy,
+            )
+
+            resolved = resolve_engagement_policy(session.engagement_id)
+        except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
+            raise PolicyViolation(
+                f"engagement policy could not be evaluated for "
+                f"{session.engagement_id}: {exc}"
+            ) from exc
+
+        decision = resolved.check_execution(
+            auth_state=load_authentication_state(session.engagement_id)
+        )
+        if not decision.allowed:
+            record_policy_decision(
+                session.engagement_id, decision, scope="aee.manager.execute_script"
+            )
+            raise PolicyViolation(
+                f"engagement policy refuses script execution: {decision.reason}"
+            )
+
+        targets = tuple(dict.fromkeys(
+            tuple(session.authorized_targets) + tuple(script.authorized_targets)
+        ))
+        self._check_policy_targets(
+            resolved,
+            session.engagement_id,
+            targets,
+            provisioned=tuple(session.authorized_targets),
+        )
+
+        # Static destinations are checked before the rate wait, so a refused
+        # script never holds a slot it will not use.
+        self._check_policy_destinations(resolved, session, script)
+
+        method = self._check_policy_method(resolved, session.engagement_id, script)
+        if not method.allowed:
+            record_policy_decision(
+                session.engagement_id,
+                method,
+                scope="aee.manager.execute_script",
+            )
+            raise PolicyViolation(
+                f"engagement policy refuses script execution: {method.reason}"
+            )
+
+        self._acquire_policy_rate_slot(resolved, session, script, targets)
+
+        # Acquiring a slot can sleep for as long as the limiter needs, so the
+        # time-sensitive decisions are taken again here, immediately before
+        # dispatch. No second slot is taken: this is a re-check, not a wait.
+        final = resolved.check_execution(
+            auth_state=load_authentication_state(session.engagement_id)
+        )
+        if not final.allowed:
+            record_policy_decision(
+                session.engagement_id,
+                final,
+                scope="aee.manager.execute_script",
+            )
+            raise PolicyViolation(
+                "engagement policy refuses script execution after waiting for a "
+                f"rate-limit slot: {final.reason}"
+            )
+
+    def _check_policy_method(
+        self, resolved: Any, engagement_id: str, script: ScriptRequest
+    ):
+        """Classify a script against the authored method registry, or refuse it.
+
+        The only classification input is ``script.tool_identity``: an identity
+        supplied out-of-band by trusted dispatcher code that already knows which
+        registered tool produced the script body. ``purpose`` and the script's
+        environment are written by whoever authored the script, so neither is
+        accepted as evidence of what the script is — a script must not be able to
+        name itself an approved tool.
+
+        An identity that does not resolve to an entry in
+        ``tool_definitions.TOOLS`` is refused rather than guessed at, and a
+        script with no identity is refused while the engagement restricts
+        testing methods.
+        """
+        from runtime.engagement_policy import PolicyDecision
+
+        policy = resolved.policy
+        if resolved.source == "deny_all":
+            return PolicyDecision(True, "policy.unrecorded", "no policy recorded")
+        if not (policy.permitted_methods or policy.prohibited_methods):
+            return PolicyDecision(True, "method.unrestricted", "no method policy")
+
+        identity = (script.tool_identity or "").strip()
+        if not identity:
+            return PolicyDecision(
+                False,
+                "method.unclassified_script",
+                "the engagement restricts testing methods and this script carries no "
+                "trusted tool identity, so it cannot be shown to be permitted",
+            )
+        try:
+            from tool_definitions import TOOLS
+
+            known = identity in TOOLS
+        except Exception:  # pragma: no cover - registry unavailable
+            known = False
+        if not known:
+            return PolicyDecision(
+                False,
+                "method.unclassified_script",
+                f"the engagement restricts testing methods and trust identity "
+                f"{identity!r} is not a registered tool",
+            )
+        return policy.check_tool(identity)
+
+    def _check_policy_destinations(
+        self, resolved: Any, session: EnvironmentSession, script: ScriptRequest
+    ) -> None:
+        """Validate every statically identifiable URL in the script body.
+
+        Each literal URL must be inside the session's authorized targets (host,
+        port and scheme) *and* permitted by the engagement policy. This is a
+        static check, and it is reported as one: it cannot see a URL assembled at
+        runtime, a resolved host name, a raw socket or another networking
+        library, and the backend does not confine egress. Its value is that a
+        script which names a prohibited destination outright is refused before
+        the backend starts, rather than discovered afterwards.
+
+        A URL the parser cannot evaluate is a refusal, not a skip.
+        """
+        from runtime.engagement_policy import record_policy_decision
+
+        urls = _URL_RE.findall(script.content or "")
+        if not urls:
+            return
+        authorizations = tuple(session.authorized_targets)
+        for url in urls:
+            try:
+                parsed = _parse_authorized_target(url)
+            except Exception as exc:  # noqa: BLE001 - unparseable is a refusal
+                raise PolicyViolation(
+                    f"script references {url!r}, which cannot be evaluated against "
+                    f"the authorized targets: {exc}"
+                ) from exc
+            if not (parsed.get("hostname") or "").strip():
+                raise PolicyViolation(
+                    f"script references {url!r}, which names no host"
+                )
+            if not _covered_by(parsed, authorizations):
+                raise PolicyViolation(
+                    f"script references an unauthorized target: {url}"
+                )
+            decision = resolved.check_target(
+                parsed.get("hostname"),
+                port=parsed.get("port"),
+                scheme=parsed.get("scheme"),
+            )
+            if not decision.allowed:
+                record_policy_decision(
+                    session.engagement_id,
+                    decision,
+                    scope="aee.manager.execute_script",
+                    target=parsed.get("hostname"),
+                )
+                raise PolicyViolation(
+                    f"script references a destination the engagement policy refuses "
+                    f"({url}): {decision.reason}"
+                )
+
+    def _acquire_policy_rate_slot(
+        self,
+        resolved: Any,
+        session: EnvironmentSession,
+        script: ScriptRequest,
+        targets: tuple[str, ...],
+    ) -> None:
+        """Take the existing per-host rate slot for this script's target.
+
+        The AEE path otherwise bypasses the limiter ``ToolRunner`` uses, so a
+        declared rate would be claimed but not applied. There is no second
+        counter here: it is ``runtime.rate_limiter`` and nothing else. A policy
+        that declares a rate and a script that names no target host cannot be
+        enforced, so it is refused rather than run unthrottled.
+        """
+        policy = getattr(resolved, "policy", None)
+        declared = getattr(getattr(policy, "rate_limits", None), "requests_per_second", None)
+        if declared is None or resolved.source == "deny_all":
+            return
+        from runtime.rate_limiter import acquire_for_execution, apply_policy_clamp
+
+        apply_policy_clamp(resolved)
+        host = ""
+        for target in targets:
+            host = _host_of(target)
+            if host:
+                break
+        if not host:
+            raise PolicyViolation(
+                "the engagement policy declares a rate limit but this script names no "
+                "target host, so the limit cannot be enforced"
+            )
+        acquire_for_execution(host)
     # ----- execution -----
 
     def _validate_script(self, session: EnvironmentSession, script: ScriptRequest) -> None:
@@ -339,12 +720,20 @@ class AEEManager:
                 "script requested environment variables the profile does not "
                 f"allow: {', '.join(sorted(unknown_env))}"
             )
-        if session.profile.network_policy is NetworkPolicy.TARGET_ONLY:
-            for url in _URL_RE.findall(script.content):
-                if not target_authorized(url, session.authorized_targets):
-                    raise PolicyViolation(
-                        f"script references an unauthorized target: {url}"
-                    )
+        if (
+            session.profile.network_policy is NetworkPolicy.TARGET_ONLY
+            and not self.backend.capabilities().details.get(
+                "target_only_network_enforced"
+            )
+        ):
+            # Belt and braces: ``request_environment`` already refuses a profile
+            # that requires enforced target-only egress. Literal URL validation
+            # happens in ``_check_policy_destinations``; it is not a substitute
+            # for confinement, which is why this is a refusal.
+            raise PolicyViolation(
+                "profile requires enforced target-only network access, which the "
+                f"{self.backend.backend_type} backend cannot provide"
+            )
 
     def _next_version(self, engagement_id: str, task_id: str) -> int:
         key = (engagement_id, task_id)
@@ -369,8 +758,18 @@ class AEEManager:
     def execute_script(
         self, session_id: str, script: ScriptRequest
     ) -> ExecutionResult:
-        """Run one script in the session's workspace and persist its outcome."""
+        """Run one script in the session's workspace and persist its outcome.
+
+        The engagement policy is re-evaluated here, before every dispatch — not
+        only when the workspace was provisioned. A session may execute many
+        scripts, and a policy can expire, a testing window can close, an
+        authentication session can age out or a target can be excluded between
+        two of them. Nothing is written and no backend starts when the recheck
+        refuses.
+        """
         session = self.get_session(session_id)
+        # Outside the lock: the rate-limit acquisition for a host may sleep.
+        self._recheck_policy_before_script(session, script)
         with self._lock:
             if session.state not in (SessionState.READY,):
                 raise StateTransitionError(

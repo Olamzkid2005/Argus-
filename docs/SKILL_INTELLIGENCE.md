@@ -1,6 +1,6 @@
 # Skill Intelligence — Implementation
 
-Status: **implemented** (branch `feat/native-skill-intelligence`).
+Status: **implemented and merged** (PRs #53 and #54, on `master` at `dc8895c7`).
 
 This document describes the code that exists. The design contract and its
 authority boundaries are in [NATIVE_SKILL_INTELLIGENCE.md](./NATIVE_SKILL_INTELLIGENCE.md);

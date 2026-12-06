@@ -2,7 +2,7 @@
 
 > **Status:** Current gap register
 >
-> **Verified:** 2026-12-05 (source re-check: registry, CLI surface, migrations, TUI routes, docs tree). Test-run counts keep their 2026-11-15 date; structure was re-counted from the tree on 2026-12-05.
+> **Verified:** 2026-12-06 (source re-check: registry, CLI surface, migrations, TUI routes, docs tree, CI baseline at `master` `dc8895c7`). Test-run counts carry their own date next to them; the current CI baseline is 2026-12-05 and the older numbers below are historical.
 >
 > **Purpose:** Record the work that remains before Argus can honestly be described as fully autonomous, production-grade AI red-team pentesting software.
 >
@@ -95,9 +95,24 @@ behaviour, so it is listed as open (item 13) rather than closed.
 
 ## Critical blockers
 
-### 1. Full test suite is not clean
+### 1. Autonomy is unproven, not the test suite
 
-**Current validation (2026-11-15).** The service-independent suites now pass:
+**Current CI baseline (2026-12-05, `master` `dc8895c7`).** Both required workflows pass on the latest
+master commit:
+
+- `Python Workers (tests)`: **7,653 passed, 350 skipped, 142 deselected, 14 xfailed, 0 failed**.
+- `Python Workers (full suite)` (its own workflow, PostgreSQL + Redis): **7,691 passed, 346 skipped,
+  14 xfailed, 0 failed**.
+- `Python Workers (graph repository, PostgreSQL)`: 267 run, 0 skipped. Collection-order randomized
+  101/202/303, ruff, typecheck, JS lint, smoke, tool-definitions, YAML and lockfile checks: pass.
+- Still **skipped by design** in the push workflow: `Python Workers (DB/Redis/E2E full suite)` and
+  `Python Workers (fixture full matrix)`, both gated on `schedule`/`workflow_dispatch`. Their silence
+  is not evidence.
+
+The item stays open for the reason in §2, not for a red suite: no autonomous run reaches `COMPLETE`
+without the development escape hatches.
+
+**Historical validation (2026-11-15, superseded — kept for the record).** The service-independent suites then read:
 
 - Python: `5454 passed, 60 skipped, 39 deselected, 14 xfailed` with
   `HOME=/tmp/argus-test-home ./venv/bin/python -m pytest tests/ -m 'not requires_db and not docker' -q --timeout=180`.
@@ -831,7 +846,8 @@ across them.
 
 Every document carries a current-status notice. On 2026-12-05 the tree was
 re-read against the code and the structural claims were corrected where they
-had drifted: tool counts (74 YAML / 82 registered), CLI surface (12 commands),
+had drifted: tool counts (74 YAML / 82 registered), CLI surface (**13** commands after `argus skill`
+landed with #53/#54),
 TUI slash surface (17 commands), migration count (48), capabilities enum (37),
 and the TUI/report/visualizer/composite-engine sections above.
 
@@ -854,14 +870,28 @@ The following still require real organizational action:
 
 ## Practical completion order
 
-The highest-value sequence is:
+The highest-value sequence is (dependency order, current as of 2026-12-06):
 
-1. Make collection-order behavior deterministic and remove the remaining full-suite failures.
-2. Establish a reproducible, clean CI baseline across the relevant service-backed suites.
-3. Prove the complete scan path with provisioned binaries against controlled vulnerable targets.
-4. Verify automatic deep-scan, auth-scan, exploitation, replanning, and reporting dispatch.
-5. Execute active-defense, false-negative, and long-run soak evaluations.
-6. Finish or explicitly narrow the TUI, report-export, and attack-visualization scope.
-7. Convert governance templates into executed organizational controls.
+1. **Phase 6 — engagement policy envelope** (awaiting merge on
+   `feat/phase-6-engagement-policy-envelope`): structured, enforced engagement rules — testing
+   windows, authentication conditions, data handling, evidence retention — on top of the existing
+   scope, AEE and egress controls. Its stated limits are: AEE egress is validated statically, not
+   confined (`NetworkPolicy.TARGET_ONLY_STATIC`); AEE rate limiting is one slot per script
+   execution, not per outbound request; redirect and external-transmission restrictions are
+   `partial`; windows/expiry/authentication are re-checked before every dispatch but do not
+   interrupt a running process.
+2. **Phase 7 — context isolation, read-only pre-gate and engagement closeout.**
+3. **Phase 9 — security coverage taxonomy**, extracted from the source and consuming Phase 2's
+   versioned threat mappings.
+4. **Phase 10 — observation/finding deduplication and the failure-to-pass verification gate.**
+5. **Phase 3 — memory invalidation and cold-reader verification** (gated on Phase 10).
+6. **Phase 11 — integration and hardening.**
+7. Prove the complete scan path with provisioned binaries against controlled vulnerable targets,
+   then run the active-defense, false-negative and soak evaluations.
+8. Finish or explicitly narrow the TUI, report-export and attack-visualization scope.
+9. Convert governance templates into executed organizational controls.
+
+Collection-order determinism and a clean CI baseline are no longer items on this list: they were
+closed on `master` (`dc8895c7`).
 
 Until these items are closed with source-level and runtime evidence, Argus should be described as a substantial security-assessment platform with partial autonomous capabilities—not as fully autonomous red-team software.

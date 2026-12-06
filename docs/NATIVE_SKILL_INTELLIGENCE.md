@@ -1,8 +1,8 @@
 # Native Skill Intelligence — Architecture and Implementation Contract
 
-**Status:** Implementation contract  
+**Status:** Implementation contract — delivered; merged to `master` via PRs #53 and #54 (`dc8895c7`)
 **Target repository:** `Olamzkid2005/Argus-`  
-**Target branch:** `feat/native-skill-intelligence`  
+**Target branch:** `master` (implemented on `feat/native-skill-intelligence`, merged via #53/#54)  
 **Base branch:** `master`  
 **Upstream skill source:** https://github.com/aels/redcat
 

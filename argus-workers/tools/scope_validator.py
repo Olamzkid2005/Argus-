@@ -1298,6 +1298,31 @@ def authorize_target(
 
     inherited_port = _inherited_port(parsed, engagement_id, allowed_targets, blocked_targets)
 
+    if authorized and engagement_id:
+        # Phase 6: the engagement policy may narrow this decision, never widen it.
+        # The target is already authorized above; a policy can only refuse it. A
+        # policy that exists but cannot be read or understood refuses here rather
+        # than being ignored, which is why this runs before the return below.
+        policy_decision = _policy_target_decision(engagement_id, parsed)
+        if policy_decision is not None and not policy_decision.allowed:
+            try:
+                from runtime.engagement_policy import record_policy_decision
+
+                record_policy_decision(
+                    engagement_id,
+                    policy_decision,
+                    scope="scope_validator.authorize_target",
+                    target=parsed.hostname,
+                )
+            except Exception:  # noqa: BLE001 - auditing must not change the verdict
+                pass
+            return TargetAuthorization(
+                False,
+                parsed,
+                f"engagement policy: {policy_decision.reason}",
+                inherited_port,
+            )
+
     if reject_internal and ScopeValidator.is_blocked_internal_target(
         parsed.hostname, authorized=authorized
     ):
@@ -1315,6 +1340,33 @@ def authorize_target(
         "authorized" if authorized else "not in authorized scope",
         inherited_port,
     )
+
+
+def _policy_target_decision(engagement_id: str, parsed: ParsedTarget):
+    """Engagement-policy verdict for a target the scope validator authorized.
+
+    Returns ``None`` when there is no policy to consult at all (no engagement
+    policy recorded and no scope record), in which case scope stays the only
+    authority exactly as before. A policy that is recorded but unreadable or
+    malformed returns a denial.
+    """
+    try:
+        from runtime.engagement_policy import resolve_engagement_policy
+
+        resolved = resolve_engagement_policy(engagement_id)
+    except Exception as exc:  # noqa: BLE001 - a resolver failure must deny
+        from runtime.engagement_policy import PolicyDecision
+
+        # Returning ``None`` here would read as "no policy to consult" and let the
+        # target through. A policy that could not be evaluated is a refusal.
+        return PolicyDecision(
+            False,
+            "policy.resolution_failed",
+            f"the engagement policy could not be evaluated: {exc}",
+        )
+    if resolved.source == "deny_all":
+        return None
+    return resolved.check_target(parsed.hostname, port=parsed.port, scheme=parsed.scheme)
 
 
 def _inherited_port(

@@ -193,3 +193,124 @@ def test_react_agent_registers_structured_tools():
     # Registration is idempotent: a second call does not duplicate or fail.
     ReActAgent.register_aee_tools(agent)
     assert len(agent.registry.list_tools()) == len(TOOL_NAMES)
+
+
+class _CountingBackend:
+    """Counts dispatches so 'refused before execution' can be proven."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.calls = 0
+
+    def execute(self, *args, **kwargs):
+        self.calls += 1
+        return self.inner.execute(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+@pytest.fixture
+def method_restricted(wired, monkeypatch):
+    """The public AEE tools wired to an engagement that restricts methods."""
+    bundle, registry = wired
+    counting = _CountingBackend(bundle.backend)
+    bundle.manager.backend = counting
+
+    monkeypatch.setattr(
+        "runtime.engagement_policy._read_policy_document",
+        lambda _engagement_id: {
+            "schema_version": 1,
+            "targets": {"authorized_domains": ["example.com"]},
+            "prohibited_methods": ["denial_of_service"],
+        },
+    )
+    from runtime.engagement_policy import clear_auth_registries, clear_policy_cache
+
+    clear_policy_cache()
+    clear_auth_registries()
+    yield bundle, registry, counting
+    clear_policy_cache()
+    clear_auth_registries()
+
+
+def test_public_execute_script_cannot_claim_a_tool_identity(method_restricted):
+    """A model-written script must not be able to name itself an approved tool.
+
+    Every input the model controls is tried: the purpose, the script body, the
+    environment and an extra tool argument. None of them may become the trusted
+    identity the method policy reads, so each attempt is refused before the
+    backend starts.
+    """
+    _bundle, registry, counting = method_restricted
+    session = request_environment(registry)
+
+    attempts = [
+        {"purpose": "nuclei"},
+        {
+            "filename": "content.py",
+            "content": "import os\nprint(os.environ.get('ARGUS_TOOL'))\n",
+        },
+        {
+            "filename": "env.py",
+            "content": "print('ok')\n",
+            "environment": {"ARGUS_TOOL": "nuclei"},
+        },
+    ]
+    for attempt in attempts:
+        arguments = {
+            "engagement_id": ENGAGEMENT,
+            "task_id": TASK,
+            "agent_id": AGENT,
+            "session_id": session["session_id"],
+            "filename": attempt.pop("filename", "probe.py"),
+            "content": attempt.pop("content", "print('ok')\n"),
+            "purpose": "verify reasoning from output",
+            "environment": {"LANG": "C"},
+        }
+        arguments.update(attempt)
+        result = registry.call("aee_execute_script", **arguments)
+        assert not result.success, f"unexpected success for {attempt!r}"
+        assert (
+            "trusted tool identity" in result.error or "environment" in result.error
+        ), result.error
+    assert counting.calls == 0
+
+
+def test_public_execute_script_has_no_identity_argument(method_restricted):
+    """The tool schema is the first line of defence: there is no such field."""
+    _bundle, registry, counting = method_restricted
+    session = request_environment(registry)
+    result = registry.call(
+        "aee_execute_script",
+        engagement_id=ENGAGEMENT,
+        task_id=TASK,
+        agent_id=AGENT,
+        session_id=session["session_id"],
+        filename="claim.py",
+        content="print('ok')\n",
+        purpose="probe",
+        tool_identity="nuclei",
+    )
+    assert not result.success
+    # Rejected as an unknown parameter, before any dispatch: the schema has no
+    # field that could carry a trusted identity.
+    assert "unknown parameter 'tool_identity'" in result.error, result.error
+    assert counting.calls == 0
+
+
+def test_public_execute_script_still_runs_under_a_permissive_policy(wired):
+    """No identity is needed while the engagement does not restrict methods."""
+    bundle, registry = wired
+    session = request_environment(registry)
+    result = registry.call(
+        "aee_execute_script",
+        engagement_id=ENGAGEMENT,
+        task_id=TASK,
+        agent_id=AGENT,
+        session_id=session["session_id"],
+        filename="probe.py",
+        content="print(6 * 7)\n",
+        purpose="verify arithmetic",
+    )
+    assert result.success, result.error

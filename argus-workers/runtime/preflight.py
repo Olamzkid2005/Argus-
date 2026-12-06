@@ -363,6 +363,81 @@ def _check_scope_config() -> CheckResult:
     )
 
 
+def _check_engagement_policy() -> CheckResult:
+    """Check the engagement policy will actually be enforceable (Phase 6).
+
+    A policy that is recorded but malformed, unreadable, expired or out of its
+    testing window refuses every execution, so preflight says so before a run
+    starts instead of letting each tool call fail one at a time. With no
+    engagement in this process there is nothing to resolve, which is not an
+    error: the policy is enforced at the execution boundary by whoever has one.
+    """
+    engagement_id = (os.environ.get("ARGUS_ENGAGEMENT_ID") or "").strip()
+    if not engagement_id:
+        return CheckResult(
+            name="engagement_policy",
+            severity=CheckSeverity.OK,
+            message="No engagement bound to this process",
+            detail="The engagement policy is resolved and enforced per engagement at "
+            "the execution boundary. Set ARGUS_ENGAGEMENT_ID to check a specific one here.",
+        )
+    try:
+        from runtime.engagement_policy import resolve_engagement_policy
+
+        resolved = resolve_engagement_policy(engagement_id)
+    except Exception as exc:  # noqa: BLE001 - report, never raise
+        return CheckResult(
+            name="engagement_policy",
+            severity=CheckSeverity.ERROR,
+            message=f"The engagement policy could not be evaluated: {exc}",
+            detail="Execution will be refused for this engagement until the policy "
+            "can be read and validated.",
+        )
+
+    if resolved.invalid:
+        return CheckResult(
+            name="engagement_policy",
+            severity=CheckSeverity.ERROR,
+            message=f"The engagement policy is invalid: {resolved.error}",
+            detail="A malformed policy is never reinterpreted as a permissive one. "
+            "Fix metadata.engagement_policy on the engagement record, or remove it "
+            "to fall back to the recorded authorized_scope.",
+        )
+    if resolved.unavailable:
+        return CheckResult(
+            name="engagement_policy",
+            severity=CheckSeverity.ERROR,
+            message=f"The engagement policy could not be read: {resolved.error}",
+            detail="An unreadable policy authority fails closed; it is not treated as "
+            "\"no policy configured\".",
+        )
+
+    execution = resolved.check_execution()
+    if not execution.allowed:
+        return CheckResult(
+            name="engagement_policy",
+            severity=CheckSeverity.ERROR,
+            message=execution.reason,
+            detail=f"Rule {execution.rule} refuses execution for engagement "
+            f"{engagement_id} (policy source {resolved.source}).",
+        )
+
+    unenforced = resolved.policy.unenforced_categories()
+    detail = f"Policy source {resolved.source}; fingerprint {resolved.fingerprint}."
+    if unenforced:
+        detail += (
+            " Declared but not tool-enforced (no authored registry signal): "
+            + ", ".join(unenforced)
+            + "."
+        )
+    return CheckResult(
+        name="engagement_policy",
+        severity=CheckSeverity.OK,
+        message=f"Engagement policy is valid ({resolved.source})",
+        detail=detail,
+    )
+
+
 def _check_dns(timeout: float = 2.0) -> CheckResult:
     """Check external DNS resolution.
 
@@ -592,6 +667,7 @@ _DEFAULT_CHECKS: list[tuple[str, Callable]] = [
     ("settings_encryption_key", _check_settings_encryption_key),
     ("auth_checkpoint_key", _check_auth_checkpoint_key),
     ("scope_config", _check_scope_config),
+    ("engagement_policy", _check_engagement_policy),
     ("dns_resolution", _check_dns),
     ("llm_config", _check_llm_config),
     ("database_url", _check_database_url),

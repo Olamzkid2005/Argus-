@@ -22,6 +22,7 @@ import re
 import threading
 import time
 from collections import defaultdict
+from typing import Any
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
@@ -69,7 +70,10 @@ class PerHostRateLimiter:
         self._host_backpressure: dict[str, dict] = defaultdict(
             lambda: {
                 "consecutive_429s": 0,
-                "current_rps": requests_per_second,
+                # Read the *current* base rate, not the constructor argument:
+                # otherwise a host first seen after set_rate() would keep the
+                # original rate and a configured limit would not apply at all.
+                "current_rps": float(self.base_rps),
                 "last_backpressure_time": 0.0,
                 "backpressure_window_end": 0.0,  # when backpressure expires
             }
@@ -258,3 +262,36 @@ def acquire_for_execution(host: str | None) -> bool:
     if _ACQUIRED_BY_CALLER.get():
         return False
     return PER_HOST_LIMITER.acquire(host)
+
+
+def apply_policy_clamp(resolved: Any = None, *, engagement_id: str | None = None) -> float | None:
+    """Apply an engagement policy's rate limit to the one existing limiter.
+
+    Reuses ``PER_HOST_LIMITER`` — there is no second counter and no second
+    limiter. The policy can only *lower* the rate: the effective value is the
+    smaller of the limiter's current rate and the policy's, so two engagements
+    cannot raise each other's limits and a stale policy cannot undo a stricter
+    one. Returns the applied rate, or None when the policy declares none.
+    """
+    try:
+        if resolved is None:
+            if not engagement_id:
+                return None
+            from runtime.engagement_policy import resolve_engagement_policy
+
+            resolved = resolve_engagement_policy(engagement_id)
+        policy_rps = getattr(getattr(resolved, "policy", None), "rate_limits", None)
+        if policy_rps is None or policy_rps.requests_per_second is None:
+            return None
+        declared = float(policy_rps.requests_per_second)
+        if declared < 1:
+            # Validation refuses sub-1 rates; a document that reached here anyway
+            # must not be rounded up into a limit nobody configured.
+            return None
+        current = float(PER_HOST_LIMITER.rps)
+        effective = min(current, declared) if current > 0 else declared
+        if effective != current:
+            PER_HOST_LIMITER.set_rate(effective)
+        return effective
+    except Exception:  # noqa: BLE001 - a limiter clamp must never break dispatch
+        return None
