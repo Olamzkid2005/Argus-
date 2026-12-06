@@ -69,6 +69,52 @@ def _is_soft_timeout(exc: BaseException) -> bool:
 logger = logging.getLogger(__name__)
 
 
+def _closeout_after_phase(job_type: str, engagement_id: str, state: Any) -> None:
+    """Phase 7: engagement teardown when the terminal phase ends.
+
+    The reporting phase is what ends an engagement's lifecycle, so its task
+    scaffolding runs the closeout — on the normal path and on the exceptional
+    path, because this is called from ``finally``. Teardown is idempotent (a
+    repeated call returns the completed record), so a Celery retry that reaches
+    the terminal phase twice does not repeat the work.
+
+    A closeout failure never changes the task's own result: it is recorded on
+    the closeout row and logged, because a reporting task that succeeded must
+    not be re-run only because a workspace could not be removed.
+    """
+    if job_type != "report":
+        return
+    try:
+        from runtime.closeout import closeout_engagement
+
+        current = str(getattr(state, "current_state", "") or "")
+        if current == "complete":
+            outcome = "completed"
+        elif current == "failed":
+            outcome = "failed"
+        else:
+            # The engagement never reached a terminal state. Saying "completed"
+            # here would turn a stuck run into a closed one, so the closeout is
+            # recorded with an outcome that implies no state transition.
+            outcome = "unknown"
+        result = closeout_engagement(
+            engagement_id,
+            outcome=outcome,
+            reason=f"reporting phase ended in state {current or 'unknown'}",
+        )
+        if result.status != "completed":
+            logger.warning(
+                "Engagement %s closeout finished with status %s: %s",
+                engagement_id,
+                result.status,
+                "; ".join(result.problems)[:500],
+            )
+    except Exception as exc:  # noqa: BLE001 — never fail the task on teardown
+        logger.warning(
+            "Engagement %s closeout could not run: %s", engagement_id, exc
+        )
+
+
 def _transition_to_failed_on_timeout(
     task,
     ctx,
@@ -186,6 +232,7 @@ def task_context(
         lock = DistributedLock(redis_url)
         _lock_acquired = False
         _state_assigned = False
+        sm = None
         try:
             with LockContext(lock, engagement_id):
                 _lock_acquired = True
@@ -308,6 +355,13 @@ def task_context(
                 except Exception as sm_error:
                     logger.error("State transition to failed error: %s", sm_error)
             raise
+        finally:
+            # Phase 7: the reporting phase ends the engagement lifecycle, so its
+            # closeout runs here — reached on the normal path and on every
+            # exceptional path. Teardown is idempotent and never raises.
+            _closeout_after_phase(
+                job_type, engagement_id, sm if _state_assigned else None
+            )
 
 
 @contextmanager

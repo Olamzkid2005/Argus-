@@ -250,6 +250,24 @@ class EngagementAuthSessions:
         self._replace(session)
         return session
 
+    def release(self, engagement_id: str) -> int:
+        """Drop every stored session for exactly one engagement.
+
+        Closeout calls this to stop holding credentials after the engagement
+        ends. It is scoped by engagement id, so releasing one engagement can
+        never affect another's identities, and it is idempotent: releasing an
+        engagement with no sessions returns 0.
+        """
+        if not engagement_id:
+            raise AuthSessionError(
+                "engagement-required", "an auth session release must name an engagement"
+            )
+        with self._lock:
+            keys = [key for key in self._sessions if key[0] == engagement_id]
+            for key in keys:
+                del self._sessions[key]
+            return len(keys)
+
     def invalidate(self, engagement_id: str, identity: str) -> None:
         session = self.get(engagement_id, identity)
         if session is not None:
