@@ -106,6 +106,81 @@ Provide a JSON response with:
 4. references — array of relevant CWE/OWASP/URL references`
   }
 
+  /** Narrow an unknown parse result to a plain object (arrays excluded). */
+  private _isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+  }
+
+  /**
+   * Index of the `}` balancing the `{` at `start` (braces and quotes inside
+   * strings are ignored), or -1 when the object is truncated/unbalanced.
+   */
+  private _matchingBrace(text: string, start: number): number {
+    let depth = 0
+    let inString = false
+    let escaped = false
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i]
+      if (escaped) {
+        escaped = false
+        continue
+      }
+      if (ch === "\\" && inString) {
+        escaped = true
+        continue
+      }
+      if (ch === '"') {
+        inString = !inString
+        continue
+      }
+      if (inString) continue
+      if (ch === "{") depth++
+      else if (ch === "}" && --depth === 0) return i
+    }
+    return -1
+  }
+
+  /**
+   * Every balanced object in `text`, in order. Scanning continues past a
+   * failed candidate, so prose containing a brace group before the real
+   * payload (`Note {see below}. {...}`) does not hide it. A truncated tail is
+   * returned as-is so the caller's parse fails into salvage.
+   */
+  private _balancedObjects(text: string): string[] {
+    const objects: string[] = []
+    let from = 0
+    while (from < text.length) {
+      const start = text.indexOf("{", from)
+      if (start === -1) break
+      const end = this._matchingBrace(text, start)
+      if (end === -1) {
+        objects.push(text.slice(start))
+        break
+      }
+      objects.push(text.slice(start, end + 1))
+      from = end + 1
+    }
+    return objects
+  }
+
+  /**
+   * Candidate JSON slices to try parsing, in order: balanced objects inside
+   * every fenced block (the json_object response format is not enforced by
+   * every provider, so code fences and surrounding prose are expected), then
+   * balanced objects in the whole text, then the trimmed text itself when no
+   * object was found. Duplicates are dropped, so a single fence around the
+   * only object yields exactly one candidate.
+   */
+  private _jsonCandidates(text: string): string[] {
+    const ordered: string[] = []
+    for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)) {
+      ordered.push(...this._balancedObjects(match[1]))
+    }
+    ordered.push(...this._balancedObjects(text))
+    if (ordered.length === 0) ordered.push(text.trim())
+    return [...new Set(ordered)]
+  }
+
   private async callLLM(prompt: string): Promise<{
     explanation: string; impact: string[]; remediation: string[]; references?: string[]
   }> {
@@ -122,22 +197,40 @@ Provide a JSON response with:
       format: "json",
     })
 
+    // Try every candidate slice; prefer one carrying analysis fields so a
+    // trailing reference-only object cannot win over the real analysis.
+    let parsedObj: Record<string, unknown> | null = null
+    for (const candidate of this._jsonCandidates(response.text)) {
+      let obj: unknown
+      try {
+        obj = JSON.parse(candidate)
+      } catch {
+        continue
+      }
+      if (!this._isRecord(obj)) continue
+      const cand = obj
+      if (typeof cand.explanation === "string" || Array.isArray(cand.impact) || Array.isArray(cand.remediation)) {
+        parsedObj = cand
+        break
+      }
+      parsedObj ??= cand
+    }
+
     try {
-      const parsed = JSON.parse(response.text)
+      if (!parsedObj) throw new Error("No candidate parsed as JSON")
       // Field-level schema validation: each field is validated independently so a
       // single bad field doesn't discard the entire LLM response.
-      const explanation = typeof parsed?.explanation === "string" && parsed.explanation.length > 0
-        ? parsed.explanation
+      const stringList = (v: unknown): string[] =>
+        Array.isArray(v) ? v.filter((i): i is string => typeof i === "string") : []
+      const explanation = typeof parsedObj.explanation === "string" && parsedObj.explanation.length > 0
+        ? parsedObj.explanation
         : response.text.slice(0, 500)
-      const impact = Array.isArray(parsed?.impact) && parsed.impact.length > 0
-        ? parsed.impact.filter((i: unknown) => typeof i === "string")
-        : ["LLM returned malformed impact assessment"]
-      const remediation = Array.isArray(parsed?.remediation) && parsed.remediation.length > 0
-        ? parsed.remediation.filter((r: unknown) => typeof r === "string")
-        : ["Review raw LLM output for remediation guidance"]
-      const references = Array.isArray(parsed?.references)
-        ? parsed.references.filter((r: unknown) => typeof r === "string")
-        : undefined
+      const impactList = stringList(parsedObj.impact)
+      const impact = impactList.length > 0 ? impactList : ["LLM returned malformed impact assessment"]
+      const remediationList = stringList(parsedObj.remediation)
+      const remediation = remediationList.length > 0 ? remediationList : ["Review raw LLM output for remediation guidance"]
+      const referencesList = stringList(parsedObj.references)
+      const references = referencesList.length > 0 ? referencesList : undefined
       return { explanation, impact, remediation, references }
     } catch {
       return {

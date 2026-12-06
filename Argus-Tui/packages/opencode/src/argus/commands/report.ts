@@ -100,7 +100,10 @@ export async function reportCommand(
   if (llmEnabled) {
     const llmClient = getLlmClient()
     const analyzer = new FindingAnalyzer(db, llmClient.isConfigured() ? llmClient : undefined)
-    const analyses = await enhanceReportWithAnalysis(engagementId, onProgress, analyzer)
+    // Reuse the caller's store: a second EngagementStore would re-open the
+    // same encrypted engagement and sweep/rewrite the .decrypted temp file,
+    // stomping this store's open sqlite handle (disk I/O errors on writes).
+    const analyses = await enhanceReportWithAnalysis(engagementId, onProgress, analyzer, db)
     generator.setAnalyses(analyses)
   }
 

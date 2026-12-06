@@ -6,9 +6,15 @@
  * the appropriate chat completion endpoint.
  *
  * Environment variables:
- *   LLM_API_KEY | OPENAI_API_KEY | ANTHROPIC_API_KEY — API key
+ *   LLM_API_KEY | REFUSELESS_API_KEY | OPENAI_API_KEY | ANTHROPIC_API_KEY — API key
+ *     (first defined wins; REFUSELESS_API_KEY precedes OPENAI_API_KEY because
+ *     an OpenRouter key is rejected with 403 by refuseless.com endpoints).
+ *     A key sourced from REFUSELESS_API_KEY defaults to the Refuseless
+ *     endpoint, so it is never sent to api.openai.com.
  *   LLM_API_URL — Base URL override (defaults to OpenAI or provider default)
  *   LLM_MODEL      — Model name (defaults to "gpt-4o-mini")
+ *   LLM_MAX_TOKENS — Completion budget (defaults to 2000; reasoning models
+ *     spend completion tokens before the visible answer, so raise it)
  *   LLM_TIMEOUT_MS — Request timeout in milliseconds (defaults to 30000)
  *
  * Provider auto-detection from key prefix:
@@ -19,6 +25,9 @@
  */
 
 import type { LlmClient } from "./finding-analyzer"
+
+/** Default completion budget; floor for LLM_MAX_TOKENS. */
+const DEFAULT_MAX_TOKENS = 2000
 
 interface ChatCompletionResponse {
   choices?: Array<{ message: { content: string } }>
@@ -31,15 +40,25 @@ export class LlmClientImpl implements LlmClient {
   private model: string
   private provider: string
   private timeoutMs: number
+  private maxTokens: number
 
   constructor() {
+    const refuselessKey = process.env.REFUSELESS_API_KEY
     this.apiKey = process.env.LLM_API_KEY
+      ?? refuselessKey
       ?? process.env.OPENAI_API_KEY
       ?? process.env.ANTHROPIC_API_KEY
       ?? ""
 
     this.model = process.env.LLM_MODEL ?? "gpt-4o-mini"
     this.timeoutMs = Number(process.env.LLM_TIMEOUT_MS) || 30000
+
+    // Same knob and trade-off as the planner (planner/llm-service.ts): reasoning
+    // models burn completion tokens before the visible answer, so keep a floor.
+    const configuredMaxTokens = Number(process.env.LLM_MAX_TOKENS)
+    this.maxTokens = Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0
+      ? Math.max(configuredMaxTokens, DEFAULT_MAX_TOKENS)
+      : DEFAULT_MAX_TOKENS
 
     // Auto-detect provider from key prefix
     if (this.apiKey.startsWith("sk-or-")) {
@@ -55,6 +74,12 @@ export class LlmClientImpl implements LlmClient {
       // Anthropic
       this.provider = "anthropic"
       this.apiUrl = process.env.LLM_API_URL ?? "https://api.anthropic.com/v1/messages"
+    } else if (refuselessKey !== undefined && this.apiKey === refuselessKey) {
+      // Refuseless — OpenAI-compatible, keyed with REFUSELESS_API_KEY above.
+      // Default the endpoint so the key never goes to api.openai.com, which
+      // rejects it. Keep LLM_API_URL as the override.
+      this.provider = "refuseless"
+      this.apiUrl = process.env.LLM_API_URL ?? "https://api.refuseless.com/v1/chat/completions"
     } else {
       // Default: OpenAI-compatible
       this.provider = "openai"
@@ -137,7 +162,10 @@ export class LlmClientImpl implements LlmClient {
       model: this.model,
       messages,
       temperature: 0.3,
-      max_tokens: 1000,
+      // Headroom for verbose findings; long analyses were truncating at 1000
+      // and falling through to the raw-text salvage path. Callers can raise
+      // the budget with LLM_MAX_TOKENS (see maxTokens above).
+      max_tokens: this.maxTokens,
     }
 
     if (isJsonMode) {
@@ -184,7 +212,7 @@ export class LlmClientImpl implements LlmClient {
       model: this.model,
       system: systemPrompt,
       messages: [{ role: "user" as const, content: userPrompt }],
-      max_tokens: 1000,
+      max_tokens: this.maxTokens,
       temperature: 0.3,
     }
 

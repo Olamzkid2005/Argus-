@@ -80,4 +80,76 @@ describe("FindingAnalyzer", () => {
     const result = await analyzer.getCachedAnalysis("nonexistent")
     expect(result).toBeNull()
   })
+
+  describe("LLM response parsing", () => {
+    const finding = {
+      id: "find-parse", title: "Test", severity: 2, confidence: 2,
+      description: "desc", tool: "nuclei", phase: "phase-1",
+    }
+
+    async function analyzeResponse(text: string) {
+      const store = makeMockStore()
+      const client = { complete: mock(async () => ({ text })) }
+      const analyzer = new FindingAnalyzer(store as any, client as any)
+      const result = await analyzer.analyze(finding, [])
+      expect(result).not.toBeNull()
+      return result!
+    }
+
+    test("extracts JSON from a fenced block surrounded by prose", async () => {
+      const result = await analyzeResponse(
+        "Here is the analysis:\n```json\n" +
+        JSON.stringify({ explanation: "Fenced analysis", impact: ["i"], remediation: ["r"] }) +
+        "\n```\nHope that helps.",
+      )
+      expect(result.explanation).toBe("Fenced analysis")
+      expect(result.impact).toEqual(["i"])
+    })
+
+    test("skips a brace group in prose and parses the object after it", async () => {
+      const result = await analyzeResponse(
+        "Note {see below}. The result is " +
+        JSON.stringify({ explanation: "Real analysis", impact: ["i"], remediation: ["r"] }),
+      )
+      expect(result.explanation).toBe("Real analysis")
+      expect(result.impact).toEqual(["i"])
+    })
+
+    test("ignores braces and escaped quotes inside string values", async () => {
+      const result = await analyzeResponse(
+        JSON.stringify({
+          explanation: 'Uses {braces} and "quotes" safely',
+          impact: ["i"],
+          remediation: ["r"],
+        }),
+      )
+      expect(result.explanation).toBe('Uses {braces} and "quotes" safely')
+    })
+
+    test("prefers the analysis object over a references-only object that precedes it", async () => {
+      const result = await analyzeResponse(
+        "First:\n```json\n" + JSON.stringify({ references: ["https://stale"] }) + "\n```\n" +
+        "Second:\n```json\n" + JSON.stringify({
+          explanation: "Analysis object", impact: ["i"], remediation: ["r"], references: ["https://real"],
+        }) + "\n```",
+      )
+      expect(result.explanation).toBe("Analysis object")
+      expect(result.references).toEqual(["https://real"])
+    })
+
+    test("falls back to salvage fields for truncated JSON", async () => {
+      const result = await analyzeResponse('{"explanation": "Half-written analys')
+      expect(result.explanation).toContain("Half-written analys")
+      expect(result.impact).toEqual(["Unable to parse structured analysis from LLM response"])
+      expect(result.remediation).toEqual(["Review the raw LLM output for guidance"])
+    })
+
+    test("drops a blank references array and filters non-string list entries", async () => {
+      const result = await analyzeResponse(
+        JSON.stringify({ explanation: "ok", impact: ["i", 7], remediation: ["r"], references: [] }),
+      )
+      expect(result.impact).toEqual(["i"])
+      expect(result.references).toBeUndefined()
+    })
+  })
 })
