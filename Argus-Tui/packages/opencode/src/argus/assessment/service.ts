@@ -80,6 +80,28 @@ export function parseAssessmentArgs(raw: string): {
 }
 
 /**
+ * Normalize an assessment target to a URL.
+ *
+ * Operators type targets as bare hosts ("scanme.nmap.org", "127.0.0.1:8080"),
+ * but the runner's scope guard requires a URL scheme. Prefix a bare
+ * host[:port][/path] with https:// — the same default the natural-language
+ * intent classifier applies — so /assess, /blitz and /recon accept the shape
+ * people actually type. Targets that already carry any scheme pass through
+ * untouched, and anything that is not host-shaped passes through for the
+ * validator to reject with its own error.
+ */
+export function normalizeAssessmentTarget(raw: string): string {
+  const target = raw.trim()
+  if (!target) return target
+  // Any scheme already present (http://, https://, ftp://, git:, ...) — pass
+  // through so the validator, not this function, decides what is acceptable.
+  if (/^[a-z][\w+.-]*:/i.test(target)) return target
+  // Bare host, optionally with port and path: lab.example, 127.0.0.1:8080/x.
+  if (/^[\w-]+(?:\.[\w-]+)*(?::\d+)?(?:\/\S*)?$/.test(target)) return `https://${target}`
+  return target
+}
+
+/**
  * Progress lines that report tolerated failures (skipped phases, missing tools,
  * phases that failed but did not end the run). Shared so a fresh assessment and
  * a resumed one describe degraded coverage the same way; an empty list means a
@@ -101,7 +123,7 @@ export async function runAssessment(
   hooks: AssessmentHooks = {},
   deps: AssessmentDeps = {},
 ): Promise<WorkflowRunResult> {
-  const target = request.target?.trim()
+  const target = normalizeAssessmentTarget(request.target ?? "")
   if (!target) throw new Error("An assessment requires an authorized target")
 
   if (request.model) {

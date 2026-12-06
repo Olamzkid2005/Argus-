@@ -261,7 +261,7 @@ export class TargetValidator {
       return {
         valid: false,
         reason: "invalid_scheme",
-        message: `Target must start with http://, https://, or ftp://`,
+        message: `Target must start with http://, https://, or ftp:// — received "${target}"`,
       }
     }
 

@@ -135,6 +135,30 @@ describe("assessment service", () => {
     expect(calls).toHaveLength(0)
   })
 
+  test("launches a bare host as https:// instead of failing scheme validation", async () => {
+    const { calls, runner } = stubRunner()
+    await runAssessment({ target: "lab.example", mode: "blitz" }, {}, { runner })
+    expect(calls[0]!.target).toBe("https://lab.example")
+  })
+
+  test("normalization preserves port and path on IP targets", async () => {
+    const { calls, runner } = stubRunner()
+    await runAssessment({ target: "127.0.0.1:8080/login" }, {}, { runner })
+    expect(calls[0]!.target).toBe("https://127.0.0.1:8080/login")
+  })
+
+  test("leaves any existing scheme untouched", async () => {
+    const { calls, runner } = stubRunner()
+    await runAssessment({ target: "ftp://files.example.com" }, {}, { runner })
+    expect(calls[0]!.target).toBe("ftp://files.example.com")
+  })
+
+  test("passes non-host-shaped targets through unchanged for the validator", async () => {
+    const { calls, runner } = stubRunner()
+    await runAssessment({ target: "not a target" }, {}, { runner })
+    expect(calls[0]!.target).toBe("not a target")
+  })
+
   test("returns a failed result unchanged", async () => {
     const failed = emptyResult({ success: false, error: "worker crashed" })
     const { runner } = stubRunner(failed)

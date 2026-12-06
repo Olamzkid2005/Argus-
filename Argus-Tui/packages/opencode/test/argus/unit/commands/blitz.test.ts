@@ -100,6 +100,15 @@ describe("blitzCommand", () => {
     expect(written).toBe("")
   })
 
+  test("normalizes a scheme-less target to https:// before launching", async () => {
+    mockRun.mockResolvedValue(makeResult())
+    const { blitzCommand } = await import("../../../../src/argus/commands/blitz")
+
+    await blitzCommand("lab.example", { writeReport: false })
+
+    expect(mockRun.mock.calls[0][0].target).toBe("https://lab.example")
+  })
+
   test("/assess behaviour is unchanged: assessCommand does not set blitz", async () => {
     mockRun.mockResolvedValue(makeResult())
     const { assessCommand } = await import("../../../../src/argus/commands/assess")
