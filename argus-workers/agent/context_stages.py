@@ -16,11 +16,18 @@ mandatory in every stage: they are exactly the state that decides what it is saf
 to do next. A stage that dropped them would look complete while hiding an
 unresolved execution.
 
-**Unknown phases get the full packet, visibly.** A phase this module does not
-recognise is not silently mapped to a narrower profile; the caller keeps the
-whole packet and a warning is logged. Full context is the conservative answer —
-it never hides state — and the warning makes the missing mapping findable in
-lifecycle observability instead of invisible.
+**Unknown phases are rejected, not widened.** A phase this module does not
+recognise raises :class:`UnknownContextPhase`. The previous fallback — the full
+engagement packet plus a warning — was the wrong answer for a least-privilege
+boundary: a malformed or unforeseen phase identifier received every section the
+packet can contain (findings, endpoints, hypotheses, history), which is exactly
+the data a caller with an unrecognised phase has no demonstrated need for. A
+caller that must still make a decision for an unrecognised phase has one
+explicit, bounded option: :data:`FALLBACK_STAGE`, which renders *only* the
+mandatory recovery state (unfinished actions, intended next action) plus the
+engagement's identity header and the rules. It never carries findings,
+endpoints, hypotheses, completed work or history. Rejection is the default;
+the bounded fallback is requested by name, never granted implicitly.
 
 The distinction between temporary execution context and durable, evidence-gated
 memory is unchanged: this module selects *sections of the reconstructed journal
@@ -44,7 +51,13 @@ STAGES: tuple[str, ...] = (
     "validation",
     "reporting",
     "recovery",
+    "fallback",
 )
+
+#: The bounded render for a phase this module does not recognise. It is not a
+#: decision stage: it exists so a caller that cannot reject the decision still
+#: gets recovery state without the rest of the engagement's context.
+FALLBACK_STAGE = "fallback"
 
 #: Section titles the packet can contain. Kept as strings because the packet is
 #: a rendered text block: a stage profile names the sections it may see.
@@ -221,6 +234,14 @@ STAGE_PROFILES: dict[str, StageContextProfile] = {
         8,
         set(ALL_SECTIONS),
     ),
+    "fallback": _profile(
+        "fallback",
+        "Unrecognised phase: execution identity and recovery state only. No "
+        "findings, endpoints, hypotheses, completed work or history.",
+        2000,
+        0,
+        set(),
+    ),
 }
 
 
@@ -241,24 +262,61 @@ def stage_profile(stage: str | None) -> StageContextProfile | None:
     return profile
 
 
-def resolve_stage(phase: str | None) -> str | None:
-    """Map an agent phase name to a stage, or ``None`` for the full packet.
+class UnknownContextPhase(ValueError):
+    """A phase name outside :data:`PHASE_TO_STAGE` was used for context selection.
 
-    ``None`` is not an error: it means the caller did not ask for narrowing.
-    An unrecognised *non-empty* phase is logged and also returns ``None`` so the
-    decision keeps the full (never misleading) packet while the gap is visible.
+    Raised instead of widening the packet. A caller that has a legitimate reason
+    to keep going must choose :data:`FALLBACK_STAGE` explicitly.
+    """
+
+
+def resolve_stage(phase: str | None) -> str:
+    """Map an agent phase name to its stage, or raise ``UnknownContextPhase``.
+
+    Missing, blank and unrecognised identifiers are all rejected: each of them
+    means the caller cannot demonstrate that the decision needs the engagement's
+    open work, and the previous behaviour (the full packet) gave them all of it.
+
+    There is deliberately no "return None" path. ``ContextReconstructor()`` with
+    no stage at all remains the full recovery render used by compaction and
+    resume; that is a constructor choice, not a phase fallback.
     """
     if phase is None:
-        return None
+        raise UnknownContextPhase(
+            "context selection requires a phase; pass an explicit stage "
+            f"({sorted(STAGE_PROFILES)}) if the decision is not phase-driven"
+        )
     name = str(phase).strip().lower()
     if not name:
-        return None
+        raise UnknownContextPhase(
+            "context selection received a blank phase; the phase is required to "
+            "choose a bounded packet"
+        )
     stage = PHASE_TO_STAGE.get(name)
     if stage is None:
-        logger.warning(
-            "Unknown phase %r for context selection — rendering the full packet "
-            "and leaving it unmapped; add it to PHASE_TO_STAGE",
-            phase,
+        raise UnknownContextPhase(
+            f"unknown phase {phase!r}; expected one of {sorted(PHASE_TO_STAGE)}"
         )
-        return None
     return stage
+
+
+def stage_for_phase(phase: str | None, *, allow_fallback: bool = False) -> str:
+    """Resolve a phase, optionally degrading to the bounded fallback.
+
+    ``allow_fallback`` is opt-in and explicit. When it is set, an unrecognised
+    phase gets :data:`FALLBACK_STAGE` (recovery state only) and a warning is
+    logged; when it is not set the phase is rejected. Neither path can yield the
+    full engagement packet.
+    """
+    try:
+        return resolve_stage(phase)
+    except UnknownContextPhase as exc:
+        if not allow_fallback:
+            raise
+        logger.warning(
+            "Unknown phase %r for context selection — using the bounded fallback "
+            "packet (recovery state only): %s",
+            phase,
+            exc,
+        )
+        return FALLBACK_STAGE

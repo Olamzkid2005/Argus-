@@ -20,17 +20,22 @@ import pytest
 from agent.context_boundary import ContextBoundary, ContextBoundaryError
 from agent.context_stages import (
     ALL_SECTIONS,
+    FALLBACK_STAGE,
     MANDATORY_SECTIONS,
     PHASE_TO_STAGE,
+    SECTION_COMPACTED,
     SECTION_CONFIRMED,
     SECTION_ENDPOINTS,
     SECTION_FAILED,
     SECTION_HYPOTHESES,
+    SECTION_RECENT,
     SECTION_UNVERIFIED,
     STAGE_PROFILES,
     STAGES,
+    UnknownContextPhase,
     UnknownContextStage,
     resolve_stage,
+    stage_for_phase,
     stage_profile,
 )
 from agent.continuity_context import (
@@ -145,15 +150,118 @@ def test_phase_mapping_is_explicit(phase, stage):
     assert resolve_stage(phase) == stage
 
 
-def test_unknown_phase_keeps_the_full_packet_and_says_so(caplog):
+def test_unknown_phase_is_rejected_not_widened():
+    with pytest.raises(UnknownContextPhase) as excinfo:
+        resolve_stage("brand-new-phase")
+    assert "unknown phase" in str(excinfo.value)
+    # The rejection names the phases that are recognised, so the gap is findable.
+    assert "recon" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "phase",
+    ["", "   ", None, "Recon-Like-Typo", "recon2", "../reporting", "reporting; DROP"],
+)
+def test_malformed_and_missing_phases_are_rejected(phase):
+    with pytest.raises(UnknownContextPhase):
+        resolve_stage(phase)
+
+
+def test_missing_phase_cannot_obtain_the_full_packet():
+    """There is no path from an unknown phase to the all-sections packet."""
+    with pytest.raises(UnknownContextPhase):
+        ContextReconstructor.for_phase(None)
+    with pytest.raises(UnknownContextPhase):
+        ContextReconstructor.for_phase("brand-new-phase")
+
+
+def test_explicit_fallback_is_bounded_and_says_so(caplog):
     with caplog.at_level(logging.WARNING):
-        assert resolve_stage("brand-new-phase") is None
-    assert "brand-new-phase" in caplog.text
-    assert "full packet" in caplog.text
+        stage = stage_for_phase("brand-new-phase", allow_fallback=True)
+    assert stage == FALLBACK_STAGE
+    assert "bounded fallback" in caplog.text
 
 
-def test_blank_phase_is_not_an_error():
-    assert resolve_stage("  ") is None
+def test_fallback_stage_cannot_be_reached_implicitly():
+    with pytest.raises(UnknownContextPhase):
+        stage_for_phase("brand-new-phase")
+    assert stage_for_phase("brand-new-phase", allow_fallback=True) == FALLBACK_STAGE
+
+
+def test_fallback_profile_is_recovery_state_only():
+    profile = STAGE_PROFILES[FALLBACK_STAGE]
+    assert profile.sections == frozenset(MANDATORY_SECTIONS)
+    assert profile.max_chars == 2000
+    for section in (
+        SECTION_CONFIRMED,
+        SECTION_UNVERIFIED,
+        SECTION_HYPOTHESES,
+        SECTION_ENDPOINTS,
+        SECTION_FAILED,
+        SECTION_COMPACTED,
+        SECTION_RECENT,
+    ):
+        assert not profile.allows(section)
+
+
+def test_fallback_packet_keeps_recovery_state_and_drops_engagement_context():
+    memory = build_memory()
+    memory.incomplete_actions = [
+        {"tool": "nuclei", "action_id": "a-9", "sequence": 40}
+    ]
+    memory.next_intended_action = {"tool": "dalfox", "action_id": "a-10"}
+    packet = ContextReconstructor.for_phase(
+        "brand-new-phase", allow_fallback=True
+    ).render(build_result(memory))
+
+    assert "UNFINISHED ACTIONS" in packet
+    assert "NEXT INTENDED ACTION" in packet
+    assert "=== ENGAGEMENT CONTINUITY ===" in packet
+    assert RULES in packet
+    assert "STAGE: fallback" in packet
+    for title in (
+        "CONFIRMED FINDINGS",
+        "REPORTED FINDINGS (NOT YET VERIFIED)",
+        "ACTIVE HYPOTHESES",
+        "DISCOVERED ENDPOINTS",
+        "FAILED APPROACHES",
+        "COMPLETED WORK",
+        "COMPACTED HISTORY",
+        "RECENT EVENTS",
+        "BUDGET",
+    ):
+        assert title not in packet, f"{title} must not reach an unknown phase"
+
+
+def test_recognised_phase_never_uses_the_fallback_profile():
+    for phase in PHASE_TO_STAGE:
+        assert resolve_stage(phase) != FALLBACK_STAGE
+
+
+def test_for_phase_uses_the_stage_budget_and_boundary():
+    reconstructor = ContextReconstructor.for_phase("recon")
+    assert reconstructor.profile is not None
+    assert reconstructor.profile.name == "recon"
+    assert reconstructor.max_chars == STAGE_PROFILES["recon"].max_chars
+
+    boundary = ContextBoundary(engagement_id="ENG-other")
+    with pytest.raises(ContextBoundaryError):
+        ContextReconstructor.for_phase("recon", boundary=boundary).render(
+            build_result()
+        )
+
+
+def test_recovery_packet_stays_available_and_complete():
+    packet = ContextReconstructor.for_phase("recovery").render(build_result())
+    for title in (
+        "CONFIRMED FINDINGS",
+        "ACTIVE HYPOTHESES",
+        "DISCOVERED ENDPOINTS",
+        "COMPLETED WORK",
+        "COMPACTED HISTORY",
+        "BUDGET",
+    ):
+        assert title in packet
 
 
 # ── rendering ───────────────────────────────────────────────────────────

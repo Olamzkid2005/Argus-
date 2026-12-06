@@ -25,6 +25,7 @@ from __future__ import annotations
 from agent.context_boundary import ContextBoundary
 from agent.context_stages import (
     StageContextProfile,
+    stage_for_phase,
     stage_profile,
 )
 from agent.continuity_memory import ReconstructionResult
@@ -72,6 +73,12 @@ class ContextReconstructor:
     ``stage`` narrows which optional sections are rendered (Phase 7, part A).
     ``boundary`` names the scope the packet must belong to (part C); a packet
     about another engagement is refused rather than rendered.
+
+    With no ``stage`` the render is the full packet. That is the recovery and
+    compaction render — the two callers that need the whole recorded state — and
+    it is *not* a fallback for an unrecognised phase: phase-driven callers go
+    through :meth:`for_phase`, which rejects an unknown phase or, only when they
+    ask for it explicitly, uses the bounded fallback packet.
     """
 
     def __init__(
@@ -95,6 +102,25 @@ class ContextReconstructor:
         self.recent_event_limit = recent_event_limit
         self.profile: StageContextProfile | None = profile
         self.boundary = boundary
+
+    @classmethod
+    def for_phase(
+        cls,
+        phase: str | None,
+        *,
+        allow_fallback: bool = False,
+        max_chars: int | None = None,
+        boundary: ContextBoundary | None = None,
+    ) -> ContextReconstructor:
+        """Build a reconstructor for an agent phase.
+
+        An unknown, missing or malformed phase raises
+        :class:`agent.context_stages.UnknownContextPhase` unless the caller opts
+        into the bounded fallback with ``allow_fallback=True``. The fallback
+        renders recovery state only, never the engagement's open work.
+        """
+        stage = stage_for_phase(phase, allow_fallback=allow_fallback)
+        return cls.for_stage(stage, max_chars=max_chars, boundary=boundary)
 
     @classmethod
     def for_stage(
