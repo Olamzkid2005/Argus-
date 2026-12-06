@@ -188,6 +188,15 @@ class CoverageSummary:
             "dimensions": {
                 key: dimension(dim) for key, dim in self.dimensions.items()
             },
+            # Explicit denominators. Operator-declared exclusions and
+            # target-kind inapplicability both leave the denominator, but they
+            # are different facts and must not be conflated by a consumer.
+            "denominators": {
+                "in_scope": self.overall.counts.in_scope,
+                "assessable": self.overall.counts.assessable,
+                "operator_declared_not_applicable": self.overall.counts.not_applicable,
+                "target_kind_inapplicable": self.overall.counts.out_of_applicability,
+            },
             "overall": aggregate(self.overall),
             "domains": [aggregate(domain) for domain in self.domains],
             "categories": [aggregate(category) for category in self.categories],

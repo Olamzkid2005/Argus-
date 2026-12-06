@@ -272,6 +272,16 @@ def apply_policy_clamp(resolved: Any = None, *, engagement_id: str | None = None
     smaller of the limiter's current rate and the policy's, so two engagements
     cannot raise each other's limits and a stale policy cannot undo a stricter
     one. Returns the applied rate, or None when the policy declares none.
+
+    This is a deliberate process-global *safety floor*, not a per-engagement
+    bucket: the limiter is shared by every tool and every engagement in the
+    process (blocker 44). Consequently a strict engagement policy in one worker
+    also slows other engagements in that same process until the process
+    restarts. That direction is fail-safe — a policy can only make dispatches
+    slower, never faster, and a looser policy cannot restore the earlier rate —
+    but it is a cross-engagement side effect an operator should know about. A
+    genuinely per-engagement rate would need the limiter keyed by engagement, a
+    redesign this clamp deliberately does not make on its own.
     """
     try:
         if resolved is None:

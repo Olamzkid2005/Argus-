@@ -20,7 +20,10 @@ Resolution is fail-closed and versioned, mirroring ``tools.effective_scope``:
 2. ``legacy_scope`` — no explicit policy, but the engagement carries an
    authoritative ``authorized_scope``. The policy is derived from *only* that
    scope: same target authorization, no extra restrictions, nothing invented.
-3. ``deny_all`` — nothing usable is recorded; every target is refused.
+3. ``deny_all`` — nothing usable is recorded. This is the legacy default:
+   the policy layer adds no refusal, and the existing scope authority remains
+   the only authorization decision. It is *not* the same thing as a recorded
+   policy that refuses everything.
 4. ``invalid`` — a policy exists but is malformed or from an unsupported
    version. It is **not** reinterpreted and **not** ignored in favour of the
    scope: the engagement is refused, because a policy that cannot be understood
@@ -67,6 +70,7 @@ __all__ = [
     "ENFORCEMENT",
     "clear_auth_registries",
     "clear_policy_cache",
+    "evaluate_execution_gate",
     "load_authentication_state",
     "record_policy_decision",
     "register_auth_sessions",
@@ -465,13 +469,16 @@ class RateLimits:
         if not isinstance(raw, dict):
             raise PolicyValidationError("rate_limits must be an object")
         rps = _optional_number(raw.get("requests_per_second"), "rate_limits.requests_per_second")
-        if rps is not None and rps < 1:
-            # The limiter's window is measured in whole requests per second, so a
-            # fractional rate would silently become one and claim a limit nobody
-            # set. Refuse it instead of pretending to enforce it.
+        if rps is not None and (rps < 1 or not float(rps).is_integer()):
+            # The limiter's window is measured in whole requests per second: it
+            # compares a count against ``int(effective_rps)``. A sub-1 rate
+            # would silently become one and a fractional rate would be truncated
+            # while the document claimed a limit nobody enforced. Refuse both
+            # rather than pretending to honour them.
             raise PolicyValidationError(
                 "rate_limits.requests_per_second must be a whole number of requests "
-                "per second (at least 1); sub-1 rates are not enforceable"
+                "per second (at least 1); fractional and sub-1 rates are not "
+                "enforceable by the sliding-window limiter"
             )
         max_requests = raw.get("max_requests_per_engagement")
         if max_requests is not None and (
@@ -915,7 +922,9 @@ class EngagementPolicy:
           tool is not evidence that it is permitted.
 
         With no method policy at all this is an allow, and scope, approvals and
-        egress remain authoritative.
+        egress remain authoritative. With a method policy set, an unreadable
+        tool registry is a refusal: the policy cannot be evaluated, so it is not
+        satisfied.
         """
         if not (self.prohibited_methods or self.permitted_methods):
             return _allow("method.unrestricted")
@@ -923,8 +932,15 @@ class EngagementPolicy:
             from tool_definitions import (
                 TOOLS,  # local import: keep this module import-light
             )
-        except Exception:  # pragma: no cover - registry unavailable
-            return _allow("method.registry_unavailable")
+        except Exception as exc:  # registry unavailable
+            # A method policy that cannot be evaluated is not satisfied. This
+            # used to allow, which made an unimportable registry a bypass of
+            # every permitted/prohibited rule.
+            return _deny(
+                "method.registry_unavailable",
+                "the tool registry is unavailable, so the engagement's method "
+                f"restrictions cannot be evaluated ({exc})",
+            )
         definition = TOOLS.get(tool_name)
         if definition is None:
             if self.permitted_methods:
@@ -1054,7 +1070,10 @@ class ResolvedPolicy:
     fingerprint: str = ""
     error: str = ""
 
-    #: Sources that permit any execution at all.
+    #: Sources that carry an explicit, understood policy. ``deny_all`` is not
+    #: here because there is no policy document to consult — not because
+    #: execution is refused; the scope authority still decides, exactly as it
+    #: did before Phase 6.
     _AUTHORIZED = ("engagement_record", "legacy_scope")
 
     @property
@@ -1490,6 +1509,62 @@ def load_authentication_state(
     return _state_from_registry(str(engagement_id), registry, now=now or _utc_now())
 
 
+# ── the one dispatch gate ──────────────────────────────────────────────────
+
+
+def evaluate_execution_gate(
+    engagement_id: str,
+    *,
+    tool: str | None = None,
+    scope: str,
+    now: datetime | None = None,
+) -> tuple[ResolvedPolicy, PolicyDecision]:
+    """The single pre-execution decision every dispatch path must take.
+
+    Resolves the engagement's policy, clamps the one existing rate limiter,
+    evaluates expiry, testing windows, authentication and — when ``tool`` is
+    named — the permitted/prohibited method policy, and records a refusal in the
+    audit log. ``scope`` names the enforcement point for that row.
+
+    This function never raises: an unreadable or unintelligible policy becomes a
+    deny (:class:`ResolvedPolicy` with source ``unavailable``), so a caller
+    cannot turn an enforcement failure into an allow. Callers that need the
+    resolved policy (the AEE, for its target comparison) get it back alongside
+    the decision; callers that only need the verdict can ignore it.
+
+    The same function is used by ``ToolRunner``, ``MCPServer.call_tool`` and the
+    ``AEEManager``. There is deliberately no per-caller variant: a second,
+    slightly different check is how one route becomes the bypass.
+    """
+    resolved: ResolvedPolicy
+    try:
+        resolved = resolve_engagement_policy(engagement_id, now=now)
+        from runtime.rate_limiter import apply_policy_clamp
+
+        # Reuse the one limiter; the policy can only lower its rate.
+        apply_policy_clamp(resolved)
+        decision = resolved.check_execution(
+            now=now,
+            tool=tool,
+            auth_state=load_authentication_state(engagement_id, now=now),
+        )
+    except Exception as exc:  # noqa: BLE001 - an unevaluable policy denies
+        resolved = ResolvedPolicy(
+            engagement_id=str(engagement_id or ""),
+            policy=EngagementPolicy(),
+            source=SOURCE_UNAVAILABLE,
+            error=str(exc),
+        )
+        decision = _deny(
+            "policy.unavailable",
+            f"the engagement policy could not be evaluated: {exc}",
+        )
+
+    if not decision.allowed:
+        record_policy_decision(engagement_id, decision, scope=scope, tool=tool)
+    return resolved, decision
+
+
 # ── enforcement status (what a v1 policy actually governs) ─────────────────
 
 #: Per-field enforcement status for the v1 contract. ``True`` means a value in
@@ -1549,7 +1624,11 @@ ENFORCEMENT: dict[str, dict[str, str]] = {
         ),
     },
     "permitted_methods": {
-        "enforced": "tools/tool_runner._policy_block, aee.manager.execute_script",
+        "enforced": (
+            "runtime.engagement_policy.evaluate_execution_gate via "
+            "mcp_server.call_tool, tools/tool_runner._policy_block, "
+            "aee.manager.execute_script"
+        ),
         "status": "enforced",
         "note": (
             "classification comes from authored registry data (phases, exploit "
@@ -1558,12 +1637,20 @@ ENFORCEMENT: dict[str, dict[str, str]] = {
         ),
     },
     "prohibited_methods": {
-        "enforced": "tools/tool_runner._policy_block, aee.manager.execute_script",
+        "enforced": (
+            "runtime.engagement_policy.evaluate_execution_gate via "
+            "mcp_server.call_tool, tools/tool_runner._policy_block, "
+            "aee.manager.execute_script"
+        ),
         "status": "enforced",
         "note": "same classification source as permitted_methods",
     },
     "windows": {
-        "enforced": "tools/tool_runner._policy_block, aee.manager.execute_script",
+        "enforced": (
+            "runtime.engagement_policy.evaluate_execution_gate via "
+            "mcp_server.call_tool, tools/tool_runner._policy_block, "
+            "aee.manager.execute_script"
+        ),
         "status": "enforced",
         "note": (
             "checked before every dispatch, including after the rate-limit wait; a "
@@ -1572,14 +1659,19 @@ ENFORCEMENT: dict[str, dict[str, str]] = {
         ),
     },
     "expires_at": {
-        "enforced": "tools/tool_runner._policy_block, aee.manager.execute_script",
+        "enforced": (
+            "runtime.engagement_policy.evaluate_execution_gate via "
+            "mcp_server.call_tool, tools/tool_runner._policy_block, "
+            "aee.manager.execute_script"
+        ),
         "status": "enforced",
         "note": "checked before every dispatch; a running process is not interrupted",
     },
     "authentication": {
         "enforced": (
-            "tools/tool_runner._policy_block, aee.manager.execute_script "
-            "(via load_authentication_state)"
+            "runtime.engagement_policy.evaluate_execution_gate via "
+            "mcp_server.call_tool, tools/tool_runner._policy_block, "
+            "aee.manager.execute_script (via load_authentication_state)"
         ),
         "status": "enforced",
         "note": (

@@ -121,10 +121,12 @@ class EnrichmentOutcome:
 def _engagement_transmission_veto(items: list[dict]) -> str | None:
     """Why the engagement policy forbids this external lookup, if it does.
 
-    Returns ``None`` when there is no policy or when the policy allows external
-    transmission. Anything else — including a policy that exists but cannot be
-    read — refuses the lookup, because enrichment is optional and must never be
-    the reason a policy is bypassed.
+    Returns ``None`` when the policy allows external transmission — including
+    when no policy is recorded (``deny_all``, which leaves target authorization
+    to the scope authority) and when the engagement is authorized by its legacy
+    recorded scope. A policy that exists but is malformed or unreadable refuses
+    the lookup: enrichment is optional and a policy that cannot be understood
+    must never be treated as permissive.
     """
     engagement_id = ""
     for item in items:
@@ -143,7 +145,11 @@ def _engagement_transmission_veto(items: list[dict]) -> str | None:
             "CVE enrichment skipped: the engagement policy could not be "
             "evaluated, so nothing was sent externally."
         )
-    if not resolved.authorized:
+    # ``deny_all`` means nothing is recorded: it must not be read as a policy
+    # that forbids transmission. Only a policy that exists and cannot be honoured
+    # (invalid or unavailable) is a refusal here; the data_handling section below
+    # decides for a valid policy and for the legacy scope-derived one.
+    if resolved.invalid or resolved.unavailable:
         return (
             "CVE enrichment skipped: the engagement policy could not be "
             f"resolved ({resolved.source}). Nothing was sent externally."

@@ -20,6 +20,7 @@ code is not evidence, and a finding status is not a verification.
 # What can Argus assess? No database required.
 argus coverage --registry
 argus coverage --registry --json
+argus coverage --registry --markdown
 argus coverage --registry --target-kind api
 
 # What happened in one engagement?
@@ -31,6 +32,13 @@ argus coverage --engagement <engagement-id> --target https://api.example.com
 # CI gate: fail when assessable objectives were not assessed or lack evidence.
 argus coverage --engagement <engagement-id> --fail-on-gaps
 ```
+
+`--fail-on-gaps` follows that contract exactly: it exits non-zero when an
+objective Argus *can* test (supported or partial capability) was not assessed,
+or when its execution lacks the declared evidence. An objective with no
+supported capability is reported as a capability limitation and does **not**
+fail the gate — that would conflate "Argus cannot test this" with "this
+target was not tested".
 
 `--target` is used to infer applicability; when omitted the command reads the
 engagement target, falling back to `web`. `--target-kind` (repeatable) overrides
@@ -85,9 +93,13 @@ a recorded proof.
 - **verified / in scope** — how much has a reproduction with evidence.
 
 The denominator excludes target-inapplicable objectives and explicit
-`not_applicable` declarations. Objectives that are `planned` or `unsupported`
-remain in scope and appear in the gap lists; that is why the assessable
-sub-denominator exists. When the denominator is 0 the ratio is `null`, not 0%.
+`not_applicable` declarations. They stay separate in the report: the former are
+`out_of_applicability`, the latter `not_applicable`, and the JSON carries both
+counts under `denominators` (`target_kind_inapplicable` and
+`operator_declared_not_applicable`). Objectives that are `planned` or
+`unsupported` remain in scope and appear in the gap lists; that is why the
+assessable sub-denominator exists. When the denominator is 0 the ratio is
+`null`, not 0%.
 
 There is deliberately **no overall security score**. A domain can have high
 capability coverage and low execution or verified coverage; one number would

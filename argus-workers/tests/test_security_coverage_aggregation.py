@@ -200,3 +200,31 @@ def test_partially_supported_capability_is_visible_in_the_dimension_counts() -> 
         summary.dimensions["capability_including_partial"].numerator
         == counts.capability_supported + counts.capability_partial
     )
+
+
+def test_denominators_keep_operator_exclusions_apart_from_target_inapplicability() -> None:
+    """Both leave the denominator, but they are different facts."""
+    summary = _summary(
+        evidence(
+            annotations=(
+                annotation(
+                    SQLI,
+                    "not_applicable",
+                    reason="the endpoint has no query parameters",
+                ),
+            )
+        )
+    )
+    denominators = summary.as_dict()["denominators"]
+    assert denominators["operator_declared_not_applicable"] == 1
+    assert SQLI in summary.gaps.not_applicable
+    assert SQLI not in summary.gaps.out_of_applicability
+
+    assert "API.SPEC.GRAPHQL_TESTING" in summary.gaps.out_of_applicability
+    assert "API.SPEC.GRAPHQL_TESTING" not in summary.gaps.not_applicable
+    assert denominators["target_kind_inapplicable"] == len(
+        summary.gaps.out_of_applicability
+    )
+    assert denominators["in_scope"] == summary.overall.counts.in_scope
+    assert denominators["operator_declared_not_applicable"] == summary.overall.counts.not_applicable
+    assert denominators["target_kind_inapplicable"] == summary.overall.counts.out_of_applicability

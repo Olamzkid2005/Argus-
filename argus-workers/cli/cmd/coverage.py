@@ -24,7 +24,11 @@ import json
 import os
 
 from security_coverage.aggregation import CoverageSummary
-from security_coverage.reporting import render_markdown, render_text
+from security_coverage.reporting import (
+    render_capability_markdown,
+    render_markdown,
+    render_text,
+)
 from security_coverage.repository import CoverageUnavailable
 from security_coverage.service import CoverageService
 from security_coverage.taxonomy import TaxonomyError
@@ -104,8 +108,10 @@ def cmd_coverage(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(str(exc))
             return 2
-        if args.json or args.markdown:
+        if args.json:
             print(json.dumps(snapshot, indent=2, default=str))
+        elif args.markdown:
+            print(render_capability_markdown(snapshot))
         else:
             print(_render_capability_text(snapshot))
         return 0
@@ -163,16 +169,30 @@ def cmd_coverage(args: argparse.Namespace) -> int:
 
     if args.fail_on_gaps:
         counts = summary.overall.counts
-        if (
-            summary.gaps.unassessed
-            or summary.gaps.insufficient_evidence
-            or counts.capability_unsupported
-        ):
+        # The documented contract is about assessable objectives: it fails when
+        # one was not assessed or when its execution lacks the declared
+        # evidence. An unsupported capability is a statement about Argus's
+        # coverage of the taxonomy, not a missing assessment of this target,
+        # so it is reported separately and does not fail the gate.
+        if summary.gaps.unassessed or summary.gaps.insufficient_evidence:
             print(
                 "\nCoverage gaps present: "
                 f"{len(summary.gaps.unassessed)} assessable but unassessed, "
                 f"{len(summary.gaps.insufficient_evidence)} without sufficient "
-                f"evidence, {counts.capability_unsupported} unsupported.",
+                "evidence.",
             )
+            if counts.capability_unsupported:
+                print(
+                    f"Also {counts.capability_unsupported} in-scope objective(s) "
+                    "have no supported capability in this Argus build; that is a "
+                    "capability limit, not missing coverage."
+                )
             return 1
+        if counts.capability_unsupported:
+            print(
+                f"\nNo assessment gaps. {counts.capability_unsupported} in-scope "
+                "objective(s) are unsupported by this Argus build; they are "
+                "listed under unsupported capabilities and are not counted as "
+                "unassessed coverage."
+            )
     return 0

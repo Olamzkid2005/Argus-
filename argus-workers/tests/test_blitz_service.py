@@ -349,6 +349,135 @@ def test_valid_allowlist_blocks_a_tool_outside_it(monkeypatch, patched):
     assert result["reports"][0]["errors"]
 
 
+class _PolicyScope:
+    """Allows both the supervisor's and MCPServer.call_tool's target checks."""
+
+    def validate_target(self, _target: str) -> None:
+        return None
+
+    def validate_safe_target(self, _target: str) -> None:
+        return None
+
+
+def _dispatch_real_server(monkeypatch):
+    """A real MCPServer whose tool handler only records that it ran."""
+    import subprocess
+    import sys
+
+    import mcp_server as ms
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ms.subprocess, "run", fake_run)
+    server = ms.MCPServer(tools_dir="/tmp/argus_no_such_tools_dir")
+    server.register_tool(
+        ms.ToolDefinition(
+            name="httpx",
+            command=sys.executable,
+            args=["-c", "print('blitz-handler-ran')"],
+            phases=["scan"],
+            parameters=[{"name": "target", "type": "string"}],
+        )
+    )
+    return server, calls
+
+
+def test_blitz_tool_dispatch_cannot_bypass_the_policy_gate(monkeypatch, patched):
+    """Blitz calls ``server.call_tool`` directly; the policy must still refuse."""
+    from runtime.engagement_policy import POLICY_SCHEMA_VERSION, clear_policy_cache
+
+    monkeypatch.setattr(service, "_scope_validator", lambda _engagement_id: _PolicyScope())
+    monkeypatch.setattr(
+        "runtime.engagement_policy._read_policy_document",
+        lambda _engagement_id: {
+            "schema_version": POLICY_SCHEMA_VERSION,
+            "targets": {"authorized_domains": ["t.test"]},
+            "prohibited_methods": ["reconnaissance"],
+        },
+    )
+    clear_policy_cache()
+    _install_llm(
+        monkeypatch,
+        [
+            {
+                "phase": "scan",
+                "delegate": True,
+                "reasoning": "one question",
+                "agents": [_agent()],
+            },
+            _decision(action={"tool": "httpx", "arguments": {"target": "https://t.test"}}),
+            _decision(complete=True),
+            {"phase": "scan", "delegate": False, "reasoning": "settled", "agents": []},
+        ],
+    )
+    server, handler_calls = _dispatch_real_server(monkeypatch)
+    try:
+        result = service.run_blitz_phase(
+            server,
+            {
+                "engagement_id": "11111111-1111-1111-1111-111111111111",
+                "phase": "scan",
+                "target": "https://t.test",
+                "cache_mode": "no_cache",
+            },
+        )
+    finally:
+        clear_policy_cache()
+
+    assert handler_calls == []
+    execution = result["reports"][0]["tool_executions"][0]
+    assert execution["success"] is False
+    assert "Engagement policy refused" in execution["error"]
+
+
+def test_blitz_tool_dispatch_still_runs_when_policy_permits(monkeypatch, patched):
+    from runtime.engagement_policy import clear_policy_cache
+
+    monkeypatch.setattr(service, "_scope_validator", lambda _engagement_id: _PolicyScope())
+    # deny_all (nothing recorded) is the legacy default and must not refuse.
+    monkeypatch.setattr(
+        "runtime.engagement_policy._read_policy_document", lambda _engagement_id: None
+    )
+    monkeypatch.setattr(
+        "runtime.engagement_policy._load_recorded_scope", lambda _engagement_id: None
+    )
+    clear_policy_cache()
+    _install_llm(
+        monkeypatch,
+        [
+            {
+                "phase": "scan",
+                "delegate": True,
+                "reasoning": "one question",
+                "agents": [_agent()],
+            },
+            _decision(action={"tool": "httpx", "arguments": {"target": "https://t.test"}}),
+            _decision(complete=True),
+            {"phase": "scan", "delegate": False, "reasoning": "settled", "agents": []},
+        ],
+    )
+    server, handler_calls = _dispatch_real_server(monkeypatch)
+    try:
+        result = service.run_blitz_phase(
+            server,
+            {
+                "engagement_id": "11111111-1111-1111-1111-111111111111",
+                "phase": "scan",
+                "target": "https://t.test",
+                "cache_mode": "no_cache",
+            },
+        )
+    finally:
+        clear_policy_cache()
+
+    assert len(handler_calls) == 1
+    assert result["reports"][0]["tool_executions"][0]["success"] is True
+
+
 def test_blitz_adopts_the_configured_worker_llm(monkeypatch, patched):
     adopted = []
     import config.llm_env as llm_env

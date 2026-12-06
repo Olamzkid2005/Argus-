@@ -70,6 +70,57 @@ def _gap_section(title: str, ids: tuple[str, ...]) -> list[str]:
     ]
 
 
+def render_capability_markdown(snapshot: dict) -> str:
+    """Render the taxonomy-wide capability view (``--registry``) as Markdown.
+
+    This is the "what can Argus test?" report. It deliberately does not print a
+    coverage percentage: availability is not assessment execution.
+    """
+    counts = snapshot.get("counts") or {}
+    registry = snapshot.get("tool_registry") or {}
+    lines: list[str] = [
+        "# Argus capability coverage",
+        "",
+        f"- Taxonomy version: `{snapshot.get('taxonomy_version', 'unknown')}`",
+        f"- Mapping version: `{snapshot.get('mapping_version', 'unknown')}`",
+        f"- Tool registry: {registry.get('tools', 0)} tools, "
+        f"{registry.get('capabilities', 0)} capabilities",
+        f"- Target kinds: {', '.join(snapshot.get('target_kinds') or ()) or 'all'}",
+        "",
+        "## Availability",
+        "",
+        "| Availability | Objectives |",
+        "|---|---:|",
+    ]
+    for state in ("supported", "partial", "unsupported", "planned", "unknown"):
+        lines.append(f"| {state} | {counts.get(state, 0)} |")
+    lines.extend(
+        [
+            "",
+            "## Domains",
+            "",
+            "| Domain | Objectives | Supported | Partial | Unsupported | Planned | Unknown |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for domain_id, values in sorted((snapshot.get("domains") or {}).items()):
+        lines.append(
+            f"| {domain_id} | {values.get('objectives', 0)} | "
+            f"{values.get('supported', 0)} | {values.get('partial', 0)} | "
+            f"{values.get('unsupported', 0)} | {values.get('planned', 0)} | "
+            f"{values.get('unknown', 0)} |"
+        )
+    lines.extend(
+        [
+            "",
+            "Capability availability is not assessment execution. Run with "
+            "`--engagement` to see what was actually tested.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def render_markdown(summary: CoverageSummary, taxonomy: Taxonomy | None = None) -> str:
     """Render a coverage summary as Markdown."""
     lines: list[str] = [

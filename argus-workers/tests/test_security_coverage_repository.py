@@ -219,3 +219,12 @@ def test_repository_source_has_no_derived_coverage_table() -> None:
 )
 def test_target_kind_inference_is_conservative(target, expected) -> None:
     assert infer_target_kinds(target) == expected
+
+
+def test_target_kind_inference_does_not_depend_on_the_filesystem(
+    tmp_path, monkeypatch
+) -> None:
+    """A matching directory must not turn a hostname into a source target."""
+    (tmp_path / "filesystem-only.test").mkdir()
+    monkeypatch.chdir(tmp_path)
+    assert infer_target_kinds("filesystem-only.test") == ("web", "host", "network")

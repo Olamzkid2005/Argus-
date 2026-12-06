@@ -13,7 +13,6 @@ validation and engagement policy remain the only authorities for that.
 from __future__ import annotations
 
 import ipaddress
-from pathlib import Path
 from urllib.parse import urlparse
 
 WEB = "web"
@@ -51,7 +50,7 @@ def infer_target_kinds(target: str) -> tuple[str, ...]:
     * ``https://example.com``        -> web
     * ``example.com`` / ``10.0.0.5`` -> web, host, network
     * ``10.0.0.0/24``                -> network, host
-    * a git URL or existing path     -> code
+    * a git URL or path-shaped value -> code
 
     Cloud objectives are never inferred: they require an explicit
     ``--target-kind cloud`` because a hostname alone does not establish that a
@@ -87,8 +86,11 @@ def infer_target_kinds(target: str) -> tuple[str, ...]:
             kinds.append(API)
         return tuple(kinds)
 
-    # No scheme: a path on disk is source, anything else is a host shape.
-    if value.startswith((".", "/", "~")) or Path(value).exists():
+    # No scheme: a path-shaped value is source, anything else is a host shape.
+    # This deliberately does not consult the filesystem: coverage applicability
+    # must be the same on every worker, not depend on whether a directory with
+    # the target's name happens to exist next to the process.
+    if value.startswith((".", "/", "~")):
         return (CODE,)
 
     return (WEB, HOST, NETWORK)

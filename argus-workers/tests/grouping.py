@@ -124,6 +124,7 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_security_coverage_aggregation.py": ("reporting",),
     "test_security_coverage_security.py": ("security",),
     "test_security_coverage_repository.py": ("database", "reporting"),
+    "test_coverage_cli.py": ("reporting",),
     "test_commix.py": ("tools", "scanning"),
     "test_dalfox.py": ("tools", "scanning"),
     "test_gau.py": ("tools", "recon"),

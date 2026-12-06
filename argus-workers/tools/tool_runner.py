@@ -254,18 +254,14 @@ class ToolRunner:
         if not engagement_id:
             return None
         try:
-            from runtime.engagement_policy import (
-                load_authentication_state,
-                record_policy_decision,
-                resolve_engagement_policy,
-            )
-            from runtime.rate_limiter import apply_policy_clamp
+            from runtime.engagement_policy import evaluate_execution_gate
 
-            resolved = resolve_engagement_policy(engagement_id)
-            # Clamp the one existing limiter; never introduce a second counter.
-            apply_policy_clamp(resolved)
-            decision = resolved.check_execution(
-                tool=tool, auth_state=load_authentication_state(engagement_id)
+            # The one gate: resolve, clamp the existing limiter, evaluate
+            # expiry/window/authentication/methods, and audit a refusal. Using
+            # the same call as ``MCPServer.call_tool`` is what keeps the direct
+            # MCP route and the ToolRunner route from drifting apart.
+            _, decision = evaluate_execution_gate(
+                engagement_id, tool=tool, scope="tool_runner.dispatch"
             )
         except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
             logger.warning("Engagement policy could not be evaluated for %s: %s", tool, exc)
@@ -275,9 +271,6 @@ class ToolRunner:
             )
         if decision.allowed:
             return None
-        record_policy_decision(
-            engagement_id, decision, scope="tool_runner.dispatch", tool=tool
-        )
         return f"Tool '{tool}' refused by the engagement policy: {decision.reason}."
 
     # File extensions that appear in tool args but are NOT valid TLDs.

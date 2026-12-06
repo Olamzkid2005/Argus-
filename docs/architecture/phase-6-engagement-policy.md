@@ -46,7 +46,7 @@ gain. `schema_version` inside the document is the compatibility contract.
 |---|---|---|
 | `engagement_record` | a valid v1 policy document | yes |
 | `legacy_scope` | no policy recorded; derived from the engagement's own `authorized_scope` (targets only, nothing invented) | yes |
-| `deny_all` | nothing recorded at all | no |
+| `deny_all` | nothing recorded at all — the legacy default | yes, when the engagement's existing scope authority authorizes the target; the policy layer adds no refusal |
 | `invalid` | a policy exists but is malformed or an unsupported version | **no** — never reinterpreted as permissive, never silently replaced by the scope |
 | `unavailable` | the record could not be read | no |
 
@@ -58,18 +58,29 @@ Results are cached in-process for `ARGUS_POLICY_CACHE_SECONDS` (default 30).
 | Seam | What it adds |
 |---|---|
 | `authorize_target` | policy allowlists (`authorized_domains`/`authorized_ip_ranges`) narrow the scope decision; excluded hosts/CIDRs, ports, protocols; `allow_dns_resolution=false` restricts targets to literal IPs; an unreadable/unintelligible policy or a resolver failure denies |
+| `MCPServer.call_tool` | the shared pre-execution gate for every engagement-scoped MCP call, including Blitz (which calls `call_tool` directly) and the verification agent (through `orchestrator.mcp_run` → `MCPToolBridge`): permitted and prohibited methods, expired policy, closed window and authentication state are decided before the claim lookup, scope resolution or any subprocess |
 | `tools/tool_runner` (buffered + streaming) | permitted **and** prohibited testing methods, expired policy, closed window, authentication state, and the rate-limit clamp — checked before egress and before a process exists |
 | `AEEManager._check_scope` (workspace provisioning) | the same decision at the execution boundary, as a `PolicyViolation` |
 | `AEEManager.execute_script` (**every dispatch**) | re-evaluates expiry, testing window, current authentication state and session age, target authorization and exclusions, and the method policy before each script runs; refuses an unparseable target instead of skipping it; refuses a script target the session was not provisioned with, comparing host **and** port **and** scheme; refuses a script whose literal URLs point outside the session's authorization or outside the policy; takes the existing per-host rate slot and then re-checks the time-sensitive decisions immediately before dispatch, so a window or session that expired during the wait still stops the run; nothing is written and no backend starts when it refuses |
 | `runtime/preflight` | `engagement_policy` check: invalid, unreadable or expired is an `ERROR` |
 | `tools/web_scanner._validate_redirect_chain` | `allow_redirects=false` refuses every hop, so the 3xx itself is what the caller keeps |
-| `runtime/rate_limiter.apply_policy_clamp` | lowers the **existing** `PER_HOST_LIMITER`; never raises it and never adds a second counter. ToolRunner and the AEE script recheck both acquire a slot from that one limiter |
+| `runtime/rate_limiter.apply_policy_clamp` | lowers the **existing** `PER_HOST_LIMITER`; never raises it and never adds a second counter. ToolRunner and the AEE script recheck both acquire a slot from that one limiter. This is a process-global safety floor: a stricter engagement can slow other engagements in the same worker process, but no policy can ever raise the rate or restore an earlier, looser one |
 | `runtime/engagement_policy.load_authentication_state` | feeds the safe session snapshot (`context`, timing, `expired`) into the authentication rule — never a cookie, token or header |
 | `detection/cve.enrich_findings` | `data_handling.external_transmission_allowed=false` sends nothing externally |
 | `tasks/maintenance` (`cleanup_old_results`, `cleanup_checkpoints`, `cleanup_failed_engagements`) | retention windows, `cleanup_allowed`, `preserve_until` and `require_audit_record` govern every path that deletes evidence |
 
 Every one of these can only refuse. Nothing in the policy layer can authorize a
 target, enable a tool, raise a rate limit or shorten a retention period.
+
+### `deny_all` is the legacy default, not a refusal
+
+When nothing is recorded the resolver reports `deny_all`, and the policy layer
+adds no decision: the engagement's existing scope authority still decides every
+target, exactly as it did before Phase 6. This is deliberate backward
+compatibility, not an accidental allow. A recorded policy that should refuse
+everything expresses that with `targets: {allowlist_supplied: true}` (an explicit
+empty allowlist) — which the policy layer does refuse — rather than by deleting
+the policy and relying on `deny_all`.
 
 ### Target authorization is narrowing only
 

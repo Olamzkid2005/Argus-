@@ -402,28 +402,18 @@ class AEEManager:
     def _check_engagement_policy(self, request: ExecutionRequest) -> None:
         """Refuse the task when the engagement policy does not permit it."""
         try:
-            from runtime.engagement_policy import (
-                load_authentication_state,
-                record_policy_decision,
-                resolve_engagement_policy,
-            )
+            from runtime.engagement_policy import evaluate_execution_gate
 
-            resolved = resolve_engagement_policy(request.engagement_id)
+            resolved, execution = evaluate_execution_gate(
+                request.engagement_id, scope="aee.manager._check_scope"
+            )
         except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
             raise PolicyViolation(
                 f"engagement policy could not be evaluated for "
                 f"{request.engagement_id}: {exc}"
             ) from exc
 
-        execution = resolved.check_execution(
-            auth_state=load_authentication_state(request.engagement_id)
-        )
         if not execution.allowed:
-            record_policy_decision(
-                request.engagement_id,
-                execution,
-                scope="aee.manager._check_scope",
-            )
             raise PolicyViolation(
                 f"engagement policy refuses this task: {execution.reason}"
             )

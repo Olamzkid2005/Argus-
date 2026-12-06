@@ -612,5 +612,11 @@ class TestTargetProtocolAndAllowlistPresence:
         with pytest.raises(PolicyValidationError, match="whole number"):
             RateLimits.from_dict({"requests_per_second": 0.5})
 
+    def test_fractional_rate_limit_is_refused_not_truncated(self):
+        # The sliding-window limiter compares a count against int(effective_rps),
+        # so 1.5 would silently act as 1 while the document claimed 1.5.
+        with pytest.raises(PolicyValidationError, match="whole number"):
+            RateLimits.from_dict({"requests_per_second": 1.5})
+
     def test_whole_number_rate_limit_is_accepted(self):
         assert RateLimits.from_dict({"requests_per_second": 1}).requests_per_second == 1.0

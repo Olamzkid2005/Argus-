@@ -1441,6 +1441,66 @@ class MCPServer:
                 signal_quality=tool_signal_quality,
             ).to_dict()
 
+        # ── Engagement policy: the one pre-execution gate ──
+        # Every engagement-scoped execution reaches the same evaluator here,
+        # whichever caller arrived: Blitz calls this method directly, the
+        # verification agent arrives through orchestrator.mcp_run, and a resumed
+        # run through the bridge. Checking before the claim lookup, scope
+        # resolution and any subprocess means expiry, a closed window, a missing
+        # authenticated session and a prohibited method all refuse before the
+        # tool handler runs. ``deny_all`` (nothing recorded) adds no refusal, so
+        # legacy engagements keep the scope authority as their only decision.
+        # A caller may supply only a scope validator. That validator already
+        # names its engagement, and using it here closes the "validator but no
+        # engagement_id" route instead of treating it as policy-free.
+        policy_engagement_id = engagement_id or str(
+            getattr(scope_validator, "engagement_id", "") or ""
+        )
+        if policy_engagement_id:
+            try:
+                from runtime.engagement_policy import evaluate_execution_gate
+
+                _, policy_decision = evaluate_execution_gate(
+                    policy_engagement_id, tool=name, scope="mcp_server.call_tool"
+                )
+            except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
+                logger.error(
+                    "Refusing tool '%s': the engagement policy could not be "
+                    "evaluated for %s (%s)",
+                    name,
+                    policy_engagement_id,
+                    exc,
+                )
+                self._execution_stats[name]["calls"] += 1
+                self._execution_stats[name]["failures"] += 1
+                return MCPToolResult(
+                    success=False,
+                    error=(
+                        f"Engagement policy refused tool '{name}': the policy "
+                        f"could not be evaluated ({exc})"
+                    ),
+                    tool=name,
+                    signal_quality=tool_signal_quality,
+                ).to_dict()
+            if not policy_decision.allowed:
+                self._execution_stats[name]["calls"] += 1
+                self._execution_stats[name]["failures"] += 1
+                logger.warning(
+                    "Engagement policy refused tool '%s' on engagement %s: %s",
+                    name,
+                    policy_engagement_id,
+                    policy_decision.reason,
+                )
+                return MCPToolResult(
+                    success=False,
+                    error=(
+                        f"Engagement policy refused tool '{name}': "
+                        f"{policy_decision.reason}"
+                    ),
+                    tool=name,
+                    signal_quality=tool_signal_quality,
+                ).to_dict()
+
         # A worker inside a claimed intent runs tools *for that intent's goal*.
         # Resolving it here means attribution cannot be forgotten by the agent.
         claim = self._claim_for_tool_call(engagement_id, worker_id)

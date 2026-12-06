@@ -356,6 +356,37 @@ class TestRateLimitClamp:
             PER_HOST_LIMITER.set_rate(original)
             PER_HOST_LIMITER._host_timestamps.clear()
 
+    def test_a_stricter_policy_cannot_be_undone_by_a_later_looser_one(self):
+        """The clamp is a process-global floor, not a per-engagement bucket.
+
+        This is intentional and fail-safe: one engagement's stricter policy can
+        slow another engagement in the same process, but no later policy can
+        restore the earlier rate. Documented in ``apply_policy_clamp``.
+        """
+        from runtime.engagement_policy import resolve_engagement_policy
+        from runtime.rate_limiter import PER_HOST_LIMITER, apply_policy_clamp
+
+        original = PER_HOST_LIMITER.rps
+        strict = resolve_engagement_policy(
+            "ENG-STRICT",
+            loader=lambda _: _document(rate_limits={"requests_per_second": 1}),
+            scope_loader=lambda _: None,
+            use_cache=False,
+        )
+        loose = resolve_engagement_policy(
+            "ENG-LOOSE",
+            loader=lambda _: _document(rate_limits={"requests_per_second": 8}),
+            scope_loader=lambda _: None,
+            use_cache=False,
+        )
+        PER_HOST_LIMITER.set_rate(10)
+        try:
+            assert apply_policy_clamp(strict) == 1.0
+            assert apply_policy_clamp(loose) == 1.0
+            assert PER_HOST_LIMITER.rps == 1
+        finally:
+            PER_HOST_LIMITER.set_rate(original)
+
     def test_policy_cannot_raise_the_limiter(self):
         from runtime.engagement_policy import resolve_engagement_policy
         from runtime.rate_limiter import PER_HOST_LIMITER, apply_policy_clamp
@@ -373,6 +404,121 @@ class TestRateLimitClamp:
             assert PER_HOST_LIMITER.rps == 1
         finally:
             PER_HOST_LIMITER.set_rate(original)
+
+
+class TestToolRegistryFailureIsFailClosed:
+    def test_an_unavailable_registry_refuses_a_restricted_policy(self, monkeypatch):
+        import sys
+
+        from runtime.engagement_policy import EngagementPolicy
+
+        # Force the local import in check_tool() to fail. Before this was
+        # fail-closed, an unimportable registry allowed every tool.
+        monkeypatch.setitem(sys.modules, "tool_definitions", None)
+        policy = EngagementPolicy.from_dict(
+            _document(permitted_methods=["reconnaissance"])
+        )
+        decision = policy.check_tool("httpx")
+        assert decision.allowed is False
+        assert decision.rule == "method.registry_unavailable"
+
+
+class TestCVEEnrichmentPolicyInterpretation:
+    """``deny_all`` is absence of a policy, not a refusal of enrichment.
+
+    Enrichment sends only CVE identifiers and vendor/product/version strings;
+    target authorization is still the scope authority's decision. An invalid or
+    unreadable policy, on the other hand, exists and cannot be honoured, so it
+    must refuse the external lookup.
+    """
+
+    @staticmethod
+    def _veto(monkeypatch, *, document, scope=None):
+        from detection import cve
+
+        monkeypatch.setattr(
+            "runtime.engagement_policy._read_policy_document",
+            lambda _engagement_id: document,
+        )
+        monkeypatch.setattr(
+            "runtime.engagement_policy._load_recorded_scope",
+            lambda _engagement_id: scope,
+        )
+        clear_policy_cache()
+        try:
+            return cve._engagement_transmission_veto(
+                [{"engagement_id": ENGAGEMENT}]
+            )
+        finally:
+            clear_policy_cache()
+
+    def test_deny_all_does_not_veto_enrichment(self, monkeypatch):
+        assert self._veto(monkeypatch, document=None, scope=None) is None
+
+    def test_local_mode_deny_all_does_not_veto_enrichment(self, monkeypatch):
+        # Local mode has no PostgreSQL engagement record at all: the resolver
+        # reports deny_all and the scope authority decides target access.
+        monkeypatch.setattr(
+            "runtime.engagement_policy._load_recorded_scope",
+            lambda _engagement_id: None,
+        )
+        assert self._veto(monkeypatch, document=None, scope=None) is None
+
+    def test_an_environment_allowlisted_engagement_is_not_vetoed(self, monkeypatch):
+        # An engagement authorized only through ARGUS_ALLOWED_TARGETS has no
+        # policy document either; its authorization lives in the scope layer.
+        monkeypatch.setenv("ARGUS_SCOPE_MODE", "allowlist")
+        monkeypatch.setenv("ARGUS_ALLOWED_TARGETS", "app.example.com")
+        assert self._veto(monkeypatch, document=None, scope=None) is None
+
+    def test_a_legacy_recorded_scope_does_not_veto_enrichment(self, monkeypatch):
+        assert (
+            self._veto(
+                monkeypatch,
+                document=None,
+                scope={"domains": ["app.example.com"], "ipRanges": []},
+            )
+            is None
+        )
+
+    def test_a_valid_policy_with_external_transmission_allowed_permits(self, monkeypatch):
+        assert self._veto(monkeypatch, document=_document()) is None
+
+    def test_a_valid_policy_that_forbids_transmission_vetoes(self, monkeypatch):
+        veto = self._veto(
+            monkeypatch,
+            document=_document(
+                data_handling={"external_transmission_allowed": False}
+            ),
+        )
+        assert veto is not None
+        assert "forbids" in veto
+
+    def test_an_invalid_policy_vetoes(self, monkeypatch):
+        veto = self._veto(
+            monkeypatch, document=_document(schema_version=99)
+        )
+        assert veto is not None
+        assert "invalid" in veto
+
+    def test_an_unavailable_policy_vetoes(self, monkeypatch):
+        from detection import cve
+
+        def unavailable(_engagement_id):
+            raise RuntimeError("database is down")
+
+        monkeypatch.setattr(
+            "runtime.engagement_policy._read_policy_document", unavailable
+        )
+        clear_policy_cache()
+        try:
+            veto = cve._engagement_transmission_veto(
+                [{"engagement_id": ENGAGEMENT}]
+            )
+        finally:
+            clear_policy_cache()
+        assert veto is not None
+        assert "unavailable" in veto
 
 
 class TestRedirects:
