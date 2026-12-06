@@ -283,6 +283,13 @@ export interface WorkflowRunOptions {
   workersPath?: string
   workflowsDir?: string
   /**
+   * Adaptive Blitz execution. Each phase is offered to the LLM-directed phase
+   * supervisor, which decides how many subagents it needs and what they
+   * investigate. A phase where adaptive orchestration is unavailable runs
+   * normally and is reported as degraded — never as a successful Blitz phase.
+   */
+  blitz?: boolean
+  /**
    * Cache execution mode.
    * - "normal": read cache, write cache (default)
    * - "no_cache": skip cache reads AND writes
@@ -379,6 +386,18 @@ export interface WorkflowRunResult {
    */
   degradations?: string[]
   error?: string
+  /**
+   * Shared Blitz token allowance at the end of the run, and any early stop it
+   * caused. Absent when the run did not use Blitz.
+   */
+  blitzUsage?: {
+    max_total_tokens?: number
+    tokens_used?: number
+    remaining?: number
+    uncapped?: boolean
+    exhausted?: boolean
+    earlyStop?: string
+  }
   /** All findings with promoted confidence, for rendering summaries */
   allFindings: NormalizedFinding[]
   /**
@@ -1411,8 +1430,14 @@ export class WorkflowRunner {
     const autonomousRun =
       process.env.ARGUS_AUTONOMOUS === "1" || process.env.ARGUS_AUTONOMOUS === "true"
     const degradations: string[] = []
+    const recordedDegradations = new Set<string>()
+    let blitzUsage: WorkflowRunResult["blitzUsage"]
     const recordDegradation = (kind: string, detail: string) => {
       const entry = `${kind}: ${detail}`
+      // A phase retry or a per-agent repeat can surface the same fallback more
+      // than once; the run result should list it once.
+      if (recordedDegradations.has(entry)) return
+      recordedDegradations.add(entry)
       degradations.push(entry)
       emit(`⚠ Degraded (${kind}) — ${detail}`)
       try {
@@ -1585,6 +1610,47 @@ export class WorkflowRunner {
       executor.setFeatureFlags(featureFlags)
       executor.loadGates(plan.workflow)
       executor.setOnProgress((event) => { if (typeof event !== "string") emit(event) })
+      if (options.blitz) {
+        // One visible channel for every Blitz decision: the scan log, the
+        // structured progress stream and the engagement audit log.
+        executor.setBlitzMode(
+          true,
+          (activity) => {
+            // A Blitz fallback is a real degradation of the run, not just a
+            // TUI line: it must reach WorkflowRunResult.degradations. A
+            // deliberate "no delegation" decision is not a degradation and is
+            // emitted under a different kind.
+            if (activity.kind === "degraded") {
+              recordDegradation("blitz", `${activity.phase}: ${activity.message}`)
+            }
+            emit(activity.message)
+            emit({
+              type: "blitz_activity",
+              phaseId: "",
+              kind: activity.kind,
+              message: activity.message,
+              ...(activity.agentId ? { agentId: activity.agentId } : {}),
+              ...(activity.role ? { role: activity.role } : {}),
+            })
+            try {
+              store.appendAuditLog(engagementId, `BLITZ_${activity.kind.toUpperCase()}`, activity.message)
+            } catch {
+              // Audit logging is best-effort; the visible progress line stands.
+            }
+          },
+          options.shouldStop,
+        )
+        emit("⚡ Blitz mode active — the phase supervisor decides delegation per phase")
+        try {
+          store.appendAuditLog(
+            engagementId,
+            "BLITZ_START",
+            "Adaptive multi-agent execution requested; the LLM decides per-phase fan-out",
+          )
+        } catch {
+          // Audit logging is best-effort.
+        }
+      }
       executor.setExecutionOptions({
         ...(options.cacheMode ? { cacheMode: options.cacheMode } : {}),
         ...(options.verbose ? { verbose: options.verbose } : {}),
@@ -1775,6 +1841,23 @@ export class WorkflowRunner {
         if (!result) {
           i++
           continue
+        }
+
+        // The executor records Blitz fallbacks on the phase result. Surface them
+        // at run level even when the observer channel was unavailable.
+        for (const degradation of result.degradations ?? []) {
+          recordDegradation("blitz", `${phaseName}: ${degradation}`)
+        }
+        if (result.usage) {
+          // The token meter is shared by all phases, so the latest report is the
+          // run-wide total. Keep any phase's early-stop reason.
+          const earlyStop =
+            result.errors.find((e) => e.startsWith("Blitz stopped early")) ??
+            blitzUsage?.earlyStop
+          blitzUsage = {
+            ...result.usage,
+            ...(earlyStop ? { earlyStop } : {}),
+          }
         }
 
         let phaseFindings = result.findings
@@ -2332,6 +2415,7 @@ export class WorkflowRunner {
       success: !executionError && !stopped,
       stopped: stopped || undefined,
       ...(degradations.length > 0 ? { degradations } : {}),
+      ...(blitzUsage ? { blitzUsage } : {}),
       error: executionError?.message,
       allFindings,
       intel: { ...intel },

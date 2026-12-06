@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import time as _time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from config.constants import (
@@ -137,6 +138,7 @@ class LLMService:
         max_tokens: int = 500,
         temperature: float | None = None,
         timeout: float | None = None,
+        on_usage: "Callable[[int, int], None] | None" = None,
     ) -> dict | list:
         """
         Call LLM and return parsed JSON dict.
@@ -178,6 +180,20 @@ class LLMService:
 
             response_text = raw.text if isinstance(raw, LLMResponse) else str(raw)
             cost = raw.cost_usd if isinstance(raw, LLMResponse) else 0.0
+
+            # Report actual provider-reported token usage to the caller as soon
+            # as it is known, before any fallback path can discard the call.
+            # The invocation is synchronous, so a shared meter records the
+            # right counts for this call rather than reading racy instance
+            # attributes from another thread later.
+            if isinstance(raw, LLMResponse):
+                self._last_input_tokens = raw.input_tokens
+                self._last_output_tokens = raw.output_tokens
+                if on_usage is not None:
+                    try:
+                        on_usage(raw.input_tokens, raw.output_tokens)
+                    except Exception:  # noqa: BLE001 — accounting must not fail a call
+                        logger.debug("on_usage callback failed", exc_info=True)
 
             if self._cost_tracker.exceeded(cost):
                 logger.warning(

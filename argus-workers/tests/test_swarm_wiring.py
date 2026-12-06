@@ -309,3 +309,100 @@ class TestSwarmGating:
             side_effect=RuntimeError("swarm exploded"),
         ):
             assert orch._run_swarm_specialists(MagicMock(), "extreme") == []
+
+
+class TestBlitzWiring:
+    """Blitz is its own explicit execution mode, never inferred from aggressiveness."""
+
+    def test_inactive_by_default(self):
+        orch = _orch(blitz_mode=False)
+        assert orch._run_blitz_specialists(MagicMock()) == []
+        orch.llm_client.is_available.assert_not_called()
+
+    def test_activation_requires_an_llm(self):
+        orch = _orch(blitz_mode=True)
+        orch.llm_client.is_available.return_value = False
+        assert orch._run_blitz_specialists(MagicMock()) == []
+
+    def test_scope_resolution_failure_never_dispatches(self, monkeypatch):
+        orch = _orch(blitz_mode=True)
+
+        def boom(engagement_id):
+            raise RuntimeError("no scope record")
+
+        monkeypatch.setattr("tools.effective_scope.resolve_effective_scope", boom)
+        assert orch._run_blitz_specialists(MagicMock()) == []
+
+    def test_supervisor_findings_are_normalised_with_provenance(self, monkeypatch):
+        from types import SimpleNamespace
+
+        orch = _orch(blitz_mode=True)
+        captured = {}
+
+        class FakeSupervisor:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def run(self):
+                return SimpleNamespace(
+                    degraded=False,
+                    degraded_reason="",
+                    reports=[SimpleNamespace(agent_id="a1"), SimpleNamespace(agent_id="a2")],
+                    findings=[
+                        {
+                            "title": "Reflected XSS",
+                            "type": "XSS",
+                            "endpoint": "https://example.com/search",
+                            "severity": "medium",
+                            "confidence": 0.6,
+                            "source_tool": "httpx",
+                            "source_agent": "a1",
+                        }
+                    ],
+                )
+
+        # Patch the module object, not a dotted import path: another test can
+        # leave `agent.blitz.supervisor` re-imported, so a string target would
+        # patch a stale module the orchestrator no longer imports from.
+        import agent.blitz.supervisor as blitz_supervisor
+
+        monkeypatch.setattr(blitz_supervisor, "PhaseSupervisor", FakeSupervisor)
+        monkeypatch.setattr(
+            "tools.effective_scope.resolve_effective_scope",
+            lambda engagement_id: SimpleNamespace(scope={"mode": "allowlist", "allowed_targets": ["example.com"]}, policy=None),
+        )
+
+        rc = ReconContext(target_url="https://example.com", tech_stack=["nginx"])
+        findings = orch._run_blitz_specialists(rc, auth_config={}, targets=["https://example.com"])
+
+        assert len(findings) == 1
+        assert captured["phase"] == "scanning"
+        assert captured["target"] == "https://example.com"
+        assert captured["recon"]["target_url"] == "https://example.com"
+        assert findings[0]["source_agent"] == "a1"
+
+    def test_degraded_supervisor_contributes_nothing(self, monkeypatch):
+        from types import SimpleNamespace
+
+        orch = _orch(blitz_mode=True)
+
+        class DegradedSupervisor:
+            def __init__(self, **kwargs):
+                pass
+
+            def run(self):
+                return SimpleNamespace(
+                    degraded=True,
+                    degraded_reason="LLM planning failed",
+                    findings=[],
+                    reports=[],
+                )
+
+        import agent.blitz.supervisor as blitz_supervisor
+
+        monkeypatch.setattr(blitz_supervisor, "PhaseSupervisor", DegradedSupervisor)
+        monkeypatch.setattr(
+            "tools.effective_scope.resolve_effective_scope",
+            lambda engagement_id: SimpleNamespace(scope={"mode": "allowlist", "allowed_targets": ["example.com"]}, policy=None),
+        )
+        assert orch._run_blitz_specialists(MagicMock(target_url="https://example.com")) == []

@@ -3466,6 +3466,23 @@ class MCPServer:
             )
             return self._fallback_phase_complete(phase, findings)
 
+    def handle_blitz_phase(self, params: dict) -> dict:
+        """Run one assessment phase through the adaptive Blitz supervisor.
+
+        The supervisor asks the LLM how the phase should be delegated, validates
+        the plan, runs the requested subagents independently (possibly across
+        several waves), validates their evidence, and returns a synthesis for the
+        main orchestrator. Authorization, scope and the AEE execution boundary are
+        the same ones every other tool path uses.
+
+        A degraded result (``degraded: true``) means adaptive orchestration could
+        not run; the caller must fall back to the ordinary phase and say so rather
+        than reporting a Blitz phase that never happened.
+        """
+        from agent.blitz.service import run_blitz_phase
+
+        return run_blitz_phase(self, params or {})
+
     @staticmethod
     def _fallback_phase_complete(phase: str, findings: list | None = None) -> dict:
         """Fallback phase progression when LLM is unavailable.
@@ -4374,6 +4391,11 @@ def main():
 
     transport.register("phase_complete", handle_phase_complete)
 
+    def handle_blitz_phase(params):
+        return server.handle_blitz_phase(params)
+
+    transport.register("blitz_phase", handle_blitz_phase)
+
     # ── Phase 4.1.4: Checkpoint MCP handler ──
     def handle_agent_budget(params):
         return server.handle_agent_budget(params)
@@ -4454,6 +4476,14 @@ def main():
             return {"cancelled": False, "error": "engagement_id is required"}
         try:
             cancelled = False
+            # Blitz subagents are not ReAct sessions, so the engagement-level
+            # cancel signal reaches them through their own cooperative flag.
+            try:
+                from agent.blitz.service import request_blitz_cancel
+
+                request_blitz_cancel(engagement_id)
+            except Exception as exc:  # noqa: BLE001 — cancellation is best effort
+                logger.debug("Blitz cancel signal failed: %s", exc)
             if session_id:
                 cancelled = server.session_store.cancel(session_id)
             elif engagement_id:

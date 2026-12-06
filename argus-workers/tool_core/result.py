@@ -90,6 +90,9 @@ class UnifiedToolResult:
     tool_name: str
     command: list[str] = field(default_factory=list)
     target: str = ""
+    #: Execution id assigned by the runtime execution boundary (AEE). Evidence
+    #: references this id so a finding resolves to the persisted execution.
+    execution_id: str = ""
 
     # ── Outcome ───────────────────────────────────────────────────────────────
     status: ToolStatus = ToolStatus.EXCEPTION

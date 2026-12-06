@@ -276,6 +276,9 @@ function processEventInner(event: ProgressEvent, engagementId?: string) {
       setScanState("analysisCurrent", event.current)
       setScanState("analysisTotal", event.total)
       break
+    case "blitz_activity":
+      appendLog(`[blitz] ${event.message}`)
+      break
     case "finding":
       appendLog(`[${event.severity}] ${event.title}`)
       break

@@ -135,6 +135,77 @@ export const ArgusAssessCommand = {
   },
 }
 
+export const ArgusBlitzCommand = {
+  command: "blitz <target>",
+  describe:
+    "Run a full assessment with adaptive, LLM-directed multi-agent execution (the LLM decides per-phase fan-out)",
+  builder: (yargs: Argv) =>
+    yargs
+      .positional("target", { describe: "Target URL to assess", type: "string", demandOption: true })
+      .option("workers-path", { describe: "Path to the MCP worker script" })
+      .option("creds", { describe: "Path to credentials JSON file", type: "string" })
+      .option("no-cache", { describe: "Skip cache reads and writes (fresh scan)", type: "boolean", default: false })
+      .option("refresh-cache", { describe: "Skip cache reads but still write results", type: "boolean", default: false })
+      .option("verbose", { describe: "Enable verbose executor logging", type: "boolean", default: false })
+      .option("autonomous", {
+        describe:
+          "Enable full autonomous mode: fires destructive phases headless (implies ARGUS_AUTO_APPROVE=1). Requires scope.mode allowlist + scope.allowed_targets in argus.config.yaml",
+        type: "boolean",
+        default: undefined,
+      }),
+  handler: async (argv: Record<string, unknown>) => {
+    const target = argv.target as string
+    process.stderr.write(`[Argus] Starting Blitz assessment against: ${target}\n`)
+    if (argv.autonomous === true) {
+      process.env["ARGUS_AUTONOMOUS"] = "1"
+      process.env["ARGUS_AUTO_APPROVE"] = "1"
+      process.stderr.write(`[Argus] Blitz autonomous mode enabled (ARGUS_AUTONOMOUS=1, ARGUS_AUTO_APPROVE=1)\n`)
+    }
+
+    // Ctrl-C stops at the next phase boundary; the run is resumable.
+    const stop = { requested: false }
+    const requestStop = () => {
+      if (stop.requested) return
+      stop.requested = true
+      process.stderr.write("\n[Argus] Cancellation requested — stopping Blitz after the current phase\n")
+    }
+    process.once("SIGINT", requestStop)
+    process.once("SIGTERM", requestStop)
+
+    // Same lifecycle, authorization and reporting as /assess; only the
+    // execution mode inside each phase differs.
+    const { blitzCommand } = await import("./commands/blitz")
+    await blitzCommand(target, {
+      cacheMode:
+        argv.noCache ? ("no_cache" as const) : argv.refreshCache ? ("refresh" as const) : undefined,
+      verbose: argv.verbose as boolean,
+      credsPath: argv.creds as string | undefined,
+      workersPath: argv["workers-path"] as string | undefined,
+      shouldStop: () => stop.requested,
+    })
+      .then((result) => {
+        if (!result) return
+        if (result.stopped) {
+          process.stderr.write("[Argus] Blitz stopped at a phase boundary; findings so far are saved\n")
+          process.exitCode = 130
+          return
+        }
+        const degradations = result.degradations ?? []
+        if (degradations.length > 0) {
+          process.stderr.write(
+            `[Argus] Blitz completed with ${degradations.length} degraded step(s) — adaptive orchestration did not cover every phase\n`,
+          )
+          for (const degradation of degradations) process.stderr.write(`  • ${degradation}\n`)
+        }
+        if (!result.success) process.exitCode = 1
+      })
+      .catch((e: Error) => {
+        process.stderr.write(`[Argus] blitz error: ${e.message}\n`)
+        process.exitCode = 1
+      })
+  },
+}
+
 export const ArgusDoctorCommand = {
   command: "doctor",
   describe: "Run comprehensive health checks on the Argus runtime",

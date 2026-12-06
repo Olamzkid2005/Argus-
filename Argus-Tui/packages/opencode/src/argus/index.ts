@@ -20,6 +20,7 @@ import { EOL } from "os"
 import { launchTui } from "./launcher"
 import {
   ArgusAssessCommand,
+  ArgusBlitzCommand,
   ArgusDoctorCommand,
   ArgusReportCommand,
   ArgusResumeCommand,
@@ -87,6 +88,7 @@ async function main(): Promise<boolean> {
       .alias("version", "v")
       .usage("")
       .command(ArgusAssessCommand)
+  .command(ArgusBlitzCommand)
       .command(ArgusDoctorCommand)
       .command(ArgusReportCommand)
       .command(ArgusResumeCommand)
