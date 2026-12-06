@@ -5,6 +5,23 @@ import { launchTui, spawnForeground } from "../../../src/argus/launcher"
 import { MCP_WORKER_PATH } from "../../../src/argus/shared/path"
 import { WorkflowRegistry } from "../../../src/argus/workflows/registry"
 
+const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const
+
+// The launcher registers its forwarders synchronously before returning. Record
+// which listeners appeared after this snapshot so the leak check follows the
+// launcher's own handlers instead of the process-global count. The count is
+// shared state: another test's trailing async work can add a listener while a
+// child is running, which made the count assertion order-dependent.
+function trackSignalListeners() {
+  const before = new Map(FORWARDED_SIGNALS.map((signal) => [signal, new Set(process.listeners(signal))] as const))
+  return () =>
+    FORWARDED_SIGNALS.flatMap((signal) =>
+      process.listeners(signal)
+        .filter((listener) => !before.get(signal)!.has(listener))
+        .map((listener) => ({ signal, listener })),
+    )
+}
+
 // Only the process boundary is substituted: no worker, model, or assessment
 // runs while checking which UI the real launcher selects.
 describe("Argus launcher", () => {
@@ -45,18 +62,16 @@ describe("Argus launcher", () => {
   })
 
   test("a failed spawn reports failure and removes signal listeners", async () => {
-    const before = ["SIGINT", "SIGTERM", "SIGHUP"].map((signal) => process.listenerCount(signal))
+    const newListeners = trackSignalListeners()
     const code = process.exitCode
     try {
       const child = spawnForeground("/nonexistent/argus-test-binary", [], { stdio: "ignore" })
+      const installed = newListeners()
       await new Promise<void>((resolve) => child.once("close", () => resolve()))
       expect(process.exitCode).toBe(1)
-      // Listener counts are process-global, so an exact match is order
-      // dependent. What the wrapper owes is no *leak*: it may not leave more
-      // listeners behind than it found.
-      const after = ["SIGINT", "SIGTERM", "SIGHUP"].map((signal) => process.listenerCount(signal))
-      for (const [index, count] of after.entries()) {
-        expect(count).toBeLessThanOrEqual(before[index]!)
+      expect(installed.map(({ signal }) => signal).sort()).toEqual([...FORWARDED_SIGNALS].sort())
+      for (const { signal, listener } of installed) {
+        expect(process.listeners(signal)).not.toContain(listener)
       }
     } finally {
       process.exitCode = code ?? 0
@@ -64,16 +79,16 @@ describe("Argus launcher", () => {
   })
 
   test("foreground completion preserves nonzero status and cleans up signal listeners", async () => {
-    const before = ["SIGINT", "SIGTERM", "SIGHUP"].map((signal) => process.listenerCount(signal))
+    const newListeners = trackSignalListeners()
     const code = process.exitCode
     try {
       const child = spawnForeground(process.execPath, ["-e", "process.exit(7)"], { stdio: "ignore" })
+      const installed = newListeners()
       await new Promise<void>((resolve) => child.once("close", () => resolve()))
       expect(process.exitCode).toBe(7)
-      // No leaked listeners; exact equality is not stable across test order.
-      const after = ["SIGINT", "SIGTERM", "SIGHUP"].map((signal) => process.listenerCount(signal))
-      for (const [index, count] of after.entries()) {
-        expect(count).toBeLessThanOrEqual(before[index]!)
+      expect(installed.map(({ signal }) => signal).sort()).toEqual([...FORWARDED_SIGNALS].sort())
+      for (const { signal, listener } of installed) {
+        expect(process.listeners(signal)).not.toContain(listener)
       }
     } finally {
       process.exitCode = code ?? 0
