@@ -1,8 +1,15 @@
 # Source integration roadmap — Phase 0 audit and implementation matrix
 
-> **Current-status notice (verified 2026-12-04):** This is a dated audit of the repository at
-> `master` (`5c9e96bb`). Its statuses are observations, not guarantees; current source,
-> configuration and tests are authoritative. Re-verify a row before acting on it.
+> **Current-status notice (verified 2026-12-06):** This is a dated audit of the repository at
+> `master` (`5c9e96bb`), partly re-checked on `master` (`dc8895c7`). Its statuses are observations,
+> not guarantees; current source, configuration and tests are authoritative. Re-verify a row before
+> acting on it.
+>
+> **Re-check 2026-12-06:** the Phase 1 rows that still said "Missing"/"Partial" for the
+> model-independence guard and the mock-boundary invariant were stale and now read Implemented; the
+> Phase 2 tracker row said "Not started" while the Phase 2 section said implemented and is now
+> Merged; a Skill Intelligence row (#53/#54) and a Phase 6 row were added; the TS CLI is 13
+> commands, the Python CLI 10, and the test tree is 513 modules.
 
 Audit date: 2026-12-04 · Branch: `master` (`5c9e96bb`) · Source plan: [`docs/Argus_Architecture_Implementation_Plan.md`](../Argus_Architecture_Implementation_Plan.md)
 
@@ -48,7 +55,7 @@ not confirm a behaviour, the row says so instead of guessing. Searches excluded 
 | Reporting | `reporting/{exporter,html_report,pdf_report,llm_refiner}.py`, `orchestrator_pkg/reporting/`, `compliance_reporting.py`, `compliance_posture_scorer.py`, `Argus-Tui/.../argus/reporting/generator.ts` | HTML/PDF/JSON export, compliance variants, TS generator |
 | Safety and governance | `runtime/preflight.py`, `runtime/governance.py`, `runtime/decision_checkpoint.py`, `agent/action_policy.py`, `feature_flags.py`, `loop_budget_manager.py`, `runtime/engagement_budget.py` | Preflight already includes `_check_scope_config` |
 | Model abstraction | `llm_client.py`, `llm_service.py`, `llm_parser_fallback.py`, `llm_synthesizer.py`, `llm_report_generator.py`, `ai_explainer.py`, `config/constants.py` | `LLMCostConfig.max_cost_usd` currently `5.00`, raised from `0.25` |
-| Testing | `argus-workers/tests/` (~491 entries), `argus-platform/tests/` | Pytest markers include `unit`, `integration`, `e2e`, `smoke`, `full`, `docker`, `requires_db`, `requires_redis`, plus `group_*` subsystem groups |
+| Testing | `argus-workers/tests/` (**513** modules, `docs/testing/test-inventory.md`), `argus-platform/tests/` | Pytest markers include `unit`, `integration`, `e2e`, `smoke`, `full`, `docker`, `requires_db`, `requires_redis`, plus `group_*` subsystem groups |
 | CI | `.github/workflows/{python-full-suite,lint,encryption-linux,encryption-macos}.yml` | Full suite runs on push/PR to `master` and `Argus-Tui`, plus a weekly schedule |
 
 ---
@@ -64,8 +71,8 @@ not confirm a behaviour, the row says so instead of guessing. Searches excluded 
 | Unit / integration / subsystem / e2e separation | Enforced by `pytest` markers and `tests/grouping.py`, which assigns `group_*` markers at collection time | **Implemented** |
 | Critical security controls have regression tests | `test_scope_validator.py`, `test_execution_scope_authority.py`, `test_orchestrator_deterministic_boundary.py`, `test_feature_flags.py::TestAutonomousModeDoesNotRelaxScope` | **Implemented** |
 | Deterministic failure and recovery tests | `test_agent_continuity_memory.py`, `test_agent_continuity_compaction.py` (interrupted reconstruction, high-water mark) | **Implemented** |
-| Model-independent behaviour tests | `llm_parser_fallback.py` and parser tests run without live LLM calls | **Partial** — the fallback path is testable, but there is no guard that a test cannot reach a live model: `tests/conftest.py` blocks no sockets and `pytest-socket` is not a dependency |
-| Mocks cannot bypass security boundaries | No enforcement found | **Missing** |
+| Model-independent behaviour tests | `llm_parser_fallback.py` and parser tests run without live LLM calls | **Implemented** (re-checked 2026-12-06) — `tests/conftest.py::_refuse_live_model_calls` is autouse and blocks provider hostnames unless a test opts in with `@pytest.mark.live_llm`; the Bun preload does the same for the TUI |
+| Mocks cannot bypass security boundaries | `tests/test_mock_boundary_invariants.py` (14 tests): a mocked success cannot turn an unauthorized request into a dispatch | **Implemented** — corrected 2026-12-06; the earlier "No enforcement found" row was stale |
 | Test speed without coverage loss | `tests/grouping.py` + `make test-<group>` allow focused runs | **Partial** — measured 2026-12-04: `-m group_tools` takes ~197–207s for 1,683–1,695 tests, so the subsystem groups are a working lever, but one run exceeded 600s (see the investigation below) |
 | Concurrency / persistence / recovery tests | `runtime/concurrency.py` tests, `test_continuity_lifecycle.py`, `test_graph_repository.py` | **Implemented** |
 | Unclassified tests cannot silently vanish from CI | `tests/grouping.py` classifies every module by explicit entry, path rule or import; `tests/test_test_grouping.py` fails on an unassigned module, and `--strict-markers` fails an unregistered marker | **Implemented** — corrected 2026-12-04: adding a test module failed collection with `test module is not assigned to any group`, which is exactly the enforcement this row had doubted |
@@ -208,10 +215,10 @@ Commands that exist in `argus-workers/cli/main.py` but are not in the table abov
 scope). That is **10 Python CLI commands** total.
 
 The **TypeScript CLI is a second, independent surface** and is not a wrapper over these:
-`argus/main.ts` registers `assess`, `doctor`, `report`, `resume`, `verify`, `evidence`,
-`config`, `encryption`, `engagements`, `findings`, `workflows`, `tools`, and the TUI adds 17
-slash commands over the same services. `recon` and `scan` exist there as `/recon` and
-`/assess --scan`, not as Python subcommands.
+`argus/main.ts` registers **13** commands — `assess`, `doctor`, `report`, `resume`, `verify`,
+`evidence`, `config`, `encryption`, `engagements`, `findings`, `workflows`, `tools`, `skill` — and
+the TUI adds 17 slash commands over the same services. `recon` and `scan` exist there as `/recon`
+and `/assess --scan`, not as Python subcommands.
 
 **Gap to close:** thin command wrappers over services that already exist (`scope`, `chain`, `diff`,
 `triage`, `remember`, `memory-gc`), rather than new services. This phase is deliberately
@@ -492,19 +499,35 @@ than a performance problem.
 |---|---|---|---|---|---|
 | 0 — Audit | **Complete** (2026-12-04) | — | — | — | This document |
 | 8 — Tool discovery | **Complete** | `feat/phase-8-agent-tool-discovery` | #46 | | `heads_up` on `ToolDefinition` + `heads_up_notes()`; authored YAML entries in 15 definitions; MCP listing publishes the same notes; generated `docs/llms.txt`; CI drift check; 3 test modules. Stacked on #45 |
-| 4 — Command surface | Not started — primitives only | | | | Python CLI has 10 commands (`assess`, `scan`, `report`, `list`, `init`, `health`, `resume`, `verify`, `trends`, `graph-coverage`); `scope`, `surface`, `recon`, `chain`, `diff`, `triage`, `remember`, `memory-gc` are still missing. TS CLI (`argus/main.ts`) exposes 12 separate commands. See the Phase 4 matrix |
+| 4 — Command surface | Not started — primitives only | | | | Python CLI has 10 commands (`assess`, `scan`, `report`, `list`, `init`, `health`, `resume`, `verify`, `trends`, `graph-coverage`); `scope`, `surface`, `recon`, `chain`, `diff`, `triage`, `remember`, `memory-gc` are still missing. TS CLI (`argus/main.ts`) exposes **13** separate commands. See the Phase 4 matrix |
+| Skills — Native Skill Intelligence | **Merged and verified** (PRs #53 and #54) | `feat/native-skill-intelligence`, `feat/skill-intelligence-reach` | #53, #54 (merged) | green on `dc8895c7` | Pinned RedCat import (618 of 1,687 skills, licence-audited; the other 1,069 are recorded in `EXCLUSIONS.tsv`), deterministic discovery/ranking, hash-verified bounded loading, planner + worker delivery, eligible-tool selection, mid-phase rediscovery. Skills cannot add or authorize tools, change scope, or write evidence |
 | 5 — Metrics | **Merged and verified** (2026-12-05) | `feat/phase-5-assessment-metrics` | #50 (merged) | Master `4b8ed29b`: every job green, 2 opt-in jobs skipped | `metrics/assessment_metrics.py`: read-only, engagement-scoped SQL over `verification_results`/`findings`/`tool_metrics`/`engagement_budget_usage`; verified labelled agent-path; blocked/unsupported/inconclusive never rejected; malformed reproductions refused; missing data unavailable with a reason. 44 tests (31 PostgreSQL fixtures + 13 database-free contract); 94% database-free line coverage, 96% overall; per-pass, duplicate rate, provider/model and per-finding tokens deferred |
-| 6 — Engagement policy | Not started — primitives only | | | | Foundational security gap. Primitives that exist today: `agent/action_policy.py`, `tools/effective_scope.py` (fail-closed), `tools/scope_validator.py`, `tools/egress_policy.py`, `aee/manager.py::_check_scope` |
+| 6 — Engagement policy | **In progress** — `feat/phase-6-engagement-policy-envelope` | `feat/phase-6-engagement-policy-envelope` | — | — | Structured, versioned policy resolved from `engagements.metadata.engagement_policy` (`runtime/engagement_policy.py`) and enforced at `authorize_target`, tool dispatch, the AEE boundary, preflight, external transmission and evidence retention. Primitives it builds on: `agent/action_policy.py`, `tools/effective_scope.py` (fail-closed), `tools/scope_validator.py`, `tools/egress_policy.py`, `aee/manager.py::_check_scope` |
 | 7 — Lifecycle | Not started — primitives only | | | | Engagement state and checkpoints exist (`028_create_engagement_states.sql`, `043_engagement_execution_clock.sql`, `044_checkpoints.sql`, `runtime/engagement_state.py`, `checkpoint_manager.py`); the closeout step and read-only pre-gate do not |
 | 9 — Coverage taxonomy | Not started — primitives only | | | | `graph-coverage` command exists for graph asset coverage; there is no security-coverage taxonomy or coverage matrix. Requires source inspection |
 | 10 — Verification orchestration | Partially implemented | `feat/p6-evidence-verification-contracts` (merged) | — | — | Evidence-driven verification contracts landed: `contracts/verification_contracts.json` (13 contracts), migration `048_verification_contracts.sql`, `database/verification_provenance.py`, `tools/verification_agent.py`, `docs/conformance/evidence-verification-contracts-conformance.md`. Still open per the Phase 10 matrix: the failure-to-pass gate and the Python-side 25% context reserve |
 | 3 — Memory | Not started — primitives only | | | | Journal, checkpointed continuity and compaction exist (`042`–`046` migrations, `agent/continuity_{memory,repository,compactor,context,session}.py`); the invalidation model and cold reader do not |
-| 2 — Threat intelligence | Not started — primitives only | | | | `intelligence_engine.py`, `cve_finder.py`, `cve_cache.py`, `threat_intelligence_aggregator.py` and migration `047_shared_intelligence.sql` exist; the shared detection vocabulary this phase asks for does not |
+| 2 — Threat intelligence | **Merged and verified** (PR #51; on `master` since `eee9a112`) | `feat/phase-2-threat-intelligence` | #51 (merged) | green on `dc8895c7` | `contracts/threat_vocabulary.json` (ATT&CK Enterprise v20.1, 45 techniques, 12 rules), `detection/{vocabulary,mapping,products,cve,footprint}.py`, per-finding CVE applicability (`474154ae`), PostgreSQL first-insert protection. No CVE-specific verification contract exists, so CVE findings correctly stop at `PENDING` |
 | 1 — Testing | **Complete** | `test/phase-1-testing-and-reliability` | #47 (merged) | Merged to `master` at `65c4636c`; PR-head CI green at `8c1494e3` | Eight failures root-caused and fixed; timing baseline recorded; mock-boundary invariants added; isolation reviewed; live model calls blocked in both suites. Phase 0 (#45) and Phase 8 (#46) landed as its ancestors |
 | 11 — Hardening | Blocked | | | | Requires 3, 6, 10 — all three are primitives-only or partial as of the rows above |
 
 Update this table at the end of every phase with: implemented capabilities, files and services
 changed, tests executed and their results, commit SHA, pull request, CI status and remaining issues.
+
+### CI baseline — current `master` is green (`dc8895c7`, 2026-12-05)
+
+| Check | Result |
+|---|---|
+| `Python Workers (tests)` | pass — 7,653 passed, 350 skipped, 142 deselected, 14 xfailed, 0 failed |
+| `Python Workers (full suite)` (own workflow, PostgreSQL + Redis) | pass — 7,691 passed, 346 skipped, 14 xfailed, 0 failed |
+| `Python Workers (graph repository, PostgreSQL)` | pass — 267 run, 0 skipped |
+| collection-order randomized 101 / 202 / 303 | pass |
+| `unit (linux)`, `typecheck`, `lint (javascript)`, `smoke`, ruff, tool-definitions, YAML, lockfile, fixture smoke | pass |
+| DB/Redis/E2E full suite, fixture full matrix | **skipped by design** (`if: schedule \|\| workflow_dispatch`) — not passing evidence |
+
+The ruff `I001` failure in `tests/test_skill_guidance.py` was fixed by `84fa925d`; the
+`fatal: No url found for submodule path 'argus-workers/tool_assets/nuclei-templates'` warning that
+followed every job was a stray gitlink with no `.gitmodules` and was removed in Phase 6.
 
 ### CI baseline — `master` was red, and what was inherited
 
