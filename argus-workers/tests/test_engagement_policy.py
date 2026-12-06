@@ -448,12 +448,19 @@ class TestPermittedMethodAllowlist:
         policy = EngagementPolicy.from_dict(_document(permitted_methods=["vulnerability_scanning"]))
         assert policy.check_tool("nuclei").allowed is True
 
-    def test_tool_with_no_authored_category_is_not_treated_as_permitted(self):
+    def test_unknown_tool_is_not_treated_as_permitted_under_an_allowlist(self):
         policy = EngagementPolicy.from_dict(_document(permitted_methods=["reconnaissance"]))
         decision = policy.check_tool("a_tool_the_registry_does_not_know")
-        # Unknown to the registry: the policy does not invent a refusal, and the
-        # registry/approval/scope checks still decide.
-        assert decision.allowed is True
+        # A method allowlist cannot treat an unclassified tool as permitted: the
+        # registry records no category, so there is no evidence it is allowed.
+        assert decision.allowed is False
+        assert decision.rule == "method.unmapped_tool"
+
+    def test_unknown_tool_is_left_alone_under_a_prohibition_only_policy(self):
+        policy = EngagementPolicy.from_dict(_document(prohibited_methods=["denial_of_service"]))
+        # With no allowlist the policy only forbids categories it can name, and
+        # the registry/approval/scope checks still decide.
+        assert policy.check_tool("a_tool_the_registry_does_not_know").allowed is True
 
     def test_permitted_allowlist_and_prohibition_agree(self):
         # A tool can never be both permitted and prohibited (validation refuses
@@ -528,3 +535,42 @@ class TestResolutionFailClosed:
         assert report["targets.authorized_domains"] == "enforced"
         assert report["evidence_retention"] == "enforced"
         assert report["data_handling.storage_allowed"] == "unsupported"
+
+
+class TestTargetProtocolAndAllowlistPresence:
+    def test_bare_host_cannot_evade_a_protocol_restriction(self):
+        policy = EngagementPolicy.from_dict(_document(targets={"protocols": ["https"]}))
+        decision = policy.check_target("app.example.com")  # no scheme at all
+        assert decision.allowed is False
+        assert decision.rule == "target.protocol_unknown"
+
+    def test_matching_protocol_still_passes(self):
+        policy = EngagementPolicy.from_dict(_document(targets={"protocols": ["https"]}))
+        assert policy.check_target("app.example.com", scheme="https", port=443).allowed is True
+
+    def test_omitted_allowlist_is_not_a_restriction(self):
+        policy = EngagementPolicy.from_dict({"schema_version": POLICY_SCHEMA_VERSION})
+        assert policy.targets_allowlist_supplied is False
+        assert policy.check_target("anything.example.org").allowed is True
+
+    def test_explicitly_empty_allowlist_authorizes_nothing(self):
+        policy = EngagementPolicy.from_dict(
+            _document(targets={"authorized_domains": [], "authorized_ip_ranges": []})
+        )
+        assert policy.targets_allowlist_supplied is True
+        decision = policy.check_target("app.example.com")
+        assert decision.allowed is False
+        assert decision.rule == "target.empty_policy_allowlist"
+
+    def test_allowlist_presence_survives_a_round_trip(self):
+        policy = EngagementPolicy.from_dict(
+            _document(targets={"authorized_domains": [], "authorized_ip_ranges": []})
+        )
+        assert EngagementPolicy.from_dict(policy.to_dict()) == policy
+
+    def test_sub_one_rate_limit_is_refused_not_rounded(self):
+        with pytest.raises(PolicyValidationError, match="whole number"):
+            RateLimits.from_dict({"requests_per_second": 0.5})
+
+    def test_whole_number_rate_limit_is_accepted(self):
+        assert RateLimits.from_dict({"requests_per_second": 1}).requests_per_second == 1.0

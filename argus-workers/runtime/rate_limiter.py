@@ -70,7 +70,10 @@ class PerHostRateLimiter:
         self._host_backpressure: dict[str, dict] = defaultdict(
             lambda: {
                 "consecutive_429s": 0,
-                "current_rps": requests_per_second,
+                # Read the *current* base rate, not the constructor argument:
+                # otherwise a host first seen after set_rate() would keep the
+                # original rate and a configured limit would not apply at all.
+                "current_rps": float(self.base_rps),
                 "last_backpressure_time": 0.0,
                 "backpressure_window_end": 0.0,  # when backpressure expires
             }
@@ -280,9 +283,13 @@ def apply_policy_clamp(resolved: Any = None, *, engagement_id: str | None = None
         policy_rps = getattr(getattr(resolved, "policy", None), "rate_limits", None)
         if policy_rps is None or policy_rps.requests_per_second is None:
             return None
-        clamped = max(1.0, float(policy_rps.requests_per_second))
+        declared = float(policy_rps.requests_per_second)
+        if declared < 1:
+            # Validation refuses sub-1 rates; a document that reached here anyway
+            # must not be rounded up into a limit nobody configured.
+            return None
         current = float(PER_HOST_LIMITER.rps)
-        effective = min(current, clamped) if current > 0 else clamped
+        effective = min(current, declared) if current > 0 else declared
         if effective != current:
             PER_HOST_LIMITER.set_rate(effective)
         return effective

@@ -376,7 +376,15 @@ class AEEManager:
                 f"engagement policy refuses this task: {execution.reason}"
             )
 
-        for target in request.authorized_targets:
+        self._check_policy_targets(resolved, request.engagement_id, request.authorized_targets)
+
+    def _check_policy_targets(
+        self, resolved: Any, engagement_id: str, targets: tuple[str, ...]
+    ) -> None:
+        """Refuse any target the engagement policy does not authorize."""
+        from runtime.engagement_policy import record_policy_decision
+
+        for target in targets:
             try:
                 parsed = _parse_authorized_target(target)
             except Exception:  # noqa: BLE001 - unparseable is the scope check's job
@@ -386,7 +394,7 @@ class AEEManager:
             )
             if not decision.allowed:
                 record_policy_decision(
-                    request.engagement_id,
+                    engagement_id,
                     decision,
                     scope="aee.manager._check_scope",
                     target=parsed.get("hostname"),
@@ -394,6 +402,132 @@ class AEEManager:
                 raise PolicyViolation(
                     f"engagement policy refuses target {target!r}: {decision.reason}"
                 )
+
+    def _recheck_policy_before_script(
+        self, session: EnvironmentSession, script: ScriptRequest
+    ) -> None:
+        """Re-evaluate the engagement policy immediately before a script runs.
+
+        Covers expiry, testing windows, current authentication state and session
+        age, target authorization and exclusions, and the permitted/prohibited
+        method policy. The AEE path must not become a route around what
+        ``ToolRunner`` enforces.
+
+        A generic script that cannot be classified against the authored method
+        registry is **refused** while a method policy is active: guessing a
+        category would be inventing permission.
+        """
+        try:
+            from runtime.engagement_policy import (
+                load_authentication_state,
+                record_policy_decision,
+                resolve_engagement_policy,
+            )
+
+            resolved = resolve_engagement_policy(session.engagement_id)
+        except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
+            raise PolicyViolation(
+                f"engagement policy could not be evaluated for "
+                f"{session.engagement_id}: {exc}"
+            ) from exc
+
+        decision = resolved.check_execution(
+            auth_state=load_authentication_state(session.engagement_id)
+        )
+        if not decision.allowed:
+            record_policy_decision(
+                session.engagement_id, decision, scope="aee.manager.execute_script"
+            )
+            raise PolicyViolation(
+                f"engagement policy refuses script execution: {decision.reason}"
+            )
+
+        targets = tuple(dict.fromkeys(
+            tuple(session.authorized_targets) + tuple(script.authorized_targets)
+        ))
+        self._check_policy_targets(resolved, session.engagement_id, targets)
+
+        method = self._check_policy_method(resolved, session.engagement_id, script)
+        if not method.allowed:
+            record_policy_decision(
+                session.engagement_id,
+                method,
+                scope="aee.manager.execute_script",
+            )
+            raise PolicyViolation(
+                f"engagement policy refuses script execution: {method.reason}"
+            )
+
+        self._acquire_policy_rate_slot(resolved, session, script, targets)
+
+    def _check_policy_method(
+        self, resolved: Any, engagement_id: str, script: ScriptRequest
+    ):
+        """Classify a script against the authored method registry, or refuse it.
+
+        Classification uses only what the registry already records: a tool named
+        in ``script.environment['ARGUS_TOOL']`` or in ``script.purpose`` is looked
+        up, and an unnameable script is refused while any method policy is
+        active, because an unclassified script has no authored category and
+        therefore no evidence that it is permitted.
+        """
+        from runtime.engagement_policy import PolicyDecision
+
+        policy = resolved.policy
+        if resolved.source == "deny_all":
+            return PolicyDecision(True, "policy.unrecorded", "no policy recorded")
+        if not (policy.permitted_methods or policy.prohibited_methods):
+            return PolicyDecision(True, "method.unrestricted", "no method policy")
+
+        candidate = (
+            script.environment.get("ARGUS_TOOL")
+            or script.environment.get("argus_tool")
+            or (script.purpose if " " not in script.purpose.strip() else "")
+            or ""
+        ).strip()
+        if candidate:
+            return policy.check_tool(candidate)
+        return PolicyDecision(
+            False,
+            "method.unclassified_script",
+            "the engagement restricts testing methods and this script cannot be "
+            "classified against the authored tool registry, so it cannot be "
+            "shown to be permitted",
+        )
+
+    def _acquire_policy_rate_slot(
+        self,
+        resolved: Any,
+        session: EnvironmentSession,
+        script: ScriptRequest,
+        targets: tuple[str, ...],
+    ) -> None:
+        """Take the existing per-host rate slot for this script's target.
+
+        The AEE path otherwise bypasses the limiter ``ToolRunner`` uses, so a
+        declared rate would be claimed but not applied. There is no second
+        counter here: it is ``runtime.rate_limiter`` and nothing else. A policy
+        that declares a rate and a script that names no target host cannot be
+        enforced, so it is refused rather than run unthrottled.
+        """
+        policy = getattr(resolved, "policy", None)
+        declared = getattr(getattr(policy, "rate_limits", None), "requests_per_second", None)
+        if declared is None or resolved.source == "deny_all":
+            return
+        from runtime.rate_limiter import acquire_for_execution, apply_policy_clamp
+
+        apply_policy_clamp(resolved)
+        host = ""
+        for target in targets:
+            host = _host_of(target)
+            if host:
+                break
+        if not host:
+            raise PolicyViolation(
+                "the engagement policy declares a rate limit but this script names no "
+                "target host, so the limit cannot be enforced"
+            )
+        acquire_for_execution(host)
     # ----- execution -----
 
     def _validate_script(self, session: EnvironmentSession, script: ScriptRequest) -> None:
@@ -440,8 +574,18 @@ class AEEManager:
     def execute_script(
         self, session_id: str, script: ScriptRequest
     ) -> ExecutionResult:
-        """Run one script in the session's workspace and persist its outcome."""
+        """Run one script in the session's workspace and persist its outcome.
+
+        The engagement policy is re-evaluated here, before every dispatch — not
+        only when the workspace was provisioned. A session may execute many
+        scripts, and a policy can expire, a testing window can close, an
+        authentication session can age out or a target can be excluded between
+        two of them. Nothing is written and no backend starts when the recheck
+        refuses.
+        """
         session = self.get_session(session_id)
+        # Outside the lock: the rate-limit acquisition for a host may sleep.
+        self._recheck_policy_before_script(session, script)
         with self._lock:
             if session.state not in (SessionState.READY,):
                 raise StateTransitionError(

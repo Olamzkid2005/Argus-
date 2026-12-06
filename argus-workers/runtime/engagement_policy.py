@@ -465,8 +465,14 @@ class RateLimits:
         if not isinstance(raw, dict):
             raise PolicyValidationError("rate_limits must be an object")
         rps = _optional_number(raw.get("requests_per_second"), "rate_limits.requests_per_second")
-        if rps is not None and rps <= 0:
-            raise PolicyValidationError("rate_limits.requests_per_second must be greater than zero")
+        if rps is not None and rps < 1:
+            # The limiter's window is measured in whole requests per second, so a
+            # fractional rate would silently become one and claim a limit nobody
+            # set. Refuse it instead of pretending to enforce it.
+            raise PolicyValidationError(
+                "rate_limits.requests_per_second must be a whole number of requests "
+                "per second (at least 1); sub-1 rates are not enforceable"
+            )
         max_requests = raw.get("max_requests_per_engagement")
         if max_requests is not None and (
             isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests <= 0
@@ -621,6 +627,9 @@ class EngagementPolicy:
     schema_version: int = POLICY_SCHEMA_VERSION
     authorized_domains: tuple[str, ...] = ()
     authorized_ip_ranges: tuple[str, ...] = ()
+    #: Whether the document supplied a target allowlist at all. A supplied but
+    #: empty allowlist is an explicit deny-all, not "no restriction".
+    targets_allowlist_supplied: bool = False
     excluded_domains: tuple[str, ...] = ()
     excluded_ip_ranges: tuple[str, ...] = ()
     allowed_ports: tuple[int, ...] = ()
@@ -704,6 +713,9 @@ class EngagementPolicy:
             schema_version=version,
             authorized_domains=_string_list(targets.get("authorized_domains"), "targets.authorized_domains"),
             authorized_ip_ranges=_string_list(targets.get("authorized_ip_ranges"), "targets.authorized_ip_ranges"),
+            targets_allowlist_supplied=bool(targets.get("allowlist_supplied"))
+            or "authorized_domains" in targets
+            or "authorized_ip_ranges" in targets,
             excluded_domains=_string_list(targets.get("excluded_domains"), "targets.excluded_domains"),
             excluded_ip_ranges=_string_list(targets.get("excluded_ip_ranges"), "targets.excluded_ip_ranges"),
             allowed_ports=tuple(ports),
@@ -726,6 +738,7 @@ class EngagementPolicy:
         return {
             "schema_version": self.schema_version,
             "targets": {
+                "allowlist_supplied": self.targets_allowlist_supplied,
                 "authorized_domains": list(self.authorized_domains),
                 "authorized_ip_ranges": list(self.authorized_ip_ranges),
                 "excluded_domains": list(self.excluded_domains),
@@ -813,6 +826,13 @@ class EngagementPolicy:
 
         # An allowlist on the policy narrows the engagement's scope; it never
         # replaces it (the scope validator has already authorized this target).
+        # A list that was *supplied and left empty* is an explicit deny-all, not
+        # the same thing as a policy that never mentioned targets.
+        if self.targets_allowlist_supplied and not (self.authorized_domains or self.authorized_ip_ranges):
+            return _deny(
+                "target.empty_policy_allowlist",
+                "the engagement policy supplies an empty target allowlist, which authorizes nothing",
+            )
         if self.authorized_domains or self.authorized_ip_ranges:
             allowed = any(_host_matches(host, entry) for entry in self.authorized_domains) or any(
                 _host_matches(host, entry) for entry in self.authorized_ip_ranges
@@ -846,11 +866,20 @@ class EngagementPolicy:
                     f"port {effective_port} is not among the ports the engagement permits",
                 )
         normalized_scheme = (scheme or "").strip().lower()
-        if self.allowed_protocols and normalized_scheme and normalized_scheme not in self.allowed_protocols:
-            return _deny(
-                "target.protocol",
-                f"protocol {normalized_scheme!r} is not among the protocols the engagement permits",
-            )
+        if self.allowed_protocols:
+            if not normalized_scheme:
+                # A bare hostname has no protocol to compare; assuming one would
+                # be the bypass the restriction exists to stop.
+                return _deny(
+                    "target.protocol_unknown",
+                    "the engagement permits only specific protocols and this target "
+                    "does not name one",
+                )
+            if normalized_scheme not in self.allowed_protocols:
+                return _deny(
+                    "target.protocol",
+                    f"protocol {normalized_scheme!r} is not among the protocols the engagement permits",
+                )
         return _allow("target.permitted")
 
     def check_method(self, category: str) -> PolicyDecision:
@@ -891,6 +920,14 @@ class EngagementPolicy:
             return _allow("method.registry_unavailable")
         definition = TOOLS.get(tool_name)
         if definition is None:
+            if self.permitted_methods:
+                return _deny(
+                    "method.unmapped_tool",
+                    "the engagement permits only "
+                    f"{', '.join(sorted(self.permitted_methods))} testing, and "
+                    f"{tool_name!r} is not in the tool registry, so it cannot be "
+                    "classified as permitted",
+                )
             return _allow("method.unknown_tool")
         phases = {str(phase) for phase in (getattr(definition, "phases", None) or ())}
         exploit = {str(cat) for cat in (getattr(definition, "exploit_categories", None) or ())}
@@ -1186,7 +1223,11 @@ def _legacy_policy_from_scope(scope: dict | None) -> EngagementPolicy:
     normalized = scope or {}
     domains = tuple(str(item) for item in (normalized.get("domains") or ()))
     ranges = tuple(str(item) for item in (normalized.get("ipRanges") or ()))
-    return EngagementPolicy(authorized_domains=domains, authorized_ip_ranges=ranges)
+    return EngagementPolicy(
+        authorized_domains=domains,
+        authorized_ip_ranges=ranges,
+        targets_allowlist_supplied=True,
+    )
 
 
 def resolve_engagement_policy(
@@ -1477,8 +1518,14 @@ ENFORCEMENT: dict[str, dict[str, str]] = {
         "enforced": "tools/web_scanner._validate_redirect_chain",
         "status": "enforced",
     },
-    "permitted_methods": {"enforced": "tools/tool_runner._policy_block", "status": "enforced"},
-    "prohibited_methods": {"enforced": "tools/tool_runner._policy_block", "status": "enforced"},
+    "permitted_methods": {
+        "enforced": "tools/tool_runner._policy_block, aee.manager.execute_script",
+        "status": "enforced",
+    },
+    "prohibited_methods": {
+        "enforced": "tools/tool_runner._policy_block, aee.manager.execute_script",
+        "status": "enforced",
+    },
     "windows": {"enforced": "tools/tool_runner._policy_block, aee/manager", "status": "enforced"},
     "expires_at": {"enforced": "tools/tool_runner._policy_block, aee/manager", "status": "enforced"},
     "authentication": {
@@ -1486,8 +1533,11 @@ ENFORCEMENT: dict[str, dict[str, str]] = {
         "status": "enforced",
     },
     "rate_limits.requests_per_second": {
-        "enforced": "runtime/rate_limiter.apply_policy_clamp",
-        "status": "enforced",
+        # Applied on the one existing limiter. ToolRunner and the AEE script
+        # recheck both acquire a per-host slot; a script that names no target host
+        # is refused while a rate is declared rather than running unthrottled.
+        "enforced": "runtime/rate_limiter.apply_policy_clamp + acquire_for_execution",
+        "status": "partial",
     },
     "rate_limits.max_requests_per_engagement": {
         "enforced": "",

@@ -298,6 +298,60 @@ class TestRateLimitClamp:
         finally:
             PER_HOST_LIMITER.set_rate(original)
 
+    def test_effective_rate_is_the_policy_rate_not_the_previous_one(self):
+        """Measure the limiter's behaviour, not just the returned clamp value."""
+        import time
+
+        from runtime.engagement_policy import resolve_engagement_policy
+        from runtime.rate_limiter import PER_HOST_LIMITER, apply_policy_clamp
+
+        original = PER_HOST_LIMITER.rps
+        resolved = resolve_engagement_policy(
+            "ENG-EFFECTIVE",
+            loader=lambda _: _document(rate_limits={"requests_per_second": 2}),
+            scope_loader=lambda _: None,
+            use_cache=False,
+        )
+        try:
+            apply_policy_clamp(resolved)
+            host = "rate-test.example.com"
+            PER_HOST_LIMITER._host_timestamps.pop(host, None)
+            started = time.monotonic()
+            for _ in range(4):
+                PER_HOST_LIMITER.acquire(host)
+            elapsed = time.monotonic() - started
+            # At 2 requests/second, four acquisitions cannot all fit in one
+            # second: the limiter must have slept.
+            assert elapsed >= 0.9, f"limiter did not apply 2/s (elapsed {elapsed:.2f}s)"
+        finally:
+            PER_HOST_LIMITER.set_rate(original)
+            PER_HOST_LIMITER._host_timestamps.clear()
+
+    def test_a_one_per_second_policy_is_enforced_exactly(self):
+        import time
+
+        from runtime.engagement_policy import resolve_engagement_policy
+        from runtime.rate_limiter import PER_HOST_LIMITER, apply_policy_clamp
+
+        original = PER_HOST_LIMITER.rps
+        resolved = resolve_engagement_policy(
+            "ENG-ONE",
+            loader=lambda _: _document(rate_limits={"requests_per_second": 1}),
+            scope_loader=lambda _: None,
+            use_cache=False,
+        )
+        try:
+            apply_policy_clamp(resolved)
+            host = "one-rate.example.com"
+            PER_HOST_LIMITER._host_timestamps.pop(host, None)
+            started = time.monotonic()
+            for _ in range(2):
+                PER_HOST_LIMITER.acquire(host)
+            assert time.monotonic() - started >= 0.9
+        finally:
+            PER_HOST_LIMITER.set_rate(original)
+            PER_HOST_LIMITER._host_timestamps.clear()
+
     def test_policy_cannot_raise_the_limiter(self):
         from runtime.engagement_policy import resolve_engagement_policy
         from runtime.rate_limiter import PER_HOST_LIMITER, apply_policy_clamp

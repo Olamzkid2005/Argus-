@@ -7,11 +7,23 @@ a missing audit record stops the delete.
 
 from __future__ import annotations
 
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tasks import maintenance
+# Importing the Celery app runs ``load_dotenv()``, which can set
+# ARGUS_ALLOW_UNSCOPED=1 from a developer's .env file for the rest of the
+# process — silently turning every later scope test into an unscoped run. Undo
+# exactly that side effect so this module cannot change another test's world.
+_ALLOW_UNSCOPED_BEFORE_IMPORT = os.environ.get("ARGUS_ALLOW_UNSCOPED")
+
+from tasks import maintenance  # noqa: E402
+
+if _ALLOW_UNSCOPED_BEFORE_IMPORT is None:
+    os.environ.pop("ARGUS_ALLOW_UNSCOPED", None)
+else:
+    os.environ["ARGUS_ALLOW_UNSCOPED"] = _ALLOW_UNSCOPED_BEFORE_IMPORT
 from tasks.maintenance import (
     cleanup_checkpoints as _cleanup_checkpoints_task,
 )
