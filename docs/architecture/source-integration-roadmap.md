@@ -274,6 +274,23 @@ that ran passed and the two opt-in full-suite jobs were skipped.
 retention, and complete a redaction audit. This is the highest-risk phase and the one the plan calls
 foundational.
 
+**Implementation (2026-12-06, `feat/phase-6-engagement-policy-envelope`).** The structured policy now
+exists as validated, versioned data — `runtime/engagement_policy.py`, stored at
+`engagements.metadata.engagement_policy` (no migration) — and is enforced at every seam listed below.
+Design notes and the deliberate coverage limits are in
+[`phase-6-engagement-policy.md`](./phase-6-engagement-policy.md).
+
+| Principle | Implementation | Status |
+|---|---|---|
+| Policy as structured data | Authorized/excluded hosts and CIDRs, ports, protocols, DNS/redirect flags, testing-method categories, testing windows, expiry, authentication conditions, rate limits, data handling, evidence retention | **Implemented** (evidence-allowed methods and retention stated) |
+| Validated on load, fail-closed | Unsupported `schema_version`, malformed document, naive timestamp or unknown category raises; a recorded-but-unreadable policy denies instead of falling back to the scope | **Implemented** |
+| Enforced at the network/execution boundary | `authorize_target` (target narrowing), `tools/tool_runner` (method/window before egress, both dispatch paths), `AEEManager._check_scope` (boundary), `runtime/preflight` (new `engagement_policy` check) | **Implemented** |
+| External transmission and retention | `detection/cve` sends nothing when the policy forbids it; `tasks/maintenance` excludes protected engagements from cleanup | **Implemented** |
+| Credentials never in the policy | The rule names an authentication context and prerequisites; `AUTH_CONTEXT_FAILURE_REASONS` are stable strings | **Implemented** |
+| Rate limits | Declared and validated (`RateLimits.clamps()`), still applied by the existing limiter/budget — wiring the clamp into every call site is follow-up | **Partial** |
+| Data classification | Enforced where a deterministic seam exists (external transmission); no interception of collected bodies | **Partial** |
+| Redaction audit across log sites | Not part of this increment | **Missing** |
+
 ---
 
 ### Phase 7 — Context isolation and assessment lifecycle (S9)
