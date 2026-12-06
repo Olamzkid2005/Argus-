@@ -418,6 +418,17 @@ class BlitzSubAgent:
                 if not tool:
                     self._errors.append("agent requested an action with no tool name")
                     break
+                # Cancellation may have arrived while the LLM request was in
+                # flight. Re-check immediately before dispatch so a response
+                # that returned after the stop cannot start a new tool.
+                if self.should_cancel is not None and self.should_cancel():
+                    status = "cancelled"
+                    cancelled = True
+                    self._errors.append(
+                        "cancelled after the LLM response and before the tool "
+                        "started; no new tool was dispatched"
+                    )
+                    break
                 record = self._execute(tool, arguments if isinstance(arguments, dict) else {})
                 if record is None:
                     continue

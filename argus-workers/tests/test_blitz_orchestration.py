@@ -580,6 +580,55 @@ def test_unsupported_confirmation_claim_stays_suspected():
     assert result.synthesis["suspected"] >= 1
 
 
+def test_cancellation_during_llm_call_prevents_tool_dispatch():
+    """A stop that arrives while the LLM request is in flight must not lead to
+    a new tool execution when the response comes back."""
+
+    flag = {"value": False}
+    executed: list[str] = []
+
+    class Engine:
+        def execute(self, name, args=None, timeout=None, **kwargs):
+            executed.append(name)
+            return tool_result(name)
+
+    class CancelDuringCallLLM(FakeLLM):
+        def chat_json(self, system_prompt, user_prompt, max_tokens=500, **kwargs):
+            # The operator cancels while this request is in flight; the response
+            # still returns an actionable tool.
+            flag["value"] = True
+            return decision(
+                action={
+                    "tool": "httpx",
+                    "arguments": {"target": "https://target.test"},
+                }
+            )
+
+    agent = BlitzSubAgent(
+        spec=BlitzAgentSpec(
+            id="midflight-agent",
+            role="Specialist",
+            objective="Investigate",
+            instructions="Probe the target.",
+            tools=("httpx",),
+        ),
+        phase="recon",
+        engagement_id="ENG-TEST",
+        target="https://target.test",
+        llm_service=CancelDuringCallLLM([]),
+        engine=Engine(),
+        tool_catalogue={"httpx": {"name": "httpx", "description": "http"}},
+        limits=BlitzLimits(max_concurrent_agents=1, tool_budget_per_agent=2),
+        should_cancel=lambda: flag["value"],
+    )
+    report = agent.run()
+
+    assert executed == [], "no tool may start after cancellation"
+    assert report.status == "cancelled"
+    assert report.tool_executions == []
+    assert any("no new tool was dispatched" in error for error in report.errors)
+
+
 def test_many_agents_are_allowed_and_cancellation_stops_dispatch():
     # There is no per-phase agent ceiling: the LLM may create as many agents as
     # the phase needs. (The shared token allowance, not an agent count, is the
