@@ -222,11 +222,19 @@ class TestRecheckBeforeEveryScript:
         bundle, backend = wired
         _set_policy(monkeypatch, _document(rate_limits={"requests_per_second": 5}))
         session = _provision(bundle)
-        before = {host: len(stamps) for host, stamps in PER_HOST_LIMITER._host_timestamps.items()}
-        result = bundle.manager.execute_script(
-            session.session_id, _script(filename="probe9.py")
-        )
-        assert result.status.value == "succeeded"
-        after = {host: len(stamps) for host, stamps in PER_HOST_LIMITER._host_timestamps.items()}
-        took_slot = any(after.get(host, 0) > before.get(host, 0) for host in after)
-        assert took_slot, "the AEE path must acquire the existing per-host slot"
+        original = PER_HOST_LIMITER.rps
+        # Put the limiter in a known, enabled state so a slot is definitely
+        # recorded; an earlier test may have disabled it, which would make a
+        # before/after comparison pass or fail for reasons unrelated to this path.
+        PER_HOST_LIMITER.set_rate(5)
+        PER_HOST_LIMITER._host_timestamps.pop("example.com", None)
+        try:
+            result = bundle.manager.execute_script(
+                session.session_id, _script(filename="probe9.py")
+            )
+            assert result.status.value == "succeeded"
+            stamps = PER_HOST_LIMITER._host_timestamps.get("example.com", [])
+            assert stamps, "the AEE path must acquire the existing per-host slot"
+        finally:
+            PER_HOST_LIMITER.set_rate(original)
+            PER_HOST_LIMITER._host_timestamps.pop("example.com", None)
