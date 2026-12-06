@@ -190,7 +190,16 @@ Not run in this environment:
   intentional drift for `list`.
 - No Phase 10 or Phase 11 work was started.
 
-## F. Definition of done
+## F. Delivery
+
+- Implementation commit: `20dbe559` (36 files; base `24ce0130`).
+- Branch: `feature/phase-9-security-coverage-taxonomy`.
+- Pull request: https://github.com/Olamzkid2005/Argus-/pull/58 (base `master`).
+- Follow-up commit on the same branch regenerates `docs/llms.txt` after CI's
+  tool-definitions consistency job correctly flagged it as stale.
+- CI results are recorded on PR #58; local results are listed in section D.
+
+## G. Definition of done
 
 All Phase 9 acceptance criteria are met except the intentionally deferred
 dashboard presentation and automatic planner consumption, which are documented
