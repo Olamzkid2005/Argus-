@@ -276,13 +276,13 @@ foundational.
 
 | Principle | Existing implementation | Status |
 |---|---|---|
-| Each stage sees only relevant context | `agent/context_stages.py` stage profiles + `ContextReconstructor(stage=…)` | **Implemented** — recon/analysis/validation/reporting/recovery profiles; recovery state is mandatory in every packet, unknown phases keep the full packet and log |
+| Each stage sees only relevant context | `agent/context_stages.py` stage profiles + `ContextReconstructor(stage=…)` | **Implemented** — recon/analysis/validation/reporting/recovery profiles; recovery state is mandatory in every packet; unknown/missing/malformed phases are rejected and can only degrade to the bounded `fallback` profile |
 | Context belongs to one execution scope | `agent/context_boundary.py::ContextBoundary`, checked at render time | **Implemented** — a packet from another engagement or logical execution is refused |
 | Read-only pre-gate pass | `runtime/pre_gate.py::ReadOnlyPreGate` | **Implemented** — scope, findings, verification attempts and completed actions; no runner, dispatcher or engine is reachable, every reader uses a non-committing cursor |
-| Duplicate-work check before new operations | `runtime/pre_gate.py::DuplicateWorkGate` | **Implemented** — target/endpoint/method/tool key plus endpoint-slot matching; unverified attempts never block a retest; duplicates are marked in the proposed plan, not dropped |
+| Duplicate-work check before new operations | `runtime/pre_gate.py::DuplicateWorkGate` | **Implemented** — target/endpoint/method/tool key plus endpoint-slot matching; unverified attempts never block a retest; duplicates are marked in the proposed plan, not dropped; `history_complete=false` when a source was unreadable |
 | Closeout / teardown (stop workers, cancel operations, close sessions, release resources) | `runtime/closeout.py::EngagementCloseout` on top of `aee/manager.py::finalize_task` | **Implemented** — worker sessions, workspaces, artifacts, auth sessions, engagement state, unresolved actions |
 | Cleanup failure visible and recoverable | `runtime/closeout_store.py` + migration `049_engagement_closeouts.sql` | **Implemented** — per-step result, `partial` status, retried by run key |
-| Cleanup runs on both normal and exceptional paths | `runtime/closeout.py::closeout_context`, called from `tasks/base.py::task_context` for the reporting phase | **Implemented and tested** |
+| Cleanup runs on both normal and exceptional paths | Terminal engagement transitions (`state_machine.transition`/`chain_transition`), `tasks/base.py::task_context` `finally`, and `runtime/closeout.py::closeout_context` | **Implemented and tested** — any terminal path (success, failure before reporting, timeout, cancellation), never a task ending while the engagement continues |
 | Cleanup never destroys evidence | `finalize_task` persists and verifies before destroying a workspace; orphan workspaces are reported, not deleted | **Implemented** |
 | Cancellation is not completion | `outcome` and `status` are separate fields; a terminal engagement state is never overwritten; `unknown` implies no transition | **Implemented** |
 

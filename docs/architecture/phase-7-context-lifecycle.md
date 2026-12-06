@@ -47,6 +47,7 @@ implied, and three genuine gaps. Nothing working was replaced.
 | `validation` | confirmed/unverified findings, failed approaches, completed work, recent events | 4000 | Confirm one suspected finding, not re-plan discovery |
 | `reporting` | confirmed findings, compacted history, budget | 5000 | Report verified results, not open hypotheses |
 | `recovery` | every section | 6000 | The whole recorded state is what makes a resume safe |
+| `fallback` | recovery state only (mandatory sections) | 2000 | Unrecognised phase: identity + recovery, never the engagement's open work |
 
 Rules that hold for every stage:
 
@@ -54,9 +55,14 @@ Rules that hold for every stage:
   never dropped by stage selection. Cutting them would produce a packet that looks complete while
   hiding an unresolved execution, which is worse than failing.
 - Omitted sections are counted and the packet says so (`omission_notice`).
-- An unknown *stage name* raises `UnknownContextStage`; an unknown *phase name* keeps the full packet
-  and logs a warning (`resolve_stage`). Full context is the conservative answer; silently borrowing a
-  narrower profile is not.
+- An unknown *stage name* raises `UnknownContextStage`.
+- An unknown, missing or malformed *phase name* raises `UnknownContextPhase` (`resolve_stage`). It
+  never receives the full packet. A caller that must still decide for an unrecognised phase has one
+  explicit option: `stage=FALLBACK_STAGE` (or `for_phase(..., allow_fallback=True)`), which renders
+  only the mandatory recovery state plus the engagement identity header and the rules — no findings,
+  endpoints, hypotheses, completed work, recent events or history — and logs why it degraded.
+  `ContextReconstructor()` with no stage at all remains the full recovery/compaction render; that is a
+  constructor choice for the two callers that need the whole recorded state, not a phase fallback.
 - Target/tool text stays inside the existing `UNTRUSTED TARGET / TOOL DATA` block. Stage selection
   never moves a value out of it.
 
@@ -162,11 +168,29 @@ not invent one).
 
 ### Both paths
 
-`closeout_context()` runs teardown on the normal and the exceptional path and re-raises the body's
-exception, so a cleanup failure never masks the cause. `tasks/base.py::task_context` calls closeout
-in a `finally` for the reporting phase — the phase that ends an engagement. Cancellation exception
-types (`OperatorCanceled`, soft/hard time limits, `KeyboardInterrupt`, asyncio/Celery cancellation)
-are recorded as `cancelled`/`interrupted`, never as completion.
+### Where closeout is triggered
+
+Teardown hangs off the **engagement** becoming terminal, not off a phase task:
+
+| Boundary | Covers |
+|---|---|
+| `state_machine.EngagementStateMachine.transition()` / `chain_transition()` (after commit) | Every DB-backed terminal transition: `reporting → complete`, and `→ failed` from recon, scanning, analysis, exploitation, verification, planning, timeout or operator cancellation |
+| `tasks/base.py::task_context` `finally` | The in-process task boundary, including deployments where the state machine did not run in this process |
+| `argus lifecycle closeout` / MCP `engagement_closeout` | Operator-initiated teardown for local (SQLite) engagements and for explicit recovery |
+
+`closeout_on_terminal_state()` maps `complete → completed` and `failed → failed`; it never raises,
+never undoes a committed transition, and is idempotent per engagement. An individual task ending
+while the engagement continues (recon → scanning, a retryable failure, a paused run) runs no
+closeout — the scaffolding hook checks the *engagement* state, not the task type.
+
+`closeout_context()` remains available for callers that own a block: it runs teardown on the normal
+and the exceptional path and re-raises the body's exception, so a cleanup failure never masks the
+cause. Cancellation exception types (`OperatorCanceled`, soft/hard time limits, `KeyboardInterrupt`,
+asyncio/Celery cancellation) are recorded as `cancelled`/`interrupted`, never as completion.
+
+The engagement-state step resolves the authoritative state before deciding anything. A state that
+cannot be read is reported as `unavailable` and no transition is attempted — it is never assumed to
+be `created`.
 
 Closeout never changes the reporting task's result: a successful report is not re-run because a
 workspace could not be removed; the failure is recorded and logged.
@@ -213,8 +237,12 @@ continuity journal.
   configuration system). It reports; it never terminates or deletes.
 - MCP methods: `engagement_pre_gate` (read-only), `engagement_closeout`, `engagement_lifecycle`
   (`include_stale` opt-in).
-- CLI: `argus lifecycle status <id> [--stale] [--json]` and
-  `argus lifecycle closeout <id> --outcome … [--reason …] [--dry-run] [--json]`.
+- CLI: `argus lifecycle status <id> [--stale] [--json]`,
+  `argus lifecycle closeout <id> --outcome … [--reason …] [--dry-run] [--json]`, and
+  `argus lifecycle pre-gate <id> [--target …] [--step TOOL:ENDPOINT …] [--json]`. The pre-gate
+  command prints `Inspection: complete|INCOMPLETE`, lists every unavailable source with its reason
+  and exits non-zero on an incomplete inspection, so a script cannot read a partial view as a clean
+  result.
 - Logging: step results carry identifiers, counts and reasons. `_redact` replaces secret-looking keys
   (`password`, `token`, `authorization`, `cookie`, `dsn`, …) before a detail is stored, and a test
   asserts no credential text reaches the record. Prompt contents are never written.
@@ -225,10 +253,13 @@ continuity journal.
 
 | Invariant | Enforcement | Test |
 |---|---|---|
-| No cross-engagement context contamination | `ContextBoundary.check_engagement`; journal per engagement; pre-gate readers per engagement; `release(engagement)` | `test_context_stages.py`, `test_pre_gate.py`, `test_engagement_closeout.py` |
+| No cross-engagement context contamination | `ContextBoundary.check_engagement`; journal per engagement; pre-gate readers per engagement; `release(engagement)` | `test_context_stages.py`, `test_pre_gate.py`, `test_engagement_closeout.py`, `test_lifecycle_boundary.py` |
 | No cross-task mutable-state contamination | AEE workspace per session; `EngagementAuthSessions` keyed by `(engagement, identity)` | `test_aee_workspace.py`, `test_engagement_closeout.py` |
 | No accidental context loss in propagation | Mandatory sections in every profile; full packet for unknown phases | `test_context_stages.py` |
 | No authorization from context or memory | Pre-gate copies scope only; `ContextBoundary` has no verdict; `DuplicateWorkGate` decides work, not rights | `test_pre_gate.py` |
+| Unknown phases never receive unrestricted context | `resolve_stage` rejects; the only degradation is the bounded `fallback` profile | `test_context_stages.py` |
+| Task failure is not engagement termination | Closeout is keyed on the terminal engagement state, not on a task ending | `test_lifecycle_boundary.py` |
+| Missing history is not confirmed absence | `PreGateReport.inspection_complete`, `DuplicateDecision.history_complete`, per-step plan flag, CLI exit code | `test_pre_gate.py`, `test_lifecycle_cli.py` |
 | No silent loss of verified evidence in compaction | Compaction module untouched; closeout deletes nothing | Existing `test_agent_continuity_compaction.py` |
 | No false successful completion | `unknown` outcome → no transition; terminal never overwritten; invalid transition skipped | `test_engagement_closeout.py` |
 | No cancellation read as completion | Separate `outcome`/`status`; cancelled targets `failed` | `test_engagement_closeout.py` |
@@ -276,7 +307,8 @@ Focused groups (see `tests/grouping.py`):
 ```
 cd argus-workers
 pytest tests/test_context_stages.py tests/test_pre_gate.py \
-       tests/test_engagement_closeout.py tests/test_mcp_lifecycle_methods.py -q
+       tests/test_engagement_closeout.py tests/test_lifecycle_boundary.py \
+       tests/test_lifecycle_cli.py tests/test_mcp_lifecycle_methods.py -q
 pytest tests/ -m group_continuity -q
 pytest tests/ -m "group_agent or group_orchestrator" -q
 ruff check .
@@ -289,17 +321,19 @@ in `EXPLICIT_GROUPS`, so `make test-continuity` and the broader groups include t
 
 ## 11. Known limitations
 
-1. `default_findings_reader` / `default_verifications_reader` report `unavailable` in local
-   (SQLite-only) mode. The local assessment database has no `verification_results` table and its
-   findings live in `SQLiteFindingRepo`; the pre-gate reports that instead of pretending the index is
-   empty. Injecting a local reader is the documented extension point.
+1. Local mode: findings are now read natively from the existing `SQLiteFindingRepo` `findings`
+   table (`read_sqlite_findings`, read-only URI connection, no new table). Verification history is
+   still reported as **unavailable** in local mode because no `verification_results` table exists
+   there; the reason says "unavailable, not empty" and a duplicate decision built on it is marked
+   `history_complete=false`.
 2. Preliminary browser workers (`tools/_browser_scan_worker.py`) close their Playwright instance in a
    `finally`; there is no durable browser-session registry to close out. Closeout reports the
    `auth_sessions` step only when a store is attached to it.
 3. The `workers` step finalizes sessions that are on disk for this engagement. A session whose
    `session.json` is unreadable is skipped with a debug log; it is not guessed at.
 4. `engagement_state` can only transition a PostgreSQL-backed engagement. Local engagement ids are
-   recorded as `skipped` with the reason.
+   recorded as `skipped` with the reason, and an unreadable state is reported as unavailable rather
+   than assumed to be `created`.
 5. Duplicate matching is intentionally conservative; a near-duplicate that differs in method or
    parameter is admitted. Reducing that needs the Phase 10 fix gate.
 6. Stale detection covers AEE sessions only. Journal-based staleness would need a heartbeat contract
