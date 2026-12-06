@@ -10,6 +10,7 @@ import yargs from "yargs"
 import { hideBin } from "yargs/helpers"
 import {
   ArgusAssessCommand,
+  ArgusBlitzCommand,
   ArgusDoctorCommand,
   ArgusReportCommand,
   ArgusResumeCommand,
@@ -32,6 +33,7 @@ const cli = yargs(hideBin(process.argv))
   // nothing on this entry point (the TUI entry already disables negation).
   .parserConfiguration({ "boolean-negation": false })
   .command(ArgusAssessCommand)
+  .command(ArgusBlitzCommand)
   .command(ArgusDoctorCommand)
   .command(ArgusReportCommand)
   .command(ArgusResumeCommand)

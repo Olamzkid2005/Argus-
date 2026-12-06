@@ -1354,6 +1354,31 @@ export class WorkersBridge {
     }>
   }
 
+  /**
+   * Run one assessment phase through the adaptive Blitz supervisor.
+   *
+   * The worker asks the LLM how the phase should be delegated, validates the
+   * plan, runs the requested subagents (possibly across several waves) and
+   * returns their reports plus a synthesis. `activated: false` or
+   * `degraded: true` means adaptive orchestration did not run; the caller must
+   * fall back to the ordinary phase and report the degradation.
+   */
+  async blitzPhase(
+    params: {
+      engagement_id: string
+      phase: string
+      target: string
+      capabilities?: string[]
+      allowed_tools?: string[]
+      phase_index?: number
+      phase_total?: number
+      cache_mode?: string
+    },
+    timeoutMs = 2_100_000,
+  ): Promise<any> {
+    return this.sendRequest("blitz_phase", params, timeoutMs)
+  }
+
   async disconnect(): Promise<void> {
     this._disconnecting = true
     this.supervisor.cancelRecovery()

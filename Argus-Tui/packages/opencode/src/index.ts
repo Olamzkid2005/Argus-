@@ -26,6 +26,7 @@ import { TuiThreadCommand } from "./cli/cmd/tui/thread"
 import { AcpCommand } from "./cli/cmd/acp"
 import {
   ArgusAssessCommand,
+  ArgusBlitzCommand,
   ArgusDoctorCommand,
   ArgusReportCommand,
   ArgusResumeCommand,
@@ -143,6 +144,7 @@ const cli = yargs(args)
   .command(PluginCommand)
   .command(DbCommand)
   .command(ArgusAssessCommand)
+  .command(ArgusBlitzCommand)
   .command(ArgusDoctorCommand)
   .command(ArgusReportCommand)
   .command(ArgusResumeCommand)

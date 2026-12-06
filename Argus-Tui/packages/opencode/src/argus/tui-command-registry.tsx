@@ -20,7 +20,13 @@ export function ArgusCommandRegistry() {
   // inserts "/scan " (not "/assess "). Previously slashes[0] was always used,
   // funneling users who memorized "/scan" to "/assess".
   const argusCommands = getArgusTuiCommands().flatMap((cmd) => {
-    const needsTarget = cmd.name === "assess" || cmd.name === "recon" || cmd.name === "report" || cmd.name === "verify" || cmd.name === "open"
+    const needsTarget =
+      cmd.name === "assess" ||
+      cmd.name === "blitz" ||
+      cmd.name === "recon" ||
+      cmd.name === "report" ||
+      cmd.name === "verify" ||
+      cmd.name === "open"
     return cmd.slashes.map((slash) => ({
       namespace: "palette" as const,
       title: cmd.title,

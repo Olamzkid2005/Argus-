@@ -17,7 +17,7 @@ import type { Feature } from "../config/feature-flags"
 import type { ProgressEvent } from "../shared/progress"
 import type { WorkflowRunner, WorkflowRunResult } from "../workflow-runner"
 
-export type AssessmentMode = "assess" | "recon"
+export type AssessmentMode = "assess" | "recon" | "blitz"
 
 export interface AssessmentRequest {
   target: string
@@ -33,6 +33,11 @@ export interface AssessmentRequest {
   features?: Partial<Record<Feature, boolean>>
   /** Reuse an existing engagement instead of creating a fresh one. */
   engagementId?: string
+  /**
+   * Adaptive Blitz delegation. Implied by ``mode: "blitz"``; can also be set
+   * on its own by callers that keep the normal planning path.
+   */
+  blitz?: boolean
   /** "provider/model" selected by the operator; forwarded to the planner. */
   model?: string
   /** Cooperative stop, checked by the runner before each phase. */
@@ -104,11 +109,13 @@ export async function runAssessment(
     await switchModel(request.model)
   }
 
-  const useLLM = request.useLLM ?? (request.mode ? request.mode === "assess" : undefined)
+  const useLLM = request.useLLM ?? (request.mode ? request.mode !== "recon" : undefined)
+  const blitz = request.blitz ?? (request.mode === "blitz")
   const runner = deps.runner ?? new (await import("../workflow-runner")).WorkflowRunner()
   const result = await runner.run({
     target,
     useLLM,
+    blitz,
     cacheMode: request.cacheMode,
     verbose: request.verbose,
     workersPath: request.workersPath,

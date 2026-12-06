@@ -17,6 +17,19 @@ export type ProgressEvent =
   | { type: "tool_complete"; phaseId: string; tool: string; findings: number }
   | { type: "finding"; phaseId: string; severity: string; title: string }
   | { type: "analysis_progress"; current: number; total: number }
+  /**
+   * Adaptive Blitz orchestration activity — delegation decisions, agent
+   * status, waves and synthesis. One event so the TUI shows that Blitz
+   * actually activated its multi-agent system instead of leaving it invisible.
+   */
+  | {
+      type: "blitz_activity"
+      phaseId: string
+      kind: string
+      message: string
+      agentId?: string
+      role?: string
+    }
   // `observations` is the in-memory count before the store's rollup. Reporting
   // only one number let a run announce 27,188 findings over a store of 92.
   | { type: "scan_complete"; totalFindings: number; observations?: number }

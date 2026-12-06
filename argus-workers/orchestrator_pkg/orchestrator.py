@@ -98,6 +98,9 @@ class Orchestrator:
         self._timeout_reference: float | None = None
         self.trace_id = trace_id
         self.bug_bounty_mode = False
+        # Blitz is an explicit execution mode, never inferred from
+        # aggressiveness: the job payload asks for it or it stays off.
+        self.blitz_mode = False
         # Provenance of the run scope: whether a scope dictionary was explicitly
         # supplied (job payload or persisted engagement config). The attribute
         # values cannot say this on their own — an explicit ``{"mode":
@@ -413,6 +416,9 @@ class Orchestrator:
 
         aggressiveness = job.get("aggressiveness", DEFAULT_AGGRESSIVENESS)
         cache_mode = job.get("cache_mode")
+        self.blitz_mode = bool(job.get("blitz")) or str(
+            job.get("mode") or ""
+        ).lower() == "blitz"
         findings, recon_context = execute_recon_pipeline(
             self, target, job.get("budget", {}), aggressiveness,
             cache_mode=cache_mode,
@@ -901,6 +907,9 @@ class Orchestrator:
         )
 
         scan_aggressiveness = job.get("aggressiveness", DEFAULT_AGGRESSIVENESS)
+        self.blitz_mode = bool(job.get("blitz")) or str(
+            job.get("mode") or ""
+        ).lower() == "blitz"
         recon_context = job.get("recon_context") or load_recon_context(
             self.engagement_id
         )
@@ -1210,6 +1219,205 @@ class Orchestrator:
             logger.warning("Swarm specialists skipped (non-fatal): %s", e)
             return []
 
+    # ── Blitz: adaptive, LLM-directed multi-agent pass ────────────────────
+
+    #: Tool phase names the Blitz scanning pass draws its catalogue from.
+    BLITZ_SCAN_PHASES = ("scan", "deep_scan")
+
+    @staticmethod
+    def _blitz_recon_summary(recon_context) -> dict:
+        """Bounded recon facts a Blitz planner may read."""
+        if recon_context is None:
+            return {}
+        summary = {}
+        for key in (
+            "target_url",
+            "tech_stack",
+            "live_endpoints",
+            "api_endpoints",
+            "auth_endpoints",
+            "parameter_bearing_urls",
+            "crawled_paths",
+            "has_api",
+            "has_login_page",
+            "waf_detected",
+        ):
+            value = getattr(recon_context, key, None)
+            if value in (None, "", [], {}):
+                continue
+            if isinstance(value, (list, tuple)):
+                value = list(value)[:20]
+            summary[key] = value
+        return summary
+
+    @staticmethod
+    def _blitz_argv(definition, arguments: dict) -> list[str]:
+        """Map a subagent's argument object onto a tool's CLI arguments."""
+        argv: list[str] = []
+        target = arguments.get("target")
+        if isinstance(target, str) and target:
+            argv.append(target)
+        for param in getattr(definition, "parameters", None) or ():
+            name = getattr(param, "name", "")
+            if not name or name == "target":
+                continue
+            value = arguments.get(name)
+            if value in (None, "", False, []):
+                continue
+            flag = getattr(param, "flag", None)
+            if flag:
+                if value is True:
+                    argv.append(flag)
+                else:
+                    argv.extend([flag, str(value)])
+            else:
+                argv.append(str(value))
+        return argv
+
+    def _run_blitz_specialists(
+        self,
+        recon_context,
+        auth_config: dict | None = None,
+        targets: list[str] | None = None,
+    ) -> list[dict]:
+        """Run the adaptive Blitz supervisor for the scanning phase.
+
+        Unlike the fixed specialist swarm, the number and roles of subagents is
+        decided by the LLM for this target, and the supervisor can spawn further
+        waves after reviewing results. Activation is explicit (``blitz_mode``),
+        never inferred from aggressiveness or a legacy swarm flag.
+
+        Non-fatal by contract: any failure returns no findings and records the
+        degradation instead of pretending the phase was Blitz-orchestrated.
+        """
+        if not getattr(self, "blitz_mode", False):
+            return []
+        llm_client = getattr(self, "llm_client", None)
+        if not llm_client or not llm_client.is_available():
+            logger.warning(
+                "Blitz requested but the LLM is unavailable — the phase ran "
+                "without adaptive delegation"
+            )
+            emit_thinking(
+                self.engagement_id,
+                "Blitz degraded: no LLM available — adaptive delegation skipped",
+            )
+            return []
+        try:
+            from agent.blitz.models import BlitzLimits
+            from agent.blitz.supervisor import PhaseSupervisor
+            from llm_service import LLMService
+            from runtime import EngagementState
+            from runtime.rate_limiter import PER_HOST_LIMITER
+            from tool_definitions import TOOLS
+            from tools.effective_scope import resolve_effective_scope
+            from tools.scope_validator import ScopeValidator
+
+            effective = resolve_effective_scope(self.engagement_id)
+            scope_validator = ScopeValidator(
+                self.engagement_id,
+                effective.scope,
+                scope_resolved=True,
+                policy=effective.policy,
+            )
+        except Exception as exc:
+            logger.warning("Blitz skipped (scope/LLM wiring failed): %s", exc)
+            return []
+
+        catalogue = tuple(
+            {
+                "name": definition.name,
+                "description": definition.description or "",
+                "phases": list(definition.phases or ()),
+                "parameters": [
+                    {
+                        "name": getattr(param, "name", ""),
+                        "type": getattr(param, "type", "string"),
+                        "description": getattr(param, "description", ""),
+                        "required": bool(getattr(param, "required", False)),
+                    }
+                    for param in (definition.parameters or ())
+                ],
+            }
+            for definition in TOOLS.values()
+            if set(definition.phases or ()) & set(self.BLITZ_SCAN_PHASES)
+        )
+        target = (
+            getattr(recon_context, "target_url", None)
+            or (targets[0] if targets else "")
+        )
+        if not target:
+            return []
+
+        def _execute(name: str, arguments: dict, timeout: float):
+            definition = TOOLS.get(name)
+            argv = self._blitz_argv(definition, arguments) if definition else []
+            if not argv:
+                from tool_core.result import ToolStatus, UnifiedToolResult
+
+                return UnifiedToolResult(
+                    tool_name=name,
+                    target=str(arguments.get("target") or target),
+                    status=ToolStatus.SKIPPED,
+                    error_message=f"tool {name!r} is not in the Blitz catalogue",
+                )
+            return self.tool_runner.run(name, argv, timeout=int(timeout))
+
+        try:
+            existing = []
+            state = getattr(self, "state", None)
+            if state is not None and getattr(state, "findings", None):
+                existing = [dict(f) for f in list(state.findings)[:20]]
+        except Exception:
+            existing = []
+
+        supervisor = PhaseSupervisor(
+            engagement_id=self.engagement_id,
+            phase="scanning",
+            target=target,
+            llm_service=LLMService(llm_client=llm_client),
+            tool_executor=_execute,
+            tool_catalogue=catalogue,
+            scope_validator=scope_validator,
+            engagement_state=EngagementState(self.engagement_id),
+            rate_limiter=PER_HOST_LIMITER,
+            recon=self._blitz_recon_summary(recon_context),
+            prior_findings=tuple(existing),
+            capabilities=("vulnerability_scanning",),
+            limits=BlitzLimits.from_env(),
+            should_cancel=getattr(self, "_blitz_cancelled", None),
+        )
+        result = supervisor.run()
+        if result.degraded:
+            logger.warning(
+                "Blitz degraded for engagement %s: %s",
+                self.engagement_id,
+                result.degraded_reason,
+            )
+            emit_thinking(
+                self.engagement_id,
+                f"Blitz degraded: {result.degraded_reason}",
+            )
+            return []
+        normalized: list[dict] = []
+        for finding in result.findings:
+            norm = self._normalize_finding(
+                finding,
+                finding.get("source_tool") or finding.get("tool") or "blitz",
+            )
+            if norm:
+                norm.setdefault("source_agent", finding.get("source_agent", ""))
+                norm.setdefault("phase", "scanning")
+                normalized.append(norm)
+        if normalized:
+            logger.info(
+                "Blitz produced %d finding(s) across %d agent(s) for engagement %s",
+                len(normalized),
+                len(result.reports),
+                self.engagement_id,
+            )
+        return normalized
+
     def _run_scan_with_fallback(
         self,
         targets: list[str],
@@ -1356,6 +1564,15 @@ class Orchestrator:
             )
             self._merge_swarm_findings(findings, swarm_findings)
 
+            # ── Blitz: adaptive, LLM-directed delegation pass ──
+            # Explicit activation only (job requested Blitz). The supervisor
+            # decides agent count and roles for this target; a degraded run
+            # reports itself and contributes nothing rather than pretending.
+            blitz_findings = self._run_blitz_specialists(
+                recon_context, auth_config=auth_config, targets=targets
+            )
+            self._merge_swarm_findings(findings, blitz_findings)
+
             slog.tool_complete(
                 "scan_with_fallback", success=True, findings=len(findings)
             )
@@ -1427,6 +1644,18 @@ class Orchestrator:
             for sf in swarm_findings:
                 norm = self._normalize_finding(
                     sf, sf.get("source_tool") or sf.get("tool") or "swarm"
+                )
+                if norm:
+                    result.append(norm)
+
+            # The Blitz pass is part of the requested execution mode, not a
+            # reward for a successful agent path: a fallback scan still gets it.
+            blitz_findings = self._run_blitz_specialists(
+                recon_context, auth_config=auth_config, targets=targets
+            )
+            for bf in blitz_findings:
+                norm = self._normalize_finding(
+                    bf, bf.get("source_tool") or bf.get("tool") or "blitz"
                 )
                 if norm:
                     result.append(norm)

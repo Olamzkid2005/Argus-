@@ -32,7 +32,7 @@ export interface ReportExecutionProvenanceAction {
   outcome: string
   reasoning?: string
   identity?: string
-  source: "llm" | "deterministic" | "fallback"
+  source: "llm" | "deterministic" | "fallback" | "blitz"
   detail?: string
 }
 

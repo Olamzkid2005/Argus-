@@ -6,6 +6,7 @@
  *
  * Commands:
  *   /assess    — Run a full assessment against a target
+ *   /blitz     — Run an assessment with adaptive multi-agent execution
  *   /doctor    — Run health checks
  *   /recon     — Run reconnaissance workflow
  *   /verify    — Browser-verify a finding
@@ -72,6 +73,28 @@ const commands: ArgusTuiCommand[] = [
       const outcome = await assessmentLauncher({ target, mode: "assess", cacheMode })
       if (!outcome.result.success) throw new Error(outcome.result.error ?? "Assessment failed")
       return `Assessment completed against ${target}${cacheMode === "no_cache" ? " (no cache)" : cacheMode === "refresh" ? " (refresh cache)" : ""}`
+    },
+  },
+  {
+    name: "blitz",
+    title: "Run adaptive Blitz assessment",
+    description: "Run a full assessment where the LLM decides how many specialist subagents each phase needs",
+    slashes: ["blitz"],
+    needsTarget: true,
+    handler: async (args: string) => {
+      const { target, cacheMode } = parseAssessmentArgs(args)
+      if (!target) return "Usage: /blitz <target> [--no-cache] [--refresh-cache]"
+      const outcome = await assessmentLauncher({ target, mode: "blitz", cacheMode })
+      const degradations = outcome.result.degradations ?? []
+      const suffix = cacheMode === "no_cache" ? " (no cache)" : cacheMode === "refresh" ? " (refresh cache)" : ""
+      if (!outcome.result.success) {
+        throw new Error(outcome.result.error ?? "Blitz assessment failed")
+      }
+      // A run whose adaptive orchestration never activated is degradations, not
+      // a silent success: say so in the same line the operator reads.
+      return degradations.length > 0
+        ? `Blitz assessment completed against ${target}${suffix} with ${degradations.length} degraded step(s): ${degradations.slice(0, 3).join("; ")}`
+        : `Blitz assessment completed against ${target}${suffix}`
     },
   },
   {
@@ -366,6 +389,7 @@ const commands: ArgusTuiCommand[] = [
         // Assessment
         "**Assessment**",
         `  /assess <target>   ${all.find((c) => c.name === "assess")?.description ?? "Run assessment"}`,
+        `  /blitz <target>    ${all.find((c) => c.name === "blitz")?.description ?? "Adaptive multi-agent assessment"}`,
         `  /recon <target>    ${all.find((c) => c.name === "recon")?.description ?? "Run reconnaissance"}`,
         `  /stop              ${all.find((c) => c.name === "stop")?.description ?? "Stop the running assessment"}`,
         "",
