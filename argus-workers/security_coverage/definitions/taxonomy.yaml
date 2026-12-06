@@ -1,0 +1,1738 @@
+# Argus Security Coverage Taxonomy — version 1.0.0
+#
+# This file is the taxonomy. It describes *security objectives* Argus can reason
+# about, not what it happens to have installed. Capability and tool mappings
+# live in capability-mappings.yaml and are validated against the Phase 8 tool
+# registry; availability is derived, never hard-coded here.
+#
+# Rules for editing this file (enforced by security_coverage/taxonomy.py):
+#   * ids are stable. Renaming `name` is safe; changing an `id` is not. To
+#     retire an objective, set `deprecated: true` and `replaced_by:` — the id
+#     stays resolvable forever.
+#   * an objective id is DOMAIN.CATEGORY.OBJECTIVE, uppercase, dot-separated.
+#   * `status` is a declaration of intent, not a measurement:
+#       supported   — Argus has at least one mapped capability for it;
+#       planned     — deliberately not implemented yet, no mapping exists;
+#       unsupported — no Argus capability exists and none is planned.
+#     A supported objective that loses all mappings fails validation rather
+#     than silently reporting zero coverage.
+#   * `applies_to` decides applicability. An objective is never assumed to
+#     apply to every target.
+#   * `evidence` declares what has to be persisted before coverage may be
+#     called evidence-backed. Kinds: execution | finding | verification.
+#   * `frameworks` are cross-references, not a second hierarchy. Relationship
+#     vocabulary is defined per framework in frameworks.yaml.
+#   * bump `taxonomy_version` for any semantic change; the version is stored
+#     with persisted coverage annotations.
+
+taxonomy_version: "1.0.0"
+released_at: "2026-12-06"
+
+description: >-
+  Security coverage taxonomy for Argus assessments. Domains group categories,
+  categories group assessment objectives, and objectives declare target
+  applicability, required evidence and external framework cross-references.
+  Capability support is derived from the Phase 8 tool registry through the
+  reviewed mappings in capability-mappings.yaml.
+
+target_kinds:
+  - web
+  - api
+  - host
+  - network
+  - code
+  - cloud
+
+evidence_kinds:
+  - execution
+  - finding
+  - verification
+
+domains:
+  # ------------------------------------------------------------------------
+  - id: RECON
+    name: Reconnaissance and Attack Surface Discovery
+    description: >-
+      Discovery of what exists and is reachable. Discovery objectives are
+      satisfied by a successful execution; they do not by themselves assert
+      that any vulnerability class was tested.
+    categories:
+      - id: RECON.SURFACE
+        name: Attack Surface Enumeration
+        objectives:
+          - id: RECON.SURFACE.SUBDOMAIN_ENUM
+            name: Subdomain and hostname enumeration
+            description: >-
+              Enumerate hostnames belonging to the target organisation from
+              passive sources, DNS brute force and certificate transparency.
+            status: supported
+            applies_to: [web, network]
+            required_capabilities: [web_recon]
+            evidence:
+              - kind: execution
+                required: true
+                description: At least one enumeration tool completed.
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INFO-04
+                relationship: related
+                confidence: medium
+                note: WSTG enumerates applications on a web server; Argus enumerates hostnames.
+              - framework: mitre-attack
+                ref: T1590
+                relationship: related
+                confidence: medium
+
+          - id: RECON.SURFACE.PORT_SERVICE_DISCOVERY
+            name: Port and service discovery
+            description: >-
+              Identify listening TCP/UDP services on in-scope hosts.
+            status: supported
+            applies_to: [web, host, network]
+            required_capabilities: [port_scanning]
+            evidence:
+              - kind: execution
+                required: true
+                description: At least one port scan completed.
+            frameworks:
+              - framework: mitre-attack
+                ref: T1046
+                relationship: related
+                confidence: high
+              - framework: owasp-wstg
+                ref: WSTG-CONF-01
+                relationship: related
+                confidence: low
+
+          - id: RECON.SURFACE.CONTENT_DISCOVERY
+            name: Content and path discovery
+            description: >-
+              Discover reachable paths, files and crawled endpoints that are
+              not linked from the application root.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [content_discovery, web_recon]
+            evidence:
+              - kind: execution
+                required: true
+                description: At least one discovery or crawl tool completed.
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INFO-06
+                relationship: related
+                confidence: medium
+              - framework: mitre-attack
+                ref: T1595
+                relationship: related
+                confidence: low
+
+          - id: RECON.SURFACE.TECHNOLOGY_FINGERPRINT
+            name: Technology fingerprinting
+            description: >-
+              Identify servers, frameworks, languages and product versions
+              exposed by the target.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [technology_detection, http_probe]
+            evidence:
+              - kind: execution
+                required: true
+                description: At least one fingerprinting tool completed.
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INFO-08
+                relationship: related
+                confidence: medium
+              - framework: mitre-attack
+                ref: T1592
+                relationship: related
+                confidence: medium
+
+          - id: RECON.SURFACE.HTTP_SERVICE_PROBE
+            name: HTTP service probing
+            description: >-
+              Confirm which discovered hosts speak HTTP(S) and record status,
+              title and redirect behaviour.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [http_probe]
+            evidence:
+              - kind: execution
+                required: true
+                description: At least one HTTP probe completed.
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INFO-04
+                relationship: related
+                confidence: low
+
+          - id: RECON.SURFACE.ASSET_INVENTORY
+            name: Application asset inventory
+            description: >-
+              Correlate discovered hosts, ports, URLs and technologies into an
+              asset inventory for the engagement.
+            status: supported
+            applies_to: [web, api, network, cloud]
+            required_capabilities: [security_analysis, web_recon]
+            evidence:
+              - kind: execution
+                required: true
+                description: An inventory-building pass completed.
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INFO-10
+                relationship: related
+                confidence: low
+              - framework: mitre-attack
+                ref: T1590
+                relationship: related
+                confidence: low
+
+      - id: RECON.ASSETS
+        name: External Asset Exposure
+        objectives:
+          - id: RECON.ASSETS.CLOUD_PROVIDER_ENUM
+            name: Cloud provider enumeration
+            description: >-
+              Discover cloud-hosted assets and provider-specific endpoints
+              associated with the target.
+            status: supported
+            applies_to: [cloud]
+            required_capabilities: [cloud_enum]
+            evidence:
+              - kind: execution
+                required: true
+                description: At least one cloud enumeration tool completed.
+            frameworks:
+              - framework: mitre-attack
+                ref: T1580
+                relationship: related
+                confidence: medium
+
+          - id: RECON.ASSETS.CLOUD_BUCKET_EXPOSURE
+            name: Cloud storage bucket exposure
+            description: >-
+              Detect publicly reachable or listable object storage buckets and
+              record their permission state.
+            status: supported
+            applies_to: [cloud, web]
+            required_capabilities: [s3_scanning]
+            evidence:
+              - kind: execution
+                required: true
+                description: At least one object-storage scan completed.
+              - kind: finding
+                required: true
+                description: >-
+                  An exposure finding with persisted evidence. A clean scan is
+                  an execution, not an evidence-backed negative: Argus does not
+                  persist a negative bucket-state artifact.
+            finding_sources: [s3scanner, bucket_upload]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-CONF-11
+                relationship: equivalent
+                confidence: high
+              - framework: mitre-attack
+                ref: T1530
+                relationship: related
+                confidence: medium
+              - framework: cwe
+                ref: CWE-200
+                relationship: related
+                confidence: low
+
+          - id: RECON.ASSETS.AI_SURFACE_MAPPING
+            name: AI and LLM surface mapping
+            description: >-
+              Discover model-backed endpoints, chat surfaces and AI service
+              fingerprints exposed by the target application.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [ai_surface_mapping]
+            evidence:
+              - kind: execution
+                required: true
+                description: At least one AI surface mapping pass completed.
+            frameworks: []
+
+  # ------------------------------------------------------------------------
+  - id: WEB
+    name: Web Application Security
+    description: >-
+      Inspection and exercising of web application behaviour. Detection
+      objectives record what Argus looked for; verification objectives record
+      whether a finding was reproduced.
+    categories:
+      - id: WEB.INJECTION
+        name: Input Validation and Injection
+        objectives:
+          - id: WEB.INJECTION.SQL_INJECTION
+            name: SQL injection
+            description: >-
+              Test query, form and API parameters for injectable SQL by
+              differential response, error and time-based probes.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [sqli_detection]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+                description: A persisted SQL injection finding with evidence.
+              - kind: verification
+                required: true
+                description: >-
+                  A reproduced verification attempt naming the SQL injection
+                  contract and verifier.
+            verification_categories: [sql_injection]
+            finding_families: [SQLI]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INPV-05
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-89
+                relationship: equivalent
+                confidence: high
+              - framework: mitre-attack
+                ref: T1190
+                relationship: related
+                confidence: medium
+              - framework: owasp-asvs
+                ref: V1
+                relationship: related
+                confidence: medium
+                note: ASVS 5.0 chapter-level (Encoding and Sanitization).
+
+          - id: WEB.INJECTION.CROSS_SITE_SCRIPTING
+            name: Cross-site scripting
+            description: >-
+              Test reflected, stored and DOM contexts for executable script
+              injection and unescaped reflection.
+            status: supported
+            applies_to: [web]
+            required_capabilities: [xss_detection, browser_verification, vulnerability_scanning]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [xss_reflected, xss_stored]
+            finding_families: [XSS]
+            finding_types: [REFLECTED_XSS, STORED_XSS, DOM_BASED_XSS]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INPV-01
+                relationship: broader
+                confidence: high
+              - framework: owasp-wstg
+                ref: WSTG-INPV-02
+                relationship: broader
+                confidence: high
+              - framework: owasp-wstg
+                ref: WSTG-INPV-03
+                relationship: broader
+                confidence: high
+              - framework: cwe
+                ref: CWE-79
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-asvs
+                ref: V1
+                relationship: related
+                confidence: medium
+
+          - id: WEB.INJECTION.COMMAND_INJECTION
+            name: Operating system command injection
+            description: >-
+              Test parameters for shell metacharacter injection using
+              non-destructive reflection and timing differentials.
+            status: supported
+            applies_to: [web, host]
+            required_capabilities: [command_injection]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_families: [RCE]
+            finding_types: [COMMAND_INJECTION, TIME_BASED_COMMAND_INJECTION]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INPV-12
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-78
+                relationship: equivalent
+                confidence: high
+              - framework: mitre-attack
+                ref: T1059
+                relationship: related
+                confidence: medium
+
+          - id: WEB.INJECTION.SERVER_SIDE_REQUEST_FORGERY
+            name: Server-side request forgery
+            description: >-
+              Test parameters and API fields that fetch remote resources for
+              attacker-controlled destination resolution.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [ssrf_check]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [ssrf]
+            finding_families: [SSRF]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INPV-19
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-918
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-api-top10
+                ref: API7:2023
+                relationship: equivalent
+                confidence: high
+
+          - id: WEB.INJECTION.SERVER_SIDE_TEMPLATE_INJECTION
+            name: Server-side template injection
+            description: >-
+              Test template expressions for server-side evaluation using
+              arithmetic differentials only.
+            status: supported
+            applies_to: [web]
+            required_capabilities: [template_scanning]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_types: [SSTI]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INPV-18
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-1336
+                relationship: equivalent
+                confidence: high
+
+          - id: WEB.INJECTION.OPEN_REDIRECT
+            name: Open redirect
+            description: >-
+              Test redirect and return parameters for off-domain destination
+              control.
+            status: supported
+            applies_to: [web]
+            required_capabilities: [security_analysis]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [open_redirect]
+            finding_families: [OPEN_REDIRECT]
+            finding_types: [OPEN_REDIRECT]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-CLNT-04
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-601
+                relationship: equivalent
+                confidence: high
+
+          - id: WEB.INJECTION.PATH_TRAVERSAL
+            name: Path traversal and file inclusion
+            description: >-
+              Test file and path parameters for traversal outside the intended
+              directory.
+            status: planned
+            applies_to: [web]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [lfi]
+            finding_families: [LFI]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-ATHZ-01
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-22
+                relationship: equivalent
+                confidence: high
+            implementation_note: >-
+              The verification contracts exist, but no registered tool exposes
+              an LFI/traversal detection capability, so Argus cannot claim
+              detection coverage.
+
+          - id: WEB.INJECTION.HTTP_REQUEST_SMUGGLING
+            name: HTTP request smuggling
+            description: >-
+              Test front-end/back-end request parsing disagreement using
+              timing-safe differentials.
+            status: unsupported
+            applies_to: [web]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INPV-15
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-444
+                relationship: equivalent
+                confidence: high
+
+      - id: WEB.CONFIG
+        name: Configuration and Information Exposure
+        objectives:
+          - id: WEB.CONFIG.SECURITY_HEADERS
+            name: HTTP security headers
+            description: >-
+              Check for missing or weak security headers and permissive
+              browser-facing policy.
+            status: supported
+            applies_to: [web]
+            required_capabilities: [security_analysis]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+                description: >-
+                  A persisted header finding. Absence of a finding is not
+                  counted as a passing header assessment because Argus does not
+                  persist the negative observation.
+            finding_types:
+              - MISSING_HSTS
+              - MISSING_CSP
+              - WEAK_CSP
+              - MISSING_X_FRAME_OPTIONS
+              - MISSING_X_CONTENT_TYPE_OPTIONS
+              - MISSING_REFERRER_POLICY
+              - MISSING_PERMISSIONS_POLICY
+              - HSTS_MISSING_MAX_AGE
+              - HSTS_LOW_MAX_AGE
+              - HSTS_INVALID_MAX_AGE
+              - HSTS_MISSING_PRELOAD
+              - HSTS_MISSING_INCLUDE_SUBDOMAINS
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-CONF-07
+                relationship: related
+                confidence: medium
+              - framework: cwe
+                ref: CWE-16
+                relationship: related
+                confidence: low
+              - framework: owasp-asvs
+                ref: V13
+                relationship: related
+                confidence: medium
+
+          - id: WEB.CONFIG.SECURITY_MISCONFIGURATION
+            name: Security misconfiguration
+            description: >-
+              Detect default pages, exposed administrative interfaces, weak
+              platform configuration and known misconfiguration templates.
+            status: supported
+            applies_to: [web]
+            required_capabilities: [vulnerability_scanning, template_scanning]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_sources: [nikto, nuclei, wpscan, sn1per, web_scanner]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-CONF-02
+                relationship: related
+                confidence: medium
+              - framework: cwe
+                ref: CWE-16
+                relationship: equivalent
+                confidence: medium
+              - framework: owasp-api-top10
+                ref: API8:2023
+                relationship: related
+                confidence: low
+              - framework: owasp-asvs
+                ref: V13
+                relationship: related
+                confidence: medium
+
+          - id: WEB.CONFIG.INFORMATION_DISCLOSURE
+            name: Sensitive information disclosure
+            description: >-
+              Detect verbose errors, exposed backup files, source comments and
+              debug interfaces that reveal internals.
+            status: supported
+            applies_to: [web]
+            required_capabilities: [vulnerability_scanning, template_scanning]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_types:
+              - SERVER_INFO_DISCLOSURE
+              - STACK_TRACE_EXPOSURE
+              - EXPOSED_SENSITIVE_FILE
+              - EXPOSED_DEBUG_ENDPOINT
+              - DEBUG_MODE_ENABLED
+              - EMAIL_DISCLOSURE
+              - INTERNAL_IP_DISCLOSURE
+              - FRAMEWORK_VERSION_LEAK
+              - RESET_INFO_DISCLOSURE
+            finding_sources: [nikto, wpscan, nuclei]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-ERRH-01
+                relationship: related
+                confidence: medium
+              - framework: cwe
+                ref: CWE-200
+                relationship: equivalent
+                confidence: medium
+              - framework: owasp-asvs
+                ref: V14
+                relationship: related
+                confidence: low
+
+          - id: WEB.CONFIG.CORS_POLICY
+            name: Cross-origin resource sharing policy
+            description: >-
+              Check whether CORS reflects arbitrary origins or grants
+              credentials to untrusted origins.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [security_analysis]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_types: [REFLECTED_ORIGIN_CORS, WILDCARD_CORS]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-CLNT-07
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-942
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-asvs
+                ref: V13
+                relationship: related
+                confidence: low
+
+  # ------------------------------------------------------------------------
+  - id: API
+    name: API Security
+    description: >-
+      API-specific surface discovery and authorization behaviour.
+    categories:
+      - id: API.SPEC
+        name: API Surface and Specification
+        objectives:
+          - id: API.SPEC.DOCUMENTATION_EXPOSURE
+            name: API documentation exposure
+            description: >-
+              Detect reachable OpenAPI/Swagger and related specification
+              documents that describe the API surface.
+            status: supported
+            applies_to: [api]
+            required_capabilities: [api_docs_analysis]
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: owasp-api-top10
+                ref: API9:2023
+                relationship: related
+                confidence: medium
+              - framework: cwe
+                ref: CWE-200
+                relationship: related
+                confidence: low
+
+          - id: API.SPEC.ENDPOINT_DISCOVERY
+            name: API endpoint discovery
+            description: >-
+              Enumerate API routes and parameter names, including hidden
+              parameters, for the in-scope application.
+            status: supported
+            applies_to: [api]
+            required_capabilities: [api_probing]
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-INFO-06
+                relationship: related
+                confidence: medium
+              - framework: owasp-api-top10
+                ref: API9:2023
+                relationship: related
+                confidence: medium
+
+          - id: API.SPEC.GRAPHQL_TESTING
+            name: GraphQL assessment
+            description: >-
+              Inspect GraphQL endpoints for introspection exposure, field
+              suggestions and unsafe query behaviour.
+            status: supported
+            applies_to: [api]
+            required_capabilities: [graphql_assessment]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_types: [GRAPHQL_INTROSPECTION_EXPOSED]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-APIT-01
+                relationship: equivalent
+                confidence: high
+
+      - id: API.AUTHZ
+        name: API Authorization
+        objectives:
+          - id: API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION
+            name: Broken object level authorization
+            description: >-
+              Verify that an object identifier belonging to one identity cannot
+              be read or mutated by another identity.
+            status: supported
+            applies_to: [api, web]
+            required_capabilities: [browser_verification]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [bola]
+            finding_families: [BOLA, IDOR]
+            finding_types: [BOLA, IDOR]
+            frameworks:
+              - framework: owasp-api-top10
+                ref: API1:2023
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-wstg
+                ref: WSTG-ATHZ-04
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-639
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-asvs
+                ref: V8
+                relationship: related
+                confidence: medium
+
+          - id: API.AUTHZ.BROKEN_FUNCTION_LEVEL_AUTHORIZATION
+            name: Broken function level authorization
+            description: >-
+              Verify that lower-privileged identities cannot invoke
+              administrative or higher-privileged operations.
+            status: planned
+            applies_to: [api]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            frameworks:
+              - framework: owasp-api-top10
+                ref: API5:2023
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-wstg
+                ref: WSTG-ATHZ-02
+                relationship: related
+                confidence: medium
+              - framework: cwe
+                ref: CWE-862
+                relationship: equivalent
+                confidence: high
+
+          - id: API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION
+            name: Object property level authorization
+            description: >-
+              Verify that fields which an identity may not read or write are
+              not exposed or mass-assignable through API objects.
+            status: planned
+            applies_to: [api]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            frameworks:
+              - framework: owasp-api-top10
+                ref: API3:2023
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-915
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-asvs
+                ref: V8
+                relationship: related
+                confidence: low
+
+  # ------------------------------------------------------------------------
+  - id: AUTHN
+    name: Authentication and Identity
+    description: >-
+      Identity establishment, credential policy and token trust.
+    categories:
+      - id: AUTHN.CREDENTIALS
+        name: Credentials and Account Policy
+        objectives:
+          - id: AUTHN.CREDENTIALS.DEFAULT_CREDENTIALS
+            name: Default and weak credentials
+            description: >-
+              Test authentication endpoints for vendor default or trivially
+              guessable credentials.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [auth_detection, security_analysis]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_types: [DEFAULT_CREDENTIALS]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-ATHN-02
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-1392
+                relationship: equivalent
+                confidence: high
+              - framework: mitre-attack
+                ref: T1078
+                relationship: related
+                confidence: medium
+
+          - id: AUTHN.CREDENTIALS.WEAK_PASSWORD_POLICY
+            name: Weak password policy
+            description: >-
+              Assess minimum length, complexity, reuse and expiry policy at
+              registration and password change.
+            status: planned
+            applies_to: [web, api]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-ATHN-07
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-521
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-asvs
+                ref: V6
+                relationship: related
+                confidence: medium
+
+          - id: AUTHN.CREDENTIALS.ACCOUNT_ENUMERATION
+            name: Account enumeration
+            description: >-
+              Test whether responses reveal which accounts or email addresses
+              exist.
+            status: planned
+            applies_to: [web, api]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-IDNT-04
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-204
+                relationship: equivalent
+                confidence: high
+
+      - id: AUTHN.TOKENS
+        name: Authentication Tokens
+        objectives:
+          - id: AUTHN.TOKENS.JWT_WEAKNESS
+            name: JWT trust weaknesses
+            description: >-
+              Test JSON Web Tokens for algorithm confusion, missing signature
+              verification and tampering acceptance.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [jwt_analysis]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [jwt]
+            finding_families: [JWT]
+            finding_types: [JWT_WEAKNESS]
+            frameworks:
+              - framework: cwe
+                ref: CWE-347
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-api-top10
+                ref: API2:2023
+                relationship: related
+                confidence: medium
+              - framework: owasp-asvs
+                ref: V9
+                relationship: related
+                confidence: medium
+
+  # ------------------------------------------------------------------------
+  - id: SESS
+    name: Session Management
+    description: >-
+      Session token handling, cookie policy and session lifecycle.
+    categories:
+      - id: SESS.COOKIES
+        name: Cookie and Token Storage
+        objectives:
+          - id: SESS.COOKIES.COOKIE_ATTRIBUTES
+            name: Session cookie attributes
+            description: >-
+              Check Secure, HttpOnly, SameSite and scope attributes on session
+              cookies.
+            status: supported
+            applies_to: [web]
+            required_capabilities: [security_analysis]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_types: [INSECURE_COOKIE]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-SESS-02
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-614
+                relationship: equivalent
+                confidence: medium
+              - framework: cwe
+                ref: CWE-1004
+                relationship: related
+                confidence: medium
+              - framework: owasp-asvs
+                ref: V7
+                relationship: related
+                confidence: medium
+
+      - id: SESS.LIFECYCLE
+        name: Session Lifecycle
+        objectives:
+          - id: SESS.LIFECYCLE.SESSION_FIXATION
+            name: Session fixation
+            description: >-
+              Test whether the server adopts a client-supplied session
+              identifier instead of issuing a fresh one at authentication.
+            status: supported
+            applies_to: [web]
+            required_capabilities: [session_hijack_attempt]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_types: [SESSION_FIXATION, SESSION_HIJACK]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-SESS-03
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-384
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-asvs
+                ref: V7
+                relationship: related
+                confidence: medium
+
+          - id: SESS.LIFECYCLE.SESSION_ID_PREDICTABILITY
+            name: Session identifier predictability
+            description: >-
+              Probe whether neighbouring session identifiers are accepted,
+              which indicates enumerable or guessable sessions.
+            status: supported
+            applies_to: [web]
+            required_capabilities: [session_hijack_attempt]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_types: [SESSION_HIJACK]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-SESS-01
+                relationship: related
+                confidence: medium
+              - framework: cwe
+                ref: CWE-330
+                relationship: related
+                confidence: medium
+              - framework: owasp-asvs
+                ref: V7
+                relationship: related
+                confidence: low
+
+          - id: SESS.LIFECYCLE.CSRF
+            name: Cross-site request forgery
+            description: >-
+              Verify that state-changing requests require a token or other
+              non-forgeable proof of user intent.
+            status: planned
+            applies_to: [web]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [csrf]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-SESS-05
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-352
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-asvs
+                ref: V7
+                relationship: related
+                confidence: medium
+
+          - id: SESS.LIFECYCLE.LOGOUT_AND_TIMEOUT
+            name: Logout and session timeout
+            description: >-
+              Check that logout invalidates the session server-side and that
+              idle and absolute timeouts are enforced.
+            status: unsupported
+            applies_to: [web]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-SESS-06
+                relationship: broader
+                confidence: high
+              - framework: owasp-wstg
+                ref: WSTG-SESS-07
+                relationship: broader
+                confidence: high
+              - framework: cwe
+                ref: CWE-613
+                relationship: equivalent
+                confidence: high
+
+  # ------------------------------------------------------------------------
+  - id: AUTHZ
+    name: Authorization and Access Control
+    description: >-
+      Whether an authenticated identity can perform only the actions it is
+      entitled to.
+    categories:
+      - id: AUTHZ.ACCESS_CONTROL
+        name: Access Control Enforcement
+        objectives:
+          - id: AUTHZ.ACCESS_CONTROL.PRIVILEGE_ESCALATION
+            name: Privilege escalation
+            description: >-
+              Verify that a lower-privileged identity cannot cross a role
+              boundary into administrative functionality.
+            status: supported
+            applies_to: [web]
+            required_capabilities: [browser_verification]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [privilege_escalation]
+            finding_types: [PRIVILEGE_ESCALATION, PRIV_ESC]
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-ATHZ-03
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-269
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-asvs
+                ref: V8
+                relationship: related
+                confidence: medium
+
+          - id: AUTHZ.ACCESS_CONTROL.BROKEN_ACCESS_CONTROL
+            name: Broken access control (general)
+            description: >-
+              Systematic role-by-route access matrix testing across all
+              discovered endpoints.
+            status: unsupported
+            applies_to: [web, api]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-ATHZ-02
+                relationship: related
+                confidence: medium
+              - framework: cwe
+                ref: CWE-862
+                relationship: related
+                confidence: medium
+              - framework: owasp-asvs
+                ref: V8
+                relationship: related
+                confidence: low
+
+  # ------------------------------------------------------------------------
+  - id: DATA
+    name: Data Protection and Information Disclosure
+    description: >-
+      Exposure of secrets, personal data and sensitive values.
+    categories:
+      - id: DATA.PROTECTION
+        name: Sensitive Data Handling
+        objectives:
+          - id: DATA.PROTECTION.SECRETS_IN_SOURCE
+            name: Secrets committed to source
+            description: >-
+              Detect credentials, API keys and private keys committed to the
+              in-scope repository.
+            status: supported
+            applies_to: [code]
+            required_capabilities: [secret_detection]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [secrets]
+            finding_families: [EXPOSED_SECRET]
+            finding_types: [EXPOSED_SECRET, COMMITTED_SECRET]
+            frameworks:
+              - framework: cwe
+                ref: CWE-798
+                relationship: equivalent
+                confidence: high
+              - framework: mitre-attack
+                ref: T1552.001
+                relationship: related
+                confidence: medium
+              - framework: owasp-asvs
+                ref: V14
+                relationship: related
+                confidence: low
+
+          - id: DATA.PROTECTION.SENSITIVE_DATA_EXPOSURE
+            name: Sensitive data in responses
+            description: >-
+              Check API and page responses for unintended exposure of personal
+              or sensitive fields.
+            status: planned
+            applies_to: [web, api]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            frameworks:
+              - framework: cwe
+                ref: CWE-200
+                relationship: equivalent
+                confidence: medium
+              - framework: owasp-asvs
+                ref: V14
+                relationship: related
+                confidence: medium
+
+          - id: DATA.PROTECTION.PII_HANDLING
+            name: Personal data handling
+            description: >-
+              Assess whether personal data is collected, retained and
+              transmitted according to a declared policy.
+            status: unsupported
+            applies_to: [web, api]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: cwe
+                ref: CWE-359
+                relationship: related
+                confidence: low
+              - framework: owasp-asvs
+                ref: V14
+                relationship: related
+                confidence: low
+
+  # ------------------------------------------------------------------------
+  - id: CRYPTO
+    name: Cryptography and Transport Security
+    description: >-
+      Transport encryption and key material handling.
+    categories:
+      - id: CRYPTO.TRANSPORT
+        name: Transport Security
+        objectives:
+          - id: CRYPTO.TRANSPORT.TLS_CONFIGURATION
+            name: TLS configuration
+            description: >-
+              Assess protocol versions, cipher suites, certificate validity
+              and HSTS for in-scope web endpoints.
+            status: supported
+            applies_to: [web, host]
+            required_capabilities: [vulnerability_scanning]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_types:
+              - WEAK_TLS_VERSION
+              - WEAK_SSL_CIPHER
+              - EXPIRED_SSL_CERTIFICATE
+              - SELF_SIGNED_CERTIFICATE
+              - SSL_CERT_EXPIRING_SOON
+              - MISSING_SAN
+              - MISSING_HSTS
+              - HSTS_LOW_MAX_AGE
+              - HSTS_MISSING_MAX_AGE
+              - HSTS_INVALID_MAX_AGE
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-CRYP-01
+                relationship: equivalent
+                confidence: high
+              - framework: cwe
+                ref: CWE-326
+                relationship: related
+                confidence: medium
+              - framework: cwe
+                ref: CWE-295
+                relationship: related
+                confidence: medium
+              - framework: owasp-asvs
+                ref: V12
+                relationship: related
+                confidence: medium
+
+      - id: CRYPTO.KEYS
+        name: Key Management
+        objectives:
+          - id: CRYPTO.KEYS.KEY_MANAGEMENT
+            name: Cryptographic key management
+            description: >-
+              Assess key generation, rotation, storage and separation of
+              duties for application cryptography.
+            status: unsupported
+            applies_to: [code, cloud]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: cwe
+                ref: CWE-320
+                relationship: related
+                confidence: medium
+              - framework: owasp-asvs
+                ref: V11
+                relationship: related
+                confidence: low
+
+  # ------------------------------------------------------------------------
+  - id: CODE
+    name: Code and Supply Chain Security
+    description: >-
+      Static analysis of in-scope source and dependency risk.
+    categories:
+      - id: CODE.SAST
+        name: Static Analysis
+        objectives:
+          - id: CODE.SAST.STATIC_ANALYSIS
+            name: Static application security testing
+            description: >-
+              Analyse in-scope source for injection, unsafe deserialization,
+              cryptographic misuse and other code-level weaknesses.
+            status: supported
+            applies_to: [code]
+            required_capabilities: [sast]
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: owasp-asvs
+                ref: V15
+                relationship: related
+                confidence: medium
+              - framework: owasp-top10
+                ref: A03:2021
+                relationship: related
+                confidence: medium
+
+      - id: CODE.DEPS
+        name: Dependency and Supply Chain Risk
+        objectives:
+          - id: CODE.DEPS.VULNERABLE_DEPENDENCIES
+            name: Vulnerable dependencies
+            description: >-
+              Identify third-party packages with known vulnerable versions and
+              report the resolved version.
+            status: supported
+            applies_to: [code]
+            required_capabilities: [sca]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_sources: [trivy, npm-audit, pip-audit]
+            frameworks:
+              - framework: cwe
+                ref: CWE-1104
+                relationship: related
+                confidence: medium
+              - framework: cwe
+                ref: CWE-937
+                relationship: related
+                confidence: medium
+              - framework: owasp-top10
+                ref: A06:2021
+                relationship: equivalent
+                confidence: high
+
+          - id: CODE.DEPS.MALICIOUS_DEPENDENCY
+            name: Malicious or typosquatted dependency
+            description: >-
+              Detect packages impersonating trusted names or carrying embedded
+              malicious install scripts.
+            status: unsupported
+            applies_to: [code]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: cwe
+                ref: CWE-506
+                relationship: equivalent
+                confidence: medium
+
+  # ------------------------------------------------------------------------
+  - id: NET
+    name: Network and Host Security
+    description: >-
+      Network-exposed services and host-level posture.
+    categories:
+      - id: NET.NETWORK
+        name: Network Exposure
+        objectives:
+          - id: NET.NETWORK.EXPOSED_SERVICES
+            name: Exposed network services
+            description: >-
+              Enumerate reachable services and their listening ports across the
+              approved network scope.
+            status: supported
+            applies_to: [host, network, web]
+            required_capabilities: [port_scanning]
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: mitre-attack
+                ref: T1046
+                relationship: related
+                confidence: high
+              - framework: owasp-wstg
+                ref: WSTG-CONF-01
+                relationship: related
+                confidence: low
+
+          - id: NET.NETWORK.SERVICE_VERSION_DETECTION
+            name: Service version detection
+            description: >-
+              Identify product and version banners for exposed services to
+              support patch-level reasoning.
+            status: supported
+            applies_to: [host, network]
+            required_capabilities: [port_scanning]
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: mitre-attack
+                ref: T1592
+                relationship: related
+                confidence: medium
+
+      - id: NET.HOST
+        name: Host Posture
+        objectives:
+          - id: NET.HOST.OS_HARDENING
+            name: Operating system hardening
+            description: >-
+              Assess host hardening baselines including password policy,
+              services, permissions and kernel settings.
+            status: unsupported
+            applies_to: [host]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: cwe
+                ref: CWE-16
+                relationship: related
+                confidence: low
+
+          - id: NET.HOST.PATCH_MANAGEMENT
+            name: Host patch management
+            description: >-
+              Identify missing operating system and service patches on reachable
+              hosts.
+            status: planned
+            applies_to: [host]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: cwe
+                ref: CWE-1104
+                relationship: related
+                confidence: low
+
+  # ------------------------------------------------------------------------
+  - id: CLOUD
+    name: Cloud and Infrastructure Security
+    description: >-
+      Cloud metadata, storage and infrastructure configuration.
+    categories:
+      - id: CLOUD.METADATA
+        name: Cloud Metadata
+        objectives:
+          - id: CLOUD.METADATA.METADATA_SERVICE_EXPOSURE
+            name: Instance metadata service exposure
+            description: >-
+              Determine whether the cloud instance metadata service is
+              reachable from the assessed surface.
+            status: supported
+            applies_to: [cloud, host]
+            required_capabilities: [cloud_metadata_probe]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_sources: [cloud_metadata_probe]
+            frameworks:
+              - framework: mitre-attack
+                ref: T1552.005
+                relationship: related
+                confidence: high
+              - framework: cwe
+                ref: CWE-918
+                relationship: related
+                confidence: medium
+              - framework: owasp-top10
+                ref: A10:2021
+                relationship: related
+                confidence: medium
+
+      - id: CLOUD.STORAGE
+        name: Cloud Storage
+        objectives:
+          - id: CLOUD.STORAGE.STORAGE_ACCESS_CONTROL
+            name: Object storage access control
+            description: >-
+              Check object storage ACLs and policies for public read, public
+              list or anonymous write.
+            status: supported
+            applies_to: [cloud]
+            required_capabilities: [s3_scanning]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_sources: [s3scanner, bucket_upload]
+            frameworks:
+              - framework: cwe
+                ref: CWE-732
+                relationship: equivalent
+                confidence: high
+              - framework: mitre-attack
+                ref: T1530
+                relationship: related
+                confidence: medium
+              - framework: owasp-wstg
+                ref: WSTG-CONF-11
+                relationship: related
+                confidence: medium
+
+      - id: CLOUD.CONFIG
+        name: Cloud Configuration
+        objectives:
+          - id: CLOUD.CONFIG.INFRASTRUCTURE_CONFIGURATION
+            name: Cloud infrastructure configuration review
+            description: >-
+              Assess cloud IAM, network and logging configuration against a
+              hardening baseline.
+            status: planned
+            applies_to: [cloud]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: cwe
+                ref: CWE-16
+                relationship: related
+                confidence: low
+              - framework: owasp-asvs
+                ref: V13
+                relationship: related
+                confidence: low
+
+  # ------------------------------------------------------------------------
+  - id: BIZ
+    name: Business Logic Security
+    description: >-
+      Abuse of intended workflows and file handling.
+    categories:
+      - id: BIZ.LOGIC
+        name: Business Logic
+        objectives:
+          - id: BIZ.LOGIC.BUSINESS_FLOW_ABUSE
+            name: Business flow abuse
+            description: >-
+              Test whether intended workflows can be repeated, reordered or
+              automated beyond their intended use.
+            status: planned
+            applies_to: [web, api]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            frameworks:
+              - framework: owasp-api-top10
+                ref: API6:2023
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-wstg
+                ref: WSTG-BUSL-06
+                relationship: related
+                confidence: medium
+              - framework: cwe
+                ref: CWE-840
+                relationship: equivalent
+                confidence: medium
+
+          - id: BIZ.LOGIC.FILE_UPLOAD_HANDLING
+            name: File upload handling
+            description: >-
+              Test whether uploaded files are validated for type, size and
+              content and stored outside executable paths.
+            status: planned
+            applies_to: [web]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            frameworks:
+              - framework: owasp-wstg
+                ref: WSTG-BUSL-08
+                relationship: broader
+                confidence: high
+              - framework: owasp-wstg
+                ref: WSTG-BUSL-09
+                relationship: broader
+                confidence: high
+              - framework: cwe
+                ref: CWE-434
+                relationship: equivalent
+                confidence: high
+              - framework: owasp-asvs
+                ref: V5
+                relationship: related
+                confidence: low
+
+  # ------------------------------------------------------------------------
+  - id: MONITOR
+    name: Security Monitoring and Detection
+    description: >-
+      Whether the target can observe and retain evidence of attacks.
+    categories:
+      - id: MONITOR.DETECTION
+        name: Detection Capability
+        objectives:
+          - id: MONITOR.DETECTION.SECURITY_LOGGING
+            name: Security logging
+            description: >-
+              Assess whether authentication, authorization and administrative
+              events are logged with sufficient context.
+            status: unsupported
+            applies_to: [web, api, host]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: cwe
+                ref: CWE-778
+                relationship: equivalent
+                confidence: medium
+              - framework: owasp-asvs
+                ref: V16
+                relationship: related
+                confidence: medium
+
+          - id: MONITOR.DETECTION.INTRUSION_DETECTION
+            name: Intrusion detection coverage
+            description: >-
+              Assess whether network or host intrusion detection observes
+              common attack behaviour.
+            status: unsupported
+            applies_to: [host, network]
+            required_capabilities: []
+            evidence:
+              - kind: execution
+                required: true
+            frameworks:
+              - framework: cwe
+                ref: CWE-778
+                relationship: related
+                confidence: low
+
+  # ------------------------------------------------------------------------
+  - id: AI
+    name: AI and LLM Application Security
+    description: >-
+      Model-backed surfaces exposed by the target application.
+    categories:
+      - id: AI.SURFACE
+        name: AI Application Surface
+        objectives:
+          - id: AI.SURFACE.MODEL_ENDPOINT_DISCOVERY
+            name: Model endpoint discovery
+            description: >-
+              Identify chat, completion and embedding endpoints and the
+              provider contract they expose.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [ai_surface_mapping]
+            evidence:
+              - kind: execution
+                required: true
+            frameworks: []
+
+          - id: AI.SURFACE.PROMPT_INJECTION_TESTING
+            name: Prompt injection testing
+            description: >-
+              Send instruction-overriding prompts to assess whether model
+              behaviour can be diverted from its intended task.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [ai_vulnerability_testing]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+            finding_sources: [ai_vuln_scanner]
+            frameworks:
+              - framework: owasp-llm-top10
+                ref: LLM01
+                relationship: equivalent
+                confidence: medium
+              - framework: cwe
+                ref: CWE-1427
+                relationship: related
+                confidence: low
