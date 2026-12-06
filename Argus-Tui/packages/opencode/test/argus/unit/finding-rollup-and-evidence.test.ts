@@ -251,6 +251,11 @@ describe("EngagementStore — inventory rows and response evidence", () => {
     legacy.close()
 
     const reopened = new EngagementStore(rootPath)
+    const reopenedEncryption = EngagementStore.encryptionEnabled
+    // This test owns the plaintext schema migration; the 2→3 encryption
+    // migration is covered separately. Pin the reopened store so a master key
+    // left by an earlier test cannot take this DB down the encryption path.
+    EngagementStore.encryptionEnabled = false
     try {
       const loaded = reopened.getFindings(eng.id)
       expect(loaded).toHaveLength(1)
@@ -268,6 +273,7 @@ describe("EngagementStore — inventory rows and response evidence", () => {
 
       expect(reopened.getFindings(eng.id)[0].responseEvidence).toEqual(observed)
     } finally {
+      EngagementStore.encryptionEnabled = reopenedEncryption
       reopened.close()
     }
   })

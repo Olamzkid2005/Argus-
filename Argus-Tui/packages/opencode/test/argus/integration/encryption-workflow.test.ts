@@ -208,6 +208,53 @@ itOnMac(
   30_000,
 )
 
+itOnMac(
+  "migrates a plaintext engagement that was already read in the same store",
+  async () => {
+    const dbPath = makeStorePath(tempDir)
+    const now = new Date().toISOString()
+
+    const store1 = new EngagementStore(dbPath)
+    withoutEncryption()
+    const eng = store1.createEngagement("https://read-then-encrypt.com", "assessment")
+    store1.saveFindings(eng.id, [{
+      id: "find-read-1", title: "Pre-migration", severity: 2, confidence: 2,
+      status: "PENDING", description: "plaintext", tool: "nuclei", phase: "p1",
+      created_at: now, updated_at: now,
+    }])
+    store1.close()
+
+    await EncryptionManager.requireMasterKey()
+    const store2 = new EngagementStore(dbPath)
+    withEncryption()
+
+    // Reading first caches the open plaintext handle. The next write must
+    // close it before the migration renames the database out from under it.
+    expect(store2.getFindings(eng.id)).toHaveLength(1)
+    store2.saveFindings(eng.id, [{
+      id: "find-read-2", title: "Post-migration", severity: 3, confidence: 2,
+      status: "PENDING", description: "encrypted now", tool: "nuclei", phase: "p2",
+      created_at: now, updated_at: now,
+    }])
+
+    expect(store2.getEngagement(eng.id)!.storageVersion).toBe(3)
+    expect(store2.getFindings(eng.id).map((f) => f.title).sort()).toEqual([
+      "Post-migration",
+      "Pre-migration",
+    ])
+    store2.close()
+
+    // The migrated file must decrypt cleanly with a freshly loaded key.
+    EncryptionManager.clearCache()
+    await EncryptionManager.requireMasterKey()
+    const store3 = new EngagementStore(dbPath)
+    withEncryption()
+    expect(store3.getFindings(eng.id)).toHaveLength(2)
+    store3.close()
+  },
+  30_000,
+)
+
 // ═══════════════════════════════════════════════
 // 3. Master key cache expiry (mid-assessment recovery)
 // ═══════════════════════════════════════════════

@@ -867,6 +867,10 @@ export class EngagementStore implements IEngagementStore {
         )
       }
 
+      // A read may already have cached the open plaintext handle. Close it
+      // before the file is renamed and its WAL removed; reusing that handle
+      // would write into a database that no longer exists (SQLITE_IOERR).
+      this._evictEngagementDb(engagementId)
       if (existsSync(engPath)) {
         this._migratePlaintextToEncrypted(engPath, masterKey, engagementId)
       }
@@ -1036,6 +1040,18 @@ export class EngagementStore implements IEngagementStore {
         console.warn(`[store] Migration: failed to insert workflow_snapshot ${row.id}:`, (err as Error).message)
       }
     }
+  }
+
+  /** Close and forget one cached per-engagement DB handle. */
+  private _evictEngagementDb(engagementId: string): void {
+    const entry = this.engagementDbs.get(engagementId)
+    if (!entry) return
+    if (entry.encryptedHandle) {
+      try { entry.encryptedHandle.close() } catch { /* best-effort */ }
+    } else {
+      try { entry.db.close() } catch { /* already closed */ }
+    }
+    this.engagementDbs.delete(engagementId)
   }
 
   /**

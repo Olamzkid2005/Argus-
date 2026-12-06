@@ -139,7 +139,7 @@ function getMacKeychain(): MacKeychain {
     )
   }
 
-  const { dlopen, ptr, CString } = ffi
+  const { dlopen, ptr, toArrayBuffer } = ffi
 
   const lib = dlopen("/System/Library/Frameworks/Security.framework/Security", {
     SecKeychainAddGenericPassword: {
@@ -222,9 +222,11 @@ function getMacKeychain(): MacKeychain {
       const pwLen = passLenBuf.readUInt32LE(0)
       const pwPtr = Number(passDataBuf.readBigUInt64LE(0))
 
-      // Read the password data at the returned pointer (null-terminated)
-      // CString(ptr) reads until null terminator — safe because we stored a hex string
-      const password = new CString(pwPtr as any).toString()
+      // Read exactly the bytes SecKeychain returned. CString(ptr) reads until a
+      // NUL, but the stored password is length-delimited and has no terminator;
+      // reading past pwLen pulled adjacent heap into the key string, producing
+      // an intermittently longer master key and unreadable databases.
+      const password = Buffer.from(toArrayBuffer(pwPtr as any, 0, pwLen)).toString("utf-8")
 
       // Free the allocated memory (pass raw pointer as bigint)
       ;(sym.SecKeychainItemFreeContent as any)(null, pwPtr)
@@ -706,6 +708,12 @@ export class EncryptionManager {
     if (hex === null) return null
 
     const key = Buffer.from(hex, "hex")
+    if (key.length !== KEY_LEN) {
+      throw new EncryptionError(
+        `Master key in the OS keychain is malformed (${key.length} bytes, expected ${KEY_LEN}).`,
+        "KEY_CORRUPT",
+      )
+    }
     this.cachedKey = { key, obtainedAt: Date.now() }
     return key
   }
