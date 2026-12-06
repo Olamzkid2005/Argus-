@@ -32,7 +32,7 @@ class TestBuildParser:
         subparsers = actions[0].choices
         assert set(subparsers.keys()) == {
             "assess", "init", "scan", "report", "list", "health", "resume", "trends",
-            "verify", "graph-coverage", "coverage",
+            "verify", "graph-coverage", "coverage", "lifecycle",
         }
 
     def test_main_no_command_prints_help(self):

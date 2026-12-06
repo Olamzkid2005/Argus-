@@ -788,6 +788,23 @@ def get_continuity_journal(
         return _journal
 
 
+def open_continuity_journal() -> ContinuityJournal:
+    """Return an uncached journal the caller owns and must close.
+
+    Read-only callers (engagement closeout, the pre-gate) should not populate or
+    take ownership of the process-wide journal: doing so changes the store a
+    running worker later resolves, which is a side effect a *read* must not
+    have. Callers close the returned SQLite handle when they are done.
+
+    Selection matches :func:`get_continuity_journal`: local mode or a missing
+    ``DATABASE_URL`` means SQLite.
+    """
+    backend = "postgres" if postgres_available() else "sqlite"
+    return (
+        SQLiteContinuityJournal() if backend == "sqlite" else PostgresContinuityJournal()
+    )
+
+
 def reset_continuity_journal() -> None:
     """Drop the process-wide journal (tests, or switching backend)."""
     global _journal

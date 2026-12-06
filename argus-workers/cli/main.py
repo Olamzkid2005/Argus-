@@ -14,6 +14,7 @@ from cli.cmd import (
     graph_coverage,
     health,
     init,
+    lifecycle,
     report,
     resume,
     scan,
@@ -348,6 +349,65 @@ def build_parser() -> argparse.ArgumentParser:
         help="Create planner frontier/todo work for the reported gaps",
     )
 
+    # argus lifecycle
+    lifecycle_parser = subparsers.add_parser(
+        "lifecycle",
+        help="Inspect or close out an engagement's execution lifecycle",
+    )
+    lifecycle_sub = lifecycle_parser.add_subparsers(dest="lifecycle_action")
+
+    lifecycle_status = lifecycle_sub.add_parser(
+        "status", help="Show closeout state and stale executions (read-only)"
+    )
+    lifecycle_status.add_argument("engagement_id", help="Engagement id")
+    lifecycle_status.add_argument(
+        "--stale", action="store_true",
+        help="Also report non-terminal worker sessions older than the staleness window",
+    )
+    lifecycle_status.add_argument(
+        "--json", action="store_true", help="Emit the lifecycle view as JSON"
+    )
+
+    lifecycle_closeout = lifecycle_sub.add_parser(
+        "closeout", help="Run engagement teardown and record the result"
+    )
+    lifecycle_closeout.add_argument("engagement_id", help="Engagement id")
+    lifecycle_closeout.add_argument(
+        "--outcome",
+        choices=["completed", "failed", "cancelled", "interrupted", "unknown"],
+        default="unknown",
+        help="Execution outcome the teardown is closing out (default: unknown)",
+    )
+    lifecycle_closeout.add_argument(
+        "--reason", default="", help="Why the engagement stopped"
+    )
+    lifecycle_closeout.add_argument(
+        "--dry-run", action="store_true",
+        help="Show the current state without running teardown",
+    )
+    lifecycle_closeout.add_argument(
+        "--json", action="store_true", help="Emit the closeout record as JSON"
+    )
+
+    lifecycle_pre_gate = lifecycle_sub.add_parser(
+        "pre-gate",
+        help="Read-only pass over prior work and duplicate steps",
+    )
+    lifecycle_pre_gate.add_argument("engagement_id", help="Engagement id")
+    lifecycle_pre_gate.add_argument(
+        "--target", default="", help="Target the proposed steps apply to"
+    )
+    lifecycle_pre_gate.add_argument(
+        "--step",
+        action="append",
+        default=[],
+        metavar="TOOL:ENDPOINT",
+        help="Proposed step (repeatable), e.g. sqlmap:/login",
+    )
+    lifecycle_pre_gate.add_argument(
+        "--json", action="store_true", help="Emit the pre-gate report as JSON"
+    )
+
     return parser
 
 
@@ -379,6 +439,7 @@ def main() -> int:
         "init": init.cmd_init,
         "graph-coverage": graph_coverage.cmd_graph_coverage,
         "coverage": coverage.cmd_coverage,
+        "lifecycle": lifecycle.cmd_lifecycle,
     }
 
     cmd_fn = commands.get(args.command)

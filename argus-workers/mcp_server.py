@@ -3466,6 +3466,95 @@ class MCPServer:
             )
             return self._fallback_phase_complete(phase, findings)
 
+    # ── Phase 7: context and lifecycle surface ────────────────────────────
+
+    def handle_engagement_pre_gate(self, params: dict) -> dict:
+        """Read-only pre-gate pass for one engagement (Phase 7).
+
+        Inspects the recorded authorization, prior findings, verification
+        attempts and completed journal actions, then reports which proposed
+        steps repeat completed work. It performs no active testing and writes
+        nothing; ``active_testing_performed`` is always false.
+        """
+        from runtime.pre_gate import run_pre_gate
+
+        params = params or {}
+        engagement_id = str(params.get("engagement_id") or "")
+        if not engagement_id:
+            return {"error": "engagement_id is required", "read_only": True}
+        steps = params.get("proposed_steps") or params.get("steps") or []
+        try:
+            report = run_pre_gate(
+                engagement_id,
+                target=str(params.get("target") or ""),
+                objective=str(params.get("objective") or ""),
+                proposed_steps=steps,
+            )
+        except ValueError as exc:
+            return {"error": str(exc), "read_only": True}
+        except Exception as exc:  # noqa: BLE001 — reported, not hidden
+            logger.warning("Pre-gate failed for %s: %s", engagement_id, exc)
+            return {
+                "error": f"pre-gate failed: {exc}",
+                "read_only": True,
+                "active_testing_performed": False,
+            }
+        return report.to_dict()
+
+    def handle_engagement_closeout(self, params: dict) -> dict:
+        """Explicit engagement teardown with a durable record (Phase 7).
+
+        Stops this engagement's worker sessions, persists their artifacts
+        through the existing AEE finalization, records unresolved actions, and
+        finalises engagement state. Never deletes evidence and never re-executes
+        an action whose outcome is unknown.
+        """
+        from runtime.closeout import EngagementCloseout
+
+        params = params or {}
+        engagement_id = str(params.get("engagement_id") or "")
+        if not engagement_id:
+            return {"error": "engagement_id is required"}
+        outcome = str(params.get("outcome") or "unknown")
+        try:
+            result = EngagementCloseout().run(
+                engagement_id,
+                outcome=outcome,
+                reason=str(params.get("reason") or ""),
+                run_key=str(params.get("run_key") or "final"),
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Closeout failed for %s: %s", engagement_id, exc)
+            return {"error": f"closeout failed: {exc}"}
+        return result.to_dict()
+
+    def handle_engagement_lifecycle(self, params: dict) -> dict:
+        """Lifecycle view for one engagement: closeout state and stale work."""
+        from runtime.closeout import (
+            EngagementCloseout,
+            detect_stale_executions,
+        )
+
+        params = params or {}
+        engagement_id = str(params.get("engagement_id") or "")
+        if not engagement_id:
+            return {"error": "engagement_id is required"}
+        payload = EngagementCloseout().status(engagement_id)
+        if params.get("include_stale"):
+            try:
+                stale = detect_stale_executions()
+            except Exception as exc:  # noqa: BLE001
+                stale = []
+                payload["stale_unavailable"] = str(exc)
+            payload["stale_executions"] = [
+                entry.to_dict()
+                for entry in stale
+                if entry.engagement_id == engagement_id
+            ]
+        return payload
+
     def handle_blitz_phase(self, params: dict) -> dict:
         """Run one assessment phase through the adaptive Blitz supervisor.
 
@@ -4395,6 +4484,20 @@ def main():
         return server.handle_blitz_phase(params)
 
     transport.register("blitz_phase", handle_blitz_phase)
+
+    # ── Phase 7: context and lifecycle methods ──
+    def handle_engagement_pre_gate(params):
+        return server.handle_engagement_pre_gate(params)
+
+    def handle_engagement_closeout(params):
+        return server.handle_engagement_closeout(params)
+
+    def handle_engagement_lifecycle(params):
+        return server.handle_engagement_lifecycle(params)
+
+    transport.register("engagement_pre_gate", handle_engagement_pre_gate)
+    transport.register("engagement_closeout", handle_engagement_closeout)
+    transport.register("engagement_lifecycle", handle_engagement_lifecycle)
 
     # ── Phase 4.1.4: Checkpoint MCP handler ──
     def handle_agent_budget(params):
