@@ -872,9 +872,14 @@ The following still require real organizational action:
 
 The highest-value sequence is (dependency order, current as of 2026-12-06):
 
-1. **Phase 6 — engagement policy envelope** (in progress): structured, enforced engagement rules —
-   testing windows, authentication conditions, data handling, evidence retention — on top of the
-   existing scope, AEE and egress controls.
+1. **Phase 6 — engagement policy envelope** (awaiting merge on
+   `feat/phase-6-engagement-policy-envelope`): structured, enforced engagement rules — testing
+   windows, authentication conditions, data handling, evidence retention — on top of the existing
+   scope, AEE and egress controls. Its stated limits are: AEE egress is validated statically, not
+   confined (`NetworkPolicy.TARGET_ONLY_STATIC`); AEE rate limiting is one slot per script
+   execution, not per outbound request; redirect and external-transmission restrictions are
+   `partial`; windows/expiry/authentication are re-checked before every dispatch but do not
+   interrupt a running process.
 2. **Phase 7 — context isolation, read-only pre-gate and engagement closeout.**
 3. **Phase 9 — security coverage taxonomy**, extracted from the source and consuming Phase 2's
    versioned threat mappings.

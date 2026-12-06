@@ -94,7 +94,33 @@ class TestExecutionProfile:
     def test_network_policy_is_explicit(self):
         profiles = default_profiles()
         assert profiles["python-basic"].network_policy is NetworkPolicy.NONE
-        assert profiles["http-testing"].network_policy is NetworkPolicy.TARGET_ONLY
+        assert profiles["http-testing"].network_policy is NetworkPolicy.TARGET_ONLY_STATIC
+
+    def test_no_shipped_profile_claims_enforced_target_only_egress(self):
+        """``TARGET_ONLY`` is a requirement the backend must meet, not a label.
+
+        The restricted subprocess backend runs a script with the worker's own
+        network access, so it cannot confine egress to the authorized targets.
+        Shipping a profile that claims otherwise would overstate the guarantee.
+        """
+        for profile in default_profiles().values():
+            assert profile.network_policy is not NetworkPolicy.TARGET_ONLY, (
+                f"{profile.profile_id} claims enforced target-only egress"
+            )
+
+    def test_requiring_enforced_target_only_egress_is_refused(self, tmp_path):
+        from aee.contracts import IsolationUnavailable
+        from tests.aee_support import build_bundle, make_request
+
+        bundle = build_bundle(tmp_path)
+        with pytest.raises(IsolationUnavailable) as excinfo:
+            bundle.manager.request_environment(
+                make_request(
+                    requested_capabilities=("http",),
+                    require_enforced_isolation=("target_only_network",),
+                )
+            )
+        assert "target_only_network" in str(excinfo.value)
 
 
 class TestProfileSelection:

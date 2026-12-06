@@ -536,6 +536,46 @@ class TestResolutionFailClosed:
         assert report["evidence_retention"] == "enforced"
         assert report["data_handling.storage_allowed"] == "unsupported"
 
+    def test_every_field_states_a_real_status_and_its_limit(self):
+        """The report is only useful if it cannot quietly overstate itself.
+
+        An ``enforced`` field must name the seam that enforces it; a ``partial``
+        or ``unsupported`` field must say what it does not cover, so a reader
+        cannot mistake it for a global guarantee.
+        """
+        detail = EngagementPolicy().enforcement_detail()
+        assert detail, "the enforcement register must not be empty"
+        allowed = {"enforced", "partial", "unsupported"}
+        for field, entry in detail.items():
+            assert entry["status"] in allowed, (field, entry["status"])
+            assert entry.get("note", "").strip(), f"{field} has no stated limit"
+            if entry["status"] == "enforced":
+                assert entry["enforced"].strip(), f"{field} names no enforcing seam"
+            if entry["status"] == "unsupported":
+                assert entry["enforced"].strip() == "", (
+                    f"{field} is unsupported but names a seam"
+                )
+
+    def test_the_partial_fields_are_exactly_the_known_limits(self):
+        """Guard against a partial field being promoted without new enforcement.
+
+        If one of these moves to ``enforced``, the seam that makes it global has
+        to exist first; this test is the reminder to say so.
+        """
+        report = EngagementPolicy().enforcement_report()
+        assert {field for field, status in report.items() if status == "partial"} == {
+            "targets.allow_redirects",
+            "rate_limits.requests_per_second",
+            "data_handling.external_transmission_allowed",
+        }
+        assert {field for field, status in report.items() if status == "unsupported"} == {
+            "rate_limits.max_requests_per_engagement",
+            "data_handling.prohibited_data_classes",
+            "data_handling.storage_allowed",
+            "data_handling.reporting_allowed",
+            "data_handling.redaction_required",
+        }
+
 
 class TestTargetProtocolAndAllowlistPresence:
     def test_bare_host_cannot_evade_a_protocol_restriction(self):

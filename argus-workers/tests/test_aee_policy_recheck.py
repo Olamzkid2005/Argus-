@@ -236,17 +236,38 @@ class TestRecheckBeforeEveryScript:
             )
         assert backend.calls == 0
 
-    def test_rate_limit_without_a_target_host_is_refused(self, wired, monkeypatch):
+    def test_a_session_with_no_targets_is_deny_all(self, wired, monkeypatch):
         bundle, backend = wired
         _set_policy(monkeypatch, _document(rate_limits={"requests_per_second": 2}))
-        # A session with no target cannot name a host, so the declared rate
-        # cannot be enforced and the script is refused rather than run unthrottled.
+        # An empty provisioned set is not "unrestricted": nothing is authorized,
+        # so the script's own targets cannot be used to obtain access.
         session = bundle.manager.request_environment(make_request(authorized_targets=()))
-        with pytest.raises(PolicyViolation, match="rate limit"):
+        with pytest.raises(PolicyViolation, match="no authorized targets"):
             bundle.manager.execute_script(
                 session.session_id,
-                _script(filename="probe8.py", authorized_targets=()),
+                _script(filename="probe8.py", authorized_targets=("example.com",)),
             )
+        assert backend.calls == 0
+
+    def test_rate_limit_without_a_target_host_is_refused(self, wired, monkeypatch):
+        """The no-host branch is still refused even though dispatch refuses first.
+
+        ``execute_script`` now refuses an empty provisioned set before it gets
+        here, so the branch is exercised directly: a declared rate that cannot be
+        attributed to a host must not run unthrottled.
+        """
+        bundle, backend = wired
+        _set_policy(monkeypatch, _document(rate_limits={"requests_per_second": 2}))
+        session = _provision(bundle)
+        resolved = bundle.manager._recheck_policy_before_script
+        from runtime.engagement_policy import resolve_engagement_policy
+
+        policy = resolve_engagement_policy(session.engagement_id)
+        with pytest.raises(PolicyViolation, match="names no target host"):
+            bundle.manager._acquire_policy_rate_slot(
+                policy, session, _script(filename="probe8b.py"), ()
+            )
+        assert resolved is not None
         assert backend.calls == 0
 
     def test_rate_limit_with_a_host_takes_the_existing_slot(self, wired, monkeypatch):
@@ -334,3 +355,123 @@ class TestRateWaitCannotOutliveThePolicy:
         with pytest.raises(PolicyViolation, match="after waiting for a rate-limit slot"):
             bundle.manager.execute_script(session.session_id, _script(filename="late.py"))
         assert backend.calls == 0
+
+
+class TestDestinationAuthorization:
+    """Statically identifiable destinations, with the complete target compared."""
+
+    def _provision_for(self, bundle, targets):
+        return bundle.manager.request_environment(make_request(authorized_targets=targets))
+
+    def test_empty_provisioned_set_cannot_be_widened(self, wired, monkeypatch):
+        bundle, backend = wired
+        _set_policy(monkeypatch, _document())
+        session = self._provision_for(bundle, ())
+        with pytest.raises(PolicyViolation, match="no authorized targets"):
+            bundle.manager.execute_script(
+                session.session_id,
+                _script(filename="widen0.py", authorized_targets=("example.com",)),
+            )
+        assert backend.calls == 0
+
+    def test_permitted_host_on_a_prohibited_port_is_refused(self, wired, monkeypatch):
+        bundle, backend = wired
+        _set_policy(monkeypatch, _document())
+        session = self._provision_for(bundle, ("https://example.com:8443",))
+        with pytest.raises(PolicyViolation, match="unauthorized target"):
+            bundle.manager.execute_script(
+                session.session_id,
+                _script(
+                    filename="port22.py",
+                    authorized_targets=(),
+                    content="import urllib.request\n"
+                    "urllib.request.urlopen('https://example.com:22/')\n",
+                ),
+            )
+        assert backend.calls == 0
+
+    def test_permitted_host_on_a_prohibited_protocol_is_refused(self, wired, monkeypatch):
+        bundle, backend = wired
+        _set_policy(monkeypatch, _document())
+        session = self._provision_for(bundle, ("https://example.com:8443",))
+        with pytest.raises(PolicyViolation, match="unauthorized target"):
+            bundle.manager.execute_script(
+                session.session_id,
+                _script(
+                    filename="plain.py",
+                    authorized_targets=(),
+                    content="# see http://example.com:8443/\n",
+                ),
+            )
+        assert backend.calls == 0
+
+    def test_policy_allowing_only_https_refuses_an_http_destination(
+        self, wired, monkeypatch
+    ):
+        bundle, backend = wired
+        _set_policy(
+            monkeypatch,
+            _document(targets={"authorized_domains": ["example.com"], "protocols": ["https"]}),
+        )
+        session = self._provision_for(bundle, ("https://example.com",))
+        # The session was authorized for https on the default port; the script
+        # names the plain-HTTP form of the same host and must be refused.
+        with pytest.raises(
+            PolicyViolation,
+            match="unauthorized target|destination the engagement policy refuses",
+        ):
+            bundle.manager.execute_script(
+                session.session_id,
+                _script(
+                    filename="http.py",
+                    authorized_targets=(),
+                    content="target = 'http://example.com/'\n",
+                ),
+            )
+        assert backend.calls == 0
+
+    def test_a_policy_exclusion_refuses_a_destination_the_session_grant_covers(
+        self, wired, monkeypatch
+    ):
+        """The destination check consults the policy, not only the session grant.
+
+        ``example.com`` is the session's own grant and covers subdomains, so the
+        grant alone would allow this URL; the engagement's exclusion is what
+        refuses it.
+        """
+        bundle, backend = wired
+        _set_policy(
+            monkeypatch,
+            _document(
+                targets={
+                    "authorized_domains": ["example.com"],
+                    "excluded_domains": ["internal.example.com"],
+                }
+            ),
+        )
+        session = self._provision_for(bundle, ("example.com",))
+        with pytest.raises(PolicyViolation, match="destination the engagement policy refuses"):
+            bundle.manager.execute_script(
+                session.session_id,
+                _script(
+                    filename="excluded.py",
+                    authorized_targets=(),
+                    content="# http://internal.example.com/latest/meta-data\n",
+                ),
+            )
+        assert backend.calls == 0
+
+    def test_an_authorized_destination_still_runs(self, wired, monkeypatch):
+        bundle, backend = wired
+        _set_policy(monkeypatch, _document())
+        session = self._provision_for(bundle, ("https://example.com:8443",))
+        result = bundle.manager.execute_script(
+            session.session_id,
+            _script(
+                filename="ok.py",
+                authorized_targets=(),
+                content="# https://example.com:8443/health\nprint('ok')\n",
+            ),
+        )
+        assert result.status.value == "succeeded"
+        assert backend.calls == 1

@@ -60,7 +60,7 @@ Results are cached in-process for `ARGUS_POLICY_CACHE_SECONDS` (default 30).
 | `authorize_target` | policy allowlists (`authorized_domains`/`authorized_ip_ranges`) narrow the scope decision; excluded hosts/CIDRs, ports, protocols; `allow_dns_resolution=false` restricts targets to literal IPs; an unreadable/unintelligible policy or a resolver failure denies |
 | `tools/tool_runner` (buffered + streaming) | permitted **and** prohibited testing methods, expired policy, closed window, authentication state, and the rate-limit clamp — checked before egress and before a process exists |
 | `AEEManager._check_scope` (workspace provisioning) | the same decision at the execution boundary, as a `PolicyViolation` |
-| `AEEManager.execute_script` (**every dispatch**) | re-evaluates expiry, testing window, current authentication state and session age, target authorization and exclusions, and the method policy before each script runs; refuses an unparseable target instead of skipping it; refuses a script target the session was not provisioned with; takes the existing per-host rate slot and then re-checks the time-sensitive decisions immediately before dispatch, so a window or session that expired during the wait still stops the run; nothing is written and no backend starts when it refuses |
+| `AEEManager.execute_script` (**every dispatch**) | re-evaluates expiry, testing window, current authentication state and session age, target authorization and exclusions, and the method policy before each script runs; refuses an unparseable target instead of skipping it; refuses a script target the session was not provisioned with, comparing host **and** port **and** scheme; refuses a script whose literal URLs point outside the session's authorization or outside the policy; takes the existing per-host rate slot and then re-checks the time-sensitive decisions immediately before dispatch, so a window or session that expired during the wait still stops the run; nothing is written and no backend starts when it refuses |
 | `runtime/preflight` | `engagement_policy` check: invalid, unreadable or expired is an `ERROR` |
 | `tools/web_scanner._validate_redirect_chain` | `allow_redirects=false` refuses every hop, so the 3xx itself is what the caller keeps |
 | `runtime/rate_limiter.apply_policy_clamp` | lowers the **existing** `PER_HOST_LIMITER`; never raises it and never adds a second counter. ToolRunner and the AEE script recheck both acquire a slot from that one limiter |
@@ -83,6 +83,52 @@ protocols: a bare hostname cannot satisfy an `allowed_protocols` restriction,
 because no protocol is established (`target.protocol_unknown`). Omitting the
 target allowlist is not a restriction; supplying it **empty** authorizes nothing
 (`target.empty_policy_allowlist`).
+
+### AEE target authorization is a complete comparison
+
+The session's provisioned targets are the ceiling for anything a script does.
+Three properties make that ceiling real:
+
+* **An empty provisioned set is deny-all.** A session authorized for no targets
+  cannot be widened by a script supplying its own; the comparison does not fall
+  back to "no restriction" when the authority list is empty.
+* **Host, port and scheme are compared, not just the host.** A grant for
+  `https://example.com:8443` does not cover `https://example.com:22` or
+  `http://example.com:8443`. A grant that names only a host constrains only the
+  host — which is what a scope entry or a CIDR block actually states.
+* **The script body is scanned, and refused on doubt.** Every statically
+  identifiable URL must be inside the session's authorization *and* permitted by
+  the policy (`check_target`, so ports and protocols apply). A URL the target
+  parser cannot evaluate is a refusal, not a skip.
+
+### What the AEE backend can and cannot enforce about egress
+
+The restricted subprocess backend runs the script as the worker's own OS user
+with the worker's own network access. It has **no mechanism to confine egress to
+a set of authorized targets**: no netfilter rule set, no proxy the child cannot
+bypass. `BackendCapabilities` therefore reports `target_only_network_enforced:
+false`, and the isolation metadata of every execution says the same thing.
+
+The consequence is stated rather than hidden:
+
+* `NetworkPolicy.TARGET_ONLY_STATIC` (what the `http-testing` and
+  `web-assessment` profiles use) means **literal URLs were validated before
+  dispatch**. It is not a network boundary. A script that assembles a URL at
+  runtime, resolves a host itself, opens a raw socket or uses a different
+  networking library can reach anything the worker can reach.
+* `NetworkPolicy.TARGET_ONLY` means **enforced** confinement. It is a
+  requirement, not a label: `request_environment` refuses with
+  `IsolationUnavailable` unless the backend reports that it enforces
+  `target_only_network`. The restricted subprocess backend does not, so a task
+  requiring it fails closed instead of proceeding under a guarantee that does not
+  exist. No shipped profile claims it.
+* `NetworkPolicy.NONE` profiles are wrapped in `unshare -rn` when the host can
+  create a network namespace, and the capability report says so when it cannot.
+
+An enforced target-only boundary needs an isolation mechanism the capability
+model can actually report — a netfilter rule set the child cannot rewrite, or a
+forward proxy with an allowlist and no direct route. Neither is implemented, so
+neither is claimed.
 
 ### Authentication without credentials
 
@@ -133,15 +179,28 @@ A field that no runtime seam consults must not be accepted as if it were active.
 | `data_handling.redaction_required: true` | no redaction pass exists over collected evidence |
 
 `EngagementPolicy.enforcement_report()` returns the machine-readable status of
-every v1 field (`enforced` / `unsupported`), so a caller can tell what a policy
-actually governs instead of assuming.
+every v1 field (`enforced` / `partial` / `unsupported`) and
+`enforcement_detail()` returns the same map with the enforcing seam and the exact
+limit for each field. A caller can tell what a policy actually governs instead of
+assuming:
+
+* `enforced` — every dispatch path consults the field before the action starts.
+* `partial` — a named subset of paths consults it, or the guarantee stops at
+  dispatch (`targets.allow_redirects`, `rate_limits.requests_per_second`,
+  `data_handling.external_transmission_allowed`).
+* `unsupported` — no runtime seam consults it, and a restrictive value is refused
+  at load time.
 
 ## Deliberately not enforced yet
 
 Stated plainly so the next increment is honest:
 
-* **Windows are enforced per execution**, not per request inside a scan: a
-  long-running tool that outlives its window is not interrupted mid-run.
+* **Windows, expiry and authentication stop the next dispatch, not the running
+  one.** Each is re-evaluated immediately before a tool or script starts
+  (including after a rate-limit wait), but a long-running process that outlives
+  its window, its expiry or its authentication session is not interrupted. The
+  enforcement report says ``enforced`` for the field and states this limit in its
+  note; it does not claim mid-run interruption.
 * **`permitted_methods` is an allowlist at tool granularity only through authored
   registry data.** A tool whose categories the registry records must intersect the
   permitted set; an unclassified or unknown tool is refused (`method.unmapped_tool`),
@@ -154,6 +213,15 @@ Stated plainly so the next increment is honest:
   whoever wrote the script, so neither is treated as evidence: a script cannot
   name itself an approved tool. No identity, or an identity that is not in
   `tool_definitions.TOOLS`, is refused (`method.unclassified_script`).
+* **No production path currently supplies a tool identity.** The public
+  `aee_execute_script` tool runs arbitrary model-written Python and nothing in the
+  request proves which registered tool produced it, so it passes an empty
+  identity. The tool schema has no identity field, the registry rejects an unknown
+  `tool_identity` parameter, and neither `purpose`, content nor environment is
+  promoted. The consequence is deliberate: **under a method-restricted policy,
+  generic generated Python is refused**. A future trusted internal dispatcher that
+  generates a script *for* a registered tool should set the identity at the point
+  where it knows the tool, never from model input.
 * **`rate_limits.max_requests_per_engagement`** is validated and reported
   `unsupported`: only `requests_per_second` is enforced.
 * **Rate limiting is `partial`, not universal.** `requests_per_second` is applied

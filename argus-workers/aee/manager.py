@@ -161,37 +161,89 @@ def _parse_authorized_target(value: str) -> dict:
     }
 
 
-def target_authorized(candidate: str, allowed: tuple[str, ...] | list[str]) -> bool:
-    """Whether *candidate* is covered by one of the authorized targets.
+def _normalized_host(value: str) -> str:
+    return (value or "").strip().lower().rstrip(".")
 
-    Supports exact hosts, subdomains of a bare domain, ``*.example.com`` and
-    CIDR ranges. This mirrors the existing scope validator's matching model for
-    the offline case; when a scope validator is wired, it is consulted too.
+
+def _host_matches(host: str, authorized_entry: str) -> bool:
+    """Whether *host* falls under one authorized host, wildcard or CIDR entry."""
+    host = _normalized_host(host)
+    text = str(authorized_entry).strip()
+    if not host or not text:
+        return False
+    if "/" in text and "://" not in text:
+        try:
+            return ipaddress.ip_address(host) in ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            return False
+    allowed_host = _host_of(text)
+    if not allowed_host:
+        return False
+    if allowed_host.startswith("*."):
+        suffix = allowed_host[2:]
+        return host == suffix or host.endswith(f".{suffix}")
+    return host == allowed_host or host.endswith(f".{allowed_host}")
+
+
+def _grant_parts(entry: str) -> tuple[str, int | None, str]:
+    """The host part, port and scheme one authorized entry constrains.
+
+    ``None`` for port or scheme means the entry says nothing about that
+    component and therefore does not restrict it. Entries are read with the one
+    target parser; a value it cannot parse is still usable as a host/CIDR form.
     """
-    host = _host_of(candidate)
+    text = str(entry).strip()
+    if "://" not in text:
+        return (text, None, "")
+    try:
+        parsed = _parse_authorized_target(text)
+    except Exception:  # noqa: BLE001 - fall back to the host part only
+        return (text, None, "")
+    return (
+        parsed.get("hostname") or "",
+        parsed.get("port"),
+        (parsed.get("scheme") or "").lower(),
+    )
+
+
+def _covered_by(candidate: dict, allowed: tuple[str, ...] | list[str]) -> bool:
+    """Full-target containment: host, and port/scheme the grant restricts.
+
+    A grant for ``https://example.com:8443`` does not cover
+    ``https://example.com:22`` or ``http://example.com:8443``. A grant that
+    names only a host constrains only the host, which is what a scope entry or a
+    CIDR block states.
+    """
+    host = _normalized_host(candidate.get("hostname") or "")
+    port = candidate.get("port")
+    scheme = (candidate.get("scheme") or "").lower()
     if not host:
         return False
     for entry in allowed:
-        text = str(entry).strip()
-        if not text:
+        grant_host, grant_port, grant_scheme = _grant_parts(entry)
+        if not _host_matches(host, grant_host):
             continue
-        if "/" in text and "://" not in text:
-            try:
-                if ipaddress.ip_address(host) in ipaddress.ip_network(text, strict=False):
-                    return True
-            except ValueError:
-                pass
+        if grant_port is not None and grant_port != port:
             continue
-        allowed_host = _host_of(text)
-        if not allowed_host:
+        if grant_scheme and grant_scheme != scheme:
             continue
-        if allowed_host.startswith("*."):
-            suffix = allowed_host[2:]
-            if host == suffix or host.endswith(f".{suffix}"):
-                return True
-        elif host == allowed_host or host.endswith(f".{allowed_host}"):
-            return True
+        return True
     return False
+
+
+def target_authorized(candidate: str, allowed: tuple[str, ...] | list[str]) -> bool:
+    """Whether *candidate* is covered by one of the authorized targets.
+
+    Supports exact hosts, subdomains of a bare domain, ``*.example.com``, CIDR
+    ranges and origin grants that state a port and/or scheme. This mirrors the
+    existing scope validator's matching model for the offline case; when a scope
+    validator is wired, it is consulted too.
+    """
+    try:
+        parsed = _parse_authorized_target(candidate)
+    except Exception:  # noqa: BLE001 - unparseable is not authorized
+        return False
+    return _covered_by(parsed, allowed)
 
 
 class AEEManager:
@@ -395,7 +447,14 @@ class AEEManager:
         """
         from runtime.engagement_policy import record_policy_decision
 
-        provisioned_hosts = {_host_of(item) for item in (provisioned or ())} - {""}
+        # An empty provisioned set means the session was authorized for no
+        # targets at all. It must never behave like "no restriction": a script
+        # that supplies its own targets cannot widen a session that has none.
+        if provisioned is not None and not tuple(provisioned):
+            raise PolicyViolation(
+                "this AEE session was provisioned with no authorized targets, so no "
+                "destination is authorized; a script cannot supply its own"
+            )
         for target in targets:
             try:
                 parsed = _parse_authorized_target(target)
@@ -408,7 +467,7 @@ class AEEManager:
                 raise PolicyViolation(
                     f"engagement policy cannot evaluate target {target!r}: it names no host"
                 )
-            if provisioned_hosts and host not in provisioned_hosts:
+            if provisioned is not None and not _covered_by(parsed, provisioned):
                 raise PolicyViolation(
                     f"target {target!r} was not authorized when this AEE session was "
                     "provisioned; a script cannot widen the authorized target set"
@@ -475,6 +534,10 @@ class AEEManager:
             targets,
             provisioned=tuple(session.authorized_targets),
         )
+
+        # Static destinations are checked before the rate wait, so a refused
+        # script never holds a slot it will not use.
+        self._check_policy_destinations(resolved, session, script)
 
         method = self._check_policy_method(resolved, session.engagement_id, script)
         if not method.allowed:
@@ -554,6 +617,60 @@ class AEEManager:
             )
         return policy.check_tool(identity)
 
+    def _check_policy_destinations(
+        self, resolved: Any, session: EnvironmentSession, script: ScriptRequest
+    ) -> None:
+        """Validate every statically identifiable URL in the script body.
+
+        Each literal URL must be inside the session's authorized targets (host,
+        port and scheme) *and* permitted by the engagement policy. This is a
+        static check, and it is reported as one: it cannot see a URL assembled at
+        runtime, a resolved host name, a raw socket or another networking
+        library, and the backend does not confine egress. Its value is that a
+        script which names a prohibited destination outright is refused before
+        the backend starts, rather than discovered afterwards.
+
+        A URL the parser cannot evaluate is a refusal, not a skip.
+        """
+        from runtime.engagement_policy import record_policy_decision
+
+        urls = _URL_RE.findall(script.content or "")
+        if not urls:
+            return
+        authorizations = tuple(session.authorized_targets)
+        for url in urls:
+            try:
+                parsed = _parse_authorized_target(url)
+            except Exception as exc:  # noqa: BLE001 - unparseable is a refusal
+                raise PolicyViolation(
+                    f"script references {url!r}, which cannot be evaluated against "
+                    f"the authorized targets: {exc}"
+                ) from exc
+            if not (parsed.get("hostname") or "").strip():
+                raise PolicyViolation(
+                    f"script references {url!r}, which names no host"
+                )
+            if not _covered_by(parsed, authorizations):
+                raise PolicyViolation(
+                    f"script references an unauthorized target: {url}"
+                )
+            decision = resolved.check_target(
+                parsed.get("hostname"),
+                port=parsed.get("port"),
+                scheme=parsed.get("scheme"),
+            )
+            if not decision.allowed:
+                record_policy_decision(
+                    session.engagement_id,
+                    decision,
+                    scope="aee.manager.execute_script",
+                    target=parsed.get("hostname"),
+                )
+                raise PolicyViolation(
+                    f"script references a destination the engagement policy refuses "
+                    f"({url}): {decision.reason}"
+                )
+
     def _acquire_policy_rate_slot(
         self,
         resolved: Any,
@@ -603,12 +720,20 @@ class AEEManager:
                 "script requested environment variables the profile does not "
                 f"allow: {', '.join(sorted(unknown_env))}"
             )
-        if session.profile.network_policy is NetworkPolicy.TARGET_ONLY:
-            for url in _URL_RE.findall(script.content):
-                if not target_authorized(url, session.authorized_targets):
-                    raise PolicyViolation(
-                        f"script references an unauthorized target: {url}"
-                    )
+        if (
+            session.profile.network_policy is NetworkPolicy.TARGET_ONLY
+            and not self.backend.capabilities().details.get(
+                "target_only_network_enforced"
+            )
+        ):
+            # Belt and braces: ``request_environment`` already refuses a profile
+            # that requires enforced target-only egress. Literal URL validation
+            # happens in ``_check_policy_destinations``; it is not a substitute
+            # for confinement, which is why this is a refusal.
+            raise PolicyViolation(
+                "profile requires enforced target-only network access, which the "
+                f"{self.backend.backend_type} backend cannot provide"
+            )
 
     def _next_version(self, engagement_id: str, task_id: str) -> int:
         key = (engagement_id, task_id)

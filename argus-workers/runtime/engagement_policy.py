@@ -771,14 +771,21 @@ class EngagementPolicy:
         return tuple(sorted(declared - mapped))
 
     def enforcement_report(self) -> dict[str, str]:
-        """Machine-readable status of every v1 field: enforced, or unsupported.
+        """Machine-readable status of every v1 field.
 
-        A field marked ``unsupported`` is contract data that no runtime seam
-        consults. Restrictive values for those fields are refused at load time,
-        so this map never describes a policy that believes it is protected when
-        it is not.
+        ``enforced`` means every dispatch path consults the field before the
+        action starts. ``partial`` means a named subset of paths consults it, or
+        that the guarantee stops at dispatch: a process already running is not
+        interrupted by a closing window, an expiry or an aged-out authentication
+        session. ``unsupported`` means no runtime seam consults the field at all,
+        and a restrictive value is refused at load time — so this map never
+        describes a policy that believes it is protected when it is not.
         """
         return {field: details["status"] for field, details in ENFORCEMENT.items()}
+
+    def enforcement_detail(self) -> dict[str, dict[str, str]]:
+        """The same report with the seam and the exact limit for each field."""
+        return {field: dict(details) for field, details in ENFORCEMENT.items()}
 
     def check_expiry(self, now: datetime | None = None) -> PolicyDecision:
         moment = now or _utc_now()
@@ -1492,27 +1499,43 @@ ENFORCEMENT: dict[str, dict[str, str]] = {
     "targets.authorized_domains": {
         "enforced": "tools/scope_validator.authorize_target",
         "status": "enforced",
+        "note": "every dispatch path resolves targets through the one scope validator",
     },
     "targets.authorized_ip_ranges": {
         "enforced": "tools/scope_validator.authorize_target",
         "status": "enforced",
+        "note": "every dispatch path resolves targets through the one scope validator",
     },
     "targets.excluded_domains": {
         "enforced": "tools/scope_validator.authorize_target",
         "status": "enforced",
+        "note": "an exclusion always wins over an allowlist",
     },
     "targets.excluded_ip_ranges": {
         "enforced": "tools/scope_validator.authorize_target",
         "status": "enforced",
+        "note": "an exclusion always wins over an allowlist",
     },
-    "targets.ports": {"enforced": "tools/scope_validator.authorize_target", "status": "enforced"},
-    "targets.protocols": {
-        "enforced": "tools/scope_validator.authorize_target",
+    "targets.ports": {
+        "enforced": "runtime.engagement_policy.check_target via scope_validator",
         "status": "enforced",
+        "note": (
+            "a target that names no port is refused while the engagement permits "
+            "only specific ports, rather than guessed at"
+        ),
+    },
+    "targets.protocols": {
+        "enforced": "runtime.engagement_policy.check_target via scope_validator",
+        "status": "enforced",
+        "note": (
+            "a target that names no scheme is refused while the engagement permits "
+            "only specific protocols"
+        ),
     },
     "targets.allow_dns_resolution": {
-        "enforced": "runtime.engagement_policy.check_target (only literal IP targets allowed)",
+        "enforced": "runtime.engagement_policy.check_target",
         "status": "enforced",
+        "note": "false permits only literal IP targets; host names are refused",
     },
     "targets.allow_redirects": {
         # Governs the web scanner's redirect-chain guard. Other clients that
@@ -1520,45 +1543,103 @@ ENFORCEMENT: dict[str, dict[str, str]] = {
         # consulted here, so this is a partial guarantee, not a global one.
         "enforced": "tools/web_scanner._validate_redirect_chain",
         "status": "partial",
+        "note": (
+            "the web scanner's redirect chain only; the browser engine and the "
+            "verification guard follow their own scope-checked paths"
+        ),
     },
     "permitted_methods": {
         "enforced": "tools/tool_runner._policy_block, aee.manager.execute_script",
         "status": "enforced",
+        "note": (
+            "classification comes from authored registry data (phases, exploit "
+            "categories); a tool or AEE script that cannot be classified is refused "
+            "while this list is set"
+        ),
     },
     "prohibited_methods": {
         "enforced": "tools/tool_runner._policy_block, aee.manager.execute_script",
         "status": "enforced",
+        "note": "same classification source as permitted_methods",
     },
-    "windows": {"enforced": "tools/tool_runner._policy_block, aee/manager", "status": "enforced"},
-    "expires_at": {"enforced": "tools/tool_runner._policy_block, aee/manager", "status": "enforced"},
-    "authentication": {
-        "enforced": "tools/tool_runner._policy_block, aee/manager (via load_authentication_state)",
+    "windows": {
+        "enforced": "tools/tool_runner._policy_block, aee.manager.execute_script",
         "status": "enforced",
+        "note": (
+            "checked before every dispatch, including after the rate-limit wait; a "
+            "process that is already running is not interrupted when the window "
+            "closes"
+        ),
+    },
+    "expires_at": {
+        "enforced": "tools/tool_runner._policy_block, aee.manager.execute_script",
+        "status": "enforced",
+        "note": "checked before every dispatch; a running process is not interrupted",
+    },
+    "authentication": {
+        "enforced": (
+            "tools/tool_runner._policy_block, aee.manager.execute_script "
+            "(via load_authentication_state)"
+        ),
+        "status": "enforced",
+        "note": (
+            "the current authentication registry is read at every dispatch, so an "
+            "expired or too-old session stops the next action, not the running one"
+        ),
     },
     "rate_limits.requests_per_second": {
-        # Applied on the one existing limiter. ToolRunner and the AEE script
-        # recheck both acquire a per-host slot; a script that names no target host
-        # is refused while a rate is declared rather than running unthrottled.
+        # Applied on the one existing limiter. ToolRunner acquires a slot per
+        # tool dispatch and the AEE path acquires one slot per *script
+        # execution*, which bounds dispatch frequency, not the requests a script
+        # makes internally.
         "enforced": "runtime/rate_limiter.apply_policy_clamp + acquire_for_execution",
         "status": "partial",
+        "note": (
+            "one slot per tool dispatch and one per AEE script execution, not per "
+            "outbound request inside a script"
+        ),
     },
     "rate_limits.max_requests_per_engagement": {
         "enforced": "",
         "status": "unsupported",
+        "note": "a restrictive value is rejected at load time rather than ignored",
     },
     "data_handling.external_transmission_allowed": {
         # Governs CVE enrichment's outbound lookup. Model-provider calls and
         # other integrations do not consult the policy, so this is partial.
         "enforced": "detection/cve.enrich_findings",
         "status": "partial",
+        "note": (
+            "CVE enrichment only; model-provider calls and other integrations are "
+            "not routed through this seam"
+        ),
     },
     "data_handling.prohibited_data_classes": {
         "enforced": "",
         "status": "unsupported",
+        "note": "request and response bodies are not intercepted for classification",
     },
-    "data_handling.storage_allowed": {"enforced": "", "status": "unsupported"},
-    "data_handling.reporting_allowed": {"enforced": "", "status": "unsupported"},
-    "data_handling.redaction_required": {"enforced": "", "status": "unsupported"},
-    "evidence_retention": {"enforced": "tasks/maintenance.py", "status": "enforced"},
+    "data_handling.storage_allowed": {
+        "enforced": "",
+        "status": "unsupported",
+        "note": "false is rejected at load time",
+    },
+    "data_handling.reporting_allowed": {
+        "enforced": "",
+        "status": "unsupported",
+        "note": "false is rejected at load time",
+    },
+    "data_handling.redaction_required": {
+        "enforced": "",
+        "status": "unsupported",
+        "note": "true is rejected at load time",
+    },
+    "evidence_retention": {
+        "enforced": "tasks/maintenance.py",
+        "status": "enforced",
+        "note": (
+            "applied on every retention deletion path; an unreadable policy or a "
+            "failed required audit record keeps the evidence"
+        ),
+    },
 }
-

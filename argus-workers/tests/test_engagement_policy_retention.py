@@ -161,6 +161,35 @@ class TestFailClosedCleanup:
         maintenance._delete_expired(cursor, "checkpoints", object(), 30)
         audit = [sql for sql, _ in cursor.statements if AUDIT_INSERT in sql]
         assert audit, "the audit record must be written before the rows are removed"
+        first_audit = next(
+            index for index, (sql, _) in enumerate(cursor.statements) if AUDIT_INSERT in sql
+        )
+        first_delete = next(
+            index
+            for index, (sql, _) in enumerate(cursor.statements)
+            if sql.lstrip().upper().startswith("DELETE")
+        )
+        assert first_audit < first_delete, "the record must precede the deletion"
+
+    def test_the_audit_record_carries_no_target_or_credential_data(self):
+        """An audit trail is not a place to copy engagement data into."""
+        import json
+
+        cursor = FakeCursor(_policy_rows(("ENG-AUDIT", _doc(require_audit_record=True))))
+        maintenance._delete_expired(cursor, "checkpoints", object(), 30)
+        rows = [
+            params
+            for sql, params in cursor.statements
+            if AUDIT_INSERT in sql and isinstance(params, tuple)
+        ]
+        assert rows, "expected an audit insert"
+        engagement_id, event_type, message, metadata = rows[0]
+        assert engagement_id == "ENG-AUDIT"
+        assert event_type == "evidence_retention.cleanup"
+        assert "password" not in message.lower() and "token" not in message.lower()
+        payload = json.loads(metadata)
+        assert set(payload) == {"table", "ttl_days", "policy"}
+        assert "ENG-AUDIT" not in metadata
 
 
 class TestEveryCleanupPath:

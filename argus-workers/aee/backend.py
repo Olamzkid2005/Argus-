@@ -172,6 +172,10 @@ class RestrictedSubprocessBackend(ExecutionBackend):
             "filesystem_isolation",
             "distinct_user",
             "syscall_filtering",
+            # The child inherits the worker's network access. Target-only egress
+            # would need a netfilter rule set or a proxy the child cannot
+            # bypass, and neither exists here.
+            "target_only_network",
             # RLIMIT_NPROC counts every process of the OS user, so it cannot
             # cap one task's process tree without breaking unrelated work.
             "process_tree_limit",
@@ -195,6 +199,12 @@ class RestrictedSubprocessBackend(ExecutionBackend):
                 "platform": platform.system(),
                 "python": sys.version.split()[0],
                 "network_isolation": network,
+                "target_only_network_enforced": False,
+                "network_note": (
+                    "a network namespace is used only when the host can create "
+                    "one; there is no mechanism that confines egress to a set of "
+                    "authorized targets"
+                ),
                 "filesystem_note": (
                     "the child runs with the worker's OS user; cwd is not "
                     "filesystem isolation"
@@ -292,12 +302,43 @@ class RestrictedSubprocessBackend(ExecutionBackend):
     ) -> BackendOutcome:
         profile = session.profile
         started = time.monotonic()
+        network_enforced = self._network_isolation_available()
         isolation = {
             "backend": self.backend_type,
-            "network_isolation_enforced": self._network_isolation_available(),
+            "network_isolation_enforced": network_enforced,
+            "target_only_network_enforced": False,
             "filesystem_isolation_enforced": False,
             "same_os_user": True,
+            "network_policy": profile.network_policy.value,
+            # What was actually achieved for this run, stated plainly:
+            #  - "no_network" is only true when the namespace could be created;
+            #  - "target_only_static" means literal URLs were validated before
+            #    dispatch (the manager does that) and the process was not
+            #    confined to them;
+            #  - "target_only" is never true here: this backend cannot confine
+            #    egress, and such a profile is refused above.
+            "no_network_enforced": (
+                network_enforced
+                if profile.network_policy is NetworkPolicy.NONE
+                else False
+            ),
+            "target_only_static_validation": (
+                profile.network_policy is NetworkPolicy.TARGET_ONLY_STATIC
+            ),
         }
+
+        if profile.network_policy is NetworkPolicy.TARGET_ONLY and not network_enforced:
+            # A profile that declares enforced target-only egress must not run
+            # where that cannot be enforced. The manager refuses this earlier;
+            # this keeps a hand-built profile from slipping through.
+            return BackendOutcome(
+                refused=True,
+                errors=[
+                    "profile requires enforced target-only network access, which "
+                    f"{self.backend_type} cannot provide"
+                ],
+                isolation=isolation,
+            )
 
         if script.runtime not in profile.approved_executables:
             return BackendOutcome(
