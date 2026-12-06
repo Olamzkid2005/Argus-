@@ -44,7 +44,16 @@ def test_non_terminal_state_does_not_close_anything(store):
 
 @pytest.mark.parametrize("state,outcome", sorted(TERMINAL_OUTCOMES.items()))
 def test_terminal_states_close_out_with_the_matching_outcome(store, state, outcome):
-    closeout = EngagementCloseout(store=store, aee_manager=object(), journal=None)
+    # Pin the state machine: without it the step resolves the ambient database,
+    # so a suite that happens to have an engine open transitions a synthetic
+    # engagement and fails the closeout as partial.
+    machine = DeferredStateMachine(resolved="reporting")
+    closeout = EngagementCloseout(
+        store=store,
+        aee_manager=object(),
+        journal=None,
+        state_machine_factory=lambda _engagement_id: machine,
+    )
     result = closeout_on_terminal_state(
         ENGAGEMENT, state, reason="phase finished", closeout=closeout
     )
@@ -52,6 +61,7 @@ def test_terminal_states_close_out_with_the_matching_outcome(store, state, outco
     assert result.record.outcome == outcome
     assert result.record.reason == "phase finished"
     assert result.status == STATUS_COMPLETED
+    assert machine.current_state in ("complete", "failed")
 
 
 def test_failed_terminal_state_is_never_recorded_as_completion(store):
