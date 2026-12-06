@@ -291,6 +291,10 @@ class TestRateLimitClamp:
             scope_loader=lambda _: None,
             use_cache=False,
         )
+        # The clamp only ever lowers, so start from a rate that is definitely
+        # above the policy's: otherwise another test's lower rate would be the
+        # answer and the assertion would depend on run order.
+        PER_HOST_LIMITER.set_rate(10)
         try:
             applied = apply_policy_clamp(resolved)
             assert applied == 2.0
