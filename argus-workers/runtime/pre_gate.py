@@ -770,11 +770,21 @@ def default_verifications_reader(engagement_id: str) -> list[dict]:
 
 
 def default_actions_reader(engagement_id: str) -> list[dict]:
-    """Completed actions from the durable continuity journal (read-only)."""
-    from agent.continuity_repository import TOOL_COMPLETED, get_continuity_journal
+    """Completed actions from the durable continuity journal (read-only).
 
-    journal = get_continuity_journal()
-    events = journal.events(engagement_id, event_types=[TOOL_COMPLETED])
+    The journal instance is uncached and closed here: reading prior work must
+    not change which journal a running worker resolves.
+    """
+    from agent.continuity_repository import TOOL_COMPLETED, open_continuity_journal
+
+    journal = open_continuity_journal()
+    try:
+        events = journal.events(engagement_id, event_types=[TOOL_COMPLETED])
+    finally:
+        try:
+            journal.close()
+        except Exception:  # pragma: no cover - best-effort cleanup
+            pass
     return [
         {
             "tool": event.tool,

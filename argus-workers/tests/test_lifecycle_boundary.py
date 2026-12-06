@@ -308,6 +308,56 @@ def test_task_hook_without_state_does_nothing(monkeypatch):
     assert calls == []
 
 
+# ── read-only journal access has no process-wide side effect ───────────
+
+
+def test_closeout_read_does_not_take_ownership_of_the_process_journal(tmp_path, monkeypatch):
+    """A teardown read must not change the journal a running worker resolves.
+
+    Regression: closeout used the process-wide factory, which cached an instance
+    pointed at the first path it saw. A later, unrelated reader then resolved
+    that cached journal instead of its own configuration.
+    """
+    from agent import continuity_repository as repository
+
+    monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "journal.db"))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("ARGUS_LOCAL_MODE", raising=False)
+    repository.reset_continuity_journal()
+
+    store = SQLiteCloseoutStore(str(tmp_path / "closeout.db"))
+    EngagementCloseout(store=store, aee_manager=object(), journal=None).run(
+        ENGAGEMENT, outcome="failed"
+    )
+    store.close()
+
+    monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "fallback.db"))
+    journal = repository.get_continuity_journal()
+    try:
+        assert journal.db_path == str(tmp_path / "fallback.db")
+    finally:
+        repository.reset_continuity_journal()
+
+
+def test_pre_gate_actions_reader_does_not_take_ownership(tmp_path, monkeypatch):
+    from agent import continuity_repository as repository
+    from runtime import pre_gate
+
+    monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "journal.db"))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("ARGUS_LOCAL_MODE", raising=False)
+    repository.reset_continuity_journal()
+
+    assert pre_gate.default_actions_reader(ENGAGEMENT) == []
+
+    monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "other.db"))
+    journal = repository.get_continuity_journal()
+    try:
+        assert journal.db_path == str(tmp_path / "other.db")
+    finally:
+        repository.reset_continuity_journal()
+
+
 # ── terminal outcome mapping ───────────────────────────────────────────
 
 

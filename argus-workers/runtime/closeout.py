@@ -306,11 +306,15 @@ def _step_workspaces(manager: Any, engagement_id: str) -> StepResult:
 
 def _step_continuity(engagement_id: str, journal: Any | None) -> StepResult:
     """Report unresolved actions; never re-execute or rewrite the journal."""
+    owned = False
     if journal is None:
         try:
-            from agent.continuity_repository import get_continuity_journal
+            from agent.continuity_repository import open_continuity_journal
 
-            journal = get_continuity_journal()
+            # Uncached on purpose: a teardown read must not take ownership of
+            # the process-wide journal a running worker resolves.
+            journal = open_continuity_journal()
+            owned = True
         except Exception as exc:  # noqa: BLE001
             return StepResult(
                 "continuity",
@@ -327,6 +331,12 @@ def _step_continuity(engagement_id: str, journal: Any | None) -> StepResult:
         return StepResult(
             "continuity", STEP_SKIPPED, {"reason": f"continuity read failed: {exc}"}
         )
+    finally:
+        if owned:
+            try:
+                journal.close()
+            except Exception:  # pragma: no cover - best-effort cleanup
+                pass
 
     started = {
         event.action_id
