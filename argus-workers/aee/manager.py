@@ -144,6 +144,23 @@ def _host_of(value: str) -> str:
     return host.lower().rstrip(".")
 
 
+def _parse_authorized_target(value: str) -> dict:
+    """Host, port and scheme for a policy check, using the one target parser.
+
+    Delegates to ``tools.scope_validator.parse_target`` so the policy sees the
+    same parsed target the scope decision was made about rather than a second
+    string interpretation.
+    """
+    from tools.scope_validator import parse_target
+
+    parsed = parse_target(value)
+    return {
+        "hostname": parsed.hostname,
+        "port": parsed.port,
+        "scheme": parsed.scheme,
+    }
+
+
 def target_authorized(candidate: str, allowed: tuple[str, ...] | list[str]) -> bool:
     """Whether *candidate* is covered by one of the authorized targets.
 
@@ -312,6 +329,13 @@ class AEEManager:
                 raise PolicyViolation(
                     f"scope authority is unavailable for {request.engagement_id}: {exc}"
                 ) from exc
+
+        # Phase 6: the engagement policy is enforced at the execution boundary,
+        # not only during planning. It can only add refusals: an unreadable or
+        # malformed policy denies, an expired policy or closed window denies, and
+        # everything else is decided by the scope validator below as before.
+        self._check_engagement_policy(request)
+
         for target in request.authorized_targets:
             if not _host_of(target):
                 raise PolicyViolation(f"authorized target is not a host: {target!r}")
@@ -322,6 +346,51 @@ class AEEManager:
                     raise PolicyViolation(
                         f"target {target!r} is outside the engagement scope: {exc}"
                     ) from exc
+
+    def _check_engagement_policy(self, request: ExecutionRequest) -> None:
+        """Refuse the task when the engagement policy does not permit it."""
+        try:
+            from runtime.engagement_policy import (
+                record_policy_decision,
+                resolve_engagement_policy,
+            )
+
+            resolved = resolve_engagement_policy(request.engagement_id)
+        except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
+            raise PolicyViolation(
+                f"engagement policy could not be evaluated for "
+                f"{request.engagement_id}: {exc}"
+            ) from exc
+
+        execution = resolved.check_execution()
+        if not execution.allowed:
+            record_policy_decision(
+                request.engagement_id,
+                execution,
+                scope="aee.manager._check_scope",
+            )
+            raise PolicyViolation(
+                f"engagement policy refuses this task: {execution.reason}"
+            )
+
+        for target in request.authorized_targets:
+            try:
+                parsed = _parse_authorized_target(target)
+            except Exception:  # noqa: BLE001 - unparseable is the scope check's job
+                continue
+            decision = resolved.check_target(
+                parsed.get("hostname"), port=parsed.get("port"), scheme=parsed.get("scheme")
+            )
+            if not decision.allowed:
+                record_policy_decision(
+                    request.engagement_id,
+                    decision,
+                    scope="aee.manager._check_scope",
+                    target=parsed.get("hostname"),
+                )
+                raise PolicyViolation(
+                    f"engagement policy refuses target {target!r}: {decision.reason}"
+                )
 
     # ----- execution -----
 

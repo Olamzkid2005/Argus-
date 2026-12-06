@@ -463,15 +463,15 @@ class TestCheckPlaceholderCredentials:
 class TestRunPreflight:
     """Test run_preflight()."""
 
-    @pytest.mark.slow(reason="Runs all 9 checks including DNS and tool health probes")
+    @pytest.mark.slow(reason="Runs all 10 checks including DNS and tool health probes")
     def test_runs_all_checks(self):
         """run_preflight() runs all default checks and returns a report."""
         from runtime.preflight import run_preflight
 
         report = run_preflight()
-        assert report.total == 9  # 9 default checks
+        assert report.total == 10  # 10 default checks (scope_config + engagement_policy)
         # At least some checks should complete (exact ok/warning/error depends on env)
-        assert report.ok_count + report.warning_count + report.error_count == 9
+        assert report.ok_count + report.warning_count + report.error_count == 10
 
     def test_include_checks_filter(self):
         """include_checks limits which checks run."""
@@ -487,7 +487,7 @@ class TestRunPreflight:
         from runtime.preflight import run_preflight
 
         report = run_preflight(exclude_checks=["tool_health"])
-        assert report.total == 8  # 9 - 1
+        assert report.total == 9  # 10 - 1
         names = [c.name for c in report.checks]
         assert "tool_health" not in names
         assert "dns_resolution" in names

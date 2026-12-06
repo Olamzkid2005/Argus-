@@ -237,6 +237,39 @@ class ToolRunner:
 
         return authorize_tool_egress(tool, args, target_check=self._scope_block_reason)
 
+    def _policy_block(self, tool: str) -> str | None:
+        """Engagement-policy verdict for this tool (Phase 6).
+
+        Checked before egress and before the process exists: a prohibited
+        testing method, an expired policy or a closed testing window is a
+        policy refusal, not a scope or availability problem. Only the authored
+        registry data is consulted (``ToolDefinition.phases`` /
+        ``exploit_categories``), so this can narrow what runs but never widen it.
+        """
+        engagement_id = getattr(self, "engagement_id", None)
+        if not engagement_id:
+            return None
+        try:
+            from runtime.engagement_policy import (
+                record_policy_decision,
+                resolve_engagement_policy,
+            )
+
+            resolved = resolve_engagement_policy(engagement_id)
+            decision = resolved.check_execution(tool=tool)
+        except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
+            logger.warning("Engagement policy could not be evaluated for %s: %s", tool, exc)
+            return (
+                f"Tool '{tool}' refused: the engagement policy could not be "
+                f"evaluated ({exc})."
+            )
+        if decision.allowed:
+            return None
+        record_policy_decision(
+            engagement_id, decision, scope="tool_runner.dispatch", tool=tool
+        )
+        return f"Tool '{tool}' refused by the engagement policy: {decision.reason}."
+
     # File extensions that appear in tool args but are NOT valid TLDs.
     # Used by _extract_target to filter out non-target args like .nse scripts,
     # .txt wordlists, .json configs, .yaml templates, etc.
@@ -777,6 +810,21 @@ class ToolRunner:
         """
         args = self._with_declared_default_args(tool, args)
 
+        # Engagement policy — Phase 6. A prohibited method, an expired policy or
+        # a closed testing window refuses before egress and before any process.
+        policy_block = self._policy_block(tool)
+        if policy_block:
+            logger.warning("Engagement policy blocked %s: %s", tool, policy_block)
+            result = UnifiedToolResult(
+                tool_name=tool,
+                stdout="",
+                stderr=policy_block,
+                exit_code=1,
+                status=ToolStatus.SCOPE_ERROR,
+            )
+            result.mark_finished()
+            return result
+
         # Egress policy — decided before the process exists, because an external
         # tool's own connections cannot be intercepted once it is running. It
         # comes first so a tool that can never meet the policy says so, instead
@@ -1266,6 +1314,18 @@ class ToolRunner:
             )
             result.mark_finished()
             return result
+
+        # Engagement policy — mirror run()'s pre-spawn check, in the same order
+        policy_block = self._policy_block(tool)
+        if policy_block:
+            logger.warning("Engagement policy blocked %s: %s", tool, policy_block)
+            return UnifiedToolResult(
+                tool_name=tool,
+                stdout="",
+                stderr=policy_block,
+                exit_code=1,
+                status=ToolStatus.SCOPE_ERROR,
+            )
 
         # Egress policy — mirror run()'s pre-spawn check, in the same order
         egress = self._egress_block(tool, args)

@@ -13,6 +13,60 @@ from tool_core._compat import utc
 
 logger = logging.getLogger(__name__)
 
+#: Tables whose rows are deleted by retention cleanup and carry an engagement id.
+_RETENTION_TABLES = frozenset({"decision_snapshots", "checkpoints", "raw_outputs"})
+
+
+def _retention_protected_engagements(cursor) -> list[str]:
+    """Engagement ids whose policy forbids or defers removing stored evidence.
+
+    Read in Python, from validated policy documents only: no SQL cast of raw
+    JSON, so a malformed value cannot raise inside the delete. A policy that
+    cannot be parsed is added to the protected set, because failing to read a
+    retention rule must keep evidence rather than delete it.
+    """
+    try:
+        cursor.execute(
+            "SELECT id::text, metadata->'engagement_policy' FROM engagements "
+            "WHERE metadata ? 'engagement_policy'"
+        )
+        rows = cursor.fetchall()
+    except Exception as exc:  # noqa: BLE001 - no policy information, nothing to protect
+        logger.warning("retention policy lookup skipped: %s", exc)
+        return []
+
+    from runtime.engagement_policy import EngagementPolicy, PolicyValidationError
+
+    protected: list[str] = []
+    for row in rows or []:
+        engagement_id = str(row[0] or "")
+        document = row[1]
+        if not engagement_id:
+            continue
+        try:
+            policy = EngagementPolicy.from_dict(document)
+        except (PolicyValidationError, TypeError, ValueError):
+            protected.append(engagement_id)
+            continue
+        decision = policy.evidence_retention.check_removal()
+        if not decision.allowed:
+            protected.append(engagement_id)
+    return protected
+
+
+def _delete_expired(cursor, table: str, cutoff, protected: list[str]) -> int:
+    """Delete rows older than ``cutoff`` that no retention policy protects."""
+    if table not in _RETENTION_TABLES:
+        raise ValueError(f"retention cleanup does not know {table!r}")
+    if protected:
+        cursor.execute(
+            f"DELETE FROM {table} WHERE created_at < %s AND engagement_id::text <> ALL(%s)",
+            (cutoff, protected),
+        )
+    else:
+        cursor.execute(f"DELETE FROM {table} WHERE created_at < %s", (cutoff,))
+    return cursor.rowcount
+
 
 @app.task(bind=True, name="tasks.maintenance.cleanup_old_results")
 def cleanup_old_results(self):
@@ -28,20 +82,16 @@ def cleanup_old_results(self):
         cutoff_date = datetime.now(utc) - timedelta(days=30)
 
         with db_cursor(commit=True) as cursor:
-            cursor.execute(
-                "DELETE FROM decision_snapshots WHERE created_at < %s", (cutoff_date,)
+            # Phase 6: an engagement policy can preserve evidence past the default
+            # retention window or forbid removing it entirely. Those engagements
+            # are excluded from every delete below, so a policy can only make
+            # cleanup *less* destructive — never more.
+            protected = _retention_protected_engagements(cursor)
+            snapshots_deleted = _delete_expired(
+                cursor, "decision_snapshots", cutoff_date, protected
             )
-            snapshots_deleted = cursor.rowcount
-
-            cursor.execute(
-                "DELETE FROM checkpoints WHERE created_at < %s", (cutoff_date,)
-            )
-            checkpoints_deleted = cursor.rowcount
-
-            cursor.execute(
-                "DELETE FROM raw_outputs WHERE created_at < %s", (cutoff_date,)
-            )
-            raw_outputs_deleted = cursor.rowcount
+            checkpoints_deleted = _delete_expired(cursor, "checkpoints", cutoff_date, protected)
+            raw_outputs_deleted = _delete_expired(cursor, "raw_outputs", cutoff_date, protected)
 
             cursor.execute(
                 "DELETE FROM query_performance_log WHERE created_at < %s",
@@ -55,6 +105,7 @@ def cleanup_old_results(self):
             "checkpoints_deleted": checkpoints_deleted,
             "raw_outputs_deleted": raw_outputs_deleted,
             "perf_logs_deleted": perf_logs_deleted,
+            "retention_protected_engagements": len(protected),
         }
     except Exception as e:
         logger.error("cleanup_old_results failed: %s", e)
