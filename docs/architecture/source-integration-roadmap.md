@@ -271,17 +271,29 @@ foundational.
 
 ### Phase 7 — Context isolation and assessment lifecycle (S9)
 
+**Status: implemented** on `feat/p7-context-lifecycle`. Contract and implementation matrix:
+`docs/architecture/phase-7-context-lifecycle.md`.
+
 | Principle | Existing implementation | Status |
 |---|---|---|
-| Each stage sees only relevant context | `continuity_context.py::ContextReconstructor` with a character budget; `agent/continuity_context.py` renders a packet | **Partial** — one packet per engagement, not per stage |
-| Read-only pre-gate pass | `runtime/preflight.py` is read-only and refuses on failure | **Partial** — preflight checks the environment, not prior work or duplicates |
-| Duplicate-work check before new operations | Verification contracts + memory `findings`, `observations` | **Partial** — memory can be read, no gate enforces the check |
-| Closeout / teardown (stop workers, cancel operations, close sessions, release resources) | `shutdown_handler.py::GracefulShutdownHandler` handles SIGTERM/SIGINT and drains active tasks; `aee/workspace.py` releases workspaces | **Partial** — process-level shutdown, not engagement-level closeout |
-| Cleanup failure visible and recoverable | `dead_letter_queue.py`, `error_classifier.py` | **Partial** |
-| Cleanup runs on both normal and exceptional paths | Not verified in this pass | **Untested** |
+| Each stage sees only relevant context | `agent/context_stages.py` stage profiles + `ContextReconstructor(stage=…)` | **Implemented** — recon/analysis/validation/reporting/recovery profiles; recovery state is mandatory in every packet, unknown phases keep the full packet and log |
+| Context belongs to one execution scope | `agent/context_boundary.py::ContextBoundary`, checked at render time | **Implemented** — a packet from another engagement or logical execution is refused |
+| Read-only pre-gate pass | `runtime/pre_gate.py::ReadOnlyPreGate` | **Implemented** — scope, findings, verification attempts and completed actions; no runner, dispatcher or engine is reachable, every reader uses a non-committing cursor |
+| Duplicate-work check before new operations | `runtime/pre_gate.py::DuplicateWorkGate` | **Implemented** — target/endpoint/method/tool key plus endpoint-slot matching; unverified attempts never block a retest; duplicates are marked in the proposed plan, not dropped |
+| Closeout / teardown (stop workers, cancel operations, close sessions, release resources) | `runtime/closeout.py::EngagementCloseout` on top of `aee/manager.py::finalize_task` | **Implemented** — worker sessions, workspaces, artifacts, auth sessions, engagement state, unresolved actions |
+| Cleanup failure visible and recoverable | `runtime/closeout_store.py` + migration `049_engagement_closeouts.sql` | **Implemented** — per-step result, `partial` status, retried by run key |
+| Cleanup runs on both normal and exceptional paths | `runtime/closeout.py::closeout_context`, called from `tasks/base.py::task_context` for the reporting phase | **Implemented and tested** |
+| Cleanup never destroys evidence | `finalize_task` persists and verifies before destroying a workspace; orphan workspaces are reported, not deleted | **Implemented** |
+| Cancellation is not completion | `outcome` and `status` are separate fields; a terminal engagement state is never overwritten; `unknown` implies no transition | **Implemented** |
 
-**Gap to close:** an explicit `closeout` step on engaged-run completion covering workers, browser
-sessions, workspaces and artifact persistence, with recorded results.
+**Integration for Phase 10:** the pre-gate report (`PreGateReport.proposed_plan`) and
+`DuplicateWorkGate` are the interfaces the Phase 10 fix/dedup gate consumes. Phase 10 must still run
+behind the deterministic scope check and must not treat a duplicate decision as authorization.
+
+**Integration for Phase 6:** closeout reads authorization only through
+`tools.effective_scope.resolve_effective_scope` and reports it; it never evaluates policy itself.
+When Phase 6 lands its policy envelope, only `PreGateReport.scope_reference`/`authorization_reason`
+need to carry the new reference — no Phase 7 code evaluates policy.
 
 ---
 
