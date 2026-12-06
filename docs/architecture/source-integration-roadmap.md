@@ -288,7 +288,7 @@ Design notes and the deliberate coverage limits are in
 | External transmission and retention | `detection/cve` sends nothing when the policy forbids it; `tasks/maintenance` excludes protected engagements from cleanup | **Implemented** |
 | Credentials never in the policy | The rule names an authentication context and prerequisites; `AUTH_CONTEXT_FAILURE_REASONS` are stable strings | **Implemented** |
 | Rate limits | `requests_per_second` is clamped onto the existing `PER_HOST_LIMITER` (`runtime/rate_limiter.apply_policy_clamp`, lower only) and a slot is acquired by both ToolRunner and the AEE script recheck; sub-1 rates are rejected; `max_requests_per_engagement` is reported `unsupported` | **Partial** — not a global token bucket |
-| Data classification | External transmission enforced; `prohibited_data_classes` reported `unsupported` | **Partial** |
+| Data classification | External transmission enforced for CVE enrichment only (reported `partial`); `prohibited_data_classes` `unsupported` | **Partial** |
 | Authentication at execution | Safe session snapshot from the existing `EngagementAuthSessions` registry feeds `AuthenticationRule`; no credential crosses the boundary; `max_session_minutes` is its own limit | **Implemented** |
 | Unenforceable restrictive values | `storage_allowed=false`, `reporting_allowed=false`, `redaction_required=true` are rejected at load; `enforcement_report()` states every field's status | **Implemented** |
 | Retention | All three cleanup paths (results, checkpoints, failed engagements) consult the policy at the age they delete; an unreadable lookup refuses every delete; `require_audit_record` writes before deleting and refuses otherwise | **Implemented** |

@@ -1515,8 +1515,11 @@ ENFORCEMENT: dict[str, dict[str, str]] = {
         "status": "enforced",
     },
     "targets.allow_redirects": {
+        # Governs the web scanner's redirect-chain guard. Other clients that
+        # follow redirects (browser engine, verification HTTP guard) are not
+        # consulted here, so this is a partial guarantee, not a global one.
         "enforced": "tools/web_scanner._validate_redirect_chain",
-        "status": "enforced",
+        "status": "partial",
     },
     "permitted_methods": {
         "enforced": "tools/tool_runner._policy_block, aee.manager.execute_script",
@@ -1544,8 +1547,10 @@ ENFORCEMENT: dict[str, dict[str, str]] = {
         "status": "unsupported",
     },
     "data_handling.external_transmission_allowed": {
+        # Governs CVE enrichment's outbound lookup. Model-provider calls and
+        # other integrations do not consult the policy, so this is partial.
         "enforced": "detection/cve.enrich_findings",
-        "status": "enforced",
+        "status": "partial",
     },
     "data_handling.prohibited_data_classes": {
         "enforced": "",

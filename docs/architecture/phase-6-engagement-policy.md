@@ -60,7 +60,7 @@ Results are cached in-process for `ARGUS_POLICY_CACHE_SECONDS` (default 30).
 | `authorize_target` | policy allowlists (`authorized_domains`/`authorized_ip_ranges`) narrow the scope decision; excluded hosts/CIDRs, ports, protocols; `allow_dns_resolution=false` restricts targets to literal IPs; an unreadable/unintelligible policy or a resolver failure denies |
 | `tools/tool_runner` (buffered + streaming) | permitted **and** prohibited testing methods, expired policy, closed window, authentication state, and the rate-limit clamp — checked before egress and before a process exists |
 | `AEEManager._check_scope` (workspace provisioning) | the same decision at the execution boundary, as a `PolicyViolation` |
-| `AEEManager.execute_script` (**every dispatch**) | re-evaluates expiry, testing window, current authentication state and session age, target authorization and exclusions, and the method policy before each script runs; takes the existing per-host rate slot; refuses a script it cannot classify while a method policy is active; nothing is written and no backend starts when it refuses |
+| `AEEManager.execute_script` (**every dispatch**) | re-evaluates expiry, testing window, current authentication state and session age, target authorization and exclusions, and the method policy before each script runs; refuses an unparseable target instead of skipping it; refuses a script target the session was not provisioned with; takes the existing per-host rate slot and then re-checks the time-sensitive decisions immediately before dispatch, so a window or session that expired during the wait still stops the run; nothing is written and no backend starts when it refuses |
 | `runtime/preflight` | `engagement_policy` check: invalid, unreadable or expired is an `ERROR` |
 | `tools/web_scanner._validate_redirect_chain` | `allow_redirects=false` refuses every hop, so the 3xx itself is what the caller keeps |
 | `runtime/rate_limiter.apply_policy_clamp` | lowers the **existing** `PER_HOST_LIMITER`; never raises it and never adds a second counter. ToolRunner and the AEE script recheck both acquire a slot from that one limiter |
@@ -147,17 +147,29 @@ Stated plainly so the next increment is honest:
   permitted set; an unclassified or unknown tool is refused (`method.unmapped_tool`),
   because an unmapped tool is not evidence that it is permitted. A prohibition-only
   policy still leaves unknown tools to the registry, approval and scope checks.
-* **AEE scripts must be classifiable** while a method policy is active. A script
-  naming a registry tool (`ARGUS_TOOL`, or a single-word `purpose`) is decided by
-  that tool's authored categories; anything else is refused
-  (`method.unclassified_script`) rather than guessed.
+* **AEE scripts must be classifiable** while a method policy is active. The only
+  accepted input is `ScriptRequest.tool_identity` — an identity supplied
+  out-of-band by trusted dispatcher code that already knows which registered tool
+  produced the script. `purpose` and the script's environment are authored by
+  whoever wrote the script, so neither is treated as evidence: a script cannot
+  name itself an approved tool. No identity, or an identity that is not in
+  `tool_definitions.TOOLS`, is refused (`method.unclassified_script`).
 * **`rate_limits.max_requests_per_engagement`** is validated and reported
   `unsupported`: only `requests_per_second` is enforced.
 * **Rate limiting is `partial`, not universal.** `requests_per_second` is applied
-  on the one `PER_HOST_LIMITER` from ToolRunner dispatch and from the AEE script
-  recheck, and a script that names no target host is refused while a rate is
-  declared. It is not a global token bucket: a path that acquires no slot is not
-  throttled by it.
+  on the one `PER_HOST_LIMITER`. ToolRunner acquires a slot per tool dispatch and
+  the AEE path acquires **one slot per script execution**; a script that names no
+  target host is refused while a rate is declared. That bounds how often scripts
+  and tools are *dispatched* — it does **not** bound the HTTP requests a single
+  script makes internally, and no policy value claims otherwise. There is no
+  second limiter and no per-request interception inside AEE scripts.
+* **`targets.allow_redirects` is `partial`.** It is enforced in the web scanner's
+  redirect-chain guard (`_validate_redirect_chain`). The browser engine and the
+  verification HTTP guard follow their own scope-checked paths and do not consult
+  this field, so it is a scanner-level guarantee, not a global one.
+* **`data_handling.external_transmission_allowed` is `partial`.** It is enforced
+  on CVE enrichment's outbound lookup. Model-provider calls and other
+  integrations are not yet routed through the policy.
 * **Sub-1 rates are rejected.** The limiter's window counts whole requests per
   second, so `requests_per_second: 0.5` is a validation error rather than a
   silent 1/s.

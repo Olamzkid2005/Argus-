@@ -181,13 +181,30 @@ class TestRecheckBeforeEveryScript:
         bundle, backend = wired
         _set_policy(monkeypatch, _document(prohibited_methods=["denial_of_service"]))
         session = _provision(bundle)
-        with pytest.raises(PolicyViolation, match="classif"):
+        with pytest.raises(PolicyViolation, match="no trusted tool identity"):
             bundle.manager.execute_script(
                 session.session_id, _script(purpose="run a generic probe")
             )
         assert backend.calls == 0
 
-    def test_classifiable_script_is_decided_by_the_authored_registry(
+    def test_script_content_cannot_claim_an_approved_tool(self, wired, monkeypatch):
+        # `purpose` and the script's environment are written by whoever authored
+        # the script, so neither may act as an authorization credential.
+        bundle, backend = wired
+        _set_policy(monkeypatch, _document(prohibited_methods=["denial_of_service"]))
+        session = _provision(bundle)
+        for disguise in (
+            _script(filename="a.py", purpose="nuclei"),
+            _script(filename="b.py", environment={"ARGUS_TOOL": "nuclei"}),
+            # A lowercase variant is rejected by the environment-name contract
+            # before it can reach the policy at all.
+            _script(filename="c.py", environment={"ARGUS_TOOL_ID": "nuclei"}),
+        ):
+            with pytest.raises(PolicyViolation, match="no trusted tool identity"):
+                bundle.manager.execute_script(session.session_id, disguise)
+        assert backend.calls == 0
+
+    def test_trusted_identity_is_decided_by_the_authored_registry(
         self, wired, monkeypatch
     ):
         bundle, backend = wired
@@ -196,10 +213,26 @@ class TestRecheckBeforeEveryScript:
         with pytest.raises(PolicyViolation, match="cloud_metadata_access"):
             bundle.manager.execute_script(
                 session.session_id,
-                _script(
-                    filename="probe7.py",
-                    environment={"ARGUS_TOOL": "cloud_metadata_probe"},
-                ),
+                _script(filename="probe7.py", tool_identity="cloud_metadata_probe"),
+            )
+        assert backend.calls == 0
+
+    def test_trusted_identity_of_a_permitted_tool_is_allowed(self, wired, monkeypatch):
+        bundle, backend = wired
+        _set_policy(monkeypatch, _document(prohibited_methods=["cloud_metadata_access"]))
+        session = _provision(bundle)
+        result = bundle.manager.execute_script(
+            session.session_id, _script(filename="probe7b.py", tool_identity="nuclei")
+        )
+        assert result.status.value == "succeeded"
+
+    def test_unregistered_trusted_identity_is_refused(self, wired, monkeypatch):
+        bundle, backend = wired
+        _set_policy(monkeypatch, _document(prohibited_methods=["denial_of_service"]))
+        session = _provision(bundle)
+        with pytest.raises(PolicyViolation, match="not a registered tool"):
+            bundle.manager.execute_script(
+                session.session_id, _script(filename="probe7c.py", tool_identity="not_a_tool")
             )
         assert backend.calls == 0
 
@@ -238,3 +271,66 @@ class TestRecheckBeforeEveryScript:
         finally:
             PER_HOST_LIMITER.set_rate(original)
             PER_HOST_LIMITER._host_timestamps.pop("example.com", None)
+
+
+class TestTargetAuthorizationIsNotWidened:
+    def test_malformed_target_is_refused_not_skipped(self, wired, monkeypatch):
+        bundle, backend = wired
+        _set_policy(monkeypatch, _document())
+        session = _provision(bundle)
+        with pytest.raises(PolicyViolation, match="cannot evaluate target"):
+            bundle.manager.execute_script(
+                session.session_id,
+                _script(filename="bad.py", authorized_targets=("http://[::",)),
+            )
+        assert backend.calls == 0
+
+    def test_script_cannot_add_a_target_the_session_never_had(self, wired, monkeypatch):
+        bundle, backend = wired
+        _set_policy(monkeypatch, _document())
+        session = _provision(bundle)
+        with pytest.raises(PolicyViolation, match="cannot widen"):
+            bundle.manager.execute_script(
+                session.session_id,
+                _script(filename="widen.py", authorized_targets=("evil.example.org",)),
+            )
+        assert backend.calls == 0
+
+
+class TestRateWaitCannotOutliveThePolicy:
+    def test_window_closing_while_waiting_for_a_rate_slot_stops_the_backend(
+        self, wired, monkeypatch
+    ):
+        """The pre-wait check is not enough: a slot acquisition can sleep.
+
+        Here the limiter is made to sleep past the window's end, so only the
+        post-wait re-check can stop the dispatch. The backend must never run.
+        """
+        import time
+
+        from runtime import rate_limiter
+
+        bundle, backend = wired
+        # The window is open at the first check and closes during the wait.
+        _set_policy(
+            monkeypatch,
+            _document(
+                rate_limits={"requests_per_second": 1},
+                windows=[
+                    {
+                        "start": (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+                        "end": (datetime.now(UTC) + timedelta(milliseconds=400)).isoformat(),
+                    }
+                ],
+            ),
+        )
+        session = _provision(bundle)
+
+        def _slow_acquire(host):
+            time.sleep(0.6)  # outlive the window
+            return False
+
+        monkeypatch.setattr(rate_limiter, "acquire_for_execution", _slow_acquire)
+        with pytest.raises(PolicyViolation, match="after waiting for a rate-limit slot"):
+            bundle.manager.execute_script(session.session_id, _script(filename="late.py"))
+        assert backend.calls == 0

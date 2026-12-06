@@ -364,26 +364,46 @@ describe("VerificationRunner edge cases", () => {
 })
 
 describe("WorkerSupervisor edge cases", () => {
-  test("restartWorker called exactly maxRestarts times throws error", async () => {
+  test("enters degraded mode after the maximum failed restart attempts", async () => {
+    // The previous version of this test used a connector that always succeeded,
+    // so attemptsReset() after every call meant the limit was never reached and
+    // nothing about the restart limit was actually verified. This is the real
+    // sequence: three failed connects, then a fourth call that degrades instead
+    // of throwing.
     let connectCount = 0
     const bridge = {
       restartWorker: async () => {},
       killChild: () => {},
-      connect: async () => { connectCount++ },
+      connect: async () => {
+        connectCount++
+        throw new Error("Connection refused")
+      },
       isHealthy: async () => true,
     }
-    const supervisor = new WorkerSupervisor(bridge, 1)
+    // Zero backoff: no real waiting, and nothing about the assertion depends on
+    // the runner's scheduler.
+    const supervisor = new WorkerSupervisor(bridge, 0)
     try {
+      // maxRestarts is 3, so the budget walks 3 -> 2 -> 1 -> 0.
+      expect(supervisor.attemptsRemaining()).toBe(3)
+      await expect(supervisor.restartWorker()).rejects.toThrow("Connection refused")
+      expect(supervisor.degraded).toBe(false)
+      expect(supervisor.attemptsRemaining()).toBe(2)
+
+      await expect(supervisor.restartWorker()).rejects.toThrow("Connection refused")
+      expect(supervisor.degraded).toBe(false)
+      expect(supervisor.attemptsRemaining()).toBe(1)
+
+      await expect(supervisor.restartWorker()).rejects.toThrow("Connection refused")
+      expect(supervisor.degraded).toBe(false)
+      expect(supervisor.attemptsRemaining()).toBe(0)
+
+      // The fourth call sees attempts === maxRestarts: it enters degraded mode,
+      // schedules recovery and resolves rather than throwing.
       await supervisor.restartWorker()
-      await supervisor.restartWorker()
-      await supervisor.restartWorker()
+      expect(supervisor.degraded).toBe(true)
+      expect(supervisor.attemptsRemaining()).toBe(0)
       expect(connectCount).toBe(3)
-      // The fourth call reaches maxRestarts. It must return (degraded) rather
-      // than throw; that path schedules a recovery attempt on the 60 s cooldown,
-      // which is cancelled below so the file never carries a pending timer into
-      // a shared runner.
-      await supervisor.restartWorker()
-      expect(connectCount).toBeGreaterThanOrEqual(3)
     } finally {
       supervisor.cancelRecovery()
       supervisor.resetAttempts()

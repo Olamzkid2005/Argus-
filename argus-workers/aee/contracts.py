@@ -488,6 +488,13 @@ class ScriptRequest:
     version: int = 0
     authorized_targets: tuple[str, ...] = ()
     environment: dict[str, str] = field(default_factory=dict)
+    #: Trusted tool identity for engagement-policy classification, set ONLY by
+    #: trusted dispatcher code that already knows which registered tool this
+    #: script body came from. It is deliberately not derived from ``purpose`` or
+    #: an environment variable: a script's own text must never be able to claim
+    #: it is an approved tool. Empty means "unclassified", and an unclassified
+    #: script is refused while the engagement restricts testing methods.
+    tool_identity: str = ""
 
     def __post_init__(self) -> None:
         require_identifier(self.script_id, "script_id")
@@ -509,6 +516,9 @@ class ScriptRequest:
             raise ContractError(f"unsupported runtime: {self.runtime!r}")
         if self.version < 0:
             raise ContractError("script version must be non-negative")
+        if not isinstance(self.tool_identity, str):
+            raise ContractError("tool_identity must be a string")
+        object.__setattr__(self, "tool_identity", self.tool_identity.strip())
         cleaned_env: dict[str, str] = {}
         for key, value in (self.environment or {}).items():
             if not _ENV_NAME_RE.match(str(key)):

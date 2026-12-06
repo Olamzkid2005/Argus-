@@ -35,14 +35,28 @@ def _stub_registered_tool_binaries(tmp_path, monkeypatch):
         _stub = tmp_path / _name
         _stub.write_text("#!/bin/sh\nexit 0\n")
         _stub.chmod(0o755)
-    monkeypatch.setenv(
-        "PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", "")
-    )
+
+    # The class attributes below are shared by every module that drives
+    # ReActAgent, so this fixture must leave a *valid* cache behind, not an
+    # empty one. Rebuild the real baseline from the ambient PATH first — a
+    # snapshot would just copy whatever a previous test left here — then let
+    # monkeypatch.context() restore all three attributes and PATH on exit,
+    # including when a test fails.
     ReActAgent._phase_tools_loaded = False
     ReActAgent.PHASE_TOOLS = {}
-    yield
-    ReActAgent._phase_tools_loaded = False
-    ReActAgent.PHASE_TOOLS = {}
+    ReActAgent.PHASE_AGENTS = {}
+    ReActAgent._ensure_phase_tools()
+
+    with monkeypatch.context() as patch:
+        patch.setenv(
+            "PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", "")
+        )
+        # This test's own view: rebuild from the stub PATH so it does not depend
+        # on which module ran first.
+        patch.setattr(ReActAgent, "_phase_tools_loaded", False)
+        patch.setattr(ReActAgent, "PHASE_TOOLS", {})
+        patch.setattr(ReActAgent, "PHASE_AGENTS", {})
+        yield
 
 
 @pytest.fixture(autouse=True)

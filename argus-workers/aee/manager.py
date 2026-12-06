@@ -379,16 +379,40 @@ class AEEManager:
         self._check_policy_targets(resolved, request.engagement_id, request.authorized_targets)
 
     def _check_policy_targets(
-        self, resolved: Any, engagement_id: str, targets: tuple[str, ...]
+        self,
+        resolved: Any,
+        engagement_id: str,
+        targets: tuple[str, ...],
+        *,
+        provisioned: tuple[str, ...] | None = None,
     ) -> None:
-        """Refuse any target the engagement policy does not authorize."""
+        """Refuse any target the engagement policy does not authorize.
+
+        A target that cannot be parsed is refused: skipping it would let a
+        malformed value pass the policy check entirely. When ``provisioned`` is
+        given, every target must also be one the session was provisioned with —
+        a script cannot widen the target set by naming something new.
+        """
         from runtime.engagement_policy import record_policy_decision
 
+        provisioned_hosts = {_host_of(item) for item in (provisioned or ())} - {""}
         for target in targets:
             try:
                 parsed = _parse_authorized_target(target)
-            except Exception:  # noqa: BLE001 - unparseable is the scope check's job
-                continue
+            except Exception as exc:  # noqa: BLE001 - unparseable is a refusal
+                raise PolicyViolation(
+                    f"engagement policy cannot evaluate target {target!r}: {exc}"
+                ) from exc
+            host = (parsed.get("hostname") or "").strip().lower().rstrip(".")
+            if not host:
+                raise PolicyViolation(
+                    f"engagement policy cannot evaluate target {target!r}: it names no host"
+                )
+            if provisioned_hosts and host not in provisioned_hosts:
+                raise PolicyViolation(
+                    f"target {target!r} was not authorized when this AEE session was "
+                    "provisioned; a script cannot widen the authorized target set"
+                )
             decision = resolved.check_target(
                 parsed.get("hostname"), port=parsed.get("port"), scheme=parsed.get("scheme")
             )
@@ -445,7 +469,12 @@ class AEEManager:
         targets = tuple(dict.fromkeys(
             tuple(session.authorized_targets) + tuple(script.authorized_targets)
         ))
-        self._check_policy_targets(resolved, session.engagement_id, targets)
+        self._check_policy_targets(
+            resolved,
+            session.engagement_id,
+            targets,
+            provisioned=tuple(session.authorized_targets),
+        )
 
         method = self._check_policy_method(resolved, session.engagement_id, script)
         if not method.allowed:
@@ -460,16 +489,39 @@ class AEEManager:
 
         self._acquire_policy_rate_slot(resolved, session, script, targets)
 
+        # Acquiring a slot can sleep for as long as the limiter needs, so the
+        # time-sensitive decisions are taken again here, immediately before
+        # dispatch. No second slot is taken: this is a re-check, not a wait.
+        final = resolved.check_execution(
+            auth_state=load_authentication_state(session.engagement_id)
+        )
+        if not final.allowed:
+            record_policy_decision(
+                session.engagement_id,
+                final,
+                scope="aee.manager.execute_script",
+            )
+            raise PolicyViolation(
+                "engagement policy refuses script execution after waiting for a "
+                f"rate-limit slot: {final.reason}"
+            )
+
     def _check_policy_method(
         self, resolved: Any, engagement_id: str, script: ScriptRequest
     ):
         """Classify a script against the authored method registry, or refuse it.
 
-        Classification uses only what the registry already records: a tool named
-        in ``script.environment['ARGUS_TOOL']`` or in ``script.purpose`` is looked
-        up, and an unnameable script is refused while any method policy is
-        active, because an unclassified script has no authored category and
-        therefore no evidence that it is permitted.
+        The only classification input is ``script.tool_identity``: an identity
+        supplied out-of-band by trusted dispatcher code that already knows which
+        registered tool produced the script body. ``purpose`` and the script's
+        environment are written by whoever authored the script, so neither is
+        accepted as evidence of what the script is — a script must not be able to
+        name itself an approved tool.
+
+        An identity that does not resolve to an entry in
+        ``tool_definitions.TOOLS`` is refused rather than guessed at, and a
+        script with no identity is refused while the engagement restricts
+        testing methods.
         """
         from runtime.engagement_policy import PolicyDecision
 
@@ -479,21 +531,28 @@ class AEEManager:
         if not (policy.permitted_methods or policy.prohibited_methods):
             return PolicyDecision(True, "method.unrestricted", "no method policy")
 
-        candidate = (
-            script.environment.get("ARGUS_TOOL")
-            or script.environment.get("argus_tool")
-            or (script.purpose if " " not in script.purpose.strip() else "")
-            or ""
-        ).strip()
-        if candidate:
-            return policy.check_tool(candidate)
-        return PolicyDecision(
-            False,
-            "method.unclassified_script",
-            "the engagement restricts testing methods and this script cannot be "
-            "classified against the authored tool registry, so it cannot be "
-            "shown to be permitted",
-        )
+        identity = (script.tool_identity or "").strip()
+        if not identity:
+            return PolicyDecision(
+                False,
+                "method.unclassified_script",
+                "the engagement restricts testing methods and this script carries no "
+                "trusted tool identity, so it cannot be shown to be permitted",
+            )
+        try:
+            from tool_definitions import TOOLS
+
+            known = identity in TOOLS
+        except Exception:  # pragma: no cover - registry unavailable
+            known = False
+        if not known:
+            return PolicyDecision(
+                False,
+                "method.unclassified_script",
+                f"the engagement restricts testing methods and trust identity "
+                f"{identity!r} is not a registered tool",
+            )
+        return policy.check_tool(identity)
 
     def _acquire_policy_rate_slot(
         self,
