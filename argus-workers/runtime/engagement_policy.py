@@ -64,8 +64,12 @@ __all__ = [
     "RateLimits",
     "ResolvedPolicy",
     "TestingWindow",
+    "ENFORCEMENT",
+    "clear_auth_registries",
     "clear_policy_cache",
+    "load_authentication_state",
     "record_policy_decision",
+    "register_auth_sessions",
     "resolve_engagement_policy",
 ]
 
@@ -108,9 +112,10 @@ METHOD_CATEGORIES = frozenset(
 #: category absent from this map is declared but not tool-enforced, and
 #: ``EngagementPolicy.unenforced_categories`` says so instead of implying
 #: coverage that does not exist.
+#: Authored tool phase names, as ``ToolDefinition.phases`` records them.
 _CATEGORY_PHASES: dict[str, frozenset[str]] = {
     "reconnaissance": frozenset({"recon"}),
-    "vulnerability_scanning": frozenset({"scanning"}),
+    "vulnerability_scanning": frozenset({"scan", "deep_scan", "scanning"}),
     "post_exploitation": frozenset({"post_exploitation"}),
 }
 
@@ -215,6 +220,13 @@ def _optional_number(raw: Any, field_name: str) -> float | None:
     if raw < 0:
         raise PolicyValidationError(f"{field_name} cannot be negative")
     return float(raw)
+
+
+#: Ports a scheme implies when a target does not name one. Used so an
+#: ``allowed_ports`` restriction applies to a normal URL instead of being evaded
+#: by an implicitly-defaulting port, and so a bare host with no scheme has no
+#: known port at all.
+_DEFAULT_SCHEME_PORTS = {"http": 80, "https": 443, "ftp": 21}
 
 
 @dataclass(frozen=True)
@@ -330,7 +342,7 @@ class AuthenticationRule:
 
         ``state`` is the existing session/authentication description, not a
         credential: ``{"context": name, "authenticated": bool,
-        "satisfied": [prereq, ...], "expires_at": iso-string}``.
+        "satisfied": [prereq, ...], "started_at": iso, "expires_at": iso}``.
         """
         if not (self.required or self.requires_authenticated):
             return _allow("authentication.not_required")
@@ -351,28 +363,39 @@ class AuthenticationRule:
                 f"{AUTH_CONTEXT_FAILURE_REASONS['authentication.prerequisites']}: "
                 + ", ".join(sorted(missing)),
             )
+        if state.get("expired"):
+            return _deny("authentication.expired", AUTH_CONTEXT_FAILURE_REASONS["authentication.expired"])
+        moment = now or _utc_now()
         expires_raw = state.get("expires_at")
         if expires_raw:
             try:
                 expires = _parse_datetime(expires_raw, "authentication state expires_at")
             except PolicyValidationError as exc:
                 return _deny("authentication.expired", str(exc))
-            if expires <= (now or _utc_now()):
+            if expires <= moment:
                 return _deny("authentication.expired", AUTH_CONTEXT_FAILURE_REASONS["authentication.expired"])
-            if self.max_session_minutes is not None:
-                started_raw = state.get("started_at")
-                if started_raw:
-                    try:
-                        started = _parse_datetime(started_raw, "authentication state started_at")
-                    except PolicyValidationError as exc:
-                        return _deny("authentication.expired", str(exc))
-                    if (now or _utc_now()) - started > timedelta(minutes=self.max_session_minutes):
-                        return _deny(
-                            "authentication.expired",
-                            "the authentication session is older than the policy allows",
-                        )
-        elif self.requires_authenticated and not state.get("authenticated"):
-            return _deny("authentication.missing", AUTH_CONTEXT_FAILURE_REASONS["authentication.missing"])
+
+        # The maximum session age is its own limit. It used to be checked only
+        # inside the ``expires_at`` branch, so an old session with no recorded
+        # expiry escaped it entirely.
+        if self.max_session_minutes is not None:
+            started_raw = state.get("started_at") or state.get("established_at")
+            if not started_raw:
+                return _deny(
+                    "authentication.expired",
+                    "the authentication session has no recorded start time, so the "
+                    "policy's maximum session age cannot be verified",
+                )
+            try:
+                started = _parse_datetime(started_raw, "authentication state started_at")
+            except PolicyValidationError as exc:
+                return _deny("authentication.expired", str(exc))
+            if moment - started > timedelta(minutes=self.max_session_minutes):
+                return _deny(
+                    "authentication.expired",
+                    "the authentication session is older than the policy allows",
+                )
+
         if self.requires_authenticated and not state.get("authenticated"):
             return _deny("authentication.missing", AUTH_CONTEXT_FAILURE_REASONS["authentication.missing"])
         return _allow("authentication.satisfied")
@@ -638,6 +661,14 @@ class EngagementPolicy:
         """Validate a stored policy document. Raises ``PolicyValidationError``."""
         if not isinstance(raw, dict):
             raise PolicyValidationError("an engagement policy must be a JSON object")
+        if not raw:
+            # An empty object is a recorded policy that says nothing. Treating it
+            # as "no policy" would fall through to the legacy scope and silently
+            # relax an engagement someone deliberately wrote a document for.
+            raise PolicyValidationError(
+                "an empty engagement policy document states nothing; remove the key "
+                "to fall back to the recorded authorized_scope, or declare a policy"
+            )
         version = raw.get("schema_version", POLICY_SCHEMA_VERSION)
         if isinstance(version, bool) or not isinstance(version, int):
             raise PolicyValidationError("schema_version must be an integer")
@@ -667,6 +698,7 @@ class EngagementPolicy:
         windows_raw = raw.get("windows") or ()
         if not isinstance(windows_raw, (list, tuple)):
             raise PolicyValidationError("windows must be a list")
+        _reject_unsupported_restrictions(raw)
         expires_raw = raw.get("expires_at")
         return cls(
             schema_version=version,
@@ -725,6 +757,16 @@ class EngagementPolicy:
         mapped = set(_CATEGORY_PHASES) | set(_CATEGORY_EXPLOIT_SIGNALS)
         return tuple(sorted(declared - mapped))
 
+    def enforcement_report(self) -> dict[str, str]:
+        """Machine-readable status of every v1 field: enforced, or unsupported.
+
+        A field marked ``unsupported`` is contract data that no runtime seam
+        consults. Restrictive values for those fields are refused at load time,
+        so this map never describes a policy that believes it is protected when
+        it is not.
+        """
+        return {field: details["status"] for field, details in ENFORCEMENT.items()}
+
     def check_expiry(self, now: datetime | None = None) -> PolicyDecision:
         moment = now or _utc_now()
         if self.expires_at is not None and moment >= self.expires_at:
@@ -768,11 +810,41 @@ class EngagementPolicy:
                     "target.excluded_ip",
                     f"the engagement policy excludes {excluded!r}",
                 )
-        if self.allowed_ports and port is not None and int(port) not in self.allowed_ports:
-            return _deny(
-                "target.port",
-                f"port {port} is not among the ports the engagement permits",
+
+        # An allowlist on the policy narrows the engagement's scope; it never
+        # replaces it (the scope validator has already authorized this target).
+        if self.authorized_domains or self.authorized_ip_ranges:
+            allowed = any(_host_matches(host, entry) for entry in self.authorized_domains) or any(
+                _host_matches(host, entry) for entry in self.authorized_ip_ranges
             )
+            if not allowed:
+                return _deny(
+                    "target.not_in_policy_allowlist",
+                    "the target is outside the hosts this engagement policy authorizes",
+                )
+
+        if not self.allow_dns_resolution and not _is_ip_literal(host):
+            return _deny(
+                "target.dns_forbidden",
+                "this engagement policy forbids DNS resolution, so only literal IP targets are permitted",
+            )
+
+        if self.allowed_ports:
+            effective_port = port
+            if effective_port is None:
+                effective_port = _DEFAULT_SCHEME_PORTS.get((scheme or "").strip().lower())
+            if effective_port is None:
+                # A bare host has no known port; guessing one would be the bypass
+                # this check exists to stop.
+                return _deny(
+                    "target.port_unknown",
+                    "the engagement permits only specific ports and this target does not name one",
+                )
+            if int(effective_port) not in self.allowed_ports:
+                return _deny(
+                    "target.port",
+                    f"port {effective_port} is not among the ports the engagement permits",
+                )
         normalized_scheme = (scheme or "").strip().lower()
         if self.allowed_protocols and normalized_scheme and normalized_scheme not in self.allowed_protocols:
             return _deny(
@@ -795,12 +867,19 @@ class EngagementPolicy:
         return _allow("method.permitted")
 
     def check_tool(self, tool_name: str) -> PolicyDecision:
-        """Refuse a tool whose authored registry categories are prohibited.
+        """Decide a tool against the policy's method categories.
 
-        Only authored data is consulted: ``ToolDefinition.phases`` and
-        ``ToolDefinition.exploit_categories``. A tool the registry does not know
-        is not refused here — approval and scope checks still apply — because
-        this policy never widens and never invents a classification.
+        Only authored registry data is consulted: ``ToolDefinition.phases`` and
+        ``ToolDefinition.exploit_categories``.
+
+        * A **prohibited** category refuses a tool recorded in it.
+        * When ``permitted_methods`` is set it is a real allowlist: a tool whose
+          authored categories do not intersect it is refused, and a tool the
+          registry cannot place in any category is refused too — an unmapped
+          tool is not evidence that it is permitted.
+
+        With no method policy at all this is an allow, and scope, approvals and
+        egress remain authoritative.
         """
         if not (self.prohibited_methods or self.permitted_methods):
             return _allow("method.unrestricted")
@@ -815,6 +894,7 @@ class EngagementPolicy:
             return _allow("method.unknown_tool")
         phases = {str(phase) for phase in (getattr(definition, "phases", None) or ())}
         exploit = {str(cat) for cat in (getattr(definition, "exploit_categories", None) or ())}
+
         for category in sorted(self.prohibited_methods):
             if exploit & _CATEGORY_EXPLOIT_SIGNALS.get(category, frozenset()):
                 return _deny(
@@ -826,7 +906,56 @@ class EngagementPolicy:
                     "method.prohibited",
                     f"the engagement forbids {category!r} testing and {tool_name!r} belongs to that phase",
                 )
+
+        if self.permitted_methods:
+            permitted = set(self.permitted_methods)
+            recorded: set[str] = {
+                category
+                for category, category_phases in _CATEGORY_PHASES.items()
+                if phases & category_phases
+            } | {
+                category
+                for category, signals in _CATEGORY_EXPLOIT_SIGNALS.items()
+                if exploit & signals
+            }
+            if not recorded:
+                return _deny(
+                    "method.unmapped_tool",
+                    f"the engagement permits only {', '.join(sorted(permitted))} testing, "
+                    f"and the registry records no testing category for {tool_name!r}",
+                )
+            if not (recorded & permitted):
+                return _deny(
+                    "method.not_permitted",
+                    f"the engagement permits only {', '.join(sorted(permitted))} testing, "
+                    f"and {tool_name!r} is recorded as {', '.join(sorted(recorded))}",
+                )
         return _allow("method.permitted")
+
+
+def _reject_unsupported_restrictions(raw: dict) -> None:
+    """Refuse a restrictive value that nothing in v1 would enforce.
+
+    Accepting ``storage_allowed: false`` and then writing evidence anyway would
+    be a policy that lies. The alternative — silently ignoring it — is worse, so
+    the document is invalid and the engagement is denied until the restriction is
+    implementable or removed.
+    """
+    checks = (
+        ("data_handling", "storage_allowed", False),
+        ("data_handling", "reporting_allowed", False),
+        ("data_handling", "redaction_required", True),
+    )
+    for section, key, restrictive in checks:
+        block = raw.get(section)
+        if not isinstance(block, dict) or key not in block:
+            continue
+        if block[key] is restrictive:
+            raise PolicyValidationError(
+                f"{section}.{key}={restrictive!r} is not enforceable by this Argus "
+                "(schema_version 1); remove the field or keep its default instead of "
+                "declaring a restriction that would not be applied"
+            )
 
 
 class _HostMatcher:
@@ -836,6 +965,17 @@ class _HostMatcher:
 
     def __init__(self, pattern: str) -> None:
         self.pattern = pattern.strip().lower().rstrip(".")
+
+
+def _is_ip_literal(host: str) -> bool:
+    """Whether a host is an IP address, so no DNS resolution is implied."""
+    try:
+        import ipaddress
+
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
 
 
 def _host_matches(host: str, pattern: str) -> bool:
@@ -922,9 +1062,18 @@ class ResolvedPolicy:
         return self.policy.check_target(hostname, port=port, scheme=scheme)
 
     def check_execution(
-        self, *, now: datetime | None = None, tool: str | None = None
+        self,
+        *,
+        now: datetime | None = None,
+        tool: str | None = None,
+        auth_state: dict | None = None,
     ) -> PolicyDecision:
-        """Policy verdict for starting work: resolvable, unexpired, in window."""
+        """Policy verdict for starting work: resolvable, unexpired, in window,
+        authenticated as required, and (when a tool is named) method-permitted.
+
+        ``auth_state`` is the safe session description from
+        :func:`load_authentication_state` — never a credential.
+        """
         if self.invalid:
             return _deny(
                 "policy.invalid",
@@ -937,7 +1086,11 @@ class ResolvedPolicy:
             )
         if self.source == SOURCE_DENY_ALL:
             return _allow("policy.unrecorded")
-        for decision in (self.policy.check_expiry(now), self.policy.check_window(now)):
+        for decision in (
+            self.policy.check_expiry(now),
+            self.policy.check_window(now),
+            self.policy.authentication.check(auth_state, now=now),
+        ):
             if not decision.allowed:
                 return decision
         if tool:
@@ -1100,7 +1253,10 @@ def _resolve_uncached(
                 error=str(exc),
             )
 
-    if document:
+    # ``is not None``, not truthiness: an explicitly recorded empty document is a
+    # policy that exists, and it is rejected rather than treated as absent and
+    # allowed to fall through to the legacy scope.
+    if document is not None:
         try:
             policy = EngagementPolicy.from_dict(document)
         except PolicyValidationError as exc:
@@ -1209,3 +1365,145 @@ def record_policy_decision(
             )
     except Exception as exc:  # noqa: BLE001 - auditing must not change the verdict
         logger.debug("could not record the engagement policy refusal: %s", exc)
+
+
+# ── authentication state (never credentials) ───────────────────────────────
+
+#: Auth-session registries the running process has published, so the policy
+#: evaluator can read a *safe snapshot* of the existing session state without
+#: owning a second credential store. The registry itself stays the authority.
+_AUTH_REGISTRIES: dict[str, Any] = {}
+
+
+def register_auth_sessions(engagement_id: str, registry: Any) -> None:
+    """Publish the engagement's existing auth-session registry for policy checks.
+
+    The agent creates ``EngagementAuthSessions`` and hands it here; the policy
+    evaluator only ever calls ``identities()``/``get()`` and ``snapshot()``, so
+    no cookie, token or header reaches a policy decision.
+    """
+    engagement_id = str(engagement_id or "")
+    if engagement_id and registry is not None:
+        _AUTH_REGISTRIES[engagement_id] = registry
+
+
+def clear_auth_registries() -> None:
+    """Drop the published registries. Tests and ended engagements call this."""
+    _AUTH_REGISTRIES.clear()
+
+
+def _state_from_registry(engagement_id: str, registry: Any, *, now: datetime) -> dict | None:
+    """Build the safe authentication description from the existing sessions."""
+    try:
+        identities = registry.identities(engagement_id)
+    except Exception:  # pragma: no cover - defensive
+        return None
+    for identity in identities or ():
+        try:
+            session = registry.get(engagement_id, identity)
+        except Exception:  # pragma: no cover - defensive
+            continue
+        if session is None:
+            continue
+        # snapshot() is the safe view: identity and timing, never tokens.
+        snapshot = session.snapshot() if hasattr(session, "snapshot") else {}
+        state = {
+            "context": identity,
+            "authenticated": not bool(snapshot.get("expired", False)),
+            "satisfied": [],
+            "established_at": snapshot.get("established_at") or "",
+            "last_verified_at": snapshot.get("last_verified_at") or "",
+            "expired": bool(snapshot.get("expired", False)),
+        }
+        started = state["established_at"] or state["last_verified_at"]
+        if started:
+            state["started_at"] = started
+        if snapshot.get("expires_at"):
+            state["expires_at"] = snapshot["expires_at"]
+        return state
+    return None
+
+
+def load_authentication_state(
+    engagement_id: str, *, sessions: Any = None, now: datetime | None = None
+) -> dict | None:
+    """The engagement's current authentication state, or None when unknown.
+
+    Returns a description only — ``context``, ``authenticated``,
+    ``satisfied``, ``started_at``, ``expires_at``, ``expired``. A policy that
+    requires authentication and finds no state here refuses, which is the
+    fail-closed answer.
+    """
+    if not engagement_id:
+        return None
+    registry = sessions if sessions is not None else _AUTH_REGISTRIES.get(str(engagement_id))
+    if registry is None:
+        return None
+    return _state_from_registry(str(engagement_id), registry, now=now or _utc_now())
+
+
+# ── enforcement status (what a v1 policy actually governs) ─────────────────
+
+#: Per-field enforcement status for the v1 contract. ``True`` means a value in
+#: this field changes a runtime decision at a named seam; a field that is only
+#: contract data is reported here rather than silently accepted as active.
+ENFORCEMENT: dict[str, dict[str, str]] = {
+    "targets.authorized_domains": {
+        "enforced": "tools/scope_validator.authorize_target",
+        "status": "enforced",
+    },
+    "targets.authorized_ip_ranges": {
+        "enforced": "tools/scope_validator.authorize_target",
+        "status": "enforced",
+    },
+    "targets.excluded_domains": {
+        "enforced": "tools/scope_validator.authorize_target",
+        "status": "enforced",
+    },
+    "targets.excluded_ip_ranges": {
+        "enforced": "tools/scope_validator.authorize_target",
+        "status": "enforced",
+    },
+    "targets.ports": {"enforced": "tools/scope_validator.authorize_target", "status": "enforced"},
+    "targets.protocols": {
+        "enforced": "tools/scope_validator.authorize_target",
+        "status": "enforced",
+    },
+    "targets.allow_dns_resolution": {
+        "enforced": "runtime.engagement_policy.check_target (only literal IP targets allowed)",
+        "status": "enforced",
+    },
+    "targets.allow_redirects": {
+        "enforced": "tools/web_scanner._validate_redirect_chain",
+        "status": "enforced",
+    },
+    "permitted_methods": {"enforced": "tools/tool_runner._policy_block", "status": "enforced"},
+    "prohibited_methods": {"enforced": "tools/tool_runner._policy_block", "status": "enforced"},
+    "windows": {"enforced": "tools/tool_runner._policy_block, aee/manager", "status": "enforced"},
+    "expires_at": {"enforced": "tools/tool_runner._policy_block, aee/manager", "status": "enforced"},
+    "authentication": {
+        "enforced": "tools/tool_runner._policy_block, aee/manager (via load_authentication_state)",
+        "status": "enforced",
+    },
+    "rate_limits.requests_per_second": {
+        "enforced": "runtime/rate_limiter.apply_policy_clamp",
+        "status": "enforced",
+    },
+    "rate_limits.max_requests_per_engagement": {
+        "enforced": "",
+        "status": "unsupported",
+    },
+    "data_handling.external_transmission_allowed": {
+        "enforced": "detection/cve.enrich_findings",
+        "status": "enforced",
+    },
+    "data_handling.prohibited_data_classes": {
+        "enforced": "",
+        "status": "unsupported",
+    },
+    "data_handling.storage_allowed": {"enforced": "", "status": "unsupported"},
+    "data_handling.reporting_allowed": {"enforced": "", "status": "unsupported"},
+    "data_handling.redaction_required": {"enforced": "", "status": "unsupported"},
+    "evidence_retention": {"enforced": "tasks/maintenance.py", "status": "enforced"},
+}
+

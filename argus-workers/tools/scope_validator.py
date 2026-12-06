@@ -1354,8 +1354,16 @@ def _policy_target_decision(engagement_id: str, parsed: ParsedTarget):
         from runtime.engagement_policy import resolve_engagement_policy
 
         resolved = resolve_engagement_policy(engagement_id)
-    except Exception:  # noqa: BLE001 - fail closed without crashing the caller
-        return None
+    except Exception as exc:  # noqa: BLE001 - a resolver failure must deny
+        from runtime.engagement_policy import PolicyDecision
+
+        # Returning ``None`` here would read as "no policy to consult" and let the
+        # target through. A policy that could not be evaluated is a refusal.
+        return PolicyDecision(
+            False,
+            "policy.resolution_failed",
+            f"the engagement policy could not be evaluated: {exc}",
+        )
     if resolved.source == "deny_all":
         return None
     return resolved.check_target(parsed.hostname, port=parsed.port, scheme=parsed.scheme)

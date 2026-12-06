@@ -351,6 +351,7 @@ class AEEManager:
         """Refuse the task when the engagement policy does not permit it."""
         try:
             from runtime.engagement_policy import (
+                load_authentication_state,
                 record_policy_decision,
                 resolve_engagement_policy,
             )
@@ -362,7 +363,9 @@ class AEEManager:
                 f"{request.engagement_id}: {exc}"
             ) from exc
 
-        execution = resolved.check_execution()
+        execution = resolved.check_execution(
+            auth_state=load_authentication_state(request.engagement_id)
+        )
         if not execution.allowed:
             record_policy_decision(
                 request.engagement_id,
@@ -391,7 +394,6 @@ class AEEManager:
                 raise PolicyViolation(
                     f"engagement policy refuses target {target!r}: {decision.reason}"
                 )
-
     # ----- execution -----
 
     def _validate_script(self, session: EnvironmentSession, script: ScriptRequest) -> None:

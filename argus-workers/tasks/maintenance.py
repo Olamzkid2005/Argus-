@@ -17,47 +17,120 @@ logger = logging.getLogger(__name__)
 _RETENTION_TABLES = frozenset({"decision_snapshots", "checkpoints", "raw_outputs"})
 
 
-def _retention_protected_engagements(cursor) -> list[str]:
-    """Engagement ids whose policy forbids or defers removing stored evidence.
+class RetentionLookupUnavailable(RuntimeError):
+    """The retention policies could not be read, so nothing may be deleted."""
 
-    Read in Python, from validated policy documents only: no SQL cast of raw
-    JSON, so a malformed value cannot raise inside the delete. A policy that
-    cannot be parsed is added to the protected set, because failing to read a
-    retention rule must keep evidence rather than delete it.
+
+def _retention_rules(cursor) -> dict[str, object]:
+    """Every engagement's retention rule, keyed by engagement id.
+
+    Raises :class:`RetentionLookupUnavailable` when the lookup itself fails. A
+    failed lookup is not permission to delete: the caller stops instead, because
+    "we could not ask" and "nothing is protected" are different answers.
+
+    A policy that cannot be parsed is treated as "keep everything" for that
+    engagement rather than as an absence of rules.
     """
+    from runtime.engagement_policy import EngagementPolicy, EvidenceRetention
+
     try:
         cursor.execute(
             "SELECT id::text, metadata->'engagement_policy' FROM engagements "
             "WHERE metadata ? 'engagement_policy'"
         )
         rows = cursor.fetchall()
-    except Exception as exc:  # noqa: BLE001 - no policy information, nothing to protect
-        logger.warning("retention policy lookup skipped: %s", exc)
-        return []
+    except Exception as exc:  # noqa: BLE001 - unreadable authority blocks deletion
+        raise RetentionLookupUnavailable(str(exc)) from exc
 
-    from runtime.engagement_policy import EngagementPolicy, PolicyValidationError
-
-    protected: list[str] = []
+    rules: dict[str, object] = {}
     for row in rows or []:
         engagement_id = str(row[0] or "")
-        document = row[1]
         if not engagement_id:
             continue
         try:
-            policy = EngagementPolicy.from_dict(document)
-        except (PolicyValidationError, TypeError, ValueError):
+            policy = EngagementPolicy.from_dict(row[1])
+        except Exception:  # noqa: BLE001 - unparseable policy keeps the evidence
+            rules[engagement_id] = EvidenceRetention(cleanup_allowed=False)
+            continue
+        rules[engagement_id] = policy.evidence_retention
+    return rules
+
+
+def _write_retention_audit(
+    cursor, engagement_id: str, table: str, ttl_days: float
+) -> bool:
+    """Record the intended removal before it happens.
+
+    Returns False when the record could not be written, which makes the caller
+    keep the evidence: a policy that requires an audit record must not be
+    satisfied by deleting quietly.
+    """
+    try:
+        from database.connection import _json_dumps as _dumps  # type: ignore[attr-defined]
+    except Exception:  # pragma: no cover - fall back to stdlib json
+        import json
+
+        _dumps = json.dumps
+    try:
+        cursor.execute(
+            "INSERT INTO audit_log (engagement_id, event_type, message, metadata) "
+            "VALUES (%s, %s, %s, %s::jsonb)",
+            (
+                engagement_id,
+                "evidence_retention.cleanup",
+                f"retention cleanup of {table} older than {ttl_days:g} days",
+                _dumps(
+                    {
+                        "table": table,
+                        "ttl_days": ttl_days,
+                        "policy": "evidence_retention.require_audit_record",
+                    }
+                ),
+            ),
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - no record, no deletion
+        logger.warning(
+            "retention audit record for %s failed (%s); keeping its %s rows",
+            engagement_id,
+            exc,
+            table,
+        )
+        return False
+
+
+def _retention_protected_engagements(
+    cursor, *, table: str, ttl_days: float, now=None
+) -> list[str]:
+    """Engagement ids whose evidence must not be deleted by this cleanup.
+
+    ``ttl_days`` is how old a row must be before this task deletes it, so the
+    policy's ``retention_days`` is evaluated against the age actually being
+    considered: a policy asking to keep 90 days protects evidence that this
+    30-day cleanup would otherwise remove.
+    """
+    rules = _retention_rules(cursor)
+    moment = now or datetime.now(utc)
+    protected: list[str] = []
+    for engagement_id, rule in rules.items():
+        decision = rule.check_removal(now=moment, evidence_age_days=float(ttl_days))
+        if not decision.allowed:
             protected.append(engagement_id)
             continue
-        decision = policy.evidence_retention.check_removal()
-        if not decision.allowed:
+        if getattr(rule, "require_audit_record", False) and not _write_retention_audit(
+            cursor, engagement_id, table, ttl_days
+        ):
             protected.append(engagement_id)
     return protected
 
 
-def _delete_expired(cursor, table: str, cutoff, protected: list[str]) -> int:
+def _delete_expired(cursor, table: str, cutoff, ttl_days: float) -> int:
     """Delete rows older than ``cutoff`` that no retention policy protects."""
     if table not in _RETENTION_TABLES:
         raise ValueError(f"retention cleanup does not know {table!r}")
+    protected = _retention_protected_engagements(
+        cursor, table=table, ttl_days=ttl_days
+    )
     if protected:
         cursor.execute(
             f"DELETE FROM {table} WHERE created_at < %s AND engagement_id::text <> ALL(%s)",
@@ -65,6 +138,28 @@ def _delete_expired(cursor, table: str, cutoff, protected: list[str]) -> int:
         )
     else:
         cursor.execute(f"DELETE FROM {table} WHERE created_at < %s", (cutoff,))
+    return cursor.rowcount
+
+
+def _delete_failed_engagement_rows(
+    cursor, table: str, cutoff, protected: list[str], *, by_updated_at: bool = True
+) -> int:
+    """Delete rows belonging to failed engagements older than ``cutoff``.
+
+    ``protected`` engagements are excluded, so a failed engagement whose policy
+    preserves its evidence keeps every row this task would otherwise remove.
+    """
+    timestamp = "updated_at" if by_updated_at else "created_at"
+    sql = (
+        f"DELETE FROM {table} WHERE engagement_id IN ("
+        f"SELECT id FROM engagements WHERE status = 'failed' AND {timestamp} < %s"
+        f")"
+    )
+    if protected:
+        sql += " AND engagement_id::text <> ALL(%s)"
+        cursor.execute(sql, (cutoff, protected))
+    else:
+        cursor.execute(sql, (cutoff,))
     return cursor.rowcount
 
 
@@ -79,19 +174,21 @@ def cleanup_old_results(self):
     - Clean up old checkpoints
     """
     try:
-        cutoff_date = datetime.now(utc) - timedelta(days=30)
+        ttl_days = 30.0
+        cutoff_date = datetime.now(utc) - timedelta(days=ttl_days)
 
         with db_cursor(commit=True) as cursor:
             # Phase 6: an engagement policy can preserve evidence past the default
-            # retention window or forbid removing it entirely. Those engagements
-            # are excluded from every delete below, so a policy can only make
-            # cleanup *less* destructive — never more.
-            protected = _retention_protected_engagements(cursor)
+            # retention window, forbid removing it entirely, or require an audit
+            # record before removal. Each table's delete builds its own protection
+            # from the age it is about to remove, so ``retention_days`` is applied
+            # to the age actually being considered. A failed policy lookup raises
+            # out of here and nothing is deleted.
             snapshots_deleted = _delete_expired(
-                cursor, "decision_snapshots", cutoff_date, protected
+                cursor, "decision_snapshots", cutoff_date, ttl_days
             )
-            checkpoints_deleted = _delete_expired(cursor, "checkpoints", cutoff_date, protected)
-            raw_outputs_deleted = _delete_expired(cursor, "raw_outputs", cutoff_date, protected)
+            checkpoints_deleted = _delete_expired(cursor, "checkpoints", cutoff_date, ttl_days)
+            raw_outputs_deleted = _delete_expired(cursor, "raw_outputs", cutoff_date, ttl_days)
 
             cursor.execute(
                 "DELETE FROM query_performance_log WHERE created_at < %s",
@@ -105,8 +202,10 @@ def cleanup_old_results(self):
             "checkpoints_deleted": checkpoints_deleted,
             "raw_outputs_deleted": raw_outputs_deleted,
             "perf_logs_deleted": perf_logs_deleted,
-            "retention_protected_engagements": len(protected),
         }
+    except RetentionLookupUnavailable as e:
+        logger.error("cleanup_old_results refused: retention policies unreadable: %s", e)
+        return {"status": "refused", "error": f"retention policies unreadable: {e}", "deleted": 0}
     except Exception as e:
         logger.error("cleanup_old_results failed: %s", e)
         return {"status": "error", "error": str(e)}
@@ -116,59 +215,40 @@ def cleanup_old_results(self):
 def cleanup_failed_engagements(self):
     """
     Clean up engagements that have been in failed state for more than 7 days
+
+    Phase 6: an engagement policy can preserve evidence, defer its removal or
+    require an audit record first. Those engagements are excluded here too - a
+    policy-protected engagement must not lose its evidence because a different
+    maintenance task ran.
     """
     try:
-        cutoff_date = datetime.now(utc) - timedelta(days=7)
+        ttl_days = 7.0
+        cutoff_date = datetime.now(utc) - timedelta(days=ttl_days)
 
         with db_cursor(commit=True) as cursor:
-            cursor.execute(
-                """DELETE FROM engagement_states
-                 WHERE engagement_id IN (
-                     SELECT id FROM engagements
-                     WHERE status = 'failed'
-                     AND updated_at < %s
-                 )""",
-                (cutoff_date,),
+            protected = _retention_protected_engagements(
+                cursor, table="engagements", ttl_days=ttl_days
             )
-            states_deleted = cursor.rowcount
 
-            cursor.execute(
-                """DELETE FROM loop_budgets
-                 WHERE engagement_id IN (
-                     SELECT id FROM engagements
-                     WHERE status = 'failed'
-                     AND updated_at < %s
-                 )""",
-                (cutoff_date,),
+            states_deleted = _delete_failed_engagement_rows(
+                cursor, "engagement_states", cutoff_date, protected
             )
-            budgets_deleted = cursor.rowcount
+            budgets_deleted = _delete_failed_engagement_rows(
+                cursor, "loop_budgets", cutoff_date, protected
+            )
+            activities_deleted = _delete_failed_engagement_rows(
+                cursor, "scanner_activities", cutoff_date, protected
+            )
+            findings_deleted = _delete_failed_engagement_rows(
+                cursor, "findings", cutoff_date, protected
+            )
 
-            cursor.execute(
-                """DELETE FROM scanner_activities
-                 WHERE engagement_id IN (
-                     SELECT id FROM engagements
-                     WHERE status = 'failed'
-                     AND updated_at < %s
-                 )""",
-                (cutoff_date,),
-            )
-            activities_deleted = cursor.rowcount
-
-            cursor.execute(
-                """DELETE FROM findings
-                 WHERE engagement_id IN (
-                     SELECT id FROM engagements
-                     WHERE status = 'failed'
-                     AND updated_at < %s
-                 )""",
-                (cutoff_date,),
-            )
-            findings_deleted = cursor.rowcount
-
-            cursor.execute(
-                "DELETE FROM engagements WHERE status = 'failed' AND updated_at < %s",
-                (cutoff_date,),
-            )
+            sql = "DELETE FROM engagements WHERE status = 'failed' AND updated_at < %s"
+            if protected:
+                sql += " AND id::text <> ALL(%s)"
+                cursor.execute(sql, (cutoff_date, protected))
+            else:
+                cursor.execute(sql, (cutoff_date,))
             engagements_deleted = cursor.rowcount
 
         return {
@@ -179,6 +259,9 @@ def cleanup_failed_engagements(self):
             "findings_deleted": findings_deleted,
             "engagements_deleted": engagements_deleted,
         }
+    except RetentionLookupUnavailable as e:
+        logger.error("cleanup_failed_engagements refused: retention policies unreadable: %s", e)
+        return {"status": "refused", "error": f"retention policies unreadable: {e}"}
     except Exception as e:
         logger.error("cleanup_failed_engagements failed: %s", e)
         return {"status": "error", "error": str(e)}
@@ -196,33 +279,41 @@ def cleanup_checkpoints(self):
         cutoff_completed = datetime.now(utc) - timedelta(days=30)
 
         with db_cursor(commit=True) as cursor:
-            # Delete old checkpoints for active engagements
-            cursor.execute(
-                """DELETE FROM checkpoints
-                 WHERE created_at < %s
-                 AND engagement_id IN (
-                     SELECT id FROM engagements WHERE status IN ('running', 'pending')
-                 )""",
-                (cutoff_active,),
+            # Phase 6: each window consults the policy at its own age, so a policy
+            # asking to keep 90 days protects the checkpoints this 30-day pass
+            # would otherwise remove - and vice versa.
+            active_protected = _retention_protected_engagements(
+                cursor, table="checkpoints", ttl_days=90.0
             )
-            active_deleted = cursor.rowcount
+            completed_protected = _retention_protected_engagements(
+                cursor, table="checkpoints", ttl_days=30.0
+            )
 
-            # Delete old checkpoints for completed/failed engagements
-            cursor.execute(
-                """DELETE FROM checkpoints
-                 WHERE created_at < %s
-                 AND engagement_id IN (
-                     SELECT id FROM engagements WHERE status IN ('completed', 'failed', 'cancelled')
-                 )""",
-                (cutoff_completed,),
+            def _delete(statuses_sql: str, cutoff, protected: list[str]) -> int:
+                sql = (
+                    "DELETE FROM checkpoints WHERE created_at < %s "
+                    f"AND engagement_id IN (SELECT id FROM engagements WHERE status IN ({statuses_sql}))"
+                )
+                if protected:
+                    sql += " AND engagement_id::text <> ALL(%s)"
+                    cursor.execute(sql, (cutoff, protected))
+                else:
+                    cursor.execute(sql, (cutoff,))
+                return cursor.rowcount
+
+            active_deleted = _delete("'running', 'pending'", cutoff_active, active_protected)
+            completed_deleted = _delete(
+                "'completed', 'failed', 'cancelled'", cutoff_completed, completed_protected
             )
-            completed_deleted = cursor.rowcount
 
         return {
             "status": "completed",
             "active_engagement_checkpoints_deleted": active_deleted,
             "completed_engagement_checkpoints_deleted": completed_deleted,
         }
+    except RetentionLookupUnavailable as e:
+        logger.error("cleanup_checkpoints refused: retention policies unreadable: %s", e)
+        return {"status": "refused", "error": f"retention policies unreadable: {e}"}
     except Exception as e:
         logger.error("cleanup_checkpoints failed: %s", e)
         return {"status": "error", "error": str(e)}

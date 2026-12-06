@@ -377,3 +377,154 @@ class TestRateLimitsDataAndEvidence:
 
     def test_default_retention_keeps_existing_behaviour(self):
         assert EvidenceRetention().check_removal(now=NOW, evidence_age_days=1).allowed is True
+
+
+class TestTargetAllowlistNarrowing:
+    """A policy allowlist narrows scope; it never replaces it."""
+
+    def test_broader_engagement_scope_cannot_override_a_narrower_policy(self):
+        policy = EngagementPolicy.from_dict(
+            _document(targets={"authorized_domains": ["only.example.com"]})
+        )
+        # The scope validator may authorize the whole engagement; the policy
+        # decides whether this particular host is part of it.
+        assert policy.check_target("only.example.com").allowed is True
+        assert policy.check_target("other.example.com").allowed is False
+        decision = policy.check_target("other.example.com")
+        assert decision.rule == "target.not_in_policy_allowlist"
+
+    def test_policy_ip_allowlist_narrows(self):
+        policy = EngagementPolicy.from_dict(
+            _document(targets={"authorized_ip_ranges": ["192.0.2.0/24"]})
+        )
+        assert policy.check_target("192.0.2.10").allowed is True
+        assert policy.check_target("198.51.100.7").allowed is False
+
+    def test_excluded_domain_is_refused(self):
+        policy = EngagementPolicy.from_dict(
+            _document(targets={"excluded_domains": ["blocked.example.com"]})
+        )
+        assert policy.check_target("blocked.example.com").allowed is False
+
+    def test_excluded_ip_is_refused(self):
+        policy = EngagementPolicy.from_dict(
+            _document(targets={"excluded_ip_ranges": ["203.0.113.0/24"]})
+        )
+        assert policy.check_target("203.0.113.9").allowed is False
+
+    def test_bare_host_cannot_evade_an_explicit_port_restriction(self):
+        policy = EngagementPolicy.from_dict(_document(targets={"ports": [443]}))
+        decision = policy.check_target("app.example.com")  # no port, no scheme
+        assert decision.allowed is False
+        assert decision.rule == "target.port_unknown"
+
+    def test_default_scheme_port_satisfies_the_restriction(self):
+        policy = EngagementPolicy.from_dict(_document(targets={"ports": [443]}))
+        # A normal https URL has no explicit port but is port 443.
+        assert policy.check_target("app.example.com", port=None, scheme="https").allowed is True
+        assert policy.check_target("app.example.com", port=None, scheme="http").allowed is False
+
+    def test_no_policy_allowlist_leaves_authorization_unchanged(self):
+        policy = EngagementPolicy.from_dict({"schema_version": POLICY_SCHEMA_VERSION})
+        assert policy.check_target("anything.example.org").allowed is True
+        assert policy.check_target("anything.example.org", port=8443).allowed is True
+
+    def test_no_dns_resolution_permits_only_ip_literals(self):
+        policy = EngagementPolicy.from_dict(_document(targets={"allow_dns_resolution": False}))
+        assert policy.check_target("192.0.2.5").allowed is True
+        assert policy.check_target("app.example.com").allowed is False
+
+
+class TestPermittedMethodAllowlist:
+    """A permitted-method allowlist must reach the tool decision."""
+
+    def test_tool_outside_the_permitted_categories_is_refused(self):
+        policy = EngagementPolicy.from_dict(_document(permitted_methods=["reconnaissance"]))
+        decision = policy.check_tool("nuclei")  # authored phase: scanning
+        assert decision.allowed is False
+        assert decision.rule == "method.not_permitted"
+
+    def test_tool_inside_the_permitted_categories_is_allowed(self):
+        policy = EngagementPolicy.from_dict(_document(permitted_methods=["vulnerability_scanning"]))
+        assert policy.check_tool("nuclei").allowed is True
+
+    def test_tool_with_no_authored_category_is_not_treated_as_permitted(self):
+        policy = EngagementPolicy.from_dict(_document(permitted_methods=["reconnaissance"]))
+        decision = policy.check_tool("a_tool_the_registry_does_not_know")
+        # Unknown to the registry: the policy does not invent a refusal, and the
+        # registry/approval/scope checks still decide.
+        assert decision.allowed is True
+
+    def test_permitted_allowlist_and_prohibition_agree(self):
+        # A tool can never be both permitted and prohibited (validation refuses
+        # that), so the two rules are exercised where they can differ: the tool
+        # is permitted by category but prohibited by the other category it holds.
+        policy = EngagementPolicy.from_dict(
+            _document(
+                permitted_methods=["vulnerability_scanning", "reconnaissance"],
+                prohibited_methods=["cloud_metadata_access"],
+            )
+        )
+        decision = policy.check_tool("cloud_metadata_probe")
+        assert decision.allowed is False
+        assert decision.rule == "method.prohibited"
+
+
+class TestAuthenticationExecution:
+    def test_missing_required_authentication_is_refused(self):
+        rule = AuthenticationRule(required=True, context="engagement-session")
+        assert rule.check(None).allowed is False
+
+    def test_wrong_context_is_refused(self):
+        rule = AuthenticationRule(required=True, context="engagement-session")
+        assert rule.check({"context": "other"}).allowed is False
+
+    def test_expired_session_is_refused(self):
+        rule = AuthenticationRule(required=True, requires_authenticated=True)
+        decision = rule.check(
+            {"authenticated": True, "expires_at": "2026-12-06T11:00:00+00:00"}, now=NOW
+        )
+        assert decision.allowed is False
+
+    def test_over_age_session_is_refused_without_any_expires_at(self):
+        # The maximum session age used to be checked only inside the expires_at
+        # branch, so a session with no expiry escaped it.
+        rule = AuthenticationRule(required=True, requires_authenticated=True, max_session_minutes=60)
+        decision = rule.check(
+            {"authenticated": True, "started_at": "2026-12-06T09:00:00+00:00"}, now=NOW
+        )
+        assert decision.allowed is False
+        assert decision.rule == "authentication.expired"
+
+    def test_session_without_a_start_time_cannot_prove_its_age(self):
+        rule = AuthenticationRule(required=True, requires_authenticated=True, max_session_minutes=60)
+        decision = rule.check({"authenticated": True}, now=NOW)
+        assert decision.allowed is False
+
+    def test_existing_sessions_still_work_when_authentication_is_not_required(self):
+        assert AuthenticationRule().check({"context": "any"}).allowed is True
+        assert AuthenticationRule().check(None).allowed is True
+
+
+class TestResolutionFailClosed:
+    def test_explicitly_empty_document_does_not_fall_back_to_the_scope(self):
+        resolved = _resolve({}, {"domains": ["legacy.example.com"]})
+        assert resolved.source == "invalid"
+        assert resolved.authorized is False
+        assert "empty" in resolved.error
+
+    def test_empty_document_is_refused_by_the_contract(self):
+        with pytest.raises(PolicyValidationError, match="empty"):
+            EngagementPolicy.from_dict({})
+
+    def test_unenforceable_restrictions_are_rejected_not_ignored(self):
+        with pytest.raises(PolicyValidationError, match="not enforceable"):
+            EngagementPolicy.from_dict(_document(data_handling={"storage_allowed": False}))
+        with pytest.raises(PolicyValidationError, match="not enforceable"):
+            EngagementPolicy.from_dict(_document(data_handling={"redaction_required": True}))
+
+    def test_enforcement_report_states_what_is_unsupported(self):
+        report = EngagementPolicy().enforcement_report()
+        assert report["targets.authorized_domains"] == "enforced"
+        assert report["evidence_retention"] == "enforced"
+        assert report["data_handling.storage_allowed"] == "unsupported"

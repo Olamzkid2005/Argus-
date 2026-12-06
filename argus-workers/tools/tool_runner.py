@@ -240,23 +240,33 @@ class ToolRunner:
     def _policy_block(self, tool: str) -> str | None:
         """Engagement-policy verdict for this tool (Phase 6).
 
-        Checked before egress and before the process exists: a prohibited
-        testing method, an expired policy or a closed testing window is a
-        policy refusal, not a scope or availability problem. Only the authored
+        Checked before egress and before the process exists: a prohibited or
+        non-permitted testing method, an expired policy, a closed testing window,
+        a missing or over-age authentication session or an exhausted rate limit is
+        a policy refusal, not a scope or availability problem. Only the authored
         registry data is consulted (``ToolDefinition.phases`` /
         ``exploit_categories``), so this can narrow what runs but never widen it.
+
+        Authentication is passed as the safe session description from
+        :func:`load_authentication_state` — never as a credential.
         """
         engagement_id = getattr(self, "engagement_id", None)
         if not engagement_id:
             return None
         try:
             from runtime.engagement_policy import (
+                load_authentication_state,
                 record_policy_decision,
                 resolve_engagement_policy,
             )
+            from runtime.rate_limiter import apply_policy_clamp
 
             resolved = resolve_engagement_policy(engagement_id)
-            decision = resolved.check_execution(tool=tool)
+            # Clamp the one existing limiter; never introduce a second counter.
+            apply_policy_clamp(resolved)
+            decision = resolved.check_execution(
+                tool=tool, auth_state=load_authentication_state(engagement_id)
+            )
         except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
             logger.warning("Engagement policy could not be evaluated for %s: %s", tool, exc)
             return (

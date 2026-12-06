@@ -94,8 +94,20 @@ def _validate_redirect_chain(
     own origin is the only one a hop may reach — a hop to another scheme, port
     or host is refused, including one that only shares a hostname suffix.
 
+    An engagement policy that forbids redirects refuses every hop here, so the
+    3xx response itself is what the caller keeps.
+
     Returns True when the hop may be followed.
     """
+    if engagement_id:
+        try:
+            from runtime.engagement_policy import resolve_engagement_policy
+
+            resolved = resolve_engagement_policy(engagement_id)
+            if not resolved.policy.allow_redirects and resolved.authorized:
+                return False
+        except Exception:  # noqa: BLE001 - an unevaluable policy refuses the hop
+            return False
     return authorize_target(
         url, engagement_id, allow_origin=target_url
     ).authorized

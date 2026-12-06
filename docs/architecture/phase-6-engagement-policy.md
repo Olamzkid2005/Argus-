@@ -3,7 +3,8 @@
 Status: **implemented** on `feat/phase-6-engagement-policy-envelope`.
 Contract and code: `argus-workers/runtime/engagement_policy.py`.
 Tests: `argus-workers/tests/test_engagement_policy.py` (contract) and
-`argus-workers/tests/test_engagement_policy_enforcement.py` (seams).
+`argus-workers/tests/test_engagement_policy_enforcement.py` (seams) and
+`tests/test_engagement_policy_retention.py` (cleanup paths).
 
 This note records the design decisions, not the whole architecture. The Phase 0
 audit in [`source-integration-roadmap.md`](./source-integration-roadmap.md) stays
@@ -56,15 +57,37 @@ Results are cached in-process for `ARGUS_POLICY_CACHE_SECONDS` (default 30).
 
 | Seam | What it adds |
 |---|---|
-| `authorize_target` | excluded hosts, CIDRs, ports and protocols; an unreadable/intelligible policy denies |
-| `tools/tool_runner` (buffered + streaming) | prohibited testing method, expired policy, closed window — checked before egress and before a process exists |
+| `authorize_target` | policy allowlists (`authorized_domains`/`authorized_ip_ranges`) narrow the scope decision; excluded hosts/CIDRs, ports, protocols; `allow_dns_resolution=false` restricts targets to literal IPs; an unreadable/unintelligible policy or a resolver failure denies |
+| `tools/tool_runner` (buffered + streaming) | permitted **and** prohibited testing methods, expired policy, closed window, authentication state, and the rate-limit clamp — checked before egress and before a process exists |
 | `AEEManager._check_scope` | the same decision at the execution boundary, as a `PolicyViolation` |
 | `runtime/preflight` | `engagement_policy` check: invalid, unreadable or expired is an `ERROR` |
-| `detection/cve.enrich_findings` | `data_handling.external_transmission_allowed=false` sends nothing to the CVE service |
-| `tasks/maintenance.cleanup_old_results` | engagements whose policy preserves evidence are excluded from every retention delete |
+| `tools/web_scanner._validate_redirect_chain` | `allow_redirects=false` refuses every hop, so the 3xx itself is what the caller keeps |
+| `runtime/rate_limiter.apply_policy_clamp` | lowers the **existing** `PER_HOST_LIMITER`; never raises it and never adds a second counter |
+| `runtime/engagement_policy.load_authentication_state` | feeds the safe session snapshot (`context`, timing, `expired`) into the authentication rule — never a cookie, token or header |
+| `detection/cve.enrich_findings` | `data_handling.external_transmission_allowed=false` sends nothing externally |
+| `tasks/maintenance` (`cleanup_old_results`, `cleanup_checkpoints`, `cleanup_failed_engagements`) | retention windows, `cleanup_allowed`, `preserve_until` and `require_audit_record` govern every path that deletes evidence |
 
 Every one of these can only refuse. Nothing in the policy layer can authorize a
-target, enable a tool, relax a rate limit or shorten a retention period.
+target, enable a tool, raise a rate limit or shorten a retention period.
+
+### Target authorization is narrowing only
+
+`check_target()` runs on a target the scope validator has **already authorized**.
+When a policy supplies `authorized_domains`/`authorized_ip_ranges`, the target must
+match one of them: a broader engagement scope cannot override a narrower policy.
+A bare host with no known port is refused under an `allowed_ports` restriction
+rather than inheriting an implied port; a URL without an explicit port gets the
+port its scheme implies (http 80, https 443, ftp 21).
+
+### Authentication without credentials
+
+The agent publishes its existing `EngagementAuthSessions` registry with
+`register_auth_sessions()`. The policy evaluator reads only `identities()`,
+`get()` and `IdentitySession.snapshot()` — identity and timing, never a
+credential. A policy that requires authentication and finds no session refuses.
+`max_session_minutes` is enforced as its own limit: an over-age session is
+refused even when it carries no `expires_at`, and a session with no recorded start
+time cannot prove its age and is refused too.
 
 ## Method categories are matched against authored registry data
 
@@ -93,26 +116,41 @@ propose actions; it cannot write it, widen it, or bypass it:
 * an unreadable or malformed policy denies rather than falling back;
 * `FIXED`/status, severity and confidence are not inputs to any decision here.
 
+## Declared-but-unenforced fields are rejected, not ignored
+
+A field that no runtime seam consults must not be accepted as if it were active.
+`EngagementPolicy.from_dict()` **refuses** a restrictive value for:
+
+| Field | Why it is refused |
+|---|---|
+| `data_handling.storage_allowed: false` | nothing intercepts evidence storage yet |
+| `data_handling.reporting_allowed: false` | the exporter has no engagement context to consult |
+| `data_handling.redaction_required: true` | no redaction pass exists over collected evidence |
+
+`EngagementPolicy.enforcement_report()` returns the machine-readable status of
+every v1 field (`enforced` / `unsupported`), so a caller can tell what a policy
+actually governs instead of assuming.
+
 ## Deliberately not enforced yet
 
 Stated plainly so the next increment is honest:
 
-* **Testing windows are enforced per execution**, not per request inside a scan:
-  a long-running tool that outlives its window is not interrupted mid-run.
-* **`permitted_methods` restricts the category**, not individual tools: the
-  13-category vocabulary maps to phases and exploit categories, which is coarser
-  than a per-tool allowlist.
-* **Rate limits are exposed, not applied**: `RateLimits.clamps()` returns only the
-  values the policy declares, and the caller that owns the limiter
-  (`runtime/rate_limiter`, `runtime/engagement_budget`) still applies them. Wiring
-  the clamp into every limiter call site is follow-up work, kept out of this
-  increment to avoid a second counter that could disagree with the existing one.
-* **Data classification is enforced only where a deterministic seam exists**
-  (external transmission). There is no interception of collected request/response
-  bodies, so `prohibited_data_classes` is a contract for callers that know a
-  data class, not a scanner over evidence.
-* **Evidence retention protects cleanup**, and does not yet produce the audit
-  record `require_audit_record` asks for.
+* **Windows are enforced per execution**, not per request inside a scan: a
+  long-running tool that outlives its window is not interrupted mid-run.
+* **`permitted_methods` is an allowlist at tool granularity only through authored
+  registry data.** A tool whose categories the registry records must intersect the
+  permitted set; a tool the registry does not know is left to the registry,
+  approval and scope checks rather than refused by category.
+* **`rate_limits.max_requests_per_engagement`** is validated and reported
+  `unsupported`: only `requests_per_second` is clamped onto the existing limiter.
+* **`data_handling.prohibited_data_classes`** is reported `unsupported`: there is
+  no interception of collected request/response bodies, so only external
+  transmission is enforced.
+* **Retention protects; it does not accelerate.** A policy may keep evidence
+  longer than a cleanup window; a policy cannot make an existing cleanup run
+  sooner.
+* **`require_audit_record` writes one audit row per engagement per cleanup run**
+  before the delete, and refuses the delete when that row cannot be written.
 
 ## Verification
 

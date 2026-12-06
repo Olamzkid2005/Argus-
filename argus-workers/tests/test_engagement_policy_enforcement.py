@@ -168,3 +168,170 @@ class TestEnforcementSeams:
             clear_policy_cache()
         assert sent == []
         assert "engagement policy" in outcome.note or "forbids" in outcome.note
+
+
+class TestMethodAllowlistThroughDispatch:
+    """The permitted-method allowlist must reach the real dispatch decision."""
+
+    def test_toolrunner_refuses_a_tool_outside_the_permitted_categories(self, monkeypatch):
+        from tools.tool_runner import ToolRunner
+
+        monkeypatch.setattr(
+            "runtime.engagement_policy._read_policy_document",
+            lambda _engagement_id: _document(permitted_methods=["reconnaissance"]),
+        )
+        clear_policy_cache()
+
+        class _Runner:
+            engagement_id = ENGAGEMENT
+
+        try:
+            blocked = ToolRunner._policy_block(_Runner(), "nuclei")  # authored: scan
+            assert blocked is not None
+            assert "not_permitted" in blocked or "permits only" in blocked
+            assert ToolRunner._policy_block(_Runner(), "httpx") is None  # authored: recon
+        finally:
+            clear_policy_cache()
+
+
+class TestAuthenticationThroughDispatch:
+    """Authentication reaches the execution decision without exposing secrets."""
+
+    def test_missing_required_session_refuses_dispatch(self, monkeypatch):
+        from runtime.engagement_policy import clear_auth_registries
+        from tools.tool_runner import ToolRunner
+
+        monkeypatch.setattr(
+            "runtime.engagement_policy._read_policy_document",
+            lambda _engagement_id: _document(
+                authentication={"required": True, "context": "engagement-session"}
+            ),
+        )
+        clear_policy_cache()
+        clear_auth_registries()
+
+        class _Runner:
+            engagement_id = ENGAGEMENT
+
+        try:
+            blocked = ToolRunner._policy_block(_Runner(), "httpx")
+            assert blocked is not None
+            assert "authenticat" in blocked.lower()
+        finally:
+            clear_policy_cache()
+            clear_auth_registries()
+
+    def test_a_valid_session_permits_dispatch_and_never_leaks_a_credential(self, monkeypatch):
+        from agent.auth_sessions import AuthContext, EngagementAuthSessions
+        from runtime.engagement_policy import (
+            clear_auth_registries,
+            register_auth_sessions,
+        )
+        from tools.tool_runner import ToolRunner
+
+        monkeypatch.setattr(
+            "runtime.engagement_policy._read_policy_document",
+            lambda _engagement_id: _document(
+                authentication={"required": True, "context": "engagement-session"}
+            ),
+        )
+        clear_policy_cache()
+        clear_auth_registries()
+        sessions = EngagementAuthSessions()
+        sessions.store(
+            ENGAGEMENT,
+            "engagement-session",
+            AuthContext(cookie_string="session=SECRET-VALUE"),
+        )
+        register_auth_sessions(ENGAGEMENT, sessions)
+
+        class _Runner:
+            engagement_id = ENGAGEMENT
+
+        try:
+            assert ToolRunner._policy_block(_Runner(), "httpx") is None
+            from runtime.engagement_policy import load_authentication_state
+
+            state = load_authentication_state(ENGAGEMENT)
+            assert state is not None
+            assert state["context"] == "engagement-session"
+            # The snapshot never carries the cookie.
+            assert "SECRET-VALUE" not in repr(state)
+        finally:
+            clear_policy_cache()
+            clear_auth_registries()
+
+    def test_session_without_authentication_requirement_does_not_block(self, monkeypatch):
+        from tools.tool_runner import ToolRunner
+
+        monkeypatch.setattr(
+            "runtime.engagement_policy._read_policy_document",
+            lambda _engagement_id: _document(),
+        )
+        clear_policy_cache()
+
+        class _Runner:
+            engagement_id = ENGAGEMENT
+
+        try:
+            assert ToolRunner._policy_block(_Runner(), "httpx") is None
+        finally:
+            clear_policy_cache()
+
+
+class TestRateLimitClamp:
+    def test_policy_lowers_the_existing_limiter(self):
+        from runtime.engagement_policy import resolve_engagement_policy
+        from runtime.rate_limiter import PER_HOST_LIMITER, apply_policy_clamp
+
+        original = PER_HOST_LIMITER.rps
+        resolved = resolve_engagement_policy(
+            "ENG-CLAMP",
+            loader=lambda _: _document(rate_limits={"requests_per_second": 2}),
+            scope_loader=lambda _: None,
+            use_cache=False,
+        )
+        try:
+            applied = apply_policy_clamp(resolved)
+            assert applied == 2.0
+            assert PER_HOST_LIMITER.rps == 2
+        finally:
+            PER_HOST_LIMITER.set_rate(original)
+
+    def test_policy_cannot_raise_the_limiter(self):
+        from runtime.engagement_policy import resolve_engagement_policy
+        from runtime.rate_limiter import PER_HOST_LIMITER, apply_policy_clamp
+
+        original = PER_HOST_LIMITER.rps
+        PER_HOST_LIMITER.set_rate(1)
+        resolved = resolve_engagement_policy(
+            "ENG-RAISE",
+            loader=lambda _: _document(rate_limits={"requests_per_second": 500}),
+            scope_loader=lambda _: None,
+            use_cache=False,
+        )
+        try:
+            assert apply_policy_clamp(resolved) == 1.0
+            assert PER_HOST_LIMITER.rps == 1
+        finally:
+            PER_HOST_LIMITER.set_rate(original)
+
+
+class TestRedirects:
+    def test_policy_forbidding_redirects_refuses_every_hop(self, monkeypatch):
+        from tools import web_scanner
+
+        monkeypatch.setattr(
+            "runtime.engagement_policy._read_policy_document",
+            lambda _engagement_id: _document(targets={"allow_redirects": False}),
+        )
+        clear_policy_cache()
+        try:
+            assert (
+                web_scanner._validate_redirect_chain(
+                    "https://app.example.com/next", "https://app.example.com/", ENGAGEMENT
+                )
+                is False
+            )
+        finally:
+            clear_policy_cache()

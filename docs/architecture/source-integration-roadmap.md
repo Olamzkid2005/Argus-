@@ -287,8 +287,11 @@ Design notes and the deliberate coverage limits are in
 | Enforced at the network/execution boundary | `authorize_target` (target narrowing), `tools/tool_runner` (method/window before egress, both dispatch paths), `AEEManager._check_scope` (boundary), `runtime/preflight` (new `engagement_policy` check) | **Implemented** |
 | External transmission and retention | `detection/cve` sends nothing when the policy forbids it; `tasks/maintenance` excludes protected engagements from cleanup | **Implemented** |
 | Credentials never in the policy | The rule names an authentication context and prerequisites; `AUTH_CONTEXT_FAILURE_REASONS` are stable strings | **Implemented** |
-| Rate limits | Declared and validated (`RateLimits.clamps()`), still applied by the existing limiter/budget — wiring the clamp into every call site is follow-up | **Partial** |
-| Data classification | Enforced where a deterministic seam exists (external transmission); no interception of collected bodies | **Partial** |
+| Rate limits | `requests_per_second` is clamped onto the existing `PER_HOST_LIMITER` (`runtime/rate_limiter.apply_policy_clamp`) — lower only, never higher; `max_requests_per_engagement` is reported `unsupported` | **Partial** |
+| Data classification | External transmission enforced; `prohibited_data_classes` reported `unsupported` | **Partial** |
+| Authentication at execution | Safe session snapshot from the existing `EngagementAuthSessions` registry feeds `AuthenticationRule`; no credential crosses the boundary; `max_session_minutes` is its own limit | **Implemented** |
+| Unenforceable restrictive values | `storage_allowed=false`, `reporting_allowed=false`, `redaction_required=true` are rejected at load; `enforcement_report()` states every field's status | **Implemented** |
+| Retention | All three cleanup paths (results, checkpoints, failed engagements) consult the policy at the age they delete; an unreadable lookup refuses every delete; `require_audit_record` writes before deleting and refuses otherwise | **Implemented** |
 | Redaction audit across log sites | Not part of this increment | **Missing** |
 
 ---
