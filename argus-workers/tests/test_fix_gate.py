@@ -26,6 +26,7 @@ from runtime.fix_gate import (
     OBSTACLE_NO_BASELINE,
     OBSTACLE_NO_EVIDENCE,
     OBSTACLE_NO_OBSERVATION,
+    OBSTACLE_NO_PROCEDURE,
     OBSTACLE_NOT_RECORDED,
     OBSTACLE_SUSPECTED,
     OBSTACLE_UNSUPPORTED,
@@ -195,6 +196,53 @@ class TestFixGateRefusesUnprovenFixes:
         )
         assert decision.outcome is FixOutcome.UNPROVEN
         assert decision.obstacle == OBSTACLE_DIFFERENT_PROCEDURE
+
+    @pytest.mark.parametrize("field", ["contract_id", "contract_version"])
+    def test_a_baseline_without_procedure_identity_is_not_fixable(self, field):
+        decision = evaluate(
+            make_claim(),
+            baseline=make_baseline(**{field: ""}),
+            observations=[make_observation()],
+        )
+        assert decision.outcome is FixOutcome.UNPROVEN
+        assert decision.obstacle == OBSTACLE_NO_PROCEDURE
+
+    @pytest.mark.parametrize("field", ["contract_id", "contract_version"])
+    def test_an_observation_without_procedure_identity_is_not_a_fix(self, field):
+        decision = evaluate(
+            make_claim(),
+            baseline=make_baseline(),
+            observations=[make_observation(**{field: "   "})],
+        )
+        assert decision.outcome is FixOutcome.UNPROVEN
+        assert decision.obstacle == OBSTACLE_NO_PROCEDURE
+
+    def test_two_empty_procedure_identities_do_not_match(self):
+        # The defect: two anonymous records compared equal, so a payload that
+        # named no procedure could reverse a baseline that named none.
+        decision = evaluate(
+            make_claim(),
+            baseline=make_baseline(contract_id="", contract_version=""),
+            observations=[make_observation(contract_id="", contract_version="")],
+        )
+        assert decision.outcome is FixOutcome.UNPROVEN
+        assert decision.obstacle == OBSTACLE_NO_PROCEDURE
+
+    def test_a_legacy_negative_without_a_procedure_is_unproven(self):
+        # A legacy verifier response carries `verified: false` and no contract
+        # identity. Compatibility must not let it through the gate.
+        from cli.cmd.verify import _observation_from_result
+
+        legacy = _observation_from_result(
+            {"verification": {"verified": False, "controls": ["control:x"]}},
+            observed_at=LATER,
+        )
+        assert legacy.proof_status == "not_reproduced"
+        decision = evaluate(
+            make_claim(), baseline=make_baseline(), observations=[legacy]
+        )
+        assert decision.outcome is FixOutcome.UNPROVEN
+        assert decision.obstacle == OBSTACLE_NO_PROCEDURE
 
     def test_an_unrecorded_negative_is_not_a_fix(self):
         decision = evaluate(
@@ -475,6 +523,68 @@ class TestFixGateStore:
                 "UPDATE remediation_claims SET claimed_at = claimed_at"
             )
 
+    def test_claims_cannot_be_deleted(self, store):
+        stored = self._record(store)
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            store._conn.execute("DELETE FROM remediation_claims")
+        assert store.get_claim(stored.claim_id) is not None
+
+    def test_recursive_triggers_are_enabled(self, store):
+        # REPLACE deletes the conflicting row before inserting; SQLite fires
+        # delete triggers for that only with recursive triggers on.
+        value = store._conn.execute("PRAGMA recursive_triggers").fetchone()[0]
+        assert value == 1
+
+    def test_a_claim_cannot_be_replaced(self, store):
+        stored = self._record(store)
+        before = store.get_claim(stored.claim_id)
+        assert before is not None
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            store._conn.execute(
+                "INSERT OR REPLACE INTO remediation_claims "
+                "(id, engagement_id, finding_id, claimed_at, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    stored.claim_id,
+                    "eng-1",
+                    "finding-1",
+                    T0.isoformat(),
+                    "attacker-supplied",
+                ),
+            )
+        after = store.get_claim(stored.claim_id)
+        assert after is not None
+        assert after.claim.corrective_action == before.claim.corrective_action
+        assert after.claim.issue == before.claim.issue
+
+    def test_an_observation_cannot_be_replaced(self, store):
+        stored = self._record(store)
+        before = store.observations(stored.claim_id)
+        assert [observation.proof_status for observation in before] == [
+            "not_reproduced"
+        ]
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            store._conn.execute(
+                "INSERT OR REPLACE INTO remediation_observations "
+                "(id, claim_id, observed_at, proof_status, completed, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "observation-1",
+                    stored.claim_id,
+                    (LATER + timedelta(minutes=5)).isoformat(),
+                    "reproduced",
+                    1,
+                    "attacker-supplied",
+                ),
+            )
+        after = store.observations(stored.claim_id)
+        assert [observation.proof_status for observation in after] == [
+            "not_reproduced"
+        ]
+        assert [observation.observed_at for observation in after] == [
+            observation.observed_at for observation in before
+        ]
+
     def test_a_replayed_observation_id_is_refused(self, store):
         stored = self._record(store)
         with pytest.raises(FixGateUnavailable):
@@ -630,7 +740,69 @@ class TestVerifyWiring:
         assert decision.outcome is FixOutcome.UNPROVEN
         assert decision.obstacle == OBSTACLE_NOT_RECORDED
 
-    def test_a_finding_without_a_baseline_is_unproven(self):
+    def test_a_finding_without_a_baseline_is_unproven_but_recorded(self, tmp_path):
+        from cli.cmd.verify import _decide
+
+        path = str(tmp_path / "remediation.db")
+        store = SQLiteFixGateStore(path)
+        try:
+            decision = _decide(
+                store,
+                claim=make_claim(),
+                baseline=None,
+                observation=make_observation(),
+            )
+            assert decision.outcome is FixOutcome.UNPROVEN
+            assert decision.obstacle == OBSTACLE_NO_BASELINE
+            stored = store.latest_claim("eng-1", "finding-1")
+            assert stored is not None
+            assert stored.baseline is None
+            assert [
+                observation.observation_id
+                for observation in store.observations(stored.claim_id)
+            ] == ["observation-1"]
+        finally:
+            store.close()
+
+        # The point of recording an attempt with no baseline is that the next
+        # reader sees it: the claim and its observation survive a reopen.
+        reopened = SQLiteFixGateStore(path)
+        try:
+            stored = reopened.latest_claim("eng-1", "finding-1")
+            assert stored is not None
+            assert stored.baseline is None
+            assert [
+                observation.observation_id
+                for observation in reopened.observations(stored.claim_id)
+            ] == ["observation-1"]
+            decision = reopened.evaluate(stored.claim_id)
+            assert decision is not None
+            assert decision.outcome is FixOutcome.UNPROVEN
+            assert decision.obstacle == OBSTACLE_NO_BASELINE
+        finally:
+            reopened.close()
+
+    def test_a_failed_observation_write_cannot_produce_fixed(self, tmp_path):
+        from cli.cmd.verify import _decide
+
+        store = SQLiteFixGateStore(str(tmp_path / "remediation.db"))
+        try:
+            def boom(*args, **kwargs):
+                raise FixGateUnavailable("disk full")
+
+            store.record_observation = boom
+            decision = _decide(
+                store,
+                claim=make_claim(),
+                baseline=make_baseline(),
+                observation=make_observation(),
+            )
+            assert decision.outcome is FixOutcome.UNPROVEN
+            assert decision.obstacle == OBSTACLE_NOT_RECORDED
+        finally:
+            store.close()
+
+    def test_an_unrecordable_attempt_without_a_baseline_is_not_recorded(self):
         from cli.cmd.verify import _decide
 
         decision = _decide(
@@ -640,7 +812,7 @@ class TestVerifyWiring:
             observation=make_observation(),
         )
         assert decision.outcome is FixOutcome.UNPROVEN
-        assert decision.obstacle == OBSTACLE_NO_BASELINE
+        assert decision.obstacle == OBSTACLE_NOT_RECORDED
 
 
 class TestFixGateVocabularyParity:
@@ -728,47 +900,161 @@ class TestScanDiffAbsenceIsNotAFix:
 
 
 class TestGateVerdictResolver:
-    """The resolver auto-close depends on must fail closed."""
+    """The resolver auto-close depends on must fail closed and pick the newest."""
 
-    def test_no_claim_resolves_to_empty(self):
-        store = SimpleNamespace(latest_claim=lambda engagement, finding: None)
+    @pytest.fixture()
+    def store(self, tmp_path):
+        store = SQLiteFixGateStore(str(tmp_path / "remediation.db"))
+        yield store
+        store.close()
+
+    @staticmethod
+    def _record(store, *, engagement, claimed_at, status, observation_id):
+        claim = make_claim(engagement_id=engagement, claimed_at=claimed_at)
+        stored = store.record_claim(claim, baseline=make_baseline())
+        store.record_observation(
+            stored.claim_id,
+            make_observation(
+                observation_id=observation_id,
+                observed_at=claimed_at + timedelta(minutes=5),
+                proof_status=status,
+                reproduced=status == "reproduced",
+            ),
+        )
+        return stored
+
+    def test_no_claim_resolves_to_empty(self, store):
+        assert gate_verdict_resolver(("eng-1",), store=store)("finding-1") == ""
+
+    def test_a_confirmed_fix_resolves_to_fixed(self, store):
+        self._record(
+            store,
+            engagement="eng-1",
+            claimed_at=T0,
+            status="not_reproduced",
+            observation_id="obs-1",
+        )
         resolver = gate_verdict_resolver(("eng-1",), store=store)
-        assert resolver("f-1") == ""
+        assert resolver("finding-1") == "fixed"
 
-    def test_a_confirmed_fix_resolves_to_fixed(self):
-        store = SimpleNamespace(
-            latest_claim=lambda engagement, finding: SimpleNamespace(claim_id="c-1"),
-            evaluate=lambda claim_id: SimpleNamespace(outcome=FixOutcome.FIXED),
+    def test_an_unproven_claim_does_not_resolve_to_fixed(self, store):
+        store.record_claim(make_claim(), baseline=make_baseline())
+        resolver = gate_verdict_resolver(("eng-1",), store=store)
+        assert resolver("finding-1") == "unproven"
+
+    def test_a_newer_fix_outranks_an_older_reproduction(self, store):
+        # The older engagement says the issue was still present; the newer one
+        # says it was fixed afterwards. Picking the first engagement would
+        # return `still_present` and reopen a fixed finding.
+        self._record(
+            store,
+            engagement="eng-old",
+            claimed_at=T0,
+            status="reproduced",
+            observation_id="obs-old",
         )
-        assert gate_verdict_resolver(("eng-1",), store=store)("f-1") == "fixed"
-
-    def test_an_unproven_claim_does_not_resolve_to_fixed(self):
-        store = SimpleNamespace(
-            latest_claim=lambda engagement, finding: SimpleNamespace(claim_id="c-1"),
-            evaluate=lambda claim_id: SimpleNamespace(outcome=FixOutcome.UNPROVEN),
+        self._record(
+            store,
+            engagement="eng-new",
+            claimed_at=T0 + timedelta(hours=1),
+            status="not_reproduced",
+            observation_id="obs-new",
         )
-        assert gate_verdict_resolver(("eng-1",), store=store)("f-1") == "unproven"
+        resolver = gate_verdict_resolver(("eng-old", "eng-new"), store=store)
+        assert resolver("finding-1") == "fixed"
 
-    def test_an_unreadable_record_resolves_to_empty(self):
-        def boom(engagement, finding):
-            raise FixGateUnavailable("database is down")
+    def test_a_newer_reproduction_outranks_an_older_fix(self, store):
+        self._record(
+            store,
+            engagement="eng-old",
+            claimed_at=T0,
+            status="not_reproduced",
+            observation_id="obs-old",
+        )
+        self._record(
+            store,
+            engagement="eng-new",
+            claimed_at=T0 + timedelta(hours=1),
+            status="reproduced",
+            observation_id="obs-new",
+        )
+        resolver = gate_verdict_resolver(("eng-old", "eng-new"), store=store)
+        assert resolver("finding-1") == "still_present"
 
-        store = SimpleNamespace(latest_claim=boom)
-        assert gate_verdict_resolver(("eng-1",), store=store)("f-1") == ""
+    def test_a_claim_in_only_one_engagement_is_used(self, store):
+        self._record(
+            store,
+            engagement="eng-prev",
+            claimed_at=T0,
+            status="not_reproduced",
+            observation_id="obs-1",
+        )
+        resolver = gate_verdict_resolver(("eng-current", "eng-prev"), store=store)
+        assert resolver("finding-1") == "fixed"
 
-    def test_the_second_engagement_is_tried_when_the_first_has_no_claim(self):
-        calls: list[str] = []
+    def test_equal_instants_are_broken_deterministically(self, store):
+        first = self._record(
+            store,
+            engagement="eng-a",
+            claimed_at=T0,
+            status="reproduced",
+            observation_id="obs-a",
+        )
+        second = self._record(
+            store,
+            engagement="eng-b",
+            claimed_at=T0,
+            status="not_reproduced",
+            observation_id="obs-b",
+        )
+        winner = max((first, second), key=lambda stored: stored.claim_id)
+        expected = "fixed" if winner.claim_id == second.claim_id else "still_present"
+        forward = gate_verdict_resolver(("eng-a", "eng-b"), store=store)(
+            "finding-1"
+        )
+        backward = gate_verdict_resolver(("eng-b", "eng-a"), store=store)(
+            "finding-1"
+        )
+        assert forward == backward == expected
+
+    def test_an_unreadable_engagement_resolves_to_empty(self, store):
+        self._record(
+            store,
+            engagement="eng-1",
+            claimed_at=T0,
+            status="not_reproduced",
+            observation_id="obs-1",
+        )
 
         def latest(engagement, finding):
-            calls.append(engagement)
-            if engagement == "eng-new":
-                return None
-            return SimpleNamespace(claim_id="c-1")
+            if engagement == "eng-broken":
+                raise FixGateUnavailable("database is down")
+            return store.latest_claim(engagement, finding)
 
-        store = SimpleNamespace(
-            latest_claim=latest,
-            evaluate=lambda claim_id: SimpleNamespace(outcome=FixOutcome.FIXED),
+        stub = SimpleNamespace(latest_claim=latest, evaluate=store.evaluate)
+        assert gate_verdict_resolver(("eng-1", "eng-broken"), store=stub)(
+            "finding-1"
+        ) == ""
+
+    def test_a_claim_without_an_instant_cannot_be_chosen(self):
+        stub = SimpleNamespace(
+            latest_claim=lambda engagement, finding: SimpleNamespace(
+                claim_id="c-1", claim=SimpleNamespace(claimed_at=None)
+            )
         )
-        resolver = gate_verdict_resolver(("eng-new", "eng-prev"), store=store)
-        assert resolver("f-1") == "fixed"
-        assert calls == ["eng-new", "eng-prev"]
+        assert gate_verdict_resolver(("eng-1",), store=stub)("finding-1") == ""
+
+    def test_a_verdict_read_failure_resolves_to_empty(self, store):
+        self._record(
+            store,
+            engagement="eng-1",
+            claimed_at=T0,
+            status="not_reproduced",
+            observation_id="obs-1",
+        )
+
+        def boom(claim_id):
+            raise FixGateUnavailable("record disappeared")
+
+        stub = SimpleNamespace(latest_claim=store.latest_claim, evaluate=boom)
+        assert gate_verdict_resolver(("eng-1",), store=stub)("finding-1") == ""

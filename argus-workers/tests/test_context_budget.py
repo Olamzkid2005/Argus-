@@ -8,6 +8,9 @@ trim is contiguous and recent rather than silently overrunning the window.
 
 from __future__ import annotations
 
+import math
+from types import SimpleNamespace
+
 import pytest
 
 from runtime.context_budget import (
@@ -120,12 +123,56 @@ class TestModelWindows:
 
 
 class TestTokenEstimate:
+    """The fallback is approximate, never below the old prose ratio, and
+    deliberately pessimistic on the shapes prose ratio undercounts."""
+
     def test_empty_text_costs_nothing(self):
         assert estimate_tokens("") == 0
 
     def test_the_estimate_rounds_up(self):
         assert estimate_tokens("a" * CHARS_PER_TOKEN) == 1
         assert estimate_tokens("a" * (CHARS_PER_TOKEN + 1)) == 2
+
+    def test_ordinary_prose_stays_at_the_prose_ratio(self):
+        prose = "The quick brown fox jumps over the lazy dog. " * 5
+        assert estimate_tokens(prose) == math.ceil(len(prose) / CHARS_PER_TOKEN)
+
+    def test_python_source_is_not_undercounted(self):
+        source = "def add(a, b):\n    return a + b\n"
+        assert estimate_tokens(source) > math.ceil(len(source) / CHARS_PER_TOKEN)
+
+    def test_json_tool_output_is_not_undercounted(self):
+        payload = '{"endpoint": "/api/users", "status": 200, "ok": true}'
+        assert estimate_tokens(payload) > math.ceil(len(payload) / CHARS_PER_TOKEN)
+
+    def test_dense_symbols_are_counted_individually(self):
+        symbols = "}}}}))))]]]]"
+        assert estimate_tokens(symbols) == len(symbols)
+        assert estimate_tokens(symbols) > math.ceil(
+            len(symbols) / CHARS_PER_TOKEN
+        )
+
+    def test_long_urls_are_not_undercounted(self):
+        url = (
+            "https://example.com/api/v1/users?token=abcdef0123456789"
+            "&redirect=/dashboard/settings"
+        )
+        assert estimate_tokens(url) > math.ceil(len(url) / CHARS_PER_TOKEN)
+
+    def test_opaque_identifiers_count_at_two_characters(self):
+        identifier = "a3f9c2d8e1b7"
+        assert estimate_tokens(identifier) >= math.ceil(len(identifier) / 2)
+
+    def test_the_structural_count_never_lowers_the_old_estimate(self):
+        for text in (
+            "a",
+            "hello world",
+            "x = 1",
+            '{"a": [1, 2, 3]}',
+            "https://example.com",
+            "variable_name_with_underscores",
+        ):
+            assert estimate_tokens(text) >= math.ceil(len(text) / CHARS_PER_TOKEN)
 
 
 class TestFitWithin:
@@ -205,3 +252,72 @@ class TestAgentContextReserve:
         agent = self._agent_with_history(entries=5)
         agent.add_to_history("tool", "NEWEST-OBSERVATION")
         assert "NEWEST-OBSERVATION" in agent.get_context()
+
+    # ── EngagementState path ──────────────────────────────────────────–
+
+    @staticmethod
+    def _engagement_state(observations):
+        return SimpleNamespace(
+            observations=observations,
+            get_context=lambda max_entries=6: "\n".join(
+                f"[{entry['role']}]: {entry['content']}"
+                for entry in observations[-max_entries:]
+            ),
+        )
+
+    @staticmethod
+    def _engagement_observations(count: int = 8):
+        filler = '{"key": "value"}, ' * 80
+        return [{"role": "tool", "content": filler} for _ in range(count)]
+
+    @staticmethod
+    def _enable_engagement_state(monkeypatch):
+        monkeypatch.setattr(
+            "agent.react_agent._ff_enabled", lambda *args, **kwargs: True
+        )
+
+    def test_the_engagement_state_path_applies_the_reserve(self, monkeypatch):
+        monkeypatch.setenv("LLM_CONTEXT_WINDOW", "4000")
+        agent = self._agent_with_history(entries=1)
+        observations = self._engagement_observations()
+        observations[2]["content"] = "OLDEST-MARKER " + observations[2]["content"]
+        observations[-1]["content"] += " NEWEST-MARKER"
+        agent.engagement_state = self._engagement_state(observations)
+        self._enable_engagement_state(monkeypatch)
+
+        context = agent.get_context()
+
+        assert "NEWEST-MARKER" in context
+        assert "OLDEST-MARKER" not in context
+        assert estimate_tokens(context) <= 3000
+
+    def test_the_engagement_state_path_ignores_a_larger_explicit_cap(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("LLM_CONTEXT_WINDOW", "4000")
+        agent = self._agent_with_history(entries=1)
+        agent.engagement_state = self._engagement_state(
+            self._engagement_observations()
+        )
+        self._enable_engagement_state(monkeypatch)
+
+        context = agent.get_context(max_tokens=100_000)
+
+        assert estimate_tokens(context) <= 3000
+
+    def test_the_engagement_state_path_respects_the_configured_cap(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("LLM_CONTEXT_WINDOW", "1000000")
+        agent = self._agent_with_history(entries=1)
+        observations = self._engagement_observations()
+        observations[2]["content"] = "OLDEST-MARKER " + observations[2]["content"]
+        agent.engagement_state = self._engagement_state(observations)
+        self._enable_engagement_state(monkeypatch)
+
+        context = agent.get_context()
+
+        # The reserve is a ceiling, not a target: 6000 configured tokens are
+        # enough for all six recent observations, so none is dropped.
+        assert "OLDEST-MARKER" in context
+        assert estimate_tokens(context) <= 6000

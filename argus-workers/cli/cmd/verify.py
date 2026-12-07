@@ -165,13 +165,14 @@ def _decide(
 ) -> FixDecision:
     """Record the attempt, then let the gate read its verdict back.
 
-    The verdict is never taken from an in-memory reading; it is recomputed from
-    the stored observation. A claim that cannot be recorded therefore cannot be
-    reported fixed, which is what "a new evidence record per attempt" means.
+    Every attempt is persisted, with or without a reproduced baseline: the
+    record is the evidence that the attempt happened, and a finding without a
+    baseline still has to show one next time. The verdict is never taken from
+    an in-memory reading; it is recomputed from the stored observation. A claim
+    that cannot be recorded therefore cannot be reported fixed, which is what
+    "a new evidence record per attempt" means.
     """
-    if baseline is None:
-        return evaluate(claim, baseline=None, observations=[observation])
-    if store is None:  # pragma: no cover - selection always returns a store
+    if store is None:
         return FixDecision(
             outcome=FixOutcome.UNPROVEN,
             reason="no remediation store is available to record the attempt",

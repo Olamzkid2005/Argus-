@@ -927,23 +927,25 @@ class ReActAgent:
         configured model (``runtime.context_budget``), so the prompt can never
         consume the room the next turn needs for its answer, tool results,
         errors and verification. The reserve is a ceiling, not a target: the
-        configured ``context_max_tokens`` is usually far smaller.
+        configured ``context_max_tokens`` is usually far smaller. It applies to
+        both sources: the EngagementState observations and the ``self.history``
+        fallback.
 
         When EngagementState is available, reads from state.observations
         for canonical state tracking. Falls back to self.history.
         """
-        if (
-            _ff_enabled("ENGAGEMENT_STATE", default=False)
-            and self.engagement_state is not None
-            and hasattr(self.engagement_state, "get_context")
-        ):
-            return self.engagement_state.get_context(max_entries=6)
-
         budget = ContextBudget.for_model()
         configured = (
             max_tokens if max_tokens is not None else LLM_AGENT_CONTEXT_MAX_TOKENS
         )
         effective = min(configured, budget.usable)
+
+        if (
+            _ff_enabled("ENGAGEMENT_STATE", default=False)
+            and self.engagement_state is not None
+            and hasattr(self.engagement_state, "get_context")
+        ):
+            return self._engagement_state_context(effective, budget)
 
         # Build cumulative summary from full history (Blocker 11 fix)
         summary = self._summarize_historical_findings()
@@ -970,6 +972,41 @@ class ReActAgent:
         if summary:
             return summary + "\n\n=== DETAILED OBSERVATIONS (most recent) ===\n" + body
         return body
+
+    def _engagement_state_context(
+        self, budget_tokens: int, budget: ContextBudget
+    ) -> str:
+        """EngagementState observations, trimmed to the same reserve.
+
+        ``EngagementState.get_context`` keeps the newest six observations but
+        has no idea how large the model's window is, so returning it directly
+        let this path bypass the reserve the other path honours. The recent
+        observations are read as entries and run through the same contiguous
+        trim, which keeps the newest ones that fit instead of dropping the
+        block wholesale.
+        """
+        observations = getattr(self.engagement_state, "observations", None)
+        if isinstance(observations, list):
+            entries = [
+                f"[{entry.get('role')}]: {entry.get('content')}"
+                for entry in observations[-6:]
+                if isinstance(entry, dict)
+            ]
+        else:  # a state object without the stored list still gets a ceiling
+            entries = [self.engagement_state.get_context(max_entries=6)]
+
+        fitted, dropped = fit_within(entries, budget_tokens=budget_tokens)
+        if dropped:
+            logger.warning(
+                "EngagementState context trimmed: %d observation(s) dropped to "
+                "fit the %d-token budget (%d of %d tokens reserved for the "
+                "next turn)",
+                dropped,
+                budget_tokens,
+                budget.reserved,
+                budget.window,
+            )
+        return "\n".join(fitted)
 
     def set_phase(self, phase: str):
         """Set the current phase to determine which tools to use."""

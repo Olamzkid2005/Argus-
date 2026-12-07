@@ -17,8 +17,11 @@ So this store keeps the chain itself:
 Both tables refuse ``UPDATE`` and ``DELETE`` at the database level, so a caller
 cannot turn a failed attempt into a pass after the fact — the "new evidence
 record per attempt, not a status edit" rule is enforced by the schema rather than
-by convention. The stored decision is derived and advisory; the authoritative
-verdict is always recomputed from the observations.
+by convention. ``INSERT OR REPLACE`` is refused as well: the SQLite connection
+enables recursive triggers, because REPLACE deletes the conflicting row first
+and SQLite fires delete triggers for that only when they are on. The stored
+decision is derived and advisory; the authoritative verdict is always
+recomputed from the observations.
 
 Two backends exist for the same reason the closeout record has two: a local run
 has no PostgreSQL engagement, and connecting would fail with a schema error
@@ -525,6 +528,12 @@ class SQLiteFixGateStore(FixGateStore):
             )
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
+            # ``INSERT OR REPLACE`` resolves a uniqueness conflict by deleting
+            # the existing row and inserting a new one. SQLite fires delete
+            # triggers for that replacement only when recursive triggers are
+            # enabled, so without this pragma the append-only triggers would
+            # not see a REPLACE that rewrites a claim or an observation.
+            self._conn.execute("PRAGMA recursive_triggers = ON")
             self._conn.executescript(_SQLITE_SCHEMA)
             self._conn.commit()
         except sqlite3.Error as exc:
@@ -719,14 +728,33 @@ def new_observation_id() -> str:
     return str(uuid.uuid4())
 
 
+def _claim_sort_key(stored: Any) -> tuple[datetime, str] | None:
+    """When a stored claim was made, plus a stable tie-breaker.
+
+    ``None`` means the record cannot be ordered (no instant, or a naive one),
+    which the resolver treats as unreadable rather than guessing.
+    """
+    claim = getattr(stored, "claim", None)
+    instant = getattr(claim, "claimed_at", None) if claim is not None else None
+    if not isinstance(instant, datetime) or instant.tzinfo is None:
+        return None
+    return (instant, str(getattr(stored, "claim_id", "") or ""))
+
+
 def gate_verdict_resolver(
     engagement_ids: Iterable[str], *, store: FixGateStore | None = None
 ) -> Callable[[str], str]:
     """Resolve a finding's most recent failure-to-pass outcome.
 
+    The latest claim is read from *every* supplied engagement and the globally
+    newest ``claimed_at`` wins. Selecting the first engagement that has a claim
+    would let an older verdict outrank a newer one, so an old ``fixed`` could
+    close a finding that a later ``still_present`` claim reopened. Identical
+    instants are broken by claim id, which is deterministic and independent of
+    the engagement order.
+
     Returns the gate's outcome (``fixed``, ``still_present`` or ``unproven``)
-    for the latest claim found in any of *engagement_ids*, or ``""`` when no
-    claim exists or the record cannot be read.
+    for that claim, or ``""`` when no claim exists or a record cannot be read.
 
     An unreadable record resolves to ``""`` rather than raising, and the caller
     treats that as "not fixed": a broken remediation store must never close a
@@ -743,22 +771,41 @@ def gate_verdict_resolver(
             return lambda _finding_id: ""
 
     def resolve(finding_id: str) -> str:
+        newest: Any = None
+        newest_key: tuple[datetime, str] | None = None
         for engagement_id in ids:
             try:
                 claim = store.latest_claim(engagement_id, finding_id)
-                if claim is None:
-                    continue
-                decision = store.evaluate(claim.claim_id)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "Remediation verdict unavailable for %s/%s: %s",
+                    "Remediation claim unavailable for %s/%s: %s",
                     engagement_id,
                     finding_id,
                     exc,
                 )
                 return ""
-            if decision is not None:
-                return str(decision.outcome)
-        return ""
+            if claim is None:
+                continue
+            key = _claim_sort_key(claim)
+            if key is None:
+                logger.warning(
+                    "Remediation claim for %s/%s cannot be ordered; refusing to "
+                    "choose a verdict",
+                    engagement_id,
+                    finding_id,
+                )
+                return ""
+            if newest_key is None or key > newest_key:
+                newest, newest_key = claim, key
+        if newest is None:
+            return ""
+        try:
+            decision = store.evaluate(newest.claim_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Remediation verdict unavailable for %s: %s", finding_id, exc
+            )
+            return ""
+        return str(decision.outcome) if decision is not None else ""
 
     return resolve

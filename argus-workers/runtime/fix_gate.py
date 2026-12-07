@@ -13,9 +13,14 @@ gone". The two shortcuts it exists to refuse are:
 * **Absence is not a fix.** ``inconclusive``, ``blocked``, ``unsupported`` and
   ``suspected`` never establish that an issue is gone. ``blocked`` in particular
   means the check was not allowed to run, which is the opposite of evidence.
-* **A status edit is not an observation.** A caller cannot reach ``FIXED`` by
-  relabelling a row. It needs an observation recorded after the claim, under the
-  same procedure that demonstrated the issue, carrying something to compare.
+* **An anonymous negative is not a negative.** Both the baseline and the
+  re-execution must name the same non-empty contract id and version. Two
+  records that both omit the procedure are not "the same procedure", so a
+  legacy ``verified: false`` payload cannot establish a fix.
+
+A status edit is not an observation either: a caller cannot reach ``FIXED`` by
+relabelling a row. It needs an observation recorded after the claim, under the
+same named procedure that demonstrated the issue, carrying something to compare.
 
 The append-only store in :mod:`runtime.fix_gate_store` is what makes "new" mean
 new: every attempt is its own row, and a replayed result reuses its row instead
@@ -74,6 +79,7 @@ OBSTACLE_UNSUPPORTED = "observation_unsupported"
 OBSTACLE_SUSPECTED = "observation_suspected"
 OBSTACLE_INCONCLUSIVE = "observation_inconclusive"
 OBSTACLE_DIFFERENT_PROCEDURE = "different_procedure"
+OBSTACLE_NO_PROCEDURE = "missing_procedure_identity"
 OBSTACLE_NO_EVIDENCE = "no_captured_evidence"
 OBSTACLE_NOT_RECORDED = "observation_not_recorded"
 
@@ -89,6 +95,7 @@ OBSTACLES: frozenset[str] = frozenset(
         OBSTACLE_SUSPECTED,
         OBSTACLE_INCONCLUSIVE,
         OBSTACLE_DIFFERENT_PROCEDURE,
+        OBSTACLE_NO_PROCEDURE,
         OBSTACLE_NO_EVIDENCE,
         OBSTACLE_NOT_RECORDED,
     }
@@ -500,15 +507,42 @@ def evaluate(
 
     # Only `not_reproduced` remains: a completed negative. It still has to be
     # the same procedure that demonstrated the issue, on evidence of its own.
+    #
+    # Identity is mandatory on both sides. Two records that both omit the
+    # contract would otherwise compare equal, and an anonymous negative would
+    # reverse an anonymous baseline — which is exactly the legacy verifier
+    # payload (``verified: false`` and no contract) the gate must not accept.
+    baseline_contract_id = _text(baseline.contract_id)
+    baseline_contract_version = _text(baseline.contract_version)
+    observation_contract_id = _text(latest.contract_id)
+    observation_contract_version = _text(latest.contract_version)
+    if not baseline_contract_id or not baseline_contract_version:
+        return _unproven(
+            "the baseline names no complete procedure: a fix has to repeat the "
+            "contract id and version that demonstrated the issue, and this "
+            "baseline has "
+            f"{baseline_contract_id or '(no id)'} "
+            f"v{baseline_contract_version or '(no version)'}",
+            OBSTACLE_NO_PROCEDURE,
+            observation=latest,
+            scope_reference=scope_reference,
+        )
+    if not observation_contract_id or not observation_contract_version:
+        return _unproven(
+            "the re-execution does not name the procedure that ran: a negative "
+            "with no contract id and version cannot be matched to the baseline",
+            OBSTACLE_NO_PROCEDURE,
+            observation=latest,
+            scope_reference=scope_reference,
+        )
     if (
-        _text(latest.contract_id) != _text(baseline.contract_id)
-        or _text(latest.contract_version) != _text(baseline.contract_version)
+        observation_contract_id != baseline_contract_id
+        or observation_contract_version != baseline_contract_version
     ):
         return _unproven(
             "the re-execution used a different procedure: "
-            f"{latest.contract_id or '(none)'} v{latest.contract_version or '(none)'} "
-            f"cannot reverse {baseline.contract_id or '(none)'} "
-            f"v{baseline.contract_version or '(none)'}",
+            f"{observation_contract_id} v{observation_contract_version} "
+            f"cannot reverse {baseline_contract_id} v{baseline_contract_version}",
             OBSTACLE_DIFFERENT_PROCEDURE,
             observation=latest,
             scope_reference=scope_reference,

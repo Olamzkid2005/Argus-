@@ -1,6 +1,7 @@
 # Phase 10 — Failure-to-pass gate and context reserve
 
-**Status:** implemented on `feat/phase-10-verification-orchestration` (2026-12-07). Not merged, no CI run yet.
+**Status:** implemented on `feat/phase-10-verification-orchestration` (2026-12-07), with the
+review-correction pass applied. Not merged, no CI run yet.
 
 Source: S12 (VDH/VVS). Roadmap row: [`source-integration-roadmap.md`](./source-integration-roadmap.md) §Phase 10.
 
@@ -29,8 +30,15 @@ no confidence heuristic, no inference from a scanner's silence.
 | `observation_unsupported` | No verifier exists for the issue type |
 | `observation_suspected` | The re-check produced no reproduction signal |
 | `different_procedure` | A different contract (or contract version) cannot reverse the baseline |
+| `missing_procedure_identity` | The baseline or the re-execution names no contract id/version, so the two cannot be matched |
 | `no_captured_evidence` | The negative was not recorded with anything to compare, so it cannot be audited |
 | `observation_not_recorded` | The attempt could not be written, so no evidence record stands behind the claim |
+
+Procedure identity is mandatory on both sides. A baseline with no contract id or version, and a
+re-execution that names neither, are both refused: two anonymous records would otherwise compare
+equal, which is exactly the legacy verifier payload (`verified: false`, no contract) the gate must
+not accept. Missing identity returns `UNPROVEN` with `missing_procedure_identity` *before* the
+equality check; only two complete, identical identities can establish a fix.
 
 `STILL_PRESENT` (the issue reproduced again) outranks every earlier negative: the latest
 post-claim attempt decides.
@@ -54,6 +62,12 @@ and it does not degrade an unknown status into "unproven" — that would hide a 
 on PostgreSQL). "A new evidence record per attempt, not a status edit" is therefore enforced by the
 schema: a failed attempt cannot be rewritten into a pass, and the attempt that did not support the
 claim cannot be deleted.
+
+The SQLite backend also sets `PRAGMA recursive_triggers = ON` on open. `INSERT OR REPLACE` resolves
+a uniqueness conflict by deleting the existing row and inserting a new one, and SQLite fires delete
+triggers for that replacement only when recursive triggers are enabled. Without the pragma, REPLACE
+would rewrite a claim or observation through the append-only guard; with it, the delete trigger
+aborts the statement and the original row is untouched. A regression test pins the difference.
 
 Why a new record was needed at all: `verification_results` normalises an identical payload to the
 same digest, so a second identical `not_reproduced` run reuses the first row and never moves its
@@ -94,10 +108,17 @@ phase exists to close. The command now:
 2. derives the baseline from the finding's stored evidence using
    `database.verification_provenance.verifier_provenance_error` — the same rule the graph and
    finding persistence apply, so a scanner's `verified` flag is not a baseline;
-3. records the observation, then reads the verdict back from the store (`store.evaluate`), so a
-   claim that cannot be recorded cannot be reported fixed;
+3. records the claim and the observation, then reads the verdict back from the store
+   (`store.evaluate`), so a claim that cannot be recorded cannot be reported fixed;
 4. reports `still_present`, `fixed` and `unproven` as separate buckets, with the obstacle and reason
    on every unproven entry.
+
+Every attempt is persisted, whether or not a reproduced baseline exists. `_decide` no longer
+returns before touching the store when `baseline is None`: the claim and observation are written,
+the verdict is recomputed from those rows, and a missing baseline still reports `UNPROVEN` with
+`no_reproduced_baseline`. The attempt is evidence that the check happened and is what the next
+reader sees; only the verdict is withheld. A failed write still reports `observation_not_recorded`
+and can never produce `fixed`.
 
 Findings are only written back for `still_present` and `fixed` (the pre-existing behaviour); every
 attempt is recorded in the remediation store regardless.
@@ -113,8 +134,14 @@ those rows (`closed_at`). No re-execution was involved — absence from a scan w
 - **`not_observed`** — present in the previous scan, absent from this one, with no failure-to-pass
   verdict. Reported in the diff and `not_observed_count`, never closed.
 - **`fixed`** — only when `runtime.fix_gate_store.gate_verdict_resolver` returns `fixed` for that
-  finding: the latest claim in either engagement, recomputed by the gate. `tasks/diff.py`
-  auto-closes this category and nothing else.
+  finding: the globally newest claim across all supplied engagements, recomputed by the gate.
+  `tasks/diff.py` auto-closes this category and nothing else.
+
+The resolver reads the latest claim from every engagement and compares their `claimed_at` instants;
+identical instants are broken by claim id, so the choice is deterministic and independent of the
+engagement order. It does not stop at the first engagement with a claim: an older `fixed` verdict
+must not outrank a newer `still_present` verdict from another engagement. A claim that cannot be
+ordered, or a record that cannot be read, resolves to `""` (not fixed).
 
 `classify_absent_finding` is a pure function (the verdicts may be a mapping or a resolver), so the
 rule is testable without a database, and a finding with no id is never promoted — a claim cannot be
@@ -137,9 +164,23 @@ count and never considered the model's window.
   `LLM_CONTEXT_WINDOW` operator override, and a conservative `DEFAULT_CONTEXT_WINDOW` for unknown
   models. A window that is too *large* under-reserves, so the fallback takes the smallest sensible
   value rather than an optimistic one.
-- `estimate_tokens` (4 chars/token) and `fit_within` — a pure, contiguous recent-window trimmer.
+- `estimate_tokens` and `fit_within` — a pure, contiguous recent-window trimmer. The estimate is
+  the **larger** of the prose ratio (4 chars/token) and a structural count: one unit per symbol or
+  non-ASCII character, one per newline/indentation run, `len/5` per word and `len/2` for an opaque
+  letter/digit identifier. It is explicitly an approximation, not a tokeniser: no provider
+  tokeniser is in the worker's dependency set, and the count can still be lower than the provider's
+  (or higher for dense symbols). Callers must keep their own margin rather than treat it as a
+  guarantee. Taking the larger value means the estimate never falls below the old prose ratio — it
+  cannot make an underestimate worse — and rises where code, JSON, URLs and symbol runs tokenise
+  worse than prose.
 
-`ReactAgent.get_context` now budgets `min(configured cap, budget.usable)` and uses `fit_within`.
+`ReactAgent.get_context` now budgets `min(configured cap, budget.usable)` and applies it to **both**
+sources: the `self.history` fallback and the `ENGAGEMENT_STATE` fast path, which previously returned
+`state.get_context(max_entries=6)` before the budget was computed. The EngagementState path reads
+the newest six observations as entries and runs the same contiguous trim, so the newest fit and an
+oversized block is dropped rather than overrunning the window. An explicit `max_tokens` argument is
+still capped by the reserve on that path too.
+
 The reserve is a ceiling, not a target: the configured `context_max_tokens` (6000) binds on large
 windows, and the reserve binds when a provider's window is small (for example a self-hosted model
 via `LLM_CONTEXT_WINDOW=8000`, leaving 6000 usable).
@@ -153,14 +194,11 @@ Local, on the branch:
 
 | Check | Result |
 |---|---|
-| `pytest tests/test_fix_gate.py` | **63 passed** |
-| `pytest tests/test_scan_diff_engine.py` | **2 passed** (the new classification shape is covered in the gate suite) |
-| `pytest tests/test_context_budget.py` | **33 passed** (reserve, model windows, trimming, agent integration) |
-| `pytest tests/test_test_tooling.py` | **22 passed** (inventory regenerated) |
-| `pytest tests/test_test_grouping.py` | **6 passed** (module assigned to `security`, `tools`, `database`, `scanning`) |
-| `pytest tests/test_cli.py` | **74 passed** |
+| `pytest tests/test_fix_gate.py` | **80 passed** (gate, store, verify wiring, resolver, append-only regressions) |
+| `pytest tests/test_context_budget.py` | **43 passed** (reserve, model windows, token estimate, both agent paths) |
+| `pytest tests/test_cli.py tests/test_scan_diff_engine.py tests/test_agent_planning.py tests/test_engagement_state.py tests/test_test_tooling.py tests/test_test_grouping.py` | **138 passed** |
 | `ruff check` on changed Python files | clean |
-| `argus verify` end-to-end smoke (SQLite, mocked verifier) | 2 findings: 1 with a reproduced baseline reported **fixed**, 1 with no baseline reported **unproven**; 1 claim + 1 observation recorded, note `(not_reproduced, fixed, none)` |
+| `argus verify` end-to-end smoke (SQLite, mocked verifier) | **not re-run** after the correction pass; the `_decide` path it exercised is covered by the tests above |
 | CI | **not run** — no PR yet |
 
 The smoke test is not committed as a test: it drives the command through temporary SQLite stores and
@@ -190,6 +228,30 @@ bugs, not gate behaviour.
 Consequence worth knowing: database-dependent tests no longer inherit `DATABASE_URL` from that
 `.env`, so they skip instead of running against whatever server the developer's file names — the
 same selection CI runs. No test was skipped or weakened to make a failure pass.
+
+## Review-correction pass
+
+An independent review identified six defects; all are fixed here without changing the gate's shape.
+
+1. **SQLite replacement protection.** `PRAGMA recursive_triggers = ON` is set on open, so
+   `INSERT OR REPLACE` hits the append-only delete trigger instead of rewriting a row. Regression
+   tests attempt the replace against both a claim and an observation and assert the original rows
+   survive; ordinary `UPDATE`/`DELETE` remain refused.
+2. **Mandatory procedure identity.** Empty contract ids/versions no longer compare equal; a missing
+   baseline or observation identity returns `missing_procedure_identity`. Legacy `verified: false`
+   payloads are still mapped to `not_reproduced`, but cannot reach `fixed` without identity.
+3. **Globally newest claim.** The resolver reads every engagement's latest claim, orders by
+   `claimed_at` with the claim id as tie-breaker, and evaluates only that one. An older `fixed`
+   cannot override a newer `still_present` (or vice versa); unreadable records still fail closed.
+4. **Attempts persist without a baseline.** `_decide` writes the claim and observation first and
+   recomputes the verdict; a no-baseline attempt is recorded and reported `unproven`.
+5. **EngagementState budgeting.** The `ENGAGEMENT_STATE` path now goes through the same window,
+   reserve and configured cap as the history path, keeping the newest observations that fit.
+6. **Token estimation.** The fallback is now the larger of the prose ratio and a structural count,
+   documented as approximate; it no longer claims to guarantee the provider's token count.
+
+The PostgreSQL migration is unchanged by this pass and still has not been executed against a
+server.
 
 ## Deliberate limits (still open)
 

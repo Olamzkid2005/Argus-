@@ -24,10 +24,14 @@ unknown model gets the *smallest* sensible window rather than an optimistic one:
 a window that is too large under-reserves, which is the failure direction this
 module exists to prevent.
 
-Token counts here are conservative character estimates (4 characters per
-token), because the worker cannot ask every provider to tokenise for it. An
-estimate that is slightly high is safe: it under-fills the prompt, it does not
-overflow it.
+Token counts here are an approximation, not a tokeniser. No provider tokeniser
+is available in the worker's dependency set, so :func:`estimate_tokens` takes
+the larger of the prose ratio (4 characters per token) and a structural count
+that charges punctuation, symbols, newlines and opaque identifiers. Prose sits
+at the prose ratio; code, JSON and URLs sit above it, because that is where the
+old ratio undercounted enough to overrun a prompt. The result is still only an
+estimate and can be wrong in either direction; callers must not treat it as a
+guarantee of the provider's count.
 """
 
 from __future__ import annotations
@@ -35,14 +39,25 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
-#: Characters per token assumed when no exact count is available. English prose
-#: and JSON tool output both sit near this; code is closer to 3.
+#: Characters per token in the prose floor estimate. English prose sits near
+#: this; code, JSON and symbol-dense text tokenise worse, which the structural
+#: count below corrects.
 CHARS_PER_TOKEN = 4
+
+#: A run of word characters, a single symbol/non-ASCII character, or a run of
+#: whitespace. The structural estimator charges one unit per symbol and per
+#: newline/indentation run, and scales word runs by length.
+_TOKEN_UNIT = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]|\s+")
+
+#: Length at which a mixed letter/digit run is treated as an opaque identifier
+#: (hash, token, base64) rather than a word: those tokenise near 2 chars/token.
+_OPAQUE_RUN_LENGTH = 8
 
 #: The fraction of a model's window held back for the next turn.
 DEFAULT_RESERVE_RATIO = 0.25
@@ -178,11 +193,49 @@ class ContextBudget:
         }
 
 
+def _structural_tokens(text: str) -> int:
+    """Count token-like units, penalising the shapes the prose ratio misses."""
+    total = 0
+    for match in _TOKEN_UNIT.finditer(text):
+        unit = match.group()
+        if unit[0].isspace():
+            # A single space is absorbed into the next word; indentation and
+            # line breaks cost a token of their own.
+            if unit != " ":
+                total += 1
+            continue
+        if len(unit) == 1:
+            total += 1
+            continue
+        has_alpha = any(character.isalpha() for character in unit)
+        has_digit = any(character.isdigit() for character in unit)
+        if len(unit) >= _OPAQUE_RUN_LENGTH and has_alpha and has_digit:
+            total += math.ceil(len(unit) / 2)
+        else:
+            total += math.ceil(len(unit) / 5)
+    return total
+
+
 def estimate_tokens(text: str) -> int:
-    """Conservative token estimate for *text* (0 for empty input)."""
+    """Approximate the provider's token count for *text* (0 for empty input).
+
+    No provider tokeniser is available here, so this is the larger of two
+    approximations:
+
+    * the prose ratio, ``ceil(len(text) / 4)``;
+    * a structural count: one per punctuation/symbol or non-ASCII character,
+      one per newline or indentation run, ``len/5`` per word, and ``len/2``
+      for an opaque mixed letter/digit identifier.
+
+    Taking the larger keeps the estimate at or above the old prose ratio — it
+    never makes an underestimate worse — and raises it where code, JSON, URLs
+    and dense symbols tokenise far worse than prose. It is still approximate in
+    both directions: a provider may count more, so a caller must leave its own
+    safety margin rather than treat this as a guarantee.
+    """
     if not text:
         return 0
-    return math.ceil(len(text) / CHARS_PER_TOKEN)
+    return max(math.ceil(len(text) / CHARS_PER_TOKEN), _structural_tokens(text))
 
 
 def fit_within(
