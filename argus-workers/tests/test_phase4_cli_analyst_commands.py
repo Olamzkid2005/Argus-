@@ -341,6 +341,56 @@ class TestDiff:
         assert "comparison is incomplete" in out
         assert "New               :" not in out
 
+    def test_an_incomplete_first_read_is_not_hidden_by_a_complete_second(self, store, capsys, monkeypatch):
+        """The original defect: the second load overwrote the first's counters."""
+        import cli.cmd.diff as diff_module
+
+        monkeypatch.setattr(diff_module, "DIFF_PAGE_SIZE", 2)
+        monkeypatch.setattr(diff_module, "MAX_FINDINGS_FOR_DIFF", 2)
+        db_path = store[0]
+        prev = self._seed_engagement(db_path, "https://demo.test", FINDINGS_ENG1)
+        curr = self._seed_engagement(db_path, "https://demo.test", FINDINGS_ENG2[:2])
+        assert cmd_diff(
+            _ns(previous_engagement=prev, current_engagement=curr, db=db_path)
+        ) == 1
+        out = capsys.readouterr().out
+        assert "comparison is incomplete" in out
+        assert prev in out
+
+    def test_a_moving_page_total_is_reported_as_a_changed_dataset(self, tmp_path, monkeypatch):
+        """A total that changes between pages means the read is not one dataset."""
+        import cli.cmd.diff as diff_module
+        import database.sqlite_backend as sqlite_backend
+
+        pages = {
+            0: ([{"type": "xss", "endpoint": "https://demo.test/a", "evidence": {}},
+                 {"type": "csrf", "endpoint": "https://demo.test/b", "evidence": {}}], 4),
+            2: ([{"type": "sqli", "endpoint": "https://demo.test/c", "evidence": {}},
+                 {"type": "ssrf", "endpoint": "https://demo.test/d", "evidence": {}}], 5),
+            4: ([], 5),
+        }
+
+        class FakeRepo:
+            def __init__(self, _path):
+                pass
+
+            def get_findings_by_engagement(self, _engagement_id, limit=100, offset=0):
+                page, reported = pages.get(offset, ([], reported_total))
+                return list(page), reported
+
+            def close(self):
+                pass
+
+        reported_total = 5
+        monkeypatch.setattr(diff_module, "DIFF_PAGE_SIZE", 2)
+        monkeypatch.setattr(sqlite_backend, "SQLiteFindingRepo", FakeRepo)
+        engine = diff_module._local_engine(str(tmp_path / "fake.db"))
+        engine._load_findings("ENG-MOVING")
+        reason = engine.incomplete_reason()
+        assert "changed while it was read" in reason
+        assert "4" in reason and "5" in reason
+        assert "ENG-MOVING" in reason
+
     def test_reaching_the_cap_exactly_is_a_complete_read(self, store, capsys, monkeypatch):
         import json
 

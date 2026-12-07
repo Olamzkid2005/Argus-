@@ -33,7 +33,10 @@ environment. So the distinction this command reports is:
 
 * **Current authorization** — what `resolve_effective_scope` plus
   `authorize_target` decide *in this process*, reported in the main block and
-  by `--check`.
+  by `--check`. `authorize_target` falls back to the process-published run
+  scope, so that scope is part of the current authority too: when one is
+  published for this engagement the report says so and the top-level status
+  reflects it, instead of reporting deny-all beside an IN SCOPE check.
 * **Historical run scope** — the scope a previous local run persisted under
   ``engagements.metadata.scope_config``. It is printed in its own block and is
   not re-published to authorize a new check: turning a historical record into a
@@ -113,13 +116,24 @@ def _print_scope(payload: dict) -> None:
     print(f"Engagement : {payload['engagement_id'] or '(none — environment scope)'}")
     print(f"Policy     : {payload['policy']}")
     print(f"Source     : {payload['source']}")
+    published = payload["published_run_scope"]
     if payload["error"]:
         # An unreadable authority is an outage, not "no scope configured".
         print(f"Authority  : UNAVAILABLE — {payload['error']}")
+    elif published:
+        print("Authority  : available (published run scope in this process)")
     elif payload["scope_authority_available"]:
         print("Authority  : available (an authorization source permits execution)")
     else:
         print("Authority  : deny-all (no source permits any target)")
+    if published:
+        allowed = len(published.get("allowed_targets") or [])
+        blocked = len(published.get("blocked_targets") or [])
+        print(
+            f"Published  : mode={published.get('mode', 'unknown')} "
+            f"allowed={allowed} blocked={blocked}  "
+            "(this process; --check uses it)"
+        )
     if payload["unscoped_allowed"]:
         print("Unscoped   : permitted by ARGUS_ALLOW_UNSCOPED")
     print(f"Fingerprint: {payload['fingerprint'] or '—'}")
@@ -172,6 +186,14 @@ def cmd_scope(args: argparse.Namespace) -> int:
         print(f"error: could not resolve scope: {exc}")
         return EXIT_ERROR
 
+    # A scope published for this process is an authority `authorize_target`
+    # consults before the environment, so a report that ignored it could say
+    # deny-all beside an IN SCOPE check. There is no unkeyed lookup: without an
+    # engagement there is no published authorization to report.
+    from tools.scope_validator import process_scope
+
+    published = process_scope(engagement_id) if engagement_id else None
+
     checks = []
     for target in getattr(args, "check", None) or []:
         from tools.scope_validator import authorize_target
@@ -210,8 +232,10 @@ def cmd_scope(args: argparse.Namespace) -> int:
         "source": effective.source,
         # "authorized" is reserved for target decisions (per --check entry); this
         # says only that some authority exists that permits execution in
-        # principle.
-        "scope_authority_available": bool(effective.authorized),
+        # principle — including a run scope published in this process, which the
+        # target authorizer consults.
+        "scope_authority_available": bool(effective.authorized) or published is not None,
+        "published_run_scope": published or {},
         "unscoped_allowed": bool(effective.unscoped_allowed),
         "fingerprint": effective.fingerprint,
         "domains": list(effective.scope.get("domains", [])),
@@ -236,4 +260,6 @@ def cmd_scope(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     if any(not check["authorized"] for check in checks):
         return EXIT_DENIED
-    return EXIT_AUTHORIZED if effective.authorized else EXIT_DENIED
+    # The exit code follows the same combined authority the report describes: a
+    # published run scope authorizes this process just as a recorded one does.
+    return EXIT_AUTHORIZED if payload["scope_authority_available"] else EXIT_DENIED

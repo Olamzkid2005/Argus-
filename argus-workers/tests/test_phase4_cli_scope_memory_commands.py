@@ -48,10 +48,15 @@ def _ns(**kwargs) -> argparse.Namespace:
 @pytest.fixture()
 def clean_scope_env(monkeypatch):
     """No database authority and no implicit allowlist unless a test sets one."""
+    from tools.scope_validator import clear_process_scope
+
+    clear_process_scope(None)
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("ARGUS_ALLOW_UNSCOPED", raising=False)
     monkeypatch.delenv("ARGUS_SCOPE_MODE", raising=False)
     monkeypatch.delenv("ARGUS_ALLOWED_TARGETS", raising=False)
+    yield
+    clear_process_scope(None)
 
 
 @pytest.fixture()
@@ -160,6 +165,43 @@ class TestScope:
         assert payload["scope_authority_available"] is False
         assert "not re-published by this process" in payload["run_scope_note"]
         assert "is an authority for that execution" in payload["run_scope_note"]
+
+    def test_a_published_process_scope_is_reported_and_used_by_check(self, clean_scope_env, tmp_path, capsys):
+        from tools.scope_validator import clear_process_scope, set_process_scope
+
+        set_process_scope("ENG-1", "allowlist", ["https://demo.test"], [])
+        try:
+            assert cmd_scope(
+                _ns(
+                    engagement_id="ENG-1",
+                    db=str(tmp_path / "assessments.db"),
+                    check=["https://demo.test/x", "https://evil.test/x"],
+                    json=True,
+                )
+            ) == 1
+            payload = json.loads(capsys.readouterr().out)
+            # The work directory has no recorded authority, but a published run
+            # scope is an authority `authorize_target` consults — so the status
+            # says available and the checks agree with it.
+            assert payload["policy"] == "deny_all"
+            assert payload["scope_authority_available"] is True
+            assert payload["published_run_scope"]["mode"] == "allowlist"
+            assert [entry["authorized"] for entry in payload["targets"]] == [True, False]
+        finally:
+            clear_process_scope("ENG-1")
+
+    def test_text_names_the_published_scope_as_the_authority(self, clean_scope_env, capsys):
+        from tools.scope_validator import clear_process_scope, set_process_scope
+
+        set_process_scope("ENG-1", "allowlist", ["https://demo.test"], [])
+        try:
+            assert cmd_scope(_ns(engagement_id="ENG-1")) == 0
+            out = capsys.readouterr().out
+            assert "Authority  : available (published run scope in this process)" in out
+            assert "Published  : mode=allowlist allowed=1 blocked=0" in out
+            assert "Target auth: not evaluated" in out
+        finally:
+            clear_process_scope("ENG-1")
 
     def test_deny_all_is_reported_as_denied(self, clean_scope_env, capsys):
         assert cmd_scope(_ns(json=True)) == 1

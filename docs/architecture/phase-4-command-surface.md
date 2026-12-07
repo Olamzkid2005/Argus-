@@ -79,7 +79,11 @@ published*: `ExecutionScopeValidator` accepts a supplied `run_scope` as one of i
 * **Current authorization** — what the resolver and `authorize_target` decide *in this process*;
   the main block and `--check` report this. The top-level field is
   `scope_authority_available` ("does a source permit execution in principle"), while `authorized`
-  is reserved for actual target decisions (`targets[].authorized`).
+  is reserved for actual target decisions (`targets[].authorized`). `authorize_target` falls back
+  to the process-published run scope, so that scope is part of the current authority: when one is
+  published for the engagement, the report shows `Authority : available (published run scope in
+  this process)`, a `Published` detail line, and `published_run_scope` in JSON, and the exit code
+  follows the same combined authority. The report and the checks therefore cannot disagree.
 * **Historical run scope** — the scope a previous local run persisted under
   `engagements.metadata.scope_config`. It is printed in its own `Run scope` block (and `run_scope`
   in JSON) with `run_scope_note`, and this process does not re-publish it: turning a historical
@@ -174,8 +178,8 @@ roadmap allows; it is not an omission.
 
 | Module | Tests | Covers |
 |---|---|---|
-| `tests/test_phase4_cli_analyst_commands.py` | 31 | surface counts/filtering/truncation and rejected limits, triage ordering/thresholds/defaulted inputs/scoring failure and rejected limits, chain detection/basis and rejected limits, diff categories/semantics/unknown engagement/load failure, same-target refusal, target normalisation, missing target, truncation refusal, paged read |
-| `tests/test_phase4_cli_scope_memory_commands.py` | 29 | scope reporting, target-vs-dispatch separation, recorded run scope is visible but not authorizing, denial and unavailable authority, recon dry-run creates nothing, recon uses `run_recon` and propagates failure, journal round-trip for hypotheses/observations, refusals (finding kind, confidence range, empty text), memory-gc inspection/empty state/refusals/unreadable journal, parser registration and `--limit` validation |
+| `tests/test_phase4_cli_analyst_commands.py` | 33 | surface counts/filtering/truncation and rejected limits, triage ordering/thresholds/defaulted inputs/scoring failure and rejected limits, chain detection/basis and rejected limits, diff categories/semantics/unknown engagement/load failure, same-target refusal, target normalisation, missing target, truncation refusal, paged read |
+| `tests/test_phase4_cli_scope_memory_commands.py` | 31 | scope reporting, target-vs-dispatch separation, recorded run scope is visible but not authorizing, denial and unavailable authority, recon dry-run creates nothing, recon uses `run_recon` and propagates failure, journal round-trip for hypotheses/observations, refusals (finding kind, confidence range, empty text), memory-gc inspection/empty state/refusals/unreadable journal, parser registration and `--limit` validation |
 
 Grouping entries were added in `tests/grouping.py`, and
 `docs/testing/test-inventory.md` was regenerated.
@@ -184,12 +188,12 @@ Grouping entries were added in `tests/grouping.py`, and
 
 ```
 ruff check .                              → All checks passed
-pytest tests/test_phase4_cli_*            → 60 passed
+pytest tests/test_phase4_cli_*            → 64 passed
 pytest test_cli.py test_lifecycle_cli.py
        test_coverage_cli.py
        test_test_grouping.py              → 140 passed
-pytest scope/grouping suites (targeted)   → 337 passed
-security group (no live LLM calls)        → 1283 passed
+pytest scope/grouping suites (targeted)   → 341 passed
+security group (no live LLM calls)        → 1285 passed
 python scripts/test_inventory.py --check  → 0 (inventory regenerated)
 ```
 
@@ -218,7 +222,15 @@ Follow-up pass 2 (same branch, second commit):
 | 8 | reaching the cap at exactly the total refused a complete comparison | the cap is truncation only while findings remain (`offset < reported`); reaching it exactly is complete (`test_reaching_the_cap_exactly_is_a_complete_read`) |
 | 9 | malformed target (`parsed.port` `ValueError`) escaped `normalized_target` | parse errors are caught and return `None`, as the docstring promised (`test_a_malformed_target_is_treated_as_unusable`) |
 | 10 | `scope` reported "Authorized" at top level while a target check was denied; run scope described as "not an authority" | top-level field is `scope_authority_available`, `authorized` is per-target only; run scope is documented as a real authority *when published*, with the persisted record reported as historical and not re-published (renamed test `test_the_recorded_run_scope_is_historical_not_current`) |
-| 11 | tracker numbers (323 / 1280) were stale | tracker now records 337 targeted and 1283 security-group tests, and 60 Phase 4 tests |
+| 11 | tracker numbers (323 / 1280) were stale | tracker now records the latest targeted and security-group numbers with each pass |
+
+Follow-up pass 3 (same branch, third commit):
+
+| # | Finding | Correction |
+|---|---|---|
+| 12 | `scope` ignored an actively published process scope, so it could report deny-all beside an IN SCOPE check (the mirror of finding 10) | the report reads `process_scope(engagement_id)` and folds it into the current authority: `scope_authority_available`, `published_run_scope`, an `Authority : available (published run scope in this process)` line and a `Published` detail; the exit code uses the same combined authority (`test_a_published_process_scope_is_reported_and_used_by_check`, `test_text_names_the_published_scope_as_the_authority`) |
+| 13 | the original counter-overwrite defect was tested only in one direction | added the direction that matters: an incomplete **first** read with a complete second one is refused (`test_an_incomplete_first_read_is_not_hidden_by_a_complete_second`) |
+| 14 | no regression test for a total that changes between pages | added a fake-store test asserting `incomplete_reason()` reports the moved total, both values and the engagement id (`test_a_moving_page_total_is_reported_as_a_changed_dataset`) |
 
 ## Deferred, and who owns it
 
