@@ -507,8 +507,13 @@ def _target_parts(value: str) -> tuple[str, str, int | None]:
         scheme = scheme.strip().lower()
     text = text.split("/", 1)[0]
     port: int | None = None
-    if text.startswith("["):  # bracketed IPv6
-        return text.split("]", 1)[0].lstrip("[").lower(), scheme, port
+    if text.startswith("["):  # bracketed IPv6, possibly with an explicit port
+        host_part, _, remainder = text.partition("]")
+        host_part = host_part.lstrip("[").strip().lower()
+        remainder = remainder.strip()
+        if remainder.startswith(":") and remainder[1:].isdigit():
+            port = int(remainder[1:])
+        return host_part, scheme, port
     if text.count(":") == 1:
         host_part, _, port_part = text.partition(":")
         if port_part.isdigit():
@@ -992,7 +997,10 @@ def _evidence_index(
         status = _text(row.get("proof_status"))
         verifier = _text(row.get("verifier_id"))
         completed = row.get("completed")
-        if not finding_id or not status or not verifier or completed is False:
+        # Only an explicit True testifies. A missing completion flag is not a
+        # completed attempt, and accepting it would let an interrupted
+        # verification invalidate or supersede recorded memory.
+        if not finding_id or not status or not verifier or completed is not True:
             skipped += 1
             continue
         index.setdefault(finding_id, []).append(row)

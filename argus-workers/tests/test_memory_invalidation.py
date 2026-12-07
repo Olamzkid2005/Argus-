@@ -13,6 +13,7 @@ finding" cases pin the false-positive side.
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -456,6 +457,18 @@ def test_incomplete_or_anonymous_attempts_are_not_evidence():
     assert any("were not treated as evidence" in problem for problem in report.problems)
 
 
+def test_missing_completion_flag_is_not_authoritative_evidence():
+    """A row whose completion is unknown cannot testify, even if it has a status."""
+    row = verification(proof_status="not_reproduced")
+    row.pop("completed")
+    report = decide(
+        memory_with(findings=[finding(confirmed=False)]),
+        evidence=[row],
+    )
+    assert verdict(report, ENTRY_FINDING).state == STATE_VALID
+    assert any("were not treated as evidence" in p for p in report.problems)
+
+
 def test_a_confirmation_backed_only_by_unusable_rows_is_evidence_missing():
     report = decide(
         memory_with(findings=[finding()]),
@@ -670,6 +683,16 @@ def test_host_is_extracted_from_a_url_with_port_and_path():
     assert entry.host == "api.example.com"
 
 
+def test_a_bracketed_ipv6_target_keeps_its_explicit_port():
+    memory = memory_with(
+        observations=[observation(value="https://[2001:db8::1]:8443/api")]
+    )
+    entry = next(e for e in entries_from_memory(memory) if e.kind == ENTRY_OBSERVATION)
+    assert entry.host == "2001:db8::1"
+    assert entry.scheme == "https"
+    assert entry.port == 8443
+
+
 # --- report / decisions ---------------------------------------------------
 
 
@@ -869,6 +892,44 @@ def test_postgres_store_is_append_only(pg_dsn):
         # Clean up as the table's owner would: the trigger blocks every DELETE,
         # so leaving the row is the honest outcome of an append-only store.
         assert True
+
+
+def test_sqlite_records_refuse_direct_update_and_delete(invalidation_store):
+    """Append-only is a database property in local mode too, not a Python habit."""
+    report = decide(memory_with(findings=[finding()]), evidence=[])
+    invalidation_store.record(ENGAGEMENT, report.decisions, decided_by="test")
+    retention_id = invalidation_store.record_retention(
+        ENGAGEMENT,
+        action="prune",
+        deleted=1,
+        kept_sequences=[10],
+        pruned_sequences=[9],
+        reason="test",
+        decided_by="test",
+    )
+
+    connection = sqlite3.connect(invalidation_store.db_path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute("UPDATE agent_memory_invalidations SET state = 'valid'")
+        connection.rollback()
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute("DELETE FROM agent_memory_invalidations")
+        connection.rollback()
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute(
+                "UPDATE agent_memory_retention SET deleted = 99 WHERE id = ?",
+                (retention_id,),
+            )
+        connection.rollback()
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute(
+                "DELETE FROM agent_memory_retention WHERE id = ?",
+                (retention_id,),
+            )
+        connection.rollback()
+    finally:
+        connection.close()
 
 
 def test_store_read_failure_is_not_reported_as_no_invalidations(tmp_path):
