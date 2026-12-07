@@ -52,6 +52,10 @@ from agent.continuity_repository import (
     ContinuityEvent,
     ContinuityJournal,
 )
+from agent.memory_invalidation import (
+    PROVENANCE_ONLY_POLICY,
+    MemoryInvalidator,
+)
 from tools.effective_scope import (
     EffectiveScope,
     compare_scope_reference,
@@ -148,6 +152,17 @@ class RecoveryOutcome:
     plan: dict | None = None
     outstanding_action: dict | None = None
     identity_conflict: bool = False
+    #: Every non-trusted entry the resume-time invalidation pass rejected, with
+    #: its state, reason and evidence. Reported rather than applied silently.
+    invalidations: list[dict] = field(default_factory=list)
+    #: The reconstructed memory minus the entries that pass rejected. ``memory``
+    #: stays the complete record for audit; a consumer that renders knowledge
+    #: into the next decision must render from this view.
+    usable_memory: EngagementMemory | None = None
+
+    @property
+    def has_invalidations(self) -> bool:
+        return bool(self.invalidations)
 
     def to_dict(self) -> dict:
         return {
@@ -163,6 +178,16 @@ class RecoveryOutcome:
             "plan": self.plan,
             "outstanding_action": self.outstanding_action,
             "covered_through_sequence": self.memory.covered_through_sequence,
+            "invalidations": list(self.invalidations),
+            "usable_counts": (
+                None
+                if self.usable_memory is None
+                else {
+                    "findings": len(self.usable_memory.findings),
+                    "hypotheses": len(self.usable_memory.active_hypotheses),
+                    "observations": len(self.usable_memory.observations),
+                }
+            ),
         }
 
 
@@ -186,12 +211,23 @@ class ContinuitySession:
         journal: ContinuityJournal,
         snapshot_store: CompactionSnapshotStore | None = None,
         scope: EffectiveScope | None = None,
+        invalidator: MemoryInvalidator | None = None,
     ) -> None:
         self.identity = identity
         self.journal = journal
         self.snapshot_store = snapshot_store or get_snapshot_store()
         self.compactor = ContinuityCompactor(journal, self.snapshot_store)
         self._scope = scope
+        # Phase 3: what a resumed run may trust. The default policy applies the
+        # rules that cost nothing extra — authorization coverage and structural
+        # provenance — because a resume must not pay for a verification-table
+        # read it did not ask for. Expiry and contradiction belong to the cold
+        # reader, which is an explicit, auditable pass. Pass ``None`` to skip.
+        self.invalidator = (
+            invalidator
+            if invalidator is not None
+            else MemoryInvalidator(PROVENANCE_ONLY_POLICY)
+        )
 
     # -- authorization --
 
@@ -282,6 +318,21 @@ class ContinuitySession:
                     "step_index": (memory.plan or {}).get("next_index", 0),
                 }
 
+        invalidations: list[dict] = []
+        usable_memory: EngagementMemory | None = None
+        if recovered and self.invalidator is not None:
+            try:
+                report = self.invalidator.evaluate(memory, scope=self.scope)
+                invalidations = [
+                    item.to_dict() for item in report.decisions if not item.trusted
+                ]
+                usable_memory = report.usable_memory(memory)
+            except Exception as exc:  # noqa: BLE001 - a resume must not hinge on this
+                problems.append(
+                    f"memory invalidation could not be evaluated: {exc}; the "
+                    "reconstructed memory was not filtered"
+                )
+
         return RecoveryOutcome(
             identity=self.identity,
             recovered=recovered,
@@ -295,6 +346,8 @@ class ContinuitySession:
             problems=problems,
             plan=memory.plan,
             outstanding_action=outstanding,
+            invalidations=invalidations,
+            usable_memory=usable_memory,
         )
 
     # -- lifecycle writes --
