@@ -244,6 +244,10 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # CLI argument parsing and command dispatch: the orchestrator's command
     # surface, not persistence (the import fallback put it in database).
     "test_cli.py": ("orchestrator",),
+    # Phase 4 analyst views over stored findings (surface/triage/chain/diff)
+    # and the authorization/memory commands (scope/recon/remember/memory-gc).
+    "test_phase4_cli_analyst_commands.py": ("reporting", "scanning"),
+    "test_phase4_cli_scope_memory_commands.py": ("continuity", "security"),
     "test_runtime_logging_schema.py": ("database",),
     "test_health_monitor_db.py": ("database", "workers"),
     "test_docker_airgap.py": ("integration",),
