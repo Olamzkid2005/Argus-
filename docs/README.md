@@ -33,6 +33,12 @@ older report.
   `report`, `resume`, `verify`, `evidence`, `config`, `encryption`,
   `engagements`, `findings`, `workflows`, `tools`, `skill`); the TUI exposes
   **17 slash commands** in `argus/tui-commands.ts`.
+- The Python CLI (`argus-workers/cli/main.py`) registers **20 commands** after
+  Phase 4 (`assess`, `scan`, `recon`, `report`, `list`, `init`, `health`,
+  `resume`, `verify`, `trends`, `coverage`, `graph-coverage`, `lifecycle`,
+  `scope`, `surface`, `chain`, `diff`, `triage`, `remember`, `memory-gc`). It is
+  a separate surface from `argus/main.ts`; see
+  `docs/architecture/phase-4-command-surface.md`.
 - `contracts/verification_contracts.json` declares **13 verification contracts**
   (schema version 1); `docs/conformance/requirements.json` tracks **35
   requirements**, **25 control-plane requirements**, and **8 integration
