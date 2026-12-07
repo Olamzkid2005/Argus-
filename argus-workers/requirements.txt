@@ -19,7 +19,7 @@ httpx==0.28.1
 requests==2.32.3
 
 # AI/LLM
-openai==1.59.5
+openai==3.63.0
 anthropic==0.42.0
 
 # Security Tools Integration
