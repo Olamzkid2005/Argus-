@@ -35,6 +35,25 @@ from cli.cmd import (
 
 logger = logging.getLogger("cli")
 
+
+def _positive_int(value: str) -> int:
+    """argparse type for a read bound: reject zero and negative values.
+
+    A negative SQLite ``LIMIT`` means "no limit", so ``--limit -1`` would remove
+    the bound a caller believed they had set. Refusing it at parse time keeps the
+    documented default meaningful.
+    """
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"{value!r} is not an integer") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(
+            f"{number} is not a valid limit; use a positive integer"
+        )
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -447,7 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only include findings at or above this severity",
     )
     surface_parser.add_argument(
-        "--limit", type=int, default=5000,
+        "--limit", type=_positive_int, default=5000,
         help="Max findings to read (default: 5000)",
     )
     surface_parser.add_argument("--json", action="store_true", help="Emit the surface as JSON")
@@ -488,7 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     chain_parser.add_argument("engagement_id", help="Engagement UUID")
     chain_parser.add_argument(
-        "--limit", type=int, default=5000,
+        "--limit", type=_positive_int, default=5000,
         help="Max findings to read (default: 5000)",
     )
     chain_parser.add_argument(
@@ -530,7 +549,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Drop findings below this confidence score",
     )
     triage_parser.add_argument(
-        "--limit", type=int, default=5000,
+        "--limit", type=_positive_int, default=5000,
         help="Max findings to read (default: 5000)",
     )
     triage_parser.add_argument("--json", action="store_true", help="Emit the ranking as JSON")

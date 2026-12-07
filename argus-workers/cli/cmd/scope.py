@@ -13,10 +13,23 @@ Two modes:
 
 ``argus scope [ENGAGEMENT] --check TARGET [TARGET ...]``
     Ask the execution boundary itself — ``tools.scope_validator.authorize_target``
-    — whether a target would be dispatched. This is the same authority every
-    dispatch path uses, so the answer matches what a run would do, including the
-    Phase 6 engagement policy narrowing. No request is made to the target; a
-    policy denial is audited exactly as it would be at dispatch.
+    — whether a target is within the authorized scope. This is the same
+    authority every dispatch path uses for the *target* decision, so the answer
+    includes the Phase 6 policy narrowing of targets. No request is made to the
+    target; a policy denial is audited exactly as it would be at dispatch.
+
+**What a check does and does not answer.** It answers *target-scope
+authorization*. It does not answer *dispatch eligibility*: the full gate
+(`runtime.engagement_policy.evaluate_execution_gate`) additionally evaluates the
+policy's expiry, testing windows, authentication requirements and permitted or
+prohibited methods, and it needs a tool identity this command does not have.
+The output says so rather than implying a target check is a run permit.
+
+**Recorded run scope.** A local recon/scan persists its job scope under
+``engagements.metadata.scope_config``. That record is what a run used; it is not
+the authorized scope, so it is printed separately as informational. As before,
+authorization resolves from the recorded authorized scope, the environment
+allowlist or deny-all — never from the run scope.
 
 This command never makes a scope decision of its own and never widens one: it
 reports what the existing resolver and authorizer decide.
@@ -32,6 +45,47 @@ EXIT_AUTHORIZED = 0
 EXIT_DENIED = 1
 EXIT_ERROR = 2
 
+#: Stated beside every check, so a target decision is not read as a run permit.
+DISPATCH_NOTE = (
+    "target-scope authorization only — dispatch eligibility also requires the "
+    "engagement policy gate (expiry, testing windows, authentication, permitted "
+    "methods) via runtime.engagement_policy.evaluate_execution_gate, which this "
+    "read-only command does not evaluate"
+)
+
+
+def _read_local_run_scope(args: argparse.Namespace, engagement_id: str) -> dict:
+    """The scope a local run persisted, or ``{}`` when there is none.
+
+    Read straight from the local engagement record. This is informational: a
+    run scope is not an authorization, so it never feeds the decision above.
+    """
+    if not engagement_id:
+        return {}
+    try:
+        from cli.cmd._findings import resolve_db_path
+        from database.sqlite_backend import SQLiteEngagementRepo
+
+        repo = SQLiteEngagementRepo(resolve_db_path(args))
+        try:
+            engagement = repo.find_by_id(engagement_id)
+        finally:
+            repo.close()
+    except Exception:  # noqa: BLE001 — an unreadable record is reported as absent
+        return {}
+    if not engagement:
+        return {}
+    metadata = engagement.get("metadata")
+    if isinstance(metadata, str) and metadata:
+        try:
+            metadata = json.loads(metadata)
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(metadata, dict):
+        return {}
+    scope_config = metadata.get("scope_config")
+    return scope_config if isinstance(scope_config, dict) else {}
+
 
 def _print_scope(payload: dict) -> None:
     print(f"Engagement : {payload['engagement_id'] or '(none — environment scope)'}")
@@ -40,7 +94,8 @@ def _print_scope(payload: dict) -> None:
     if payload["error"]:
         # An unreadable authority is an outage, not "no scope configured".
         print(f"Authority  : UNAVAILABLE — {payload['error']}")
-    print(f"Authorized : {'yes' if payload['authorized'] else 'no'}")
+    print(f"Target auth: {'authorized' if payload['authorized'] else 'not authorized'}"
+          "  (target scope)")
     if payload["unscoped_allowed"]:
         print("Unscoped   : permitted by ARGUS_ALLOW_UNSCOPED")
     print(f"Fingerprint: {payload['fingerprint'] or '—'}")
@@ -56,12 +111,22 @@ def _print_scope(payload: dict) -> None:
     if checks:
         print("Target checks (no request is made):")
         for check in checks:
-            verdict = "AUTHORIZED" if check["authorized"] else "DENIED"
+            verdict = "IN SCOPE" if check["authorized"] else "OUT OF SCOPE"
             print(f"  · [{verdict}] {check['target']} — {check['reason']}")
             if check.get("inherited_port"):
                 print(f"      inherits port {check['inherited_port']} from its scope entry")
     elif payload["authorized"]:
         print("No --check targets given; add --check <target> to ask about one.")
+    print(f"Dispatch   : {payload['dispatch_note']}")
+    run_scope = payload["run_scope"]
+    if run_scope:
+        print("Run scope  : recorded by the last local run (informational; not an authority)")
+        print(f"  mode    : {run_scope.get('mode', 'unknown')}")
+        for key in ("allowed_targets", "blocked_targets"):
+            values = run_scope.get(key) or []
+            print(f"  {key.replace('_', ' '):<8}: {len(values)}")
+            for value in values:
+                print(f"    · {value}")
 
 
 def cmd_scope(args: argparse.Namespace) -> int:
@@ -126,6 +191,11 @@ def cmd_scope(args: argparse.Namespace) -> int:
         "ip_ranges": list(effective.scope.get("ipRanges", [])),
         "error": effective.error or "",
         "targets": checks,
+        # What this report answers, and what it deliberately does not.
+        "authorization_scope": "target_scope",
+        "dispatch_eligible": None,
+        "dispatch_note": DISPATCH_NOTE,
+        "run_scope": _read_local_run_scope(args, engagement_id),
         "read_only": True,
     }
 

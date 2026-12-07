@@ -97,13 +97,61 @@ class TestScope:
         assert payload["authorized"] is True
         assert payload["read_only"] is True
         assert payload["targets"][0]["authorized"] is True
+        # A target decision is not a run permit: the payload says which
+        # question it answered and names the gate it did not evaluate.
+        assert payload["authorization_scope"] == "target_scope"
+        assert payload["dispatch_eligible"] is None
+        assert "evaluate_execution_gate" in payload["dispatch_note"]
 
     def test_a_denied_target_exits_non_zero(self, clean_scope_env, monkeypatch, capsys):
         monkeypatch.setenv("ARGUS_SCOPE_MODE", "allowlist")
         monkeypatch.setenv("ARGUS_ALLOWED_TARGETS", "demo.test")
         assert cmd_scope(_ns(check=["https://evil.test/x"])) == 1
         out = capsys.readouterr().out
-        assert "DENIED" in out
+        assert "[OUT OF SCOPE]" in out
+
+    def test_text_output_separates_target_scope_from_dispatch(self, clean_scope_env, monkeypatch, capsys):
+        monkeypatch.setenv("ARGUS_SCOPE_MODE", "allowlist")
+        monkeypatch.setenv("ARGUS_ALLOWED_TARGETS", "demo.test")
+        assert cmd_scope(_ns(check=["https://demo.test/x"])) == 0
+        out = capsys.readouterr().out
+        assert "Target auth: authorized  (target scope)" in out
+        assert "[IN SCOPE] https://demo.test/x" in out
+        assert "Dispatch   : target-scope authorization only" in out
+        assert "evaluate_execution_gate" in out
+
+    def test_the_recorded_run_scope_is_reported_but_not_authorizing(self, clean_scope_env, tmp_path, capsys):
+        from database.sqlite_backend import SQLiteEngagementRepo
+
+        db_path = str(tmp_path / "assessments.db")
+        repo = SQLiteEngagementRepo(db_path)
+        try:
+            engagement = repo.create(
+                {
+                    "target_url": "https://demo.test",
+                    "org_id": "local",
+                    "status": "completed",
+                    "metadata": {
+                        "scope_config": {
+                            "mode": "allowlist",
+                            "allowed_targets": ["https://demo.test"],
+                            "blocked_targets": [],
+                        }
+                    },
+                }
+            )
+        finally:
+            repo.close()
+
+        assert cmd_scope(_ns(engagement_id=str(engagement["id"]), db=db_path, json=True)) in (0, 1)
+        payload = json.loads(capsys.readouterr().out)
+        # The run scope is visible for diagnostics...
+        assert payload["run_scope"]["mode"] == "allowlist"
+        assert payload["run_scope"]["allowed_targets"] == ["https://demo.test"]
+        # ...but it is not an authority: no database scope and no environment
+        # allowlist still resolves to deny_all.
+        assert payload["policy"] == "deny_all"
+        assert payload["authorized"] is False
 
     def test_deny_all_is_reported_as_denied(self, clean_scope_env, capsys):
         assert cmd_scope(_ns(json=True)) == 1
@@ -357,6 +405,8 @@ class TestMemoryGc:
         assert payload["incomplete"] is False
         assert payload["engagements"][0]["candidates"] == []
         assert payload["engagements"][0]["journal_readable"] is True
+        assert payload["engagements"][0]["empty"] is True
+        assert payload["engagements"][0]["reconstruction_incomplete"] is False
 
     def test_apply_is_refused_and_names_the_owner(self, continuity_db, capsys):
         assert cmd_memory_gc(
@@ -378,6 +428,8 @@ class TestMemoryGc:
         ) == 0
         out = capsys.readouterr().out
         assert "no events yet" in out
+        assert "Inspection : empty — no memory recorded" in out
+        assert "INCOMPLETE" not in out
         assert "UNAVAILABLE" not in out
 
     def test_an_unreadable_journal_exits_non_zero(self, continuity_db, monkeypatch, capsys):
@@ -435,6 +487,13 @@ class TestRegistration:
         }
         for command, argv in cases.items():
             assert parser.parse_args(argv).command == command
+
+    def test_read_bounds_reject_zero_and_negative_values(self):
+        parser = build_parser()
+        for command in ("surface", "chain", "triage"):
+            for bad in ("0", "-1"):
+                with pytest.raises(SystemExit):
+                    parser.parse_args([command, "ENG-1", "--limit", bad])
 
     def test_remember_refuses_to_parse_a_finding_observation(self):
         parser = build_parser()

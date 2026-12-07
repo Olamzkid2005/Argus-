@@ -138,6 +138,12 @@ class TestSurface:
         assert cmd_surface(_ns(engagement_id="missing", db=db_path)) == 2
         assert "not found" in capsys.readouterr().out
 
+    def test_a_non_positive_limit_is_refused(self, store, capsys):
+        db_path, ids = store
+        for bad in (0, -1):
+            assert cmd_surface(_ns(engagement_id=ids["eng1"], db=db_path, limit=bad)) == 2
+            assert "positive integer" in capsys.readouterr().out
+
 
 class TestTriage:
     def test_orders_by_confidence_and_defaults_unset_inputs(self, store, capsys):
@@ -168,6 +174,12 @@ class TestTriage:
         assert cmd_triage(_ns(engagement_id=ids["eng1"], db=db_path, json=True, top=2)) == 0
         payload = json.loads(capsys.readouterr().out)
         assert len(payload["findings"]) == 2
+
+    def test_a_non_positive_limit_is_refused(self, store, capsys):
+        db_path, ids = store
+        for bad in (0, -1):
+            assert cmd_triage(_ns(engagement_id=ids["eng1"], db=db_path, limit=bad)) == 2
+            assert "positive integer" in capsys.readouterr().out
 
     def test_a_scoring_failure_is_labelled_not_dropped(self, store, capsys, monkeypatch):
         import models.confidence_scorer as scorer_module
@@ -210,6 +222,12 @@ class TestChain:
         out = capsys.readouterr().out
         assert "not proof that either finding is exploitable" in out
 
+    def test_a_non_positive_limit_is_refused(self, store, capsys):
+        db_path, ids = store
+        for bad in (0, -1):
+            assert cmd_chain(_ns(engagement_id=ids["eng1"], db=db_path, limit=bad)) == 2
+            assert "positive integer" in capsys.readouterr().out
+
 
 class TestDiff:
     def test_categories_follow_the_existing_engine(self, store, capsys):
@@ -250,6 +268,94 @@ class TestDiff:
         out = capsys.readouterr().out
         assert "could not be read" in out or "diff failed" in out or "could not read" in out
         assert "New               :" not in out
+
+    def _seed_engagement(self, db_path, target, rows):
+        """Create one engagement with rows and return its id."""
+        from database.sqlite_backend import SQLiteEngagementRepo, SQLiteFindingRepo
+
+        eng_repo = SQLiteEngagementRepo(db_path)
+        finding_repo = SQLiteFindingRepo(db_path)
+        try:
+            engagement = eng_repo.create(
+                {"target_url": target, "org_id": "local", "status": "completed"}
+            )
+            for finding_type, severity, endpoint, evidence, tool, confidence in rows:
+                finding_repo.create_finding(
+                    engagement["id"], finding_type, severity, endpoint, evidence,
+                    confidence, tool,
+                )
+            return str(engagement["id"])
+        finally:
+            eng_repo.close()
+            finding_repo.close()
+
+    def test_different_targets_are_refused(self, store, capsys):
+        db_path, ids = store
+        other = self._seed_engagement(
+            db_path, "https://other.test", FINDINGS_ENG2
+        )
+        assert cmd_diff(
+            _ns(previous_engagement=ids["eng1"], current_engagement=other, db=db_path)
+        ) == 2
+        out = capsys.readouterr().out
+        assert "different systems" in out
+        assert "New               :" not in out
+
+    def test_target_normalisation_ignores_case_path_and_default_port(self, store, capsys):
+        db_path, ids = store
+        same = self._seed_engagement(
+            db_path, "https://DEMO.test/", FINDINGS_ENG2
+        )
+        assert cmd_diff(
+            _ns(previous_engagement=ids["eng1"], current_engagement=same, db=db_path)
+        ) == 0
+        assert "different systems" not in capsys.readouterr().out
+
+    def test_an_engagement_without_a_target_is_refused(self, store, capsys):
+        from database.sqlite_backend import SQLiteEngagementRepo
+
+        db_path, ids = store
+        eng_repo = SQLiteEngagementRepo(db_path)
+        try:
+            blank = eng_repo.create({"target_url": "", "org_id": "local"})
+        finally:
+            eng_repo.close()
+        assert cmd_diff(
+            _ns(previous_engagement=ids["eng1"], current_engagement=str(blank["id"]),
+                db=db_path)
+        ) == 2
+        assert "records no usable target" in capsys.readouterr().out
+
+    def test_a_truncated_read_is_refused_not_reported(self, store, capsys, monkeypatch):
+        import cli.cmd.diff as diff_module
+
+        # The cap is checked at page boundaries: a small page plus a small cap
+        # makes the first full page hit it.
+        monkeypatch.setattr(diff_module, "DIFF_PAGE_SIZE", 2)
+        monkeypatch.setattr(diff_module, "MAX_FINDINGS_FOR_DIFF", 2)
+        db_path, ids = store
+        assert cmd_diff(
+            _ns(previous_engagement=ids["eng1"], current_engagement=ids["eng2"], db=db_path)
+        ) == 1
+        out = capsys.readouterr().out
+        assert "comparison is incomplete" in out
+        assert "New               :" not in out
+
+    def test_pagination_reads_every_finding(self, store, capsys, monkeypatch):
+        import json
+
+        import cli.cmd.diff as diff_module
+
+        monkeypatch.setattr(diff_module, "DIFF_PAGE_SIZE", 1)
+        db_path, ids = store
+        assert cmd_diff(
+            _ns(previous_engagement=ids["eng1"], current_engagement=ids["eng2"],
+                db=db_path, json=True)
+        ) == 0
+        payload = json.loads(capsys.readouterr().out)
+        # 4 previous findings, 2 current: the paged loader must see them all.
+        assert payload["diff"]["summary"]["total_previous"] == 4
+        assert payload["diff"]["summary"]["total_current"] == 2
 
     def test_unknown_engagement_is_not_an_empty_diff(self, store, capsys):
         db_path, ids = store

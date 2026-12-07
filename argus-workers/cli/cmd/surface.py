@@ -164,7 +164,12 @@ def cmd_surface(args: argparse.Namespace) -> int:
     if not engagement_id:
         print("error: an engagement id is required")
         return 2
-    limit = int(getattr(args, "limit", None) or DEFAULT_LIMIT)
+    limit = getattr(args, "limit", None)
+    limit = DEFAULT_LIMIT if limit is None else int(limit)
+    if limit < 1:
+        # A negative SQLite LIMIT means "no limit"; the bound must be real.
+        print("error: --limit must be a positive integer")
+        return 2
 
     try:
         with local_engagement(args, engagement_id, limit=limit) as (

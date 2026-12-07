@@ -87,7 +87,9 @@ def inspect_engagement(
         "uncompacted_events": 0,
         "snapshot_sequence": None,
         "reconstruction_incomplete": None,
+        "empty": False,
         "problems": [],
+        "notes": [],
         "lists": {},
         "candidates": [],
         "candidate_reason": (
@@ -128,6 +130,16 @@ def inspect_engagement(
         report["reconstruction_incomplete"] = True
         report["problems"].append(f"memory reconstruction failed: {exc}")
 
+    if report["journal_readable"] and report["events"] == 0:
+        # An engagement with no journal events is empty, not partially read:
+        # nothing was missed because nothing was recorded. The reconstructor's
+        # "incomplete" verdict describes the absence, so it is moved to notes
+        # and the state is reported as empty.
+        report["empty"] = True
+        report["reconstruction_incomplete"] = False
+        report["notes"] = list(report["problems"])
+        report["problems"] = []
+
     report["uncompacted_events"] = max(
         0, report["last_sequence"] - report["covered_through_sequence"]
     )
@@ -153,7 +165,9 @@ def _print_report(report: dict) -> None:
     snapshot = report["snapshot_sequence"]
     print(f"Snapshot   : {'sequence ' + str(snapshot) if snapshot else 'none'}")
     complete = report["reconstruction_incomplete"]
-    if complete is None:
+    if report.get("empty"):
+        print("Inspection : empty — no memory recorded for this engagement yet")
+    elif complete is None:
         print("Inspection : INCOMPLETE — the memory could not be reconstructed")
     else:
         print(f"Inspection : {'INCOMPLETE — partial view only' if complete else 'complete'}")
@@ -162,6 +176,8 @@ def _print_report(report: dict) -> None:
     print(f"Collectable: {len(report['candidates'])} — {report['candidate_reason']}")
     for problem in report["problems"]:
         print(f"  ! {problem}")
+    for note in report.get("notes") or []:
+        print(f"  · note: {note}")
 
 
 def cmd_memory_gc(args: argparse.Namespace) -> int:
@@ -208,7 +224,9 @@ def cmd_memory_gc(args: argparse.Namespace) -> int:
                     "uncompacted_events": 0,
                     "snapshot_sequence": None,
                     "reconstruction_incomplete": True,
+                    "empty": False,
                     "problems": [f"inspection failed: {exc}"],
+                    "notes": [],
                     "lists": {},
                     "candidates": [],
                     "candidate_reason": "inspection failed",
