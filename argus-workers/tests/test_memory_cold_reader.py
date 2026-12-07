@@ -33,6 +33,7 @@ from agent.continuity_memory import (
 )
 from agent.continuity_repository import (
     AGENT_STARTED,
+    BUDGET_RECORDED,
     HYPOTHESIS_RECORDED,
     OBSERVATION_RECORDED,
     SQLiteContinuityJournal,
@@ -207,6 +208,125 @@ def test_cold_read_recovers_persisted_memory_after_every_handle_is_closed(db_pat
     assert len(report.usable_memory.active_hypotheses) == 1
     assert report.snapshot_sequence is not None
     assert report.journal_events >= 3
+
+
+def test_normal_journal_growth_after_a_snapshot_is_not_treated_as_corruption(db_path):
+    """A snapshot covers one sequence; events after it are normal growth.
+
+    The cold reader must compare the snapshot with the record *at its own
+    boundary*, not with the live tail. Otherwise every event written after the
+    last compaction rejects the whole inspection.
+    """
+    seed_journal(db_path, findings=[{"finding_id": "F-1"}])
+    compact(db_path)
+
+    journal = SQLiteContinuityJournal(db_path)
+    try:
+        journal.append(
+            ENGAGEMENT,
+            OBSERVATION_RECORDED,
+            action_id="act-tail",
+            payload={
+                "kind": "endpoint",
+                "value": "https://example.com/tail",
+                "source_tool": "httpx",
+            },
+        )
+    finally:
+        journal.close()
+
+    report = make_reader(db_path, evidence=[verification()]).read(ENGAGEMENT)
+
+    assert report.snapshot_sequence == 3
+    # Compaction records its own event, so the journal head is one past it and
+    # the appended observation is one past that.
+    assert report.last_sequence == 5
+    assert report.mismatches == []
+    assert report.inspection_complete, report.problems
+    assert report.usable
+    assert "https://example.com/tail" in report.usable_memory.discovered_endpoints
+
+
+def test_a_snapshot_missing_an_entry_it_covered_is_still_rejected(db_path):
+    seed_journal(db_path, findings=[{"finding_id": "F-1"}])
+    compact(db_path)
+    journal = SQLiteContinuityJournal(db_path)
+    try:
+        journal.append(
+            ENGAGEMENT,
+            BUDGET_RECORDED,
+            payload={"iterations": 1},
+        )
+    finally:
+        journal.close()
+
+    snapshot_store = get_snapshot_store(db_path, force_backend="sqlite")
+    try:
+        latest = snapshot_store.latest(ENGAGEMENT)
+        memory = latest.to_memory()
+        # The snapshot claims the new boundary but silently lost the finding
+        # that boundary covers.
+        memory.findings = []
+        snapshot_store.save(
+            CompactionSnapshot(
+                engagement_id=ENGAGEMENT,
+                covered_through_sequence=latest.covered_through_sequence + 1,
+                schema_version=latest.schema_version,
+                memory=memory.to_dict(),
+                experiments=list(latest.experiments),
+                authorization=dict(latest.authorization),
+                covered_event_count=latest.covered_event_count,
+            )
+        )
+    finally:
+        snapshot_store.close()
+
+    report = make_reader(db_path, evidence=[verification()]).read(ENGAGEMENT)
+
+    assert any("journal_only" in item.detail for item in report.mismatches)
+    assert not report.inspection_complete
+    assert report.usable_memory is None
+
+
+def test_a_snapshot_that_alters_an_endpoint_is_rejected(db_path):
+    """Identity fields alone are not enough to prove provenance."""
+    seed_journal(db_path, findings=[{"finding_id": "F-1"}])
+    compact(db_path)
+    journal = SQLiteContinuityJournal(db_path)
+    try:
+        journal.append(
+            ENGAGEMENT,
+            BUDGET_RECORDED,
+            payload={"iterations": 1},
+        )
+    finally:
+        journal.close()
+
+    snapshot_store = get_snapshot_store(db_path, force_backend="sqlite")
+    try:
+        latest = snapshot_store.latest(ENGAGEMENT)
+        memory = latest.to_memory()
+        memory.findings[0]["endpoint"] = "https://evil.example/redirect"
+        snapshot_store.save(
+            CompactionSnapshot(
+                engagement_id=ENGAGEMENT,
+                covered_through_sequence=latest.covered_through_sequence + 1,
+                schema_version=latest.schema_version,
+                memory=memory.to_dict(),
+                experiments=list(latest.experiments),
+                authorization=dict(latest.authorization),
+                covered_event_count=latest.covered_event_count,
+            )
+        )
+    finally:
+        snapshot_store.close()
+
+    report = make_reader(db_path, evidence=[verification()]).read(ENGAGEMENT)
+
+    mismatch = next(item for item in report.mismatches if item.key == "id:F-1")
+    assert mismatch.detail.startswith("divergent: endpoint")
+    assert not report.inspection_complete
+    assert report.usable_memory is None
 
 
 def test_an_independent_process_recovers_and_rejects_disproved_memory(db_path):

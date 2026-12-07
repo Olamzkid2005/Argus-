@@ -11,9 +11,13 @@ A cold read is deliberately expensive and deliberately independent:
 
 1. **Fresh handles.** The journal, memory store and snapshot store are opened
    for this pass, never taken from the process-wide singletons.
-2. **Two independent reconstructions.** The snapshot fast path (what a resumed
-   worker would use) and a full replay from sequence 0 (what the record says).
-   Comparing their canonical projections is the provenance check.
+2. **Three independent reconstructions.** A full replay from sequence 0 gives
+   the current memory and the journal clock. A second replay stops at the
+   sequence the snapshot claims to cover; that is the state the snapshot must
+   equal. A third starts from the stored snapshot and replays only the tail, to
+   prove the projection still reaches the journal's head. Normal journal growth
+   after a snapshot is not a mismatch: the snapshot is compared with the record
+   *at its own boundary*, never with the live tail.
 3. **Evidence check.** Every claimed confirmation is looked up in
    ``verification_results``; rules from ``memory_invalidation`` then decide
    expiry, contradiction and supersession.
@@ -61,13 +65,40 @@ __all__ = [
     "default_evidence_reader",
 ]
 
-#: Projections compared between the snapshot and the full replay. Each names
-#: what a memory entry *is*, so a difference is about content, not ordering.
+#: Projections compared between the snapshot and the replay at its boundary.
+#: Each names what a memory entry *is*, so a difference is about content, not
+#: ordering. The field list is deliberately broader than identity: a snapshot
+#: that keeps the finding id but changes its endpoint or proof status is still
+#: a different claim and must not pass as provenance.
 _PROJECTIONS = (
     (ENTRY_FINDING, "findings"),
     (ENTRY_HYPOTHESIS, "active_hypotheses"),
     (ENTRY_OBSERVATION, "observations"),
 )
+
+_PROJECTION_FIELDS = {
+    ENTRY_FINDING: (
+        "sequence",
+        "title",
+        "endpoint",
+        "severity",
+        "source_tool",
+        "parameter",
+        "confirmed",
+        "verification_status",
+        "proof_status",
+        "verifier",
+        "evidence_refs",
+    ),
+    ENTRY_HYPOTHESIS: (
+        "sequence",
+        "hypothesis",
+        "status",
+        "confidence",
+        "evidence",
+    ),
+    ENTRY_OBSERVATION: ("sequence", "kind", "value", "source_tool"),
+}
 
 
 class EvidenceUnavailable(RuntimeError):
@@ -151,17 +182,29 @@ class ColdReadReport:
         }
 
 
-def _projection(memory: EngagementMemory) -> dict[tuple[str, str], tuple]:
+def _canonical(value: object) -> object:
+    """A deterministic value for comparison across JSON round-trips."""
+    if isinstance(value, Mapping):
+        return tuple(sorted((str(key), _canonical(item)) for key, item in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_canonical(item) for item in value)
+    if value is None:
+        return ""
+    if isinstance(value, (bool, int, float)):
+        return value
+    return str(value)
+
+
+def _projection(memory: EngagementMemory) -> dict[tuple[str, str], dict[str, object]]:
     """Canonical, order-independent view of the entries a memory holds."""
-    projected: dict[tuple[str, str], tuple] = {}
+    projected: dict[tuple[str, str], dict[str, object]] = {}
     for kind, attribute in _PROJECTIONS:
         for item in getattr(memory, attribute, []) or []:
             key = entry_key(kind, item)
-            projected[(kind, key)] = (
-                int(item.get("sequence") or 0),
-                bool(item.get("confirmed")),
-                tuple(str(ref) for ref in (item.get("evidence_refs") or [])),
-            )
+            projected[(kind, key)] = {
+                name: _canonical(item.get(name))
+                for name in _PROJECTION_FIELDS[kind]
+            }
     return projected
 
 
@@ -238,7 +281,26 @@ class ColdReader:
             snapshot = self._snapshot(engagement_id, report)
             if snapshot is not None:
                 report.snapshot_sequence = int(snapshot.covered_through_sequence)
-                self._compare(snapshot, full, report)
+                if report.snapshot_sequence > report.last_sequence:
+                    # Impossible coverage. Compare against the whole record so
+                    # the report can name what the snapshot invented, but the
+                    # report is already untrusted.
+                    self._compare(snapshot, full, report)
+                else:
+                    at_snapshot, snapshot_problems = self._replay_through(
+                        journal, engagement_id, report.snapshot_sequence
+                    )
+                    report.problems.extend(snapshot_problems)
+                    if at_snapshot is not None:
+                        self._compare(snapshot, at_snapshot, report)
+                        report.problems.extend(
+                            self._tail_reaches_head(
+                                journal,
+                                engagement_id,
+                                snapshot,
+                                report.last_sequence,
+                            )
+                        )
 
             evidence, evidence_ok = self._evidence(engagement_id, report)
             scope = self._scope(engagement_id, report)
@@ -340,6 +402,37 @@ class ColdReader:
             )
         return result.memory, clock, problems
 
+    def _replay_through(
+        self, journal: ContinuityJournal, engagement_id: str, sequence: int
+    ) -> tuple[EngagementMemory | None, list[str]]:
+        """Rebuild the journal state exactly at the snapshot's boundary.
+
+        A snapshot is a projection of the record at one sequence, not of the
+        live journal. Comparing it with the full replay made every event
+        written after compaction look like corruption, which rejected normal
+        journal growth. The boundary is rebuilt independently here.
+        """
+        if sequence <= 0:
+            return EngagementMemory(engagement_id=engagement_id), []
+        try:
+            result = ContinuityMemory(journal, None).reconstruct(
+                engagement_id,
+                up_to_sequence=sequence,
+                start_memory=EngagementMemory(engagement_id=engagement_id),
+            )
+        except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+            return None, [
+                f"the journal could not be replayed to sequence {sequence}: {exc}"
+            ]
+        problems = list(result.problems)
+        if result.covered_through_sequence != sequence:
+            problems.append(
+                "the journal replay stops at sequence "
+                f"{result.covered_through_sequence}, but the snapshot claims to "
+                f"cover sequence {sequence}"
+            )
+        return result.memory, problems
+
     def _snapshot(
         self, engagement_id: str, report: ColdReadReport
     ) -> object | None:
@@ -354,16 +447,16 @@ class ColdReader:
         return snapshot
 
     def _compare(
-        self, snapshot: object, full: EngagementMemory, report: ColdReadReport
+        self, snapshot: object, replayed: EngagementMemory, report: ColdReadReport
     ) -> None:
-        """Compare the stored snapshot with the full replay, entry by entry."""
+        """Compare the stored snapshot with the replay at its own boundary."""
         try:
             restored = snapshot.to_memory()  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001
             report.problems.append(f"stored snapshot could not be interpreted: {exc}")
             return
         stored = _projection(restored)
-        replayed = _projection(full)
+        replayed_projection = _projection(replayed)
 
         # A snapshot can never cover more of the journal than the journal holds.
         # Claiming otherwise means the projection was written by something that
@@ -382,7 +475,7 @@ class ColdReader:
             )
 
         for key, value in sorted(stored.items()):
-            if key not in replayed:
+            if key not in replayed_projection:
                 report.mismatches.append(
                     Mismatch(
                         kind=key[0],
@@ -391,30 +484,70 @@ class ColdReader:
                     )
                 )
                 continue
-            if value != replayed[key]:
+            expected = replayed_projection[key]
+            differing = [
+                name
+                for name in value
+                if value.get(name) != expected.get(name)
+            ]
+            if differing:
                 report.mismatches.append(
                     Mismatch(
                         kind=key[0],
                         key=key[1],
                         detail=(
-                            "divergent: snapshot "
-                            f"{_describe(value)} but the journal replay yields "
-                            f"{_describe(replayed[key])}"
+                            "divergent: "
+                            + ", ".join(differing)
+                            + " differ from the journal replay"
                         ),
                     )
                 )
-        for key in sorted(replayed):
+        for key in sorted(replayed_projection):
             if key not in stored:
                 report.mismatches.append(
                     Mismatch(
                         kind=key[0],
                         key=key[1],
                         detail=(
-                            "journal_only: the snapshot does not contain this entry; "
-                            "the snapshot is behind the record"
+                            "journal_only: the snapshot does not contain an entry "
+                            "the journal holds at the sequence the snapshot covers"
                         ),
                     )
                 )
+
+    def _tail_reaches_head(
+        self,
+        journal: ContinuityJournal,
+        engagement_id: str,
+        snapshot: object,
+        head: int,
+    ) -> list[str]:
+        """Prove the stored snapshot plus the journal tail reaches the head.
+
+        The boundary comparison proves the snapshot is what the journal held at
+        its sequence. This proves the projection can still be completed to the
+        present, which is what a resumed worker does with it. The state is
+        *not* used as the authoritative read; the full replay remains that.
+        """
+        try:
+            restored = snapshot.to_memory()  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            return [f"the stored snapshot could not be interpreted: {exc}"]
+        try:
+            result = ContinuityMemory(journal, None).reconstruct(
+                engagement_id,
+                up_to_sequence=head,
+                start_memory=restored,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return [f"the journal tail could not be replayed from the snapshot: {exc}"]
+        problems = list(result.problems)
+        if result.covered_through_sequence != head:
+            problems.append(
+                "the stored snapshot plus the journal tail covers sequence "
+                f"{result.covered_through_sequence}, not the journal head {head}"
+            )
+        return problems
 
     def _evidence(
         self, engagement_id: str, report: ColdReadReport
@@ -472,8 +605,3 @@ class ColdReader:
             report.problems.append(f"invalidation decisions were not recorded: {exc}")
             report.inspection_complete = False
             report.usable_memory = None
-
-
-def _describe(value: tuple) -> str:
-    sequence, confirmed, refs = value
-    return f"sequence={sequence} confirmed={confirmed} evidence={len(refs)}"
