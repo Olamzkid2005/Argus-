@@ -42,7 +42,7 @@ pycryptodomex==3.24.2
 psutil==6.1.0
 
 # Logging and Monitoring
-structlog==24.4.0
+structlog==26.1.0
 
 # OpenTelemetry
 opentelemetry-api==1.20.0
