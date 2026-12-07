@@ -530,6 +530,29 @@ class CompactionSnapshotStore:
     def latest(self, engagement_id: str) -> CompactionSnapshot | None:
         raise NotImplementedError
 
+    def sequences(self, engagement_id: str) -> list[tuple[int, int]]:
+        """Every stored snapshot's ``(covered_through_sequence, schema_version)``.
+
+        Newest first. Phase 3 needs the list to decide which *projections* are
+        superseded; nothing here is evidence, so this is only about storage.
+        """
+        raise NotImplementedError
+
+    def delete_superseded(
+        self, engagement_id: str, *, keep: int
+    ) -> list[tuple[int, int]]:
+        """Remove old snapshot rows, keeping the newest ``keep`` sequences.
+
+        Deliberately narrow: there is no general delete. The newest snapshot is
+        never removed (``keep >= 1`` is enforced), and only sequences *below*
+        the newest one are eligible, so a caller cannot use this to drop the
+        projection a running worker is currently restoring. The journal is the
+        source of truth and is never touched; the caller is responsible for
+        having established that a replay is possible (see
+        ``agent/memory_retention.py``).
+        """
+        raise NotImplementedError
+
 
 class _PostgresSnapshotStore(CompactionSnapshotStore):
     backend = "postgres"
@@ -595,6 +618,53 @@ class _PostgresSnapshotStore(CompactionSnapshotStore):
         except Exception as exc:
             raise _store_unavailable("read", exc) from exc
         return _snapshot_from_row(row)
+
+    def sequences(self, engagement_id: str) -> list[tuple[int, int]]:
+        from database.connection import db_cursor
+
+        try:
+            with db_cursor(commit=False) as cursor:
+                cursor.execute(
+                    f"SELECT covered_through_sequence, schema_version"
+                    f" FROM {COMPACTION_TABLE} WHERE engagement_id = %s"
+                    " ORDER BY covered_through_sequence DESC, schema_version DESC",
+                    (engagement_id,),
+                )
+                return [(int(row[0]), int(row[1])) for row in cursor.fetchall()]
+        except ContinuityUnavailable:
+            raise
+        except Exception as exc:
+            raise _store_unavailable("read", exc) from exc
+
+    def delete_superseded(
+        self, engagement_id: str, *, keep: int
+    ) -> list[tuple[int, int]]:
+        from database.connection import db_cursor
+
+        if keep < 1:
+            raise ValueError("retention must keep at least the newest snapshot")
+        stored = self.sequences(engagement_id)
+        if len(stored) <= keep:
+            return []
+        newest_sequence = stored[0][0]
+        cutoff = stored[keep - 1][0]
+        # The watermark keeps every schema version of a retained sequence. The
+        # list returned is therefore exactly what the DELETE below removes.
+        doomed = [item for item in stored if item[0] < cutoff]
+        if not doomed or cutoff >= newest_sequence:
+            return []
+        try:
+            with db_cursor() as cursor:
+                cursor.execute(
+                    f"DELETE FROM {COMPACTION_TABLE} WHERE engagement_id = %s"
+                    " AND covered_through_sequence < %s",
+                    (engagement_id, cutoff),
+                )
+        except ContinuityUnavailable:
+            raise
+        except Exception as exc:
+            raise _store_unavailable("delete", exc) from exc
+        return doomed
 
 
 _SQLITE_COMPACTION_SCHEMA = f"""
@@ -679,6 +749,55 @@ class _SQLiteSnapshotStore(CompactionSnapshotStore):
                     f"could not read the local compaction store at {self.db_path}: {exc}"
                 ) from exc
         return _snapshot_from_row(row)
+
+    def sequences(self, engagement_id: str) -> list[tuple[int, int]]:
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    f"SELECT covered_through_sequence, schema_version"
+                    f" FROM {COMPACTION_TABLE} WHERE engagement_id = ?"
+                    " ORDER BY covered_through_sequence DESC, schema_version DESC",
+                    (engagement_id,),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise ContinuityUnavailable(
+                    f"could not read the local compaction store at {self.db_path}: {exc}"
+                ) from exc
+        return [(int(row[0]), int(row[1])) for row in rows]
+
+    def delete_superseded(
+        self, engagement_id: str, *, keep: int
+    ) -> list[tuple[int, int]]:
+        if keep < 1:
+            raise ValueError("retention must keep at least the newest snapshot")
+        stored = self.sequences(engagement_id)
+        if len(stored) <= keep:
+            return []
+        newest_sequence = stored[0][0]
+        cutoff = stored[keep - 1][0]
+        # The watermark keeps every schema version of a retained sequence. The
+        # list returned is therefore exactly what the DELETE below removes.
+        doomed = [item for item in stored if item[0] < cutoff]
+        if not doomed or cutoff >= newest_sequence:
+            return []
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute(
+                    f"DELETE FROM {COMPACTION_TABLE} WHERE engagement_id = ?"
+                    " AND covered_through_sequence < ?",
+                    (engagement_id, cutoff),
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise ContinuityUnavailable(
+                    f"could not prune the local compaction store at {self.db_path}: {exc}"
+                ) from exc
+        return doomed
 
     def close(self) -> None:
         with self._lock:
