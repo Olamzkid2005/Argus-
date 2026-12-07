@@ -1,7 +1,8 @@
 # Phase 10 — Failure-to-pass gate and context reserve
 
 **Status:** implemented on `feat/phase-10-verification-orchestration` (2026-12-07), with the
-review-correction pass applied. Not merged, no CI run yet.
+review-correction pass applied. Not merged. Pull request #63 is open; every worker and PostgreSQL
+CI job passes, and the JavaScript `full-suite` was still running at the last check.
 
 Source: S12 (VDH/VVS). Roadmap row: [`source-integration-roadmap.md`](./source-integration-roadmap.md) §Phase 10.
 
@@ -195,7 +196,7 @@ This also fixes a real bug in the old trim: it computed `approx_chars - len(summ
 
 ## Verification
 
-Local, on the branch:
+Local runs on the branch, plus CI on pull request #63:
 
 | Check | Result |
 |---|---|
@@ -204,14 +205,18 @@ Local, on the branch:
 | `pytest tests/test_cli.py tests/test_scan_diff_engine.py tests/test_agent_planning.py tests/test_engagement_state.py tests/test_test_tooling.py tests/test_test_grouping.py` | **138 passed** |
 | `ruff check` on changed Python files | clean |
 | `argus verify` end-to-end smoke (SQLite, mocked verifier) | **not re-run** after the correction pass; the `_decide` path it exercised is covered by the tests above |
-| CI | **not run** — no PR yet |
+| CI (`pull/63`, worker run `47896664081`) | **pass** — worker tests, three collection-randomized suites, ruff, fixture smoke, PostgreSQL migration job, typecheck, JS lint and smoke; JS `full-suite` was still pending at the last check |
 
 The smoke test is not committed as a test: it drives the command through temporary SQLite stores and
 a monkeypatched verifier, and the committed coverage is the gate, the store and the wiring helpers.
 
-Not claimed: a live re-check against a real target, and the PostgreSQL migration has not been
-executed (no reachable server in this session). The gate is proven over its own records; the
-end-to-end reproduction path belongs to the binaries/target work tracked in the gaps register.
+Not claimed: a live re-check against a real target. The PostgreSQL migration itself is now
+covered: the CI PostgreSQL job applies every migration against PostgreSQL 16, and run
+`47896664081` applied all 51, including `050_remediation_gate.sql` and both append-only triggers.
+What is not covered is the PostgreSQL *store* path at runtime — no test drives
+`PostgresFixGateStore` against that server, so only the DDL is proven there. The gate is proven
+over its own records; the end-to-end reproduction path belongs to the binaries/target work tracked
+in the gaps register.
 
 ## Pre-existing failures fixed in the same branch
 
@@ -259,8 +264,8 @@ An independent review identified six defects; all are fixed here without changin
    write, so `history()` and the resolver agree on which claim is newest regardless of the offset
    the caller supplied. Regression tests cover both claim and observation ordering.
 
-The PostgreSQL migration is unchanged by this pass and still has not been executed against a
-server.
+The PostgreSQL migration is unchanged by this pass. The CI PostgreSQL job applies it against a
+real server (see Verification); the PostgreSQL store path at runtime is still unexercised.
 
 ## Deliberate limits (still open)
 
