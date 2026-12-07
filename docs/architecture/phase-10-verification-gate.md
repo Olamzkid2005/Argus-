@@ -63,6 +63,11 @@ on PostgreSQL). "A new evidence record per attempt, not a status edit" is theref
 schema: a failed attempt cannot be rewritten into a pass, and the attempt that did not support the
 claim cannot be deleted.
 
+Instants are normalised to UTC before they are written. The SQLite backend stores and orders
+timestamps as text (`ORDER BY claimed_at`), so an offset such as `10:00+02:00` would sort after
+`08:30 UTC` even though it is earlier; writing `08:00+00:00` keeps text order and instant order the
+same. This applies to claims and observations alike, including the baseline's reproduced instant.
+
 The SQLite backend also sets `PRAGMA recursive_triggers = ON` on open. `INSERT OR REPLACE` resolves
 a uniqueness conflict by deleting the existing row and inserting a new one, and SQLite fires delete
 triggers for that replacement only when recursive triggers are enabled. Without the pragma, REPLACE
@@ -194,7 +199,7 @@ Local, on the branch:
 
 | Check | Result |
 |---|---|
-| `pytest tests/test_fix_gate.py` | **80 passed** (gate, store, verify wiring, resolver, append-only regressions) |
+| `pytest tests/test_fix_gate.py` | **82 passed** (gate, store, verify wiring, resolver, append-only and UTC-ordering regressions) |
 | `pytest tests/test_context_budget.py` | **43 passed** (reserve, model windows, token estimate, both agent paths) |
 | `pytest tests/test_cli.py tests/test_scan_diff_engine.py tests/test_agent_planning.py tests/test_engagement_state.py tests/test_test_tooling.py tests/test_test_grouping.py` | **138 passed** |
 | `ruff check` on changed Python files | clean |
@@ -249,6 +254,10 @@ An independent review identified six defects; all are fixed here without changin
    reserve and configured cap as the history path, keeping the newest observations that fit.
 6. **Token estimation.** The fallback is now the larger of the prose ratio and a structural count,
    documented as approximate; it no longer claims to guarantee the provider's token count.
+7. **UTC-normalised instants.** Review found one more ordering edge case: `_iso()` kept the
+   caller's offset, but SQLite orders the stored text. Timestamps are now normalised to UTC on
+   write, so `history()` and the resolver agree on which claim is newest regardless of the offset
+   the caller supplied. Regression tests cover both claim and observation ordering.
 
 The PostgreSQL migration is unchanged by this pass and still has not been executed against a
 server.

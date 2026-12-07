@@ -10,7 +10,7 @@ after the claim, under the baseline's procedure, with something captured.
 from __future__ import annotations
 
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -616,6 +616,54 @@ class TestFixGateStore:
         latest = store.latest_claim("eng-1", "finding-1")
         assert latest is not None
         assert latest.claim.corrective_action == "second"
+
+    def test_history_orders_by_instant_not_by_offset_text(self, store):
+        # 10:00+02:00 is 08:00 UTC, earlier than 08:30 UTC, but its timestamp
+        # string sorts later. The store must normalise before writing, or
+        # ``ORDER BY claimed_at`` picks the older claim as the latest.
+        earlier = store.record_claim(
+            make_claim(
+                claimed_at=datetime(
+                    2026, 1, 1, 10, 0, tzinfo=timezone(timedelta(hours=2))
+                )
+            ),
+            baseline=make_baseline(),
+        )
+        later = store.record_claim(
+            make_claim(claimed_at=datetime(2026, 1, 1, 8, 30, tzinfo=UTC)),
+            baseline=make_baseline(),
+        )
+
+        stored_text = store._conn.execute(
+            "SELECT claimed_at FROM remediation_claims WHERE id = ?",
+            (earlier.claim_id,),
+        ).fetchone()[0]
+        assert stored_text == "2026-01-01T08:00:00+00:00"
+
+        latest = store.latest_claim("eng-1", "finding-1")
+        assert latest is not None
+        assert latest.claim_id == later.claim_id
+        assert [stored.claim_id for stored in store.history("eng-1", "finding-1")] == [
+            later.claim_id,
+            earlier.claim_id,
+        ]
+
+    def test_observations_are_ordered_by_instant_across_offsets(self, store):
+        stored = self._record(store)  # observation-1 at LATER (12:30 UTC)
+        store.record_observation(
+            stored.claim_id,
+            make_observation(
+                observation_id="observation-offset",
+                observed_at=datetime(
+                    2026, 1, 1, 13, 15, tzinfo=timezone(timedelta(hours=2))
+                ),  # 11:15 UTC, earlier than observation-1
+            ),
+        )
+
+        assert [
+            observation.observation_id
+            for observation in store.observations(stored.claim_id)
+        ] == ["observation-offset", "observation-1"]
 
     def test_a_missing_claim_evaluates_to_none(self, store):
         assert store.get_claim("does-not-exist") is None

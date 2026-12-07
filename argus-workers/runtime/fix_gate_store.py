@@ -64,7 +64,13 @@ def _now_iso() -> str:
 
 
 def _iso(value: Any, *, field_name: str) -> str:
-    """Serialise an aware datetime, refusing a naive one."""
+    """Serialise an aware datetime as a UTC ISO-8601 instant, refusing a naive one.
+
+    The backend stores instants as text and orders them as text (``ORDER BY
+    claimed_at``), so the stored value must sort the way the instant orders.
+    ``10:00+02:00`` is ``08:00 UTC`` and must not sort after ``08:30 UTC``;
+    normalising here keeps text order and time order the same.
+    """
     if value is None:
         return ""
     if isinstance(value, str):
@@ -74,9 +80,13 @@ def _iso(value: Any, *, field_name: str) -> str:
             raise FixGateError(
                 f"{field_name} is not an ISO-8601 instant: {value!r}"
             ) from exc
-    if not isinstance(value, datetime) or value.tzinfo is None:
+    if (
+        not isinstance(value, datetime)
+        or value.tzinfo is None
+        or value.utcoffset() is None
+    ):
         raise FixGateError(f"{field_name} must be a timezone-aware datetime")
-    return value.isoformat()
+    return value.astimezone(UTC).isoformat()
 
 
 def _parse_iso(value: Any) -> datetime | None:
