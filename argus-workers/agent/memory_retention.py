@@ -37,7 +37,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 from agent.continuity_compactor import CompactionSnapshotStore, get_snapshot_store
-from agent.continuity_memory import ContinuityUnavailable
+from agent.continuity_memory import (
+    ContinuityMemory,
+    ContinuityUnavailable,
+    EngagementMemory,
+    ReconstructionResult,
+)
 from agent.continuity_repository import ContinuityJournal, open_continuity_journal
 from agent.memory_invalidation import InvalidationError
 from agent.memory_invalidation_store import (
@@ -172,22 +177,87 @@ class MemoryRetention:
         journal = None
         try:
             journal = self.journal_factory()
-            journal_sequence = int(journal.last_sequence(engagement_id) or 0)
-        except ContinuityUnavailable as exc:
-            return RetentionPlan(
+            try:
+                journal_sequence = int(journal.last_sequence(engagement_id) or 0)
+            except ContinuityUnavailable as exc:
+                return RetentionPlan(
+                    engagement_id=engagement_id,
+                    keep=self.keep,
+                    blocked_reason=(
+                        "the journal cannot be read, so no snapshot could be rebuilt: "
+                        f"{exc}"
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+                return RetentionPlan(
+                    engagement_id=engagement_id,
+                    keep=self.keep,
+                    blocked_reason=f"the journal cannot be read: {exc}",
+                )
+
+            if journal_sequence == 0:
+                return RetentionPlan(
+                    engagement_id=engagement_id,
+                    keep=self.keep,
+                    blocked_reason=(
+                        "the journal holds no events for this engagement; there is "
+                        "nothing to rebuild a deleted projection from"
+                    ),
+                )
+
+            try:
+                stored = tuple(
+                    (int(seq), int(version))
+                    for seq, version in self.snapshot_store.sequences(engagement_id)
+                )
+            except ContinuityUnavailable as exc:
+                return RetentionPlan(
+                    engagement_id=engagement_id,
+                    keep=self.keep,
+                    journal_sequence=journal_sequence,
+                    blocked_reason=f"the stored snapshots cannot be read: {exc}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                return RetentionPlan(
+                    engagement_id=engagement_id,
+                    keep=self.keep,
+                    journal_sequence=journal_sequence,
+                    blocked_reason=f"the stored snapshots cannot be read: {exc}",
+                )
+
+            # The window counts distinct *sequence generations*, not rows.
+            # Several schema versions of one sequence are one generation: using
+            # the row index would retain fewer generations than requested.
+            keep_sequences, prune_sequences = self._window(stored)
+            plan = RetentionPlan(
                 engagement_id=engagement_id,
                 keep=self.keep,
-                blocked_reason=(
-                    "the journal cannot be read, so no snapshot could be rebuilt: "
-                    f"{exc}"
-                ),
+                stored=stored,
+                keep_sequences=keep_sequences,
+                prune_sequences=prune_sequences,
+                journal_sequence=journal_sequence,
             )
-        except Exception as exc:  # noqa: BLE001 - reported, never swallowed
-            return RetentionPlan(
-                engagement_id=engagement_id,
-                keep=self.keep,
-                blocked_reason=f"the journal cannot be read: {exc}",
+            if not prune_sequences:
+                return plan
+
+            # A nonzero last sequence is not proof of rebuildability. Corrupt,
+            # missing or out-of-order events can still leave a high-water mark,
+            # and deleting a projection before proving the journal can replace
+            # it would turn retention into data loss.
+            problem = self._rebuild_blocker(
+                journal, engagement_id, journal_sequence, prune_sequences
             )
+            if problem:
+                return RetentionPlan(
+                    engagement_id=engagement_id,
+                    keep=self.keep,
+                    stored=stored,
+                    keep_sequences=keep_sequences,
+                    prune_sequences=prune_sequences,
+                    blocked_reason=problem,
+                    journal_sequence=journal_sequence,
+                )
+            return plan
         finally:
             if journal is not None:
                 try:
@@ -195,55 +265,124 @@ class MemoryRetention:
                 except Exception:  # pragma: no cover - best-effort cleanup
                     pass
 
-        if journal_sequence == 0:
-            return RetentionPlan(
-                engagement_id=engagement_id,
-                keep=self.keep,
-                blocked_reason=(
-                    "the journal holds no events for this engagement; there is "
-                    "nothing to rebuild a deleted projection from"
-                ),
-            )
+    def _window(
+        self, stored: Sequence[tuple[int, int]]
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Split stored rows into the newest ``keep`` sequence generations."""
+        generations = tuple(sorted({sequence for sequence, _ in stored}, reverse=True))
+        if len(generations) <= self.keep:
+            return generations, ()
+        cutoff = generations[self.keep - 1]
+        keep = tuple(sequence for sequence in generations if sequence >= cutoff)
+        prune = tuple(sequence for sequence in generations if sequence < cutoff)
+        return keep, prune
 
+    def _rebuild_blocker(
+        self,
+        journal: ContinuityJournal,
+        engagement_id: str,
+        journal_sequence: int,
+        prune_sequences: Sequence[int],
+    ) -> str:
+        """Prove the journal can replace every projection this plan removes."""
         try:
-            stored = tuple(
-                (int(seq), int(version))
-                for seq, version in self.snapshot_store.sequences(engagement_id)
-            )
+            events = journal.events(engagement_id)
         except ContinuityUnavailable as exc:
-            return RetentionPlan(
-                engagement_id=engagement_id,
-                keep=self.keep,
-                journal_sequence=journal_sequence,
-                blocked_reason=f"the stored snapshots cannot be read: {exc}",
+            return (
+                "the journal cannot be read, so nothing can be proven "
+                f"re-derivable: {exc}"
             )
         except Exception as exc:  # noqa: BLE001
-            return RetentionPlan(
-                engagement_id=engagement_id,
-                keep=self.keep,
-                journal_sequence=journal_sequence,
-                blocked_reason=f"the stored snapshots cannot be read: {exc}",
+            return (
+                "the journal cannot be read, so nothing can be proven "
+                f"re-derivable: {exc}"
             )
 
-        # The window is a *sequence* watermark, matching
-        # ``CompactionSnapshotStore.delete_superseded``. Several schema versions
-        # of one sequence are one snapshot generation: cutting between them
-        # would report rows as pruned that the store deliberately keeps.
-        cutoff = stored[self.keep - 1][0] if len(stored) > self.keep else None
-        keep_sequences = tuple(
-            sorted({seq for seq, _ in stored if cutoff is None or seq >= cutoff}, reverse=True)
+        sequences = [int(getattr(event, "sequence", 0) or 0) for event in events]
+        if sequences != list(range(1, journal_sequence + 1)):
+            return (
+                "the journal does not hold a continuous sequence from 1 to "
+                f"{journal_sequence}; its projections cannot be proven re-derivable"
+            )
+
+        current, problem = self._replay(journal, engagement_id)
+        if problem:
+            return f"the journal cannot be replayed to the present: {problem}"
+        if current is None or current.covered_through_sequence != journal_sequence:
+            return (
+                "the journal replay does not cover its own last sequence "
+                f"({journal_sequence}); its projections cannot be proven re-derivable"
+            )
+
+        for sequence in prune_sequences:
+            historical, problem = self._replay(
+                journal, engagement_id, up_to_sequence=sequence
+            )
+            if problem:
+                return (
+                    f"the snapshot at sequence {sequence} cannot be rebuilt: "
+                    f"{problem}"
+                )
+            if historical is None or historical.covered_through_sequence != sequence:
+                return (
+                    "the journal replay stops before snapshot boundary "
+                    f"{sequence}; that projection is not proven re-derivable"
+                )
+
+        try:
+            latest = self.snapshot_store.latest(engagement_id)
+        except ContinuityUnavailable as exc:
+            return f"the retained snapshot cannot be read: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            return f"the retained snapshot cannot be read: {exc}"
+        if latest is None:
+            return (
+                "no retained snapshot is readable, so there is no proven recovery "
+                "path after pruning"
+            )
+        try:
+            restored = latest.to_memory()
+        except Exception as exc:  # noqa: BLE001
+            return f"the newest retained snapshot cannot be interpreted: {exc}"
+
+        completed, problem = self._replay(
+            journal, engagement_id, start_memory=restored
         )
-        prune_sequences = tuple(
-            sorted({seq for seq, _ in stored if cutoff is not None and seq < cutoff}, reverse=True)
-        )
-        return RetentionPlan(
-            engagement_id=engagement_id,
-            keep=self.keep,
-            stored=stored,
-            keep_sequences=keep_sequences,
-            prune_sequences=prune_sequences,
-            journal_sequence=journal_sequence,
-        )
+        if problem:
+            return (
+                "the newest retained snapshot cannot be completed from the "
+                f"journal: {problem}"
+            )
+        if completed is None or completed.covered_through_sequence != journal_sequence:
+            return (
+                "replaying the journal from the newest retained snapshot does "
+                f"not reach its head ({journal_sequence}); pruning would leave no "
+                "proven recovery path"
+            )
+        return ""
+
+    def _replay(
+        self,
+        journal: ContinuityJournal,
+        engagement_id: str,
+        *,
+        up_to_sequence: int | None = None,
+        start_memory: EngagementMemory | None = None,
+    ) -> tuple[ReconstructionResult | None, str]:
+        """Replay the journal once, reporting failure instead of repairing it."""
+        try:
+            result = ContinuityMemory(journal, None).reconstruct(
+                engagement_id,
+                up_to_sequence=up_to_sequence,
+                start_memory=start_memory,
+            )
+        except ContinuityUnavailable as exc:
+            return None, str(exc)
+        except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+            return None, str(exc)
+        if result.problems:
+            return None, "; ".join(result.problems[:3])
+        return result, ""
 
     def apply(
         self,
@@ -271,13 +410,17 @@ class MemoryRetention:
             )
             return result
 
+        planned_rows = tuple(
+            item for item in plan.stored if item[0] in set(plan.prune_sequences)
+        )
+
         # Audit before destroy. A projection removed without a record of why is
         # indistinguishable from data loss.
         try:
             result.record_id = self.store.record_retention(
                 plan.engagement_id,
                 action="prune",
-                deleted=len(plan.prune_sequences),
+                deleted=len(planned_rows),
                 kept_sequences=plan.keep_sequences,
                 pruned_sequences=plan.prune_sequences,
                 reason=(
@@ -298,8 +441,11 @@ class MemoryRetention:
             return result
 
         try:
-            deleted = self.snapshot_store.delete_superseded(
-                plan.engagement_id, keep=self.keep
+            # Exact generations, not a recomputed window: a snapshot arriving
+            # between plan and apply must not make an unverified sequence
+            # eligible for deletion.
+            deleted = self.snapshot_store.delete_sequences(
+                plan.engagement_id, plan.prune_sequences
             )
         except ContinuityUnavailable as exc:
             result.problems.append(f"the prune failed after the record was written: {exc}")
@@ -314,6 +460,11 @@ class MemoryRetention:
             result.problems.append(
                 "the store reported nothing pruned; the retention window may have "
                 "changed between plan and apply"
+            )
+        elif set(result.deleted) != set(planned_rows):
+            result.problems.append(
+                "the prune removed a different set of rows than the plan verified; "
+                "the audit record names the planned rows"
             )
         return result
 

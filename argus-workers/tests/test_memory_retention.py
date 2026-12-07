@@ -10,10 +10,16 @@ the journal is byte-for-byte untouched afterwards.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from agent.continuity_compactor import ContinuityCompactor, get_snapshot_store
+from agent.continuity_compactor import (
+    SNAPSHOT_SCHEMA_VERSION,
+    CompactionSnapshot,
+    ContinuityCompactor,
+    get_snapshot_store,
+)
 from agent.continuity_memory import ContinuityUnavailable
 from agent.continuity_repository import (
     AGENT_STARTED,
@@ -69,6 +75,27 @@ def seed_snapshots(path: str, count: int = EVENTS) -> list[int]:
         snapshot_store.close()
         journal.close()
     return sequences
+
+
+def add_older_schema_version(path: str, sequence: int) -> None:
+    """Store a second schema version of one sequence, as an upgrade would."""
+    store = get_snapshot_store(path, force_backend="sqlite")
+    try:
+        original = store.get(ENGAGEMENT, sequence, SNAPSHOT_SCHEMA_VERSION)
+        assert original is not None
+        store.save(
+            CompactionSnapshot(
+                engagement_id=original.engagement_id,
+                covered_through_sequence=original.covered_through_sequence,
+                schema_version=SNAPSHOT_SCHEMA_VERSION - 1,
+                memory=dict(original.memory),
+                experiments=list(original.experiments),
+                authorization=dict(original.authorization),
+                covered_event_count=original.covered_event_count,
+            )
+        )
+    finally:
+        store.close()
 
 
 def retention(path: str, *, keep: int = 3) -> MemoryRetention:
@@ -253,3 +280,110 @@ def test_pruning_with_nothing_outside_the_window_reports_it(db_path):
     result = retention(db_path, keep=3).apply(ENGAGEMENT, confirm=True)
     assert not result.applied
     assert any("nothing to prune" in problem for problem in result.problems)
+
+
+def test_retention_counts_generations_not_schema_version_rows(db_path):
+    """Two rows of one sequence are one snapshot generation, not two."""
+    seed_snapshots(db_path, count=3)
+    stored = snapshots_in(db_path)
+    middle = stored[1][0]
+    add_older_schema_version(db_path, middle)
+
+    plan = retention(db_path, keep=3).plan(ENGAGEMENT)
+
+    assert plan.keep_sequences == (stored[0][0], middle, stored[2][0])
+    assert plan.prune_sequences == ()
+    result = retention(db_path, keep=3).apply(ENGAGEMENT, confirm=True)
+    assert not result.applied
+    assert len(snapshots_in(db_path)) == len(stored) + 1
+
+
+def test_delete_superseded_keeps_every_schema_version_of_a_retained_sequence(db_path):
+    seed_snapshots(db_path, count=3)
+    stored = snapshots_in(db_path)
+    oldest = stored[-1][0]
+    add_older_schema_version(db_path, oldest)
+
+    store = get_snapshot_store(db_path, force_backend="sqlite")
+    try:
+        deleted = store.delete_superseded(ENGAGEMENT, keep=3)
+    finally:
+        store.close()
+
+    assert deleted == []
+    assert len(snapshots_in(db_path)) == len(stored) + 1
+
+
+def test_a_journal_with_gaps_blocks_deletion(db_path):
+    seed_snapshots(db_path, count=3)
+    before = snapshots_in(db_path)
+
+    class GappedJournal:
+        backend = "broken"
+
+        def last_sequence(self, engagement_id):
+            return 10
+
+        def events(self, engagement_id):
+            return [SimpleNamespace(sequence=sequence) for sequence in (1, 2, 5)]
+
+        def close(self):
+            return None
+
+    r = MemoryRetention(
+        keep=1,
+        journal_factory=lambda: GappedJournal(),
+        snapshot_store=get_snapshot_store(db_path, force_backend="sqlite"),
+        store=get_invalidation_store(db_path, force_backend="sqlite"),
+    )
+    plan = r.plan(ENGAGEMENT)
+    result = r.apply(ENGAGEMENT, confirm=True)
+
+    assert plan.blocked
+    assert "continuous sequence" in plan.blocked_reason
+    assert not result.applied
+    assert snapshots_in(db_path) == before
+
+
+def test_a_journal_that_cannot_be_replayed_blocks_deletion(db_path):
+    """A nonzero last sequence is not proof that replay succeeds."""
+    seed_snapshots(db_path, count=3)
+    before = snapshots_in(db_path)
+
+    def event(sequence, event_type="observation_recorded"):
+        return SimpleNamespace(
+            sequence=sequence,
+            event_type=event_type,
+            phase="",
+            session_id="",
+            action_id="",
+            tool="",
+            payload={},
+            recorded_at="2026-12-07T12:00:00+00:00",
+        )
+
+    class UnreadableStateJournal:
+        backend = "broken"
+
+        def last_sequence(self, engagement_id):
+            return 3
+
+        def events(self, engagement_id):
+            return [event(1, AGENT_STARTED), event(2, "mystery_event"), event(3)]
+
+        def close(self):
+            return None
+
+    r = MemoryRetention(
+        keep=1,
+        journal_factory=lambda: UnreadableStateJournal(),
+        snapshot_store=get_snapshot_store(db_path, force_backend="sqlite"),
+        store=get_invalidation_store(db_path, force_backend="sqlite"),
+    )
+    plan = r.plan(ENGAGEMENT)
+    result = r.apply(ENGAGEMENT, confirm=True)
+
+    assert plan.blocked
+    assert "cannot be replayed to the present" in plan.blocked_reason
+    assert not result.applied
+    assert snapshots_in(db_path) == before

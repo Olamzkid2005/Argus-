@@ -553,6 +553,17 @@ class CompactionSnapshotStore:
         """
         raise NotImplementedError
 
+    def delete_sequences(
+        self, engagement_id: str, sequences: Sequence[int]
+    ) -> list[tuple[int, int]]:
+        """Remove exactly the named sequence generations.
+
+        Retention verifies these sequences against the journal before calling
+        this. Unlike ``delete_superseded``, a snapshot arriving between plan
+        and apply cannot widen the deletion window to an unverified sequence.
+        """
+        raise NotImplementedError
+
 
 class _PostgresSnapshotStore(CompactionSnapshotStore):
     backend = "postgres"
@@ -644,10 +655,11 @@ class _PostgresSnapshotStore(CompactionSnapshotStore):
         if keep < 1:
             raise ValueError("retention must keep at least the newest snapshot")
         stored = self.sequences(engagement_id)
-        if len(stored) <= keep:
+        generations = sorted({sequence for sequence, _ in stored}, reverse=True)
+        if len(generations) <= keep:
             return []
-        newest_sequence = stored[0][0]
-        cutoff = stored[keep - 1][0]
+        newest_sequence = generations[0]
+        cutoff = generations[keep - 1]
         # The watermark keeps every schema version of a retained sequence. The
         # list returned is therefore exactly what the DELETE below removes.
         doomed = [item for item in stored if item[0] < cutoff]
@@ -659,6 +671,31 @@ class _PostgresSnapshotStore(CompactionSnapshotStore):
                     f"DELETE FROM {COMPACTION_TABLE} WHERE engagement_id = %s"
                     " AND covered_through_sequence < %s",
                     (engagement_id, cutoff),
+                )
+        except ContinuityUnavailable:
+            raise
+        except Exception as exc:
+            raise _store_unavailable("delete", exc) from exc
+        return doomed
+
+    def delete_sequences(
+        self, engagement_id: str, sequences: Sequence[int]
+    ) -> list[tuple[int, int]]:
+        from database.connection import db_cursor
+
+        wanted = sorted({int(sequence) for sequence in sequences})
+        if not wanted:
+            return []
+        stored = self.sequences(engagement_id)
+        doomed = [item for item in stored if item[0] in set(wanted)]
+        if not doomed:
+            return []
+        try:
+            with db_cursor() as cursor:
+                cursor.execute(
+                    f"DELETE FROM {COMPACTION_TABLE} WHERE engagement_id = %s"
+                    " AND covered_through_sequence = ANY(%s)",
+                    (engagement_id, wanted),
                 )
         except ContinuityUnavailable:
             raise
@@ -771,10 +808,11 @@ class _SQLiteSnapshotStore(CompactionSnapshotStore):
         if keep < 1:
             raise ValueError("retention must keep at least the newest snapshot")
         stored = self.sequences(engagement_id)
-        if len(stored) <= keep:
+        generations = sorted({sequence for sequence, _ in stored}, reverse=True)
+        if len(generations) <= keep:
             return []
-        newest_sequence = stored[0][0]
-        cutoff = stored[keep - 1][0]
+        newest_sequence = generations[0]
+        cutoff = generations[keep - 1]
         # The watermark keeps every schema version of a retained sequence. The
         # list returned is therefore exactly what the DELETE below removes.
         doomed = [item for item in stored if item[0] < cutoff]
@@ -787,6 +825,36 @@ class _SQLiteSnapshotStore(CompactionSnapshotStore):
                     f"DELETE FROM {COMPACTION_TABLE} WHERE engagement_id = ?"
                     " AND covered_through_sequence < ?",
                     (engagement_id, cutoff),
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise ContinuityUnavailable(
+                    f"could not prune the local compaction store at {self.db_path}: {exc}"
+                ) from exc
+        return doomed
+
+    def delete_sequences(
+        self, engagement_id: str, sequences: Sequence[int]
+    ) -> list[tuple[int, int]]:
+        wanted = sorted({int(sequence) for sequence in sequences})
+        if not wanted:
+            return []
+        stored = self.sequences(engagement_id)
+        doomed = [item for item in stored if item[0] in set(wanted)]
+        if not doomed:
+            return []
+        placeholders = ",".join("?" for _ in wanted)
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute(
+                    f"DELETE FROM {COMPACTION_TABLE} WHERE engagement_id = ?"
+                    f" AND covered_through_sequence IN ({placeholders})",
+                    (engagement_id, *wanted),
                 )
                 self._conn.execute("COMMIT")
             except sqlite3.Error as exc:
