@@ -801,7 +801,10 @@ def parse_scope_entry(entry: str) -> TargetPermission | None:
         return TargetPermission(
             kind="host", hostname=f"*.{host}", pattern=text
         )
-    if "*" in text or "?" in text or "[" in text:
+    # A bracketed IPv6 literal is a host, not a glob: ``parse_target`` already
+    # parses ``[2001:db8::1]:443`` and ``https://[2001:db8::1]`` explicitly.
+    # Treating it as a wildcard made a valid IPv6 scope entry authorize nothing.
+    if "*" in text or "?" in text:
         return None
     try:
         parsed = parse_target(text, require_http_scheme=False)

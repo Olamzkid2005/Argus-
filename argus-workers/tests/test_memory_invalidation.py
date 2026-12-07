@@ -693,6 +693,44 @@ def test_a_bracketed_ipv6_target_keeps_its_explicit_port():
     assert entry.port == 8443
 
 
+def test_a_bracketed_ipv6_target_stays_authorized_end_to_end():
+    """Extraction is not the verdict: the scope matcher must accept the target.
+
+    The authority has to be rebuilt as ``https://[2001:db8::1]:8443``; the
+    unbracketed form is rejected by the parser and would invalidate a finding
+    that is still explicitly authorized.
+    """
+    entry = finding(endpoint="https://[2001:db8::1]:8443/api")
+    report = decide(
+        memory_with(findings=[entry]),
+        scope=scope_for(domains=["https://[2001:db8::1]:8443"]),
+        evidence=[verification()],
+    )
+    assert verdict(report, ENTRY_FINDING).state == STATE_VALID
+
+    # A bare bracketed host with a port is a host grant (any scheme, that port).
+    report = decide(
+        memory_with(findings=[entry]),
+        scope=scope_for(domains=["[2001:db8::1]:8443"]),
+        evidence=[verification()],
+    )
+    assert verdict(report, ENTRY_FINDING).state == STATE_VALID
+
+
+def test_an_ipv6_origin_does_not_cover_another_port():
+    """Brackets must not collapse the port distinction the rule exists for."""
+    entry = finding(endpoint="https://[2001:db8::1]:8443/api")
+    report = decide(
+        memory_with(findings=[entry]),
+        # The origin entry names the default port (443), not 8443.
+        scope=scope_for(domains=["https://[2001:db8::1]"]),
+        evidence=[verification()],
+    )
+    decision = verdict(report, ENTRY_FINDING)
+    assert decision.state == STATE_INVALIDATED
+    assert decision.reason == REASON_AUTHORIZATION_CHANGED
+
+
 # --- report / decisions ---------------------------------------------------
 
 
@@ -855,8 +893,19 @@ def test_store_rejects_an_anonymous_decision(invalidation_store):
 
 @pytest.mark.requires_db
 def test_postgres_store_is_append_only(pg_dsn):
-    """The migration's triggers are database behaviour, not Python behaviour."""
+    """The migration's triggers are database behaviour, not Python behaviour.
+
+    Uses fresh identifiers so the check can run repeatedly against the same
+    database: the rows it writes cannot be removed (that is the property under
+    test), so a fixed key would make the second run fail on the primary key.
+    """
+    import uuid
+
     import psycopg2
+
+    engagement_id = f"{ENGAGEMENT}-{uuid.uuid4().hex}"
+    digest = uuid.uuid4().hex
+    retention_id = uuid.uuid4().hex
 
     with psycopg2.connect(pg_dsn) as conn, conn.cursor() as cursor:
         cursor.execute(
@@ -870,28 +919,40 @@ def test_postgres_store_is_append_only(pg_dsn):
             " (engagement_id, digest, entry_kind, entry_key, state, reason,"
             "  decided_at) VALUES (%s, %s, 'finding', 'id:F-1', 'invalidated',"
             " 'disproved', '2026-12-07T12:00:00+00:00')",
-            (ENGAGEMENT, "digest-append-only-test"),
+            (engagement_id, digest),
+        )
+        cursor.execute(
+            "INSERT INTO agent_memory_retention"
+            " (id, engagement_id, action, deleted, reason, decided_at)"
+            " VALUES (%s, %s, 'prune', 1, 'test', '2026-12-07T12:00:00+00:00')",
+            (retention_id, engagement_id),
         )
         conn.commit()
-        with pytest.raises(psycopg2.errors.RaiseException):
-            with conn.cursor() as inner:
-                inner.execute(
-                    "UPDATE agent_memory_invalidations SET state = 'valid'"
-                    " WHERE engagement_id = %s AND digest = %s",
-                    (ENGAGEMENT, "digest-append-only-test"),
-                )
-        conn.rollback()
-        with pytest.raises(psycopg2.errors.RaiseException):
-            with conn.cursor() as inner:
-                inner.execute(
-                    "DELETE FROM agent_memory_invalidations"
-                    " WHERE engagement_id = %s AND digest = %s",
-                    (ENGAGEMENT, "digest-append-only-test"),
-                )
-        conn.rollback()
-        # Clean up as the table's owner would: the trigger blocks every DELETE,
-        # so leaving the row is the honest outcome of an append-only store.
-        assert True
+
+        for statement, params in (
+            (
+                "UPDATE agent_memory_invalidations SET state = 'valid'"
+                " WHERE engagement_id = %s AND digest = %s",
+                (engagement_id, digest),
+            ),
+            (
+                "DELETE FROM agent_memory_invalidations"
+                " WHERE engagement_id = %s AND digest = %s",
+                (engagement_id, digest),
+            ),
+            (
+                "UPDATE agent_memory_retention SET deleted = 99 WHERE id = %s",
+                (retention_id,),
+            ),
+            (
+                "DELETE FROM agent_memory_retention WHERE id = %s",
+                (retention_id,),
+            ),
+        ):
+            with pytest.raises(psycopg2.errors.RaiseException):
+                with conn.cursor() as inner:
+                    inner.execute(statement, params)
+            conn.rollback()
 
 
 def test_sqlite_records_refuse_direct_update_and_delete(invalidation_store):
@@ -930,6 +991,78 @@ def test_sqlite_records_refuse_direct_update_and_delete(invalidation_store):
         connection.rollback()
     finally:
         connection.close()
+
+
+def test_sqlite_replace_cannot_overwrite_a_stored_verdict(invalidation_store):
+    """REPLACE deletes implicitly, and that delete does not fire DELETE triggers.
+
+    A duplicate-key BEFORE INSERT guard is therefore required for the append-only
+    claim to hold against ``INSERT OR REPLACE``; testing only UPDATE and DELETE
+    left exactly this bypass open.
+    """
+    report = decide(memory_with(findings=[finding()]), evidence=[])
+    invalidation_store.record(ENGAGEMENT, report.decisions, decided_by="test")
+    digest = report.decisions[0].digest()
+    original = invalidation_store.history(
+        ENGAGEMENT, kind=ENTRY_FINDING, key=report.decisions[0].key
+    )[0]["state"]
+
+    connection = sqlite3.connect(invalidation_store.db_path)
+    try:
+        # Rewrite the verdict to `valid` while keeping the same primary key.
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute(
+                "INSERT OR REPLACE INTO agent_memory_invalidations"
+                " (engagement_id, digest, entry_kind, entry_key, state, reason,"
+                "  detail, sequence, finding_id, evidence_refs, superseded_by,"
+                "  recorded_at, policy_fingerprint, decided_by, decided_at, created_at)"
+                " SELECT engagement_id, digest, entry_kind, entry_key, 'valid', '',"
+                " detail, sequence, finding_id, evidence_refs, superseded_by,"
+                " recorded_at, policy_fingerprint, decided_by, decided_at, created_at"
+                " FROM agent_memory_invalidations"
+                " WHERE engagement_id = ? AND digest = ?",
+                (ENGAGEMENT, digest),
+            )
+        connection.rollback()
+    finally:
+        connection.close()
+
+    history = invalidation_store.history(
+        ENGAGEMENT, kind=ENTRY_FINDING, key=report.decisions[0].key
+    )
+    assert history[0]["state"] == original
+
+
+def test_sqlite_replace_cannot_overwrite_a_retention_record(invalidation_store):
+    retention_id = invalidation_store.record_retention(
+        ENGAGEMENT,
+        action="prune",
+        deleted=2,
+        kept_sequences=[10],
+        pruned_sequences=[8, 9],
+        reason="test",
+        decided_by="test",
+    )
+
+    connection = sqlite3.connect(invalidation_store.db_path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute(
+                "INSERT OR REPLACE INTO agent_memory_retention"
+                " (id, engagement_id, action, deleted, kept_sequences,"
+                "  pruned_sequences, reason, decided_by, decided_at, created_at)"
+                " SELECT id, engagement_id, 'plan', 0, kept_sequences,"
+                " pruned_sequences, reason, decided_by, decided_at, created_at"
+                " FROM agent_memory_retention WHERE id = ?",
+                (retention_id,),
+            )
+        connection.rollback()
+    finally:
+        connection.close()
+
+    record = invalidation_store.retention_history(ENGAGEMENT)[0]
+    assert record["action"] == "prune"
+    assert record["deleted"] == 2
 
 
 def test_store_read_failure_is_not_reported_as_no_invalidations(tmp_path):

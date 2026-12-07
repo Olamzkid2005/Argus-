@@ -625,7 +625,11 @@ def scope_covers_target(
     """
     if not host:
         return True
-    target_text = f"{host}:{port}" if port else host
+    # An IPv6 literal is only an authority when it is bracketed. Rebuilding it
+    # as `2001:db8::1:8443` produces a target the parser rejects, which would
+    # classify an authorized finding as no longer authorized.
+    host_text = f"[{host}]" if ":" in host else host
+    target_text = f"{host_text}:{port}" if port else host_text
     if scheme:
         target_text = f"{scheme}://{target_text}"
     domains = scope_mapping.get("domains") or []

@@ -10,7 +10,9 @@ process that produced the snapshot.
 A cold read is deliberately expensive and deliberately independent:
 
 1. **Fresh handles.** The journal, memory store and snapshot store are opened
-   for this pass, never taken from the process-wide singletons.
+   for this pass, never taken from the process-wide singletons. The default
+   snapshot factory is ``open_snapshot_store``, which always constructs a new
+   handle, and the reader closes the handle it opened once the row is read.
 2. **Three independent reconstructions.** A full replay from sequence 0 gives
    the current memory and the journal clock. A second replay stops at the
    sequence the snapshot claims to cover; that is the state the snapshot must
@@ -36,7 +38,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from agent.continuity_compactor import CompactionSnapshotStore, get_snapshot_store
+from agent.continuity_compactor import (
+    CompactionSnapshotStore,
+    open_snapshot_store,
+)
 from agent.continuity_memory import (
     ContinuityMemory,
     ContinuityUnavailable,
@@ -80,6 +85,7 @@ _PROJECTION_FIELDS = {
     ENTRY_FINDING: (
         "sequence",
         "title",
+        "type",
         "endpoint",
         "severity",
         "source_tool",
@@ -215,7 +221,7 @@ class ColdReader:
         self,
         *,
         journal_factory: Callable[[], ContinuityJournal] = open_continuity_journal,
-        snapshot_factory: Callable[[], CompactionSnapshotStore] = get_snapshot_store,
+        snapshot_factory: Callable[[], CompactionSnapshotStore] = open_snapshot_store,
         evidence_reader: Callable[[str], Sequence[Mapping[str, object]]] = default_evidence_reader,
         scope_resolver: Callable[[str], object] = default_scope_resolver,
         policy: InvalidationPolicy = DEFAULT_POLICY,
@@ -228,6 +234,11 @@ class ColdReader:
         self.scope_resolver = scope_resolver
         self.policy = policy
         self.max_replay_events = max_replay_events
+        #: Every handle the factories return is owned by this reader and is
+        #: closed when the step that opened it finishes. The defaults satisfy
+        #: that (``open_continuity_journal`` and ``open_snapshot_store`` both
+        #: construct new handles); an injected factory must do the same rather
+        #: than hand over a process-wide singleton.
         #: Where persisted decisions go. ``None`` uses the process-wide store;
         #: a reader opened over an explicit database must pass a factory for the
         #: *same* database, or the verdict would be recorded somewhere the
@@ -436,15 +447,24 @@ class ColdReader:
     def _snapshot(
         self, engagement_id: str, report: ColdReadReport
     ) -> object | None:
+        store = None
         try:
-            snapshot = self.snapshot_factory().latest(engagement_id)
+            store = self.snapshot_factory()
+            return store.latest(engagement_id)
         except ContinuityUnavailable as exc:
             report.problems.append(f"stored snapshot could not be read: {exc}")
             return None
         except Exception as exc:  # noqa: BLE001
             report.problems.append(f"stored snapshot could not be read: {exc}")
             return None
-        return snapshot
+        finally:
+            # The row is materialized; holding the connection beyond this point
+            # only leaks handles across repeated reads.
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:  # pragma: no cover - best-effort cleanup
+                    pass
 
     def _compare(
         self, snapshot: object, replayed: EngagementMemory, report: ColdReadReport
@@ -587,6 +607,8 @@ class ColdReader:
             get_invalidation_store,
         )
 
+        owned = self.invalidation_store_factory is not None
+        store = None
         try:
             store = (
                 self.invalidation_store_factory()
@@ -605,3 +627,11 @@ class ColdReader:
             report.problems.append(f"invalidation decisions were not recorded: {exc}")
             report.inspection_complete = False
             report.usable_memory = None
+        finally:
+            # Only a caller-supplied handle belongs to this read; the
+            # process-wide store stays open for the rest of the process.
+            if owned and store is not None:
+                try:
+                    store.close()
+                except Exception:  # pragma: no cover - best-effort cleanup
+                    pass

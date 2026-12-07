@@ -187,19 +187,118 @@ def test_pruning_never_touches_the_journal(db_path):
     assert journal_events(db_path) == events_before
 
 
-def test_a_prune_writes_an_audit_record_of_what_it_removed(db_path):
+def test_a_prune_records_the_plan_and_the_completed_deletion_separately(db_path):
     seed_snapshots(db_path, count=5)
     r = retention(db_path, keep=2)
     result = r.apply(ENGAGEMENT, confirm=True)
 
     history = r.history(ENGAGEMENT)
-    assert result.record_id
-    record = next(item for item in history if item["id"] == result.record_id)
-    assert record["action"] == "prune"
-    assert record["deleted"] == len(result.deleted)
-    assert sorted(json.loads(record["pruned_sequences"])) == sorted(
+    assert result.plan_record_id and result.completion_record_id
+    assert result.plan_record_id != result.completion_record_id
+
+    plan = next(item for item in history if item["id"] == result.plan_record_id)
+    assert plan["action"] == "plan"
+    assert plan["deleted"] == 0, "nothing had been removed when the plan was written"
+    assert sorted(json.loads(plan["pruned_sequences"])) == sorted(
+        result.plan.prune_sequences
+    )
+
+    completion = next(
+        item for item in history if item["id"] == result.completion_record_id
+    )
+    assert completion["action"] == "prune"
+    assert completion["deleted"] == len(result.deleted)
+    assert sorted(json.loads(completion["pruned_sequences"])) == sorted(
         seq for seq, _ in result.deleted
     )
+
+
+def test_a_worker_that_loses_the_race_reports_no_prune(db_path):
+    """Another worker removing the rows first must not be reported as applied."""
+    seed_snapshots(db_path, count=5)
+
+    class LosingStore:
+        backend = "sqlite"
+
+        def __init__(self, inner):
+            self.inner = inner
+
+        def sequences(self, engagement_id):
+            return self.inner.sequences(engagement_id)
+
+        def latest(self, engagement_id):
+            return self.inner.latest(engagement_id)
+
+        def delete_sequences(self, engagement_id, sequences):
+            # Worker B prunes the same generations first, then our attempt
+            # removes nothing.
+            self.inner.delete_sequences(engagement_id, sequences)
+            return self.inner.delete_sequences(engagement_id, sequences)
+
+        def close(self):
+            self.inner.close()
+
+    r = MemoryRetention(
+        keep=2,
+        journal_factory=lambda: SQLiteContinuityJournal(db_path),
+        snapshot_store=LosingStore(
+            get_snapshot_store(db_path, force_backend="sqlite")
+        ),
+        store=get_invalidation_store(db_path, force_backend="sqlite"),
+    )
+
+    result = r.apply(ENGAGEMENT, confirm=True)
+
+    assert not result.applied
+    assert result.deleted == ()
+    assert result.completion_record_id == "", "no prune happened, so none is recorded"
+    assert any("removed nothing" in problem for problem in result.problems)
+
+    history = r.history(ENGAGEMENT)
+    assert [item["action"] for item in history] == ["plan"]
+    assert history[0]["deleted"] == 0
+
+
+def test_a_completion_record_failure_does_not_hide_the_deletion(db_path):
+    """The prune happened; the report must say so and name the missing record."""
+    from agent.memory_invalidation_store import InvalidationStoreUnavailable
+
+    seed_snapshots(db_path, count=5)
+
+    class RecordingStore:
+        backend = "sqlite"
+
+        def __init__(self):
+            self.real = get_invalidation_store(db_path, force_backend="sqlite")
+            self.actions = []
+
+        def record_retention(self, *args, **kwargs):
+            self.actions.append(kwargs["action"])
+            if kwargs["action"] == "prune":
+                raise InvalidationStoreUnavailable("disk full")
+            return self.real.record_retention(*args, **kwargs)
+
+        def retention_history(self, engagement_id, *, limit=100):
+            return self.real.retention_history(engagement_id, limit=limit)
+
+        def close(self):
+            self.real.close()
+
+    store = RecordingStore()
+    r = MemoryRetention(
+        keep=2,
+        journal_factory=lambda: SQLiteContinuityJournal(db_path),
+        snapshot_store=get_snapshot_store(db_path, force_backend="sqlite"),
+        store=store,
+    )
+
+    result = r.apply(ENGAGEMENT, confirm=True)
+
+    assert result.applied, "the rows were removed, so the pass applied a prune"
+    assert result.deleted
+    assert result.completion_record_id == ""
+    assert any("completion record could not be written" in p for p in result.problems)
+    assert store.actions == ["plan", "prune"]
 
 
 def test_an_unreadable_journal_blocks_deletion_entirely(db_path):

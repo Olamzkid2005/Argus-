@@ -111,6 +111,7 @@ def seed_journal(path: str, *, findings=None, hypothesis="Try the login form for
                     "kind": "finding",
                     "value": item.get("title", "Reflected XSS"),
                     "endpoint": item.get("endpoint", "https://example.com/search"),
+                    "type": item.get("type", ""),
                     "source_tool": "dalfox",
                     "finding_id": item["finding_id"],
                     "verification_status": item.get("verification_status", "CONFIRMED"),
@@ -329,6 +330,47 @@ def test_a_snapshot_that_alters_an_endpoint_is_rejected(db_path):
     assert report.usable_memory is None
 
 
+def test_a_snapshot_that_alters_a_finding_type_is_rejected(db_path):
+    """The reducer records `type`; an altered type is a different claim."""
+    seed_journal(db_path, findings=[{"finding_id": "F-1", "type": "xss"}])
+    compact(db_path)
+    journal = SQLiteContinuityJournal(db_path)
+    try:
+        journal.append(
+            ENGAGEMENT,
+            BUDGET_RECORDED,
+            payload={"iterations": 1},
+        )
+    finally:
+        journal.close()
+
+    snapshot_store = get_snapshot_store(db_path, force_backend="sqlite")
+    try:
+        latest = snapshot_store.latest(ENGAGEMENT)
+        memory = latest.to_memory()
+        memory.findings[0]["type"] = "sqli"
+        snapshot_store.save(
+            CompactionSnapshot(
+                engagement_id=ENGAGEMENT,
+                covered_through_sequence=latest.covered_through_sequence + 1,
+                schema_version=latest.schema_version,
+                memory=memory.to_dict(),
+                experiments=list(latest.experiments),
+                authorization=dict(latest.authorization),
+                covered_event_count=latest.covered_event_count,
+            )
+        )
+    finally:
+        snapshot_store.close()
+
+    report = make_reader(db_path, evidence=[verification()]).read(ENGAGEMENT)
+
+    mismatch = next(item for item in report.mismatches if item.key == "id:F-1")
+    assert mismatch.detail.startswith("divergent: type")
+    assert not report.inspection_complete
+    assert report.usable_memory is None
+
+
 def test_an_independent_process_recovers_and_rejects_disproved_memory(db_path):
     """The strongest form of the recovery claim: a different interpreter.
 
@@ -416,6 +458,56 @@ print(json.dumps({{
             "superseded_by": "A-process",
         }
     ]
+
+
+def test_the_cold_reader_opens_and_closes_its_own_snapshot_handle(db_path):
+    """A cold read must not hold the process-wide store, and must not leak it."""
+    seed_journal(db_path, findings=[{"finding_id": "F-1"}])
+    compact(db_path)
+
+    class TrackingStore:
+        backend = "sqlite"
+
+        def __init__(self, inner):
+            self.inner = inner
+            self.closed = False
+
+        def latest(self, engagement_id):
+            return self.inner.latest(engagement_id)
+
+        def close(self):
+            self.closed = True
+            self.inner.close()
+
+    handle = TrackingStore(get_snapshot_store(db_path, force_backend="sqlite"))
+    reader = ColdReader(
+        journal_factory=lambda: SQLiteContinuityJournal(db_path),
+        snapshot_factory=lambda: handle,
+        evidence_reader=lambda engagement_id: [verification()],
+        scope_resolver=lambda engagement_id: scope(),
+        policy=DEFAULT_POLICY,
+    )
+
+    report = reader.read(ENGAGEMENT)
+
+    assert report.inspection_complete, report.problems
+    assert report.snapshot_sequence is not None
+    assert handle.closed, "the reader must close the snapshot handle it opened"
+
+
+def test_the_default_snapshot_factory_is_uncached(tmp_path):
+    """get_snapshot_store() returns a singleton; the cold reader must not."""
+    from agent.continuity_compactor import open_snapshot_store
+
+    path = str(tmp_path / "continuity.db")
+    first = open_snapshot_store(path, force_backend="sqlite")
+    second = open_snapshot_store(path, force_backend="sqlite")
+    try:
+        assert first is not second
+    finally:
+        first.close()
+        second.close()
+    assert ColdReader().snapshot_factory is open_snapshot_store
 
 
 def test_cold_read_does_not_reuse_the_process_wide_journal(db_path):

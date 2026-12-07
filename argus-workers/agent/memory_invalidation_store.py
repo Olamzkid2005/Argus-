@@ -6,7 +6,15 @@ and a decision that can be rewritten is not evidence. Both tables refuse
 ``UPDATE`` and ``DELETE`` in PostgreSQL, so "this knowledge was invalidated for
 this reason, on this evidence" cannot be edited after the fact.
 
-Four properties are enforced here:
+SQLite needs one more guard than PostgreSQL. ``INSERT OR REPLACE`` resolves a
+primary-key conflict by deleting the existing row, and that implicit delete
+does **not** fire a ``DELETE`` trigger unless ``recursive_triggers`` is on. A
+duplicate-key ``BEFORE INSERT`` trigger therefore refuses any insert over an
+existing verdict, and the writer inserts with ``WHERE NOT EXISTS`` instead of a
+conflict clause, so re-evaluating the same record stays idempotent without ever
+entering conflict resolution. Both audit tables have that guard too.
+
+Five properties are enforced here:
 
 * **Idempotent.** The primary key is ``(engagement_id, digest)``, where the
   digest is a canonical hash of the decision (state, reason, entry, evidence,
@@ -121,6 +129,15 @@ _SQLITE_SCHEMA = f"""
     BEGIN
         SELECT RAISE(ABORT, '{INVALIDATION_TABLE} is append-only: DELETE denied');
     END;
+    CREATE TRIGGER IF NOT EXISTS {INVALIDATION_TABLE}_no_duplicate
+    BEFORE INSERT ON {INVALIDATION_TABLE}
+    WHEN EXISTS (
+        SELECT 1 FROM {INVALIDATION_TABLE}
+        WHERE engagement_id = NEW.engagement_id AND digest = NEW.digest
+    )
+    BEGIN
+        SELECT RAISE(ABORT, '{INVALIDATION_TABLE} is append-only: duplicate key denied');
+    END;
     CREATE TRIGGER IF NOT EXISTS {RETENTION_TABLE}_no_update
     BEFORE UPDATE ON {RETENTION_TABLE}
     BEGIN
@@ -130,6 +147,12 @@ _SQLITE_SCHEMA = f"""
     BEFORE DELETE ON {RETENTION_TABLE}
     BEGIN
         SELECT RAISE(ABORT, '{RETENTION_TABLE} is append-only: DELETE denied');
+    END;
+    CREATE TRIGGER IF NOT EXISTS {RETENTION_TABLE}_no_duplicate
+    BEFORE INSERT ON {RETENTION_TABLE}
+    WHEN EXISTS (SELECT 1 FROM {RETENTION_TABLE} WHERE id = NEW.id)
+    BEGIN
+        SELECT RAISE(ABORT, '{RETENTION_TABLE} is append-only: duplicate key denied');
     END;
 """
 
@@ -495,8 +518,11 @@ class _SQLiteInvalidationStore(MemoryInvalidationStore):
                      detail, sequence, finding_id, evidence_refs, superseded_by,
                      recorded_at, policy_fingerprint, decided_by, decided_at,
                      created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (engagement_id, digest) DO NOTHING
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM {INVALIDATION_TABLE}
+                    WHERE engagement_id = ? AND digest = ?
+                )
                 """,
                 (
                     engagement_id,
@@ -515,6 +541,8 @@ class _SQLiteInvalidationStore(MemoryInvalidationStore):
                     decided_by,
                     stamp,
                     stamp,
+                    engagement_id,
+                    decision.digest(),
                 ),
             )
             inserted += max(cursor.rowcount, 0)
@@ -579,7 +607,8 @@ class _SQLiteInvalidationStore(MemoryInvalidationStore):
             INSERT INTO {RETENTION_TABLE}
                 (id, engagement_id, action, deleted, kept_sequences,
                  pruned_sequences, reason, decided_by, decided_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM {RETENTION_TABLE} WHERE id = ?)
             """,
             (
                 record_id,
@@ -592,6 +621,7 @@ class _SQLiteInvalidationStore(MemoryInvalidationStore):
                 decided_by,
                 stamp,
                 stamp,
+                record_id,
             ),
         )
         return record_id

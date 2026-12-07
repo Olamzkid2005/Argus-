@@ -26,8 +26,10 @@ Three guards make the destructive path hard to reach by accident:
 2. ``apply()`` requires ``confirm=True``; without it, it refuses rather than
    assuming intent.
 3. Deletion refuses when the journal cannot be read, because a projection you
-   cannot rebuild is not a cache. The audit record is written *before* the
-   rows are removed; if that write fails, nothing is deleted.
+   cannot rebuild is not a cache. The *plan* is recorded before the rows are
+   removed; if that write fails, nothing is deleted. What was actually removed
+   is recorded separately afterwards, so "planned" and "completed" are never
+   the same row and a pass that lost the race cannot report a prune.
 """
 
 from __future__ import annotations
@@ -120,9 +122,14 @@ class RetentionResult:
     """What a retention pass actually did (or refused to do)."""
 
     plan: RetentionPlan
+    #: True only when at least one snapshot row was actually removed.
     applied: bool = False
     deleted: tuple[tuple[int, int], ...] = ()
-    record_id: str = ""
+    #: Audit row written before deletion: what this pass intended to remove.
+    plan_record_id: str = ""
+    #: Audit row written after deletion: what it actually removed. Empty when
+    #: nothing was removed (no completion record is written for a no-op).
+    completion_record_id: str = ""
     problems: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -133,7 +140,8 @@ class RetentionResult:
                 {"covered_through_sequence": seq, "schema_version": version}
                 for seq, version in self.deleted
             ],
-            "record_id": self.record_id,
+            "plan_record_id": self.plan_record_id,
+            "completion_record_id": self.completion_record_id,
             "problems": list(self.problems),
         }
 
@@ -413,19 +421,25 @@ class MemoryRetention:
         planned_rows = tuple(
             item for item in plan.stored if item[0] in set(plan.prune_sequences)
         )
+        if not planned_rows:
+            result.problems.append(
+                "the plan named sequences that are no longer stored; nothing was deleted"
+            )
+            return result
 
-        # Audit before destroy. A projection removed without a record of why is
-        # indistinguishable from data loss.
+        # Audit the plan before destroy. A projection removed without a record
+        # of why is indistinguishable from data loss. The row says `deleted=0`
+        # because at this point nothing has been removed.
         try:
-            result.record_id = self.store.record_retention(
+            result.plan_record_id = self.store.record_retention(
                 plan.engagement_id,
-                action="prune",
-                deleted=len(planned_rows),
+                action="plan",
+                deleted=0,
                 kept_sequences=plan.keep_sequences,
                 pruned_sequences=plan.prune_sequences,
                 reason=(
-                    f"keep the newest {self.keep} snapshot sequence(s); the journal "
-                    f"({plan.journal_sequence} events) can rebuild the rest"
+                    f"planned: keep the newest {self.keep} snapshot sequence(s); "
+                    f"the journal ({plan.journal_sequence} events) can rebuild the rest"
                 ),
                 decided_by=decided_by,
             )
@@ -455,16 +469,47 @@ class MemoryRetention:
             return result
 
         result.deleted = tuple((int(seq), int(version)) for seq, version in deleted)
-        result.applied = True
         if not result.deleted:
+            # Another retention worker removed the same generations between the
+            # plan and this deletion. Nothing was applied, and claiming a prune
+            # here would make the audit record say otherwise.
             result.problems.append(
-                "the store reported nothing pruned; the retention window may have "
-                "changed between plan and apply"
+                "the store removed nothing: another retention pass may have pruned "
+                "these sequences first; the plan is recorded but no prune was applied"
             )
-        elif set(result.deleted) != set(planned_rows):
+            return result
+
+        result.applied = True
+        if set(result.deleted) != set(planned_rows):
             result.problems.append(
                 "the prune removed a different set of rows than the plan verified; "
-                "the audit record names the planned rows"
+                "the completion record names what was actually removed"
+            )
+
+        # Record what actually happened, as its own row. A failure here does not
+        # undo the deletion (which already happened), but it must be reported.
+        try:
+            result.completion_record_id = self.store.record_retention(
+                plan.engagement_id,
+                action="prune",
+                deleted=len(result.deleted),
+                kept_sequences=plan.keep_sequences,
+                pruned_sequences=[sequence for sequence, _ in result.deleted],
+                reason=(
+                    f"pruned {len(result.deleted)} snapshot row(s); the journal "
+                    f"({plan.journal_sequence} events) can rebuild them"
+                ),
+                decided_by=decided_by,
+            )
+        except InvalidationStoreUnavailable as exc:
+            result.problems.append(
+                "the prune happened but its completion record could not be written: "
+                f"{exc}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            result.problems.append(
+                "the prune happened but its completion record could not be written: "
+                f"{exc}"
             )
         return result
 

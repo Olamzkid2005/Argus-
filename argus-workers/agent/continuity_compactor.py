@@ -564,6 +564,15 @@ class CompactionSnapshotStore:
         """
         raise NotImplementedError
 
+    def close(self) -> None:
+        """Release the handle this store owns, if any.
+
+        PostgreSQL returns pooled connections per call and holds no handle;
+        SQLite keeps one connection. Callers that constructed the store (rather
+        than receiving the process-wide one) should close it when done.
+        """
+        return None
+
 
 class _PostgresSnapshotStore(CompactionSnapshotStore):
     backend = "postgres"
@@ -888,17 +897,36 @@ _snapshot_store: CompactionSnapshotStore | None = None
 _snapshot_store_lock = threading.Lock()
 
 
+def open_snapshot_store(
+    db_path: str | None = None, *, force_backend: str | None = None
+) -> CompactionSnapshotStore:
+    """Open a new snapshot-store handle, never the process-wide singleton.
+
+    The cold reader's guarantee is that its storage handles are independent of
+    the process that wrote the snapshot. ``get_snapshot_store()`` with no
+    arguments returns a cached singleton, which would quietly break that
+    guarantee, so the cold reader uses this constructor instead.
+    """
+    backend = force_backend or ("postgres" if postgres_available() else "sqlite")
+    return (
+        _PostgresSnapshotStore()
+        if backend == "postgres"
+        else _SQLiteSnapshotStore(db_path)
+    )
+
+
 def get_snapshot_store(
     db_path: str | None = None, *, force_backend: str | None = None
 ) -> CompactionSnapshotStore:
-    """Return the snapshot store matching the journal's backend choice."""
+    """Return the snapshot store matching the journal's backend choice.
+
+    Without explicit arguments this is the process-wide cached store, for
+    routine writes. Code that needs an independent handle (the cold reader, a
+    retention worker) calls :func:`open_snapshot_store` instead.
+    """
     backend = force_backend or ("postgres" if postgres_available() else "sqlite")
     if db_path is not None or force_backend is not None:
-        return (
-            _PostgresSnapshotStore()
-            if backend == "postgres"
-            else _SQLiteSnapshotStore(db_path)
-        )
+        return open_snapshot_store(db_path, force_backend=backend)
     global _snapshot_store
     with _snapshot_store_lock:
         if _snapshot_store is None:
@@ -916,7 +944,7 @@ def reset_snapshot_store() -> None:
     with _snapshot_store_lock:
         if _snapshot_store is not None and _snapshot_store.backend == "sqlite":
             try:
-                _snapshot_store.close()  # type: ignore[attr-defined]
+                _snapshot_store.close()
             except Exception:  # pragma: no cover - best-effort cleanup
                 pass
         _snapshot_store = None
