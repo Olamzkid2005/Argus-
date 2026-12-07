@@ -30,6 +30,7 @@ from config.constants import (
 )
 from feature_flags import is_enabled as _ff_enabled
 from llm_service import LLMService
+from runtime.context_budget import ContextBudget, estimate_tokens, fit_within
 from runtime.degradation_awareness import DegradationAwareness, DegradationLevel
 from runtime.engagement_budget import (
     STOP_BUDGET,
@@ -912,7 +913,7 @@ class ReActAgent:
         result += "\n".join(parts)
         return result
 
-    def get_context(self, max_tokens: int = LLM_AGENT_CONTEXT_MAX_TOKENS) -> str:
+    def get_context(self, max_tokens: int | None = None) -> str:
         """
         Build observation history string from tool results.
         Trims to stay under token budget — keeps most recent entries.
@@ -921,6 +922,12 @@ class ReActAgent:
         history entries so the LLM can see CRITICAL/HIGH findings regardless
         of how many tools have run since. Falls back to recent-only truncation
         only when the token budget is exhausted.
+
+        Phase 10: the budget is capped by the 25% context reserve for the
+        configured model (``runtime.context_budget``), so the prompt can never
+        consume the room the next turn needs for its answer, tool results,
+        errors and verification. The reserve is a ceiling, not a target: the
+        configured ``context_max_tokens`` is usually far smaller.
 
         When EngagementState is available, reads from state.observations
         for canonical state tracking. Falls back to self.history.
@@ -932,44 +939,37 @@ class ReActAgent:
         ):
             return self.engagement_state.get_context(max_entries=6)
 
+        budget = ContextBudget.for_model()
+        configured = (
+            max_tokens if max_tokens is not None else LLM_AGENT_CONTEXT_MAX_TOKENS
+        )
+        effective = min(configured, budget.usable)
+
         # Build cumulative summary from full history (Blocker 11 fix)
         summary = self._summarize_historical_findings()
+        summary_tokens = estimate_tokens(summary)
 
         recent = self.history[-6:]  # last 6 entries (up from 5)
-        parts = [f"[{e['role']}]: {e['content']}" for e in recent]
-        context = "\n".join(parts)
+        entry_strings = [f"[{e['role']}]: {e['content']}" for e in recent]
+        fitted, dropped = fit_within(
+            entry_strings, budget_tokens=max(0, effective - summary_tokens)
+        )
+        if dropped:
+            logger.warning(
+                "Context trimmed: %d recent observation(s) dropped to fit the "
+                "%d-token budget (%d of %d tokens reserved for the next turn)",
+                dropped,
+                effective,
+                budget.reserved,
+                budget.window,
+            )
 
-        # Prepend summary if we have one
+        if not fitted:
+            return summary
+        body = "\n".join(fitted)
         if summary:
-            context = summary + "\n\n" + "=== DETAILED OBSERVATIONS (most recent) ===\n" + context
-
-        # Token budget enforcement: keep summary + as many recent entries as fit
-        approx_chars = max_tokens * 4
-        if len(context) > approx_chars:
-            # Keep summary always, then add as many recent observations as fit
-            visible = [summary] if summary else []
-            approx_chars - len("\n\n".join(visible)) if visible else approx_chars
-
-            fitted: list[str] = []
-            for entry in reversed(self.history[:]):
-                entry_str = f"[{entry['role']}]: {entry['content']}"
-                if len("\n".join(fitted)) + len(entry_str) + len("\n".join(visible)) <= approx_chars:
-                    fitted.insert(0, entry_str)
-                else:
-                    break
-
-            if fitted:
-                obs_block = "=== DETAILED OBSERVATIONS (most recent) ===\n" + "\n".join(fitted)
-                if visible:
-                    context = visible[0] + "\n\n" + obs_block
-                else:
-                    context = obs_block
-            elif visible:
-                context = visible[0]
-            else:
-                context = ""
-
-        return context
+            return summary + "\n\n=== DETAILED OBSERVATIONS (most recent) ===\n" + body
+        return body
 
     def set_phase(self, phase: str):
         """Set the current phase to determine which tools to use."""

@@ -189,6 +189,13 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_engagement_closeout.py": ("continuity", "workers", "agent"),
     "test_mcp_lifecycle_methods.py": ("mcp", "continuity"),
     "test_lifecycle_cli.py": ("continuity", "workers"),
+    # Phase 10 failure-to-pass gate: the verification vocabulary is security,
+    # the append-only record is database access, and the `verify` wiring is the
+    # tool surface it replaces the old heuristic on.
+    "test_fix_gate.py": ("security", "tools", "database", "scanning"),
+    # Phase 10 context reserve: the budget primitive is worker runtime, and the
+    # integration cases drive the agent loop's prompt builder.
+    "test_context_budget.py": ("workers", "agent"),
     # Worker health/heartbeat/self-healing. Caught by the import fallback only
     # because it imports tool_core._compat, which is not its subject.
     "test_health_monitor.py": ("workers",),
