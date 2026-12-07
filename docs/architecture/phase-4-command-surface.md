@@ -72,10 +72,21 @@ tool identity this command does not have. The output therefore prints `Target au
 `dispatch_eligible: null` and `dispatch_note`. The command makes no request to the target; a
 policy denial is audited exactly as it would be at dispatch.
 
-A local recon/scan persists its job scope under `engagements.metadata.scope_config`. That record
-is what a run *used*, not what it was *authorized* by, so `scope` prints it in a separate
-`Run scope` block (and `run_scope` in JSON) labelled informational. Authorization still resolves
-only from the recorded authorized scope, the environment allowlist or deny-all.
+Three statements are kept apart, because a run scope is a real authority *where it is
+published*: `ExecutionScopeValidator` accepts a supplied `run_scope` as one of its authorities, and
+`validate_target_scope` falls back to the process-published scope before the environment.
+
+* **Current authorization** — what the resolver and `authorize_target` decide *in this process*;
+  the main block and `--check` report this. The top-level field is
+  `scope_authority_available` ("does a source permit execution in principle"), while `authorized`
+  is reserved for actual target decisions (`targets[].authorized`).
+* **Historical run scope** — the scope a previous local run persisted under
+  `engagements.metadata.scope_config`. It is printed in its own `Run scope` block (and `run_scope`
+  in JSON) with `run_scope_note`, and this process does not re-publish it: turning a historical
+  record into a current authorization is a policy decision, not a report. A fresh CLI process has
+  no published scope, which is why an engagement whose last run carried one can still resolve to
+  deny-all here.
+* **Dispatch eligibility** — the full policy gate, which the command does not evaluate.
 
 ### `recon` — one execution path, not a second one
 
@@ -109,9 +120,13 @@ the result honest:
   port does. A mismatch, or an engagement with no usable target, exits 2: a diff across
   different systems would describe a change *of* system, not *in* one, and its new/fixed
   categories would be meaningless.
-* **Complete data only.** Findings are read page by page (`DIFF_PAGE_SIZE`). A read that hits
-  the safety cap (`MAX_FINDINGS_FOR_DIFF`) or whose paged total disagrees with the store's count
-  is reported as an **incomplete comparison** (exit 1) with nothing presented as a diff.
+* **Complete data only.** Findings are read page by page (`DIFF_PAGE_SIZE`), with a completeness
+  record per engagement — the engine loads each engagement separately, so one overwritten counter
+  would only describe the last read. Each page's reported total is compared with the first page's,
+  and the final loaded count is compared with that total in both directions; a moved total (the
+  store changed under the read), a capped read, or a count mismatch is an **incomplete
+  comparison** (exit 1) with nothing presented as a diff. Reaching the cap exactly when everything
+  has been read is a complete read, not truncation.
 * **No remediation claim.** `fixed` means "present previously, not observed now". The command
   says so in text and in `category_semantics` in JSON, so it cannot be read as a verified fix —
   that claim belongs to the Phase 10 failure-to-pass gate. Unknown engagement ids are refused
@@ -159,7 +174,7 @@ roadmap allows; it is not an omission.
 
 | Module | Tests | Covers |
 |---|---|---|
-| `tests/test_phase4_cli_analyst_commands.py` | 28 | surface counts/filtering/truncation and rejected limits, triage ordering/thresholds/defaulted inputs/scoring failure and rejected limits, chain detection/basis and rejected limits, diff categories/semantics/unknown engagement/load failure, same-target refusal, target normalisation, missing target, truncation refusal, paged read |
+| `tests/test_phase4_cli_analyst_commands.py` | 31 | surface counts/filtering/truncation and rejected limits, triage ordering/thresholds/defaulted inputs/scoring failure and rejected limits, chain detection/basis and rejected limits, diff categories/semantics/unknown engagement/load failure, same-target refusal, target normalisation, missing target, truncation refusal, paged read |
 | `tests/test_phase4_cli_scope_memory_commands.py` | 29 | scope reporting, target-vs-dispatch separation, recorded run scope is visible but not authorizing, denial and unavailable authority, recon dry-run creates nothing, recon uses `run_recon` and propagates failure, journal round-trip for hypotheses/observations, refusals (finding kind, confidence range, empty text), memory-gc inspection/empty state/refusals/unreadable journal, parser registration and `--limit` validation |
 
 Grouping entries were added in `tests/grouping.py`, and
@@ -169,12 +184,12 @@ Grouping entries were added in `tests/grouping.py`, and
 
 ```
 ruff check .                              → All checks passed
-pytest tests/test_phase4_cli_*            → 57 passed
+pytest tests/test_phase4_cli_*            → 60 passed
 pytest test_cli.py test_lifecycle_cli.py
        test_coverage_cli.py
        test_test_grouping.py              → 140 passed
-pytest scope/grouping suites (targeted)   → 323 passed
-security group (no live LLM calls)        → 1280 passed
+pytest scope/grouping suites (targeted)   → 337 passed
+security group (no live LLM calls)        → 1283 passed
 python scripts/test_inventory.py --check  → 0 (inventory regenerated)
 ```
 
@@ -193,7 +208,17 @@ one focused follow-up commit on this branch:
 | 3 | `diff` silently capped findings at 100,000 | paged loader with an explicit cap; a capped or count-mismatched read is "comparison is incomplete" with exit 1 and no diff (`test_a_truncated_read_is_refused_not_reported`, `test_pagination_reads_every_finding`) |
 | 4 | `--limit` accepted zero/negative (negative removes SQLite's bound) | argparse `_positive_int` for `surface`/`chain`/`triage` plus a guard inside each command (`test_read_bounds_reject_zero_and_negative_values`, per-command `test_a_non_positive_limit_is_refused`) |
 | 5 | `memory-gc` printed `INCOMPLETE` for an empty journal while exiting 0 | empty journal is `empty: true`, `reconstruction_incomplete: false`, printed as `Inspection : empty`; unreadable stays incomplete (`test_an_empty_journal_is_empty_not_partial`, `test_json_states_the_report_is_read_only`) |
-| 6 | documentation test counts (17/18/28/45) did not match the files | counts reconciled to 28 + 29 = 57 here and in the roadmap tracker |
+| 6 | documentation test counts (17/18/28/45) did not match the files | counts reconciled here and in the roadmap tracker |
+
+Follow-up pass 2 (same branch, second commit):
+
+| # | Finding | Correction |
+|---|---|---|
+| 7 | `diff` completeness tracked one overwritten counter, so only the last engagement was checked; later pages' reported totals were ignored; `loaded < total` missed `loaded > total` | per-engagement completeness records: every page's total is compared with the first, and the final loaded count is compared with that total in both directions; a moved total is reported as a changed dataset (`test_an_incomplete_second_read_is_not_hidden_by_a_complete_first`) |
+| 8 | reaching the cap at exactly the total refused a complete comparison | the cap is truncation only while findings remain (`offset < reported`); reaching it exactly is complete (`test_reaching_the_cap_exactly_is_a_complete_read`) |
+| 9 | malformed target (`parsed.port` `ValueError`) escaped `normalized_target` | parse errors are caught and return `None`, as the docstring promised (`test_a_malformed_target_is_treated_as_unusable`) |
+| 10 | `scope` reported "Authorized" at top level while a target check was denied; run scope described as "not an authority" | top-level field is `scope_authority_available`, `authorized` is per-target only; run scope is documented as a real authority *when published*, with the persisted record reported as historical and not re-published (renamed test `test_the_recorded_run_scope_is_historical_not_current`) |
+| 11 | tracker numbers (323 / 1280) were stale | tracker now records 337 targeted and 1283 security-group tests, and 60 Phase 4 tests |
 
 ## Deferred, and who owns it
 

@@ -94,7 +94,10 @@ class TestScope:
         assert cmd_scope(args) == 0
         payload = json.loads(capsys.readouterr().out)
         assert payload["policy"] == "allowlist"
-        assert payload["authorized"] is True
+        # ``authorized`` is reserved for target decisions; the top-level status
+        # only says an authority exists.
+        assert payload["scope_authority_available"] is True
+        assert "authorized" not in payload
         assert payload["read_only"] is True
         assert payload["targets"][0]["authorized"] is True
         # A target decision is not a run permit: the payload says which
@@ -115,12 +118,13 @@ class TestScope:
         monkeypatch.setenv("ARGUS_ALLOWED_TARGETS", "demo.test")
         assert cmd_scope(_ns(check=["https://demo.test/x"])) == 0
         out = capsys.readouterr().out
-        assert "Target auth: authorized  (target scope)" in out
+        assert "Authority  : available (an authorization source permits execution)" in out
+        assert "Target auth: not evaluated" not in out
         assert "[IN SCOPE] https://demo.test/x" in out
         assert "Dispatch   : target-scope authorization only" in out
         assert "evaluate_execution_gate" in out
 
-    def test_the_recorded_run_scope_is_reported_but_not_authorizing(self, clean_scope_env, tmp_path, capsys):
+    def test_the_recorded_run_scope_is_historical_not_current(self, clean_scope_env, tmp_path, capsys):
         from database.sqlite_backend import SQLiteEngagementRepo
 
         db_path = str(tmp_path / "assessments.db")
@@ -148,17 +152,23 @@ class TestScope:
         # The run scope is visible for diagnostics...
         assert payload["run_scope"]["mode"] == "allowlist"
         assert payload["run_scope"]["allowed_targets"] == ["https://demo.test"]
-        # ...but it is not an authority: no database scope and no environment
-        # allowlist still resolves to deny_all.
+        # ...but it is the historical record: this process did not publish it,
+        # so the current resolution is still deny_all. A *published* run scope
+        # would be an authority for the run that published it, which the note
+        # states rather than claiming run scopes never authorize.
         assert payload["policy"] == "deny_all"
-        assert payload["authorized"] is False
+        assert payload["scope_authority_available"] is False
+        assert "not re-published by this process" in payload["run_scope_note"]
+        assert "is an authority for that execution" in payload["run_scope_note"]
 
     def test_deny_all_is_reported_as_denied(self, clean_scope_env, capsys):
         assert cmd_scope(_ns(json=True)) == 1
         payload = json.loads(capsys.readouterr().out)
         assert payload["policy"] == "deny_all"
-        assert payload["authorized"] is False
+        assert payload["scope_authority_available"] is False
         assert payload["error"] == ""
+        assert "historical record" in payload["run_scope_note"]
+        assert "ExecutionScopeValidator" in payload["run_scope_note"]
 
     def test_an_unreadable_authority_is_not_an_empty_scope(self, clean_scope_env, monkeypatch, capsys):
         import tools.effective_scope as effective_scope

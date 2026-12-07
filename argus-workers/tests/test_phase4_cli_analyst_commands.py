@@ -341,6 +341,52 @@ class TestDiff:
         assert "comparison is incomplete" in out
         assert "New               :" not in out
 
+    def test_reaching_the_cap_exactly_is_a_complete_read(self, store, capsys, monkeypatch):
+        import json
+
+        import cli.cmd.diff as diff_module
+
+        monkeypatch.setattr(diff_module, "DIFF_PAGE_SIZE", 2)
+        monkeypatch.setattr(diff_module, "MAX_FINDINGS_FOR_DIFF", 2)
+        db_path = store[0]
+        prev = self._seed_engagement(db_path, "https://demo.test", FINDINGS_ENG1[:2])
+        curr = self._seed_engagement(db_path, "https://demo.test", FINDINGS_ENG2[:2])
+        assert cmd_diff(
+            _ns(previous_engagement=prev, current_engagement=curr, db=db_path, json=True)
+        ) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["diff"]["summary"]["total_previous"] == 2
+        assert payload["diff"]["summary"]["total_current"] == 2
+
+    def test_an_incomplete_second_read_is_not_hidden_by_a_complete_first(self, store, capsys, monkeypatch):
+        import cli.cmd.diff as diff_module
+
+        monkeypatch.setattr(diff_module, "DIFF_PAGE_SIZE", 2)
+        monkeypatch.setattr(diff_module, "MAX_FINDINGS_FOR_DIFF", 2)
+        db_path = store[0]
+        prev = self._seed_engagement(db_path, "https://demo.test", FINDINGS_ENG2[:2])
+        curr = self._seed_engagement(db_path, "https://demo.test", FINDINGS_ENG1)
+        assert cmd_diff(
+            _ns(previous_engagement=prev, current_engagement=curr, db=db_path)
+        ) == 1
+        out = capsys.readouterr().out
+        assert "comparison is incomplete" in out
+        assert curr in out or "engagement" in out
+
+    def test_a_malformed_target_is_treated_as_unusable(self, store, capsys):
+        from cli.cmd.diff import normalized_target
+
+        assert normalized_target({"target_url": "https://demo.test:notaport/"}) is None
+        assert normalized_target({"target_url": ""}) is None
+        assert normalized_target({"target_url": "https://demo.test"}) == ("https", "demo.test", 443)
+
+        db_path, ids = store
+        bad = self._seed_engagement(db_path, "https://demo.test:notaport/", FINDINGS_ENG2)
+        assert cmd_diff(
+            _ns(previous_engagement=ids["eng1"], current_engagement=bad, db=db_path)
+        ) == 2
+        assert "records no usable target" in capsys.readouterr().out
+
     def test_pagination_reads_every_finding(self, store, capsys, monkeypatch):
         import json
 

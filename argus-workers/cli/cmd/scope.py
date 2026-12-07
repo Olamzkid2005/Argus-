@@ -25,11 +25,25 @@ policy's expiry, testing windows, authentication requirements and permitted or
 prohibited methods, and it needs a tool identity this command does not have.
 The output says so rather than implying a target check is a run permit.
 
-**Recorded run scope.** A local recon/scan persists its job scope under
-``engagements.metadata.scope_config``. That record is what a run used; it is not
-the authorized scope, so it is printed separately as informational. As before,
-authorization resolves from the recorded authorized scope, the environment
-allowlist or deny-all — never from the run scope.
+**Three different statements, kept apart.** A run scope is a real authority
+where it is *published*: `tools.scope_validator.ExecutionScopeValidator` accepts
+a supplied `run_scope` as one of its two authorities, and `validate_target_scope`
+falls back to the process-published scope (`set_process_scope`) before the
+environment. So the distinction this command reports is:
+
+* **Current authorization** — what `resolve_effective_scope` plus
+  `authorize_target` decide *in this process*, reported in the main block and
+  by `--check`.
+* **Historical run scope** — the scope a previous local run persisted under
+  ``engagements.metadata.scope_config``. It is printed in its own block and is
+  not re-published to authorize a new check: turning a historical record into a
+  current authorization is a policy decision, not a report.
+* **Dispatch eligibility** — the full policy gate, which this command does not
+  evaluate.
+
+A fresh CLI process has no published run scope, which is why an engagement whose
+last run carried one can still resolve to deny-all here. The output says so
+instead of implying the check ignored the authority.
 
 This command never makes a scope decision of its own and never widens one: it
 reports what the existing resolver and authorizer decide.
@@ -44,6 +58,14 @@ import json
 EXIT_AUTHORIZED = 0
 EXIT_DENIED = 1
 EXIT_ERROR = 2
+
+#: Stated beside the historical run scope, so it is not read as the current one.
+RUN_SCOPE_NOTE = (
+    "historical record from the last local run. It is not re-published by this "
+    "process, so --check does not authorize by it; where a run scope IS "
+    "published (set_process_scope / ExecutionScopeValidator(run_scope=...)) it "
+    "is an authority for that execution"
+)
 
 #: Stated beside every check, so a target decision is not read as a run permit.
 DISPATCH_NOTE = (
@@ -94,8 +116,10 @@ def _print_scope(payload: dict) -> None:
     if payload["error"]:
         # An unreadable authority is an outage, not "no scope configured".
         print(f"Authority  : UNAVAILABLE — {payload['error']}")
-    print(f"Target auth: {'authorized' if payload['authorized'] else 'not authorized'}"
-          "  (target scope)")
+    elif payload["scope_authority_available"]:
+        print("Authority  : available (an authorization source permits execution)")
+    else:
+        print("Authority  : deny-all (no source permits any target)")
     if payload["unscoped_allowed"]:
         print("Unscoped   : permitted by ARGUS_ALLOW_UNSCOPED")
     print(f"Fingerprint: {payload['fingerprint'] or '—'}")
@@ -115,12 +139,12 @@ def _print_scope(payload: dict) -> None:
             print(f"  · [{verdict}] {check['target']} — {check['reason']}")
             if check.get("inherited_port"):
                 print(f"      inherits port {check['inherited_port']} from its scope entry")
-    elif payload["authorized"]:
-        print("No --check targets given; add --check <target> to ask about one.")
+    else:
+        print("Target auth: not evaluated — add --check <target> to ask about one")
     print(f"Dispatch   : {payload['dispatch_note']}")
     run_scope = payload["run_scope"]
     if run_scope:
-        print("Run scope  : recorded by the last local run (informational; not an authority)")
+        print(f"Run scope  : {payload['run_scope_note']}")
         print(f"  mode    : {run_scope.get('mode', 'unknown')}")
         for key in ("allowed_targets", "blocked_targets"):
             values = run_scope.get(key) or []
@@ -184,7 +208,10 @@ def cmd_scope(args: argparse.Namespace) -> int:
         "engagement_id": effective.engagement_id,
         "policy": effective.policy,
         "source": effective.source,
-        "authorized": bool(effective.authorized),
+        # "authorized" is reserved for target decisions (per --check entry); this
+        # says only that some authority exists that permits execution in
+        # principle.
+        "scope_authority_available": bool(effective.authorized),
         "unscoped_allowed": bool(effective.unscoped_allowed),
         "fingerprint": effective.fingerprint,
         "domains": list(effective.scope.get("domains", [])),
@@ -196,6 +223,7 @@ def cmd_scope(args: argparse.Namespace) -> int:
         "dispatch_eligible": None,
         "dispatch_note": DISPATCH_NOTE,
         "run_scope": _read_local_run_scope(args, engagement_id),
+        "run_scope_note": RUN_SCOPE_NOTE,
         "read_only": True,
     }
 

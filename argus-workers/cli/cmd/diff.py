@@ -60,12 +60,18 @@ def normalized_target(engagement: dict[str, Any]) -> tuple[str, str, int] | None
     ).strip()
     if not raw:
         return None
-    parsed = urlsplit(raw if "//" in raw else f"//{raw}")
-    host = (parsed.hostname or "").strip().lower()
+    try:
+        parsed = urlsplit(raw if "//" in raw else f"//{raw}")
+        host = (parsed.hostname or "").strip().lower()
+        scheme = (parsed.scheme or "").lower()
+        # ``parsed.port`` raises ValueError for a non-numeric or out-of-range
+        # port, and urlsplit can raise for an unbalanced IPv6 bracket. The
+        # docstring promises None for an unusable target, so it is caught here.
+        port = parsed.port
+    except ValueError:
+        return None
     if not host:
         return None
-    scheme = (parsed.scheme or "").lower()
-    port = parsed.port
     if port is None:
         port = _DEFAULT_PORTS.get(scheme, 0)
     return (scheme, host, int(port))
@@ -84,42 +90,86 @@ def _local_engine(db_path: str):
         def __init__(self, path: str) -> None:
             super().__init__(db_url=None)
             self._path = path
-            self.loaded = 0
-            self.reported_total = 0
-            self.truncated = False
-            self.truncation_detail = ""
+            #: One completeness record per engagement, keyed by engagement id.
+            #: ``diff()`` calls the loader once per engagement, so a single
+            #: overwritten pair of counters would describe only the last one.
+            self.loads: dict[str, dict] = {}
 
         def _load_findings(self, engagement_id: str) -> dict[str, dict]:
             from database.sqlite_backend import SQLiteFindingRepo
 
+            record: dict = {
+                "total": None,       # reported total on the first page
+                "page_totals": [],   # before and after each page
+                "loaded": 0,
+                "truncated": False,
+                "detail": "",
+            }
+            self.loads[engagement_id] = record
             findings: dict[str, dict] = {}
             offset = 0
-            total: int | None = None
             repo = SQLiteFindingRepo(self._path)
             try:
                 while True:
                     page, reported = repo.get_findings_by_engagement(
                         engagement_id, limit=DIFF_PAGE_SIZE, offset=offset
                     )
-                    if total is None:
-                        total = int(reported)
+                    reported = int(reported)
+                    # A total that moves between pages means the store changed
+                    # under the read; the comparison is not against one dataset.
+                    record["page_totals"].append(reported)
+                    if record["total"] is None:
+                        record["total"] = reported
                     for finding in page:
                         findings[self.fingerprint(finding)] = finding
                     offset += len(page)
                     if len(page) < DIFF_PAGE_SIZE:
                         break
-                    if offset >= MAX_FINDINGS_FOR_DIFF:
-                        self.truncated = True
-                        self.truncation_detail = (
-                            f"stopped after {offset} of {total} findings "
+                    # Reaching the cap exactly when everything has been read is
+                    # a complete read, not truncation.
+                    if offset >= MAX_FINDINGS_FOR_DIFF and offset < reported:
+                        record["truncated"] = True
+                        record["detail"] = (
+                            f"stopped after {offset} of {reported} findings "
                             f"(cap {MAX_FINDINGS_FOR_DIFF})"
                         )
                         break
             finally:
                 repo.close()
-            self.loaded = offset
-            self.reported_total = total or 0
+            record["loaded"] = offset
             return findings
+
+        def incomplete_reason(self) -> str:
+            """Why the comparison cannot be called complete, or ``""``.
+
+            Checked per engagement, so a complete second read cannot hide an
+            incomplete first one.
+            """
+            for engagement_id, record in self.loads.items():
+                total = record["total"]
+                totals = sorted(set(record["page_totals"]))
+                if total is None:
+                    return (
+                        f"findings for engagement {engagement_id} could not be "
+                        "counted"
+                    )
+                if len(totals) > 1:
+                    return (
+                        f"engagement {engagement_id} changed while it was read "
+                        f"(reported total moved between {totals[0]} and "
+                        f"{totals[-1]}); the comparison is not against one dataset"
+                    )
+                if record["truncated"]:
+                    return (
+                        f"engagement {engagement_id}: {record['detail']}; the "
+                        "dataset was not fully loaded"
+                    )
+                if record["loaded"] != total:
+                    return (
+                        f"engagement {engagement_id}: read {record['loaded']} of "
+                        f"{total} findings"
+                    )
+            return ""
 
     return _Engine(db_path)
 
@@ -168,19 +218,13 @@ def build_diff(
             "the comparison could not be made: findings for one or both "
             "engagements could not be read"
         )
-    if engine.truncated:
+    reason = engine.incomplete_reason()
+    if reason:
         return None, (
             "the comparison is incomplete — "
-            f"{engine.truncation_detail}; the dataset was not fully loaded, so "
-            "new/fixed/persistent categories would be misleading. Nothing was "
-            "reported as a diff"
-        )
-    if engine.loaded < engine.reported_total:
-        return None, (
-            "the comparison is incomplete — read "
-            f"{engine.loaded} of {engine.reported_total} findings while the "
-            "engagements were being compared (the store changed during the "
-            "read). Re-run it; nothing was reported as a diff"
+            f"{reason}. Nothing was reported as a diff; re-run it, or narrow "
+            "the engagements, rather than reading new/fixed/persistent "
+            "categories from a partial dataset"
         )
     return diff, ""
 
