@@ -25,6 +25,7 @@ from cli.cmd import (
     scan,
     scope,
     surface,
+    timeline,
     trends,
     triage,
     verify,
@@ -619,6 +620,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     memory_gc_parser.add_argument("--db", "-d", default=None, help="SQLite database path")
 
+    # argus timeline
+    timeline_parser = subparsers.add_parser(
+        "timeline",
+        help=(
+            "Reconstruct an engagement's recorded execution timeline "
+            "(read-only; does not replay commands)"
+        ),
+    )
+    timeline_parser.add_argument("engagement_id", help="Engagement UUID")
+    timeline_parser.add_argument(
+        "--json", action="store_true", help="Emit the full timeline document as JSON"
+    )
+    timeline_parser.add_argument(
+        "--markdown", action="store_true", help="Emit the timeline as Markdown"
+    )
+    timeline_parser.add_argument(
+        "--output", "-o", default=None, help="Write the export to this file"
+    )
+    timeline_parser.add_argument(
+        "--local", action="store_true",
+        help="Read the local SQLite continuity journal",
+    )
+    timeline_parser.add_argument(
+        "--db", "-d", default=None, help="SQLite continuity journal path"
+    )
+
     return parser
 
 
@@ -659,6 +686,7 @@ def main() -> int:
         "triage": triage.cmd_triage,
         "remember": remember.cmd_remember,
         "memory-gc": memory_gc.cmd_memory_gc,
+        "timeline": timeline.cmd_timeline,
     }
 
     cmd_fn = commands.get(args.command)

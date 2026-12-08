@@ -24,6 +24,7 @@ refusing to re-execute an action whose outcome is unknown.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any
@@ -41,9 +42,13 @@ from agent.continuity_memory import (
 )
 from agent.continuity_repository import (
     ACTION_AMBIGUOUS,
+    AGENT_COMPLETED,
+    AGENT_PAUSED,
+    AGENT_RESUMED,
     AGENT_STARTED,
     CONTEXT_RECORDED,
     LLM_DECISION,
+    MAX_TEXT_LENGTH,
     OBSERVATION_RECORDED,
     PLAN_RECORDED,
     PLAN_STEP_SKIPPED,
@@ -496,9 +501,19 @@ class ContinuitySession:
         outcome: str = "",
         phase: str = "",
         verification: dict | None = None,
+        duration_ms: int | None = None,
+        exit_code: int | None = None,
+        timed_out: bool = False,
+        error: str = "",
+        evidence_refs: list[dict] | None = None,
+        execution_id: str = "",
         secrets: list[str] | tuple[str, ...] | None = None,
     ) -> ContinuityEvent:
         """Record the execution outcome before anyone acknowledges it."""
+        if timed_out:
+            # A timeout is never a success, even when the caller passed True by
+            # default. The timeline derives its status from this flag first.
+            success = False
         payload: dict[str, Any] = {
             "success": bool(success),
             "summary": summary,
@@ -509,6 +524,20 @@ class ContinuitySession:
             payload["outcome"] = outcome
         if verification:
             payload["verification"] = verification
+        # Execution facts the timeline needs. Only values the caller actually
+        # observed are recorded: a missing duration is not "0 ms".
+        if duration_ms is not None:
+            payload["duration_ms"] = int(duration_ms)
+        if exit_code is not None:
+            payload["exit_code"] = int(exit_code)
+        if timed_out:
+            payload["timed_out"] = True
+        if error:
+            payload["error"] = str(error)[:MAX_TEXT_LENGTH]
+        if evidence_refs:
+            payload["evidence_refs"] = list(evidence_refs)
+        if execution_id:
+            payload["execution_id"] = str(execution_id)
         return self.journal.append(
             self.identity.engagement_id,
             TOOL_COMPLETED,
@@ -547,19 +576,113 @@ class ContinuitySession:
     ) -> int:
         """Record structured observations with per-observation idempotency."""
         written = 0
-        for index, observation in enumerate(observations):
+        for observation in observations:
             payload = dict(observation)
             payload["continuity_id"] = self.identity.continuity_id
+            # A retried observe must dedupe, but two different observation
+            # batches for one action must not: keying only by index made the
+            # second batch collide with the first and disappear. The identity
+            # excludes the volatile timestamp and envelopes, so a retry with a
+            # fresh observed_at still matches the original observation.
+            volatile = {"observed_at", "created_at", "continuity_id", "id"}
+            identity = {
+                key: value
+                for key, value in payload.items()
+                if key not in volatile
+            }
+            digest = hashlib.sha256(
+                json.dumps(identity, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:20]
             self.journal.append(
                 self.identity.engagement_id,
                 OBSERVATION_RECORDED,
                 phase=phase,
                 action_id=action_id,
                 payload=payload,
-                idempotency_key=f"obs:{action_id}:{index}",
+                idempotency_key=f"obs:{action_id}:{digest}",
             )
             written += 1
         return written
+
+    def record_end(
+        self,
+        *,
+        outcome: str,
+        reason: str = "",
+        phase: str = "",
+        evidence_refs: list[dict] | None = None,
+    ) -> ContinuityEvent:
+        """Record that this logical execution ended, and how.
+
+        A journal that simply stops is interrupted, not completed; only this
+        event turns the run into a finished one. The outcome is recorded as the
+        caller stated it (``completed``, ``failed``, ``cancelled``,
+        ``interrupted``, ``unknown``) and is never promoted to success.
+        """
+        payload: dict[str, Any] = {
+            "outcome": str(outcome or "unknown"),
+            "reason": str(reason or ""),
+            "continuity_id": self.identity.continuity_id,
+        }
+        if evidence_refs:
+            payload["evidence_refs"] = list(evidence_refs)
+        return self.journal.append(
+            self.identity.engagement_id,
+            AGENT_COMPLETED,
+            phase=phase,
+            payload=payload,
+            idempotency_key=f"end:{self.identity.continuity_id}",
+        )
+
+    def record_paused(
+        self,
+        *,
+        reason: str,
+        action_id: str = "",
+        phase: str = "",
+        tool: str = "",
+    ) -> ContinuityEvent:
+        """Record an operator/worker pause. Resuming clears it in memory."""
+        return self.journal.append(
+            self.identity.engagement_id,
+            AGENT_PAUSED,
+            phase=phase,
+            action_id=action_id or "",
+            tool=tool or "",
+            payload={
+                "reason": str(reason or "paused"),
+                "continuity_id": self.identity.continuity_id,
+            },
+            idempotency_key=(
+                f"paused:{self.identity.continuity_id}:"
+                f"{action_id or phase or 'run'}"
+            ),
+        )
+
+    def record_resumed(
+        self,
+        *,
+        covered_through_sequence: int,
+        session_id: str = "",
+        phase: str = "",
+        reason: str = "recovered from the durable journal",
+    ) -> ContinuityEvent:
+        """Record that a fresh worker adopted this execution's recorded state."""
+        return self.journal.append(
+            self.identity.engagement_id,
+            AGENT_RESUMED,
+            phase=phase,
+            session_id=session_id,
+            payload={
+                "covered_through_sequence": int(covered_through_sequence),
+                "reason": str(reason),
+                "continuity_id": self.identity.continuity_id,
+            },
+            idempotency_key=(
+                f"resumed:{self.identity.continuity_id}:"
+                f"{int(covered_through_sequence)}"
+            ),
+        )
 
     def record_context(
         self,
@@ -628,3 +751,44 @@ class ContinuitySession:
                 }
             )
         return ambiguous
+
+
+def record_engagement_end(
+    engagement_id: str,
+    *,
+    outcome: str,
+    reason: str = "",
+    journal: ContinuityJournal | None = None,
+) -> ContinuityEvent | None:
+    """Append an end event for an engagement that already has history.
+
+    Closeout is the producer. An engagement with no journal events never
+    started a ReAct run, so inventing an ``agent_completed`` row for it would
+    create a history that did not happen. The continuity id comes from the
+    recorded start, not from a new identity.
+    """
+    from agent.continuity_repository import open_continuity_journal
+
+    owned = journal is None
+    journal = journal or open_continuity_journal()
+    try:
+        if int(journal.last_sequence(engagement_id)) == 0:
+            return None
+        starts = journal.events(engagement_id, event_types=[AGENT_STARTED])
+        continuity_id = ""
+        if starts:
+            # A closeout ends the most recent run, not the first one from an
+            # earlier restart under the same engagement.
+            continuity_id = str((starts[-1].payload or {}).get("continuity_id", ""))
+        identity = resolve_identity(
+            engagement_id, continuity_id or default_continuity_id(engagement_id)
+        )
+        return ContinuitySession(identity, journal).record_end(
+            outcome=outcome, reason=reason
+        )
+    finally:
+        if owned:
+            try:
+                journal.close()
+            except Exception:  # pragma: no cover - best-effort cleanup
+                pass

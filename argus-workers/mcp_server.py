@@ -2193,6 +2193,23 @@ class MCPServer:
                     continuity.identity.continuity_id,
                     recovery.problems,
                 )
+                # A refusal to resume is a durable pause, not an ending: the
+                # partial history must stay open for reconciliation. Recording
+                # it keeps the timeline from looking like a clean stop.
+                try:
+                    continuity.record_paused(
+                        reason=(
+                            "continuity reconstruction is incomplete; run paused "
+                            "pending reconciliation"
+                        ),
+                        phase=str(params.get("phase", "") or ""),
+                    )
+                except Exception as pause_error:  # noqa: BLE001 - refusal stands
+                    logger.warning(
+                        "Could not record the pause for %s: %s",
+                        continuity.identity.continuity_id,
+                        pause_error,
+                    )
                 return {
                     "error": (
                         "continuity reconstruction is incomplete; refusing to resume "
@@ -2285,6 +2302,21 @@ class MCPServer:
                     "done": False,
                 },
             )
+
+        if recovery is not None and recovery.recovered and continuity is not None:
+            # One resume event per recovered position. A retried init for the
+            # same position is idempotent; a later restart records a new one.
+            try:
+                continuity.record_resumed(
+                    covered_through_sequence=recovery.memory.covered_through_sequence,
+                    session_id=session_id,
+                    phase=str(params.get("phase", "") or ""),
+                    reason=recovery.authorization_reason,
+                )
+            except Exception as exc:  # noqa: BLE001 - recovery already succeeded
+                logger.warning(
+                    "Session %s: could not record the resume event: %s", session_id, exc
+                )
 
         if continuity is not None:
             continuity.record_start(
@@ -3285,6 +3317,21 @@ class MCPServer:
             action_id=params.get("action_id", "") or "",
         )
         structured = [observation.to_dict() for observation in observations]
+        # An AEE execution carries its own execution id. Recording it as a
+        # structured observation is what pairs the broker's egress verdicts
+        # (which carry the same id) with this action in the timeline.
+        execution_ref = ""
+        if isinstance(result_payload, dict):
+            execution_ref = str(result_payload.get("execution_id") or "")
+        if execution_ref:
+            structured.append(
+                {
+                    "kind": "execution_ref",
+                    "value": execution_ref,
+                    "source_tool": params.get("tool", ""),
+                    "action_id": params.get("action_id", "") or "",
+                }
+            )
         verification = params.get("verification")
         if isinstance(verification, dict) and verification:
             # The completion event is written at dispatch; verification arrives
@@ -3351,6 +3398,17 @@ class MCPServer:
             )
             try:
                 if action_id and action_id not in continuity.completed_action_ids():
+                    observed_duration = params.get("durationMs")
+                    observed_exit = (
+                        result_payload.get("exit_code")
+                        if isinstance(result_payload, dict)
+                        else None
+                    )
+                    observed_evidence = (
+                        result_payload.get("artifact_refs")
+                        if isinstance(result_payload, dict)
+                        else None
+                    )
                     completed_event = continuity.record_tool_completed(
                         action_id=action_id,
                         tool=params.get("tool", ""),
@@ -3360,6 +3418,33 @@ class MCPServer:
                         outcome=str(params.get("outcome") or ""),
                         phase=getattr(session, "phase", "") or "",
                         verification=verification if isinstance(verification, dict) else None,
+                        duration_ms=(
+                            int(observed_duration)
+                            if isinstance(observed_duration, (int, float))
+                            and not isinstance(observed_duration, bool)
+                            else None
+                        ),
+                        exit_code=(
+                            int(observed_exit)
+                            if isinstance(observed_exit, int)
+                            and not isinstance(observed_exit, bool)
+                            else None
+                        ),
+                        timed_out=bool(
+                            params.get("timedOut")
+                            or (
+                                isinstance(result_payload, dict)
+                                and result_payload.get("status") == "timed_out"
+                            )
+                            or params.get("outcome") == "timed_out"
+                        ),
+                        error=str(params.get("error") or ""),
+                        evidence_refs=(
+                            [ref for ref in observed_evidence if ref]
+                            if isinstance(observed_evidence, list)
+                            else None
+                        ),
+                        execution_id=execution_ref,
                     )
                     durable_sequence = completed_event.sequence
                 elif action_id:
@@ -3614,6 +3699,48 @@ class MCPServer:
                 if entry.engagement_id == engagement_id
             ]
         return payload
+
+    def handle_execution_timeline(self, params: dict) -> dict:
+        """Read-only chronological reconstruction of an engagement's execution.
+
+        This is inspection, never replay: no tool is dispatched, no command is
+        repeated and no outcome is inferred. ``replay_performed`` is always
+        false. The JSON document is produced by the same builder the CLI uses.
+        """
+        from agent.execution_timeline import build_execution_timeline
+
+        params = params or {}
+        engagement_id = str(params.get("engagement_id") or "")
+        if not engagement_id:
+            return {
+                "error": "engagement_id is required",
+                "read_only": True,
+                "replay_performed": False,
+            }
+        try:
+            timeline = build_execution_timeline(engagement_id)
+        except ValueError as exc:
+            return {
+                "error": str(exc),
+                "read_only": True,
+                "replay_performed": False,
+            }
+        except Exception as exc:  # noqa: BLE001 - reported, not hidden
+            logger.warning("Timeline reconstruction failed for %s: %s", engagement_id, exc)
+            return {
+                "error": f"timeline reconstruction failed: {exc}",
+                "read_only": True,
+                "replay_performed": False,
+            }
+        if str(params.get("format") or "json").lower() == "markdown":
+            return {
+                "engagement_id": engagement_id,
+                "format": "markdown",
+                "markdown": timeline.to_markdown(),
+                "read_only": True,
+                "replay_performed": False,
+            }
+        return timeline.to_dict()
 
     def handle_blitz_phase(self, params: dict) -> dict:
         """Run one assessment phase through the adaptive Blitz supervisor.
@@ -4424,6 +4551,9 @@ def main():
                     isinstance(result, dict)
                     and (result.get("error") or result.get("isError"))
                 )
+                meta = result.get("meta") if isinstance(result, dict) else {}
+                data = (meta or {}).get("data") if isinstance(meta, dict) else {}
+                data = data if isinstance(data, dict) else {}
                 continuity.record_tool_completed(
                     action_id=action_id,
                     tool=name,
@@ -4434,6 +4564,25 @@ def main():
                         else "dispatch completed"
                     ),
                     outcome="failed" if failed else "",
+                    duration_ms=(
+                        int(data["duration_ms"])
+                        if isinstance(data.get("duration_ms"), (int, float))
+                        else None
+                    ),
+                    exit_code=(
+                        int(data["exit_code"])
+                        if isinstance(data.get("exit_code"), int)
+                        and not isinstance(data.get("exit_code"), bool)
+                        else None
+                    ),
+                    timed_out=data.get("status") == "timed_out",
+                    error=str(result.get("error") or "")[:4000] if failed else "",
+                    evidence_refs=(
+                        data.get("artifact_refs")
+                        if isinstance(data.get("artifact_refs"), list)
+                        else None
+                    ),
+                    execution_id=str(data.get("execution_id") or ""),
                 )
             except Exception as exc:
                 logger.error(
@@ -4470,6 +4619,11 @@ def main():
     transport.register("agent_init", handle_agent_init)
     transport.register("agent_next", handle_agent_next)
     transport.register("agent_observe", handle_agent_observe)
+
+    def handle_execution_timeline(params):
+        return server.handle_execution_timeline(params)
+
+    transport.register("execution_timeline", handle_execution_timeline)
 
     def handle_graph_claim_intent(params):
         return server.handle_graph_claim_intent(params)
