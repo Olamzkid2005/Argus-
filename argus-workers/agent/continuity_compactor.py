@@ -1224,6 +1224,55 @@ class ContinuityCompactor:
             start_memory=snapshot.to_memory(),
         )
 
+    def verify_snapshot(self, snapshot: CompactionSnapshot) -> tuple[bool, list[str]]:
+        """Prove a stored snapshot still equals the journal at its own boundary.
+
+        Recovery must not trust a snapshot that ``latest()`` returned: a row can
+        be truncated, altered or written by a different schema. This performs
+        the structural validation the compactor already applies before writing,
+        then compares the snapshot's projection with a full replay that stops at
+        the sequence the snapshot claims to cover.
+
+        Returns ``(ok, problems)``. It never repairs or rewrites the snapshot;
+        a mismatch is reported so the caller can fall back to the journal or
+        refuse to treat the snapshot as usable memory.
+        """
+        problems: list[str] = []
+        try:
+            report = validate_snapshot(snapshot, policy=self.policy)
+        except Exception as exc:  # noqa: BLE001 - a bad row must not crash recovery
+            return False, [f"snapshot validation failed: {exc}"]
+        problems.extend(report.problems)
+        if problems:
+            return False, problems
+
+        boundary = int(snapshot.covered_through_sequence or 0)
+        if boundary < 1:
+            return False, ["snapshot covers no journal sequence"]
+
+        try:
+            full = ContinuityMemory(self.journal, None).reconstruct(
+                snapshot.engagement_id, up_to_sequence=boundary
+            )
+        except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+            return False, [f"journal replay at the snapshot boundary failed: {exc}"]
+        if full.problems:
+            return False, [f"journal replay at the snapshot boundary: {p}" for p in full.problems]
+        if full.covered_through_sequence < boundary:
+            return False, [
+                f"journal replay stopped at sequence {full.covered_through_sequence}, "
+                f"before the snapshot boundary {boundary}"
+            ]
+
+        restored = self.reconstruct_from_snapshot(snapshot, up_to_sequence=boundary)
+        differences = _state_differences(full.memory, restored.memory)
+        if differences:
+            return False, [
+                "snapshot differs from the journal at its boundary: "
+                + ", ".join(differences)
+            ]
+        return True, []
+
     def reconstruct_latest(self, engagement_id: str) -> ReconstructionResult | None:
         """Reconstruct using the newest snapshot, or None when there is none."""
         latest = self.snapshot_store.latest(engagement_id)

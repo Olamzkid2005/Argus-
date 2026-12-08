@@ -2407,6 +2407,18 @@ class MCPServer:
             "outstanding_action": (
                 recovery.outstanding_action if recovery is not None else None
             ),
+            # The only durable memory a model may receive. It is rendered from
+            # the filtered view after a completed invalidation pass; absent when
+            # that could not be established.
+            "memory_context": (
+                recovery.memory_context if recovery is not None else None
+            ),
+            "memory_context_available": bool(
+                recovery is not None and recovery.memory_context is not None
+            ),
+            "snapshot_verified": (
+                recovery.snapshot_verified if recovery is not None else None
+            ),
             "plan": plan["tool_order"],
             "reasoning": plan["reasoning"],
             "phase": params.get("phase", ""),

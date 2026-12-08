@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agent.continuity_compactor import (
@@ -33,6 +33,7 @@ from agent.continuity_compactor import (
     ContinuityCompactor,
     get_snapshot_store,
 )
+from agent.continuity_context import ContextReconstructor
 from agent.continuity_memory import (
     ContinuityMemory,
     ContinuityUnavailable,
@@ -159,6 +160,16 @@ class RecoveryOutcome:
     #: stays the complete record for audit; a consumer that renders knowledge
     #: into the next decision must render from this view.
     usable_memory: EngagementMemory | None = None
+    #: The rendered, filtered continuity packet a model may receive. ``None``
+    #: means no filtered packet could be established; callers must not fall back
+    #: to the raw ``memory``.
+    memory_context: str | None = None
+    #: False when the persisted snapshot failed its journal-boundary check and
+    #: recovery came from the journal instead.
+    snapshot_verified: bool = True
+    snapshot_problems: list[str] = field(default_factory=list)
+    #: False when invalidation could not complete. The context is then ``None``.
+    invalidation_complete: bool = True
 
     @property
     def has_invalidations(self) -> bool:
@@ -179,6 +190,11 @@ class RecoveryOutcome:
             "outstanding_action": self.outstanding_action,
             "covered_through_sequence": self.memory.covered_through_sequence,
             "invalidations": list(self.invalidations),
+            "memory_context": self.memory_context,
+            "memory_context_available": self.memory_context is not None,
+            "snapshot_verified": self.snapshot_verified,
+            "snapshot_problems": list(self.snapshot_problems),
+            "invalidation_complete": self.invalidation_complete,
             "usable_counts": (
                 None
                 if self.usable_memory is None
@@ -250,10 +266,21 @@ class ContinuitySession:
         different answers, and neither is "a fresh engagement".
         """
         problems: list[str] = []
+        snapshot_problems: list[str] = []
+        snapshot_verified = True
         latest = self.snapshot_store.latest(self.identity.engagement_id)
         try:
             if latest is not None:
-                result = self.compactor.reconstruct_from_snapshot(latest)
+                snapshot_verified, snapshot_problems = self.compactor.verify_snapshot(latest)
+                if snapshot_verified:
+                    result = self.compactor.reconstruct_from_snapshot(latest)
+                else:
+                    # Never trust a questionable projection. Fall back to the
+                    # record itself; the caller still gets an explicit report
+                    # that the snapshot was not used.
+                    result = ContinuityMemory(self.journal, None).reconstruct(
+                        self.identity.engagement_id
+                    )
             else:
                 result = ContinuityMemory(self.journal, None).reconstruct(
                     self.identity.engagement_id
@@ -270,6 +297,8 @@ class ContinuitySession:
                 authorization_ok=False,
                 authorization_reason="continuity unavailable",
                 problems=[str(exc)],
+                snapshot_verified=False,
+                snapshot_problems=snapshot_problems,
             )
 
         memory = result.memory
@@ -320,17 +349,38 @@ class ContinuitySession:
 
         invalidations: list[dict] = []
         usable_memory: EngagementMemory | None = None
+        memory_context: str | None = None
+        invalidation_complete = True
         if recovered and self.invalidator is not None:
             try:
                 report = self.invalidator.evaluate(memory, scope=self.scope)
                 invalidations = [
                     item.to_dict() for item in report.decisions if not item.trusted
                 ]
-                usable_memory = report.usable_memory(memory)
+                invalidation_complete = bool(
+                    getattr(report, "inspection_complete", True)
+                )
+                if invalidation_complete:
+                    usable_memory = report.usable_memory(memory)
+                    # Render from the filtered copy and require a completed
+                    # invalidation report. No path below falls back to memory.
+                    memory_context = ContextReconstructor().render(
+                        replace(result, memory=usable_memory),
+                        invalidations=report,
+                        require_filtered=True,
+                    )
+                else:
+                    problems.append(
+                        "memory invalidation inspection was incomplete; the "
+                        "reconstructed memory is not usable for model context"
+                    )
             except Exception as exc:  # noqa: BLE001 - a resume must not hinge on this
+                invalidation_complete = False
+                usable_memory = None
+                memory_context = None
                 problems.append(
                     f"memory invalidation could not be evaluated: {exc}; the "
-                    "reconstructed memory was not filtered"
+                    "reconstructed memory is not usable for model context"
                 )
 
         return RecoveryOutcome(
@@ -348,6 +398,10 @@ class ContinuitySession:
             outstanding_action=outstanding,
             invalidations=invalidations,
             usable_memory=usable_memory,
+            memory_context=memory_context,
+            snapshot_verified=snapshot_verified,
+            snapshot_problems=snapshot_problems,
+            invalidation_complete=invalidation_complete,
         )
 
     # -- lifecycle writes --
