@@ -157,6 +157,19 @@ The fourth previously reported failure was:
 
 It passed in isolation, indicating shared singleton or collection-order contamination rather than a stable isolated defect.
 
+**Root cause found and fixed (2026-12-07).** That was not the only order-dependent failure. On the
+Phase 10 worktree, `test_reproduction_engine.py::TestSupportedCategoriesRequireAuthorization` and
+`test_execution_timeout.py::TestExecutionClockPersistence` failed only in a combined run and passed
+in isolation. Cause: `celery_app`/`dispatch_task` run `load_dotenv()` at import, and python-dotenv
+searches *upward* from the file. The worktree has no `argus-workers/.env`, so the search loaded the
+main checkout's `.env` and injected `ARGUS_ALLOW_UNSCOPED=1` into the process, turning "scope must
+block this" into an allow. `tests/conftest.py` now blocks dotenv for the whole test session and
+restores the authorization/execution environment variables after every test. The same run exposed
+nine `test_orchestrator_integration.py` failures from a `psycopg2` stub that omitted
+`psycopg2.sql`; the stub is complete again. After both fixes the four locally runnable groups
+passed 3,779 tests with 0 failures (183 skipped, because database-dependent tests no longer inherit
+the `.env`'s `DATABASE_URL` — the same selection CI runs).
+
 ### 2. Autonomous execution is not fully proven
 
 Argus has agent, planner, MCP, and replan components, but code existence is not equivalent to end-to-end autonomy.
@@ -872,8 +885,7 @@ The following still require real organizational action:
 
 The highest-value sequence is (dependency order, current as of 2026-12-06):
 
-1. **Phase 6 — engagement policy envelope** (awaiting merge on
-   `feat/phase-6-engagement-policy-envelope`): structured, enforced engagement rules — testing
+1. **Phase 6 — engagement policy envelope** (merged as PR #56, `04da9ca7`, 2026-12-06): structured, enforced engagement rules — testing
    windows, authentication conditions, data handling, evidence retention — on top of the existing
    scope, AEE and egress controls. Its stated limits are: AEE egress is validated statically, not
    confined (`NetworkPolicy.TARGET_ONLY_STATIC`); AEE rate limiting is one slot per script
@@ -884,6 +896,13 @@ The highest-value sequence is (dependency order, current as of 2026-12-06):
 3. **Phase 9 — security coverage taxonomy**, extracted from the source and consuming Phase 2's
    versioned threat mappings.
 4. **Phase 10 — observation/finding deduplication and the failure-to-pass verification gate.**
+   The gate has landed on `feat/phase-10-verification-orchestration` (2026-12-07): a fixed claim
+   now needs a new observation recorded after the claim, under the baseline's procedure, with
+   captured evidence. Blocked, inconclusive, unsupported, incomplete, replayed and unrecorded
+   attempts are unproven, and the record is append-only. Continuous monitoring no longer closes a
+   finding from absence: `scan_diff_engine` reports `not_observed` unless the gate confirms a fix.
+   The 25% context reserve also landed (`runtime/context_budget.py`, wired into
+   `ReactAgent.get_context`). Still open: observation deduplication across tools/workers/passes.
 5. **Phase 3 — memory invalidation and cold-reader verification** (gated on Phase 10).
 6. **Phase 11 — integration and hardening.**
 7. Prove the complete scan path with provisioned binaries against controlled vulnerable targets,

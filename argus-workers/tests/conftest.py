@@ -14,7 +14,43 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-import pytest
+
+def _block_dotenv_in_tests() -> None:
+    """Keep a developer's ``.env`` out of the test process.
+
+    ``celery_app`` and ``dispatch_task`` call ``load_dotenv()`` at import time,
+    and python-dotenv searches *upward* from the calling file. On a worktree
+    checkout there is no ``argus-workers/.env``, so that search reaches the
+    main checkout's ``.env`` and loads it — including ``ARGUS_ALLOW_UNSCOPED=1``,
+    which then flips every later scope check to allow and turns a "must block"
+    assertion into a pass-through. Under one particular randomised order the
+    reproduction-engine tests therefore failed while passing in isolation.
+
+    Test configuration comes from the tests and from the environment that runs
+    them, never from an inherited ``.env``; a test that wants a variable sets
+    it explicitly with ``monkeypatch``.
+    """
+    try:
+        import dotenv
+        import dotenv.main
+    except ImportError:  # pragma: no cover - optional dependency
+        return
+
+    def _no_dotenv(*args, **kwargs):
+        return False
+
+    def _no_dotenv_file(*args, **kwargs):
+        return ""
+
+    dotenv.load_dotenv = _no_dotenv
+    dotenv.main.load_dotenv = _no_dotenv
+    dotenv.find_dotenv = _no_dotenv_file
+    dotenv.main.find_dotenv = _no_dotenv_file
+
+
+_block_dotenv_in_tests()
+
+import pytest  # noqa: E402 - after the dotenv block
 
 logger = logging.getLogger(__name__)
 
@@ -395,6 +431,43 @@ LIVE_MODEL_HOSTS = (
     # unmocked call would bill a real key. Block it like any other provider.
     "api.refuseless.com",
 )
+
+
+#: Environment variables that change authorization or execution behaviour. A
+#: test that writes one with ``os.environ`` instead of ``monkeypatch`` leaks it
+#: into every later test in the same process. An inherited
+#: ``ARGUS_ALLOW_UNSCOPED=1`` once turned a "scope must block this" assertion
+#: into an allow, and a stale ``DATABASE_URL`` pointed later tests at a server
+#: that had already been torn down — both surfaced only under one particular
+#: randomised order.
+_SECURITY_ENV_VARS: tuple[str, ...] = (
+    "ARGUS_ALLOW_UNSCOPED",
+    "ARGUS_AUTONOMOUS",
+    "ARGUS_AUTO_APPROVE",
+    "ARGUS_SCOPE_MODE",
+    "ARGUS_ALLOWED_TARGETS",
+    "ARGUS_LOCAL_MODE",
+    "DATABASE_URL",
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_security_environment():
+    """Restore authorization/execution env vars after every test.
+
+    This is a leak *guard*, not a replacement for ``monkeypatch``: a test still
+    has to clean up its own environment, but a missed cleanup can no longer
+    decide a later test's scope or database. Autouse (and therefore set up
+    before any requested fixture) so the snapshot is the state the test
+    inherited, not the state a database fixture installed for it.
+    """
+    saved = {key: os.environ.get(key) for key in _SECURITY_ENV_VARS}
+    yield
+    for key, value in saved.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
 
 
 @pytest.fixture(autouse=True)

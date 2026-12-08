@@ -67,8 +67,20 @@ def run_scan_diff(
         )
         profile = profile_repo.get_profile(org_id, domain) if domain else None
 
-        # Compute diff
-        diff_result = engine.diff(prev_engagement_id, new_engagement_id, profile)
+        # Compute diff. Phase 10: a finding that is absent from this scan is not
+        # a verified fix. Only a failure-to-pass verdict may place it in the
+        # `fixed` category, and only that category is auto-closed below.
+        from runtime.fix_gate_store import gate_verdict_resolver
+
+        fix_verdicts = gate_verdict_resolver(
+            (new_engagement_id, prev_engagement_id)
+        )
+        diff_result = engine.diff(
+            prev_engagement_id,
+            new_engagement_id,
+            profile,
+            fix_verdicts=fix_verdicts,
+        )
 
         # Auto-close fixed findings via batch UPDATE (1 query vs N queries)
         fixed_ids = [
@@ -112,6 +124,11 @@ def run_scan_diff(
             diff_result["summary"]["fixed_count"],
             diff_result["summary"]["regressed_count"],
             diff_result["summary"]["severity_changed_count"],
+        )
+        logger.info(
+            "Diff for %s: %d not observed (not auto-closed without a gate verdict)",
+            domain or new_engagement_id,
+            diff_result["summary"].get("not_observed_count", 0),
         )
 
         return {

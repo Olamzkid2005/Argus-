@@ -431,13 +431,44 @@ categories. The merged Phase 9 code honours that interface; nothing in Phase 2 i
 | VDH/VVS mapped onto the Argus lifecycle | Not present. The source expansions of VDH/VVS are not established in-tree | **Missing** (needs source inspection first) |
 | Observation deduplication across tools/workers/passes | Fingerprinting exists (`ScanDiffEngine._fingerprint`, `pgvector_repository.py` embeddings); `continuity_memory.py` avoids re-adding a duplicate sighting | **Partial** |
 | Finding deduplication preserving distinct evidence | `test_continuity_contracts.py` asserts identical title+endpoint with different ids stay two findings, and the same id twice is one finding | **Implemented** (tests prove the distinction) |
-| Failure-to-pass verification gate (fail → issue → fix → re-run → new evidence → status) | `cli/cmd/verify.py` re-verifies findings and writes a remediation diff report; no gate that blocks a "fixed" claim without a new observation | **Partial** |
+| Failure-to-pass verification gate (fail → issue → fix → re-run → new evidence → status) | `runtime/fix_gate.py::evaluate` decides fixed/still-present/unproven from a reproduced baseline plus observations recorded **after** the claim; `runtime/fix_gate_store.py` keeps the chain append-only (`050_remediation_gate.sql`), and `cli/cmd/verify.py` reads its verdict back from that record instead of relabelling a non-reproduction | **Implemented** (2026-12-07) |
 | Persist state before parallel work | `runtime/state_cache.py`, `runtime/engagement_state.py`, `checkpoint_manager.py`, memory high-water mark | **Implemented** |
-| 25% context reserve | TS `packages/opencode/src/session/compaction.ts` reserves 25% of the usable window; nothing equivalent found in the Python path | **Partial** — present in TUI, absent in workers |
+| 25% context reserve | `runtime/context_budget.py` (`ContextBudget`, model-window table, `LLM_CONTEXT_WINDOW` override, `fit_within`) caps `ReactAgent.get_context` by the reserve; the TUI keeps its own `overflow.ts`/`compaction.ts` implementation | **Implemented** (2026-12-07) |
 | Model-independent orchestration with per-stage selection | `llm_client.py` is provider-agnostic; stage-based selection not verified | **Partial** |
 
-**Gap to close:** the failure-to-pass gate (the substantive gap; it needs a new evidence record per
-attempt, not a status edit) and the Python-side context reserve.
+**Implementation record (2026-12-07, `feat/phase-10-verification-orchestration`).** The
+failure-to-pass gate landed: `runtime/fix_gate.py` (deterministic, fail-closed vocabulary),
+`runtime/fix_gate_store.py` (PostgreSQL and SQLite backends), migration
+`050_remediation_gate.sql`, and `cli/cmd/verify.py` rebuilt on it. Contract and limits:
+[`phase-10-verification-gate.md`](./phase-10-verification-gate.md). The two tables refuse
+`UPDATE` and `DELETE`, so a failed attempt cannot be rewritten into a pass — "a new evidence
+record per attempt, not a status edit" is a schema rule, not a convention. A separate record was
+necessary because `verification_results` reuses a row for an identical payload digest, which would
+make a genuine post-fix re-check indistinguishable from a replay.
+
+`argus verify` no longer labels a non-reproduction as fixed. It captures the claim instant before
+re-executing, derives the baseline through `verifier_provenance_error`, records the observation, and
+reads the verdict back from the store, so an unrecorded attempt cannot be reported fixed. Findings
+without a reproduced baseline are reported unproven rather than fixed.
+
+Continuous monitoring was the second producer of `fixed`: `scan_diff_engine.py` now reports a
+finding absent from a scan as `not_observed` (reported, never closed) and keeps `fixed` for
+findings the gate confirms, so `tasks/diff.py` only auto-closes a gate-verified fix. An unreadable
+remediation store resolves to "not fixed".
+
+Local verification: 63 gate tests, 22 tooling tests, 6 grouping tests and the 2 scan-diff tests
+pass; `tests/test_cli.py` passes (74); ruff is clean; `docs/testing/test-inventory.md` was
+regenerated; and an `argus verify` smoke run on temporary SQLite stores reported one gated fix and
+one unproven finding. CI has not run.
+
+The **context reserve** also landed: `runtime/context_budget.py` holds back 25% of the model's
+window (a floor — a larger output cap raises it, a smaller one never lowers it, and a ratio outside
+`(0, 1)` is refused), resolves provider windows with an `LLM_CONTEXT_WINDOW` override and a
+conservative fallback, and `ReactAgent.get_context` budgets against `min(configured cap, usable)`.
+The trim is now a pure, contiguous `fit_within`; the previous inline loop computed the summary's
+cost and discarded the result.
+
+**Remaining Phase 10 item:** observation deduplication across tools/workers/passes (still partial).
 
 ---
 
@@ -445,8 +476,8 @@ attempt, not a status edit) and the Python-side context reserve.
 
 Depends entirely on Phases 1–10. The plan's review checklist (one execution boundary, one scope
 enforcement mechanism, memory cannot bypass evidence, discovery reflects real tools) is already
-satisfied for scope and AEE, and is **not** satisfied for memory death conditions and the fix gate,
-because those do not yet exist. Phase 6 has landed; no work starts here until Phases 3 and 10 land.
+satisfied for scope and AEE, and is now satisfied for the fix gate (Phase 10). It remains
+unsatisfied for memory death conditions (Phase 3), because those do not yet exist. Phase 6 has landed; no work starts here until Phases 3 and 10 land.
 
 ---
 
@@ -598,7 +629,7 @@ than a performance problem.
 | 6 — Engagement policy | **Merged and verified** (PR #56, `04da9ca7`, 2026-12-06) | `feat/phase-6-engagement-policy-envelope` | #56 (merged) | PR #56 green; post-merge `master` green (`ce248ef8`) | Structured, versioned policy resolved from `engagements.metadata.engagement_policy` (`runtime/engagement_policy.py`) and enforced at `authorize_target`, both tool-dispatch paths, every AEE script dispatch, preflight, external transmission and evidence retention. Remaining: the redaction audit across log sites; AEE `TargetOnly` network confinement is refused as unavailable; rate limits are a lower-only clamp on the existing per-host limiter |
 | 7 — Lifecycle | **Merged and verified** (PR #57, `443311b3`, 2026-12-06) | `feat/p7-context-lifecycle` | #57 (merged) | PR #57 green; post-merge `master` green (`ce248ef8`) | Stage-scoped context (`agent/context_stages.py`, `agent/context_boundary.py`), read-only pre-gate and duplicate-work gate (`runtime/pre_gate.py`), engagement closeout with a durable retryable record (`runtime/closeout.py`, `runtime/closeout_store.py`, migration `049_engagement_closeout.sql`), terminal-path wiring, `engagement_lifecycle` MCP tool and `argus lifecycle` CLI. Cleanup persists evidence before destroying a workspace; cancellation is not completion |
 | 9 — Coverage taxonomy | **Merged and verified** (PR #58, `ec994f3b`, 2026-12-06) | `feature/phase-9-security-coverage-taxonomy` | #58 (merged) | PR #58 green; post-merge `master` green (`ce248ef8`) | 14 domains / 59 objectives (39 supported, 11 planned, 9 unsupported), pinned framework cross-references, reviewed Phase 8 capability mappings, deterministic coverage engine with separate capability/execution/evidence/verified dimensions, `argus coverage`, `coverage_report` MCP tool, migration `049_coverage_objective_states.sql`. 109 focused tests; ruff and generator check pass. Open: S11 six-gap failure-mode mapping, bounty accounting, dashboard, automatic planner consumption, SQLite ledger |
-| 10 — Verification orchestration | Partially implemented | `feat/p6-evidence-verification-contracts` (merged) | — | — | Evidence-driven verification contracts landed: `contracts/verification_contracts.json` (13 contracts), migration `048_verification_contracts.sql`, `database/verification_provenance.py`, `tools/verification_agent.py`, `docs/conformance/evidence-verification-contracts-conformance.md`. Still open per the Phase 10 matrix: the failure-to-pass gate and the Python-side 25% context reserve |
+| 10 — Verification orchestration | **Implemented** (2026-12-07) — fix gate and context reserve | `feat/phase-10-verification-orchestration` | — | targeted suites green; full suite and GitHub CI not run | Failure-to-pass gate: `runtime/fix_gate.py` + append-only `runtime/fix_gate_store.py` + `050_remediation_gate.sql`, wired into `argus verify`; scan-diff auto-close now requires a gate verdict; 63 gate tests. Context reserve: `runtime/context_budget.py` wired into `ReactAgent.get_context`; 33 tests. Evidence-driven verification contracts landed: `contracts/verification_contracts.json` (13 contracts), migration `048_verification_contracts.sql`, `database/verification_provenance.py`, `tools/verification_agent.py`, `docs/conformance/evidence-verification-contracts-conformance.md`. Still open: the Python-side 25% context reserve and observation deduplication |
 | 3 — Memory | **Implemented on branch; correction pass applied** (2026-12-07) | `feat/phase-3-memory-invalidation` | — | targeted suites green; full suite and GitHub CI not run | Journal, checkpointed continuity and compaction already existed (`042`–`046`). Added `agent/memory_invalidation.py` (four death rules + fail-closed `unverifiable`, closed vocabulary, completion-gated evidence), `agent/memory_invalidation_store.py` and migration `050_memory_invalidation.sql` (append-only in PostgreSQL and SQLite, idempotent verdicts), `agent/memory_cold_reader.py` (independent replay at the snapshot boundary, content-field provenance, tail verification, separate-process test), `agent/memory_retention.py` (dry-run plan with a real journal-rebuild proof, confirmed prune of superseded snapshots only), and `RecoveryOutcome.usable_memory`/`invalidations`. Correction pass fixed normal-tail false rejection, local append-only enforcement, missing-completion evidence, retention rebuildability, IPv6 ports and generation counting. 166 passed / 10 skipped across the memory, retention and continuity suites; PostgreSQL-only checks remain skipped locally |
 | 2 — Threat intelligence | **Merged and verified** (PR #51; on `master` since `eee9a112`) | `feat/phase-2-threat-intelligence` | #51 (merged) | green on `dc8895c7` | `contracts/threat_vocabulary.json` (ATT&CK Enterprise v20.1, 45 techniques, 12 rules), `detection/{vocabulary,mapping,products,cve,footprint}.py`, per-finding CVE applicability (`474154ae`), PostgreSQL first-insert protection. No CVE-specific verification contract exists, so CVE findings correctly stop at `PENDING` |
 | 1 — Testing | **Complete** | `test/phase-1-testing-and-reliability` | #47 (merged) | Merged to `master` at `65c4636c`; PR-head CI green at `8c1494e3` | Eight failures root-caused and fixed; timing baseline recorded; mock-boundary invariants added; isolation reviewed; live model calls blocked in both suites. Phase 0 (#45) and Phase 8 (#46) landed as its ancestors |
@@ -727,13 +758,22 @@ Grouped `security`, `workers`, `agent`; the published inventory was regenerated.
 | PostgreSQL | `pg_dsn` drops and recreates an isolated schema at setup and teardown, and `assert_isolated` refuses a DSN that is not recognisably a test database. | `tests/conftest.py`, `tests/continuity_support.py` |
 | Model egress (Python) | Autouse fixture blocks provider hostnames unless the test opts in with `live_llm`, so a mocked model is never silently replaced by a live one. No test in the suite is marked `live_llm`; only the guard's own test asserts the block. | `tests/conftest.py::_refuse_live_model_calls` |
 | Model egress (TUI) | The Bun preload deleted most provider keys but left `LLM_API_KEY`, and `doctor --online` pings real endpoints — a configured machine could spend credits during a test run. It now deletes `LLM_API_KEY`/`LLM_PROVIDER` and throws on any provider host in `fetch` unless `ARGUS_TEST_ALLOW_LIVE_LLM=1`. | `Argus-Tui/packages/opencode/test/preload.ts` |
-| Env leakage | No session-wide `os.environ` scrubbing beyond the continuity DB; tests that set scope/auth env vars use `monkeypatch` (auto-restored). | spot-check of `test_execution_scope_authority.py`, `test_mcp_server.py` |
+| Env leakage | Autouse `_restore_security_environment` restores `ARGUS_ALLOW_UNSCOPED`, `ARGUS_SCOPE_MODE`, `ARGUS_ALLOWED_TARGETS`, `ARGUS_AUTONOMOUS`, `ARGUS_AUTO_APPROVE`, `ARGUS_LOCAL_MODE` and `DATABASE_URL` after every test, so a test that writes `os.environ` directly cannot decide a later test's scope or database. | `tests/conftest.py::_restore_security_environment` |
+| `.env` leakage | `celery_app`/`dispatch_task` call `load_dotenv()` at import, and python-dotenv searches *upward* from the file. On a worktree with no `argus-workers/.env` that search reached the main checkout's `.env` and injected `ARGUS_ALLOW_UNSCOPED=1` mid-run, turning "scope must block this" into an allow. The suite now replaces `load_dotenv`/`find_dotenv` with no-ops before any test module is imported. | `tests/conftest.py::_block_dotenv_in_tests` |
 | Order independence | `pytest-randomly` is a declared dev dependency; CI runs the suite three times with seeds 101/202/303 in separate processes. | `requirements-dev.txt`, `.github/workflows/lint.yml` |
 | Group independence | Each group runs in its own pytest process via `scripts/run_test_groups.py`; measured locally: security 986 passed / 69s, agent 773 passed + 5 skipped / 64s, mcp 362 passed + 5 skipped / 27s (the single failure in security/mcp was the timing-baseline test before its file existed). | `scripts/run_test_groups.py`, this run |
 
 No collection-order contamination was observed in the three CI seeds or the local per-group
 runs. The earlier >10-minute `group_tools` outlier remains unexplained; see the limitation in
 Phase 1A.
+
+**Post-review finding (2026-12-07).** A worktree run of the four locally runnable groups did
+surface one instance: `test_reproduction_engine.py::TestSupportedCategoriesRequireAuthorization`
+and `test_execution_timeout.py::TestExecutionClockPersistence` failed only in combination. Both
+were symptoms of the `.env` leak in the table above: once `celery_app` had been imported, the
+developer's `ARGUS_ALLOW_UNSCOPED=1` was in the process for every later test. Blocking dotenv and
+restoring the security env vars per test removed the cause; the four groups then passed 3,779 tests
+with 0 failures. This is a local worktree result, not a CI record.
 
 ### Phase 1 verification
 

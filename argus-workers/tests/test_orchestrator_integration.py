@@ -28,6 +28,10 @@ def mock_heavy_deps():
         sys.modules,
         {
             "psycopg2": MagicMock(),
+            # base.py imports ``from psycopg2.sql import SQL, Identifier``; a
+            # stub without the ``sql`` submodule is not a package and the
+            # import fails before any test can run.
+            "psycopg2.sql": MagicMock(),
             "psycopg2.extras": MagicMock(),
             "psycopg2.extensions": MagicMock(),
             "redis": MagicMock(),

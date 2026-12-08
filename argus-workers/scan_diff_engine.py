@@ -36,6 +36,10 @@ class ScanDiffEngine:
 
     CAT_NEW = "new"
     CAT_FIXED = "fixed"
+    #: Present in the previous scan, absent from the current one, and *not*
+    #: confirmed fixed by the failure-to-pass gate (Phase 10). Reported, never
+    #: auto-closed: absence from a scan is not a verified fix.
+    CAT_NOT_OBSERVED = "not_observed"
     CAT_REGRESSED = "regressed"
     CAT_PERSISTENT = "persistent"
     CAT_SEVERITY_CHANGED = "severity_changed"
@@ -219,12 +223,14 @@ class ScanDiffEngine:
         return {
             "new": [],
             "fixed": [],
+            "not_observed": [],
             "regressed": [],
             "persistent": [],
             "severity_changed": [],
             "summary": {
                 "new_count": 0,
                 "fixed_count": 0,
+                "not_observed_count": 0,
                 "regressed_count": 0,
                 "persistent_count": 0,
                 "severity_changed_count": 0,
@@ -235,11 +241,41 @@ class ScanDiffEngine:
             },
         }
 
+    @staticmethod
+    def classify_absent_finding(finding: dict, fix_verdicts: Any = None) -> str:
+        """Which category a finding absent from the current scan belongs to.
+
+        Absence is a comparison result, not a verified fix. Only a
+        failure-to-pass verdict of ``fixed`` (from :mod:`runtime.fix_gate`)
+        moves a finding into ``CAT_FIXED``; everything else is
+        ``CAT_NOT_OBSERVED``, which is reported but must not close a finding.
+
+        Args:
+            finding: The previous-scan finding.
+            fix_verdicts: A mapping of finding id to verdict, or a callable that
+                resolves one. ``None`` means no verdict is available, so
+                nothing is called fixed.
+        """
+        finding_id = str(finding.get("id") or "")
+        if not finding_id:
+            # Without an id a verdict cannot be matched to this finding, so it
+            # stays not-observed however the caller's mapping is keyed.
+            return ScanDiffEngine.CAT_NOT_OBSERVED
+        if callable(fix_verdicts):
+            verdict = fix_verdicts(finding_id)
+        else:
+            verdict = (fix_verdicts or {}).get(finding_id, "")
+        if str(verdict or "").strip().lower() == "fixed":
+            return ScanDiffEngine.CAT_FIXED
+        return ScanDiffEngine.CAT_NOT_OBSERVED
+
     def diff(
         self,
         prev_id: str | None,
         curr_id: str,
         profile: dict | None = None,
+        *,
+        fix_verdicts: Any = None,
     ) -> dict:
         """Compare findings between two engagements.
 
@@ -247,21 +283,27 @@ class ScanDiffEngine:
             prev_id: Previous engagement ID. None means first scan (no previous).
             curr_id: Current engagement ID (must exist)
             profile: Optional target profile for fixed/regressed detection
+            fix_verdicts: Per-finding failure-to-pass verdicts (a mapping or a
+                resolver callable). A finding absent from the current scan is
+                only ``fixed`` when the gate says so; otherwise it is
+                ``not_observed`` and must not be auto-closed.
 
         Returns:
-            Diff dict with categories: new, fixed, regressed, persistent,
-            severity_changed, and summary stats.
+            Diff dict with categories: new, fixed, not_observed, regressed,
+            persistent, severity_changed, and summary stats.
         """
         if prev_id is None:
             return {
                 "new": [],
                 "fixed": [],
+                "not_observed": [],
                 "regressed": [],
                 "persistent": [],
                 "severity_changed": [],
                 "summary": {
                     "new_count": 0,
                     "fixed_count": 0,
+                    "not_observed_count": 0,
                     "regressed_count": 0,
                     "persistent_count": 0,
                     "severity_changed_count": 0,
@@ -285,6 +327,7 @@ class ScanDiffEngine:
         result: dict[str, Any] = {
             self.CAT_NEW: [],
             self.CAT_FIXED: [],
+            self.CAT_NOT_OBSERVED: [],
             self.CAT_REGRESSED: [],
             self.CAT_PERSISTENT: [],
             self.CAT_SEVERITY_CHANGED: [],
@@ -376,7 +419,8 @@ class ScanDiffEngine:
                     break
                 if any_real_persistent:
                     continue
-            result[self.CAT_FIXED].append(prev[fp])
+            finding = prev[fp]
+            result[self.classify_absent_finding(finding, fix_verdicts)].append(finding)
 
         # Changed: in both but severity differs
         for fp in curr_fps & prev_fps:
@@ -397,6 +441,7 @@ class ScanDiffEngine:
         result["summary"] = {
             "new_count": len(result[self.CAT_NEW]),
             "fixed_count": len(result[self.CAT_FIXED]),
+            "not_observed_count": len(result[self.CAT_NOT_OBSERVED]),
             "regressed_count": len(result[self.CAT_REGRESSED]),
             "persistent_count": len(result[self.CAT_PERSISTENT]),
             "severity_changed_count": len(result[self.CAT_SEVERITY_CHANGED]),
