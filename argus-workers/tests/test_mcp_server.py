@@ -481,15 +481,23 @@ class TestCallToolBinaryValidation:
         result = server.call_tool("agent-tool")
         assert result["isError"] is False
 
-    def test_binary_check_cached_per_tool(self, mocker):
+    def test_binary_check_cached_per_tool(self, mocker, tmp_path):
         """Binary check is cached so repeated calls for the same tool are fast."""
         import sys
         INIT_TOOL_CHECKS = len(MCPServer.CRITICAL_TOOLS)
-        mock_which = mocker.patch("mcp_server.resolve_tool_binary", return_value=sys.executable)
+        # ``call_tool`` deliberately skips the binary check for a command named
+        # exactly ``python3``. The interpreter's basename depends on the
+        # runner (`python3` in a venv, `python` on the hosted toolcache), so a
+        # stable alias is used to exercise the check on every platform.
+        alias = tmp_path / "argus-test-binary"
+        alias.symlink_to(sys.executable)
+        mock_which = mocker.patch(
+            "mcp_server.resolve_tool_binary", return_value=str(alias)
+        )
         server = MCPServer(tools_dir="/tmp/nonexistent_tools_dir_xyz")
         server.register_tool(ToolDefinition(
             name="test",
-            command=sys.executable,
+            command=str(alias),
             args=["-c", "print('hello')"],
         ))
 

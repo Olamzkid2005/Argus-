@@ -1595,6 +1595,23 @@ class TestProductionDrainAndFlags:
         )
         assert len(queued_before) >= 2
 
+        # The production drain discovers only the first 100 engagements with
+        # queued work, ordered by scope id. This shared database still holds
+        # queued rows from earlier tests, so once that backlog crosses the
+        # bound this fresh engagement can be left out and the drain legitimately
+        # reports zero turns. Clear the leftovers so the test exercises the
+        # drain, not the discovery bound.
+        import psycopg2
+
+        with psycopg2.connect(os.environ["DATABASE_URL"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM graph_outbox "
+                    "WHERE scope_type = 'graph' AND status = 'queued' "
+                    "AND scope_id <> %s",
+                    (engagement_id,),
+                )
+
         # The exact callable the Celery beat schedule registers, executed
         # eagerly in-process against the real database (no injected dispatch).
         from tasks.graph_planner import drain_planner_outbox_task
