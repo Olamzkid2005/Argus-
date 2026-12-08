@@ -22,6 +22,9 @@ next occurrence.
 | `47061606362` (push to `master`) | `d2a56385` | `144098529478` | exit 143 | stops after `workflows handler` pass |
 | `46918958904` (push to `master`) | pre-AEE | `143595230869` | exit 143 | stops after `workflows handler` pass |
 | `47083554809` (dispatch, same tree) | `d2a56385` | `144173913438` | **success (3m15s)** | full suite, JUnit report published |
+| `47986320982` (push to `master`) | `d9d63a2f` | `147207822820` | exit 1, **one real failure** | `edge-cases.test.ts` “enters degraded mode …” timed out at its 10s budget |
+| `47987842100` (push to `master`) | `af45ccb2` | `147212812621` | exit 143 | stops at the end of the `Run argus unit tests` step; no `(fail)`, no JUnit report |
+| `48091960407` (dispatch, same tree) | `af45ccb2` | `147568189856` | exit 1, **one real failure** | `evidence-flow.test.ts` “EvidenceCollector saves response artifact to disk” timed out (details below) |
 
 Two of the failures contain the runner's own message:
 
@@ -31,6 +34,57 @@ Two of the failures contain the runner's own message:
 That message is emitted by the Actions runner, not by Bun or the test suite.
 The job was not cancelled (`conclusion: failure`, `Complete job: success`), and
 the next run of the *same tree* passed.
+
+## Two distinct failure modes (2026-12-08)
+
+The 2026-12-08 occurrences on `master` separate this into two problems that must not be
+conflated.
+
+**1. A real test hang, fixed.** `d9d63a2f` failed `unit (linux)` with exit 1 and a genuine
+failure: `test/argus/regression/edge-cases.test.ts` → “enters degraded mode after the maximum
+failed restart attempts” hit its 10s budget. Entering degraded mode schedules a real 60s recovery
+cooldown, and each failed recovery reschedules another, so the test's async resources stayed open
+long after its assertions finished in milliseconds. `af45ccb2` sets
+`ARGUS_DEGRADED_RECOVERY_COOLDOWN_MS=1000` (the supervisor's minimum) for that case and restores
+the previous value afterwards; the case now passes locally in ~4 ms and no longer appears in any
+CI log.
+
+**2. A delayed timeout, not yet explained.** The exit-143 run on `af45ccb2` was followed by a
+`workflow_dispatch` of the *same tree* ([`48091960407`](https://github.com/Olamzkid2005/Argus-/actions/runs/48091960407)),
+which failed on a different test:
+
+```
+15:20:29.164  (pass) … saves request artifact to disk [39.74ms]
+15:22:23.261  (fail) … saves response artifact to disk [114091.75ms]
+              ^ this test timed out after 30000ms.
+15:22:23.261  (pass) … captures screenshot to disk [3.82ms]
+```
+
+Measured from the job log rather than inferred:
+
+| Measurement | Value |
+|---|---|
+| Tests in the job | 2,105 |
+| Tests slower than 5s | 4 — the four reporter lines of that one failure |
+| Slowest passing test | 3.12s (LLM report batching, concurrency-limited) |
+| Test that ran immediately after the failure | 3.82ms |
+| Wall time from the previous test to the failure being reported | 114.10s |
+| Bun's configured per-test timeout | 30s |
+
+So one operation stalled for ~114s while every other test in the same process ran at normal
+speed, and Bun's own 30s timeout was reported 84s late. `saveResponse` is a
+`checkStorageLimit` → `mkdir` → `writeFile` sequence on a freshly created temp directory with no
+synchronous work in it, so the code does not explain the stall; a process that is frozen and then
+rescheduled does explain both the late timer *and* the fast tests around it. That remains a
+hypothesis, not a measurement — the runner's own scheduling is not visible from the job log. The
+lever it points at is `bun test` running all 146 files in parallel on a shared runner
+(`--concurrency` is not set), which no local run reproduces.
+
+**What this changes about the runbook.** Step 4 previously said “a pass on an unchanged tree is
+the expected signature of a preempted/recycled runner”. That no longer holds: two consecutive runs
+of `af45ccb2` both failed, on two different tests, both timeout-shaped. A re-dispatch now
+separates a code failure (same test fails again) from an environment failure (a different test
+times out), but it no longer proves the tree is green.
 
 ## What was ruled out
 
@@ -91,3 +145,9 @@ The termination could not be reproduced locally: the full suite (122 files,
 from the hosted runner points to an external shutdown; no repository change can
 prevent a VM-level termination. The deadline fix above is the only code-level
 contributor that could be reproduced and removed.
+
+Re-measured 2026-12-08 on this workstation, the whole suite ran 2,158 tests across 146 files in
+654s with 3 failures, all of them terminal-spawning e2e cases that are environment-gated
+(`launcher.test.ts` skips under `CI=true`; `cli-doctor.test.ts` is not gated and hangs for 150s on
+macOS, which is a separate local-only finding). No 100s-scale stall appeared locally in any run, so
+the delayed-timeout mode above is still only observable on the hosted runner.

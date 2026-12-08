@@ -19,6 +19,15 @@
 > `05e9c07d` (policy enforcement and coverage gaps), `0ecd3040` (launcher cleanup assertion),
 > `074baf9f` (keychain read length and stale SQLite handles) and `ce248ef8` (doctor cold-start
 > budget).
+>
+> **Re-check 2026-12-08 (`master` `af45ccb2`):** Phases 3, 4 and 10 are merged into `master`
+> (`76490afb`, `5647988c`, `85e8b7c9`). Phase 11's hard prerequisites are therefore satisfied and
+> it is unblocked; the tracker rows for those three phases, which still read "Implemented"/"on
+> branch", are corrected here. The merge status is the only thing this re-check closes — no
+> remaining item listed per phase below was closed by it. CI was checked the same day against the
+> GitHub API: the merges are not unverified — the pushed tip `85e8b7c9` is green in both
+> workflows — but the current head is not green; see the scope note under §8's CI baseline for
+> what failed and why.
 
 Audit date: 2026-12-04 · Branch: `master` (`5c9e96bb`) · Source plan: [`docs/Argus_Architecture_Implementation_Plan.md`](../Argus_Architecture_Implementation_Plan.md)
 
@@ -196,7 +205,7 @@ recorded in the contract itself, not assumed.
 | Backward-compatible migrations | `database/migrations/`, `runtime/migration.py` | **Implemented** (schema-level; memory-record compatibility not separately verified) |
 
 **Closed 2026-12-07, two correction passes applied.** The invalidation model, the cold reader and
-bounded retention are implemented on `feat/phase-3-memory-invalidation`. The first review
+bounded retention are implemented and merged into `master` (`76490afb`, 2026-12-08). The first review
 correction pass fixed the cold reader treating normal journal-tail growth as corruption, added
 SQLite append-only triggers, required explicit `completed: true` before verification can testify,
 proved journal rebuildability before retention deletes anything, widened snapshot comparison to
@@ -209,7 +218,9 @@ cold-reader contract, the consumer contract and the retention/deletion boundary 
 [`phase-3-memory-invalidation.md`](./phase-3-memory-invalidation.md). Phase 4's `memory-gc`
 surface remains Phase 4 work: it must call `MemoryRetention.plan()` by default and
 `apply(confirm=True)` only for an explicit destructive invocation, rather than own deletion
-semantics itself. Phase 11 must consume the filtered `usable_memory` view, must never fall back
+semantics itself. As merged, `memory-gc` inspects sizes and refuses `--apply` with an
+explanation, so it neither plans a prune nor owns deletion semantics; wiring it to
+`MemoryRetention.plan()` is still open. Phase 11 must consume the filtered `usable_memory` view, must never fall back
 to unfiltered memory when validity is unknown, and must ensure the memory passed a
 snapshot-integrity check against the journal before it reaches a model context.
 
@@ -217,7 +228,7 @@ snapshot-integrity check against the journal before it reaches a model context.
 
 ### Phase 4 — Unified Argus command surface (S6)
 
-**Status: implemented on `feat/phase-4-command-surface` (2026-12-07).** The eight missing
+**Status: implemented (2026-12-07) and merged into `master` (`5647988c`, 2026-12-08).** The eight missing
 commands are thin wrappers over services that already existed; no service, schema or
 authorisation path was added. The table keeps the audit's observations and records what closed
 each row. Command inventory, exit-code contract, per-command boundaries and the verification
@@ -436,7 +447,7 @@ categories. The merged Phase 9 code honours that interface; nothing in Phase 2 i
 | 25% context reserve | `runtime/context_budget.py` (`ContextBudget`, model-window table, `LLM_CONTEXT_WINDOW` override, `fit_within`) caps `ReactAgent.get_context` by the reserve; the TUI keeps its own `overflow.ts`/`compaction.ts` implementation | **Implemented** (2026-12-07) |
 | Model-independent orchestration with per-stage selection | `llm_client.py` is provider-agnostic; stage-based selection not verified | **Partial** |
 
-**Implementation record (2026-12-07, `feat/phase-10-verification-orchestration`).** The
+**Implementation record (2026-12-07; merged into `master` on 2026-12-08 at `85e8b7c9`).** The
 failure-to-pass gate landed: `runtime/fix_gate.py` (deterministic, fail-closed vocabulary),
 `runtime/fix_gate_store.py` (PostgreSQL and SQLite backends), migration
 `050_remediation_gate.sql`, and `cli/cmd/verify.py` rebuilt on it. Contract and limits:
@@ -459,7 +470,7 @@ remediation store resolves to "not fixed".
 Local verification: 63 gate tests, 22 tooling tests, 6 grouping tests and the 2 scan-diff tests
 pass; `tests/test_cli.py` passes (74); ruff is clean; `docs/testing/test-inventory.md` was
 regenerated; and an `argus verify` smoke run on temporary SQLite stores reported one gated fix and
-one unproven finding. CI has not run.
+one unproven finding. CI ran on the pushed tip `85e8b7c9`: `lint` ([47984642602](https://github.com/Olamzkid2005/Argus-/actions/runs/47984642602)) and `Python Workers (full suite)` ([47984642628](https://github.com/Olamzkid2005/Argus-/actions/runs/47984642628)) are both green there.
 
 The **context reserve** also landed: `runtime/context_budget.py` holds back 25% of the model's
 window (a floor — a larger output cap raises it, a smaller one never lowers it, and a ratio outside
@@ -475,9 +486,18 @@ cost and discarded the result.
 ### Phase 11 — Integration, hardening and validation
 
 Depends entirely on Phases 1–10. The plan's review checklist (one execution boundary, one scope
-enforcement mechanism, memory cannot bypass evidence, discovery reflects real tools) is already
-satisfied for scope and AEE, and is now satisfied for the fix gate (Phase 10). It remains
-unsatisfied for memory death conditions (Phase 3), because those do not yet exist. Phase 6 has landed; no work starts here until Phases 3 and 10 land.
+enforcement mechanism, memory cannot bypass evidence, discovery reflects real tools) is satisfied
+for scope and AEE, for the fix gate (Phase 10) and for memory death conditions (Phase 3).
+**Status: unblocked, not started.** Phases 3 and 10 merged into `master` on 2026-12-08
+(`76490afb`, `85e8b7c9`), so the ordering constraint this section named no longer holds.
+
+The integration work itself has not been scoped or scheduled, and nothing here claims a
+whole-programme validation has run. Two items it inherits are still open on their own phases:
+observation deduplication across tools/workers/passes (Phase 10) and the log-redaction audit
+(Phase 6). Its memory constraint must also be met by consumption, not by declaration — Phase 3
+states that this phase must use the filtered `usable_memory` view, never fall back to unfiltered
+memory, and require a snapshot-integrity check against the journal before memory reaches a model
+context.
 
 ---
 
@@ -502,7 +522,7 @@ Phase 0  (this document)
   │    └─ Phase 2  threat vocabulary (reuses Phase 9 taxonomy)
   │
   └─ Wave D — integration and hardening
-       └─ Phase 11 (requires Phases 3 and 10; Phase 6 landed)
+       └─ Phase 11 (Phases 3 and 10 merged 2026-12-08; unblocked, not started)
 ```
 
 **Hard ordering constraints**
@@ -542,8 +562,9 @@ Phase 0  (this document)
 | 7 (deviation) | 2 — threat vocabulary | User-directed to proceed before 9; scoped to a threat vocabulary with a recorded Phase 9 interface and no coverage taxonomy | Medium |
 | 10 | 11 — integration and hardening | Whole-programme validation | Low |
 
-Phase 1 runs continuously alongside all of them. Phases 2, 4, 5, 6, 7, 8 and 9 have since been
-delivered; this table remains the record of the sequencing decision, not a current status list.
+Phase 1 runs continuously alongside all of them. Phases 2, 3, 4, 5, 6, 7, 8, 9 and 10 have since
+been delivered and merged into `master`; only Phase 11 remains, and this table stays the record of
+the sequencing decision, not a current status list.
 
 This order deliberately differs from the plan's numbering. The plan's own instruction is to propose
 the safest order after the audit, not to follow its sequence blindly; the reasoning is that
@@ -567,8 +588,10 @@ reliability and measurement (1, 5) must exist before any autonomy claim (10, 3) 
    without Docker, Postgres or Redis, or its tests will be skipped in CI.
 6. **Nothing found in this audit mapped to MITRE ATT&CK, `llms.txt`, a six-gap taxonomy, memory death
    conditions, a cold reader or a failure-to-pass gate.** Phase 2 has since delivered the ATT&CK
-   vocabulary, Phase 8 the generated `llms.txt`, and Phase 9 a coverage matrix; the six-gap
-   taxonomy, memory death conditions, the cold reader and the failure-to-pass gate remain open.
+   vocabulary, Phase 8 the generated `llms.txt`, Phase 9 a coverage matrix, Phase 3 the memory
+   death conditions and the cold reader, and Phase 10 the failure-to-pass gate. The S11 six-gap
+   failure-mode taxonomy (`docs/2026-12-04-agentic-harness-intel.md`) is the one item from this
+   list that is still documented and still not implemented as a taxonomy.
 
 ## 6. Out of scope for this roadmap
 
@@ -623,22 +646,51 @@ than a performance problem.
 |---|---|---|---|---|---|
 | 0 — Audit | **Complete** (2026-12-04) | — | — | — | This document |
 | 8 — Tool discovery | **Complete** | `feat/phase-8-agent-tool-discovery` | #46 | | `heads_up` on `ToolDefinition` + `heads_up_notes()`; authored YAML entries in 15 definitions; MCP listing publishes the same notes; generated `docs/llms.txt`; CI drift check; 3 test modules. Stacked on #45 |
-| 4 — Command surface | **Implemented** (2026-12-07, branch `feat/phase-4-command-surface`; review corrections applied in the follow-up commit) | `feat/phase-4-command-surface` | — | not yet run on GitHub; local: ruff clean, 64 Phase 4 tests, 341 targeted tests, `security` group 1285 passed (no live LLM calls); broad agent/continuity sweep left to CI | Eight wrappers over existing services: `scope`, `surface`, `recon`, `chain`, `diff`, `triage`, `remember`, `memory-gc`. Python CLI is now **20** commands; TS CLI (`argus/main.ts`) is unchanged at **13**, and the Phase 4 section records why the eight exist only on the Python surface. Review passes 1–3 closed: `diff` requires the same normalised target, tracks completeness per engagement (paged totals, both-direction count check, exact-cap boundary) and refuses an incomplete read; `scope` separates target-scope authorization (`scope_authority_available`, `authorized` per target) from dispatch eligibility, and reports a published run scope as an authority while the persisted record is historical; a process-published run scope is folded into the reported authority and its exit code; malformed targets are treated as unusable; `--limit` must be positive; `memory-gc` reports an empty journal as empty; doc counts reconciled. `memory-gc --apply` stays refused (Phase 3 owns invalidation); `hunt` stays covered by `scan` |
+| 4 — Command surface | **Merged** (2026-12-08, `5647988c`; review corrections applied before the merge) | `feat/phase-4-command-surface` | — | green in `lint` and `Python Workers (full suite)` at the pushed tip `85e8b7c9`; local: ruff clean, 64 Phase 4 tests, 341 targeted tests, `security` group 1285 passed (no live LLM calls); broad agent/continuity sweep left to CI | Eight wrappers over existing services: `scope`, `surface`, `recon`, `chain`, `diff`, `triage`, `remember`, `memory-gc`. Python CLI is now **20** commands; TS CLI (`argus/main.ts`) is unchanged at **13**, and the Phase 4 section records why the eight exist only on the Python surface. Review passes 1–3 closed: `diff` requires the same normalised target, tracks completeness per engagement (paged totals, both-direction count check, exact-cap boundary) and refuses an incomplete read; `scope` separates target-scope authorization (`scope_authority_available`, `authorized` per target) from dispatch eligibility, and reports a published run scope as an authority while the persisted record is historical; a process-published run scope is folded into the reported authority and its exit code; malformed targets are treated as unusable; `--limit` must be positive; `memory-gc` reports an empty journal as empty; doc counts reconciled. `memory-gc --apply` stays refused (Phase 3 owns invalidation); `hunt` stays covered by `scan` |
 | Skills — Native Skill Intelligence | **Merged and verified** (PRs #53 and #54) | `feat/native-skill-intelligence`, `feat/skill-intelligence-reach` | #53, #54 (merged) | green on `dc8895c7` | Pinned RedCat import (618 of 1,687 skills, licence-audited; the other 1,069 are recorded in `EXCLUSIONS.tsv`), deterministic discovery/ranking, hash-verified bounded loading, planner + worker delivery, eligible-tool selection, mid-phase rediscovery. Skills cannot add or authorize tools, change scope, or write evidence |
 | 5 — Metrics | **Merged and verified** (2026-12-05) | `feat/phase-5-assessment-metrics` | #50 (merged) | Master `4b8ed29b`: every job green, 2 opt-in jobs skipped | `metrics/assessment_metrics.py`: read-only, engagement-scoped SQL over `verification_results`/`findings`/`tool_metrics`/`engagement_budget_usage`; verified labelled agent-path; blocked/unsupported/inconclusive never rejected; malformed reproductions refused; missing data unavailable with a reason. 44 tests (31 PostgreSQL fixtures + 13 database-free contract); 94% database-free line coverage, 96% overall; per-pass, duplicate rate, provider/model and per-finding tokens deferred |
 | 6 — Engagement policy | **Merged and verified** (PR #56, `04da9ca7`, 2026-12-06) | `feat/phase-6-engagement-policy-envelope` | #56 (merged) | PR #56 green; post-merge `master` green (`ce248ef8`) | Structured, versioned policy resolved from `engagements.metadata.engagement_policy` (`runtime/engagement_policy.py`) and enforced at `authorize_target`, both tool-dispatch paths, every AEE script dispatch, preflight, external transmission and evidence retention. Remaining: the redaction audit across log sites; AEE `TargetOnly` network confinement is refused as unavailable; rate limits are a lower-only clamp on the existing per-host limiter |
 | 7 — Lifecycle | **Merged and verified** (PR #57, `443311b3`, 2026-12-06) | `feat/p7-context-lifecycle` | #57 (merged) | PR #57 green; post-merge `master` green (`ce248ef8`) | Stage-scoped context (`agent/context_stages.py`, `agent/context_boundary.py`), read-only pre-gate and duplicate-work gate (`runtime/pre_gate.py`), engagement closeout with a durable retryable record (`runtime/closeout.py`, `runtime/closeout_store.py`, migration `049_engagement_closeout.sql`), terminal-path wiring, `engagement_lifecycle` MCP tool and `argus lifecycle` CLI. Cleanup persists evidence before destroying a workspace; cancellation is not completion |
 | 9 — Coverage taxonomy | **Merged and verified** (PR #58, `ec994f3b`, 2026-12-06) | `feature/phase-9-security-coverage-taxonomy` | #58 (merged) | PR #58 green; post-merge `master` green (`ce248ef8`) | 14 domains / 59 objectives (39 supported, 11 planned, 9 unsupported), pinned framework cross-references, reviewed Phase 8 capability mappings, deterministic coverage engine with separate capability/execution/evidence/verified dimensions, `argus coverage`, `coverage_report` MCP tool, migration `049_coverage_objective_states.sql`. 109 focused tests; ruff and generator check pass. Open: S11 six-gap failure-mode mapping, bounty accounting, dashboard, automatic planner consumption, SQLite ledger |
-| 10 — Verification orchestration | **Implemented** (2026-12-07) — fix gate and context reserve | `feat/phase-10-verification-orchestration` | — | targeted suites green; full suite and GitHub CI not run | Failure-to-pass gate: `runtime/fix_gate.py` + append-only `runtime/fix_gate_store.py` + `050_remediation_gate.sql`, wired into `argus verify`; scan-diff auto-close now requires a gate verdict; 63 gate tests. Context reserve: `runtime/context_budget.py` wired into `ReactAgent.get_context`; 33 tests. Evidence-driven verification contracts landed: `contracts/verification_contracts.json` (13 contracts), migration `048_verification_contracts.sql`, `database/verification_provenance.py`, `tools/verification_agent.py`, `docs/conformance/evidence-verification-contracts-conformance.md`. Still open: the Python-side 25% context reserve and observation deduplication |
-| 3 — Memory | **Implemented on branch; correction pass applied** (2026-12-07) | `feat/phase-3-memory-invalidation` | — | targeted suites green; full suite and GitHub CI not run | Journal, checkpointed continuity and compaction already existed (`042`–`046`). Added `agent/memory_invalidation.py` (four death rules + fail-closed `unverifiable`, closed vocabulary, completion-gated evidence), `agent/memory_invalidation_store.py` and migration `050_memory_invalidation.sql` (append-only in PostgreSQL and SQLite, idempotent verdicts), `agent/memory_cold_reader.py` (independent replay at the snapshot boundary, content-field provenance, tail verification, separate-process test), `agent/memory_retention.py` (dry-run plan with a real journal-rebuild proof, confirmed prune of superseded snapshots only), and `RecoveryOutcome.usable_memory`/`invalidations`. Correction pass fixed normal-tail false rejection, local append-only enforcement, missing-completion evidence, retention rebuildability, IPv6 ports and generation counting. 166 passed / 10 skipped across the memory, retention and continuity suites; PostgreSQL-only checks remain skipped locally |
+| 10 — Verification orchestration | **Merged** (2026-12-08, `85e8b7c9`) — fix gate and context reserve | `feat/phase-10-verification-orchestration` | — | green in `lint` (47984642602) and `Python Workers (full suite)` (47984642628) at `85e8b7c9` | Failure-to-pass gate: `runtime/fix_gate.py` + append-only `runtime/fix_gate_store.py` + `050_remediation_gate.sql`, wired into `argus verify`; scan-diff auto-close now requires a gate verdict; 63 gate tests. Context reserve: `runtime/context_budget.py` wired into `ReactAgent.get_context`; 33 tests. Evidence-driven verification contracts landed: `contracts/verification_contracts.json` (13 contracts), migration `048_verification_contracts.sql`, `database/verification_provenance.py`, `tools/verification_agent.py`, `docs/conformance/evidence-verification-contracts-conformance.md`. Still open: observation deduplication across tools/workers/passes (the Python-side 25% context reserve did land — `runtime/context_budget.py` wired into `ReactAgent.get_context`, 33 tests) |
+| 3 — Memory | **Merged** (2026-12-08, `76490afb`); correction pass applied before the merge | `feat/phase-3-memory-invalidation` | — | green in `lint` and `Python Workers (full suite)` at the pushed tip `85e8b7c9`; PostgreSQL-only checks still skipped locally | Journal, checkpointed continuity and compaction already existed (`042`–`046`). Added `agent/memory_invalidation.py` (four death rules + fail-closed `unverifiable`, closed vocabulary, completion-gated evidence), `agent/memory_invalidation_store.py` and migration `050_memory_invalidation.sql` (append-only in PostgreSQL and SQLite, idempotent verdicts), `agent/memory_cold_reader.py` (independent replay at the snapshot boundary, content-field provenance, tail verification, separate-process test), `agent/memory_retention.py` (dry-run plan with a real journal-rebuild proof, confirmed prune of superseded snapshots only), and `RecoveryOutcome.usable_memory`/`invalidations`. Correction pass fixed normal-tail false rejection, local append-only enforcement, missing-completion evidence, retention rebuildability, IPv6 ports and generation counting. 166 passed / 10 skipped across the memory, retention and continuity suites; PostgreSQL-only checks remain skipped locally |
 | 2 — Threat intelligence | **Merged and verified** (PR #51; on `master` since `eee9a112`) | `feat/phase-2-threat-intelligence` | #51 (merged) | green on `dc8895c7` | `contracts/threat_vocabulary.json` (ATT&CK Enterprise v20.1, 45 techniques, 12 rules), `detection/{vocabulary,mapping,products,cve,footprint}.py`, per-finding CVE applicability (`474154ae`), PostgreSQL first-insert protection. No CVE-specific verification contract exists, so CVE findings correctly stop at `PENDING` |
 | 1 — Testing | **Complete** | `test/phase-1-testing-and-reliability` | #47 (merged) | Merged to `master` at `65c4636c`; PR-head CI green at `8c1494e3` | Eight failures root-caused and fixed; timing baseline recorded; mock-boundary invariants added; isolation reviewed; live model calls blocked in both suites. Phase 0 (#45) and Phase 8 (#46) landed as its ancestors |
-| 11 — Hardening | Blocked | | | | Requires 3 and 10; Phase 6 is merged |
+| 11 — Hardening | **Unblocked, not started** (2026-12-08) | | | | Prerequisites 3 and 10 merged (`76490afb`, `85e8b7c9`); the review-checklist gap it named (memory death conditions) is closed. Still open around it: observation deduplication (Phase 10) and the log-redaction audit (Phase 6). No integration work has been scoped |
 
 Update this table at the end of every phase with: implemented capabilities, files and services
 changed, tests executed and their results, commit SHA, pull request, CI status and remaining issues.
 
-### CI baseline — current `master` is green (`ce248ef8`, 2026-12-06)
+### CI baseline — `ce248ef8` and `85e8b7c9` are green; the current head is not (2026-12-08)
+
+> **Scope note (2026-12-08, verified against the GitHub API).** The table below is the `ce248ef8`
+> record. The three later merges were also run: `85e8b7c9` — the pushed tip that carries Phases 3,
+> 4 and 10 into `master` — is green in both `lint` ([47984642602](https://github.com/Olamzkid2005/Argus-/actions/runs/47984642602))
+> and `Python Workers (full suite)` ([47984642628](https://github.com/Olamzkid2005/Argus-/actions/runs/47984642628)).
+> `76490afb` and `5647988c` have no runs of their own because they were pushed as ancestors of that
+> tip.
+>
+> The two commits above it are not green. `d9d63a2f` failed `unit (linux)` on one real failure:
+> `test/argus/regression/edge-cases.test.ts` → “enters degraded mode after the maximum failed
+> restart attempts”. Entering degraded mode schedules a 60s recovery cooldown whose timer kept the
+> test's async resources open, so Bun timed the case out at its 10s budget. `af45ccb2` bounds that
+> cooldown for the test (`ARGUS_DEGRADED_RECOVERY_COOLDOWN_MS=1000`, previous value restored
+> afterwards), and the case now passes locally in 4 ms and no longer appears in any CI log. Its own
+> push run ([47987842100](https://github.com/Olamzkid2005/Argus-/actions/runs/47987842100)) was
+> killed at the `Run argus unit tests` step with exit 143, no `(fail)` line and no JUnit report —
+> the runner termination documented in
+> [`docs/testing/tui-unit-ci-termination.md`](../testing/tui-unit-ci-termination.md).
+>
+> A `workflow_dispatch` re-run of `lint` on the same tree
+> ([48091960407](https://github.com/Olamzkid2005/Argus-/actions/runs/48091960407)) then failed on a
+> **different** test: `test/argus/integration/evidence-flow.test.ts` → “EvidenceCollector saves
+> response artifact to disk” reported “timed out after 30000ms” with a duration of 114,091ms, while
+> the other 2,104 tests in the job all ran at normal speed (slowest pass 3.12s, the next test
+> 3.82ms). One operation stalled ~114s and Bun's 30s timer was reported 84s late; `saveResponse`
+> itself does no synchronous work on a fresh temp directory, so the current reading is a frozen
+> process rather than a test defect — hypothesis, not measurement. **`master` is therefore red at
+> `af45ccb2`, for an unexplained timeout, and that is the first thing Phase 11 must clear.** Both
+> modes are recorded in `docs/testing/tui-unit-ci-termination.md`.
 
 | Check | Result |
 |---|---|
