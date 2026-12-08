@@ -66,10 +66,10 @@ Status: implemented.
 
 | Item | Change | Commit |
 |---|---|---|
-| P7-1 | `AdaptiveWorkflowPlanner.apply_duplicate_decisions` annotates planned `ToolTask`s from `ReadOnlyPreGate`; the orchestrator calls the gate after plan construction. Duplicates stay in the plan, are labelled, and are never authorization. | pending |
-| P7-2 | A recovered session stores the already-filtered `memory_context`; `ReActAgent` injects it into the tool-selection prompt under `EVIDENCE-GATED CONTINUITY MEMORY`. The stage profile is selected from the phase in `ContinuitySession.recover(phase=...)`. | pending |
-| P7-3 | `ReadOnlyPreGate` reads `OBSERVATION_RECORDED` journal events as a fourth source; observations are `completed=False`/`verified=False`, so they can inform planning but never block a legitimate retest. | pending |
-| P7-4 | Closeout was not changed; its evidence-preserving, terminal-path behaviour remains. | pending |
+| P7-1 | `AdaptiveWorkflowPlanner.apply_duplicate_decisions` annotates planned `ToolTask`s from `ReadOnlyPreGate`; the orchestrator calls the gate after plan construction. Duplicates stay in the plan, are labelled, and are never authorization. | 7556e05f |
+| P7-2 | A recovered session stores the already-filtered `memory_context`; `ReActAgent` injects it into the tool-selection prompt under `EVIDENCE-GATED CONTINUITY MEMORY`. The stage profile is selected from the phase in `ContinuitySession.recover(phase=...)`. | 7556e05f |
+| P7-3 | `ReadOnlyPreGate` reads `OBSERVATION_RECORDED` journal events as a fourth source; observations are `completed=False`/`verified=False`, so they can inform planning but never block a legitimate retest. | 7556e05f |
+| P7-4 | Closeout was not changed; its evidence-preserving, terminal-path behaviour remains. | 7556e05f |
 
 Tests: `tests/test_phase7_wiring.py` (3), plus 354 pre-gate/planner/context
 tests and 290 agent-plan/replan tests (5 pre-existing skips).
