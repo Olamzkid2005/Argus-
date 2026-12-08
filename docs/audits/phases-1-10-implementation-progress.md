@@ -128,12 +128,12 @@ Status: partial (truthful).
 
 | Item | Change | Commit |
 |---|---|---|
-| P5-3 | `agent_decisions` now records `llm_provider`, `llm_model` and nullable `assessment_pass_id`; migration `053` adds the columns/indexes. `ReactAgent.record_decision` passes the client identity. | pending |
-| P5-3 | `AssessmentMetrics.provider_model` groups decisions by phase/provider/model; no decisions is `unavailable`, not zero. Legacy NULLs are labelled `unknown`. | pending |
-| P5-1 | Pass-id columns exist for future producers, but no producer stamps them yet; per-pass metrics remain unavailable rather than inferred from phase/timestamps. | pending |
-| P5-2 | Duplicate rate remains unavailable; surviving rows cannot reconstruct merged attempts. | pending |
-| P5-4 | `scripts/benchmark_fixtures.py` runs the existing fixture suite with a recorded seed and reports measured/skipped/failed/latency. No EVMBench claim. | pending |
-| P5-5 | `MetricValue.unavailable` semantics preserved; provider attribution reports unavailable instead of zero. | pending |
+| P5-3 | `agent_decisions` now records `llm_provider`, `llm_model` and nullable `assessment_pass_id`; migration `053` adds the columns/indexes. `ReactAgent.record_decision` passes the client identity. | 4e405dbd |
+| P5-3 | `AssessmentMetrics.provider_model` groups decisions by phase/provider/model; no decisions is `unavailable`, not zero. Legacy NULLs are labelled `unknown`. | 4e405dbd |
+| P5-1 | Pass-id columns exist for future producers, but no producer stamps them yet; per-pass metrics remain unavailable rather than inferred from phase/timestamps. | 4e405dbd |
+| P5-2 | Duplicate rate remains unavailable; surviving rows cannot reconstruct merged attempts. | 4e405dbd |
+| P5-4 | `scripts/benchmark_fixtures.py` runs the existing fixture suite with a recorded seed and reports measured/skipped/failed/latency. No EVMBench claim. | 4e405dbd |
+| P5-5 | `MetricValue.unavailable` semantics preserved; provider attribution reports unavailable instead of zero. | 4e405dbd |
 
 Tests: `tests/test_metrics_attribution.py` (3), plus 22 passing metrics tests
 (31 PostgreSQL-only skips).
