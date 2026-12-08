@@ -292,3 +292,159 @@ def test_omission_notice_cannot_push_the_packet_over_budget(journal, memory_stor
 
     assert len(packet) <= limit
     assert packet.rstrip().endswith(RULES.strip())
+
+
+# --- invalidated memory (Phase 3 consumer contract) -----------------------
+#
+# `render(invalidations=...)` is the boundary where a memory verdict becomes a
+# model instruction. These tests hold the two properties that matter: an entry
+# that stopped being trustworthy never appears as established knowledge, and it
+# is never silently dropped either.
+
+from agent.memory_invalidation import (  # noqa: E402
+    ENTRY_FINDING,
+    ENTRY_HYPOTHESIS,
+    InvalidationDecision,
+    entry_key,
+)
+
+INVALIDATED_TITLE = "INVALIDATED MEMORY"
+
+
+def _decision(kind, key, *, state="invalidated", reason="disproved", detail="", superseded_by=""):
+    return InvalidationDecision(
+        kind=kind,
+        key=key,
+        state=state,
+        reason=reason,
+        detail=detail,
+        superseded_by=superseded_by,
+    )
+
+
+class _Report:
+    """The shape `render` accepts: anything exposing `decisions`."""
+
+    def __init__(self, decisions):
+        self.decisions = list(decisions)
+
+
+def _finding_decisions(result):
+    return [
+        _decision(ENTRY_FINDING, entry_key(ENTRY_FINDING, item))
+        for item in result.memory.findings
+    ]
+
+
+def test_an_invalidated_finding_leaves_the_trusted_sections(journal, memory_store):
+    seed(journal)
+    result = reconstruct(journal, memory_store)
+
+    packet = ContextReconstructor().render(result, invalidations=_Report(_finding_decisions(result)))
+
+    # Every finding was invalidated, so the section that reads as established
+    # knowledge is gone rather than shrinking to a stale line.
+    assert "CONFIRMED FINDINGS" not in packet
+    # Not dropped: each entry is named by its key, with the verdict, in its own
+    # section.
+    tail = packet.split(INVALIDATED_TITLE)[1]
+    for item in result.memory.findings:
+        assert entry_key(ENTRY_FINDING, item) in tail
+    assert "INVALIDATED (disproved)" in tail
+
+
+def test_an_invalidated_hypothesis_is_named_with_its_reason(journal, memory_store):
+    seed(journal)
+    result = reconstruct(journal, memory_store)
+    key = entry_key(ENTRY_HYPOTHESIS, result.memory.active_hypotheses[0])
+
+    packet = ContextReconstructor().render(
+        result,
+        invalidations=_Report(
+            [_decision(ENTRY_HYPOTHESIS, key, reason="expired", detail="validity window passed")]
+        ),
+    )
+
+    assert "ACTIVE HYPOTHESES" not in packet
+    tail = packet.split(INVALIDATED_TITLE)[1]
+    # Named by the same key the invalidation model uses, so a reader can match
+    # it to the decision record.
+    assert key in tail
+    assert "INVALIDATED (expired)" in tail
+    assert "validity window passed" in tail
+
+
+def test_the_invalidated_section_is_framed_as_untrusted_data(journal, memory_store):
+    seed(journal)
+    result = reconstruct(journal, memory_store)
+
+    packet = ContextReconstructor().render(result, invalidations=_Report(_finding_decisions(result)))
+    section = packet.split(INVALIDATED_TITLE)[1]
+
+    # The section carries the same data-not-instructions header as any other
+    # block built out of stored, target-influenced text.
+    assert UNTRUSTED_HEADER in section
+
+
+def test_a_superseded_entry_names_what_replaced_it(journal, memory_store):
+    seed(journal)
+    result = reconstruct(journal, memory_store)
+
+    packet = ContextReconstructor().render(
+        result,
+        invalidations=_Report(
+            [
+                _decision(
+                    ENTRY_FINDING,
+                    entry_key(ENTRY_FINDING, result.memory.findings[0]),
+                    state="superseded",
+                    reason="superseded",
+                    superseded_by="A-7",
+                )
+            ]
+        ),
+    )
+
+    tail = packet.split(INVALIDATED_TITLE)[1]
+    assert "SUPERSEDED (superseded)" in tail
+    assert "superseded by A-7" in tail
+
+
+def test_a_valid_decision_changes_nothing(journal, memory_store):
+    seed(journal)
+    result = reconstruct(journal, memory_store)
+    valid = [
+        _decision(ENTRY_FINDING, entry_key(ENTRY_FINDING, item), state="valid", reason="")
+        for item in result.memory.findings
+    ]
+
+    with_report = ContextReconstructor().render(result, invalidations=_Report(valid))
+    without = ContextReconstructor().render(result)
+
+    assert INVALIDATED_TITLE not in with_report
+    assert with_report == without
+
+
+def test_a_report_exposing_only_decisions_is_honoured(journal, memory_store):
+    seed(journal)
+    result = reconstruct(journal, memory_store)
+    report = _Report(_finding_decisions(result))
+    assert not hasattr(report, "untrusted_keys")
+
+    packet = ContextReconstructor().render(result, invalidations=report)
+
+    assert INVALIDATED_TITLE in packet
+
+
+def test_the_invalidated_section_is_bounded(journal, memory_store):
+    seed(journal)
+    result = reconstruct(journal, memory_store)
+    decisions = [
+        _decision(ENTRY_HYPOTHESIS, f"forged-hypothesis-{index}", reason="expired")
+        for index in range(30)
+    ]
+
+    packet = ContextReconstructor().render(result, invalidations=_Report(decisions))
+
+    tail = packet.split(INVALIDATED_TITLE)[1]
+    assert tail.count("- hypothesis ") == 20
