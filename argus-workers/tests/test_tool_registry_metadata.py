@@ -64,4 +64,4 @@ def test_metadata_is_not_an_execution_grant():
     tool = TOOLS["sqlmap"]
     metadata = tool.registry_metadata()
     assert metadata["enforcement"] == "descriptive_only"
-    assert "descriptive_only" == metadata["enforcement"]
+    assert metadata["enforcement"] == "descriptive_only"

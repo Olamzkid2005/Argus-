@@ -14,7 +14,7 @@ produce a composite score, and cannot authorize a tool.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 __all__ = [
     "FAILURE_MODES",
