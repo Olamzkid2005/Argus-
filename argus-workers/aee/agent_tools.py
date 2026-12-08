@@ -91,6 +91,7 @@ def aee_request_environment(
     objective: str = "",
     authorized_targets: Any = None,
     capabilities: Any = None,
+    require_enforced_isolation: Any = None,
     timeout_seconds: int = 120,
     correlation_id: str = "",
 ) -> AgentResult:
@@ -104,6 +105,7 @@ def aee_request_environment(
             objective=objective,
             authorized_targets=_split(authorized_targets),
             requested_capabilities=_split(capabilities),
+            require_enforced_isolation=_split(require_enforced_isolation),
             timeout_seconds=int(timeout_seconds or 120),
             correlation_id=correlation_id,
         )
@@ -185,6 +187,15 @@ def aee_execute_script(
         "artifact_refs": [
             str(ref.get("path", "")) for ref in result.artifact_refs if ref
         ],
+        "egress": {
+            "enforced": bool(
+                result.isolation.get("target_only_network_enforced")
+            ),
+            "mechanism": result.isolation.get("egress_enforcement", "unavailable"),
+            "decisions": int(result.isolation.get("egress_decisions", 0) or 0),
+            "allowed": int(result.isolation.get("egress_allowed", 0) or 0),
+            "denied": int(result.isolation.get("egress_denied", 0) or 0),
+        },
     }
     if not result.persisted:
         return AgentResult(
@@ -290,6 +301,16 @@ def build_aee_tools() -> dict[str, tuple[Any, dict[str, Any]]]:
                         "capabilities",
                         "array",
                         "Capabilities such as http, static_analysis, web_assessment",
+                        False,
+                    ),
+                    (
+                        "require_enforced_isolation",
+                        "array",
+                        (
+                            "Isolation the backend must actually enforce, such as "
+                            "target_only_network; the request is refused when it is "
+                            "unavailable"
+                        ),
                         False,
                     ),
                     ("timeout_seconds", "integer", "Requested timeout", False),

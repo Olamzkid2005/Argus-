@@ -24,6 +24,7 @@ import pytest
 
 from agent.continuity_repository import (
     ACTION_AMBIGUOUS,
+    AGENT_COMPLETED,
     AGENT_PAUSED,
     AGENT_RESUMED,
     AGENT_STARTED,
@@ -31,6 +32,7 @@ from agent.continuity_repository import (
     CONTEXT_COMPACTED,
     CONTEXT_RECORDED,
     CONTEXT_SUBMITTED,
+    EGRESS_DECISION,
     EVENT_TYPES,
     HYPOTHESIS_RECORDED,
     LLM_DECISION,
@@ -203,6 +205,13 @@ def test_compaction_must_name_the_sequence_it_covers(journal):
 def test_all_declared_event_types_are_recordable(journal):
     payloads = {
         AGENT_STARTED: {"objective": "assess api"},
+        AGENT_COMPLETED: {"outcome": "completed", "reason": "report written"},
+        EGRESS_DECISION: {
+            "decision": "allow",
+            "host": "api.test",
+            "port": 443,
+            "protocol": "https",
+        },
         CONTEXT_SUBMITTED: {"context_chars": 1200},
         CONTEXT_COMPACTED: {"summary": "recon done", "covered_through_sequence": 1},
         AGENT_PAUSED: {"reason": "worker lost"},
@@ -247,11 +256,16 @@ def test_secret_looking_payload_keys_are_redacted(journal):
                 "email": "analyst@example.test",
                 "password": "hunter2",
                 "headers": {"Authorization": "Bearer abc123", "cookie": "sid=xyz"},
+                "request_body": "{\"card\":\"4111111111111111\"}",
+                "target_with_credentials": "https://analyst:hunter2@example.test/",
+                "note": "sent Authorization: Bearer abc123",
             }
         },
     )
 
     flat = json.dumps(event.payload)
+    for secret in ("4111111111111111", "analyst:hunter2"):
+        assert secret not in flat
     for secret in ("hunter2", "abc123", "sid=xyz"):
         assert secret not in flat
     assert "***REDACTED***" in flat

@@ -30,9 +30,11 @@ Typical use::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -60,6 +62,12 @@ class ContinuityUnavailable(RuntimeError):
 # ("tool_done", "tool_finished") that the reconstructor would have to guess at.
 
 AGENT_STARTED = "agent_started"
+#: The engagement/run ended, with the outcome its owner reported. Added rather
+#: than inferred: a journal that simply stops is interrupted, not completed.
+AGENT_COMPLETED = "agent_completed"
+#: One broker verdict from the AEE target-only egress boundary. It carries the
+#: destination and decision, never a request body or credential.
+EGRESS_DECISION = "egress_decision"
 CONTEXT_SUBMITTED = "context_submitted"
 LLM_DECISION = "llm_decision"
 TOOL_STARTED = "tool_started"
@@ -83,6 +91,8 @@ ACTION_AMBIGUOUS = "action_ambiguous"
 
 EVENT_TYPES: tuple[str, ...] = (
     AGENT_STARTED,
+    AGENT_COMPLETED,
+    EGRESS_DECISION,
     CONTEXT_SUBMITTED,
     LLM_DECISION,
     TOOL_STARTED,
@@ -105,6 +115,8 @@ _TOOL_EVENTS = frozenset({LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED, ACTION_AMB
 #: Payload keys every event of a type must carry to be useful for recovery.
 _REQUIRED_PAYLOAD_KEYS: dict[str, tuple[str, ...]] = {
     AGENT_STARTED: ("objective",),
+    AGENT_COMPLETED: ("outcome",),
+    EGRESS_DECISION: ("decision", "host", "port"),
     OBSERVATION_RECORDED: ("kind", "value"),
     AGENT_PAUSED: ("reason",),
     CONTEXT_COMPACTED: ("covered_through_sequence", "summary"),
@@ -137,6 +149,36 @@ def _iso(value: Any) -> str:
 
 # --- Redaction --------------------------------------------------------------
 
+#: Request/response body fields are not journal material. The timeline needs to
+#: know a dispatch happened and what it targeted, not the bytes it carried.
+_BODY_KEYS = frozenset(
+    {"body", "request_body", "response_body", "raw_body", "requestbody", "responsebody"}
+)
+_URL_CREDENTIALS = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"
+)
+_AUTH_VALUE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}")
+
+
+def _redact_body_keys(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            str(key): (
+                "***REDACTED***"
+                if str(key).lower().replace("-", "_") in _BODY_KEYS
+                else _redact_body_keys(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_body_keys(item) for item in value]
+    return value
+
+
+def _scrub_tokens(text: str) -> str:
+    text = _URL_CREDENTIALS.sub(r"\1***REDACTED***@", text)
+    return _AUTH_VALUE.sub(r"\1 ***REDACTED***", text)
+
 
 def _scrub(value: Any, secrets: list[str] | tuple[str, ...] | None) -> Any:
     """Replace known secret values inside strings and normalize containers."""
@@ -145,7 +187,7 @@ def _scrub(value: Any, secrets: list[str] | tuple[str, ...] | None) -> Any:
     if isinstance(value, (list, tuple)):
         return [_scrub(item, secrets) for item in value]
     if isinstance(value, str):
-        text = redact_text(value, secrets)
+        text = _scrub_tokens(redact_text(value, secrets))
         return text if len(text) <= MAX_TEXT_LENGTH else text[:MAX_TEXT_LENGTH] + "…"
     return value
 
@@ -164,7 +206,7 @@ def sanitize_payload(
         return {}
     if not isinstance(payload, dict):
         raise ValueError("continuity payload must be a dict")
-    return _scrub(redact_arguments(payload), secrets)
+    return _scrub(_redact_body_keys(redact_arguments(payload)), secrets)
 
 
 # --- Event record -----------------------------------------------------------
@@ -187,8 +229,26 @@ class ContinuityEvent:
     # one engagement are one logical event (see migration 043).
     idempotency_key: str = ""
 
+    @property
+    def event_id(self) -> str:
+        """Stable identity across re-reads and worker restarts.
+
+        The idempotency key is the logical identity of a write. Events written
+        without one fall back to their append-only sequence, which is also
+        stable once assigned. The id is derived, not stored: no migration and
+        no second identifier that could drift from the journal row.
+        """
+        raw = (
+            f"{self.engagement_id}|{self.idempotency_key}"
+            if self.idempotency_key
+            else f"{self.engagement_id}|sequence|{self.sequence}"
+        )
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+        return f"evt-{digest}"
+
     def to_dict(self) -> dict:
         return {
+            "event_id": self.event_id,
             "engagement_id": self.engagement_id,
             "sequence": self.sequence,
             "event_type": self.event_type,
@@ -235,6 +295,23 @@ def _validate(
             raise ValueError(
                 f"'{event_type}' events must carry a '{key}' payload field"
             )
+    if event_type == EGRESS_DECISION:
+        if payload.get("decision") not in ("allow", "deny"):
+            raise ValueError(
+                "'egress_decision' events must record 'allow' or 'deny'; an "
+                "unknown verdict cannot be replayed"
+            )
+        port = payload.get("port")
+        if (
+            not isinstance(port, int)
+            or isinstance(port, bool)
+            or not 1 <= port <= 65535
+        ):
+            raise ValueError(
+                "'egress_decision' events must carry an integer port in 1-65535"
+            )
+        if not isinstance(payload.get("host"), str):
+            raise ValueError("'egress_decision' events must carry a host string")
     if event_type == CONTEXT_COMPACTED:
         covered = payload.get("covered_through_sequence")
         if not isinstance(covered, int) or isinstance(covered, bool) or covered < 1:
@@ -393,7 +470,8 @@ class PostgresContinuityJournal(ContinuityJournal):
                     cursor.execute(
                         """
                         SELECT engagement_id, sequence, event_type, phase,
-                               session_id, action_id, tool, payload, recorded_at
+                               session_id, action_id, tool, payload, recorded_at,
+                               COALESCE(idempotency_key, '')
                         FROM agent_continuity_events
                         WHERE engagement_id = %s AND idempotency_key = %s
                         """,
@@ -437,7 +515,8 @@ class PostgresContinuityJournal(ContinuityJournal):
 
         sql = """
             SELECT engagement_id, sequence, event_type, phase, session_id,
-                   action_id, tool, payload, recorded_at
+                   action_id, tool, payload, recorded_at,
+                   COALESCE(idempotency_key, '')
             FROM agent_continuity_events
             WHERE engagement_id = %s AND sequence > %s
         """
@@ -494,6 +573,7 @@ class PostgresContinuityJournal(ContinuityJournal):
             tool=row[6] or "",
             payload=payload or {},
             recorded_at=_iso(row[8]),
+            idempotency_key=(row[9] or "") if len(row) > 9 else "",
         )
 
 
@@ -623,7 +703,8 @@ class SQLiteContinuityJournal(ContinuityJournal):
                     # Retry of an append that already committed: return that row.
                     existing = self._conn.execute(
                         f"SELECT engagement_id, sequence, event_type, phase,"
-                        f" session_id, action_id, tool, payload, recorded_at"
+                        f" session_id, action_id, tool, payload, recorded_at,"
+                        " idempotency_key"
                         f" FROM {_TABLE} WHERE engagement_id = ?"
                         " AND idempotency_key = ?",
                         (event.engagement_id, event.idempotency_key),
@@ -664,7 +745,7 @@ class SQLiteContinuityJournal(ContinuityJournal):
     ) -> list[ContinuityEvent]:
         sql = (
             "SELECT engagement_id, sequence, event_type, phase, session_id,"
-            f" action_id, tool, payload, recorded_at FROM {_TABLE}"
+            f" action_id, tool, payload, recorded_at, idempotency_key FROM {_TABLE}"
             " WHERE engagement_id = ? AND sequence > ?"
         )
         params: list[Any] = [engagement_id, int(after_sequence or 0)]
@@ -717,6 +798,7 @@ class SQLiteContinuityJournal(ContinuityJournal):
             tool=row[6] or "",
             payload=payload,
             recorded_at=row[8] or "",
+            idempotency_key=(row[9] or "") if len(row) > 9 else "",
         )
 
     def close(self) -> None:

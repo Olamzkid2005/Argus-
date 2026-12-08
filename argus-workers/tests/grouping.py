@@ -272,6 +272,10 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_aee_contracts.py": ("workers", "agent", "security"),
     "test_aee_workspace.py": ("workers", "security"),
     "test_aee_backend.py": ("workers", "tools", "security"),
+    "test_target_egress.py": ("workers", "tools", "security"),
+    # The execution timeline is reconstructed from the continuity journal and
+    # rendered by the reporting/export surface.
+    "test_execution_timeline.py": ("continuity", "reporting"),
     "test_aee_persistence.py": ("workers", "database", "security"),
     "test_aee_agent_integration.py": ("agent", "workers", "mcp", "integration"),
     "test_aee_swarm.py": ("swarm", "workers", "security"),

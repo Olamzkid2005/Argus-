@@ -61,6 +61,7 @@ _ISOLATION_ALIASES = {
     "filesystem": "filesystem_isolation",
     "filesystem_isolation": "filesystem_isolation",
     "user": "distinct_user",
+    "egress_isolation": "target_only_network",
 }
 
 
@@ -478,7 +479,7 @@ class AEEManager:
 
     def _recheck_policy_before_script(
         self, session: EnvironmentSession, script: ScriptRequest
-    ) -> None:
+    ) -> Any:
         """Re-evaluate the engagement policy immediately before a script runs.
 
         Covers expiry, testing windows, current authentication state and session
@@ -558,6 +559,7 @@ class AEEManager:
                 "engagement policy refuses script execution after waiting for a "
                 f"rate-limit slot: {final.reason}"
             )
+        return resolved
 
     def _check_policy_method(
         self, resolved: Any, engagement_id: str, script: ScriptRequest
@@ -759,7 +761,7 @@ class AEEManager:
         """
         session = self.get_session(session_id)
         # Outside the lock: the rate-limit acquisition for a host may sleep.
-        self._recheck_policy_before_script(session, script)
+        resolved = self._recheck_policy_before_script(session, script)
         with self._lock:
             if session.state not in (SessionState.READY,):
                 raise StateTransitionError(
@@ -799,14 +801,16 @@ class AEEManager:
             script,
             timeout_seconds=session.profile.timeout_limit,
             output_limit_bytes=session.profile.output_limit_bytes,
+            egress_authorizer=self._make_egress_authorizer(session, resolved, script),
         )
         finished = self._clock()
         self.allocator.record_seconds(
             session.engagement_id, (outcome.duration_ms or 0) / 1000.0
         )
 
+        execution_id = new_id("exec")
         result = ExecutionResult(
-            execution_id=new_id("exec"),
+            execution_id=execution_id,
             script_id=script.script_id,
             script_version=script.version,
             exit_code=outcome.exit_code,
@@ -823,6 +827,7 @@ class AEEManager:
             backend=session.backend_type,
             isolation=outcome.isolation,
         )
+        self._record_egress_decisions(session, result, outcome.egress_decisions)
 
         with self._lock:
             try:
@@ -904,6 +909,166 @@ class AEEManager:
             "quarantine": quarantine,
         }
         return result
+
+    def _make_egress_authorizer(
+        self,
+        session: EnvironmentSession,
+        resolved: Any,
+        script: ScriptRequest | None = None,
+    ) -> Callable[[str, int, str, str], tuple[bool, str]]:
+        """One destination decision for the enforced egress broker.
+
+        This is not a second scope engine. It calls the same building blocks the
+        pre-spawn checks call: ``_covered_by`` over the targets the session was
+        provisioned with, the ``ScopeValidator`` when one is wired, and the
+        resolved engagement policy's ``check_target``. The only additional rule
+        is the rebinding guard: loopback/private/link-local/metadata addresses
+        are refused unless the authorized scope names that address explicitly.
+        """
+        from .target_egress import (
+            METADATA_ADDRESSES,
+            _is_sensitive_address,
+            _normalize_address,
+        )
+
+        validator = None
+        if self.scope_validator_factory is not None:
+            try:
+                validator = self.scope_validator_factory(session.engagement_id)
+            except Exception as exc:  # noqa: BLE001 - fail closed
+                raise PolicyViolation(
+                    f"scope authority is unavailable for {session.engagement_id}: {exc}"
+                ) from exc
+
+        script_targets = tuple(script.authorized_targets) if script is not None else ()
+        allowed = tuple(
+            dict.fromkeys(tuple(session.authorized_targets) + script_targets)
+        )
+
+        def authorize(host: str, port: int, protocol: str, ip: str) -> tuple[bool, str]:
+            scheme = "https" if protocol == "https" else "http"
+            normalized_host = _normalized_host(host)
+            if not normalized_host:
+                return False, "the destination has no host"
+            if not 1 <= int(port) <= 65535:
+                return False, "the destination port is outside 1-65535"
+
+            # Rebinding guard: the address actually dialed matters, not just the
+            # name that was authorized. A sensitive address needs an explicit
+            # grant of that address (or a CIDR containing it). Cloud metadata is
+            # never authorizable, even by an explicit grant.
+            normalized_ip = _normalize_address(ip)
+            if normalized_ip in METADATA_ADDRESSES:
+                return (
+                    False,
+                    f"resolved address {normalized_ip} is a cloud metadata "
+                    "endpoint and is never target scope",
+                )
+            if _is_sensitive_address(normalized_ip):
+                explicit = _covered_by(
+                    {
+                        "hostname": normalized_ip,
+                        "port": int(port),
+                        "scheme": scheme,
+                    },
+                    allowed,
+                )
+                if not explicit:
+                    return (
+                        False,
+                        f"resolved address {normalized_ip} is "
+                        "loopback/private/link-local and is not explicitly "
+                        "authorized by the session scope",
+                    )
+
+            candidate = {
+                "hostname": normalized_host,
+                "port": int(port),
+                "scheme": scheme,
+            }
+            if not _covered_by(candidate, allowed):
+                return (
+                    False,
+                    f"{normalized_host}:{int(port)} ({scheme}) is outside the "
+                    "targets this session was provisioned with",
+                )
+
+            if validator is not None:
+                try:
+                    validator.validate_target(f"{scheme}://{normalized_host}:{int(port)}")
+                except Exception as exc:  # noqa: BLE001 - refusal is the decision
+                    return False, str(exc)
+
+            decision = resolved.check_target(
+                normalized_host, port=int(port), scheme=scheme
+            )
+            if not decision.allowed:
+                # Record through the existing policy audit path, not a second
+                # decision log.
+                try:
+                    from runtime.engagement_policy import record_policy_decision
+
+                    record_policy_decision(
+                        session.engagement_id,
+                        decision,
+                        scope="aee.egress.broker",
+                        target=normalized_host,
+                    )
+                except Exception:  # noqa: BLE001 - audit failure must not allow
+                    pass
+                return False, decision.reason
+            return True, "authorized"
+
+        return authorize
+
+    def _record_egress_decisions(
+        self,
+        session: EnvironmentSession,
+        result: ExecutionResult,
+        decisions: list[dict[str, Any]],
+    ) -> None:
+        """Attach broker verdicts to the existing continuity journal.
+
+        The verdicts are written after the script finished because the broker
+        recorded them while it ran. They are keyed by the execution id, so the
+        timeline can pair each one with the execution that caused it. A missing
+        journal never fails an execution that already happened; the result says
+        explicitly that the verdicts were not durable instead.
+        """
+        if not decisions:
+            return
+        try:
+            from agent.continuity_repository import (
+                EGRESS_DECISION,
+                get_continuity_journal,
+            )
+
+            journal = get_continuity_journal()
+            for index, decision in enumerate(decisions):
+                journal.append(
+                    session.engagement_id,
+                    EGRESS_DECISION,
+                    session_id=session.session_id,
+                    tool="aee_execute_script",
+                    payload={
+                        **decision,
+                        "execution_id": result.execution_id,
+                        "script_id": result.script_id,
+                        "script_version": result.script_version,
+                        "task_id": session.task_id,
+                        "profile": session.profile.profile_id,
+                    },
+                    idempotency_key=f"egress:{result.execution_id}:{index}",
+                )
+            result.isolation["egress_decisions_recorded"] = True
+        except Exception as exc:  # noqa: BLE001 - reported, never hidden
+            logger.warning(
+                "Egress decisions for execution %s could not be journaled: %s",
+                result.execution_id,
+                exc,
+            )
+            result.isolation["egress_decisions_recorded"] = False
+            result.isolation["egress_journal_error"] = str(exc)[:300]
 
     @staticmethod
     def _status_for(outcome: BackendOutcome) -> ExecutionStatus:
