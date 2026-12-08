@@ -25,6 +25,7 @@ next occurrence.
 | `47986320982` (push to `master`) | `d9d63a2f` | `147207822820` | exit 1, **one real failure** | `edge-cases.test.ts` “enters degraded mode …” timed out at its 10s budget |
 | `47987842100` (push to `master`) | `af45ccb2` | `147212812621` | exit 143 | stops at the end of the `Run argus unit tests` step; no `(fail)`, no JUnit report |
 | `48091960407` (dispatch, same tree) | `af45ccb2` | `147568189856` | exit 1, **one real failure** | `evidence-flow.test.ts` “EvidenceCollector saves response artifact to disk” timed out (details below) |
+| `48100875167` (push to `master`) | `71378783` | `147600188953` | exit 1, **two failures** | `edge-cases.test.ts` “enters degraded mode …” timed out at 10s, reported at 130s; `handler-deadline.test.ts` “reports timeout at its own deadline” measured 1093.5ms against a 1000ms bound |
 
 Two of the failures contain the runner's own message:
 
@@ -85,6 +86,21 @@ the expected signature of a preempted/recycled runner”. That no longer holds: 
 of `af45ccb2` both failed, on two different tests, both timeout-shaped. A re-dispatch now
 separates a code failure (same test fails again) from an environment failure (a different test
 times out), but it no longer proves the tree is green.
+
+**Third occurrence, and one real defect it exposed.** `71378783` failed with two entries. The
+stall repeated: the degraded-mode case, whose own budget is 10s, was reported at 130,339ms — the
+same freeze signature, in a different test, in a file whose remediation had already landed. The
+second entry was a genuine test defect worth fixing rather than blaming on the runner:
+`settleWithin > reports timeout at its own deadline` gives the helper a 25ms deadline and then
+required the whole round trip to finish inside **1000ms**; on a loaded runner it took 1093.5ms and
+failed. A 75ms margin on a scheduler-dependent bound measures the runner, not the helper, so the
+bound is now half the enclosing 5s test timeout (2500ms): still well inside the boundary the test
+exists to protect, no longer a lottery.
+
+**Net effect on the two modes.** Mode 1 (real test hang) is fixed twice over. Mode 2 (delayed
+timeout) has now been seen at 114s and 130s on two different tests, in three consecutive red runs,
+with no repository change reproducing it locally. Treat it as environment until a run shows the
+same *test* stalling twice.
 
 ## What was ruled out
 
