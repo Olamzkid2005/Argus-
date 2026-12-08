@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 import threading
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -70,6 +70,9 @@ class Observation:
     action_id: str = ""
     detail: str = ""
     observed_at: str = field(default_factory=_now)
+    #: Every source that reported this observation. A duplicate adds an entry;
+    #: it never replaces the first source or its evidence.
+    sources: tuple[dict[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -91,9 +94,30 @@ class EngagementObservationStore:
         with self._lock:
             kinds = self._by_engagement.setdefault(observation.engagement_id, {})
             bucket = kinds.setdefault(observation.kind, [])
-            if any(existing.value == observation.value for existing in bucket):
+            source = {
+                "source_tool": observation.source_tool,
+                "action_id": observation.action_id,
+                "observed_at": observation.observed_at,
+            }
+            for index, existing in enumerate(bucket):
+                if existing.value != observation.value:
+                    continue
+                sources = tuple(existing.sources)
+                key = (source["source_tool"], source["action_id"])
+                if not any(
+                    (item.get("source_tool"), item.get("action_id")) == key
+                    for item in sources
+                ):
+                    sources = (*sources, source)
+                bucket[index] = replace(
+                    existing,
+                    sources=sources or (source,),
+                    detail=existing.detail or observation.detail,
+                )
                 return False
-            bucket.append(observation)
+            bucket.append(
+                replace(observation, sources=(source,))
+            )
             return True
 
     def record_many(self, observations: Iterable[Observation]) -> int:

@@ -615,7 +615,7 @@ class ContinuitySession:
         for index, observation in enumerate(observations):
             payload = dict(observation)
             payload["continuity_id"] = self.identity.continuity_id
-            self.journal.append(
+            event = self.journal.append(
                 self.identity.engagement_id,
                 OBSERVATION_RECORDED,
                 phase=phase,
@@ -623,6 +623,36 @@ class ContinuitySession:
                 payload=payload,
                 idempotency_key=f"obs:{action_id}:{index}",
             )
+            # The journal is the canonical record. The index is a rebuildable
+            # lookup projection, so a failure here is reported and does not
+            # undo the observation the journal already accepted.
+            try:
+                from agent.observation_index import get_observation_index
+
+                get_observation_index().record(
+                    self.identity.engagement_id,
+                    kind=str(payload.get("kind") or ""),
+                    value=str(payload.get("value") or ""),
+                    source_tool=str(payload.get("source_tool") or ""),
+                    action_id=action_id,
+                    pass_id=self.identity.continuity_id,
+                    sequence=event.sequence,
+                    observed_at=str(payload.get("observed_at") or ""),
+                    detail=str(payload.get("detail") or ""),
+                    endpoint=str(payload.get("endpoint") or ""),
+                    method=str(payload.get("method") or ""),
+                    parameter=str(payload.get("parameter") or ""),
+                    finding_type=str(payload.get("finding_type") or ""),
+                    contract_id=str(payload.get("contract_id") or ""),
+                    target=str(payload.get("endpoint") or ""),
+                )
+            except Exception as exc:  # noqa: BLE001 - projection, not the record
+                logger.warning(
+                    "Observation index could not record %s/%s: %s",
+                    payload.get("kind"),
+                    payload.get("value"),
+                    exc,
+                )
             written += 1
         return written
 
