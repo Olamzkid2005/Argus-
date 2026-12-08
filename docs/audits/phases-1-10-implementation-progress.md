@@ -148,3 +148,15 @@ Tests: `tests/test_metrics_attribution.py` (3), plus 22 passing metrics tests
 
 Tests: `TestMemoryGc` (9) including unconfirmed apply never reaching the
 retention service and confirmed apply leaving the journal byte-identical.
+
+### Stage 9 — Phase 8 tool metadata (P8-1..P8-4)
+
+| Item | Change | Commit |
+|---|---|---|
+| P8-1 | `ToolDefinition` gained additive `permissions`, `output_schema`, `side_effects`, `auth_requirements`, `prerequisites`. YAML may declare them; `generate_tool_defs.py` emits them. | pending |
+| P8-2 | `registry_metadata()` reports `not_declared` for every absent field and derives `input_schema` from declared parameters. It marks `enforcement: descriptive_only`. | pending |
+| P8-3 | Generated TS `RegistryToolSpec` carries `headsUp`, `permissions`, `outputSchema`, `sideEffects`, `authRequirements`, `prerequisites`, `metadataEnforcement`. `heads_up_notes()` values now reach the TUI. | pending |
+| P8-4 | Generator `--check` passes for both generated modules; a test asserts every executable spec carries the metadata and that it grants nothing. | pending |
+
+Tests: `tests/test_tool_registry_metadata.py` (3), `tests/test_tool_definitions.py`
+(80), `tests/test_mcp_tool_heads_up.py` + metadata (12).
