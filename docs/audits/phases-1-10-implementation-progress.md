@@ -111,13 +111,13 @@ Status: partial by design.
 
 | Item | Change | Commit |
 |---|---|---|
-| P9-1 | `security_coverage/agentic_failure_modes.py` maps the six S11 modes to existing controls with `supported`/`partial`/`unsupported`; an unsupported control makes the mode unsupported. No composite score. | pending |
-| P9-2 | `build_planner_context` remains reporting-only. The actual planner uses the separate scope/asset coverage in `database/dispatcher_graph.py`; wiring the taxonomy would create a competing coverage source, so the limitation is documented instead. | pending |
-| P9-3 | Browser-verification and negative-scan evidence remain unsupported: no producer writes those rows. | pending |
-| P9-4 | A CVE finding is an observation; it cannot reach `verified` without a persisted verification row. Regression added. | pending |
-| P9-5 | `security_coverage/bounty.py` + migration `052` record explicit submissions/outcomes. `paid` requires both external references; unsubmitted cannot be paid. | pending |
-| P9-6 | Local SQLite coverage ledger remains explicitly unsupported (`local_mode_has_no_coverage_ledger`); no fabricated verification rows. | pending |
-| P9-7 | Four dimensions remain separate; no composite score introduced. | pending |
+| P9-1 | `security_coverage/agentic_failure_modes.py` maps the six S11 modes to existing controls with `supported`/`partial`/`unsupported`; an unsupported control makes the mode unsupported. No composite score. | f37c572a |
+| P9-2 | `build_planner_context` remains reporting-only. The actual planner uses the separate scope/asset coverage in `database/dispatcher_graph.py`; wiring the taxonomy would create a competing coverage source, so the limitation is documented instead. | f37c572a |
+| P9-3 | Browser-verification and negative-scan evidence remain unsupported: no producer writes those rows. | f37c572a |
+| P9-4 | A CVE finding is an observation; it cannot reach `verified` without a persisted verification row. Regression added. | f37c572a |
+| P9-5 | `security_coverage/bounty.py` + migration `052` record explicit submissions/outcomes. `paid` requires both external references; unsubmitted cannot be paid. | f37c572a |
+| P9-6 | Local SQLite coverage ledger remains explicitly unsupported (`local_mode_has_no_coverage_ledger`); no fabricated verification rows. | f37c572a |
+| P9-7 | Four dimensions remain separate; no composite score introduced. | f37c572a |
 
 Tests: `tests/test_security_coverage_failure_modes.py` (5), coverage engine
 regression (1), grouped inventory check.
