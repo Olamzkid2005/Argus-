@@ -688,9 +688,17 @@ changed, tests executed and their results, commit SHA, pull request, CI status a
 > the other 2,104 tests in the job all ran at normal speed (slowest pass 3.12s, the next test
 > 3.82ms). One operation stalled ~114s and Bun's 30s timer was reported 84s late; `saveResponse`
 > itself does no synchronous work on a fresh temp directory, so the current reading is a frozen
-> process rather than a test defect — hypothesis, not measurement. **`master` is therefore red at
-> `af45ccb2`, for an unexplained timeout, and that is the first thing Phase 11 must clear.** Both
-> modes are recorded in `docs/testing/tui-unit-ci-termination.md`.
+> process rather than a test defect — hypothesis, not measurement. That failure recurred at 130s on
+> `71378783` in a different test, and the same run exposed one genuinely over-tight test bound
+> (`settleWithin` required a 1s round trip, measured 1093ms), which `9cffd762` fixes. **`master` is
+> green again at `9cffd762`:** `lint`
+> ([48103073527](https://github.com/Olamzkid2005/Argus-/actions/runs/48103073527)) passed with
+> `unit (linux)` and `unit results (linux)` green, and the full suite passed at `71378783`
+> ([48100874264](https://github.com/Olamzkid2005/Argus-/actions/runs/48100874264)) — it did not
+> trigger for `9cffd762` because that commit changes no `argus-workers/**/*.py` file. The
+> unexplained stall is documented, not fixed: it has hit three consecutive runs and no repository
+> change reproduces it locally, so it remains runner-shaped. Both modes are recorded in
+> `docs/testing/tui-unit-ci-termination.md`.
 
 | Check | Result |
 |---|---|
