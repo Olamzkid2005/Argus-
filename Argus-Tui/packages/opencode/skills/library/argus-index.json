@@ -53224,8 +53224,8 @@
         },
         {
           "path": "argus-correction/SKILL.md",
-          "sha256": "eeb73998e82b7d5fc5bd58e686b1cf5a9da22ed6653501a50263906f4e272c7d",
-          "bytes": 9932
+          "sha256": "c9bb2ef88807eaf7d5ee202551d778f8b2c6a07145d5c2762803595d3866075d",
+          "bytes": 13416
         }
       ],
       "contentHash": "cb20f6601c01c953606394de30fbab75890e9d3b2ed08578c53d38898c277a76",
@@ -53239,8 +53239,8 @@
       },
       "correction": {
         "path": "argus-correction/SKILL.md",
-        "sha256": "eeb73998e82b7d5fc5bd58e686b1cf5a9da22ed6653501a50263906f4e272c7d",
-        "bytes": 9932,
+        "sha256": "c9bb2ef88807eaf7d5ee202551d778f8b2c6a07145d5c2762803595d3866075d",
+        "bytes": 13416,
         "mode": "replace",
         "reason": "Repairs the PATH variable collision, the malformed JavaScript-analysis fallback, wildcard bundle discovery, Next.js buildId extraction and sourceMappingURL resolution. Delivered as an Argus-owned replacement so the upstream document and its hash remain untouched.",
         "author": "argus"

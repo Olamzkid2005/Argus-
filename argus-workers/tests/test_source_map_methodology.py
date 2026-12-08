@@ -55,6 +55,18 @@ def test_no_shell_loop_shadows_path():
     assert "printf 'PATH remains: %s\\n' \"$PATH\"" in text
 
 
+def test_replacement_keeps_the_upstream_methodology_sections():
+    text = SOURCE_LEAK.read_text(encoding="utf-8")
+    for heading in (
+        "## Crown Jewel Targets",
+        "## Pitfalls",
+        "## Phase 6 — .DS_Store file listing",
+        "## Phase 7 — webpack chunk analysis",
+        "## Phase 8 — Raw JavaScript fallback",
+    ):
+        assert heading in text, heading
+
+
 def test_all_python_blocks_compile():
     text = SOURCE_LEAK.read_text(encoding="utf-8")
     blocks = _fenced_python(text)

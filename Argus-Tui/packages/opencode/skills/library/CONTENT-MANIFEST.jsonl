@@ -2445,7 +2445,7 @@
 {"path":"web-exploit/source-leak--hunt-source-leak/references/react-api-extraction.md","sha256":"b4986af3496c9cf23ff7bdf90b1ff50ccca50ef35d6adcc4691a1c641713525b","bytes":3048}
 {"path":"web-exploit/source-leak--hunt-source-leak/SKILL.md","sha256":"cb20f6601c01c953606394de30fbab75890e9d3b2ed08578c53d38898c277a76","bytes":15383}
 {"path":"web-exploit/source-leak--hunt-source-leak/argus-correction/references/source-map-extraction.md","sha256":"eceda4c571661d19de60e36b4c3b94b88f20a43cb74aeaf442e2acc163436bad","bytes":5512}
-{"path":"web-exploit/source-leak--hunt-source-leak/argus-correction/SKILL.md","sha256":"eeb73998e82b7d5fc5bd58e686b1cf5a9da22ed6653501a50263906f4e272c7d","bytes":9932}
+{"path":"web-exploit/source-leak--hunt-source-leak/argus-correction/SKILL.md","sha256":"c9bb2ef88807eaf7d5ee202551d778f8b2c6a07145d5c2762803595d3866075d","bytes":13416}
 {"path":"web-exploit/spa-api--hunt-spa-api/SKILL.md","sha256":"0f73f7ccc9ddb04da57659262219283f53b7746a04f0e31d2eb0a7893516a866","bytes":8688}
 {"path":"web-exploit/springboot--hunt-springboot/SKILL.md","sha256":"364fa18ec45511152f6110099677e314b07abc0411eb2792fee6205ce7bb2f4e","bytes":12015}
 {"path":"web-exploit/subdomain-takeover--hunt-subdomain/SKILL.md","sha256":"55c6462e7ff48040d1f8e3160a69d12629604676c6db6414fa15b65f080c3c52","bytes":28935}
