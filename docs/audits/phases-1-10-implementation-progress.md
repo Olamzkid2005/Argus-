@@ -99,8 +99,8 @@ Status: implemented.
 
 | Item | Change | Commit |
 |---|---|---|
-| P2-1 | `detection.mapping.map_observations` maps structured observations (endpoint, parameter, auth, failure) to the existing pinned ATT&CK subset and carries rule id/version and vocabulary versions. | pending |
-| P2-2 | Associations merge by stable rule identity and keep every source observation id and evidence ref. `observed` requires a reproduced proof status, a named contract and captured evidence; otherwise `inferred`. | pending |
+| P2-1 | `detection.mapping.map_observations` maps structured observations (endpoint, parameter, auth, failure) to the existing pinned ATT&CK subset and carries rule id/version and vocabulary versions. | 29541754 |
+| P2-2 | Associations merge by stable rule identity and keep every source observation id and evidence ref. `observed` requires a reproduced proof status, a named contract and captured evidence; otherwise `inferred`. | 29541754 |
 
 Tests: `tests/test_threat_observation_mapping.py` (3) plus 30 threat/grouping
 tests.
