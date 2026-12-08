@@ -301,6 +301,35 @@ def _isolate_continuity_database(tmp_path_factory):
     os.environ.pop("ARGUS_CONTINUITY_DB", None)
 
 
+# --- Scope environment isolation ---------------------------------------------
+#
+# Importing ``tasks`` (via ``celery_app``) calls ``load_dotenv()``, which walks
+# up from this file and can load the repository's ``.env`` into the test
+# process. ``ARGUS_ALLOW_UNSCOPED=1`` there silently turns every later scope
+# test into an unscoped run, so the same suite passed or failed depending on the
+# order in which pytest happened to import test modules. The baseline is
+# captured here, at conftest import, before any test module is imported.
+_SCOPE_ENV_BASELINE = {
+    key: os.environ.get(key)
+    for key in ("ARGUS_ALLOW_UNSCOPED", "ARGUS_SCOPE_MODE", "ARGUS_ALLOWED_TARGETS")
+}
+
+
+@pytest.fixture(autouse=True)
+def _isolate_scope_environment(monkeypatch):
+    """Give every test the scope environment it would have without a ``.env``.
+
+    A test that wants an allowlist or an unscoped run sets it with
+    ``monkeypatch``, exactly as before; this only removes what an import-time
+    ``load_dotenv()`` added behind the test's back.
+    """
+    for key, baseline in _SCOPE_ENV_BASELINE.items():
+        if baseline is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, baseline)
+
+
 # --- Real PostgreSQL fixtures for durability tests --------------------------
 
 from tests.continuity_support import (  # noqa: E402 - package import

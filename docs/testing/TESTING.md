@@ -197,6 +197,23 @@ fast path; run it explicitly:
 make test-tool-verification
 ```
 
+### The developer `.env` must not change a test's world
+
+Importing `tasks` (via `celery_app`) calls `load_dotenv()`, which walks up from
+the test file and can load the repository's `.env` into the test process. That
+made a scope test's outcome depend on collection order: with
+`ARGUS_ALLOW_UNSCOPED=1` in `.env`, whichever test module imported `tasks`
+first silently turned every later scope test into an unscoped run.
+
+`tests/conftest.py` now captures the scope environment
+(`ARGUS_ALLOW_UNSCOPED`, `ARGUS_SCOPE_MODE`, `ARGUS_ALLOWED_TARGETS`) at conftest
+import — before any test module is loaded — and an autouse fixture restores that
+baseline for every test. A test that wants an allowlist or an unscoped run still
+sets it with `monkeypatch`; the fixture only removes values `load_dotenv()`
+added behind the test's back. Verified by running the `security` group in a
+worktree nested under a repository whose `.env` sets
+`ARGUS_ALLOW_UNSCOPED=1`: 15 order-dependent failures before, 1280 passed after.
+
 ## Evidence-driven verification contracts (P6)
 
 The verification surface has its own focused set. Reproduction tests start real

@@ -33,6 +33,9 @@ class TestBuildParser:
         assert set(subparsers.keys()) == {
             "assess", "init", "scan", "report", "list", "health", "resume", "trends",
             "verify", "graph-coverage", "coverage", "lifecycle",
+            # Phase 4 — command surface
+            "scope", "surface", "recon", "chain", "diff", "triage", "remember",
+            "memory-gc",
         }
 
     def test_main_no_command_prints_help(self):

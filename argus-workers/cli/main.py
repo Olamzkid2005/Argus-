@@ -10,15 +10,23 @@ from pathlib import Path
 
 from cli.cmd import (
     assess,
+    chain,
     coverage,
+    diff,
     graph_coverage,
     health,
     init,
     lifecycle,
+    memory_gc,
+    recon,
+    remember,
     report,
     resume,
     scan,
+    scope,
+    surface,
     trends,
+    triage,
     verify,
 )
 from cli.cmd import (
@@ -26,6 +34,25 @@ from cli.cmd import (
 )
 
 logger = logging.getLogger("cli")
+
+
+def _positive_int(value: str) -> int:
+    """argparse type for a read bound: reject zero and negative values.
+
+    A negative SQLite ``LIMIT`` means "no limit", so ``--limit -1`` would remove
+    the bound a caller believed they had set. Refusing it at parse time keeps the
+    documented default meaningful.
+    """
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"{value!r} is not an integer") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(
+            f"{number} is not a valid limit; use a positive integer"
+        )
+    return number
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser."""
@@ -408,6 +435,190 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit the pre-gate report as JSON"
     )
 
+    # argus scope
+    scope_parser = subparsers.add_parser(
+        "scope",
+        help="Show the effective authorization for an engagement (read-only)",
+    )
+    scope_parser.add_argument(
+        "engagement_id", nargs="?", default="",
+        help="Engagement UUID (omit to show the environment-level scope)",
+    )
+    scope_parser.add_argument(
+        "--check", action="append", default=[], metavar="TARGET",
+        help="Ask the execution boundary whether TARGET would be authorized (repeatable)",
+    )
+    scope_parser.add_argument("--json", action="store_true", help="Emit the scope view as JSON")
+    scope_parser.add_argument(
+        "--local", action="store_true",
+        help="Resolve in local mode (no PostgreSQL authority available)",
+    )
+    scope_parser.add_argument("--db", "-d", default=None, help="SQLite database path")
+
+    # argus surface
+    surface_parser = subparsers.add_parser(
+        "surface", help="List the discovered surface of an engagement (read-only)"
+    )
+    surface_parser.add_argument("engagement_id", help="Engagement UUID")
+    surface_parser.add_argument(
+        "--min-severity", default=None,
+        choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"],
+        help="Only include findings at or above this severity",
+    )
+    surface_parser.add_argument(
+        "--limit", type=_positive_int, default=5000,
+        help="Max findings to read (default: 5000)",
+    )
+    surface_parser.add_argument("--json", action="store_true", help="Emit the surface as JSON")
+    surface_parser.add_argument(
+        "--local", action="store_true",
+        help="Read local SQLite (~/.argus/assessments/assessments.db)",
+    )
+    surface_parser.add_argument("--db", "-d", default=None, help="SQLite database path")
+
+    # argus recon
+    recon_parser = subparsers.add_parser(
+        "recon", help="Run only the reconnaissance phase against a target"
+    )
+    recon_parser.add_argument("target", help="Target URL to recon")
+    recon_parser.add_argument(
+        "--aggressiveness", "-a",
+        choices=["light", "moderate", "aggressive"],
+        default="moderate",
+        help="Recon aggressiveness level (default: moderate)",
+    )
+    recon_parser.add_argument(
+        "--dry-run", action="store_true",
+        help="List the registry's recon tools without creating an engagement or running one",
+    )
+    recon_parser.add_argument(
+        "--format", "-f", choices=["json", "text"], default="text",
+        help="Output format (default: text)",
+    )
+    recon_parser.add_argument(
+        "--local", action="store_true",
+        help="Run in standalone mode (no Docker/Postgres/Redis required; uses SQLite)",
+    )
+    recon_parser.add_argument("--db", "-d", default=None, help="SQLite database path")
+
+    # argus chain
+    chain_parser = subparsers.add_parser(
+        "chain", help="Report attack chains and risk-ranked paths (read-only)"
+    )
+    chain_parser.add_argument("engagement_id", help="Engagement UUID")
+    chain_parser.add_argument(
+        "--limit", type=_positive_int, default=5000,
+        help="Max findings to read (default: 5000)",
+    )
+    chain_parser.add_argument(
+        "--paths", type=int, default=10, help="Max risk-ranked paths to show (default: 10)"
+    )
+    chain_parser.add_argument(
+        "--min-risk", type=float, default=0.0, help="Drop paths below this risk score"
+    )
+    chain_parser.add_argument("--json", action="store_true", help="Emit the report as JSON")
+    chain_parser.add_argument(
+        "--local", action="store_true",
+        help="Read local SQLite (~/.argus/assessments/assessments.db)",
+    )
+    chain_parser.add_argument("--db", "-d", default=None, help="SQLite database path")
+
+    # argus diff
+    diff_parser = subparsers.add_parser(
+        "diff", help="Compare findings between two engagements"
+    )
+    diff_parser.add_argument("previous_engagement", help="Earlier engagement UUID")
+    diff_parser.add_argument("current_engagement", help="Later engagement UUID")
+    diff_parser.add_argument("--json", action="store_true", help="Emit the diff as JSON")
+    diff_parser.add_argument(
+        "--local", action="store_true",
+        help="Read local SQLite (~/.argus/assessments/assessments.db)",
+    )
+    diff_parser.add_argument("--db", "-d", default=None, help="SQLite database path")
+
+    # argus triage
+    triage_parser = subparsers.add_parser(
+        "triage", help="Rank an engagement's findings by confidence (read-only)"
+    )
+    triage_parser.add_argument("engagement_id", help="Engagement UUID")
+    triage_parser.add_argument(
+        "--top", type=int, default=0, help="Show only the top N findings (default: all)"
+    )
+    triage_parser.add_argument(
+        "--min-confidence", type=float, default=0.0,
+        help="Drop findings below this confidence score",
+    )
+    triage_parser.add_argument(
+        "--limit", type=_positive_int, default=5000,
+        help="Max findings to read (default: 5000)",
+    )
+    triage_parser.add_argument("--json", action="store_true", help="Emit the ranking as JSON")
+    triage_parser.add_argument(
+        "--local", action="store_true",
+        help="Read local SQLite (~/.argus/assessments/assessments.db)",
+    )
+    triage_parser.add_argument("--db", "-d", default=None, help="SQLite database path")
+
+    # argus remember
+    remember_parser = subparsers.add_parser(
+        "remember",
+        help="Record an operator hypothesis or observation in the engagement journal",
+    )
+    remember_parser.add_argument("engagement_id", help="Engagement UUID")
+    remember_parser.add_argument("text", help="The hypothesis or observation text")
+    remember_parser.add_argument(
+        "--status", choices=["active", "rejected"], default="active",
+        help="Hypothesis status (default: active)",
+    )
+    remember_parser.add_argument(
+        "--confidence", type=float, default=None,
+        help="Hypothesis confidence between 0 and 1 (optional)",
+    )
+    remember_parser.add_argument(
+        "--evidence", action="append", default=[], metavar="REF",
+        help="Evidence reference to attach (repeatable); a pointer, not a proof",
+    )
+    remember_parser.add_argument(
+        "--observation-kind",
+        choices=["endpoint", "parameter", "auth", "failure"],
+        default="",
+        help=(
+            "Record an observation of this kind instead of a hypothesis. "
+            "Findings and verification are not declarable from the CLI"
+        ),
+    )
+    remember_parser.add_argument(
+        "--source-tool", default="", help="Tool credited with the observation (default: cli)"
+    )
+    remember_parser.add_argument("--json", action="store_true", help="Emit the result as JSON")
+    remember_parser.add_argument(
+        "--local", action="store_true",
+        help="Use the local SQLite journal (~/.argus/assessments/assessments.db)",
+    )
+    remember_parser.add_argument("--db", "-d", default=None, help="SQLite database path")
+
+    # argus memory-gc
+    memory_gc_parser = subparsers.add_parser(
+        "memory-gc",
+        help="Report an engagement's memory state (collection requires Phase 3)",
+    )
+    memory_gc_parser.add_argument(
+        "engagement_id", nargs="+", help="Engagement UUID (repeatable)"
+    )
+    memory_gc_parser.add_argument(
+        "--apply", action="store_true",
+        help=(
+            "Collect entries (refused: memory death conditions belong to the "
+            "Phase 3 invalidation model and the journal is append-only)"
+        ),
+    )
+    memory_gc_parser.add_argument("--json", action="store_true", help="Emit the report as JSON")
+    memory_gc_parser.add_argument(
+        "--local", action="store_true",
+        help="Use the local SQLite journal (~/.argus/assessments/assessments.db)",
+    )
+    memory_gc_parser.add_argument("--db", "-d", default=None, help="SQLite database path")
+
     return parser
 
 
@@ -440,6 +651,14 @@ def main() -> int:
         "graph-coverage": graph_coverage.cmd_graph_coverage,
         "coverage": coverage.cmd_coverage,
         "lifecycle": lifecycle.cmd_lifecycle,
+        "scope": scope.cmd_scope,
+        "surface": surface.cmd_surface,
+        "recon": recon.cmd_recon,
+        "chain": chain.cmd_chain,
+        "diff": diff.cmd_diff,
+        "triage": triage.cmd_triage,
+        "remember": remember.cmd_remember,
+        "memory-gc": memory_gc.cmd_memory_gc,
     }
 
     cmd_fn = commands.get(args.command)

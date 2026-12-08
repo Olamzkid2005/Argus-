@@ -13,8 +13,9 @@
 >
 > **Post-merge update 2026-12-06 (`master` `ce248ef8`):** Phases 6, 7 and 9 are merged and
 > verified (PRs #56–#58; merge commits `04da9ca7`, `443311b3`, `ec994f3b`; every PR check green
-> apart from the two opt-in jobs that skip by design). The Python CLI is now 12 commands
-> (`coverage` and `lifecycle` were added) and the test tree is 533 modules. Post-merge fixes are
+> apart from the two opt-in jobs that skip by design). The Python CLI was 12 commands at that
+> point (`coverage` and `lifecycle` were added) and the test tree is 533 modules. Post-merge
+> fixes are
 > `05e9c07d` (policy enforcement and coverage gaps), `0ecd3040` (launcher cleanup assertion),
 > `074baf9f` (keychain read length and stale SQLite handles) and `ce248ef8` (doctor cold-start
 > budget).
@@ -58,7 +59,7 @@ not confirm a behaviour, the row says so instead of guessing. Searches excluded 
 | Evidence and verification | `contracts/verification_contracts.json`, `database/verification_provenance.py`, `cli/cmd/verify.py` | Contracts pin verifier id, prerequisites, authorization and evidence requirements; proof statuses are enumerated |
 | Memory | `agent/continuity_memory.py`, `continuity_repository.py`, `continuity_compactor.py`, `continuity_context.py`, `session_store.py`, `swarm_memory.py`, `runtime/memory.py` | Journal + `ContinuityMemoryStore` (SQLite and Postgres backends); `ReconstructionResult` reports high-water mark, `incomplete` and `problems` |
 | Recon and discovery | `orchestrator_pkg/recon.py`, `scan.py`, `repo_scan.py`, `analysis/`, `parsers/parsers/*` | Per-tool output parsers incl. httpx, sqlmap, gitleaks, nikto |
-| CLI | `argus-workers/cli/main.py`, `cli/cmd/{assess,scan,report,list,init,health,resume,verify,graph_coverage,trends}.py`, `cli/_local_mode.py` | `--local` standalone mode backed by SQLite |
+| CLI | `argus-workers/cli/main.py`, `cli/cmd/{assess,scan,recon,report,list,init,health,resume,verify,graph_coverage,trends,coverage,lifecycle,scope,surface,chain,diff,triage,remember,memory_gc}.py`, `cli/_local_mode.py` | `--local` standalone mode backed by SQLite; 20 commands after Phase 4 |
 | TUI | `Argus-Tui/packages/opencode/src/argus/**` | Includes browser scope guard, reporting generator, workflow tool registry |
 | Reporting | `reporting/{exporter,html_report,pdf_report,llm_refiner}.py`, `orchestrator_pkg/reporting/`, `compliance_reporting.py`, `compliance_posture_scorer.py`, `Argus-Tui/.../argus/reporting/generator.ts` | HTML/PDF/JSON export, compliance variants, TS generator |
 | Safety and governance | `runtime/preflight.py`, `runtime/governance.py`, `runtime/decision_checkpoint.py`, `agent/action_policy.py`, `feature_flags.py`, `loop_budget_manager.py`, `runtime/engagement_budget.py` | Preflight already includes `_check_scope_config` |
@@ -216,29 +217,35 @@ snapshot-integrity check against the journal before it reaches a model context.
 
 ### Phase 4 — Unified Argus command surface (S6)
 
-| Required command | Existing implementation | Status |
+**Status: implemented on `feat/phase-4-command-surface` (2026-12-07).** The eight missing
+commands are thin wrappers over services that already existed; no service, schema or
+authorisation path was added. The table keeps the audit's observations and records what closed
+each row. Command inventory, exit-code contract, per-command boundaries and the verification
+record: [`phase-4-command-surface.md`](./phase-4-command-surface.md).
+
+| Required command | Implementation | Status |
 |---|---|---|
 | `assess` | `cli/cmd/assess.py` | **Implemented** |
 | `scan` | `cli/cmd/scan.py` | **Implemented** |
 | `report` | `cli/cmd/report.py` (json/html/pdf, `--coverage`, `--compliance`) | **Implemented** |
-| `scope` | Enforced in `tools/scope_validator.py` and `tools/effective_scope.py`, but not exposed as a command | **Missing** (CLI surface) |
-| `surface` | `orchestrator_pkg/recon.py` discovers surface; no command | **Missing** |
-| `recon` | recon runs inside `assess`; no standalone command | **Missing** |
-| `hunt` | `scan` covers this; no `hunt` command | **Partial** |
-| `chain` | `attack_graph.py` models chains; no command | **Missing** |
-| `diff` | `scan_diff_engine.py` + `tasks/diff.py` (Celery), `ScanDiffEngine._fingerprint` | **Partial** — engine exists, not exposed as a CLI command |
+| `scope` | `cli/cmd/scope.py` — read-only view of `tools.effective_scope.resolve_effective_scope`; `--check TARGET` asks the execution boundary itself (`tools.scope_validator.authorize_target`) and reports **target-scope authorization**, with `scope_authority_available` as the top-level status (never `authorized`, which is per-target); a separate `Dispatch` line names `runtime.engagement_policy.evaluate_execution_gate` (expiry, windows, auth, methods), which it does not evaluate. A run scope is an authority where it is *published* (`ExecutionScopeValidator`), and a scope published in this process is folded into the reported authority (`published_run_scope`, and the exit code) so the report and `--check` cannot disagree; the persisted `metadata.scope_config` is reported as a **historical** record with a note that this process does not re-publish it | **Implemented** |
+| `surface` | `cli/cmd/surface.py` — hosts, endpoints and parameters folded from stored findings; states that it derives from findings only and labels a truncated read | **Implemented** |
+| `recon` | `cli/cmd/recon.py` — creates the same local engagement `scan` does and calls the existing `Orchestrator.run_recon`; `--dry-run` lists the registry's recon tools and creates nothing | **Implemented** |
+| `hunt` | `scan` covers this; no separate `hunt` command | **Partial** (deliberate: a second name for `scan` would split the surface) |
+| `chain` | `cli/cmd/chain.py` — rebuilds `AttackGraph` from stored findings, prints `find_chains()` and risk-ranked paths; says a chain is a hypothesis, not proof of exploitability | **Implemented** |
+| `diff` | `cli/cmd/diff.py` — `ScanDiffEngine.diff` unchanged, fed from the SQLite finding store by a paged read-only loader with a **per-engagement** completeness record (each page's total compared with the first; final loaded count compared with that total in both directions; an exact-cap read is complete). Requires both engagements to resolve to the same normalised `(scheme, host, port)` target (exit 2 otherwise), refuses a capped/moved-count/mismatched read as an incomplete comparison (exit 1), refuses an unknown or target-less engagement, and labels `fixed` as "not observed", never as verified remediation | **Implemented** |
 | `validate` | `cli/cmd/verify.py` + verification contracts | **Implemented** (named `verify`) |
-| `triage` | `models/confidence_scorer.py`, `signal_quality` tiers in `tool_definitions.py` | **Partial** — scoring exists, no command |
-| `remember` | Memory writes happen inside the agent loop | **Missing** |
-| `memory-gc` | None | **Missing** |
-| Structured results, cancellation, progress, consistent exit codes | `cli/main.py` returns integer exit codes; `--local` mode; Celery task cancellation | **Partial** — not verified per command |
-| Documented arguments and automated tests | `argus-platform/tests`, `cli` command tests | **Partial** — coverage varies by command |
+| `triage` | `cli/cmd/triage.py` — `models/confidence_scorer.py` scores plus the registry `signal_quality` tier; documented cut-points; unset scorer inputs and scoring failures are reported, not hidden | **Implemented** |
+| `remember` | `cli/cmd/remember.py` — appends to the continuity journal (hypothesis or endpoint/parameter/auth/failure observation) and confirms the entry survives reconstruction. Findings and verification are refused: they remain tool/contract claims | **Implemented** |
+| `memory-gc` | `cli/cmd/memory_gc.py` — reports journal, snapshot, coverage and bounded-list sizes per engagement; an empty journal is reported as an empty state (not a partial inspection) and an unreadable one as incomplete; `--apply` is refused because memory death conditions are Phase 3's invalidation model and the journal is append-only | **Implemented** (inspection; collection deferred to Phase 3) |
+| Structured results, cancellation, progress, consistent exit codes | Every new command returns a documented integer code (0 success, 1 denied/failed/incomplete, 2 usage or unreadable authority) and keeps `--json` beside the text view; read-only commands say so in their output | **Implemented** for the Phase 4 commands; not audited for the pre-existing ones |
+| Documented arguments and automated tests | Module docstrings state the boundary each command keeps; `tests/test_phase4_cli_analyst_commands.py` (33) and `tests/test_phase4_cli_scope_memory_commands.py` (31) cover ordering, truncation, same-target and incomplete-read refusal, limit validation, refusals and failure paths | **Implemented** for the Phase 4 commands |
 
-Commands that exist in `argus-workers/cli/main.py` but are not in the table above: `list`
-(recent engagements), `init` (config + preflight), `health` (tool health), `trends`
-(cross-engagement trend analysis), `graph-coverage` (graph asset coverage against approved
-scope), `coverage` (Phase 9 security-coverage report) and `lifecycle` (Phase 7 closeout and
-pre-gate status). That is **12 Python CLI commands** total.
+Commands that exist in `argus-workers/cli/main.py` but are not required by S6: `list` (recent
+engagements), `init` (config + preflight), `health` (tool health), `trends` (cross-engagement
+trend analysis), `graph-coverage` (graph asset coverage against approved scope), `coverage`
+(Phase 9 security-coverage report) and `lifecycle` (Phase 7 closeout and pre-gate status). That
+is **20 Python CLI commands** total.
 
 The **TypeScript CLI is a second, independent surface** and is not a wrapper over these:
 `argus/main.ts` registers **13** commands — `assess`, `doctor`, `report`, `resume`, `verify`,
@@ -246,10 +253,20 @@ The **TypeScript CLI is a second, independent surface** and is not a wrapper ove
 the TUI adds 17 slash commands over the same services. `recon` and `scan` exist there as `/recon`
 and `/assess --scan`, not as Python subcommands.
 
-**Gap to close:** thin command wrappers over services that already exist (`scope`, `chain`, `diff`,
-`triage`, `remember`, `memory-gc`), rather than new services. This phase is deliberately
-additive: it must not introduce a second authorisation path. Keep the Python and TypeScript
-surfaces aligned, or document why a command exists on only one of them.
+**Why the eight new commands exist only on the Python surface.** They read the worker-side record
+the TypeScript CLI does not own: the effective scope authority (`tools.effective_scope`), the
+attack graph (`attack_graph.py`), the scan-diff engine (`scan_diff_engine.py`), the confidence
+scorer, and the continuity journal. Re-implementing any of them in TypeScript would create a
+second decision or reading path for data the workers produce, which is exactly what this phase
+must not do. The TS CLI keeps its own equivalents where a service is shared (`verify`, `findings`,
+`engagements`); the analyst views read the same SQLite/PostgreSQL rows and can be added there
+later without changing a decision.
+
+**Boundaries kept.** No command introduced a second authorisation path: `scope` only reports the
+existing resolver/authorizer, `recon` runs through the existing orchestrator (which applies the
+published scope and Phase 6 policy), and the read-only views never dispatch. `diff` does not claim
+a verified fix and `memory-gc` does not invent a deletion policy, so Phase 10's failure-to-pass
+gate and Phase 3's invalidation model stay the owners of those claims.
 
 ---
 
@@ -494,7 +511,7 @@ Phase 0  (this document)
 | 7 (deviation) | 2 — threat vocabulary | User-directed to proceed before 9; scoped to a threat vocabulary with a recorded Phase 9 interface and no coverage taxonomy | Medium |
 | 10 | 11 — integration and hardening | Whole-programme validation | Low |
 
-Phase 1 runs continuously alongside all of them. Phases 2, 5, 6, 7, 8 and 9 have since been
+Phase 1 runs continuously alongside all of them. Phases 2, 4, 5, 6, 7, 8 and 9 have since been
 delivered; this table remains the record of the sequencing decision, not a current status list.
 
 This order deliberately differs from the plan's numbering. The plan's own instruction is to propose
@@ -575,7 +592,7 @@ than a performance problem.
 |---|---|---|---|---|---|
 | 0 — Audit | **Complete** (2026-12-04) | — | — | — | This document |
 | 8 — Tool discovery | **Complete** | `feat/phase-8-agent-tool-discovery` | #46 | | `heads_up` on `ToolDefinition` + `heads_up_notes()`; authored YAML entries in 15 definitions; MCP listing publishes the same notes; generated `docs/llms.txt`; CI drift check; 3 test modules. Stacked on #45 |
-| 4 — Command surface | Not started — primitives only (two commands landed with Phases 7 and 9) | | | | Python CLI has 12 commands (`assess`, `scan`, `report`, `list`, `init`, `health`, `resume`, `verify`, `trends`, `graph-coverage`, plus Phase 9 `coverage` and Phase 7 `lifecycle`); `scope`, `surface`, `recon`, `chain`, `diff`, `triage`, `remember`, `memory-gc` are still missing. TS CLI (`argus/main.ts`) exposes **13** separate commands. See the Phase 4 matrix |
+| 4 — Command surface | **Implemented** (2026-12-07, branch `feat/phase-4-command-surface`; review corrections applied in the follow-up commit) | `feat/phase-4-command-surface` | — | not yet run on GitHub; local: ruff clean, 64 Phase 4 tests, 341 targeted tests, `security` group 1285 passed (no live LLM calls); broad agent/continuity sweep left to CI | Eight wrappers over existing services: `scope`, `surface`, `recon`, `chain`, `diff`, `triage`, `remember`, `memory-gc`. Python CLI is now **20** commands; TS CLI (`argus/main.ts`) is unchanged at **13**, and the Phase 4 section records why the eight exist only on the Python surface. Review passes 1–3 closed: `diff` requires the same normalised target, tracks completeness per engagement (paged totals, both-direction count check, exact-cap boundary) and refuses an incomplete read; `scope` separates target-scope authorization (`scope_authority_available`, `authorized` per target) from dispatch eligibility, and reports a published run scope as an authority while the persisted record is historical; a process-published run scope is folded into the reported authority and its exit code; malformed targets are treated as unusable; `--limit` must be positive; `memory-gc` reports an empty journal as empty; doc counts reconciled. `memory-gc --apply` stays refused (Phase 3 owns invalidation); `hunt` stays covered by `scan` |
 | Skills — Native Skill Intelligence | **Merged and verified** (PRs #53 and #54) | `feat/native-skill-intelligence`, `feat/skill-intelligence-reach` | #53, #54 (merged) | green on `dc8895c7` | Pinned RedCat import (618 of 1,687 skills, licence-audited; the other 1,069 are recorded in `EXCLUSIONS.tsv`), deterministic discovery/ranking, hash-verified bounded loading, planner + worker delivery, eligible-tool selection, mid-phase rediscovery. Skills cannot add or authorize tools, change scope, or write evidence |
 | 5 — Metrics | **Merged and verified** (2026-12-05) | `feat/phase-5-assessment-metrics` | #50 (merged) | Master `4b8ed29b`: every job green, 2 opt-in jobs skipped | `metrics/assessment_metrics.py`: read-only, engagement-scoped SQL over `verification_results`/`findings`/`tool_metrics`/`engagement_budget_usage`; verified labelled agent-path; blocked/unsupported/inconclusive never rejected; malformed reproductions refused; missing data unavailable with a reason. 44 tests (31 PostgreSQL fixtures + 13 database-free contract); 94% database-free line coverage, 96% overall; per-pass, duplicate rate, provider/model and per-finding tokens deferred |
 | 6 — Engagement policy | **Merged and verified** (PR #56, `04da9ca7`, 2026-12-06) | `feat/phase-6-engagement-policy-envelope` | #56 (merged) | PR #56 green; post-merge `master` green (`ce248ef8`) | Structured, versioned policy resolved from `engagements.metadata.engagement_policy` (`runtime/engagement_policy.py`) and enforced at `authorize_target`, both tool-dispatch paths, every AEE script dispatch, preflight, external transmission and evidence retention. Remaining: the redaction audit across log sites; AEE `TargetOnly` network confinement is refused as unavailable; rate limits are a lower-only clamp on the existing per-host limiter |
