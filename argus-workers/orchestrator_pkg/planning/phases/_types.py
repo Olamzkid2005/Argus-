@@ -29,6 +29,12 @@ class ToolTask:
     timeout: int = 180
     args_template: list[str] = field(default_factory=list)
     required: bool = False
+    #: Planning guidance from the Phase 7 duplicate-work gate. ``admitted``
+    #: is not authorization: it says only that the step does not repeat
+    #: completed work in the recorded history.
+    admitted: bool = True
+    duplicate_of: str = ""
+    duplicate_reason: str = ""
 
 
 def _has_min_recon(recon_context) -> bool:

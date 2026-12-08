@@ -258,12 +258,16 @@ class ContinuitySession:
 
     # -- recovery --
 
-    def recover(self) -> RecoveryOutcome:
+    def recover(self, *, phase: str | None = None) -> RecoveryOutcome:
         """Rebuild memory (latest snapshot + tail) and check authorization.
 
         Returns an outcome instead of raising for conditions the caller must
         report precisely: an incomplete history and a changed authorization are
         different answers, and neither is "a fresh engagement".
+
+        ``phase`` selects the Phase 7 stage profile for the rendered packet.
+        An unknown phase uses the bounded fallback profile; it never becomes a
+        full-context render.
         """
         problems: list[str] = []
         snapshot_problems: list[str] = []
@@ -364,7 +368,14 @@ class ContinuitySession:
                     usable_memory = report.usable_memory(memory)
                     # Render from the filtered copy and require a completed
                     # invalidation report. No path below falls back to memory.
-                    memory_context = ContextReconstructor().render(
+                    reconstructor = (
+                        ContextReconstructor.for_phase(
+                            phase, allow_fallback=True
+                        )
+                        if phase
+                        else ContextReconstructor()
+                    )
+                    memory_context = reconstructor.render(
                         replace(result, memory=usable_memory),
                         invalidations=report,
                         require_filtered=True,

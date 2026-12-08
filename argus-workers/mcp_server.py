@@ -2173,7 +2173,7 @@ class MCPServer:
             self.session_store.set_continuity(
                 session_id, continuity.identity.continuity_id
             )
-            recovery = continuity.recover()
+            recovery = continuity.recover(phase=params.get("phase"))
             if recovery.reason.startswith("continuity unavailable"):
                 return {
                     "error": recovery.reason,
@@ -2227,6 +2227,13 @@ class MCPServer:
                     "authorization": recovery.scope.reference(),
                     "done": True,
                 }
+
+        if recovery is not None:
+            # The only durable memory the session may use. It is already
+            # filtered; an absent packet means none was established.
+            self.session_store.set_memory_context(
+                session_id, recovery.memory_context or ""
+            )
 
         restored_plan = None
         if (
@@ -2546,6 +2553,7 @@ class MCPServer:
             decision_repo=_agent_decision_repo(),
             engagement_id=getattr(session, "engagement_id", "") or None,
             phase=_canonical_phase_name(session.phase),
+            continuity_context=getattr(session, "memory_context", ""),
         )
         recon_context = self._recon_context_for(session)
         task = f"{session.phase}: {session.target}"
@@ -3127,6 +3135,7 @@ class MCPServer:
                 llm_client=llm_client,
                 engagement_id=engagement_id,
                 decision_repo=decision_repo,
+                continuity_context=getattr(session, "memory_context", ""),
             )
         except Exception as e:
             logger.debug(
@@ -3141,6 +3150,7 @@ class MCPServer:
                 engagement_id=engagement_id,
                 decision_repo=decision_repo,
                 phase=phase,
+                continuity_context=getattr(session, "memory_context", ""),
             )
 
         # Register the driver-eligible tools beyond the phase pipeline, so a

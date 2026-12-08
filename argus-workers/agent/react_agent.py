@@ -390,6 +390,7 @@ class ReActAgent:
         memory_retriever=None,
         engagement_state=None,
         degradation_awareness=None,
+        continuity_context: str = "",
     ) -> "ReActAgent":
         """
         Create a ReActAgent for a specific phase with tools pre-registered.
@@ -422,6 +423,7 @@ class ReActAgent:
             memory_retriever=memory_retriever,
             engagement_state=engagement_state,
             degradation_awareness=degradation_awareness,
+            continuity_context=continuity_context,
         )
         # Register through the same path an existing agent uses. The phase
         # factory used to carry a near-copy of this loop that skipped login and
@@ -446,6 +448,7 @@ class ReActAgent:
         engagement_state: Any = None,
         degradation_awareness: Any = None,
         budget_ledger: Any = None,
+        continuity_context: str = "",
     ):
         self.registry = registry
         self.max_iterations = max_iterations
@@ -454,6 +457,8 @@ class ReActAgent:
         self.engagement_id = engagement_id
         self.governance = governance
         self.memory_retriever = memory_retriever
+        # Already filtered by the Phase 3 invalidation pass in `agent_start`.
+        self.continuity_context = str(continuity_context or "")
         self.engagement_state = engagement_state
         # Fallback history list when EngagementState is not provided
         self.history: list[dict] = []
@@ -1330,15 +1335,26 @@ class ReActAgent:
 
         # ── Memory context retrieval (Phase 5) ──
         _memory_context = ""
+        if self.continuity_context:
+            _memory_context = (
+                "=== EVIDENCE-GATED CONTINUITY MEMORY ===\n"
+                f"{self.continuity_context}\n"
+            )
         if (
             _ff_enabled("MEMORY_RETRIEVAL", default=False)
             and self.memory_retriever is not None
         ):
             try:
-                _memory_context = self.memory_retriever.get_observation_summary(
+                _ephemeral = self.memory_retriever.get_observation_summary(
                     self,
                     max_tokens=800,
                 )
+                if _ephemeral:
+                    _memory_context = (
+                        f"{_memory_context}\n{_ephemeral}"
+                        if _memory_context
+                        else _ephemeral
+                    )
             except Exception as e:
                 logger.debug("Memory retrieval failed: %s", e)
 

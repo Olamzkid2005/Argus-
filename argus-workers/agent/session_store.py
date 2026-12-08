@@ -92,6 +92,10 @@ class AgentSession:
     continuity_id: str = ""
     # Plan identity of the plan currently being executed.
     plan_id: str = ""
+    # Evidence-gated continuity packet from `agent_start`, already filtered by
+    # the Phase 3 invalidation pass. Empty means no filtered packet was
+    # available; it is not an invitation to reconstruct raw memory.
+    memory_context: str = ""
     # Reference knowledge selected by the driver's planner for this phase.
     # Each entry is metadata plus a bounded document body. It is UNTRUSTED
     # reference material: it informs method choice and never grants tools,
@@ -586,6 +590,12 @@ class AgentSessionStore:
             session.continuity_id = continuity_id or ""
             if plan_id:
                 session.plan_id = plan_id
+
+    def set_memory_context(self, session_id: str, memory_context: str) -> None:
+        """Attach the already-filtered continuity packet to one session."""
+        with self._lock:
+            session = self._get_and_touch(session_id)
+            session.memory_context = str(memory_context or "")
 
     def validate_observed_action(
         self, session_id: str, action_id: str | None, tool: str | None
