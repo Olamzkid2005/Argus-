@@ -205,6 +205,11 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_error_classifier.py": ("agent",),
     "test_error_hints.py": ("agent",),
     "test_memory.py": ("agent",),
+    # Phase 3 invalidation model, cold reader and retention. Continuity owns
+    # memory validity; the model itself is agent behaviour.
+    "test_memory_invalidation.py": ("continuity", "agent"),
+    "test_memory_cold_reader.py": ("continuity", "agent"),
+    "test_memory_retention.py": ("continuity",),
     # Intelligence: findings, evidence, chains and scoring.
     "test_attack_mapping.py": ("intelligence",),
     "test_candidate_list.py": ("recon", "intelligence"),

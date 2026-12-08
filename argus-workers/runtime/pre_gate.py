@@ -757,7 +757,7 @@ def default_verifications_reader(engagement_id: str) -> list[dict]:
         cursor.execute(
             """
             SELECT finding_id, target, contract_id, verifier_id, proof_status,
-                   evidence_refs, created_at
+                   evidence_refs, completed, created_at
             FROM verification_results
             WHERE engagement_id = %s
             ORDER BY created_at DESC

@@ -570,6 +570,18 @@ jobs:
       - name: Install test dependencies
         run: pip install -r requirements.txt -r requirements-dev.txt -q
 
+      - name: Verify Phase 3 memory invalidation triggers (PostgreSQL)
+        # The generic suite below selects `requires_db`, but the durability
+        # fixture only sees PostgreSQL through ARGUS_TEST_DATABASE_URL. This
+        # step applies every migration and runs the append-only test against
+        # the service container, so migration 050's triggers are exercised
+        # rather than skipped.
+        env:
+          ARGUS_TEST_DATABASE_URL: postgresql://argus:argus_test@localhost:5432/argus_test
+        run: |
+          python -c "import os; from database.migrations.runner import run_migrations; run_migrations(os.environ['ARGUS_TEST_DATABASE_URL'])"
+          python -m pytest tests/test_memory_invalidation.py::test_postgres_store_is_append_only -q
+
       - name: Run DB/Redis/E2E test suite
         env:
           ARGUS_DB_URL: postgresql://argus:argus_test@localhost:5432/argus_test

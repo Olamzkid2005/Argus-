@@ -530,6 +530,49 @@ class CompactionSnapshotStore:
     def latest(self, engagement_id: str) -> CompactionSnapshot | None:
         raise NotImplementedError
 
+    def sequences(self, engagement_id: str) -> list[tuple[int, int]]:
+        """Every stored snapshot's ``(covered_through_sequence, schema_version)``.
+
+        Newest first. Phase 3 needs the list to decide which *projections* are
+        superseded; nothing here is evidence, so this is only about storage.
+        """
+        raise NotImplementedError
+
+    def delete_superseded(
+        self, engagement_id: str, *, keep: int
+    ) -> list[tuple[int, int]]:
+        """Remove old snapshot rows, keeping the newest ``keep`` sequences.
+
+        Deliberately narrow: there is no general delete. The newest snapshot is
+        never removed (``keep >= 1`` is enforced), and only sequences *below*
+        the newest one are eligible, so a caller cannot use this to drop the
+        projection a running worker is currently restoring. The journal is the
+        source of truth and is never touched; the caller is responsible for
+        having established that a replay is possible (see
+        ``agent/memory_retention.py``).
+        """
+        raise NotImplementedError
+
+    def delete_sequences(
+        self, engagement_id: str, sequences: Sequence[int]
+    ) -> list[tuple[int, int]]:
+        """Remove exactly the named sequence generations.
+
+        Retention verifies these sequences against the journal before calling
+        this. Unlike ``delete_superseded``, a snapshot arriving between plan
+        and apply cannot widen the deletion window to an unverified sequence.
+        """
+        raise NotImplementedError
+
+    def close(self) -> None:
+        """Release the handle this store owns, if any.
+
+        PostgreSQL returns pooled connections per call and holds no handle;
+        SQLite keeps one connection. Callers that constructed the store (rather
+        than receiving the process-wide one) should close it when done.
+        """
+        return None
+
 
 class _PostgresSnapshotStore(CompactionSnapshotStore):
     backend = "postgres"
@@ -595,6 +638,79 @@ class _PostgresSnapshotStore(CompactionSnapshotStore):
         except Exception as exc:
             raise _store_unavailable("read", exc) from exc
         return _snapshot_from_row(row)
+
+    def sequences(self, engagement_id: str) -> list[tuple[int, int]]:
+        from database.connection import db_cursor
+
+        try:
+            with db_cursor(commit=False) as cursor:
+                cursor.execute(
+                    f"SELECT covered_through_sequence, schema_version"
+                    f" FROM {COMPACTION_TABLE} WHERE engagement_id = %s"
+                    " ORDER BY covered_through_sequence DESC, schema_version DESC",
+                    (engagement_id,),
+                )
+                return [(int(row[0]), int(row[1])) for row in cursor.fetchall()]
+        except ContinuityUnavailable:
+            raise
+        except Exception as exc:
+            raise _store_unavailable("read", exc) from exc
+
+    def delete_superseded(
+        self, engagement_id: str, *, keep: int
+    ) -> list[tuple[int, int]]:
+        from database.connection import db_cursor
+
+        if keep < 1:
+            raise ValueError("retention must keep at least the newest snapshot")
+        stored = self.sequences(engagement_id)
+        generations = sorted({sequence for sequence, _ in stored}, reverse=True)
+        if len(generations) <= keep:
+            return []
+        newest_sequence = generations[0]
+        cutoff = generations[keep - 1]
+        # The watermark keeps every schema version of a retained sequence. The
+        # list returned is therefore exactly what the DELETE below removes.
+        doomed = [item for item in stored if item[0] < cutoff]
+        if not doomed or cutoff >= newest_sequence:
+            return []
+        try:
+            with db_cursor() as cursor:
+                cursor.execute(
+                    f"DELETE FROM {COMPACTION_TABLE} WHERE engagement_id = %s"
+                    " AND covered_through_sequence < %s",
+                    (engagement_id, cutoff),
+                )
+        except ContinuityUnavailable:
+            raise
+        except Exception as exc:
+            raise _store_unavailable("delete", exc) from exc
+        return doomed
+
+    def delete_sequences(
+        self, engagement_id: str, sequences: Sequence[int]
+    ) -> list[tuple[int, int]]:
+        from database.connection import db_cursor
+
+        wanted = sorted({int(sequence) for sequence in sequences})
+        if not wanted:
+            return []
+        stored = self.sequences(engagement_id)
+        doomed = [item for item in stored if item[0] in set(wanted)]
+        if not doomed:
+            return []
+        try:
+            with db_cursor() as cursor:
+                cursor.execute(
+                    f"DELETE FROM {COMPACTION_TABLE} WHERE engagement_id = %s"
+                    " AND covered_through_sequence = ANY(%s)",
+                    (engagement_id, wanted),
+                )
+        except ContinuityUnavailable:
+            raise
+        except Exception as exc:
+            raise _store_unavailable("delete", exc) from exc
+        return doomed
 
 
 _SQLITE_COMPACTION_SCHEMA = f"""
@@ -680,6 +796,86 @@ class _SQLiteSnapshotStore(CompactionSnapshotStore):
                 ) from exc
         return _snapshot_from_row(row)
 
+    def sequences(self, engagement_id: str) -> list[tuple[int, int]]:
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    f"SELECT covered_through_sequence, schema_version"
+                    f" FROM {COMPACTION_TABLE} WHERE engagement_id = ?"
+                    " ORDER BY covered_through_sequence DESC, schema_version DESC",
+                    (engagement_id,),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise ContinuityUnavailable(
+                    f"could not read the local compaction store at {self.db_path}: {exc}"
+                ) from exc
+        return [(int(row[0]), int(row[1])) for row in rows]
+
+    def delete_superseded(
+        self, engagement_id: str, *, keep: int
+    ) -> list[tuple[int, int]]:
+        if keep < 1:
+            raise ValueError("retention must keep at least the newest snapshot")
+        stored = self.sequences(engagement_id)
+        generations = sorted({sequence for sequence, _ in stored}, reverse=True)
+        if len(generations) <= keep:
+            return []
+        newest_sequence = generations[0]
+        cutoff = generations[keep - 1]
+        # The watermark keeps every schema version of a retained sequence. The
+        # list returned is therefore exactly what the DELETE below removes.
+        doomed = [item for item in stored if item[0] < cutoff]
+        if not doomed or cutoff >= newest_sequence:
+            return []
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute(
+                    f"DELETE FROM {COMPACTION_TABLE} WHERE engagement_id = ?"
+                    " AND covered_through_sequence < ?",
+                    (engagement_id, cutoff),
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise ContinuityUnavailable(
+                    f"could not prune the local compaction store at {self.db_path}: {exc}"
+                ) from exc
+        return doomed
+
+    def delete_sequences(
+        self, engagement_id: str, sequences: Sequence[int]
+    ) -> list[tuple[int, int]]:
+        wanted = sorted({int(sequence) for sequence in sequences})
+        if not wanted:
+            return []
+        stored = self.sequences(engagement_id)
+        doomed = [item for item in stored if item[0] in set(wanted)]
+        if not doomed:
+            return []
+        placeholders = ",".join("?" for _ in wanted)
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute(
+                    f"DELETE FROM {COMPACTION_TABLE} WHERE engagement_id = ?"
+                    f" AND covered_through_sequence IN ({placeholders})",
+                    (engagement_id, *wanted),
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise ContinuityUnavailable(
+                    f"could not prune the local compaction store at {self.db_path}: {exc}"
+                ) from exc
+        return doomed
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -701,17 +897,36 @@ _snapshot_store: CompactionSnapshotStore | None = None
 _snapshot_store_lock = threading.Lock()
 
 
+def open_snapshot_store(
+    db_path: str | None = None, *, force_backend: str | None = None
+) -> CompactionSnapshotStore:
+    """Open a new snapshot-store handle, never the process-wide singleton.
+
+    The cold reader's guarantee is that its storage handles are independent of
+    the process that wrote the snapshot. ``get_snapshot_store()`` with no
+    arguments returns a cached singleton, which would quietly break that
+    guarantee, so the cold reader uses this constructor instead.
+    """
+    backend = force_backend or ("postgres" if postgres_available() else "sqlite")
+    return (
+        _PostgresSnapshotStore()
+        if backend == "postgres"
+        else _SQLiteSnapshotStore(db_path)
+    )
+
+
 def get_snapshot_store(
     db_path: str | None = None, *, force_backend: str | None = None
 ) -> CompactionSnapshotStore:
-    """Return the snapshot store matching the journal's backend choice."""
+    """Return the snapshot store matching the journal's backend choice.
+
+    Without explicit arguments this is the process-wide cached store, for
+    routine writes. Code that needs an independent handle (the cold reader, a
+    retention worker) calls :func:`open_snapshot_store` instead.
+    """
     backend = force_backend or ("postgres" if postgres_available() else "sqlite")
     if db_path is not None or force_backend is not None:
-        return (
-            _PostgresSnapshotStore()
-            if backend == "postgres"
-            else _SQLiteSnapshotStore(db_path)
-        )
+        return open_snapshot_store(db_path, force_backend=backend)
     global _snapshot_store
     with _snapshot_store_lock:
         if _snapshot_store is None:
@@ -729,7 +944,7 @@ def reset_snapshot_store() -> None:
     with _snapshot_store_lock:
         if _snapshot_store is not None and _snapshot_store.backend == "sqlite":
             try:
-                _snapshot_store.close()  # type: ignore[attr-defined]
+                _snapshot_store.close()
             except Exception:  # pragma: no cover - best-effort cleanup
                 pass
         _snapshot_store = None
