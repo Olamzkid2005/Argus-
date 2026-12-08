@@ -1,6 +1,6 @@
 name: source_map_extractor
 command: python3
-description: "Discover JavaScript assets through authorized execution, retrieve each bundle's source map, validate it independently, recover original sources with hashes and persist them as engagement artifacts. Returns hypotheses, never confirmed vulnerabilities."
+description: "Discover JavaScript assets through authorized execution, retrieve each bundle's source map, validate it independently, recover original sources with hashes and persist them as engagement artifacts. Returns hypotheses, never confirmed vulnerabilities. Artifacts are task-scoped when task_id is supplied; otherwise they use a dedicated source-map run id."
 args:
   - argus-workers/tools/scripts/source_map_shim.py
 parameters:
@@ -14,6 +14,11 @@ parameters:
     description: "Engagement id used for scope re-checks and artifact storage"
     required: false
     flag: "--engagement-id"
+  - name: task_id
+    type: string
+    description: "Optional owning AEE task id; omit for a dedicated source-map artifact run"
+    required: false
+    flag: "--task-id"
   - name: js_url
     type: string
     description: "Additional JavaScript URL from existing reconnaissance"

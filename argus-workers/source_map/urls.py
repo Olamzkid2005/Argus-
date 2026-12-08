@@ -24,6 +24,7 @@ _JS_PATH_RE = re.compile(r"\.js(?:[?#].*)?$", re.IGNORECASE)
 _IMPORT_JS_RE = re.compile(
     r"(?:import|require)\s*\(\s*([\"'])([^\"']+\.js(?:[?#][^\"']*)?)\1\s*\)"
 )
+_HTTP_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 
 
 def normalize_target(target: str) -> str:
@@ -43,12 +44,86 @@ def normalize_target(target: str) -> str:
     )
 
 
+def url_without_query(url: str) -> str:
+    """Strip query, fragment and credentials from a URL before it is reported.
+
+    Query strings frequently carry tokens or signed parameters. The bytes sent
+    to the target still use the original URL; this is only for returned metadata,
+    observations, findings and artifact manifests.
+    """
+    value = str(url or "")
+    if not value:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        return value.split("?", 1)[0].split("#", 1)[0]
+    if parsed.netloc:
+        netloc = parsed.netloc.rsplit("@", 1)[-1]
+        if parsed.scheme in ("http", "https") or value.startswith("//"):
+            return urllib.parse.urlunsplit(
+                (parsed.scheme, netloc, parsed.path, "", "")
+            )
+    return value.split("?", 1)[0].split("#", 1)[0]
+
+
+def redact_text_urls(text: str) -> str:
+    """Strip query/fragment and credentials from HTTP URLs embedded in text."""
+    value = str(text or "")
+    matches = list(_HTTP_URL_RE.finditer(value))
+    if not matches:
+        return value
+    pieces: list[str] = []
+    cursor = 0
+    for match in matches:
+        raw = match.group(0)
+        trailing = ""
+        while raw and raw[-1] in ".,;:)]}":
+            trailing = raw[-1] + trailing
+            raw = raw[:-1]
+        pieces.append(value[cursor : match.start()])
+        pieces.append(url_without_query(raw) + trailing)
+        cursor = match.end()
+    pieces.append(value[cursor:])
+    return "".join(pieces)
+
+
+def redact_urls_in(value: object, depth: int = 0) -> object:
+    """Recursively redact URL strings in a JSON-like structure."""
+    if depth > 8:
+        return value
+    if isinstance(value, str):
+        return redact_text_urls(value)
+    if isinstance(value, list):
+        return [redact_urls_in(item, depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_urls_in(item, depth + 1) for item in value)
+    if isinstance(value, dict):
+        cleaned: dict = {}
+        for key, item in value.items():
+            clean_key = redact_text_urls(str(key))
+            if isinstance(item, str) and "url" in clean_key.lower():
+                # Includes relative references such as ``app.js.map?token=...``
+                # that redact_text_urls cannot recognise without a scheme.
+                cleaned[clean_key] = url_without_query(item)
+            else:
+                cleaned[clean_key] = redact_urls_in(item, depth + 1)
+        return cleaned
+    return value
+
+
 def origin_of(url: str) -> tuple[str, str, int | None]:
     """(scheme, hostname, effective port) for origin comparison."""
     parsed = urllib.parse.urlsplit(url)
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
-    port = parsed.port or (
+    try:
+        explicit_port = parsed.port
+    except ValueError:
+        # A malformed port is not an origin match. The fetcher rejects it
+        # explicitly; this helper must not raise while making that decision.
+        explicit_port = None
+    port = explicit_port or (
         443 if scheme == "https" else 80 if scheme == "http" else None
     )
     return scheme, host, port

@@ -30,6 +30,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from source_map.urls import redact_text_urls, redact_urls_in, url_without_query
 from tool_core.storage import ArtifactStorage
 
 from .contracts import (
@@ -361,9 +362,11 @@ class TaskArtifactStore(ArtifactStorage):
             stored_sources.append(
                 {
                     **entry,
-                    "declared_path": source.get("declared_path", ""),
-                    "map_url": source.get("map_url", ""),
-                    "bundle_url": source.get("bundle_url", ""),
+                    "declared_path": url_without_query(
+                        str(source.get("declared_path", ""))
+                    ),
+                    "map_url": url_without_query(str(source.get("map_url", ""))),
+                    "bundle_url": url_without_query(str(source.get("bundle_url", ""))),
                     "duplicate_of": source.get("duplicate_of", ""),
                 }
             )
@@ -372,15 +375,15 @@ class TaskArtifactStore(ArtifactStorage):
             "engagement_id": engagement_id,
             "task_id": task_id,
             "run_id": run_id,
-            "target": payload.get("target", ""),
-            "bundle_url": payload.get("bundle_url", ""),
-            "map_url": payload.get("map_url", ""),
+            "target": url_without_query(str(payload.get("target", ""))),
+            "bundle_url": url_without_query(str(payload.get("bundle_url", ""))),
+            "map_url": url_without_query(str(payload.get("map_url", ""))),
             "status": payload.get("status", ""),
-            "reason": payload.get("reason", ""),
-            "retrieval": payload.get("retrieval", {}),
+            "reason": redact_text_urls(str(payload.get("reason", ""))),
+            "retrieval": redact_urls_in(payload.get("retrieval", {})),
             "source_count": len(stored_sources),
             "sources": stored_sources,
-            "observations": payload.get("observations", []),
+            "observations": redact_urls_in(payload.get("observations", [])),
             "artifacts": artifacts,
             "created_at": time.time(),
         }
@@ -400,16 +403,39 @@ class TaskArtifactStore(ArtifactStorage):
         }
 
     def verify_source_map_bundle(
-        self, engagement_id: str, task_id: str, run_id: str
+        self,
+        engagement_id: str,
+        task_id: str,
+        run_id: str,
+        *,
+        expected_manifest_sha256: str = "",
     ) -> list[str]:
-        """Re-read a persisted source-map run and report hash mismatches."""
+        """Re-read a persisted source-map run and report hash mismatches.
+
+        ``expected_manifest_sha256`` is the digest returned when the run was
+        stored. Without it, an attacker who can edit the manifest could remove an
+        artifact entry and still pass the per-file checks. Callers that persist a
+        run should always pass it; when supplied, a changed manifest is refused
+        before its entries are trusted.
+        """
         require_identifier(run_id, "run_id")
         manifest_path = self._task_root(engagement_id, task_id) / "source_maps" / run_id / "manifest.json"
         if not manifest_path.is_file():
             return [f"missing source-map manifest: {run_id}"]
         try:
-            manifest = json.loads(manifest_path.read_text("utf-8"))
-        except (ValueError, OSError) as exc:
+            manifest_bytes = manifest_path.read_bytes()
+        except OSError as exc:
+            return [f"unreadable source-map manifest {run_id}: {exc}"]
+        if expected_manifest_sha256:
+            actual_manifest = _sha256(manifest_bytes)
+            if actual_manifest != expected_manifest_sha256:
+                return [
+                    f"source-map manifest hash mismatch: {run_id} "
+                    f"(expected {expected_manifest_sha256}, got {actual_manifest})"
+                ]
+        try:
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
             return [f"unreadable source-map manifest {run_id}: {exc}"]
         problems: list[str] = []
         entries: list[dict[str, Any]] = list((manifest.get("artifacts") or {}).values())
@@ -417,6 +443,11 @@ class TaskArtifactStore(ArtifactStorage):
         for entry in entries:
             relative = str(entry.get("path") or "")
             expected = str(entry.get("sha256") or "")
+            if not expected:
+                problems.append(
+                    f"source-map artifact has no recorded hash: {relative or '<empty>'}"
+                )
+                continue
             path = (self.base_dir / relative).resolve()
             if not path.is_relative_to(self.base_dir.resolve()):
                 problems.append(f"path escapes artifact root: {relative}")
@@ -425,7 +456,7 @@ class TaskArtifactStore(ArtifactStorage):
                 problems.append(f"missing source-map artifact: {relative}")
                 continue
             actual = _sha256(path.read_bytes())
-            if expected and actual != expected:
+            if actual != expected:
                 problems.append(f"source-map hash mismatch: {relative}")
         return problems
 

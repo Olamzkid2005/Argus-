@@ -900,7 +900,7 @@ export const SourceMapExtractorToolSpec: RegistryToolSpec = {
     toolName: "source_map_extractor",
     command: "python3",
     args: ["argus-workers/tools/scripts/source_map_shim.py"],
-    params: [{ name: "target", flag: "--target" }, { name: "engagement_id", flag: "--engagement-id" }, { name: "js_url", flag: "--js-url" }, { name: "max_bundles", flag: "--max-bundles" }],
+    params: [{ name: "target", flag: "--target" }, { name: "engagement_id", flag: "--engagement-id" }, { name: "task_id", flag: "--task-id" }, { name: "js_url", flag: "--js-url" }, { name: "max_bundles", flag: "--max-bundles" }],
     timeoutMs: 300000,
     requiredEnv: [],
     optionalEnv: [],

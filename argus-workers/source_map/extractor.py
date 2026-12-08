@@ -13,7 +13,13 @@ import re
 import urllib.parse
 
 from .fetch import FetchedResource, ScopedFetcher
-from .models import ExtractionResult, MapResult, MapStatus, SourceFile
+from .models import (
+    EXPOSED_MAP_STATUSES,
+    ExtractionResult,
+    MapResult,
+    MapStatus,
+    SourceFile,
+)
 from .parser import ParsedMap, looks_like_html, parse_source_map
 from .paths import UnsafeSourcePath, safe_source_path, unique_source_path
 from .urls import (
@@ -84,7 +90,10 @@ def decode_inline_map(url: str) -> bytes:
 def _fetch_status(response: FetchedResource) -> MapStatus:
     if response.error:
         lowered = response.error.lower()
-        if "outside" in lowered or "scope" in lowered:
+        if any(
+            marker in lowered
+            for marker in ("outside", "scope", "authoriz", "internal", "blocked")
+        ):
             return MapStatus.OUT_OF_SCOPE
         return MapStatus.INACCESSIBLE
     if response.truncated:
@@ -478,7 +487,7 @@ class SourceMapExtractor:
             )
 
         for item in result.maps:
-            if item.status in (MapStatus.RECOVERED, MapStatus.NO_SOURCES_CONTENT):
+            if item.status in EXPOSED_MAP_STATUSES:
                 add(
                     "source_map_exposed",
                     _without_query(item.map_url),

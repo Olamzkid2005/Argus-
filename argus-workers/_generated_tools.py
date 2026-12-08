@@ -1108,13 +1108,14 @@ _register(ToolDefinition(
 # ── source_map_extractor (from source_map.yaml) ──
 _register(ToolDefinition(
     name="source_map_extractor",
-    description="Discover JavaScript assets through authorized execution, retrieve each bundle's source map, validate it independently, recover original sources with hashes and persist them as engagement artifacts. Returns hypotheses, never confirmed vulnerabilities.",
+    description="Discover JavaScript assets through authorized execution, retrieve each bundle's source map, validate it independently, recover original sources with hashes and persist them as engagement artifacts. Returns hypotheses, never confirmed vulnerabilities. Artifacts are task-scoped when task_id is supplied; otherwise they use a dedicated source-map run id.",
     binary="python3",
     phases=["recon"],
     default_args=["argus-workers/tools/scripts/source_map_shim.py"],
     parameters=[
     ToolParameter(name="target", description="Authorized target base URL", required=True, flag="--target"),
     ToolParameter(name="engagement_id", description="Engagement id used for scope re-checks and artifact storage", flag="--engagement-id"),
+    ToolParameter(name="task_id", description="Optional owning AEE task id; omit for a dedicated source-map artifact run", flag="--task-id"),
     ToolParameter(name="js_url", description="Additional JavaScript URL from existing reconnaissance", flag="--js-url"),
     ToolParameter(name="max_bundles", description="Maximum JavaScript assets to retrieve", flag="--max-bundles", default=8),
 ],

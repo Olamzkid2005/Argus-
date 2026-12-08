@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from .urls import redact_text_urls, redact_urls_in, url_without_query
+
 
 class MapStatus(StrEnum):
     """Outcome of processing one source map.
@@ -22,12 +24,28 @@ class MapStatus(StrEnum):
     OVERSIZED = "oversized"
     EMPTY = "empty"
     UNSUPPORTED_VERSION = "unsupported_version"
+    MISSING_VERSION = "missing_version"
     INDEXED_UNSUPPORTED = "indexed_unsupported"
     OUT_OF_SCOPE = "out_of_scope"
     INVALID_CONTENT_TYPE = "invalid_content_type"
     NO_SOURCE_MAPPING_URL = "no_source_mapping_url"
     SOURCE_PATHS_REJECTED = "source_paths_rejected"
     EXTRACTION_LIMIT = "extraction_limit"
+
+
+#: A map was retrieved and identified, even if source reconstruction did not
+#: succeed. Exposure is a fact independent of what the map contained.
+EXPOSED_MAP_STATUSES = frozenset(
+    {
+        MapStatus.RECOVERED,
+        MapStatus.NO_SOURCES_CONTENT,
+        MapStatus.SOURCE_PATHS_REJECTED,
+        MapStatus.EXTRACTION_LIMIT,
+        MapStatus.INDEXED_UNSUPPORTED,
+        MapStatus.UNSUPPORTED_VERSION,
+        MapStatus.MISSING_VERSION,
+    }
+)
 
 
 @dataclass
@@ -48,12 +66,12 @@ class FetchedResource:
 
     def metadata(self) -> dict:
         return {
-            "url": self.url,
+            "url": url_without_query(self.url),
             "status": self.status,
             "content_type": self.content_type,
             "bytes": len(self.body),
             "truncated": self.truncated,
-            "error": self.error,
+            "error": redact_text_urls(self.error),
             "elapsed_ms": self.elapsed_ms,
         }
 
@@ -77,10 +95,10 @@ class SourceFile:
             "path": self.path,
             "sha256": self.sha256,
             "bytes": self.bytes,
-            "map_url": self.map_url,
-            "bundle_url": self.bundle_url,
-            "declared_path": self.declared_path,
-            "source_root": self.source_root,
+            "map_url": url_without_query(self.map_url),
+            "bundle_url": url_without_query(self.bundle_url),
+            "declared_path": url_without_query(self.declared_path),
+            "source_root": url_without_query(self.source_root),
             "duplicate_of": self.duplicate_of,
         }
 
@@ -105,17 +123,17 @@ class MapResult:
 
     def to_dict(self) -> dict:
         return {
-            "bundle_url": self.bundle_url,
-            "map_url": self.map_url,
+            "bundle_url": url_without_query(self.bundle_url),
+            "map_url": url_without_query(self.map_url),
             "status": self.status.value,
-            "reason": self.reason,
+            "reason": redact_text_urls(self.reason),
             "version": self.version,
-            "source_root": self.source_root,
+            "source_root": url_without_query(self.source_root),
             "declared_sources": self.declared_sources,
             "recovered_sources": len(self.sources),
             "sources": [source.to_dict() for source in self.sources],
-            "skipped": list(self.skipped),
-            "retrieval": dict(self.retrieval),
+            "skipped": redact_urls_in(list(self.skipped)),
+            "retrieval": redact_urls_in(dict(self.retrieval)),
         }
 
 
@@ -136,11 +154,11 @@ class ExtractionResult:
 
     def to_dict(self) -> dict:
         return {
-            "target": self.target,
+            "target": url_without_query(self.target),
             "status": self.status,
-            "bundles": list(self.bundles),
+            "bundles": redact_urls_in(list(self.bundles)),
             "maps": [item.to_dict() for item in self.maps],
             "recovered_source_count": self.recovered_source_count,
-            "observations": list(self.observations),
-            "errors": list(self.errors),
+            "observations": redact_urls_in(list(self.observations)),
+            "errors": [redact_text_urls(error) for error in self.errors],
         }

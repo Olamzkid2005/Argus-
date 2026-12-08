@@ -1349,6 +1349,7 @@ export const Sn1perTool = Tool.define(
 const SourceMapExtractorToolParameters = Schema.Struct({
     "target": Schema.String.annotate({ description: "Authorized target base URL" }),
     "engagement_id": Schema.optional(Schema.String.annotate({ description: "Engagement id used for scope re-checks and artifact storage" })),
+    "task_id": Schema.optional(Schema.String.annotate({ description: "Optional owning AEE task id; omit for a dedicated source-map artifact run" })),
     "js_url": Schema.optional(Schema.String.annotate({ description: "Additional JavaScript URL from existing reconnaissance" })),
     "max_bundles": Schema.optional(Schema.Number.annotate({ description: "Maximum JavaScript assets to retrieve" })),
   })
@@ -1356,7 +1357,7 @@ export const SourceMapExtractorTool = Tool.define(
   "source-map-extractor",
   Effect.gen(function* () {
     return {
-      description: "Discover JavaScript assets through authorized execution, retrieve each bundle's source map, validate it independently, recover original sources with hashes and persist them as engagement artifacts. Returns hypotheses, never confirmed vulnerabilities.",
+      description: "Discover JavaScript assets through authorized execution, retrieve each bundle's source map, validate it independently, recover original sources with hashes and persist them as engagement artifacts. Returns hypotheses, never confirmed vulnerabilities. Artifacts are task-scoped when task_id is supplied; otherwise they use a dedicated source-map run id.",
       parameters: SourceMapExtractorToolParameters,
       execute: (params: Schema.Schema.Type<typeof SourceMapExtractorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {

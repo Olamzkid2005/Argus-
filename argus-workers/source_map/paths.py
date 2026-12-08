@@ -34,6 +34,9 @@ def safe_source_path(declared: str, source_root: str = "") -> str:
     map result, rather than silently skipping the file.
     """
     raw = urllib.parse.unquote(str(declared or ""))
+    # A declared source name is attacker-controlled and sometimes carries a
+    # query string. It is a filename here, so never persist those values.
+    raw = raw.split("?", 1)[0].split("#", 1)[0]
     if "\x00" in raw:
         raise UnsafeSourcePath("source path contains a NUL byte")
     raw = raw.replace("\\", "/")

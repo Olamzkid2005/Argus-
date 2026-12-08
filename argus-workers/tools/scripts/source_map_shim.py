@@ -32,7 +32,7 @@ if str(WORKER_ROOT) not in sys.path:
 
 from source_map.extractor import SourceMapExtractor  # noqa: E402
 from source_map.fetch import ScopedFetcher  # noqa: E402
-from source_map.urls import normalize_target  # noqa: E402
+from source_map.urls import normalize_target, url_without_query  # noqa: E402
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -68,14 +68,39 @@ def _emit(document: dict, exit_code: int = 0) -> int:
     return exit_code
 
 
-def _scope_check(engagement_id: str):
-    if not engagement_id:
-        return None
+def _authorizer(target: str, engagement_id: str):
+    """Canonical per-URL authorization, resolved from the engagement authority.
 
-    def check(url: str) -> bool:
-        from tools.scope_validator import validate_target_scope
+    The parent MCP/ToolRunner call has already authorized the base target. A
+    child cannot see the parent's in-process scope, and it must not guess from
+    the hostname, so it resolves the engagement's effective scope once and sends
+    every discovered bundle/map through ``authorize_target`` with that scope.
+    """
+    from tools.effective_scope import POLICY_UNSCOPED, resolve_effective_scope
+    from tools.scope_validator import authorize_target
 
-        return bool(validate_target_scope(url, engagement_id))
+    effective = resolve_effective_scope(engagement_id) if engagement_id else None
+    if effective is not None and effective.policy == POLICY_UNSCOPED:
+        mode = "open"
+        allowed: list[str] | None = []
+    elif effective is not None:
+        mode = "allowlist"
+        allowed = list(effective.scope.get("domains") or []) + list(
+            effective.scope.get("ipRanges") or []
+        )
+    else:
+        mode = "allowlist"
+        allowed = None
+
+    def check(url: str):
+        return authorize_target(
+            url,
+            engagement_id or None,
+            mode=mode,
+            allowed_targets=allowed,
+            allow_origin=target,
+            reject_internal=True,
+        )
 
     return check
 
@@ -87,15 +112,18 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         return _emit({"status": "error", "errors": [str(exc)]}, 2)
 
-    engagement_id = (args.engagement_id or "").strip() or "unassigned"
-    task_id = (args.task_id or "").strip() or f"sourcemap-{uuid.uuid4().hex[:12]}"
+    requested_engagement_id = (args.engagement_id or "").strip()
+    engagement_id = requested_engagement_id or "unassigned"
+    requested_task_id = (args.task_id or "").strip()
+    task_id = requested_task_id or f"sourcemap-{uuid.uuid4().hex[:12]}"
 
     try:
         fetcher = ScopedFetcher(
             target,
             timeout=args.timeout,
             max_bytes=args.max_response_bytes,
-            scope_check=_scope_check((args.engagement_id or "").strip()),
+            engagement_id=requested_engagement_id,
+            authorizer=_authorizer(target, requested_engagement_id),
         )
         extractor = SourceMapExtractor(
             fetcher,
@@ -125,9 +153,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             payload = {
                 "run_id": run_id,
-                "target": result.target,
-                "bundle_url": item.bundle_url,
-                "map_url": item.map_url,
+                "target": url_without_query(result.target),
+                "bundle_url": url_without_query(item.bundle_url),
+                "map_url": url_without_query(item.map_url),
                 "status": item.status.value,
                 "reason": item.reason,
                 "retrieval": item.retrieval,
@@ -140,8 +168,8 @@ def main(argv: list[str] | None = None) -> int:
                         "sha256": source.sha256,
                         "bytes": source.bytes,
                         "declared_path": source.declared_path,
-                        "map_url": source.map_url,
-                        "bundle_url": source.bundle_url,
+                        "map_url": url_without_query(source.map_url),
+                        "bundle_url": url_without_query(source.bundle_url),
                         "duplicate_of": source.duplicate_of,
                     }
                     for source in item.sources
@@ -149,7 +177,12 @@ def main(argv: list[str] | None = None) -> int:
                 "observations": result.observations,
             }
             stored = store.store_source_map_bundle(engagement_id, task_id, payload)
-            problems = store.verify_source_map_bundle(engagement_id, task_id, run_id)
+            problems = store.verify_source_map_bundle(
+                engagement_id,
+                task_id,
+                run_id,
+                expected_manifest_sha256=str(stored["manifest"]["sha256"]),
+            )
             stored["verification_problems"] = problems
             artifact_runs.append(stored)
             if problems:
@@ -165,6 +198,11 @@ def main(argv: list[str] | None = None) -> int:
         **result.to_dict(),
         "engagement_id": engagement_id,
         "task_id": task_id,
+        # A source-map run can be a dedicated artifact run rather than an AEE
+        # task. When the caller supplied a task id, artifacts are task-scoped;
+        # otherwise this is explicit rather than pretending a synthetic id is
+        # the owning AEE task.
+        "artifact_model": "task_scoped" if requested_task_id else "dedicated_run",
         "artifact_runs": artifact_runs,
     }
     return _emit(document)

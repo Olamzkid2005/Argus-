@@ -11,12 +11,15 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from source_map.models import EXPOSED_MAP_STATUSES
+from source_map.urls import redact_text_urls, redact_urls_in, url_without_query
+
 from ..types import NormalizedFinding
 
 
 def _clean_url(value: str) -> str:
     """Strip query/fragment before a URL enters a finding or report."""
-    return value.split("?", 1)[0].split("#", 1)[0]
+    return url_without_query(value)
 
 
 def _load(output: str) -> dict[str, Any] | None:
@@ -38,15 +41,17 @@ def parse(output: str) -> list[NormalizedFinding]:
         status = str(item.get("status") or "")
         map_url = _clean_url(str(item.get("map_url") or ""))
         bundle_url = _clean_url(str(item.get("bundle_url") or ""))
-        if status not in ("recovered", "no_sources_content") or not map_url:
+        if status not in {entry.value for entry in EXPOSED_MAP_STATUSES} or not map_url:
             continue
         recovered = int(item.get("recovered_sources") or 0)
+        reason = redact_text_urls(str(item.get("reason") or ""))
         evidence = {
             "map_url": map_url,
             "bundle_url": bundle_url,
             "status": status,
+            "reason": reason,
             "recovered_sources": recovered,
-            "retrieval": item.get("retrieval") or {},
+            "retrieval": redact_urls_in(item.get("retrieval") or {}),
         }
         findings.append(
             NormalizedFinding(
@@ -55,8 +60,9 @@ def parse(output: str) -> list[NormalizedFinding]:
                 confidence=2,
                 description=(
                     f"The JavaScript bundle {bundle_url} references a retrievable "
-                    f"source map at {map_url}. Review recovered source for exposed "
-                    "logic and secrets; this is an exposure, not a confirmed vulnerability."
+                    f"source map at {map_url} (status: {status}). This records the "
+                    "exposure even when source reconstruction did not succeed; it "
+                    "is not a confirmed vulnerability."
                 ),
                 tool="source_map_extractor",
                 subtype="SOURCE_MAP_EXPOSED",

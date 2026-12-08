@@ -1343,6 +1343,7 @@ class MCPServer:
         engagement_id: str | None = None,
         scope_validator: Any = None,
         worker_id: str | None = None,
+        task_id: str | None = None,
     ) -> dict:
         """
         Execute a tool by name with arguments (mcp.tools/call equivalent).
@@ -1604,9 +1605,21 @@ class MCPServer:
         if (
             engagement_id
             and "--engagement-id" not in cmd
+            and "engagement_id" not in (arguments or {})
             and any(os.path.basename(arg) == "source_map_shim.py" for arg in cmd[1:])
         ):
             cmd.extend(["--engagement-id", str(engagement_id)])
+        # A caller that already knows the owning task can pass it on the call;
+        # the shim then stores the artifact run under that task instead of a
+        # synthetic source-map run id. The argument form is handled by the
+        # normal parameter mapping below, so only inject when it was not given.
+        if (
+            task_id
+            and "--task-id" not in cmd
+            and "task_id" not in (arguments or {})
+            and any(os.path.basename(arg) == "source_map_shim.py" for arg in cmd[1:])
+        ):
+            cmd.extend(["--task-id", str(task_id)])
 
         # Forward the claimed intent's goal the same way: the tool run stamps it
         # on the findings it produced, including findings built without a
@@ -4337,6 +4350,7 @@ def main():
         # interrupted one, which is the difference between "retry" and
         # "reconcile before retry".
         action_id = str(params.get("action_id") or "")
+        task_id = str(params.get("task_id") or params.get("taskId") or "")
         continuity_id = str(params.get("continuity_id") or params.get("continuityId") or "")
         continuity = None
         dispatched = None
@@ -4426,6 +4440,7 @@ def main():
             engagement_id=engagement_id,
             scope_validator=_scope_validator,
             worker_id=worker_id or None,
+            task_id=task_id or None,
         )
         if continuity is not None and dispatched is not None:
             try:

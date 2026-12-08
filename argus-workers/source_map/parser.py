@@ -72,8 +72,13 @@ def parse_source_map(body: bytes | str) -> ParsedMap:
             f"indexed source map with {count} section(s) is not supported",
         )
 
+    if "version" not in document:
+        return ParsedMap(
+            MapStatus.MISSING_VERSION,
+            "source map has no 'version' field",
+        )
     version = document.get("version")
-    if version not in (3, "3", None):
+    if version not in (3, "3"):
         return ParsedMap(
             MapStatus.UNSUPPORTED_VERSION,
             f"unsupported source map version: {version!r}",

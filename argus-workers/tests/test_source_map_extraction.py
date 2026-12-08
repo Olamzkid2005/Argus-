@@ -10,14 +10,20 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import socket
 import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from aee.persistence import TaskArtifactStore
 from source_map.extractor import SourceMapExtractor
+from source_map.fetch import ScopedFetcher, ScopeRejected
 from source_map.models import FetchedResource, MapStatus
 from source_map.urls import discover_js_urls, resolve_url
 
@@ -225,6 +231,32 @@ def test_indexed_map_is_explicitly_unsupported():
     ).encode()
     result, _ = run(one_map_resources(document))
     assert result.maps[0].status is MapStatus.INDEXED_UNSUPPORTED
+    assert any(
+        observation["kind"] == "source_map_exposed"
+        for observation in result.observations
+    )
+
+    from tool_core.parser.parsers import source_map as parser
+
+    findings = parser.parse(json.dumps(result.to_dict()))
+    assert [finding.subtype for finding in findings] == ["SOURCE_MAP_EXPOSED"]
+
+
+def test_map_without_version_is_explicitly_malformed():
+    document = json.dumps({"sources": ["app.ts"], "sourcesContent": ["app"]})
+    result, _ = run(one_map_resources(document))
+    assert result.maps[0].status is MapStatus.MISSING_VERSION
+    assert "version" in result.maps[0].reason
+
+
+def test_extraction_limit_still_reports_the_exposure():
+    document = map_document(["src/big.ts"], ["x" * 2048])
+    result, _ = run(one_map_resources(document), max_source_bytes=1024)
+    assert result.maps[0].status is MapStatus.EXTRACTION_LIMIT
+    assert any(
+        observation["kind"] == "source_map_exposed"
+        for observation in result.observations
+    )
 
 
 def test_path_traversal_is_rejected_and_nothing_is_recovered():
@@ -235,6 +267,12 @@ def test_path_traversal_is_rejected_and_nothing_is_recovered():
     assert item.status is MapStatus.SOURCE_PATHS_REJECTED
     assert item.sources == []
     assert any("source path rejected" in entry["reason"] for entry in item.skipped)
+    # The map was still retrieved. Exposure must be reported even though no
+    # source could be reconstructed from it.
+    assert any(
+        observation["kind"] == "source_map_exposed"
+        for observation in result.observations
+    )
 
 
 def test_duplicate_source_names_do_not_overwrite_each_other():
@@ -339,6 +377,75 @@ def test_observations_withhold_suspected_credential_values():
     assert any(item["kind"] == "api_endpoint_candidate" for item in result.observations)
 
 
+def test_fetcher_rejects_a_private_dns_answer(monkeypatch):
+    monkeypatch.delenv("ARGUS_ALLOW_INTERNAL_TARGETS", raising=False)
+    monkeypatch.setattr(
+        "source_map.fetch.socket.getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443))
+        ],
+    )
+    fetcher = ScopedFetcher(
+        TARGET, authorizer=lambda _url: SimpleNamespace(authorized=True)
+    )
+    with pytest.raises(ScopeRejected, match="blocked internal"):
+        fetcher.validate(TARGET + "/static/js/app.js")
+
+
+def test_fetcher_connects_to_the_validated_address(monkeypatch):
+    calls: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        "source_map.fetch.socket.getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))
+        ],
+    )
+
+    def fake_connect(address, timeout=None, source_address=None):
+        calls.append(address)
+        raise OSError("stop after recording the dial address")
+
+    monkeypatch.setattr("source_map.fetch.socket.create_connection", fake_connect)
+    fetcher = ScopedFetcher(
+        TARGET, authorizer=lambda _url: SimpleNamespace(authorized=True)
+    )
+    response = fetcher.fetch(TARGET + "/static/js/app.js?token=url-secret")
+    assert calls == [("1.1.1.1", 443)]
+    assert response.error
+    assert "url-secret" not in response.url
+    assert response.url == TARGET + "/static/js/app.js"
+
+
+def test_default_fetcher_uses_the_canonical_authorizer(monkeypatch):
+    seen: list[tuple[str, str | None, dict]] = []
+
+    def fake_authorize(target, engagement_id=None, **kwargs):
+        seen.append((target, engagement_id, kwargs))
+        return SimpleNamespace(authorized=False, reason="canonical denial")
+
+    monkeypatch.setattr("tools.scope_validator.authorize_target", fake_authorize)
+    fetcher = ScopedFetcher(TARGET, engagement_id="eng-1")
+    response = fetcher.fetch(TARGET + "/static/js/app.js")
+    assert seen
+    assert seen[0][0] == TARGET + "/static/js/app.js"
+    assert seen[0][1] == "eng-1"
+    assert seen[0][2]["reject_internal"] is True
+    assert "canonical denial" in response.error
+
+
+def test_fetcher_calls_the_authorizer_for_the_discovered_url(monkeypatch):
+    seen: list[str] = []
+
+    def authorizer(url: str):
+        seen.append(url)
+        return SimpleNamespace(authorized=False, reason="scope says no")
+
+    fetcher = ScopedFetcher(TARGET, authorizer=authorizer)
+    response = fetcher.fetch(TARGET + "/static/js/app.js")
+    assert seen == [TARGET + "/static/js/app.js"]
+    assert "not authorized" in response.error
+
+
 def test_artifact_store_hashes_and_verifies_recovered_sources(tmp_path: Path):
     result, _ = run(
         one_map_resources(map_document(["src/app.ts"], ["export const x = 1"]))
@@ -375,14 +482,42 @@ def test_artifact_store_hashes_and_verifies_recovered_sources(tmp_path: Path):
         },
     )
     assert stored["source_count"] == 1
-    assert store.verify_source_map_bundle("eng-1", "task-1", "run-00-test") == []
+    expected_manifest = stored["manifest"]["sha256"]
+    assert (
+        store.verify_source_map_bundle(
+            "eng-1",
+            "task-1",
+            "run-00-test",
+            expected_manifest_sha256=expected_manifest,
+        )
+        == []
+    )
 
     source_ref = next(
         entry for entry in stored["artifacts"] if entry["kind"] == "source"
     )
     (tmp_path / source_ref["path"]).write_text("tampered", encoding="utf-8")
-    problems = store.verify_source_map_bundle("eng-1", "task-1", "run-00-test")
+    problems = store.verify_source_map_bundle(
+        "eng-1",
+        "task-1",
+        "run-00-test",
+        expected_manifest_sha256=expected_manifest,
+    )
     assert any("hash mismatch" in problem for problem in problems)
+
+    # Removing an entry from the manifest is not enough to pass verification:
+    # the caller has the manifest digest returned by store_source_map_bundle.
+    manifest_path = tmp_path / stored["manifest"]["path"]
+    manifest_document = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_document["artifacts"].pop("map", None)
+    manifest_path.write_text(json.dumps(manifest_document), encoding="utf-8")
+    problems = store.verify_source_map_bundle(
+        "eng-1",
+        "task-1",
+        "run-00-test",
+        expected_manifest_sha256=expected_manifest,
+    )
+    assert any("manifest hash mismatch" in problem for problem in problems)
 
 
 def test_cli_persists_sources_and_parser_emits_findings(tmp_path: Path):
@@ -394,18 +529,20 @@ def test_cli_persists_sources_and_parser_emits_findings(tmp_path: Path):
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
+            from urllib.parse import urlsplit
+
             routes = {
                 "/": (
                     "text/html",
-                    b'<html><script src="/app.js"></script></html>',
+                    b'<html><script src="/app.js?token=bundle-secret"></script></html>',
                 ),
                 "/app.js": (
                     "application/javascript",
-                    b"console.log(1);\n//# sourceMappingURL=app.js.map\n",
+                    b"console.log(1);\n//# sourceMappingURL=app.js.map?token=map-secret\n",
                 ),
                 "/app.js.map": ("application/json", document),
             }
-            body = routes.get(self.path)
+            body = routes.get(urlsplit(self.path).path)
             if body is None:
                 self.send_response(404)
                 self.end_headers()
@@ -439,6 +576,7 @@ def test_cli_persists_sources_and_parser_emits_findings(tmp_path: Path):
             capture_output=True,
             text=True,
             timeout=60,
+            env={**os.environ, "ARGUS_ALLOW_INTERNAL_TARGETS": "1"},
         )
         assert completed.returncode == 0, completed.stderr
         output = json.loads(completed.stdout)
@@ -450,7 +588,19 @@ def test_cli_persists_sources_and_parser_emits_findings(tmp_path: Path):
         source_paths = [entry["path"] for entry in run["artifacts"]]
         assert len(source_paths) == 3  # bundle, map, one source
         assert all((tmp_path / path).is_file() for path in source_paths)
-        assert secret not in json.dumps(output["observations"])
+        serialized_output = json.dumps(output, sort_keys=True)
+        for withheld in (secret, "bundle-secret", "map-secret"):
+            assert withheld not in serialized_output
+        assert output["target"].rstrip("/") == target
+        assert all(
+            "?" not in entry.get("map_url", "")
+            for entry in output["maps"]
+        )
+        manifest_text = (tmp_path / run["manifest"]["path"]).read_text(
+            encoding="utf-8"
+        )
+        assert "bundle-secret" not in manifest_text
+        assert "map-secret" not in manifest_text
 
         from tool_core.parser.parsers import source_map as parser
 
@@ -461,6 +611,11 @@ def test_cli_persists_sources_and_parser_emits_findings(tmp_path: Path):
         }
         assert all(secret not in finding.description for finding in findings)
         assert all("?" not in finding.title for finding in findings)
+        assert all(
+            "bundle-secret" not in json.dumps(finding.evidence)
+            and "map-secret" not in json.dumps(finding.evidence)
+            for finding in findings
+        )
 
         from agent.engagement_observations import extract_observations
 
@@ -476,6 +631,10 @@ def test_cli_persists_sources_and_parser_emits_findings(tmp_path: Path):
             for item in observations
         )
         assert all(secret not in item.value for item in observations)
+        assert all(
+            "bundle-secret" not in item.value and "map-secret" not in item.value
+            for item in observations
+        )
     finally:
         server.shutdown()
         thread.join(timeout=5)
