@@ -595,7 +595,7 @@ class TestMemoryRetriever:
         state.engagement_id = "eng-1"
 
         summary = retriever.get_observation_summary(state, max_tokens=2000)
-        assert "RECENT OBSERVATIONS" in summary
+        assert "RECENT EXECUTION OBSERVATIONS" in summary
         assert "selected tool A" in summary or "selected tool B" in summary
 
     def test_get_observation_summary_with_history_fallback(self):
@@ -611,7 +611,7 @@ class TestMemoryRetriever:
         state.engagement_id = "eng-1"
 
         summary = retriever.get_observation_summary(state, max_tokens=2000)
-        assert "RECENT OBSERVATIONS" in summary
+        assert "RECENT EXECUTION OBSERVATIONS" in summary
 
     def test_get_observation_summary_empty(self):
         """Test get_observation_summary with no data."""
@@ -787,7 +787,7 @@ class TestRuntimeIntegration:
         # 7. Memory retrieval
         retriever = MemoryRetriever(connection_string=None)
         summary = retriever.get_observation_summary(state, max_tokens=500)
-        assert "RECENT OBSERVATIONS" in summary or summary == ""
+        assert "RECENT EXECUTION OBSERVATIONS" in summary or summary == ""
 
         # 8. Verify full state
         d = state.to_dict()

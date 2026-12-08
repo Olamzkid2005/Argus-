@@ -171,3 +171,21 @@ Tests: `tests/test_tool_registry_metadata.py` (3), `tests/test_tool_definitions.
 
 No new stall recurrence was observed in this session because the TUI suite was
 not re-run; the status stays blocked rather than claiming a fix.
+
+### Verification run (default suite)
+
+`python -m pytest tests/ -m "not requires_db and not requires_redis and not e2e and not docker"`
+
+- **8515 passed, 5 failed, 325 skipped, 143 deselected, 14 xfailed** on the first run (17m57s).
+- Of the 5 failures, 3 were assertions that still expected the old wording:
+  `test_aee_persistence` expected `****` (redaction now writes `[REDACTED]`) and
+  two `test_runtime` tests expected `RECENT OBSERVATIONS` (memory is now labelled
+  `RECENT EXECUTION OBSERVATIONS`). Both were updated to the new, truthful
+  strings; the 82 tests in those two files pass.
+- The 2 `pip-audit` failures were a 90s subprocess timeout under the full-suite
+  load (`tool exited 124`). Re-run alone, both pass in under 3s. Recorded as
+  flaky/environmental, not as a product failure.
+- Re-run of the focused branch tests: **269 passed** (redaction, memory gating,
+  Phase 7 wiring, observation index, threat mapping, coverage, metrics, CLI,
+  tool definitions/metadata).
+- TUI stall unchanged: **Blocked (external)**; the TUI suite was not re-run.
