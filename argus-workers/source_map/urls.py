@@ -7,6 +7,7 @@ map URL comes from the bundle's own ``sourceMappingURL`` reference.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import urllib.parse
@@ -26,6 +27,10 @@ _IMPORT_JS_RE = re.compile(
 )
 _HTTP_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 
+#: Inline ``data:`` references carry the whole source map. They must never be
+#: echoed, base64-encoded or not; only a non-reversible label is reportable.
+_DATA_URL_RE = re.compile(r"data:[^\s\"'<>]*,[^\s\"'<>]*", re.IGNORECASE)
+
 
 def normalize_target(target: str) -> str:
     """Return an absolute http(s) URL for an authorized target."""
@@ -44,16 +49,26 @@ def normalize_target(target: str) -> str:
     )
 
 
+def _inline_label(value: str) -> str:
+    """A stable, non-reversible label for an inline ``data:`` reference."""
+    digest = hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()
+    return f"inline:{digest}"
+
+
 def url_without_query(url: str) -> str:
     """Strip query, fragment and credentials from a URL before it is reported.
 
     Query strings frequently carry tokens or signed parameters. The bytes sent
     to the target still use the original URL; this is only for returned metadata,
-    observations, findings and artifact manifests.
+    observations, findings and artifact manifests. Inline ``data:`` references
+    are replaced entirely by ``inline:<sha256>`` because decoding them recovers
+    the full map and any source code or credentials it embeds.
     """
     value = str(url or "")
     if not value:
         return ""
+    if value.lower().startswith("data:"):
+        return _inline_label(value)
     try:
         parsed = urllib.parse.urlsplit(value)
     except ValueError:
@@ -68,24 +83,24 @@ def url_without_query(url: str) -> str:
 
 
 def redact_text_urls(text: str) -> str:
-    """Strip query/fragment and credentials from HTTP URLs embedded in text."""
+    """Strip secrets from HTTP and inline URLs embedded in free text."""
     value = str(text or "")
     matches = list(_HTTP_URL_RE.finditer(value))
-    if not matches:
-        return value
-    pieces: list[str] = []
-    cursor = 0
-    for match in matches:
-        raw = match.group(0)
-        trailing = ""
-        while raw and raw[-1] in ".,;:)]}":
-            trailing = raw[-1] + trailing
-            raw = raw[:-1]
-        pieces.append(value[cursor : match.start()])
-        pieces.append(url_without_query(raw) + trailing)
-        cursor = match.end()
-    pieces.append(value[cursor:])
-    return "".join(pieces)
+    if matches:
+        pieces: list[str] = []
+        cursor = 0
+        for match in matches:
+            raw = match.group(0)
+            trailing = ""
+            while raw and raw[-1] in ".,;:)]}":
+                trailing = raw[-1] + trailing
+                raw = raw[:-1]
+            pieces.append(value[cursor : match.start()])
+            pieces.append(url_without_query(raw) + trailing)
+            cursor = match.end()
+        pieces.append(value[cursor:])
+        value = "".join(pieces)
+    return _DATA_URL_RE.sub(lambda match: _inline_label(match.group(0)), value)
 
 
 def redact_urls_in(value: object, depth: int = 0) -> object:

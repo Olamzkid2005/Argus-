@@ -9,6 +9,7 @@ in the existing execution-boundary tests.
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import os
 import socket
@@ -25,7 +26,7 @@ from aee.persistence import TaskArtifactStore
 from source_map.extractor import SourceMapExtractor
 from source_map.fetch import ScopedFetcher, ScopeRejected
 from source_map.models import FetchedResource, MapStatus
-from source_map.urls import discover_js_urls, resolve_url
+from source_map.urls import discover_js_urls, redact_text_urls, resolve_url
 
 TARGET = "https://app.example.test"
 
@@ -335,6 +336,65 @@ def test_inline_data_url_is_decoded_without_a_second_request():
     assert not any(url.endswith(".map") for url in fetcher.requested)
 
 
+def test_inline_source_map_payload_never_reaches_output():
+    secret = "inline-" + "s" * 32
+    document = map_document(["src/inline.ts"], [f'const token = "{secret}";'])
+    encoded = base64.b64encode(document).decode()
+    data_url = f"data:application/json;base64,{encoded}"
+    resources = {
+        TARGET + "/": resource(
+            html_with("/static/js/main.js"), content_type="text/html"
+        ),
+        TARGET + "/static/js/main.js": resource(
+            bundle_with(data_url), content_type="application/javascript"
+        ),
+    }
+    result, _ = run(resources)
+    assert result.maps[0].status is MapStatus.RECOVERED
+    serialized = json.dumps(result.to_dict())
+    assert secret not in serialized
+    assert encoded not in serialized
+    assert "application/json;base64" not in serialized
+    assert result.bundles[0]["source_mapping_url"].startswith("inline:")
+    # The decoded map survives only in the restricted artifact payload.
+    assert result.maps[0].map_body
+    assert secret not in redact_text_urls(f"failed to read {data_url}")
+
+
+def test_shim_error_response_redacts_target_and_exception(
+    monkeypatch, capsys, tmp_path
+):
+    shim_path = Path(__file__).resolve().parents[1] / "tools/scripts/source_map_shim.py"
+    spec = importlib.util.spec_from_file_location(
+        "source_map_shim_under_test", shim_path
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def explode(*_args, **_kwargs):
+        raise RuntimeError(
+            "unexpected failure reading "
+            "https://app.example.test/x?token=exception-secret"
+        )
+
+    monkeypatch.setattr(module, "ScopedFetcher", explode)
+    code = module.main(
+        [
+            "--target",
+            TARGET + "/dashboard?token=target-secret",
+            "--artifact-root",
+            str(tmp_path),
+        ]
+    )
+    assert code == 1
+    serialized = capsys.readouterr().out
+    output = json.loads(serialized)
+    assert output["target"] == TARGET + "/dashboard"
+    assert "target-secret" not in serialized
+    assert "exception-secret" not in serialized
+
+
 def test_manifest_discovery_finds_a_concrete_bundle():
     resources = {
         TARGET + "/": resource(
@@ -522,10 +582,10 @@ def test_artifact_store_hashes_and_verifies_recovered_sources(tmp_path: Path):
 
 def test_cli_persists_sources_and_parser_emits_findings(tmp_path: Path):
     secret = "AIza" + "z" * 35
-    document = map_document(
-        ["src/app.ts"],
-        [f'const apiKey = "{secret}"; fetch("https://api.example.test/v1/users")'],
+    source_content = (
+        f'const apiKey = "{secret}"; fetch("https://api.example.test/v1/users")'
     )
+    document = map_document(["src/app.ts"], [source_content])
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
@@ -561,17 +621,18 @@ def test_cli_persists_sources_and_parser_emits_findings(tmp_path: Path):
     thread.start()
     try:
         target = f"http://127.0.0.1:{server.server_port}"
+        command = [
+            sys.executable,
+            "tools/scripts/source_map_shim.py",
+            "--target",
+            target,
+            "--task-id",
+            "task-cli",
+            "--artifact-root",
+            str(tmp_path),
+        ]
         completed = subprocess.run(
-            [
-                sys.executable,
-                "tools/scripts/source_map_shim.py",
-                "--target",
-                target,
-                "--task-id",
-                "task-cli",
-                "--artifact-root",
-                str(tmp_path),
-            ],
+            command,
             cwd=Path(__file__).resolve().parents[1],
             capture_output=True,
             text=True,
@@ -601,6 +662,38 @@ def test_cli_persists_sources_and_parser_emits_findings(tmp_path: Path):
         )
         assert "bundle-secret" not in manifest_text
         assert "map-secret" not in manifest_text
+
+        # Repeating the same task and URL must add a run, not replace the
+        # evidence the first run already stored.
+        repeated = subprocess.run(
+            command,
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, "ARGUS_ALLOW_INTERNAL_TARGETS": "1"},
+        )
+        assert repeated.returncode == 0, repeated.stderr
+        repeated_run = json.loads(repeated.stdout)["artifact_runs"][0]
+        assert repeated_run["run_id"] != run["run_id"]
+        assert (tmp_path / run["manifest"]["path"]).is_file()
+        first_source = next(
+            entry for entry in run["artifacts"] if entry["kind"] == "source"
+        )
+        assert (tmp_path / first_source["path"]).read_text(
+            encoding="utf-8"
+        ) == source_content
+        run_dirs = list(
+            (
+                tmp_path
+                / "engagements"
+                / "unassigned"
+                / "tasks"
+                / "task-cli"
+                / "source_maps"
+            ).iterdir()
+        )
+        assert len(run_dirs) == 2
 
         from tool_core.parser.parsers import source_map as parser
 

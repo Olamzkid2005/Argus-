@@ -32,7 +32,11 @@ if str(WORKER_ROOT) not in sys.path:
 
 from source_map.extractor import SourceMapExtractor  # noqa: E402
 from source_map.fetch import ScopedFetcher  # noqa: E402
-from source_map.urls import normalize_target, url_without_query  # noqa: E402
+from source_map.urls import (  # noqa: E402
+    normalize_target,
+    redact_text_urls,
+    url_without_query,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -110,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         target = normalize_target(args.target)
     except ValueError as exc:
-        return _emit({"status": "error", "errors": [str(exc)]}, 2)
+        return _emit({"status": "error", "errors": [redact_text_urls(str(exc))]}, 2)
 
     requested_engagement_id = (args.engagement_id or "").strip()
     engagement_id = requested_engagement_id or "unassigned"
@@ -135,8 +139,8 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(
             {
                 "status": "error",
-                "target": target,
-                "errors": [f"{type(exc).__name__}: {exc}"],
+                "target": url_without_query(target),
+                "errors": [redact_text_urls(f"{type(exc).__name__}: {exc}")],
             },
             1,
         )
@@ -146,10 +150,14 @@ def main(argv: list[str] | None = None) -> int:
         from aee.persistence import TaskArtifactStore
 
         store = TaskArtifactStore(base_dir=os.path.expanduser(args.artifact_root))
+        # A fresh nonce per extraction means repeating the same task and URL
+        # adds evidence instead of atomically replacing the previous run.
+        run_nonce = uuid.uuid4().hex[:12]
         for index, item in enumerate(result.maps):
             run_id = (
                 f"run-{index:02d}-"
-                f"{hashlib.sha256(item.map_url.encode('utf-8')).hexdigest()[:10]}"
+                f"{hashlib.sha256(item.map_url.encode('utf-8')).hexdigest()[:10]}-"
+                f"{run_nonce}"
             )
             payload = {
                 "run_id": run_id,

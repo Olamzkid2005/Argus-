@@ -29,6 +29,7 @@ from .urls import (
     is_same_origin,
     normalize_target,
     resolve_url,
+    url_without_query,
 )
 
 DEFAULT_MANIFEST_PATHS = (
@@ -216,7 +217,9 @@ class SourceMapExtractor:
             entry["status"] = "retrieved"
 
             reference = extract_source_mapping_url(bundle_text)
-            entry["source_mapping_url"] = reference
+            # Never retain an inline map (or query secrets) in bundle metadata;
+            # the decoded map itself is kept only for restricted persistence.
+            entry["source_mapping_url"] = url_without_query(reference)
             if not reference:
                 item = MapResult(
                     bundle_url=bundle_url,
