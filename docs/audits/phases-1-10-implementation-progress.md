@@ -165,9 +165,9 @@ Tests: `tests/test_tool_registry_metadata.py` (3), `tests/test_tool_definitions.
 
 | Item | Change | Commit |
 |---|---|---|
-| P1-1 | The `unit (linux)` stall remains **Blocked (external)**. No timeout was raised and no test was removed. Recurrences so far: run `48121349633` (`evidence-flow.test.ts` → `EvidenceCollector saves response artifact to disk`, 122712.88ms) and the earlier 114s occurrence recorded in the audit. Both are runner-side gaps around a millisecond-scale filesystem assertion with no assertion failure. | pending |
-| P1-2 | New test modules are under `tests/` and are therefore collected by `python-tests` and `python-tests-full`; no test was added only to a gated job. `tests/grouping.py` classifies every new module (meta-test green). | pending |
-| P1-3 | `docs/testing/test-inventory.md` regenerated at every stage. Opt-in skips (PostgreSQL-only continuity/metrics, ~5 MCP plan skips) are unchanged. | pending |
+| P1-1 | The `unit (linux)` stall remains **Blocked (external)**. No timeout was raised and no test was removed. Recurrences so far: run `48121349633` (`evidence-flow.test.ts` → `EvidenceCollector saves response artifact to disk`, 122712.88ms) and the earlier 114s occurrence recorded in the audit. Both are runner-side gaps around a millisecond-scale filesystem assertion with no assertion failure. | 1bf0f2db |
+| P1-2 | New test modules are under `tests/` and are therefore collected by `python-tests` and `python-tests-full`; no test was added only to a gated job. `tests/grouping.py` classifies every new module (meta-test green). | 1bf0f2db |
+| P1-3 | `docs/testing/test-inventory.md` regenerated at every stage. Opt-in skips (PostgreSQL-only continuity/metrics, ~5 MCP plan skips) are unchanged. | 1bf0f2db |
 
 No new stall recurrence was observed in this session because the TUI suite was
 not re-run; the status stays blocked rather than claiming a fix.
