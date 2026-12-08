@@ -217,6 +217,11 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_memory_invalidation.py": ("continuity", "agent"),
     "test_memory_cold_reader.py": ("continuity", "agent"),
     "test_memory_retention.py": ("continuity",),
+    "test_memory_context_gating.py": ("continuity", "agent", "security"),
+    "test_phase7_wiring.py": ("orchestrator", "agent", "continuity"),
+    "test_observation_index.py": ("continuity", "scanning", "intelligence"),
+    "test_secret_redaction.py": ("security",),
+    "test_threat_observation_mapping.py": ("intelligence",),
     # Intelligence: findings, evidence, chains and scoring.
     "test_attack_mapping.py": ("intelligence",),
     "test_candidate_list.py": ("recon", "intelligence"),

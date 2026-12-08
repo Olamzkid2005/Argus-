@@ -92,3 +92,15 @@ the existing role configs; VDH/VVS mapped in documentation.
 
 Tests: `tests/test_observation_index.py` (8) plus 131 scan/dedup/fix-gate/
 observation tests.
+
+### Stage 5 — Phase 2 observation-to-threat associations (P2-1/P2-2)
+
+Status: implemented.
+
+| Item | Change | Commit |
+|---|---|---|
+| P2-1 | `detection.mapping.map_observations` maps structured observations (endpoint, parameter, auth, failure) to the existing pinned ATT&CK subset and carries rule id/version and vocabulary versions. | pending |
+| P2-2 | Associations merge by stable rule identity and keep every source observation id and evidence ref. `observed` requires a reproduced proof status, a named contract and captured evidence; otherwise `inferred`. | pending |
+
+Tests: `tests/test_threat_observation_mapping.py` (3) plus 30 threat/grouping
+tests.
