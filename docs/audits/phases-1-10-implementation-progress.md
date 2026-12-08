@@ -142,9 +142,9 @@ Tests: `tests/test_metrics_attribution.py` (3), plus 22 passing metrics tests
 
 | Item | Change | Commit |
 |---|---|---|
-| P4-1 | `argus memory-gc` is now a surface over `agent.memory_retention.MemoryRetention` instead of a refusal. Default output is a read-only plan. | pending |
-| P4-2 | `--apply` requires `--confirm`; it prunes only verified superseded compaction snapshots. Journal events, invalidation rows and memory entries are never deleted. | pending |
-| P4-3 | JSON reports `retention`, `applied`, `deleted`, audit row ids and problems; a failed apply exits non-zero rather than looking successful. | pending |
+| P4-1 | `argus memory-gc` is now a surface over `agent.memory_retention.MemoryRetention` instead of a refusal. Default output is a read-only plan. | 090d700f |
+| P4-2 | `--apply` requires `--confirm`; it prunes only verified superseded compaction snapshots. Journal events, invalidation rows and memory entries are never deleted. | 090d700f |
+| P4-3 | JSON reports `retention`, `applied`, `deleted`, audit row ids and problems; a failed apply exits non-zero rather than looking successful. | 090d700f |
 
 Tests: `TestMemoryGc` (9) including unconfirmed apply never reaching the
 retention service and confirmed apply leaving the journal byte-identical.
