@@ -382,6 +382,14 @@ describe("WorkerSupervisor edge cases", () => {
     }
     // Zero backoff: no real waiting, and nothing about the assertion depends on
     // the runner's scheduler.
+    //
+    // Entering degraded mode schedules a real recovery timer. The default 60s
+    // cooldown keeps the test's async resources open (and each failed recovery
+    // reschedules another), which made this case time out on CI even though the
+    // assertions themselves run in milliseconds. The supervisor reads the
+    // cooldown at construction, so a short value here bounds the test.
+    const previousCooldown = process.env.ARGUS_DEGRADED_RECOVERY_COOLDOWN_MS
+    process.env.ARGUS_DEGRADED_RECOVERY_COOLDOWN_MS = "1000"
     const supervisor = new WorkerSupervisor(bridge, 0)
     try {
       // maxRestarts is 3, so the budget walks 3 -> 2 -> 1 -> 0.
@@ -407,6 +415,11 @@ describe("WorkerSupervisor edge cases", () => {
     } finally {
       supervisor.cancelRecovery()
       supervisor.resetAttempts()
+      if (previousCooldown === undefined) {
+        delete process.env.ARGUS_DEGRADED_RECOVERY_COOLDOWN_MS
+      } else {
+        process.env.ARGUS_DEGRADED_RECOVERY_COOLDOWN_MS = previousCooldown
+      }
     }
   }, 10_000)
 
