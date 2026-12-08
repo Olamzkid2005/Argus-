@@ -81,14 +81,14 @@ the existing role configs; VDH/VVS mapped in documentation.
 
 | Item | Change | Commit |
 |---|---|---|
-| P10-1/P10-2 | New `agent/observation_index.py` (SQLite + PostgreSQL, migration `051`) stores one row per `(engagement, identity)` and appends provenance. Identity excludes the source tool and includes endpoint, method, parameter, payload digest, finding type and contract. | pending |
-| P10-1 | `ContinuitySession.record_observations` indexes every journal observation; the journal remains canonical and a projection failure does not undo the record. | pending |
-| P10-1 | `EngagementObservationStore` and the continuity reducer keep later sources instead of erasing them. | pending |
-| P10-1/P10-2 | `scan.py` finding fingerprints exclude `source_tool` and include method/parameter/payload; every emission records index provenance. Distinct parameters/payloads stay distinct. | pending |
-| P10-3 | `ReadOnlyPreGate` already reads observation journal events; the index supplies cross-tool provenance. | pending |
-| P10-4 | Fix gate untouched; existing append-only evidence tests pass. | pending |
-| P10-5 | Existing `LLMReviewConfig`/`LLMPayloadConfig`/`LLMAgentConfig` role models are retained; no consumer needed a new provider resolver. | pending |
-| P10-6 | `docs/architecture/phase-10-vdh-vvs-mapping.md` records the mapping. | pending |
+| P10-1/P10-2 | New `agent/observation_index.py` (SQLite + PostgreSQL, migration `051`) stores one row per `(engagement, identity)` and appends provenance. Identity excludes the source tool and includes endpoint, method, parameter, payload digest, finding type and contract. | b135bdcc |
+| P10-1 | `ContinuitySession.record_observations` indexes every journal observation; the journal remains canonical and a projection failure does not undo the record. | b135bdcc |
+| P10-1 | `EngagementObservationStore` and the continuity reducer keep later sources instead of erasing them. | b135bdcc |
+| P10-1/P10-2 | `scan.py` finding fingerprints exclude `source_tool` and include method/parameter/payload; every emission records index provenance. Distinct parameters/payloads stay distinct. | b135bdcc |
+| P10-3 | `ReadOnlyPreGate` already reads observation journal events; the index supplies cross-tool provenance. | b135bdcc |
+| P10-4 | Fix gate untouched; existing append-only evidence tests pass. | b135bdcc |
+| P10-5 | Existing `LLMReviewConfig`/`LLMPayloadConfig`/`LLMAgentConfig` role models are retained; no consumer needed a new provider resolver. | b135bdcc |
+| P10-6 | `docs/architecture/phase-10-vdh-vvs-mapping.md` records the mapping. | b135bdcc |
 
 Tests: `tests/test_observation_index.py` (8) plus 131 scan/dedup/fix-gate/
 observation tests.
