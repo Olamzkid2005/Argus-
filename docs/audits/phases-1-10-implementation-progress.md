@@ -137,3 +137,14 @@ Status: partial (truthful).
 
 Tests: `tests/test_metrics_attribution.py` (3), plus 22 passing metrics tests
 (31 PostgreSQL-only skips).
+
+### Stage 8 — Phase 4 CLI memory-gc (P4-1..P4-3)
+
+| Item | Change | Commit |
+|---|---|---|
+| P4-1 | `argus memory-gc` is now a surface over `agent.memory_retention.MemoryRetention` instead of a refusal. Default output is a read-only plan. | pending |
+| P4-2 | `--apply` requires `--confirm`; it prunes only verified superseded compaction snapshots. Journal events, invalidation rows and memory entries are never deleted. | pending |
+| P4-3 | JSON reports `retention`, `applied`, `deleted`, audit row ids and problems; a failed apply exits non-zero rather than looking successful. | pending |
+
+Tests: `TestMemoryGc` (9) including unconfirmed apply never reaching the
+retention service and confirmed apply leaving the journal byte-identical.
