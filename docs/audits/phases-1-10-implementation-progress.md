@@ -1,0 +1,44 @@
+# Argus Phases 1–10 — Implementation Progress
+
+Reference audit: [`phases-1-10-completion-audit.md`](./phases-1-10-completion-audit.md)
+
+## Baseline
+
+| Field | Value |
+|---|---|
+| Audited baseline | `72a8acc9d6fe2fef08ad3a839143c2a64b1dfabb` |
+| Audit commit | `140fc25b56ba52eb54c416a8a3abe5e97d26a466` |
+| `origin/master` at implementation start | `72a8acc9d6fe2fef08ad3a839143c2a64b1dfabb` (no divergence) |
+| Branch | `feat/phases-1-10-completion` |
+| Worktree | `/Users/mac/Documents/Argus-/.worktrees/phases-1-10` |
+
+## Stage log
+
+### Stage 1 — Phase 6 credential redaction (P6-1..P6-4)
+
+Status: implemented.
+
+| Item | Change | Commit |
+|---|---|---|
+| P6-1 | `ToolRunner` logs and tool-result commands use `redact_tool_arguments`; the subprocess still receives the original arguments. | pending |
+| P6-1/P6-3 | `StructuredLogger` redacts messages and metadata, and redacts tool argument lists specifically, before console/persistence. `execution_logs` payload is redacted again before insert. | pending |
+| P6-3 | `ExecutionSpan` redacts span metadata and every OpenTelemetry attribute through `redact_value`. | pending |
+| P6-2 | MCP entry point installs `utils.logging_utils.setup_logging()` before `basicConfig`. | pending |
+| P6-4 | One shared redactor covers flags, headers, cookies, URL userinfo/query secrets, client/refresh tokens, private-key blocks and nested values. | pending |
+| P6-5 | `max_requests_per_engagement` remains `unsupported`; the misleading note was corrected and no enforcement is claimed. | pending |
+| P6-7 | Existing AEE `TARGET_ONLY` refusal retained. | pending |
+
+Tests: `argus-workers/tests/test_secret_redaction.py` (14), plus existing
+`test_security.py`, `test_logging_utils.py`, `test_tracing.py`,
+`test_tool_runner.py`, `test_execution_engine.py`, `test_egress_policy.py` and
+`test_engagement_policy.py`.
+
+Result: 14 focused tests pass; 123 tool-runner/engine/egress tests pass; 135
+redaction/logging/policy tests pass. Full suite not yet run.
+
+Remaining Phase 6 items:
+
+- P6-5: no per-engagement request counter exists. The control stays
+  `unsupported`; a test should pin that the report does not claim enforcement.
+- P6-6: data classification remains partial/unsupported outside the CVE seam.
+- P6-7: target-only confinement remains refused.

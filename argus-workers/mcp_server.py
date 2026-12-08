@@ -4296,8 +4296,10 @@ def main():
     # The setup is idempotent — if celery_app already initialized it,
     # this call is a no-op.
     from tracing import setup_tracing
+    from utils.logging_utils import setup_logging as setup_redaction
 
     setup_tracing()
+    setup_redaction()
 
     logging.basicConfig(
         level=logging.INFO,

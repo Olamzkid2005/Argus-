@@ -10,19 +10,128 @@ import time as _time
 from typing import Any
 
 # Patterns for sensitive data that should be redacted
+REDACTED = "[REDACTED]"
+
+#: Keys whose values are always secrets. The key comparison normalises ``-`` to
+#: ``_`` and is case-insensitive.
+SENSITIVE_KEYS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "client_secret",
+        "client_key",
+        "token",
+        "api_key",
+        "apikey",
+        "private_key",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "bearer_token",
+        "id_token",
+        "connection_string",
+        "database_url",
+        "db_url",
+        "credential",
+        "credentials",
+        "aws_access_key",
+        "aws_secret_key",
+        "session_token",
+        "cookie",
+        "set_cookie",
+        "authorization",
+        "proxy_authorization",
+        "x_api_key",
+        "x_auth_token",
+        "x_csrf_token",
+        "x_xsrf_token",
+        "csrf_token",
+    }
+)
+
+#: Substrings that make a key secret even when it is compound. The exclusions
+#: keep telemetry such as ``input_tokens`` and ``token_budget`` readable; they
+#: are counts, not credentials.
+_SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "secret",
+    "credential",
+    "authorization",
+    "cookie",
+    "api_key",
+    "apikey",
+    "private_key",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "bearer_token",
+    "session_token",
+)
+_NON_SECRET_KEY_SUFFIXES: tuple[str, ...] = (
+    "_count",
+    "_tokens",
+    "_budget",
+    "_limit",
+    "_usage",
+    "_total",
+)
+
+#: CLI flags whose following value (or ``=value``) must never be persisted.
+SENSITIVE_ARGUMENT_FLAGS: tuple[str, ...] = (
+    "--password",
+    "--passwd",
+    "--pass",
+    "--token",
+    "--api-token",
+    "--api-key",
+    "--apikey",
+    "--secret",
+    "--client-secret",
+    "--refresh-token",
+    "--access-token",
+    "--auth",
+    "--authorization",
+    "--cookie",
+    "--private-key",
+)
+
 SECRET_PATTERNS = {
     # API keys and tokens
     "api_key": re.compile(
         r'(?i)(api[_-]?key["\']?\s*[:=]\s*["\']?)([a-zA-Z0-9_\-]{8,})'
     ),
-    "bearer_token": re.compile(r"(?i)(bearer\s+)([a-zA-Z0-9_\-\.]{10,})"),
+    "bearer_token": re.compile(r"(?i)(bearer\s+)([a-zA-Z0-9_\-\.~+/]+=*)"),
     "auth_token": re.compile(
         r'(?i)(auth[_-]?token["\']?\s*[:=]\s*["\']?)([a-zA-Z0-9_\-\.]{10,})'
+    ),
+    # Authorization / cookie headers in free text or captured tool output.
+    "authorization_header": re.compile(
+        r'(?i)(authorization\s*:\s*(?:basic|digest|bearer)\s+)([^\s,;"\']+)'
+    ),
+    "cookie_header": re.compile(
+        r'(?i)((?:set-)?cookie\s*:\s*)([^\r\n]+)'
     ),
     # Passwords (including in URLs) - must check before JWT
     "password": re.compile(r'(?i)(password["\']?\s*[:=]\s*["\']?)([^\s"\'<>]{4,})'),
     "url_password": re.compile(
         r"((?:mysql|postgres|postgresql|mongodb|redis|amqp)://[^:]+):([^@]+)@"
+    ),
+    # Any scheme with userinfo (http, https, ftp, ssh, ...).
+    "url_userinfo": re.compile(
+        r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"
+    ),
+    # Secret-bearing query values.
+    "query_secret": re.compile(
+        r'(?i)([?&](?:token|api[_-]?key|apikey|password|passwd|secret|auth|session|sid|sig|signature)=)([^&\s"\'<>]+)'
+    ),
+    "client_secret": re.compile(
+        r'(?i)(client[_-]?secret["\']?\s*[:=]\s*["\']?)([^\s"\'<>,]{6,})'
+    ),
+    "refresh_token": re.compile(
+        r'(?i)(refresh[_-]?token["\']?\s*[:=]\s*["\']?)([^\s"\'<>,]{6,})'
     ),
     # AWS credentials
     "aws_access": re.compile(r"(AKIA|ABIA|ACCA|ASIA)[A-Z0-9]{16}"),
@@ -31,7 +140,11 @@ SECRET_PATTERNS = {
     ),
     # JWT tokens
     "jwt": re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
-    # Private keys
+    # Private keys (the whole block, not only the header)
+    "private_key_block": re.compile(
+        r"-----BEGIN[^-\r\n]*PRIVATE KEY-----.+?-----END[^-\r\n]*PRIVATE KEY-----",
+        re.DOTALL,
+    ),
     "private_key": re.compile(
         r"-----BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+|OPENSSH\s+|ENCRYPTED\s+)?PRIVATE\s+KEY-----"
     ),
@@ -63,81 +176,128 @@ def redact_string(text: str) -> str:
     # Order matters: check specific patterns first, then generic ones
     # URL password must come after JWT/private_key to avoid false matches
     for name, pattern in SECRET_PATTERNS.items():
-        if name in ["jwt", "private_key", "aws_access"]:
-            # Full value redaction for these patterns
-            result = pattern.sub("[REDACTED]", result)
+        if name in (
+            "jwt",
+            "private_key",
+            "private_key_block",
+            "aws_access",
+            "authorization_header",
+            "cookie_header",
+            "url_userinfo",
+        ):
+            if name == "url_userinfo":
+                result = pattern.sub(r"\1\2:" + REDACTED + "@", result)
+            elif name in ("authorization_header", "cookie_header"):
+                result = pattern.sub(r"\1" + REDACTED, result)
+            else:
+                # Full value redaction for these patterns
+                result = pattern.sub(REDACTED, result)
         elif name == "url_password":
             # URL password redaction
-            result = pattern.sub("://****:****@", result)
+            result = pattern.sub(r"\1:" + REDACTED + "@", result)
+        elif name == "query_secret":
+            result = pattern.sub(r"\1" + REDACTED, result)
         else:
-            # Partial redaction (show first few chars)
-            result = pattern.sub(r"\1****", result)
+            # Partial redaction (show the key, redact the value)
+            result = pattern.sub(r"\1" + REDACTED, result)
 
     return result
+
+
+def _is_sensitive_key(key: object) -> bool:
+    """Whether a mapping key names a credential."""
+    normalised = str(key or "").strip().lower().replace("-", "_")
+    if not normalised:
+        return False
+    if normalised in SENSITIVE_KEYS:
+        return True
+    if any(normalised.endswith(suffix) for suffix in _NON_SECRET_KEY_SUFFIXES):
+        return False
+    return any(marker in normalised for marker in _SENSITIVE_KEY_MARKERS)
+
+
+def redact_value(value: Any, *, _depth: int = 0) -> Any:
+    """Recursively redact a value of any supported shape.
+
+    Dicts, lists and tuples are traversed. Strings are passed through
+    :func:`redact_string`; other scalars are returned unchanged. The depth cap
+    prevents a pathological self-referential structure from recursing forever.
+    """
+    if _depth > 12:
+        return REDACTED
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return redact_string(value)
+    if isinstance(value, dict):
+        result: dict[Any, Any] = {}
+        for key, item in value.items():
+            if _is_sensitive_key(key):
+                result[key] = REDACTED
+            else:
+                result[key] = redact_value(item, _depth=_depth + 1)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [redact_value(item, _depth=_depth + 1) for item in value]
+    return redact_string(str(value))
+
+
+def redact_tool_arguments(arguments: Any) -> Any:
+    """Redact credential-bearing CLI arguments for logging/persistence.
+
+    The returned value is a copy for observation only. Callers must continue to
+    pass the *original* arguments to the subprocess: rewriting a required
+    credential here would break token-authenticated tools.
+
+    Handles both ``--password=value`` and ``--password value`` forms and leaves
+    non-sensitive arguments untouched apart from ordinary string redaction.
+    """
+    if not isinstance(arguments, (list, tuple)):
+        return redact_value(arguments)
+
+    flags = {flag.lower() for flag in SENSITIVE_ARGUMENT_FLAGS}
+    redacted: list[Any] = []
+    index = 0
+    values = list(arguments)
+    while index < len(values):
+        item = values[index]
+        text = str(item)
+        lowered = text.lower()
+
+        # --flag=value
+        matched_flag = next(
+            (flag for flag in flags if lowered.startswith(flag + "=")), None
+        )
+        if matched_flag is not None:
+            redacted.append(f"{text.split('=', 1)[0]}={REDACTED}")
+            index += 1
+            continue
+
+        # --flag value
+        if lowered in flags:
+            redacted.append(text)
+            if index + 1 < len(values) and not str(values[index + 1]).startswith("--"):
+                redacted.append(REDACTED)
+                index += 2
+                continue
+            index += 1
+            continue
+
+        redacted.append(redact_string(text))
+        index += 1
+
+    return redacted
 
 
 def redact_dict(data: dict[str, Any]) -> dict[str, Any]:
+    """Recursively redact secrets from a dictionary.
+
+    Lists of dicts and nested mappings are traversed, so a credential cannot
+    survive by being one level deeper than the redactor looked.
     """
-    Recursively redact secrets from a dictionary.
-
-    Args:
-        data: Dictionary that may contain secrets
-
-    Returns:
-        Dictionary with secrets redacted
-    """
-    if not data:
-        return data
-
-    # Keys that are always sensitive
-    sensitive_keys = {
-        "password",
-        "secret",
-        "token",
-        "api_key",
-        "apikey",
-        "private_key",
-        "access_token",
-        "refresh_token",
-        "auth_token",
-        "bearer_token",
-        "connection_string",
-        "database_url",
-        "db_url",
-        "credential",
-        "aws_access_key",
-        "aws_secret_key",
-        "session_id",
-        "session_token",
-    }
-
-    result: dict[str, Any] = {}
-
-    for key, value in data.items():
-        # Check if this key is sensitive
-        key_lower = key.lower()
-
-        if key_lower in sensitive_keys:
-            # Redact the value
-            if isinstance(value, str):
-                result[key] = "[REDACTED]"
-            elif isinstance(value, dict):
-                result[key] = redact_dict(value)
-            else:
-                result[key] = value
-        elif isinstance(value, str):
-            # Check if the string contains secrets
-            result[key] = redact_string(value)
-        elif isinstance(value, dict):
-            # Recursively process nested dicts
-            result[key] = redact_dict(value)
-        elif isinstance(value, list):
-            # Process list items
-            result[key] = [redact_string(v) if isinstance(v, str) else v for v in value]
-        else:
-            result[key] = value
-
-    return result
+    if not isinstance(data, dict):
+        return redact_value(data)
+    return redact_value(data)
 
 
 class SecretsRedactionFilter(logging.Filter):
@@ -149,17 +309,19 @@ class SecretsRedactionFilter(logging.Filter):
         # Redact from message
         record.msg = redact_string(str(record.msg))
 
-        # Redact from args if they're strings or dicts
+        # Redact every argument shape, including nested lists/dicts and
+        # exception text. A logging call must not be able to reintroduce a
+        # secret that the message itself did not contain.
         if record.args:
-            new_args: list[Any] = []
-            for arg in record.args:
-                if isinstance(arg, str):
-                    new_args.append(redact_string(arg))
-                elif isinstance(arg, dict):
-                    new_args.append(redact_dict(arg))
-                else:
-                    new_args.append(arg)
-            record.args = tuple(new_args)
+            if isinstance(record.args, dict):
+                record.args = redact_dict(record.args)
+            else:
+                record.args = tuple(
+                    redact_value(arg) for arg in record.args
+                )
+
+        if record.exc_info and record.exc_info[1] is not None:
+            record.exc_text = redact_string(str(record.exc_info[1]))
 
         return True
 
@@ -261,7 +423,11 @@ class ScanLogger:
         self.phase = phase
         self.engagement_id = engagement_id[:8] if engagement_id else ""
         self._start_time = _time.time()
-        self._logger = logging.getLogger(f"argus.scan.{phase}")
+        # ScanLogger pre-formats a message and calls it without arguments, so
+        # wrapping the underlying logger is the one place that guarantees every
+        # banner, detail string and argument summary is filtered. Explicit
+        # redaction remains in the helpers below for defence in depth.
+        self._logger = RedactedLogger(logging.getLogger(f"argus.scan.{phase}"))
 
     def _elapsed(self) -> str:
         seconds = _time.time() - self._start_time
@@ -281,7 +447,7 @@ class ScanLogger:
             phase_label: Human-readable phase name (e.g. "Reconnaissance")
             **details: Key-value pairs appended as context (target, budget, etc.)
         """
-        detail_str = " ".join(f"{k}={v}" for k, v in details.items())
+        detail_str = redact_string(" ".join(f"{k}={v}" for k, v in details.items()))
         msg = f"{self._prefix()} {self._CYAN}{self._BOLD}=== {phase_label.upper()} START ==={self._RESET}"
         if detail_str:
             msg += f"  ({detail_str})"
@@ -295,7 +461,7 @@ class ScanLogger:
             status: "completed", "failed", or "skipped"
             **details: Key-value pairs (findings, duration, etc.)
         """
-        detail_str = " ".join(f"{k}={v}" for k, v in details.items())
+        detail_str = redact_string(" ".join(f"{k}={v}" for k, v in details.items()))
         color = (
             self._GREEN
             if status == "completed"
@@ -318,7 +484,7 @@ class ScanLogger:
             detail: Optional positional detail string (legacy format, e.g. "target=x, ports=y")
             **details: Optional key=value pairs appended as context
         """
-        detail_str = " ".join(f"{k}={v}" for k, v in details.items())
+        detail_str = redact_string(" ".join(f"{k}={v}" for k, v in details.items()))
         if detail and detail_str:
             detail_str = detail + " | " + detail_str
         elif detail:
@@ -336,11 +502,13 @@ class ScanLogger:
             args: Optional list of argument strings (legacy format)
             **details: Optional key=value pairs appended as context
         """
-        arg_summary = " ".join(str(a) for a in (args or [])[:4])
+        arg_summary = " ".join(
+            str(a) for a in (redact_tool_arguments(args) or [])[:4]
+        )
         if len(args or []) > 4:
             arg_summary += "..."
         if details:
-            detail_str = " ".join(f"{k}={v}" for k, v in details.items())
+            detail_str = redact_string(" ".join(f"{k}={v}" for k, v in details.items()))
             if arg_summary:
                 arg_summary += " | " + detail_str
             else:
