@@ -27,6 +27,7 @@ DEFAULT_DISABLED_REASON = "disabled by configuration"
 # ---------------------------------------------------------------------------
 CAPABILITY_TO_PHASES: dict[str, list[str]] = {
     "web_recon": ["recon"],
+    "source_map_extraction": ["recon"],
     "port_scanning": ["recon"],
     "technology_detection": ["recon"],
     "content_discovery": ["recon", "scan"],

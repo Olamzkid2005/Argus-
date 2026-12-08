@@ -14,7 +14,7 @@ import logging
 from typing import Any
 
 from .normalizer import normalize_confidence, normalize_severity
-from .parsers import generic, gitleaks, nikto, nmap, nuclei, semgrep, sqlmap, whatweb
+from .parsers import generic, gitleaks, nikto, nmap, nuclei, semgrep, source_map, sqlmap, whatweb
 from .types import NormalizedFinding
 
 logger = logging.getLogger(__name__)
@@ -134,6 +134,7 @@ _PARSERS = {
     "gitleaks": gitleaks.parse,
     "whatweb": whatweb.parse,
     "nikto": nikto.parse,
+    "source_map_extractor": source_map.parse,
 }
 
 # ── System B: BaseParser class registry (lazy-loaded) ──

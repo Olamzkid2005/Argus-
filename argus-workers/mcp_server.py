@@ -1598,6 +1598,15 @@ class MCPServer:
             and any(os.path.basename(arg) == "run_agent_tool.py" for arg in cmd[1:])
         ):
             cmd.extend(["--engagement-id", str(engagement_id)])
+        # Source-map artifacts are engagement-scoped. The caller may omit the
+        # id because it is already known to this dispatch route, but the shim
+        # needs it for the artifact tree and for its own scope re-check.
+        if (
+            engagement_id
+            and "--engagement-id" not in cmd
+            and any(os.path.basename(arg) == "source_map_shim.py" for arg in cmd[1:])
+        ):
+            cmd.extend(["--engagement-id", str(engagement_id)])
 
         # Forward the claimed intent's goal the same way: the tool run stamps it
         # on the findings it produced, including findings built without a
