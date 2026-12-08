@@ -49,12 +49,12 @@ Status: implemented.
 
 | Item | Change | Commit |
 |---|---|---|
-| P3-1 | `ContextReconstructor.render(require_filtered=True)` refuses an absent or incomplete invalidation report. `ContinuitySession.recover()` renders a packet only from `usable_memory` after a completed invalidation pass. | pending |
-| P3-2 | `ContinuityCompactor.verify_snapshot()` validates the stored snapshot and compares it with a full journal replay at its own boundary. Recovery uses the journal instead of a rejected snapshot. | pending |
-| P3-3 | A failed or incomplete invalidation sets `usable_memory=None`, `memory_context=None`, `invalidation_complete=False` and a problem; it never falls back to raw memory. | pending |
-| P3-4 | `runtime/memory.py` is explicitly ephemeral execution context; target profiles are labelled cross-engagement, not verified evidence. It does not read or replace continuity memory. | pending |
-| P3-5 | Incomplete reconstruction remains an explicit problem; it does not become usable memory. | pending |
-| P3-6 | Retention stays in `MemoryRetention`; CLI wiring is Stage 8. | pending |
+| P3-1 | `ContextReconstructor.render(require_filtered=True)` refuses an absent or incomplete invalidation report. `ContinuitySession.recover()` renders a packet only from `usable_memory` after a completed invalidation pass. | 60101a74 |
+| P3-2 | `ContinuityCompactor.verify_snapshot()` validates the stored snapshot and compares it with a full journal replay at its own boundary. Recovery uses the journal instead of a rejected snapshot. | 60101a74 |
+| P3-3 | A failed or incomplete invalidation sets `usable_memory=None`, `memory_context=None`, `invalidation_complete=False` and a problem; it never falls back to raw memory. | 60101a74 |
+| P3-4 | `runtime/memory.py` is explicitly ephemeral execution context; target profiles are labelled cross-engagement, not verified evidence. It does not read or replace continuity memory. | 60101a74 |
+| P3-5 | Incomplete reconstruction remains an explicit problem; it does not become usable memory. | 60101a74 |
+| P3-6 | Retention stays in `MemoryRetention`; CLI wiring is Stage 8. | 60101a74 |
 
 Tests: `tests/test_memory_context_gating.py` (8), plus 242 passing across the
 continuity, compaction, invalidation, cold-reader, context and memory suites
