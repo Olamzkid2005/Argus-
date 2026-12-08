@@ -95,6 +95,11 @@ or `unverifiable`; only `valid` is trusted.
   stays valid. A change to any other setting (budgets, model, rate limits, scan options) cannot
   invalidate memory because the rule never reads it. The recorded `authority_fingerprint` is the
   existing `scope_fingerprint` hash, and no raw scope entry or secret is stored on a decision.
+  The target handed to the shared typed matcher is rebuilt with its scheme, host and port; an
+  IPv6 literal keeps its brackets (`https://[2001:db8::1]:8443`), because the unbracketed form is
+  not a valid authority and would make a still-authorized finding look out of scope. Bracketed
+  IPv6 scope entries are parsed as hosts by `tools/scope_validator.parse_scope_entry` rather than
+  falling through to the glob path.
 * **Disproof** requires a named-verifier attempt that contradicts the finding, is explicitly
   marked `completed: true`, and is at least as new as the entry. Absence of evidence, an
   inconclusive result, a blocked/unsupported verdict, a failed scan, an incomplete row or a row
@@ -109,21 +114,33 @@ The vocabulary is closed (`INVALIDATION_REASONS`, `TRUSTED_STATES`), so a caller
 state or promote one to trusted. Verdicts are recorded append-only in
 `agent_memory_invalidations` (migration `050_memory_invalidation.sql`), keyed by
 `(engagement_id, digest)`: re-evaluating the same record under the same policy inserts nothing,
-while a changed verdict is a new row beside the old one.
+while a changed verdict is a new row beside the old one. In SQLite the append-only property is
+enforced by three triggers per table, not two: `UPDATE` and `DELETE` are refused, and a
+duplicate-key `BEFORE INSERT` guard refuses `INSERT OR REPLACE`. The guard is necessary because
+SQLite resolves a `REPLACE` conflict by deleting the existing row, and that implicit delete does
+not fire `DELETE` triggers unless `recursive_triggers` is enabled. The store therefore inserts
+with `WHERE NOT EXISTS` instead of `ON CONFLICT DO NOTHING`, so an idempotent re-record inserts
+zero rows without ever entering conflict resolution. PostgreSQL needs no equivalent: it has no
+`REPLACE` statement, and `ON CONFLICT DO UPDATE` fires the `UPDATE` row trigger.
 
 ## 4. Design: the cold reader
 
 `agent/memory_cold_reader.py` answers one question: *given only durable storage, is this memory
 still what the record says it is?*
 
-1. Open fresh journal and snapshot handles (never the process-wide singletons).
+1. Open fresh journal and snapshot handles (never the process-wide singletons). The default
+   snapshot factory is `open_snapshot_store`, which always constructs a new handle; it is not
+   `get_snapshot_store`, whose zero-argument form returns the cached singleton. The reader owns
+   the handle it opens and closes it as soon as the snapshot row has been materialized, so
+   repeated reads do not accumulate connections. An injected factory must return a handle the
+   reader may close.
 2. Full replay from sequence 0 → the current authoritative memory, plus a sequence→timestamp
    clock.
 3. Load the stored snapshot. Rebuild a second time from sequence 0 to **the sequence the
    snapshot claims to cover**, and compare canonical projections at that boundary. The compared
-   fields include identity, sequence, title, endpoint, severity, parameter, source tool,
-   confirmation and proof status, verifier and evidence refs. A snapshot that keeps a finding id
-   but changes its endpoint or proof status is therefore a mismatch.
+   fields include identity, sequence, title, **type**, endpoint, severity, parameter, source
+   tool, confirmation and proof status, verifier and evidence refs. A snapshot that keeps a
+   finding id but changes its type, endpoint or proof status is therefore a mismatch.
 4. Replay the tail from the stored snapshot to the journal head; it must reach that head with no
    replay problems. Normal journal growth after compaction is **not** a mismatch — the snapshot
    is a projection at its own boundary, not of the live tail.
@@ -164,9 +181,14 @@ Invalidation and deletion are different operations and stay different.
   never removes the newest generation, keeps every schema version of a retained sequence, and
   reports exactly the rows it removed. Using exact sequences means a snapshot arriving between
   plan and apply cannot widen deletion to an unverified generation.
-* `agent/memory_retention.py` exposes `plan()` (dry run, the default) and `apply(confirm=True)`,
-  and writes one append-only retention record *before* deleting. It refuses when the journal has
-  no events for the engagement, because a projection that cannot be rebuilt is not a cache.
+* `agent/memory_retention.py` exposes `plan()` (dry run, the default) and `apply(confirm=True)`.
+  `apply()` writes a **plan** record before deleting and a separate **completion** record after,
+  naming the rows actually removed. `applied` is true only when at least one row was removed. If
+  another retention worker pruned the same generations between plan and apply, the store removes
+  nothing, the pass reports `applied=False`, leaves only the plan record, and writes no prune
+  record. A failure to write the completion record does not undo a completed deletion, but it is
+  reported as a problem rather than hidden. It refuses when the journal has no events for the
+  engagement, because a projection that cannot be rebuilt is not a cache.
 * A nonzero journal sequence is not proof of rebuildability. Before a plan becomes prunable it
   verifies that the journal sequence is continuous from 1 to its head, that a fresh replay
   reaches that head with no problems, that every sequence being pruned can be rebuilt from the
@@ -195,6 +217,14 @@ delete API.
   equivalent report-filtered view) and must never fall back to unfiltered historical memory when
   validity is unknown. An incomplete inspection has no usable view; a renderer must omit memory
   rather than print the unfiltered record.
+* **Phase 11 snapshot-integrity condition:** consuming `usable_memory` is not sufficient on its
+  own. `ContinuitySession.recover()` reconstructs from the latest snapshot and journal tail and
+  applies the structural invalidation rules; it does not run the cold reader, so an altered
+  snapshot can survive those rules. Before memory is rendered into a model context, Phase 11
+  must derive it from a pass that verified the stored snapshot against the journal at the
+  snapshot's boundary and replayed the tail to the head (the cold reader's checks, or an
+  equivalent integrity verdict carried with the memory). `RecoveryOutcome.usable_memory` does not
+  carry that verdict today.
 
 ## 7. Verification evidence
 
@@ -203,40 +233,58 @@ Run from `argus-workers/` on Python 3.13:
 ```
 python -m pytest tests/test_memory_invalidation.py tests/test_memory_cold_reader.py \
     tests/test_memory_retention.py -q
-# 95 passed, 1 skipped
+# 104 passed, 1 skipped
 
 python -m pytest tests/test_memory_invalidation.py tests/test_memory_cold_reader.py \
     tests/test_memory_retention.py tests/test_continuity_lifecycle.py \
     tests/test_agent_continuity_context.py tests/test_agent_continuity_memory.py \
     tests/test_agent_continuity_compaction.py -q
-# 166 passed, 10 skipped
+# 175 passed, 10 skipped  (no ARGUS_TEST_DATABASE_URL)
+# 185 passed             (real PostgreSQL, see below)
+
+# With all migrations applied to a real PostgreSQL 16 (pgserver):
+python -m pytest tests/test_memory_invalidation.py::test_postgres_store_is_append_only -q
+# 1 passed, twice in a row against the same database
 
 python -m ruff check <the changed/new Python files>
 # All checks passed
 ```
 
-The skipped check in `test_memory_invalidation.py` is the PostgreSQL append-only-trigger test: it
-needs a reachable PostgreSQL (`ARGUS_TEST_DATABASE_URL` or `pgserver`), neither of which exists
-in this worktree's local run. It is not a passing check and is reported as unverified.
+The PostgreSQL append-only-trigger test was run against a real PostgreSQL 16 started by
+`pgserver`: every migration (including `050_memory_invalidation.sql`) was applied, and the test
+inserted a verdict and a retention record and then attempted `UPDATE` and `DELETE` on both
+tables. All four statements raised the migration's trigger exception. It was run twice against
+the same database (fresh identifiers each time), so the check is repeatable rather than a
+one-shot pass. `pgserver` has no Python 3.13 wheel, so the server was started from a temporary
+Python 3.12 helper environment while the test itself ran under the project's 3.13 environment.
+That helper environment was removed afterwards and is not part of the repository.
 
 The cold reader is verified at four levels: fresh handles over the same database after every
 seeding object is closed; normal journal growth after a snapshot remains a complete read; a full
 read from a **separate Python process** that asserts a disproved finding is excluded and its
 evidence named; and doctored snapshots that add an entry, lose an entry covered by the snapshot,
-claim impossible coverage or alter a content field are rejected. SQLite append-only enforcement
-is tested by direct `UPDATE` and `DELETE` statements against both tables. Retention tests cover
-a gapped journal, an unreplayable event, a failed audit write, and multiple schema versions of
-one sequence counting as one generation.
+claim impossible coverage or alter a content field — including finding `type` — are rejected. A
+tracking factory proves the reader closes the snapshot handle it opened, and the default factory
+is asserted to be the uncached `open_snapshot_store`. SQLite append-only enforcement is tested by
+direct `UPDATE`, `DELETE` and `INSERT OR REPLACE` statements against both tables. IPv6
+authorization is tested end to end, including a bracketed origin, a bracketed host grant and a
+rejection on a port the scope does not cover. Retention tests cover a gapped journal, an
+unreplayable event, a failed plan write, a losing worker that must not report a prune, a
+completion-record failure after a real deletion, and multiple schema versions of one sequence
+counting as one generation.
 
 ## 8. Remaining limitations
 
-* The PostgreSQL paths of the invalidation store and migration `050` are unexecuted locally
-  (trigger test skipped). SQLite append-only triggers and the shared decision logic are covered.
+* The PostgreSQL append-only triggers of migration `050` are verified against a real PostgreSQL
+  16 (see §7). The PostgreSQL *store* read/write methods are exercised only through that trigger
+  test; the SQLite backend carries the broader store test coverage.
 * The live model prompt does not consume `usable_memory` yet (see §6). The invalidation model is
   enforced at every explicit read and at resume, not retrofitted into an existing renderer.
   Phase 11 must satisfy the merge condition in §6 and must not fall back to unfiltered memory.
 * Retention verifies the retained snapshot path it can read with this schema version. An older
   schema version is kept alongside the retained generation but is not independently restored by
   the plan, because this process refuses to interpret a schema version it does not understand.
-* The full `argus-workers` suite was not run for this branch, and this commit has no GitHub CI
-  run. Only the memory, continuity and retention groups were run locally, plus ruff.
+* The full `argus-workers` suite was not run for this branch. The memory, continuity and
+  retention groups were run locally, plus ruff and the changed scope-parser tests. GitHub CI is
+  dispatched on the feature branch; the workflow run identifiers are recorded in the branch
+  history rather than here.

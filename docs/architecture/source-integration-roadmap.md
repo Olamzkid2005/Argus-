@@ -187,26 +187,30 @@ recorded in the contract itself, not assumed.
 | Expiry / invalidation conditions | `agent/memory_invalidation.py` (`InvalidationPolicy`, `MemoryInvalidator`), migration `050_memory_invalidation.sql` | **Implemented** (2026-12-07) |
 | Memory death conditions (expiry, target change, disproof, superseding evidence) | Four deterministic rules — `expired`, `authorization_changed`, `disproved`, `superseded` — plus `evidence_missing` and a fail-closed `unverifiable` state; verdicts append-only in `agent_memory_invalidations` | **Implemented** (2026-12-07) |
 | Workflow-step tracking (attempted / succeeded / failed / avoid-repeat) | `completed_actions`, `incomplete_actions`, `failed_approaches`, `ambiguous_actions` | **Implemented** |
-| Cold-reader verification (independent reader, no original reasoning) | `agent/memory_cold_reader.py::ColdReader` — fresh handles, full replay from sequence 0, a second replay at the snapshot's coverage boundary for content-field provenance comparison, tail replay to the journal head, verification-evidence check, filtered `usable_memory`; exercised from a separate Python process | **Implemented, corrected** (2026-12-07) |
-| Invalidation audit record | `agent_memory_invalidations` and `agent_memory_retention` (append-only; PostgreSQL triggers in `050` and SQLite triggers in `agent/memory_invalidation_store.py` refuse `UPDATE`/`DELETE`), idempotent by decision digest | **Implemented, corrected** (2026-12-07) |
-| Deletion / retention boundary | `agent/memory_retention.py` (`plan()`, `apply(confirm=True)`) and `CompactionSnapshotStore.delete_sequences` (exact verified generations; `delete_superseded` remains a window helper); a plan is blocked unless the journal is contiguous, replays to its head, and can rebuild every pruned generation plus the newest retained snapshot's tail. Journal, verification rows, invalidation decisions and memory entries are never deleted | **Implemented, corrected** (2026-12-07) |
+| Cold-reader verification (independent reader, no original reasoning) | `agent/memory_cold_reader.py::ColdReader` — uncached `open_snapshot_store` handle closed after the read, full replay from sequence 0, a second replay at the snapshot's coverage boundary for content-field provenance comparison (including finding `type`), tail replay to the journal head, verification-evidence check, filtered `usable_memory`; exercised from a separate Python process | **Implemented, corrected** (2026-12-07) |
+| Invalidation audit record | `agent_memory_invalidations` and `agent_memory_retention` (append-only; PostgreSQL triggers in `050` and SQLite triggers in `agent/memory_invalidation_store.py` refuse `UPDATE`/`DELETE`, and a SQLite duplicate-key guard refuses `INSERT OR REPLACE`), idempotent by decision digest | **Implemented, corrected** (2026-12-07) |
+| Deletion / retention boundary | `agent/memory_retention.py` (`plan()`, `apply(confirm=True)`) and `CompactionSnapshotStore.delete_sequences` (exact verified generations; `delete_superseded` remains a window helper); plan and completion are separate audit rows, and `applied` is true only when rows were removed; a plan is blocked unless the journal is contiguous, replays to its head, and can rebuild every pruned generation plus the newest retained snapshot's tail. Journal, verification rows, invalidation decisions and memory entries are never deleted | **Implemented, corrected** (2026-12-07) |
 | Deterministic memory operations outside the LLM | Persistence is deterministic; the journal is applied by `ContinuityMemory`, not by a model | **Implemented** |
 | Knowledge survives restarts | `ContinuityMemoryStore` with SQLite and Postgres backends; `test_continuity_lifecycle.py` | **Implemented** |
 | Backward-compatible migrations | `database/migrations/`, `runtime/migration.py` | **Implemented** (schema-level; memory-record compatibility not separately verified) |
 
-**Closed 2026-12-07, correction pass applied.** The invalidation model, the cold reader and
-bounded retention are implemented on `feat/phase-3-memory-invalidation`. A review correction
-pass fixed the cold reader treating normal journal-tail growth as corruption, added SQLite
-append-only triggers, required explicit `completed: true` before verification can testify,
+**Closed 2026-12-07, two correction passes applied.** The invalidation model, the cold reader and
+bounded retention are implemented on `feat/phase-3-memory-invalidation`. The first review
+correction pass fixed the cold reader treating normal journal-tail growth as corruption, added
+SQLite append-only triggers, required explicit `completed: true` before verification can testify,
 proved journal rebuildability before retention deletes anything, widened snapshot comparison to
 content fields, fixed IPv6 port parsing, and made retention count distinct sequence generations
-rather than rows. The rules, the cold-reader contract, the consumer contract and the
-retention/deletion boundary are recorded in
+rather than rows. The second pass closed `INSERT OR REPLACE` as an append-only bypass, preserved
+IPv6 brackets through the authorization decision, gave the cold reader an uncached snapshot
+handle that it closes, added finding `type` to the integrity projection, and separated planned
+from completed retention deletions so a losing worker cannot report a prune. The rules, the
+cold-reader contract, the consumer contract and the retention/deletion boundary are recorded in
 [`phase-3-memory-invalidation.md`](./phase-3-memory-invalidation.md). Phase 4's `memory-gc`
 surface remains Phase 4 work: it must call `MemoryRetention.plan()` by default and
 `apply(confirm=True)` only for an explicit destructive invocation, rather than own deletion
-semantics itself. Phase 11 must consume the filtered `usable_memory` view and must never fall
-back to unfiltered memory when validity is unknown.
+semantics itself. Phase 11 must consume the filtered `usable_memory` view, must never fall back
+to unfiltered memory when validity is unknown, and must ensure the memory passed a
+snapshot-integrity check against the journal before it reaches a model context.
 
 ---
 
