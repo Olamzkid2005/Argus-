@@ -43,6 +43,13 @@ export class SkillVersionMismatchError extends Error {
   }
 }
 
+export class SkillPrerequisiteError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "SkillPrerequisiteError"
+  }
+}
+
 export interface LoadOptions {
   /** Maximum document bytes delivered for one skill. */
   maxBytesPerSkill?: number
@@ -91,20 +98,61 @@ export class SkillLoader {
       throw new SkillIntegrityError(`skill ${ref.id}: ${match.reason}`)
     }
 
+    const missing = (record.requiresSkills ?? []).filter(
+      (dependency) => !this.registry.hasSkill(dependency),
+    )
+    if (missing.length > 0) {
+      throw new SkillPrerequisiteError(
+        `skill ${record.id} requires unavailable skill(s): ${missing.join(", ")}`,
+      )
+    }
+
     const maxBytes = options.maxBytesPerSkill ?? this.defaults.maxBytesPerSkill ?? DEFAULT_MAX_BYTES_PER_SKILL
-    const cacheKey = `${record.id}@${record.contentHash}@${maxBytes}`
+    const cacheKey = `${record.id}@${record.correction?.sha256 ?? record.contentHash}@${maxBytes}`
     const cached = this.cache.get(cacheKey)
     if (cached) return { ...cached }
 
     const path = this.resolveEntryPath(record)
-    const bytes = readFileSync(path)
+    const upstreamBytes = readFileSync(path)
     const verify = options.verifyHash ?? this.defaults.verifyHash ?? true
     if (verify) {
-      const actual = createHash("sha256").update(bytes).digest("hex")
+      const actual = createHash("sha256").update(upstreamBytes).digest("hex")
       if (actual !== record.contentHash) {
         throw new SkillIntegrityError(
           `skill ${record.id}: document hash ${actual.slice(0, 12)} does not match recorded ${record.contentHash.slice(0, 12)}`,
         )
+      }
+    }
+
+    // An Argus correction is verified independently. The upstream entry keeps
+    // its original hash and provenance; the correction is what is delivered
+    // (mode=replace) or appended to it (mode=append).
+    let bytes = upstreamBytes
+    let correction: LoadedSkill["correction"] | undefined
+    if (record.correction) {
+      const correctionPath = this.resolveCorrectionPath(record)
+      const correctionBytes = readFileSync(correctionPath)
+      if (verify) {
+        const actual = createHash("sha256").update(correctionBytes).digest("hex")
+        if (actual !== record.correction.sha256) {
+          throw new SkillIntegrityError(
+            `skill ${record.id}: correction hash ${actual.slice(0, 12)} does not match recorded ${record.correction.sha256.slice(0, 12)}`,
+          )
+        }
+      }
+      if (record.correction.mode === "replace") {
+        bytes = correctionBytes
+      } else {
+        bytes = Buffer.concat([
+          upstreamBytes,
+          Buffer.from("\n\n--- ARGUS CORRECTION ---\n\n", "utf-8"),
+          correctionBytes,
+        ])
+      }
+      correction = {
+        author: record.correction.author,
+        mode: record.correction.mode,
+        reason: record.correction.reason,
       }
     }
 
@@ -120,11 +168,15 @@ export class SkillLoader {
       name: record.name,
       category: record.category,
       source: record.source,
+      correction,
       body: truncated
         ? `${body}\n\n[TRUNCATED: original document is ${bytes.byteLength} bytes; only the first ${maxBytes} were delivered.]`
         : body,
       truncated,
-      bytes: bytes.byteLength,
+      // The recorded entry size, not the delivered correction size. The field
+      // describes the upstream document the ref was pinned to; callers that
+      // need the delivered size can measure `body`.
+      bytes: upstreamBytes.byteLength,
     }
     this.cache.set(cacheKey, loaded)
     return { ...loaded }
@@ -165,6 +217,30 @@ export class SkillLoader {
       skills.push(loaded)
     }
     return { skills, totalBytes, problems }
+  }
+
+  private resolveCorrectionPath(record: SkillRecord): string {
+    const correction = record.correction
+    if (!correction) throw new SkillIntegrityError(`skill ${record.id}: no correction declared`)
+    if (correction.author !== "argus") {
+      throw new SkillIntegrityError(`skill ${record.id}: correction is not Argus-authored`)
+    }
+    if (correction.mode !== "replace" && correction.mode !== "append") {
+      throw new SkillIntegrityError(`skill ${record.id}: unknown correction mode`)
+    }
+    assertSafeSegment(record.id)
+    assertSafeRelative(correction.path)
+    const root = realpathSync(this.registry.libraryRoot)
+    const absolute = join(root, record.id, correction.path)
+    if (!existsSync(absolute)) {
+      throw new SkillNotFoundError(`skill ${record.id}: correction ${correction.path} is missing on disk`)
+    }
+    const resolved = realpathSync(absolute)
+    const rel = relative(root, resolved)
+    if (rel.startsWith("..") || isAbsolute(rel)) {
+      throw new SkillIntegrityError(`skill ${record.id}: correction escapes the library root`)
+    }
+    return resolved
   }
 
   private resolveEntryPath(record: SkillRecord): string {

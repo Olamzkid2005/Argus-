@@ -21,11 +21,40 @@ export interface DerivedMetadata {
   concepts: string[]
   phases: string[]
   relatedCapabilities: string[]
+  /** Skills that must exist for this skill to be selected (advisory metadata). */
+  requiresSkills: string[]
+}
+
+/**
+ * Argus-owned per-skill metadata corrections.
+ *
+ * Category-level phase defaults are deliberately coarse: a `web-exploit`
+ * document can be reconnaissance (source-leak discovery), analysis
+ * (`vuln_scan`) or evidence validation (`verification`). Only skills listed
+ * here get a narrower, explicit phase set; every other skill keeps its
+ * category/derived phases.
+ *
+ * `requiresSkills` is enforced by discovery and the loader. A skill whose
+ * prerequisite is absent is not silently selected: it is reported as skipped
+ * with the missing dependency.
+ */
+export const SKILL_METADATA_OVERRIDES: Record<
+  string,
+  { phases?: string[]; technologies?: string[]; requiresSkills?: string[] }
+> = {
+  "web-exploit/source-leak--hunt-source-leak": {
+    phases: ["recon", "vuln_scan", "verification"],
+  },
+  "web-exploit/ctf-competition-scenarios--competition-bundle-sourcemap-recovery": {
+    requiresSkills: ["ctf-sandbox-orchestrator"],
+  },
 }
 
 /** Technology vocabulary matched against the skill text. Values are the canonical names. */
 const TECHNOLOGY_ALIASES: Record<string, string[]> = {
   graphql: ["graphql"],
+  javascript: ["javascript", "ecmascript", "js bundle"],
+  typescript: ["typescript", "ts source"],
   react: ["react", "reactjs"],
   angular: ["angular"],
   vue: ["vue.js", "vuejs", "vue 3"],
@@ -252,7 +281,15 @@ function matchVocabulary(text: string, vocabulary: Record<string, string[]>): st
   return found
 }
 
-/** Match an alias that may be a regex (contains `\`) or a plain phrase. */
+/**
+ * Match an alias that may be a regex (contains `\`) or a plain phrase.
+ *
+ * Every plain alias is matched on token boundaries, not by substring. The
+ * previous version used `includes()` for aliases longer than three characters,
+ * so `java` matched `javascript` and a React/Next.js skill was indexed as a
+ * Java skill. Boundaries are ASCII letter/digit based because the vocabulary
+ * is normalised to lowercase ASCII before matching.
+ */
 function phraseMatches(haystack: string, alias: string): boolean {
   if (alias.includes("\\")) {
     try {
@@ -261,11 +298,8 @@ function phraseMatches(haystack: string, alias: string): boolean {
       return haystack.includes(alias)
     }
   }
-  // Word-boundary match for short words to avoid "ad" matching "header".
-  if (alias.length <= 3) {
-    return new RegExp(`\\b${alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(haystack)
-  }
-  return haystack.includes(alias)
+  const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i").test(haystack)
 }
 
 function uniq(values: string[]): string[] {
@@ -280,6 +314,7 @@ function uniq(values: string[]): string[] {
  * triggers, technologies, concepts, first part of the description).
  */
 export function deriveMetadata(input: {
+  collectionDir: string
   cluster: string
   category: string
   description: string
@@ -300,13 +335,17 @@ export function deriveMetadata(input: {
     ...frontmatter.tags,
   ]).slice(0, 40)
 
-  const technologies = matchVocabulary(searchText, TECHNOLOGY_ALIASES)
+  const override = SKILL_METADATA_OVERRIDES[input.collectionDir]
+  const technologies = override?.technologies ?? matchVocabulary(searchText, TECHNOLOGY_ALIASES)
   const concepts = uniq([...matchVocabulary(searchText, CONCEPT_ALIASES), ...conceptFromCluster(input.cluster)])
 
-  const phases = uniq([
-    ...(CATEGORY_PHASES[input.category] ?? []),
-    ...concepts.flatMap((concept) => CONCEPT_PHASES[concept] ?? []),
-  ])
+  const phases =
+    override?.phases ??
+    uniq([
+      ...(CATEGORY_PHASES[input.category] ?? []),
+      ...concepts.flatMap((concept) => CONCEPT_PHASES[concept] ?? []),
+    ])
+  const requiresSkills = override?.requiresSkills ?? []
 
   const relatedCapabilities = uniq(concepts.map((concept) => CONCEPT_CAPABILITIES[concept] ?? ""))
 
@@ -327,6 +366,7 @@ export function deriveMetadata(input: {
     concepts,
     phases,
     relatedCapabilities,
+    requiresSkills,
   }
 }
 

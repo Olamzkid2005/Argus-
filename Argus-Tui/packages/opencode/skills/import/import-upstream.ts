@@ -32,6 +32,7 @@ import { fileURLToPath } from "url"
 
 import { parseTsv } from "./lib/tsv"
 import { decideLicence } from "./lib/licensing"
+import { applyArgusLibraryOverrides } from "./lib/argus-overrides"
 import { deriveMetadata, loadShortTokens } from "./lib/taxonomy"
 import { renderExclusionsTsv, renderImportReport, renderLibraryReadme } from "./lib/report"
 import type { ExcludedSkill, ImportSummary, LicenceTally } from "./lib/import-types"
@@ -286,6 +287,7 @@ function main(): void {
 
     const entryText = readText(join(sourceDir, entry))
     const derived = deriveMetadata({
+      collectionDir,
       name: manifest?.skill ?? basename(collectionDir),
       cluster: row.cluster,
       category,
@@ -455,6 +457,10 @@ function main(): void {
     const from = join(args.source, "skills", "redcat", "scripts", "data", file)
     if (existsSync(from)) cpSync(from, join(upstreamOut, "data", file))
   }
+
+  // Argus-owned corrections and metadata re-derivation. These run after the
+  // upstream import so they never alter a source document or its hash.
+  applyArgusLibraryOverrides(LIBRARY_ROOT, join(PACKAGE_ROOT, "skills", "overlays"))
 
   process.stdout.write(
     `Imported ${skills.length} skills (${filesImported} documents, ${(bytesImported / 1e6).toFixed(1)} MB) from ${libraryVersion}\n` +

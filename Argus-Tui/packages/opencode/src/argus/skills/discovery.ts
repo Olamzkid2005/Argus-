@@ -112,7 +112,18 @@ export class SkillDiscovery {
     const used = new Set(context.usedSkillIds ?? [])
 
     const candidates: SkillCandidate[] = []
+    const skipped: Array<{ id: string; reason: string }> = []
     for (const record of this.registry.list()) {
+      const missing = (record.requiresSkills ?? []).filter(
+        (dependency) => !this.registry.hasSkill(dependency),
+      )
+      if (missing.length > 0) {
+        skipped.push({
+          id: record.id,
+          reason: `requires unavailable skill(s): ${missing.join(", ")}`,
+        })
+        continue
+      }
       const candidate = this.score(record, normalised, used)
       if (candidate && candidate.score > 0) candidates.push(candidate)
     }
@@ -145,6 +156,7 @@ export class SkillDiscovery {
       libraryVersion: this.registry.libraryVersion,
       selected,
       considered: candidates.length,
+      skipped,
     }
   }
 
@@ -155,6 +167,7 @@ export class SkillDiscovery {
 
   private normaliseContext(context: SkillDiscoveryContext): NormalisedContext {
     const techStack = (context.techStack ?? []).map((t) => normaliseText(t)).filter(Boolean)
+    const technologies = new Set(techStack.map(normaliseTechnology).filter(Boolean))
     const capabilities = (context.capabilities ?? []).map(normaliseCapability).filter(Boolean)
     const findings = (context.findings ?? []).map((f) =>
       normaliseText([f.title, f.subtype, f.description].filter(Boolean).join(" ")),
@@ -185,7 +198,7 @@ export class SkillDiscovery {
     // same size and matching remains deterministic.
     for (const variant of tokenVariants(tokens)) tokens.add(variant)
 
-    return { techStack, capabilities, findings, hypotheses, observations, phase, tokens, corpus }
+    return { techStack, technologies, capabilities, findings, hypotheses, observations, phase, tokens, corpus }
   }
 
   private score(record: SkillRecord, ctx: NormalisedContext, used: Set<string>): SkillCandidate | undefined {
@@ -310,6 +323,8 @@ export class SkillDiscovery {
 
 interface NormalisedContext {
   techStack: string[]
+  /** Canonical technology keys, so `node.js` matches `nodejs` but `java` does not match `javascript`. */
+  technologies: Set<string>
   capabilities: string[]
   findings: string[]
   hypotheses: string[]
@@ -323,12 +338,29 @@ function normaliseCapability(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_")
 }
 
+function normaliseTechnology(value: string): string {
+  const lower = value.trim().toLowerCase()
+  const compact = lower.replace(/[^a-z0-9]/g, "")
+  const aliases: Record<string, string> = {
+    "node.js": "nodejs",
+    nodejs: "nodejs",
+    "next.js": "nextjs",
+    nextjs: "nextjs",
+    reactjs: "react",
+    "vue.js": "vue",
+    vuejs: "vue",
+    ecmascript: "javascript",
+  }
+  return aliases[lower] ?? aliases[compact] ?? compact
+}
+
 function matchesContextPhrase(tech: string, ctx: NormalisedContext): boolean {
+  // Canonical comparison first: `node.js` and `nodejs` are the same stack.
+  if (ctx.technologies.has(normaliseTechnology(tech))) return true
   const phrase = tech.replace(/_/g, " ")
-  if (ctx.corpus.includes(phrase)) return true
-  // Word-boundary match for compact technology names (aws, gcp, s3).
-  if (phrase.length <= 3) return new RegExp(`\\b${escapeRegExp(phrase)}\\b`).test(ctx.corpus)
-  return false
+  // Everything else is a token-boundary match. Substring matching made `java`
+  // match `javascript` and selected Java skills for JavaScript targets.
+  return new RegExp(`(?<![a-z0-9])${escapeRegExp(phrase)}(?![a-z0-9])`).test(ctx.corpus)
 }
 
 function conceptInContext(concept: string, ctx: NormalisedContext): boolean {

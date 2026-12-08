@@ -18,5 +18,12 @@
   "notes": [
     "Only Markdown skill documents are vendored. Upstream executable assets are not imported.",
     "Per-skill licence decisions and exclusions are recorded in EXCLUSIONS.tsv and IMPORT-REPORT.md."
+  ],
+  "argusCorrections": 4,
+  "argusCorrectionIds": [
+    "methodology/js-endpoint-mining--07-js-analysis",
+    "web-exploit/firebase--hunt-firebase",
+    "web-exploit/source-leak--hunt-source-leak",
+    "web-exploit/supabase--hunt-supabase"
   ]
 }
