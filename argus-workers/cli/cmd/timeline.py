@@ -12,7 +12,6 @@ history" and "history unavailable" are different answers.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 
 
@@ -83,16 +82,4 @@ def cmd_timeline(args: argparse.Namespace) -> int:
         return 0
 
     print(rendered, end="" if rendered.endswith("\n") else "\n")
-    if not timeline.events:
-        print(
-            json.dumps(
-                {
-                    "engagement_id": engagement_id,
-                    "events": 0,
-                    "read_only": True,
-                    "replay_performed": False,
-                },
-                indent=2,
-            )
-        )
     return 0

@@ -456,6 +456,28 @@ def test_not_dispatched_decision_is_reported_as_such(journal):
     assert timeline.summary["not_dispatched"] == 1
 
 
+def test_cli_empty_json_is_one_parseable_document(tmp_path, capsys, monkeypatch):
+    from argparse import Namespace
+
+    from cli.cmd.timeline import cmd_timeline
+
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "0")
+    args = Namespace(
+        engagement_id="ENG-empty",
+        local=True,
+        db=str(tmp_path / "empty-timeline.db"),
+        json=True,
+        markdown=False,
+        output=None,
+    )
+
+    assert cmd_timeline(args) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["events"] == []
+    assert document["read_only"] is True
+    assert document["replay_performed"] is False
+
+
 def test_cli_timeline_is_read_only(journal, monkeypatch, capsys, tmp_path):
     continuity = _session(journal)
     action = _action(continuity)
