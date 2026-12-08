@@ -1456,6 +1456,9 @@ class ReActAgent:
         if not self.decision_repo or not self.engagement_id:
             return
         try:
+            llm_client = self.llm_client
+            provider = str(getattr(llm_client, "provider", "") or "") or None
+            model = str(getattr(llm_client, "model", "") or "") or None
             self.decision_repo.log_decision(
                 engagement_id=self.engagement_id,
                 phase=self._phase,
@@ -1468,6 +1471,8 @@ class ReActAgent:
                 was_fallback=self.is_fallback_action(action),
                 input_tokens=getattr(action, "input_tokens", 0) or None,
                 output_tokens=getattr(action, "output_tokens", 0) or None,
+                llm_provider=provider,
+                llm_model=model,
             )
         except Exception as e:
             logger.warning("Failed to log decision: %s", e)

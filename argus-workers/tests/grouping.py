@@ -223,6 +223,7 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_secret_redaction.py": ("security",),
     "test_threat_observation_mapping.py": ("intelligence",),
     "test_security_coverage_failure_modes.py": ("intelligence", "security"),
+    "test_metrics_attribution.py": ("orchestrator", "database"),
     # Intelligence: findings, evidence, chains and scoring.
     "test_attack_mapping.py": ("intelligence",),
     "test_candidate_list.py": ("recon", "intelligence"),
