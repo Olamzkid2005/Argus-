@@ -27,6 +27,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -470,6 +471,17 @@ def test_postgres_claims_are_atomic_and_recoverable(pg_dsn):
             )
             assert emitted.granted is False
             assert emitted.reason == "already emitted"
+
+            def _claim_concurrently(_index: int) -> EmissionClaim:
+                return index.claim_emission(
+                    "ENG-g2-pg", fingerprint="fp-concurrent", target=TARGET
+                )
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                concurrent = list(pool.map(_claim_concurrently, range(8)))
+            assert sum(result.granted for result in concurrent) == 1
+            winner = next(result for result in concurrent if result.granted)
+            index.release_emission(winner)
 
             pending = index.claim_emission(
                 "ENG-g2-pg", fingerprint="fp-pending", target=TARGET
