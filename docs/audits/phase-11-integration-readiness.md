@@ -60,26 +60,30 @@ The two `SKIPPED` checks in #64/#65/#66 are `Python Workers (DB/Redis/E2E full s
 The baseline is **re-verified green**, including Linux egress confinement, exactly as
 stated in the Stage 11.0 authorization.
 
-### 0.4 Zword snapshot (corrected against the briefing)
+### 0.4 Zword snapshot — current (refresh, `2026-12-09`, base `6080c2a6`)
 
-The briefing described Zword as uncommitted work in another agent's worktree at
-`72a8acc9`. That is no longer accurate. Verified live via `gh pr view 67` and
-`git rev-list --left-right --count master...origin/feat/zword-rea-integration`:
+> **This subsection supersedes the snapshot taken earlier in the same stage.** The earlier
+> observation is preserved below rather than deleted, per this document's evidence policy:
+> a dated observation that has been overtaken stays visible so the change is auditable.
+> PR #67 moved twice during Stage 11.0 and this refresh records where it actually is.
+
+Verified live via `gh pr view 67`, `git rev-list --left-right --count` and
+`git diff --name-only`:
 
 | Field | Value |
 |---|---|
 | Branch | `feat/zword-rea-integration` |
-| Remote head | `9380dac8febeb7260c4bef1385b0f7120155b2ca` |
+| Remote head | `9444d18ea4d0f8afebe69cf23c2b48a22fc21ec1` |
 | Pull request | **#67, OPEN** |
-| Base | `e8e8d967f41e14c19e7f0afa1386347dbad389d4` — **the audited master** |
-| Divergence | **6 commits ahead / 0 behind** — already based on current master |
-| Merge base | `e8e8d967` (identical to base; no drift) |
-| Diff size | 31 files, +4020 / −12 |
-| Merge state | `mergeable: true` / `mergeable_state: unstable` (2 failing checks) |
-| Failing checks | `unit (linux)`, `unit results (linux)` — **on its own head** |
+| Base | `e8e8d967f41e14c19e7f0afa1386347dbad389d4` |
+| Divergence | **9 commits ahead / 5 behind** `master` (`6080c2a6`) |
+| Merge base | `e8e8d967` |
+| Diff size | **37 files, +4441 / −36** |
+| Mergeability | `mergeable: true` / `mergeable_state: CLEAN` |
+| Checks | **16 `SUCCESS`, 2 `SKIPPED`, 0 failed** |
 | Zword on `master` | **0 matches** (`git grep -il zword master` → empty) |
 
-The six commits, all dated 2026-12-09:
+The 9 commits, all dated 2026-12-09:
 
 1. `947e4e4f` feat(workers): add an optional Zword static-analysis adapter
 2. `efe81c3e` feat(workers): register the zword_* analysis tools
@@ -87,28 +91,50 @@ The six commits, all dated 2026-12-09:
 4. `5312ed77` test(workers): cover the Zword backend, parser and MCP dispatch
 5. `365c6eaf` docs: document the optional Zword backend
 6. `9380dac8` feat(workers): declare zword tool metadata for the registry surface
+7. `3f57b8e6` test(tui): refresh the doctor integration snapshots for Zword
+8. `a7102522` fix(workers): resolve declared dependencies through one shared contract
+9. `9444d18e` test(tui): keep the degraded-mode restart case off the recovery timer
 
 Consequences for this audit:
 
-- Zword is **no longer an uncommitted-worktree hazard**, and it is **not a diverged PR**.
-  It is an open PR already based on the audited master. It does **not** need a rebase.
-- The blocker is **two failing checks on its own head**, not drift from master. The Zword
-  gate (11.5) cannot pass until `unit (linux)` and `unit results (linux)` are green, and the
-  documented TUI `unit (linux)` stall (`docs/testing/tui-unit-ci-termination.md`) is a
-  plausible — but unproven — cause. Diagnosing that stall belongs to PR #67's owner; it is
-  recorded here as evidence, and no timeout inflation is proposed.
-- Because the base is current master, a merge-then-re-run is a real option for the owner; a
-  rebase is not required.
-- The §4 hot-file collision risk still holds, unchanged: PR #67 modifies generated registry
-  outputs and shared worker files that Phase 11 also needs (§7.2). The wait-list in §7.4 is
-  therefore unaffected by the base being current.
-- The exclusion still holds and is unchanged in force: this branch, this worktree and
-  the Zword worktree are **not touched** by Phase 11.
+- **PR #67 is green.** It has no failing checks, `mergeable_state` is `CLEAN`, and its base
+  is a real master commit. The earlier "2 failing checks" state is resolved, not waived.
+- The 5-commit lag is only this stage's own documentation merges on master
+  (`2ca7f165`, `52497722`, `d0ed8039`, `bff9a74a` + the #68 merge `6080c2a6`). None of them
+  touches a file PR #67 touches, so the lag is administrative, not a conflict — see §7.2.
+- **Commit 9 is the flake fix, and it confirms §9.3's diagnosis.** PR #67's last commit is
+  `test(tui): keep the degraded-mode restart case off the recovery timer`. The intermittent
+  `unit (linux)` failure was `edge-cases.test.ts:367` "enters degraded mode after the maximum
+  failed restart attempts" timing out against its own budget — the same case this commit
+  targets. So the earlier red checks were the documented environment stall, fixed from the
+  test side, exactly as §9.3 concluded from the docs-only PR evidence.
+- **No rebase is required and none should be performed by Phase 11.** The owner may
+  eventually merge master forward; that is their call.
+- **The overlap risk grew, not shrank** (§7.2). PR #67 now touches 14 of Phase 11's hot files,
+  including `argus-tools.ts` — the hand-written file that declares the `RegistryToolSpec`
+  contract P-F depends on. The wait-list in §7.4 is therefore **larger** than the merged
+  revision stated.
+- The exclusion holds unchanged: this branch, this worktree and the Zword worktree are **not
+  touched** by Phase 11. No rebase, no merge, no worktree modification.
 
-**Local Zword worktree note:** `.worktrees/zword-rea-integration` is at `9380dac8`
-(the pushed head) with 8 uncommitted entries — 7 modified files plus an untracked
-`argus-workers/tests/test_zword_resolution.py`. Its owner is actively working in it.
-**It was not modified, reset or cleaned.** Nothing in this audit depends on its contents.
+#### Superseded snapshot (taken earlier in Stage 11.0, retained as history)
+
+| Field | Value at that time |
+|---|---|
+| Remote head | `9380dac8febeb7260c4bef1385b0f7120155b2ca` |
+| Divergence | 6 commits ahead / 0 behind `master` (`e8e8d967`) |
+| Diff size | 31 files, +4020 / −12 |
+| Merge state | `mergeable: true` / `unstable` — 2 failing checks |
+| Failing checks | `unit (linux)`, `unit results (linux)` |
+
+Why it changed: the owner added three commits (7–9 above), which fixed the two failing
+checks and grew the change from 31 to 37 files. The audit's conclusion at that time —
+"environment stall, not PR content" — was correct and is now confirmed by the fix landing in
+the flaky test's own file.
+
+**Local Zword worktree note:** `.worktrees/zword-rea-integration` is at `9444d18e` (the
+pushed head) and clean. Its owner is working from it. **Not touched by Phase 11** — not
+rebased, not merged, not reset, not cleaned. Nothing in this audit depends on its contents.
 
 ### 0.5 Stray ref determination
 
@@ -154,7 +180,7 @@ briefing text.
 | # | Briefing claim | Verified reality | Impact |
 |---|---|---|---|
 | C1 | Baseline master is `78d4c1dc` (#64) | `e8e8d967` (#66). PR #65 and #66 both merged. | Start SHA; all citations below are against `e8e8d967` |
-| C2 | Zword is uncommitted WIP in another worktree at `72a8acc9` | **PR #67 open**, head `9380dac8`, base = audited master, **6 ahead / 0 behind**, 31 files, 2 failing checks on its own head (§0.4) | Dependency flips from "lost work" to "open PR blocked on its own failing checks"; **no rebase needed** |
+| C2 | Zword is uncommitted WIP in another worktree at `72a8acc9` | **PR #67 open and green**: head `9444d18e`, base `e8e8d967`, 9 ahead / 5 behind, **37 files**, 16 `SUCCESS` / 2 `SKIPPED` / 0 failed, `CLEAN` (§0.4) | Dependency flips from "lost work" to "green PR awaiting the 11.5 validation gate"; **no rebase needed** |
 | C3 | `feat/proxy-egress-replay-timeline` @ `8600c317` — "determine whether superseded" | **Superseded**: fully contained in `master`, 0 commits ahead (§0.5) | Closed as non-actionable |
 | C4 | P-B: `MemoryRetriever` "reads EngagementState/agent_decision_log/target_profiles, appended unfiltered next to filtered context" | **Dormant, not active.** `MemoryRetriever` has **no production constructor** (`grep` finds importers only in `tests/test_runtime.py:19`, `tests/test_memory.py:4`). `AgentRuntime` — its only would-be wiring point — has **no production caller** (`agent/__init__.py:30` export only). `mcp_server.py` builds `ReActAgent(...)` directly at `:2604`, `:3201`, `:3610` and never passes `memory_retriever`. | Severity **downgraded** from active leak to latent dead path; still must be closed because enabling the flag is a one-line change |
 | C5 | P-B: the bypass is entirely unlabelled | The three tiers already emit explicit non-evidence headings (`runtime/memory.py:81`, `:95`, `:113`) and the module docstring (`:1-15`) states it deliberately does not read continuity memory | Remaining work is narrower than described: label + source the *invalidation filter*, not "add honesty labels" |
@@ -650,45 +676,69 @@ Scenarios marked *Held* were verified by the passing test named, not by reading 
 | Metrics doc correction (11.2) | #64 Phase 5 | **Stale text — C10** | `metrics/assessment_metrics.py` |
 | Source-map / skill validation (11.1) | PR #65 (landed) | Validate now | `source_map/`, `agent_prompts.py` ⚠️ Zword overlap, TS `skills/` |
 | Egress / timeline validation (11.1, 11.4) | PR #66 (landed) | Validate now; macOS executable, Linux CI-only | `aee/*`, `mcp_server.py` ⚠️, `agent/execution_timeline.py` |
-| Zword validation (11.5) | PR #67 to pass its own checks | **BLOCKED — 2 failing checks on its head** (base is current master; no rebase needed) | every file in PR #67 (31 files) |
+| Zword validation (11.5) | PR #67 merged | **READY — PR #67 green** (16 `SUCCESS` / 2 `SKIPPED` / 0 failed, `mergeState CLEAN`); gated only on Phase 11's validation work | 14 of the 37 files in PR #67 (§7.2) |
 | Controlled-target E2E (11.4) | fixtures | Partial — 1 manifest of 526 modules | `test_fixtures/`, `live-testing/` |
 
-### 7.2 Exact file overlap with PR #67 (`master...origin/feat/zword-rea-integration`)
+### 7.2 Exact file overlap with PR #67 (recomputed against all 37 files)
 
-Files PR #67 changes that Phase 11 also needs:
+> **Correction to the merged revision.** The earlier list named only 8 overlapping files and
+> omitted three that PR #67 already touched at the time (`tool-definitions.yaml`,
+> `argus-tools.generated.ts`, `argus-tools.specs.generated.ts`). It was incomplete. The table
+> below is derived mechanically from `git diff --name-only` intersected with Phase 11's
+> hot-file set, at PR #67 head `9444d18e`.
 
+Command used:
+
+```bash
+git diff --name-only origin/master...origin/feat/zword-rea-integration   # 37 files
+comm -12 <(sort -u phase11_hot_files.txt) <(sort -u pr67_files.txt)
 ```
-argus-workers/_generated_tools.py
-argus-workers/agent/agent_prompts.py
-argus-workers/scripts/generate_tool_defs.py
-argus-workers/tests/test_tool_definitions.py
-argus-workers/tool_core/parser/dispatcher.py
-argus-workers/tools/tool_utils.py
-docs/llms.txt
-docs/testing/test-inventory.md
-```
 
-Plus 23 files PR #67 adds or modifies outside that overlap: 15 Zword additions
-(9 × `zword_*.yaml`, `zword_backend.py`, `zword_shim.py`, `parsers/zword.py`,
-`tests/test_zword_{backend,parser}.py`, `docs/ZWORD_INTEGRATION.md`) and 8 registry/surface
-edits (`.env.example`, `doctor.ts` + its test, `capabilities.ts`, `tool-definitions.yaml`,
-`argus-tools.generated.ts`, `argus-tools.specs.generated.ts`, `README.md`).
+**14 files conflict.** Grouped by what breaks if Phase 11 edits them while PR #67 is open:
 
-Full verified list: 31 files, `git diff --name-only master...origin/feat/zword-rea-integration`.
-Note that `argus-workers/scripts/generate_argus_tools_ts.py` is **not** in PR #67 — only its
-generated **outputs** are. That distinction matters for §7.4 below.
+| # | File | Why it collides | Blocker for |
+|---|---|---|---|
+| 1 | `argus-workers/_generated_tools.py` | generated registry output; two registry states cannot merge semantically | **P-F**, any regeneration |
+| 2 | `argus-workers/agent/agent_prompts.py` | PR #67 edits the skills-guidance lines | skills guidance work |
+| 3 | `argus-workers/scripts/generate_tool_defs.py` | the Python registry **generator** | **P-F**, any regeneration |
+| 4 | `argus-workers/tests/test_tool_definitions.py` | asserts registry contract shape | registry tests |
+| 5 | `argus-workers/tool_core/parser/dispatcher.py` | dispatch table PR #67 extends | any dispatcher work |
+| 6 | `argus-workers/tools/tool_utils.py` | PR #67 edits the shared contract helper | any `tool_utils` work |
+| 7 | `docs/llms.txt` | generated doc from the registry | any regeneration |
+| 8 | `docs/testing/test-inventory.md` | generated test inventory; 11.1 must regenerate it | **11.1 registration** |
+| 9 | `Argus-Tui/.../tool/argus-tools.ts` | **declares the `RegistryToolSpec` contract — the P-F field itself** | **P-F** |
+| 10 | `Argus-Tui/.../tool/argus-tools.generated.ts` | generated TS wrappers | **P-F**, any regeneration |
+| 11 | `Argus-Tui/.../tool/argus-tools.specs.generated.ts` | generated TS specs carrying `headsUp` | **P-F**, any regeneration |
+| 12 | `Argus-Tui/.../argus/workflows/tool-definitions.yaml` | the TS registry input | **P-F** |
+| 13 | `Argus-Tui/.../argus/shared/capabilities.ts` | capability/availability surface | tool-availability work |
+| 14 | `Argus-Tui/.../argus/commands/doctor.ts` | doctor expectations over the registry | registry/doctor validation (11.5) |
 
-**Rule:** any change that regenerates a registry, edits `dispatcher.py`, or regenerates
-`test-inventory.md` must wait for PR #67 to **merge**, then this branch rebases onto the new
-master and
-re-runs all four `--check` generators.
+**The other 23 files** are Zword-only or orthogonal, and Phase 11 has no edit planned in any of
+them: `.env.example`, `README.md`, `docs/ZWORD_INTEGRATION.md`, `tests/test_zword_{backend,
+parser,resolution}.py`, `tool_core/parser/parsers/zword.py`, `tools/scripts/zword_shim.py`,
+`tools/zword_backend.py`, the 9 `tools/definitions/zword_*.yaml`, and 5 TUI test files
+(`test/argus/{unit/tool/argus-tools, regression/edge-cases, unit/commands/doctor,
+integration/doctor-flow, e2e/targets}.test.ts`).
+
+### 7.2b Why the three newly-surfaced files matter
+
+| File | Effect on Phase 11 |
+|---|---|
+| `argus-tools.ts` | P-F's premise was "the contract exists as `RegistryToolSpec.headsUp` but has no consumer". PR #67 now edits that exact file. **P-F cannot be implemented against a moving contract** — the wait is now on the *contract file*, not merely on the generated outputs. |
+| `argus-tools.test.ts` | the TS behaviour tests for the registry wrapper. Any Phase 11 change to `headsUp` consumption needs these to assert it; editing them while PR #67 is open guarantees a rebase conflict. |
+| `edge-cases.test.ts` | contains the case that produced the `unit (linux)` flake, and `9444d18e` changed exactly that case. Phase 11 must not touch it — and must not "fix" the flake by editing this file. |
+
+`argus-workers/scripts/generate_argus_tools_ts.py` is still **not** in PR #67 — only its
+generated outputs are. Editing the generator is harmless; **running** it is not, because it
+would rewrite artifacts PR #67 also rewrites.
 
 ### 7.3 Safe in parallel with Zword reconciliation
 
 | Work | Why safe |
 |---|---|
 | This audit + both docs | new files only |
-| 11.1 integration tests in **new** test files | no source edits; only `tests/grouping.py` registration, which PR #67 touches only via `test-inventory.md` (a generated doc) |
+| 11.1 **test authoring** in new test files | no source edits; `tests/grouping.py` is not in PR #67 |
+| 11.1 **registration** — `tests/grouping.py` + `docs/testing/test-inventory.md` | ⚠️ **Not actually parallel-safe, measured.** See §7.3b. Registration works, but it necessarily regenerates `docs/testing/test-inventory.md`, which is one of PR #67's 37 files |
 | P-B regression test (flag on → invalidated entry must not surface) | test-only, `tests/` |
 | P-C reader: give `entries()` one consumer in `runtime/pre_gate.py` | `runtime/pre_gate.py` is **not** in PR #67 |
 | P-D: `cli/cmd/report.py` threat section | not in PR #67 |
@@ -699,17 +749,57 @@ re-runs all four `--check` generators.
 | P-H: cross-format + SARIF conformance tests | test-only |
 | C10: correct `metrics/assessment_metrics.py` `DEFERRED_METRICS` | not in PR #67 |
 
+### 7.3b Measured caveat — registration collides even though authoring does not
+
+This was discovered empirically while delivering 11.1.2 (draft PR #69), not by reasoning, and
+it corrects the convenient claim that "new test files are always safe".
+
+| Step | Parallel-safe? | Evidence |
+|---|---|---|
+| Authoring a new test module | **Yes** | PR #69's test ran on its own; no existing file changed |
+| Registering it in `tests/grouping.py` | **Yes** | `tests/grouping.py` is not in PR #67 |
+| Keeping `tests/test_test_tooling.py` green afterwards | **No** | It failed with `docs/testing/test-inventory.md is stale: run python scripts/test_inventory.py --write-doc` |
+
+`tests/test_test_tooling.py::test_published_inventory_is_current` recomputes
+`test_inventory.render()` and compares it to the committed document, so **any** new module in
+`tests/` makes that document stale. Regenerating it is mandatory, and
+`docs/testing/test-inventory.md` is one of PR #67's 37 files.
+
+**Resolution used on PR #69:** regenerate with the official writer
+(`python scripts/test_inventory.py --write-doc`). The diff is mechanical counts only
+(556 → 557 modules; `agent` 58 → 59; `+4 / −4` lines). Generated files merge by re-running the
+generator, so the correct rule is not "never regenerate" but:
+
+> Registering a test in 11.1 **must** regenerate `docs/testing/test-inventory.md`. That
+> guarantees a conflict with PR #67's copy, which is resolved by re-running the generator after
+> PR #67 merges. Whichever branch regenerates last wins, and the result is deterministic — so
+> this is a **scheduling** constraint, not a correctness one. Do not hand-edit the document.
+
+Consequence for the plan: 11.1 tests can be **written** in parallel and **reviewed** in parallel,
+but each 11.1 PR that registers a module should expect one generated-file conflict on
+`docs/testing/test-inventory.md` and resolve it by regeneration — not by rebasing away its own
+test module.
+
 ### 7.4 Must wait
 
-| Work | Why |
+Everything below is blocked by one of the **14 overlapping files** in §7.2.
+
+| Work | Blocking reason |
 |---|---|
-| **P-F** — TS `headsUp` consumption in generated descriptions | the generator (`scripts/generate_argus_tools_ts.py`) is not in PR #67, but **both of its outputs are** (`argus-tools.generated.ts`, `argus-tools.specs.generated.ts`), and `tool-definitions.yaml` is too. Editing the generator in parallel is harmless; **running** it produces an artifact diff that conflicts semantically with PR #67's regenerated registry. So the edit waits |
-| Any registry regeneration (`generate_tool_defs.py`, `generate_argus_tools_ts.py`, `generate_llms_txt.py`) | would conflict with PR #67's `_generated_tools.py` / `docs/llms.txt` hunks |
-| `dispatcher.py` / `tool_utils.py` edits | direct textual conflict with PR #67 |
-| `agent_prompts.py` skills-guidance edits | PR #67 edits 9 lines there |
-| `test-inventory.md` regeneration | PR #67 regenerates it too |
-| `mcp_server.py` handler changes | ⚠️ high traffic (PR #66 added ~154 lines); not a PR #67 conflict but a rebase risk — treat as wait-unless-required |
-| Zword validation (11.5) | PR #67 has 2 failing checks on its own head (base is current master) |
+| **P-F** — TS `headsUp` consumption in generated descriptions | Now blocked on **four** files, not two: the contract file `argus-tools.ts` (which PR #67 edits), both generated outputs (`argus-tools.generated.ts`, `argus-tools.specs.generated.ts`) **and** the registry input `tool-definitions.yaml`. The generator itself (`scripts/generate_argus_tools_ts.py`) is still absent from PR #67, so editing it is harmless — **running** it is not. `argus-tools.test.ts` is also taken, so the test that must assert the new consumption cannot be written in parallel either. |
+| Any registry regeneration (`generate_tool_defs.py`, `generate_argus_tools_ts.py`, `generate_llms_txt.py`) | rewrites `_generated_tools.py`, `docs/llms.txt` and both TS artifacts, all of which PR #67 rewrites |
+| `dispatcher.py` / `tool_utils.py` edits | direct textual conflict |
+| `agent_prompts.py` skills-guidance edits | PR #67 edits the same lines |
+| `docs/testing/test-inventory.md` regeneration | PR #67 regenerates it. 11.1 cannot avoid regenerating it (§7.3b) — expect one deterministic conflict per 11.1 registration PR and resolve by re-running the generator after PR #67 merges |
+| `tests/test_tool_definitions.py` changes | PR #67 edits the registry contract assertions |
+| `capabilities.ts` / `doctor.ts` availability or doctor-expectation changes | PR #67 edits both |
+| `edge-cases.test.ts`, `argus-tools.test.ts` and the other 3 TUI test files | occupied by PR #67; a Phase 11 edit guarantees a rebase conflict |
+| `mcp_server.py` handler changes | ⚠️ high traffic (PR #66 added ~154 lines); not a PR #67 conflict but a rebase risk — wait unless required |
+| Zword validation (11.5) | now gated only on Phase 11's own validation work, **not** on PR #67's state (green since `9444d18e`) |
+
+**Net effect of this refresh:** the parallel-safe set (§7.3) is unchanged — all twelve items are
+still outside the 14-file overlap. The wait-list grew by five files. Nothing that was previously
+allowed has become blocked except **P-F**, whose blocker is now clearly the contract file itself.
 
 ---
 
@@ -786,9 +876,9 @@ the precondition for trusting any later regeneration.
 
 | Item | Why | Release condition |
 |---|---|---|
-| Zword validation (11.5) | PR #67 is `OPEN`, base = `e8e8d967` (current master), 6 ahead / 0 behind, `mergeable_state = unstable`, 2 failing checks (`unit (linux)`, `unit results (linux)`) | Its two failing checks go green on its current base — **no rebase required**; then re-audit generated registries, doctor expectations, parser dispatch |
+| Zword validation (11.5) | PR #67 is green (head `9444d18e`, 16 `SUCCESS` / 2 `SKIPPED` / 0 failed, `CLEAN`) but is **not merged**, and 14 of its 37 files are Phase 11 hot files (§7.2) | PR #67 merges. Then rebase this branch, re-run the four `--check` generators, and re-audit generated registries, doctor expectations and parser dispatch. **No rebase of PR #67 is required or authorised.** |
 | Local Linux egress validation | macOS host | Stays CI-only. Not a gap — `egress-linux-confinement` is green. |
-| Zword worktree integrity | `.worktrees/zword-rea-integration` sits at head `9380dac8` with 8 uncommitted entries (7 modified + 1 untracked test), i.e. owner WIP | Its owner resolves it. **Not touched by Phase 11.** Stage 11.0 reads nothing from it. |
+| Zword worktree integrity | `.worktrees/zword-rea-integration` sits at head `9444d18e` and is clean; the owner works from it | Owner manages it. **Not touched by Phase 11.** Nothing in this audit reads from it. |
 
 ### 9.2 UNSUPPORTED (must stay explicitly reported, never faked)
 
@@ -825,16 +915,37 @@ TypeScript, no Python, no generated artifact. Its `unit (linux)` job still faile
 
 That single comparison settles the question the briefing left open: **a docs-only tree cannot
 cause a 116-second test stall, and an unchanged SHA passed on re-dispatch.** This is
-environment, not PR content. It follows that PR #67's two red checks are **not** evidence
-about Zword's correctness either — they are most likely the same flake.
+environment, not PR content.
 
-**Consequence for the Zword gate (11.5):** "checks green on its head" is a necessary
-condition, but a red `unit (linux)` alone must not be read as a Zword defect. Use the
-repository's own triage runbook (`docs/testing/tui-unit-ci-termination.md`): open annotations,
-search the log for `(fail)` and `shutdown signal`, and re-dispatch the same SHA. A real Zword
-failure will name a `zword_*` test; this flake names a terminal-spawning or degraded-mode case.
+**The earlier Linux unit failure is therefore recorded as an intermittent same-SHA runner
+stall that passed on re-run — not as a code defect, and not as a Zword defect.**
 
-No timeout inflation is proposed and no workflow file was changed. Evidence only.
+**Corroborated by PR #67's own fix.** PR #67's head commit is
+`9444d18e test(tui): keep the degraded-mode restart case off the recovery timer` — and the
+case that stalled is precisely `edge-cases.test.ts:367` "enters degraded mode after the
+maximum failed restart attempts", whose failure mode is the 60 s recovery cooldown rescheduling
+itself past the test's 10 s budget. The owner fixed it from the **test** side. PR #67 is now
+green (16 `SUCCESS` / 2 `SKIPPED` / 0 failed), which independently confirms that the red
+checks were the stall and not Zword content.
+
+**Consequence for the Zword gate (11.5):** "checks green on its head" is necessary, and PR #67
+now satisfies it. A red `unit (linux)` alone must still not be read as a defect in any PR: use
+the repository's own triage runbook (`docs/testing/tui-unit-ci-termination.md`) — open
+annotations, search the log for `(fail)` and `shutdown signal`, and re-dispatch the same SHA. A
+real failure names a specific test; this flake names a terminal-spawning or degraded-mode case.
+
+**No timeout inflation was applied and no workflow file was changed** — not in PR #68, not in
+PR #69, and not here. The stall was resolved in the flaky test's own file by its owner. Evidence
+only.
+
+| Observation | Value |
+|---|---|
+| Intermittent failure | `unit (linux)` / `unit results (linux)`, same-SHA |
+| Failure | `edge-cases.test.ts:367`, reported 116.53 s against a 10 s budget |
+| Reproduction | hit a **docs-only** PR (#68) that contains no executable code |
+| Re-run | **passed** on the identical SHA (`d0ed8039`) |
+| Resolution | `9444d18e` on PR #67, test-side, by the owner |
+| Timeouts / workflow config changed | **none** |
 
 ---
 
@@ -847,7 +958,10 @@ No timeout inflation is proposed and no workflow file was changed. Evidence only
    *Blocked-by-infra* / *CI-verified*, never as local passes.
 3. **Registry population census is a snapshot.** 16/76 `heads_up`, 0/76 for the other five
    fields, counted at `e8e8d967`. PR #67 changes the registry.
-4. **PR #67 will invalidate the hot-file analysis.** §7.2 must be recomputed after its rebase.
+4. **The PR #67 snapshot is volatile and moved twice during this stage.** §0.4 records the
+   current state (`9444d18e`, 37 files) and preserves the superseded one. §7.2 is recomputed
+   against all 37 files but must be recomputed again if PR #67 advances before it merges. Every
+   PR #67 figure in this document is a point-in-time measurement, not a standing fact.
 5. **No production code was modified**, so §4's recommendations are unvalidated proposals. In
    particular the P-B/P-C/P-G fixes have not been prototyped.
 6. **P-G's probe covers five shapes**, not every credential form. It is sufficient to prove
@@ -860,9 +974,10 @@ No timeout inflation is proposed and no workflow file was changed. Evidence only
 
 | Exit criterion | Status |
 |---|---|
-| Branch + worktree from recorded `origin/master` SHA | **Met** — `feat/phase-11-integration-hardening` at `e8e8d967`, recorded |
+| Branch + worktree from recorded `origin/master` SHA | **Met** — `feat/phase-11-integration-hardening` at `e8e8d967`; this refresh branch at `6080c2a6` |
 | Both docs merged-ready, zero production-code diff | **Met** — `docs/` only |
 | CI at starting SHA verified and recorded | **Met** — §0.3, three workflows `SUCCESS` |
 | Focused tests run, reported by category | **Met** — §8 |
+| PR #67 snapshot refreshed and overlap matrix recomputed | **Met** — §0.4, §7.2, §7.4 (refresh at base `6080c2a6`) |
 | Report: parallel-safe vs must-wait | **Met** — §7.3 / §7.4 |
 | No commits to master, no other worktree modified, no history rewritten | **Met** |

@@ -4,9 +4,9 @@
 > Stages 11.1–11.5 are gated on review of
 > [`docs/audits/phase-11-integration-readiness.md`](../audits/phase-11-integration-readiness.md).
 >
-> **Plan date:** 2026-12-09
-> **Baseline:** `master` = `e8e8d967f41e14c19e7f0afa1386347dbad389d4`
-> **Branch:** `feat/phase-11-integration-hardening`
+> **Plan date:** 2026-12-09 (refreshed `2026-12-09` from base `6080c2a6`)
+> **Baseline:** `master` = `6080c2a6423a76bccfa2704616a6ae2c8ab76450` (audit worked from `e8e8d967`)
+> **Branch:** `feat/phase-11-integration-hardening` (merged as PR #68)
 > **Evidence:** every gap, path and line below is cited in the audit document. Where this
 > plan and the audit disagree, the audit wins.
 
@@ -17,6 +17,8 @@
 | Field | Value |
 |---|---|
 | Audited SHA | `e8e8d967f41e14c19e7f0afa1386347dbad389d4` |
+| Refresh base | `6080c2a6423a76bccfa2704616a6ae2c8ab76450` (PR #68 merge, docs-only) |
+| PR #67 snapshot | head `9444d18e`, 37 files, 16 `SUCCESS` / 2 `SKIPPED` / 0 failed, `CLEAN`, 9 ahead / 5 behind |
 | CI at that SHA | `Python Workers (full suite)`, `egress-linux-confinement`, `lint` — all `SUCCESS` |
 | Registry drift checks | all four `--check` generators **Passed** before any work |
 | Inherited from PR #64 | Phases 1–10 completion, `runtime/fix_gate.py`, `runtime/closeout.py`, `agent/observation_index.py`, redaction at boundaries, context reserve |
@@ -28,7 +30,7 @@
 
 1. This audit and this plan are reviewed and accepted.
 2. All four `--check` generators are green on the base commit of the 11.1 branch.
-3. PR #67's state is re-read (`gh pr view 67`) before touching any file in §5.2.
+3. PR #67's state is re-read (`gh pr view 67`) before touching any file in §5.2. It is green as of the refresh but **unmerged**, which is still a blocker for §5.2.
 
 ---
 
@@ -78,7 +80,7 @@ PR #66 deliverables. Details and citations in audit §3.
 | **P-I** | Pre-gate degradation debug-logged | No record on plan / audit log | Small | No |
 | **P-A** | `ColdReader` has no production caller | No independent verification step in production | `--verify` flag on `memory-gc` | No |
 | **P-H** | No cross-format or SARIF conformance test | Test-only | Test-only | No |
-| **P-F** | TS `headsUp` never reaches the model | One consumption point in the **generator** | Small but generated | ⚠️ **Yes — wait** |
+| **P-F** | TS `headsUp` never reaches the model | One consumption point in the **generator** | Small but generated | ⚠️ **Yes — wait, on 4 files incl. the `argus-tools.ts` contract** |
 | **P-E** | `build_planner_context` unwired | Decision, not code | Docs | No |
 
 ### 3.3 MISSING
@@ -99,7 +101,7 @@ Full mapping in audit §9.2.
 
 ### 3.5 BLOCKED
 
-Zword validation (PR #67 open, 2 failing checks on its own head) · local Linux egress (macOS host) · Zword worktree
+Zword validation (PR #67 green but unmerged; 14 of its 37 files are Phase 11 hot files) · local Linux egress (macOS host) · Zword worktree
 integrity (owner's uncommitted WIP).
 
 ---
@@ -116,7 +118,7 @@ New test files only. Fixtures: deterministic SQLite in a `tmp_path`, no Docker, 
 | # | Test | Asserts | Reuses |
 |---|---|---|---|
 | 11.1.1 | MCP start → filtered `memory_context` end-to-end | an invalidated entry never appears in rendered context; `usable_memory=None` ⇒ `memory_context=None` | §2 rows 1–3 |
-| 11.1.2 | `MEMORY_RETRIEVAL` on → invalidated entry must not surface | **the P-B guard.** Expected to fail on first write; that is the deliverable | §2 row 1, audit §4 P-B |
+| 11.1.2 | `MEMORY_RETRIEVAL` on → invalidated entry must not surface | **the P-B guard.** Written and approved as **draft PR #69**; it fails at `tests/test_phase11_memory_retrieval_guard.py:261` on the current tree, which is the deliverable. Assertions unchanged when the fix lands | §2 row 1, audit §4 P-B |
 | 11.1.3 | `list_tools` → TS blocked tool never dispatched | a `disabled` tool cannot be selected nor dispatched; `TOOL_AVAILABILITY` recorded | §2 row 8 |
 | 11.1.4 | Orchestrator plan → pre-gate annotation | repeat-work annotated; unverified prior attempt stays eligible; plan mutation only via `apply_duplicate_decisions` | §2 rows 4–5 |
 | 11.1.5 | Scan → journal + index provenance merge | same observation, two tools/passes = one identity, provenance grows; distinct payload = distinct identity | §2 row 3 |
@@ -189,19 +191,22 @@ alone guarantees a restarted worker cannot re-emit. No second dedup engine eithe
 - Record Gate A / Gate B status honestly. Do **not** claim `COMPLETE` on a run that needed
   `ARGUS_ALLOW_UNSCOPED` or `ARGUS_AUTO_APPROVE`.
 - Expand the benchmark corpus from 1 manifest toward ≥3 (web app, API, repo-scan). This is
-  additive fixture work in `test_fixtures/`, which PR #67 does not touch.
+  additive fixture work in `test_fixtures/`, which is outside PR #67's 37 files.
 
 **Exit criteria:** each fixture target produces findings with provenance; the same finding
 from two tools merges provenance in the index; report formats agree on those findings.
 
-### 11.5 — Zword gate (only when PR #67 goes green)
+### 11.5 — Zword gate (when PR #67 merges)
 
-PR #67's base is already the audited master (`e8e8d967`), 6 commits ahead / 0 behind, so **no
-rebase is required**. The gate is held by two failing checks on its own head:
-`unit (linux)` and `unit results (linux)`.
+As of the `2026-12-09` refresh, PR #67 is **green**: head `9444d18e`, base `e8e8d967`, 9 commits
+ahead / 5 behind master, 37 files, 16 `SUCCESS` / 2 `SKIPPED` / 0 failed, `mergeState CLEAN`.
+The 5-commit lag is this stage's own documentation merges and touches no file PR #67 touches.
 
-1. Re-read `gh pr view 67`; confirm its two failing checks are green on its current head and
-   that the base is still `e8e8d967`+.
+**No rebase of PR #67 is required, and Phase 11 must not perform one or merge it.** The gate is
+now simply that PR #67 merges. After it does, this branch rebases onto the new master and 11.5
+runs.
+
+1. Re-read `gh pr view 67`; confirm it merged and that this branch's base now contains it.
 2. Rebase this branch; re-run all four `--check` generators.
 3. Re-audit: generated registries (`_generated_tools.py`, both TS artifacts, `docs/llms.txt`),
    doctor expectations, `dispatcher.py` parser dispatch, `agent_prompts.py`.
@@ -221,7 +226,8 @@ Final-branch CI evaluation, docs-vs-code reconciliation, remaining-limitations r
 
 | Work | Files | Why safe |
 |---|---|---|
-| 11.1.1–11.1.9 (all integration tests) | new `tests/test_phase11_*.py`, `tests/grouping.py` | no production source; PR #67 touches only the generated `test-inventory.md` |
+| 11.1.1–11.1.9 — **authoring** and **review** of the tests | new `tests/test_phase11_*.py`, `tests/grouping.py` | no production source; `tests/grouping.py` is not in PR #67 |
+| 11.1.1–11.1.9 — **registration** | `tests/grouping.py` + `docs/testing/test-inventory.md` | ⚠️ registration forces an inventory regeneration and that file is PR #67's (audit §7.3b, measured on PR #69). Expect one deterministic generated-file conflict per 11.1 PR |
 | 11.2.1 P-B (delete or feed) | `agent/react_agent.py`, `feature_flags.py`, `agent/agent_runtime.py` | none in PR #67 |
 | 11.2.2 P-G | `utils/logging_utils.py`, `agent/auth_sessions.py`, `runtime/execution_engine.py`, `agent/continuity_repository.py` | none in PR #67 |
 | 11.2.3 P-C | `runtime/pre_gate.py` | not in PR #67 |
@@ -233,27 +239,36 @@ Final-branch CI evaluation, docs-vs-code reconciliation, remaining-limitations r
 | 11.2.9 P-E | `docs/architecture/phase-9-security-coverage-taxonomy.md` | docs |
 | 11.3, 11.4 fixtures | `tests/`, `test_fixtures/` | not in PR #67 |
 
-**Confirmed against PR #67's actual file list** (31 files, audit §7.2). None of the files in
-this table appears in it.
+**Confirmed against PR #67's actual file list** (37 files, audit §7.2) by intersecting Phase 11's hot-file set with `git diff --name-only`. The only intersection with the table above is
+`docs/testing/test-inventory.md`, and only at the registration step (audit §7.3b).
 
 ### 5.2 Must wait for PR #67 to land
 
 | Work | Blocking files (all in PR #67) |
 |---|---|
-| **11.2.10 P-F** — TS `headsUp` consumption | `scripts/generate_argus_tools_ts.py` → `argus-tools.generated.ts`, `argus-tools.specs.generated.ts` |
-| Any registry regeneration | `_generated_tools.py`, `scripts/generate_tool_defs.py`, `docs/llms.txt` |
-| `docs/testing/test-inventory.md` regeneration | regenerated by both branches |
+| **11.2.10 P-F** — TS `headsUp` consumption | **four** files: the contract `tool/argus-tools.ts`, both generated outputs (`argus-tools.generated.ts`, `argus-tools.specs.generated.ts`), and the registry input `workflows/tool-definitions.yaml`. The test that must assert the new consumption lives in `tool/argus-tools.test.ts`, also taken |
+| Any registry regeneration | `_generated_tools.py`, `scripts/generate_tool_defs.py`, `docs/llms.txt`, both TS artifacts |
+| `docs/testing/test-inventory.md` regeneration | regenerated by both branches. 11.1 cannot avoid it (audit §7.3b): resolve by re-running `python scripts/test_inventory.py --write-doc` after PR #67 merges — deterministic, never hand-edited |
 | `tool_core/parser/dispatcher.py`, `tools/tool_utils.py` edits | direct textual conflict |
-| `agent/agent_prompts.py` skills-guidance edits | PR #67 edits 9 lines |
-| Zword validation (11.5) | the PR itself |
+| `agent/agent_prompts.py` skills-guidance edits | PR #67 edits the same lines |
+| `tests/test_tool_definitions.py` changes | PR #67 edits the registry contract assertions |
+| `capabilities.ts` / `doctor.ts` availability & doctor-expectation changes | PR #67 edits both |
+| TUI test files (`edge-cases.test.ts`, `argus-tools.test.ts`, `doctor.test.ts`, `doctor-flow.test.ts`, `targets.test.ts`) | occupied by PR #67 |
+| Zword validation (11.5) | PR #67 must merge first |
 
 **Borderline (wait unless the change is required):** `mcp_server.py` — not a PR #67
 conflict, but PR #66 added ~154 lines and it is the highest-traffic file in the tree.
 
 ### 5.3 The one rule
 
-> Any change that requires regenerating a registry, editing `dispatcher.py`/`tool_utils.py`,
-> or regenerating `test-inventory.md` waits for PR #67 to merge. Everything else proceeds.
+> Any change that requires regenerating a **registry** or editing `dispatcher.py`,
+> `tool_utils.py`, `agent_prompts.py` or the TUI contract files waits for PR #67 to merge.
+> Everything else proceeds.
+>
+> **Exception, measured:** registering a test module in `tests/grouping.py` necessarily makes
+> `docs/testing/test-inventory.md` stale and that file is PR #67's. This is a scheduling
+> conflict on a generated file, not a correctness one: regenerate with the official writer and
+> let the generator resolve the merge (audit §7.3b).
 
 Rationale: those are the files where a rebase produces a semantic conflict (generated output
 from two different registry states) rather than a textual one, and a semantic conflict in a
@@ -276,7 +291,7 @@ generated registry silently mis-reports tool availability.
 | Reports agree across formats | Same findings/severities in JSON/MD/HTML/SARIF; SARIF conforms to 2.1.0 | 11.2.7 | cross-format + conformance test |
 | Failure modes fail closed | 7 recovery scenarios assert visible, fail-closed states | 11.3 | §4 11.3 table |
 | Validation is controlled-target only | Local fixtures; PG/Redis via CI; Gate A/B honest | 11.4 | fixture run record |
-| Zword integrated without weakening gates | PR #67 checks green on its own head (no rebase needed) + registry parity + dispatch E2E | 11.5 | check state + E2E |
+| Zword integrated without weakening gates | PR #67 merged, then registry parity + doctor + dispatch E2E green on the rebased branch (no rebase of PR #67) | 11.5 | rebase check + E2E |
 | Unsupported stays reported | §9.2 of the audit unchanged or narrowed, never silently dropped | all | release-limitations register |
 
 ---
@@ -308,7 +323,8 @@ generated registry silently mis-reports tool availability.
 | **Silent degradation mistaken for success** | P-I fix; 11.3 asserts fail-closed/visible states |
 | **Deleting the P-B flag breaks a hidden consumer** | 0 production constructors verified by `grep`; the 11.1.2 test exists first; `AgentRuntime` retains the kwarg until 11.2.1 explicitly decides |
 | **P-G unification changes log output a parser depends on** | One marker string chosen deliberately; agreement matrix test added before the change lands |
-| **PR #67 base drift invalidates §7.2 of the audit** | The audit records base `e8e8d967`, 6 ahead / 0 behind. If master advances before PR #67 merges, recompute the file-overlap matrix immediately, before 11.2.10 |
+| **PR #67 snapshot drift invalidates §7.2 of the audit** | The snapshot moved twice during this stage (31 → 37 files). Every figure is point-in-time. Re-run `comm -12` against the live head before acting on any wait-list row, and before 11.2.10 |
+| **P-F blocked on a moving contract** | `argus-tools.ts` — the file declaring `RegistryToolSpec.headsUp` — is now edited by PR #67. Do not implement P-F against it until PR #67 merges, or the field may land in a shape PR #67 changes |
 | **`unit (linux)` flake misread as a Zword defect** | Measured: the flake hit a **docs-only** PR (#68) and cleared on re-dispatch of the same SHA (audit §9.3). Triage a red `unit (linux)` with the repo runbook before attributing it to PR #67 content; a real failure names a `zword_*` test |
 | **Skip-counted-as-pass** | Every table separates Passed / Failed / Skipped / Not executed / Blocked-by-infra |
 
@@ -331,6 +347,8 @@ generated registry silently mis-reports tool availability.
 
 ## 10. Immediate next action
 
-Review the audit. On approval, start **11.1.2** first — it is the smallest test that proves a
-real gap (P-B), it needs no production change, and its failure is the contract every
-subsequent fix must satisfy.
+11.1.2 is delivered as draft PR #69 and 11.1.1 / 11.1.3–11.1.9 are the remaining 11.1 work.
+
+**Nothing further is authorised yet.** 11.2 requires a separate go-ahead: PR #69's failing
+assertion is the contract the P-B fix must satisfy, and merging it before that fix would put a
+permanently red test on master.
