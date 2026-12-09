@@ -1,5 +1,6 @@
 """Worker budget-status ledger tests for driver checkpoint reconciliation."""
 
+from agent.auth_sessions import REDACTED as AUTH_REDACTED_MARKER
 from mcp_server import MCPServer, ToolDefinition
 
 
@@ -74,4 +75,4 @@ class TestAgentBudgetStatus:
 
         executions = server.session_store.executions_for_engagement("eng-budget")
         assert [execution.identity for execution in executions] == ["attacker", "victim"]
-        assert executions[1].arguments["password"] == "***REDACTED***"
+        assert executions[1].arguments["password"] == AUTH_REDACTED_MARKER

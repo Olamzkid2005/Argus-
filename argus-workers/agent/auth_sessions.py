@@ -23,6 +23,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from agent.auth_context import AuthContext
+from utils.logging_utils import REDACTED as _CANONICAL_REDACTED
+from utils.logging_utils import _is_sensitive_key as _canonical_is_secret_key
+from utils.logging_utils import redact_tool_arguments as _canonical_redact_arguments
 
 
 def _now() -> str:
@@ -85,42 +88,45 @@ class IdentitySession:
         }
 
 
-#: Keys whose values are secrets in any surface the agent emits.
-SECRET_KEY_MARKERS = (
-    "password",
-    "passwd",
-    "pwd",
-    "token",
-    "authorization",
-    "cookie",
-    "secret",
-    "api_key",
-    "apikey",
-    "csrf",
-    "credential",
-    "session",
-)
+# Key classification and marker both come from the canonical helper now. This
+# module used to keep its own SECRET_KEY_MARKERS tuple; the entries that were
+# broader than the canonical list (session, csrf, auth_header, access_key) were
+# folded into utils.logging_utils._SENSITIVE_KEY_MARKERS so that unifying here
+# could not drop coverage this file used to have.
 
-REDACTED = "***REDACTED***"
+#: The one redaction marker in the codebase, re-exported under its historical
+#: name so existing importers keep working. It is the canonical marker that
+#: ``utils.logging_utils`` emits, not a local copy.
+REDACTED = _CANONICAL_REDACTED
 
 
 def is_secret_key(key: str) -> bool:
-    lowered = str(key).lower().replace("-", "_")
-    return any(marker in lowered for marker in SECRET_KEY_MARKERS)
+    """Whether a mapping key names a credential.
+
+    Delegates to the canonical classifier. This module's older, broader marker
+    list is folded into it (``utils.logging_utils``), so a key that was secret
+    before this unification still is.
+    """
+    return _canonical_is_secret_key(key)
 
 
 def redact_arguments(arguments: Any) -> Any:
-    """Recursively replace secret-looking values with a fixed marker."""
-    if isinstance(arguments, dict):
-        return {
-            key: REDACTED if is_secret_key(key) else redact_arguments(value)
-            for key, value in arguments.items()
-        }
-    if isinstance(arguments, list):
-        return [redact_arguments(item) for item in arguments]
-    if isinstance(arguments, tuple):
-        return tuple(redact_arguments(item) for item in arguments)
-    return arguments
+    """Return a copy of ``arguments`` with credential-shaped data removed.
+
+    Delegates to :func:`utils.logging_utils.redact_tool_arguments`, the single
+    implementation the whole codebase uses.
+
+    This wrapper used to redact by mapping key only and to leave every string
+    value untouched. That was a measured leak, not a theoretical one: a
+    credential in a CLI argument list or a ``user:pass@host`` URL passed through
+    it unchanged, and ``react_agent`` persisted the result to
+    ``agent_decisions.arguments`` and to the observation store with it.
+
+    The name and signature are unchanged because callers import this name; only
+    the implementation moved. The returned value is a copy for records -- the
+    caller keeps the original object for execution.
+    """
+    return _canonical_redact_arguments(arguments)
 
 
 def redact_text(text: str, secrets: list[str] | tuple[str, ...] | None = None) -> str:
