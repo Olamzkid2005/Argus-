@@ -169,9 +169,7 @@ def _enable_memory_retrieval_only() -> Any:
     """
 
     def fake_flag(name: str, default: bool | None = None) -> bool:
-        if name == "MEMORY_RETRIEVAL":
-            return True
-        return False
+        return name == "MEMORY_RETRIEVAL"
 
     return fake_flag
 
