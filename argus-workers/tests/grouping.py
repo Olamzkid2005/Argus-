@@ -234,6 +234,11 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # Phase 11 / P-D: mapped observations reaching the threat report. The claim
     # is about reporting, on top of the mapping contract in intelligence.
     "test_phase11_observation_reporting.py": ("intelligence", "reporting"),
+    # Phase 11 / P-I: a failed or partial pre-gate evaluation visible on the plan
+    # and in the audit log, and still fail-closed. The plan record is
+    # orchestrator, the audit row is database access, and "an evaluation failure
+    # is never permission" is a security claim.
+    "test_phase11_pregate_visibility.py": ("orchestrator", "security", "database"),
     "test_phase7_wiring.py": ("orchestrator", "agent", "continuity"),
     "test_observation_index.py": ("continuity", "scanning", "intelligence"),
     "test_secret_redaction.py": ("security",),

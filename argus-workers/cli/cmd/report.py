@@ -52,7 +52,37 @@ def _display_coverage_report(coverage: dict) -> None:
         print("\n  Coverage gaps (skipped phases):")
         for gap in gaps:
             print(f"    - {gap.get('name', 'unknown')}: {gap.get('reason', '')}")
+    _display_pre_gate(coverage)
     print()
+
+
+def _display_pre_gate(coverage: dict) -> None:
+    """Print the pre-gate evaluation outcome, failures included (Phase 11 / P-I).
+
+    A plan with no duplicate annotations used to be ambiguous: it could mean the
+    recorded history was searched and found clean, or that the pre-gate never
+    produced a usable answer. The outcome is printed either way so the two
+    cannot be confused.
+    """
+    record = coverage.get("pre_gate")
+    if not record:
+        return
+    status = record.get("status", "unknown")
+    if record.get("degraded") or status in ("failed", "incomplete"):
+        print("\n  Pre-gate evaluation: " + status.upper())
+        print(f"    category: {record.get('category', '') or 'unknown'}")
+        if record.get("detail"):
+            print(f"    detail:   {record['detail']}")
+        print(
+            "    Duplicate-work context is unavailable: steps were not "
+            "annotated as repeats of completed work."
+        )
+        return
+    print("\n  Pre-gate evaluation: " + status)
+    if status == "denied":
+        print(f"    reason:   {record.get('reason', '') or 'not authorized'}")
+    else:
+        print(f"    duplicates: {record.get('duplicate_count', 0)}")
 
 
 def _severity_counts(summary: dict | None) -> dict[str, int] | None:

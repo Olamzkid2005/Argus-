@@ -41,6 +41,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -942,6 +943,328 @@ class PreGateReport:
             "proposed_plan": self.proposed_plan,
             "problems": list(self.problems),
         }
+
+
+# ── evaluation outcome (P-I: a failed evaluation is not an empty one) ───
+
+#: What one pre-gate evaluation did. These describe whether the *evaluation*
+#: happened, not whether the engagement may execute: the permission answer is
+#: :attr:`PreGateReport.authorized`, which the gate copies from the scope
+#: authority. Keeping the two apart is what lets an operator tell "the policy
+#: says no" from "we could not find out".
+PRE_GATE_EVALUATED = "evaluated"
+PRE_GATE_DENIED = "denied"
+PRE_GATE_INCOMPLETE = "incomplete"
+PRE_GATE_FAILED = "failed"
+
+#: Every status a record may carry.
+PRE_GATE_STATUSES: frozenset[str] = frozenset(
+    {PRE_GATE_EVALUATED, PRE_GATE_DENIED, PRE_GATE_INCOMPLETE, PRE_GATE_FAILED}
+)
+
+#: Statuses that mean "the gate could not establish a clean picture".
+PRE_GATE_DEGRADED_STATUSES: frozenset[str] = frozenset(
+    {PRE_GATE_INCOMPLETE, PRE_GATE_FAILED}
+)
+
+#: Exception categories an operator can act on. A category names *why* the
+#: evaluation failed; it never implies permission.
+PRE_GATE_CATEGORY_STORE = "store_unavailable"
+PRE_GATE_CATEGORY_TIMEOUT = "timeout"
+PRE_GATE_CATEGORY_UNEXPECTED = "unexpected_error"
+PRE_GATE_CATEGORY_UNUSABLE = "unusable_result"
+PRE_GATE_CATEGORY_UNAVAILABLE_SOURCE = "unavailable_source"
+
+#: Longest diagnostic kept on a record. The same cap the policy audit rows use.
+PRE_GATE_DETAIL_LIMIT = 400
+
+
+def _scrub_detail(text: Any, limit: int = PRE_GATE_DETAIL_LIMIT) -> str:
+    """Safe diagnostic text: no credential, no query string, bounded length.
+
+    Delegates to the two existing scrubbers rather than adding a third:
+    :func:`utils.logging_utils.redact_string` for credentials and
+    :func:`source_map.urls.redact_text_urls` for URLs embedded in free text
+    (query strings frequently carry tokens).
+
+    The one thing added here is the *separated* CLI flag form (``--password X``),
+    which a free-text scan cannot see because it only recognises ``password=X``.
+    The flag vocabulary comes from the existing argument redactor rather than a
+    second list, and that redactor itself is unchanged: this is the record's own
+    scrubber, applied before anything is stored.
+    """
+    from source_map.urls import redact_text_urls
+    from utils.logging_utils import redact_string
+
+    cleaned = _redact_flag_pairs(redact_string(redact_text_urls(str(text or ""))))
+    if len(cleaned) > limit:
+        cleaned = cleaned[: limit - 1] + "\u2026"
+    return cleaned
+
+
+def _redact_flag_pairs(text: str) -> str:
+    """Redact the value of ``--flag value`` for the known sensitive flags."""
+    from utils.logging_utils import REDACTED, SENSITIVE_ARGUMENT_FLAGS
+
+    if not text:
+        return text
+    alternation = "|".join(
+        re.escape(flag)
+        for flag in sorted(
+            SENSITIVE_ARGUMENT_FLAGS, key=len, reverse=True
+        )
+    )
+    pattern = re.compile(
+        rf"(?i)({alternation})(\s+)(?!--)([^\s\"']+)"
+    )
+    return pattern.sub(lambda match: f"{match.group(1)}{match.group(2)}{REDACTED}", text)
+
+
+def _scrub_target(target: Any) -> str:
+    """The target as an audit record may carry it: no credentials, no query."""
+    from source_map.urls import url_without_query
+    from utils.logging_utils import redact_string
+
+    return redact_string(url_without_query(str(target or "")))
+
+
+def _category_for(exc: BaseException) -> str:
+    """Classify an exception into a category an operator can act on."""
+    if isinstance(exc, (StoreUnavailable, sqlite3.Error)):
+        return PRE_GATE_CATEGORY_STORE
+    if isinstance(exc, TimeoutError):
+        return PRE_GATE_CATEGORY_TIMEOUT
+    return PRE_GATE_CATEGORY_UNEXPECTED
+
+
+@dataclass(frozen=True)
+class PreGateEvaluation:
+    """What one pre-gate evaluation did, in a form a plan and an audit row carry.
+
+    A successful evaluation is recorded the same way as a failed one so the plan
+    can say "the history was checked" instead of leaving an absent or empty
+    annotation to be read as "nothing was found". Whatever the status, the
+    record never carries permission: :attr:`authorized` is copied from the
+    report the scope authority produced, and is ``False`` for anything that did
+    not produce a report at all.
+    """
+
+    engagement_id: str
+    operation: str = "run_pre_gate"
+    status: str = PRE_GATE_FAILED
+    category: str = ""
+    detail: str = ""
+    target: str = ""
+    authorized: bool = False
+    reason: str = ""
+    inspection_complete: bool = False
+    duplicate_count: int = 0
+    report_produced: bool = False
+    scope_source: str = ""
+    recorded_at: str = ""
+
+    @property
+    def status_known(self) -> bool:
+        return self.status in PRE_GATE_STATUSES
+
+    @property
+    def degraded(self) -> bool:
+        """Whether this evaluation is a failure or an uncertainty, not a result."""
+        return self.status in PRE_GATE_DEGRADED_STATUSES
+
+    def to_dict(self) -> dict:
+        return {
+            "engagement_id": self.engagement_id,
+            "operation": self.operation,
+            "status": self.status,
+            "degraded": self.degraded,
+            "category": self.category,
+            "detail": self.detail,
+            "target": self.target,
+            "authorized": self.authorized,
+            "reason": self.reason,
+            "inspection_complete": self.inspection_complete,
+            "duplicate_count": self.duplicate_count,
+            "report_produced": self.report_produced,
+            "scope_source": self.scope_source,
+            "recorded_at": self.recorded_at,
+        }
+
+    # -- constructors --
+
+    @classmethod
+    def failed(
+        cls,
+        engagement_id: str,
+        *,
+        operation: str = "run_pre_gate",
+        exc: BaseException | None = None,
+        detail: str = "",
+        category: str = "",
+        target: Any = "",
+    ) -> PreGateEvaluation:
+        """A record for an evaluation that raised or produced nothing usable.
+
+        ``authorized`` stays ``False``: an exception proves nothing about
+        permission, so it must never be read as one.
+        """
+        if exc is not None:
+            text = detail or f"{type(exc).__name__}: {exc}"
+            resolved_category = category or _category_for(exc)
+        else:
+            text = detail
+            resolved_category = category or PRE_GATE_CATEGORY_UNEXPECTED
+        return cls(
+            engagement_id=str(engagement_id or ""),
+            operation=operation,
+            status=PRE_GATE_FAILED,
+            category=resolved_category,
+            detail=_scrub_detail(text),
+            target=_scrub_target(target),
+            authorized=False,
+            recorded_at=_now(),
+        )
+
+    @classmethod
+    def from_result(
+        cls,
+        engagement_id: str,
+        result: Any,
+        *,
+        operation: str = "run_pre_gate",
+        target: Any = "",
+    ) -> PreGateEvaluation:
+        """A record for whatever :func:`run_pre_gate` returned.
+
+        Anything that is not a :class:`PreGateReport` is unusable, which is a
+        failure — not a clean pass over an empty history. A report whose sources
+        could not all be read is ``incomplete``: the gate ran, but its picture of
+        prior work is partial, so its "no duplicates" answer is not trustworthy.
+        """
+        if not isinstance(result, PreGateReport):
+            return cls.failed(
+                engagement_id,
+                operation=operation,
+                category=PRE_GATE_CATEGORY_UNUSABLE,
+                detail=(
+                    "the pre-gate returned "
+                    f"{type(result).__name__}, not a report"
+                ),
+                target=target,
+            )
+
+        complete = result.inspection_complete
+        if complete:
+            status = PRE_GATE_EVALUATED if result.authorized else PRE_GATE_DENIED
+            category = ""
+            detail = ""
+        else:
+            status = PRE_GATE_INCOMPLETE
+            category = PRE_GATE_CATEGORY_UNAVAILABLE_SOURCE
+            detail = "; ".join(result.problems) or "one or more sources were unavailable"
+        return cls(
+            engagement_id=str(engagement_id or ""),
+            operation=operation,
+            status=status,
+            category=category,
+            detail=_scrub_detail(detail),
+            target=_scrub_target(result.target or target),
+            authorized=bool(result.authorized),
+            reason=_scrub_detail(result.authorization_reason, limit=200),
+            inspection_complete=complete,
+            duplicate_count=len(result.duplicates),
+            report_produced=True,
+            scope_source=str(result.scope_source or ""),
+            recorded_at=_now(),
+        )
+
+
+#: Audit event types for a degraded evaluation. A *denial* is not here: it is a
+#: verdict the scope authority already records, and calling it an evaluation
+#: failure would erase the distinction this record exists to preserve.
+AUDIT_EVENT_PRE_GATE_FAILED = "pre_gate.evaluation_failed"
+AUDIT_EVENT_PRE_GATE_INCOMPLETE = "pre_gate.evaluation_incomplete"
+
+
+def record_pre_gate_evaluation(
+    engagement_id: str,
+    evaluation: PreGateEvaluation,
+    *,
+    enforcement_point: str = "runtime.pre_gate.run_pre_gate",
+) -> bool:
+    """Write a failed or uncertain pre-gate evaluation to the ``audit_log`` table.
+
+    Reuses the audit trail the engagement-policy and retention paths already
+    write to, so a degradation appears next to the denials an operator reads.
+    Only degraded outcomes are written: a successful evaluation and a policy
+    denial are visible on the report, and duplicating every clean pass into the
+    audit table would bury the rows that matter.
+
+    Best-effort by contract — a failed audit write is logged and returns
+    ``False``; it never changes the planning outcome and never re-raises. In
+    local mode the engagement exists only in the local SQLite database, so there
+    is no ``audit_log`` row to write and the plan entry plus the warning log are
+    the record.
+    """
+    if not engagement_id or not isinstance(evaluation, PreGateEvaluation):
+        return False
+    message = (
+        f"pre-gate {evaluation.status} ({evaluation.category or 'unknown'}): "
+        f"{evaluation.detail or evaluation.reason or 'no detail'}"
+    )[:500]
+    if not evaluation.degraded:
+        return False
+    try:
+        import uuid
+
+        from database.connection import db_cursor, local_mode_active
+
+        if local_mode_active() or not os.getenv("DATABASE_URL"):
+            logger.warning(
+                "pre-gate %s for %s: %s",
+                evaluation.status,
+                engagement_id[:8],
+                evaluation.detail or evaluation.reason,
+            )
+            return False
+        try:
+            uuid.UUID(str(engagement_id))
+        except (ValueError, AttributeError, TypeError):
+            logger.warning(
+                "pre-gate %s for %s: %s",
+                evaluation.status,
+                str(engagement_id)[:8],
+                evaluation.detail or evaluation.reason,
+            )
+            return False
+        payload = evaluation.to_dict()
+        payload["enforcement_point"] = enforcement_point
+        event_type = (
+            AUDIT_EVENT_PRE_GATE_FAILED
+            if evaluation.status == PRE_GATE_FAILED
+            else AUDIT_EVENT_PRE_GATE_INCOMPLETE
+        )
+        with db_cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO audit_log (engagement_id, event_type, message, metadata) "
+                "VALUES (%s, %s, %s, %s::jsonb)",
+                (engagement_id, event_type, message, json.dumps(payload)),
+            )
+        return True
+    except Exception as exc:  # noqa: BLE001 - auditing must not change the outcome
+        logger.warning(
+            "could not record the pre-gate %s for %s: %s",
+            evaluation.status,
+            str(engagement_id)[:8],
+            exc,
+        )
+        return False
+
+
+def _now() -> str:
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC).isoformat()
 
 
 class ReadOnlyPreGate:
