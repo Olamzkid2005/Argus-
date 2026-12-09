@@ -24,9 +24,8 @@ fail if the reader is removed, and they deliberately cover the things a
   optional enrichment and not a safety source.
 
 What these tests do **not** claim (see the audit's G1/G2 split): durable
-de-duplication of *emitted* findings across worker restarts. That is G2, the
-emission gate ``orchestrator_pkg.scan._dedup_fingerprint`` is still a
-process-local set, and nothing here asserts otherwise.
+de-duplication of *emitted* findings across worker restarts. That is G2; its
+contract is pinned separately in ``test_phase11_durable_emission_dedup.py``.
 """
 
 from __future__ import annotations

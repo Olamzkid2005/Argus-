@@ -4,10 +4,9 @@ import pytest
 
 from orchestrator_pkg.scan import (
     _build_nuclei_tags,
-    _cleanup_emitted_fingerprints,
-    _dedup_fingerprint,
+    _durable_emission,
+    _finding_fingerprint,
     _get_async_loop,
-    _get_fingerprint_set,
     _get_rate_limit_repo,
     _is_reachable,
     _parse_line_buffer,
@@ -75,33 +74,22 @@ class TestRunAsync:
             _run_async()
 
 
-class TestCleanupEmittedFingerprints:
-    """Tests for the _cleanup_emitted_fingerprints function."""
-
-    def test_can_be_called(self):
-        """Can be called without crashing."""
-        try:
-            result = _cleanup_emitted_fingerprints()
-            assert result is None or result is True
-        except TypeError:
-            with pytest.raises(TypeError):
-                _cleanup_emitted_fingerprints()
-class TestGetFingerprintSet:
-    """Tests for the _get_fingerprint_set function."""
-
-    def test_requires_engagement_id(self):
-        """Requires engagement_id."""
-        with pytest.raises(TypeError):
-            _get_fingerprint_set()
-
-
-class TestDedupFingerprint:
-    """Tests for the _dedup_fingerprint function."""
+class TestDurableEmission:
+    """Tests for the durable emission gate."""
 
     def test_requires_arguments(self):
-        """Requires arguments."""
+        """Requires engagement, finding and tool arguments."""
         with pytest.raises(TypeError):
-            _dedup_fingerprint()
+            _durable_emission()
+
+
+class TestFindingFingerprint:
+    """Tests for the canonical finding fingerprint."""
+
+    def test_requires_arguments(self):
+        """Requires a normalized finding."""
+        with pytest.raises(TypeError):
+            _finding_fingerprint()
 
 
 class TestParseLineBuffer:

@@ -3,8 +3,9 @@
 The existing dedup layers answer different questions and none of them can say
 "the same observation was seen by tool A in pass 1 and tool B in pass 2":
 
-* ``orchestrator_pkg.scan._dedup_fingerprint`` is a per-process set and its key
-  includes the source tool;
+* ``orchestrator_pkg.scan._durable_emission`` used to be a per-process set
+  whose key included the source tool; G2 moved its decision into the
+  ``agent_finding_emission_claims`` table below, keeping this index's identity;
 * ``EngagementObservationStore`` is in-memory and keeps the first source only;
 * ``continuity_memory._reduce_observation_recorded`` keeps the first
   ``(kind, value)`` entry.
@@ -31,24 +32,37 @@ import logging
 import os
 import sqlite3
 import threading
+import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "EMISSION_CLAIMS_TABLE",
+    "EMISSION_CLAIM_LEASE_SECONDS",
+    "EmissionClaim",
     "ObservationIndex",
     "ObservationIdentity",
     "default_local_observation_path",
     "get_observation_index",
+    "normalize_emission_target",
     "observation_identity",
     "reset_observation_index",
 ]
 
 TABLE = "agent_observation_index"
+EMISSION_CLAIMS_TABLE = "agent_finding_emission_claims"
 PROVENANCE_LIMIT = 100
+
+#: How long a pending claim is trusted before another worker may recover it.
+#: A process that crashes after claiming but before emitting must not suppress
+#: the finding forever; it must also not be raced immediately by a duplicate
+#: worker. The lease is the bounded recovery window.
+EMISSION_CLAIM_LEASE_SECONDS = 900
 
 
 def default_local_observation_path() -> str:
@@ -81,6 +95,70 @@ def _payload_digest(payload: Any) -> str:
         return ""
     encoded = json.dumps(_canonical(payload), sort_keys=True, default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
+
+
+def normalize_emission_target(value: str) -> str:
+    """Canonical asset scope for an emission claim.
+
+    The asset is the origin: scheme, host and explicit non-default port. Paths,
+    queries, fragments and userinfo are deliberately dropped — the finding
+    fingerprint already carries the endpoint/path, and a credential in a target
+    string must never become part of a durable key.
+
+    A bare host is lowercased and stripped of a trailing slash; a relative or
+    empty target yields ``""``, which scopes the claim to the engagement only.
+    """
+    raw = _text(value)
+    if not raw:
+        return ""
+    if "://" not in raw:
+        return raw.lower().rstrip("/")
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return raw.lower().rstrip("/")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    default_port = (scheme == "http" and port == 80) or (
+        scheme == "https" and port == 443
+    )
+    if port and not default_port:
+        host = f"{host}:{port}"
+    return f"{scheme}://{host}"
+
+
+@dataclass(frozen=True)
+class EmissionClaim:
+    """The result of one attempt to claim a scoped finding emission.
+
+    ``granted`` is the decision the scan acts on. ``durable`` is false only when
+    the store could not be consulted: the caller emits anyway and reports the
+    degradation, because suppressing a potentially unique finding is worse than
+    a possible duplicate.
+    """
+
+    engagement_id: str
+    target: str
+    fingerprint: str
+    token: str = ""
+    granted: bool = False
+    durable: bool = True
+    reason: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "engagement_id": self.engagement_id,
+            "target": self.target,
+            "fingerprint": self.fingerprint,
+            "granted": self.granted,
+            "durable": self.durable,
+            "reason": self.reason,
+        }
 
 
 @dataclass(frozen=True)
@@ -270,7 +348,11 @@ class _SQLiteIndex:
                 f"file:{self._path}?mode=ro", uri=True, check_same_thread=False
             )
         else:
-            self._conn = sqlite3.connect(self._path, check_same_thread=False)
+            # Concurrent workers claim the same identity from separate
+            # processes; wait for the writer lock instead of failing the scan.
+            self._conn = sqlite3.connect(
+                self._path, timeout=30, check_same_thread=False
+            )
         self._conn.row_factory = sqlite3.Row
         if not self._read_only:
             self._ensure_schema()
@@ -294,6 +376,30 @@ class _SQLiteIndex:
                 last_seen_at TEXT NOT NULL,
                 PRIMARY KEY (engagement_id, identity)
             )
+            """
+        )
+        self._conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {EMISSION_CLAIMS_TABLE} (
+                engagement_id TEXT NOT NULL,
+                target TEXT NOT NULL DEFAULT '',
+                fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'emitted')),
+                claim_token TEXT NOT NULL,
+                source_tool TEXT NOT NULL DEFAULT '',
+                first_claimed_at TEXT NOT NULL,
+                claimed_at TEXT NOT NULL,
+                emitted_at TEXT,
+                last_seen_at TEXT NOT NULL,
+                PRIMARY KEY (engagement_id, target, fingerprint)
+            )
+            """
+        )
+        self._conn.execute(
+            f"""
+            CREATE INDEX IF NOT EXISTS idx_agent_finding_emission_pending
+            ON {EMISSION_CLAIMS_TABLE}(engagement_id, status, claimed_at)
             """
         )
         self._conn.commit()
@@ -360,6 +466,134 @@ class _SQLiteIndex:
             provenance_count=len(merged),
             merged=not created,
         )
+
+    def claim_emission(
+        self,
+        engagement_id: str,
+        *,
+        target: str,
+        fingerprint: str,
+        source_tool: str,
+        token: str,
+        lease_seconds: int,
+    ) -> EmissionClaim:
+        """Atomically claim one scoped finding for emission.
+
+        The single UPSERT both inserts a new claim and recovers a stale pending
+        one. A row in ``emitted`` state can never be updated: the WHERE clause
+        refuses it, so the returned row exists only for the one winner.
+        """
+        if self._read_only:
+            raise RuntimeError("this observation index was opened read-only")
+        now = _now()
+        cutoff = (datetime.now(UTC) - timedelta(seconds=lease_seconds)).isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                f"""
+                INSERT INTO {EMISSION_CLAIMS_TABLE}
+                    (engagement_id, target, fingerprint, status, claim_token,
+                     source_tool, first_claimed_at, claimed_at, emitted_at,
+                     last_seen_at)
+                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, NULL, ?)
+                ON CONFLICT(engagement_id, target, fingerprint) DO UPDATE SET
+                    status = 'pending',
+                    claim_token = excluded.claim_token,
+                    source_tool = excluded.source_tool,
+                    claimed_at = excluded.claimed_at,
+                    emitted_at = NULL,
+                    last_seen_at = excluded.last_seen_at
+                WHERE {EMISSION_CLAIMS_TABLE}.status = 'pending'
+                  AND {EMISSION_CLAIMS_TABLE}.claimed_at <= ?
+                RETURNING claim_token
+                """,
+                (
+                    engagement_id,
+                    target,
+                    fingerprint,
+                    token,
+                    source_tool,
+                    now,
+                    now,
+                    now,
+                    cutoff,
+                ),
+            ).fetchone()
+            self._conn.commit()
+            if row is not None:
+                return EmissionClaim(
+                    engagement_id=engagement_id,
+                    target=target,
+                    fingerprint=fingerprint,
+                    token=token,
+                    granted=True,
+                )
+            existing = self._conn.execute(
+                f"SELECT status FROM {EMISSION_CLAIMS_TABLE} "
+                "WHERE engagement_id = ? AND target = ? AND fingerprint = ?",
+                (engagement_id, target, fingerprint),
+            ).fetchone()
+            if existing is None:
+                # No row won and no row exists: the outcome is uncertain (for
+                # example a concurrent delete). Never suppress on uncertainty.
+                return EmissionClaim(
+                    engagement_id=engagement_id,
+                    target=target,
+                    fingerprint=fingerprint,
+                    granted=True,
+                    durable=False,
+                    reason="claim outcome uncertain",
+                )
+            reason = (
+                "already emitted"
+                if existing["status"] == "emitted"
+                else "claim in flight"
+            )
+            return EmissionClaim(
+                engagement_id=engagement_id,
+                target=target,
+                fingerprint=fingerprint,
+                granted=False,
+                reason=reason,
+            )
+
+    def mark_emission_emitted(self, claim: EmissionClaim) -> bool:
+        if self._read_only:
+            raise RuntimeError("this observation index was opened read-only")
+        with self._lock:
+            cursor = self._conn.execute(
+                f"UPDATE {EMISSION_CLAIMS_TABLE} "
+                "SET status = 'emitted', emitted_at = ?, last_seen_at = ? "
+                "WHERE engagement_id = ? AND target = ? AND fingerprint = ? "
+                "AND claim_token = ? AND status = 'pending'",
+                (
+                    _now(),
+                    _now(),
+                    claim.engagement_id,
+                    claim.target,
+                    claim.fingerprint,
+                    claim.token,
+                ),
+            )
+            self._conn.commit()
+        return cursor.rowcount == 1
+
+    def release_emission(self, claim: EmissionClaim) -> bool:
+        if self._read_only:
+            raise RuntimeError("this observation index was opened read-only")
+        with self._lock:
+            cursor = self._conn.execute(
+                f"DELETE FROM {EMISSION_CLAIMS_TABLE} "
+                "WHERE engagement_id = ? AND target = ? AND fingerprint = ? "
+                "AND claim_token = ? AND status = 'pending'",
+                (
+                    claim.engagement_id,
+                    claim.target,
+                    claim.fingerprint,
+                    claim.token,
+                ),
+            )
+            self._conn.commit()
+        return cursor.rowcount == 1
 
     def entries(self, engagement_id: str, limit: int = 500) -> list[dict]:
         with self._lock:
@@ -460,6 +694,128 @@ class _PostgresIndex:
             merged=not created,
         )
 
+    def claim_emission(
+        self,
+        engagement_id: str,
+        *,
+        target: str,
+        fingerprint: str,
+        source_tool: str,
+        token: str,
+        lease_seconds: int,
+    ) -> EmissionClaim:
+        from database.connection import db_cursor
+
+        now = _now()
+        cutoff = (datetime.now(UTC) - timedelta(seconds=lease_seconds)).isoformat()
+        with db_cursor() as cursor:
+            cursor.execute(
+                f"""
+                INSERT INTO {EMISSION_CLAIMS_TABLE}
+                    (engagement_id, target, fingerprint, status, claim_token,
+                     source_tool, first_claimed_at, claimed_at, emitted_at,
+                     last_seen_at)
+                VALUES (%s, %s, %s, 'pending', %s, %s, %s, %s, NULL, %s)
+                ON CONFLICT (engagement_id, target, fingerprint) DO UPDATE SET
+                    status = 'pending',
+                    claim_token = EXCLUDED.claim_token,
+                    source_tool = EXCLUDED.source_tool,
+                    claimed_at = EXCLUDED.claimed_at,
+                    emitted_at = NULL,
+                    last_seen_at = EXCLUDED.last_seen_at
+                WHERE {EMISSION_CLAIMS_TABLE}.status = 'pending'
+                  AND {EMISSION_CLAIMS_TABLE}.claimed_at <= %s
+                RETURNING claim_token
+                """,
+                (
+                    engagement_id,
+                    target,
+                    fingerprint,
+                    token,
+                    source_tool,
+                    now,
+                    now,
+                    now,
+                    cutoff,
+                ),
+            )
+            row = cursor.fetchone()
+            if row is not None:
+                return EmissionClaim(
+                    engagement_id=engagement_id,
+                    target=target,
+                    fingerprint=fingerprint,
+                    token=token,
+                    granted=True,
+                )
+            cursor.execute(
+                f"SELECT status FROM {EMISSION_CLAIMS_TABLE} "
+                "WHERE engagement_id = %s AND target = %s AND fingerprint = %s",
+                (engagement_id, target, fingerprint),
+            )
+            existing = cursor.fetchone()
+            if existing is None:
+                # No row won and no row exists: the outcome is uncertain (for
+                # example a concurrent delete). Never suppress on uncertainty.
+                return EmissionClaim(
+                    engagement_id=engagement_id,
+                    target=target,
+                    fingerprint=fingerprint,
+                    granted=True,
+                    durable=False,
+                    reason="claim outcome uncertain",
+                )
+            reason = (
+                "already emitted"
+                if existing[0] == "emitted"
+                else "claim in flight"
+            )
+            return EmissionClaim(
+                engagement_id=engagement_id,
+                target=target,
+                fingerprint=fingerprint,
+                granted=False,
+                reason=reason,
+            )
+
+    def mark_emission_emitted(self, claim: EmissionClaim) -> bool:
+        from database.connection import db_cursor
+
+        now = _now()
+        with db_cursor() as cursor:
+            cursor.execute(
+                f"UPDATE {EMISSION_CLAIMS_TABLE} "
+                "SET status = 'emitted', emitted_at = %s, last_seen_at = %s "
+                "WHERE engagement_id = %s AND target = %s AND fingerprint = %s "
+                "AND claim_token = %s AND status = 'pending'",
+                (
+                    now,
+                    now,
+                    claim.engagement_id,
+                    claim.target,
+                    claim.fingerprint,
+                    claim.token,
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def release_emission(self, claim: EmissionClaim) -> bool:
+        from database.connection import db_cursor
+
+        with db_cursor() as cursor:
+            cursor.execute(
+                f"DELETE FROM {EMISSION_CLAIMS_TABLE} "
+                "WHERE engagement_id = %s AND target = %s AND fingerprint = %s "
+                "AND claim_token = %s AND status = 'pending'",
+                (
+                    claim.engagement_id,
+                    claim.target,
+                    claim.fingerprint,
+                    claim.token,
+                ),
+            )
+            return cursor.rowcount == 1
+
     def entries(self, engagement_id: str, limit: int = 500) -> list[dict]:
         from database.connection import db_cursor
 
@@ -544,6 +900,52 @@ class ObservationIndex:
 
     def entries(self, engagement_id: str, limit: int = 500) -> list[dict]:
         return self._backend.entries(_text(engagement_id), limit=limit)
+
+    def claim_emission(
+        self,
+        engagement_id: str,
+        *,
+        fingerprint: str,
+        target: str = "",
+        source_tool: str = "",
+        lease_seconds: int | None = None,
+    ) -> EmissionClaim:
+        """Atomically claim a scoped finding emission, or report a duplicate.
+
+        The durable identity is ``(engagement_id, normalized target,
+        fingerprint)``. The fingerprint retains the existing canonical
+        ``type|endpoint|method|parameter|payload`` semantics, so engagement,
+        asset and material evidence all scope the claim without widening it to
+        tool, phase or description.
+        """
+        engagement_id = _text(engagement_id)
+        fingerprint = _text(fingerprint)
+        if not engagement_id:
+            raise ValueError("an emission claim needs an engagement id")
+        if not fingerprint:
+            raise ValueError("an emission claim needs a finding fingerprint")
+        normalized_target = normalize_emission_target(target)
+        lease = (
+            EMISSION_CLAIM_LEASE_SECONDS
+            if lease_seconds is None
+            else int(lease_seconds)
+        )
+        return self._backend.claim_emission(
+            engagement_id,
+            target=normalized_target,
+            fingerprint=fingerprint,
+            source_tool=_text(source_tool),
+            token=uuid.uuid4().hex,
+            lease_seconds=lease,
+        )
+
+    def mark_emission_emitted(self, claim: EmissionClaim) -> bool:
+        """Finish the claim after the finding was actually emitted."""
+        return self._backend.mark_emission_emitted(claim)
+
+    def release_emission(self, claim: EmissionClaim) -> bool:
+        """Give a pending claim back after emission failed."""
+        return self._backend.release_emission(claim)
 
     def close(self) -> None:
         self._backend.close()
