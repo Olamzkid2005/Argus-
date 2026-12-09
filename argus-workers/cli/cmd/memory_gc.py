@@ -1,26 +1,10 @@
-"""``argus memory-gc`` — report what an engagement's memory holds.
+"""``argus memory-gc`` — plan or apply bounded memory retention.
 
-Phase 4 gives memory an inspection surface. It deliberately does **not** give it
-a deletion policy.
-
-The roadmap places *memory death conditions* (expiry, target-configuration
-change, disproof, superseding evidence) in **Phase 3**, which lands after
-Phase 10. Collecting entries before those conditions exist would mean inventing
-a policy here — and the journal is append-only by design, so "garbage
-collection" that deletes journal history would also break the recovery
-guarantee that makes continuity worth having.
-
-So this command reports:
-
-* the journal backend, event count and last sequence,
-* how much of the journal the stored memory snapshot covers,
-* the latest compaction snapshot, if any,
-* the size of every bounded memory list the reducer maintains,
-* whether reconstruction is complete.
-
-and refuses ``--apply`` with an explanation instead of pretending to collect.
-When Phase 3 defines the invalidation model, ``--apply`` can implement it; the
-report shape already names the categories it will act on.
+The command is a surface over Phase 3's ``agent.memory_retention`` service. It
+does not own deletion semantics: the default invocation is a read-only plan;
+``--apply`` requires ``--confirm`` and prunes only superseded compaction
+snapshots after the service has proved the journal can rebuild them. Journal
+events, invalidation decisions and memory entries are never deleted.
 """
 
 from __future__ import annotations
@@ -72,7 +56,7 @@ def _stores(args: argparse.Namespace):
 
 
 def inspect_engagement(
-    engagement_id: str, journal, store, snapshot_store
+    engagement_id: str, journal, store, snapshot_store, *, db_path: str | None = None
 ) -> dict:
     """Build one engagement's memory report. Read-only."""
     from agent.continuity_memory import ContinuityMemory
@@ -93,9 +77,8 @@ def inspect_engagement(
         "lists": {},
         "candidates": [],
         "candidate_reason": (
-            "no invalidation model exists yet (Phase 3: expiry, target change, "
-            "disproof, superseding evidence), so no entry can be classified as "
-            "collectable"
+            "retention plans superseded compaction snapshots; journal events and "
+            "memory entries are never collectable"
         ),
     }
     try:
@@ -143,6 +126,29 @@ def inspect_engagement(
     report["uncompacted_events"] = max(
         0, report["last_sequence"] - report["covered_through_sequence"]
     )
+    try:
+        from agent.memory_retention import MemoryRetention
+
+        if db_path:
+            from agent.continuity_compactor import get_snapshot_store
+            from agent.continuity_repository import get_continuity_journal
+
+            retention = MemoryRetention(
+                journal_factory=lambda: get_continuity_journal(db_path),
+                snapshot_store=get_snapshot_store(db_path),
+            )
+        else:
+            retention = MemoryRetention()
+        plan = retention.plan(engagement_id)
+        report["retention"] = plan.to_dict()
+        report["candidates"] = list(plan.prune_sequences)
+        report["candidate_reason"] = (
+            plan.blocked_reason
+            or "superseded compaction snapshots verified against the journal"
+        )
+    except Exception as exc:  # noqa: BLE001 - reported, not hidden
+        report["retention"] = {"blocked": True, "blocked_reason": str(exc)}
+        report["problems"].append(f"retention plan failed: {exc}")
     return report
 
 
@@ -190,13 +196,11 @@ def cmd_memory_gc(args: argparse.Namespace) -> int:
         )
         return 2
 
-    if getattr(args, "apply", False):
+    if getattr(args, "apply", False) and not getattr(args, "confirm", False):
         print(
-            "error: deletion is not implemented and will not be: memory death "
-            "conditions (expiry, target change, disproof, superseding evidence) "
-            "belong to the Phase 3 invalidation model, and the continuity journal "
-            "is append-only so recovery keeps working. Re-run without --apply to "
-            "see the current state."
+            "error: --apply is destructive and requires --confirm. Re-run with "
+            "both flags to prune verified superseded snapshots; the journal, "
+            "invalidation records and memory entries are never deleted."
         )
         return 2
 
@@ -210,7 +214,13 @@ def cmd_memory_gc(args: argparse.Namespace) -> int:
     for engagement_id in engagement_ids:
         try:
             reports.append(
-                inspect_engagement(engagement_id, journal, store, snapshot_store)
+                inspect_engagement(
+                    engagement_id,
+                    journal,
+                    store,
+                    snapshot_store,
+                    db_path=getattr(args, "db", None) if getattr(args, "local", False) else None,
+                )
             )
         except Exception as exc:  # noqa: BLE001 — reported, not hidden
             reports.append(
@@ -233,10 +243,37 @@ def cmd_memory_gc(args: argparse.Namespace) -> int:
                 }
             )
 
+    applied_results = []
+    if getattr(args, "apply", False) and getattr(args, "confirm", False):
+        from agent.memory_retention import MemoryRetention
+
+        if getattr(args, "local", False):
+            from agent.continuity_compactor import get_snapshot_store
+            from agent.continuity_repository import get_continuity_journal
+
+            db_path = getattr(args, "db", None)
+            retention = MemoryRetention(
+                journal_factory=lambda: get_continuity_journal(db_path),
+                snapshot_store=get_snapshot_store(db_path),
+            )
+        else:
+            retention = MemoryRetention()
+        for engagement_id in engagement_ids:
+            try:
+                result = retention.apply(engagement_id, confirm=True)
+                payload = result.to_dict()
+                payload["engagement_id"] = engagement_id
+                applied_results.append(payload)
+            except Exception as exc:  # noqa: BLE001 - reported, not hidden
+                applied_results.append(
+                    {"engagement_id": engagement_id, "problems": [str(exc)]}
+                )
+
     payload = {
         "engagements": reports,
-        "apply": False,
-        "read_only": True,
+        "apply": bool(applied_results),
+        "read_only": not applied_results,
+        "applied": applied_results,
         "incomplete": any(
             # An engagement with no journal events is empty, not partial: there
             # is nothing to have missed. An unreadable journal, or a partial
@@ -253,4 +290,13 @@ def cmd_memory_gc(args: argparse.Namespace) -> int:
             if index:
                 print("")
             _print_report(report)
-    return 1 if payload["incomplete"] else 0
+        for result in applied_results:
+            print("")
+            print(f"Applied    : {result.get('engagement_id', '')}")
+            print(f"Pruned     : {len(result.get('deleted') or [])} snapshot(s)")
+            print(f"Plan row   : {result.get('plan_record_id') or 'none'}")
+            print(f"Done row   : {result.get('completion_record_id') or 'none'}")
+            for problem in result.get("problems") or []:
+                print(f"  ! {problem}")
+    applied_failed = any(result.get("problems") for result in applied_results)
+    return 1 if payload["incomplete"] or applied_failed else 0

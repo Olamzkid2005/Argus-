@@ -307,3 +307,157 @@ def map_findings(
         },
         "limitations": list(MAPPING_LIMITATIONS),
     }
+
+
+#: Deterministic observation rules. They use the same pinned technique subset as
+#: finding rules and carry the same provenance fields; they are not a second
+#: vocabulary. Observations are reconnaissance context, so every rule is
+#: ``inferred`` unless the observation itself carries a reproduced verification
+#: association.
+OBSERVATION_RULES: tuple[dict[str, str], ...] = (
+    {
+        "rule_id": "argus.attack.rule.observation-endpoint",
+        "rule_version": "1.0.0",
+        "observation_kind": "endpoint",
+        "technique_id": "T1590",
+        "summary": "An endpoint was discovered during assessment reconnaissance.",
+    },
+    {
+        "rule_id": "argus.attack.rule.observation-parameter",
+        "rule_version": "1.0.0",
+        "observation_kind": "parameter",
+        "technique_id": "T1592",
+        "summary": "A request parameter was enumerated during reconnaissance.",
+    },
+    {
+        "rule_id": "argus.attack.rule.observation-auth",
+        "rule_version": "1.0.0",
+        "observation_kind": "auth",
+        "technique_id": "T1078",
+        "summary": "An authentication context was established during the assessment.",
+    },
+    {
+        "rule_id": "argus.attack.rule.observation-failure",
+        "rule_version": "1.0.0",
+        "observation_kind": "failure",
+        "technique_id": "T1595",
+        "summary": "An active-scanning attempt was recorded without a successful result.",
+    },
+)
+
+
+def _observation_source_id(observation: dict) -> str:
+    return "|".join(
+        str(observation.get(key) or "")
+        for key in ("kind", "value", "endpoint", "parameter", "source_tool")
+    )
+
+
+def _observation_is_observed(observation: dict) -> tuple[bool, str]:
+    proof = str(observation.get("proof_status") or "").strip().lower()
+    contract = str(observation.get("contract_id") or "").strip()
+    refs = observation.get("evidence_refs") or observation.get("artifact_refs") or []
+    evidence = observation.get("evidence")
+    has_evidence = bool(refs) or bool(evidence)
+    if proof == "reproduced" and contract and has_evidence:
+        return True, contract
+    return False, ""
+
+
+def map_observations(
+    observations: list[dict],
+    *,
+    target: str = "",
+    vocabulary: ThreatVocabulary | None = None,
+) -> dict:
+    """Map structured observations to techniques without promoting them to proof.
+
+    Duplicate associations are merged by their stable identity; each association
+    keeps every source observation id that produced it. An observation is
+    ``observed`` only when it carries a reproduced proof status, a named
+    contract and captured evidence; all other observations are ``inferred``.
+    """
+    vocab = vocabulary or get_vocabulary()
+    by_rule = {rule["observation_kind"]: rule for rule in OBSERVATION_RULES}
+    merged: dict[str, dict] = {}
+    unmapped = 0
+
+    for observation in observations or []:
+        if not isinstance(observation, dict):
+            continue
+        kind = str(observation.get("kind") or "").strip().lower()
+        rule = by_rule.get(kind)
+        if rule is None:
+            unmapped += 1
+            continue
+        technique = vocab.technique(rule["technique_id"])
+        if technique is None:
+            # A rule may not cite a technique outside the pinned subset.
+            unmapped += 1
+            continue
+        observed, contract = _observation_is_observed(observation)
+        key = "|".join(
+            (
+                rule["rule_id"],
+                rule["rule_version"],
+                rule["technique_id"],
+                vocab.vocabulary_version,
+            )
+        )
+        source_id = _observation_source_id(observation)
+        mapping = merged.get(key)
+        if mapping is None:
+            mapping = {
+                "technique_id": rule["technique_id"],
+                "technique_name": technique.name,
+                "tactics": list(technique.tactics),
+                "mapping_kind": "observed" if observed else "inferred",
+                "rule_id": rule["rule_id"],
+                "rule_version": rule["rule_version"],
+                "vocabulary_version": vocab.vocabulary_version,
+                "attack_version": vocab.attack_version,
+                "summary": rule["summary"],
+                "source_observation_ids": [],
+                "evidence_refs": [],
+                "contract_id": contract,
+                "source_tool": str(observation.get("source_tool") or ""),
+            }
+            merged[key] = mapping
+        if observed:
+            mapping["mapping_kind"] = "observed"
+            if contract:
+                mapping["contract_id"] = contract
+        if source_id not in mapping["source_observation_ids"]:
+            mapping["source_observation_ids"].append(source_id)
+        for ref in observation.get("evidence_refs") or observation.get("artifact_refs") or []:
+            if str(ref).strip() and str(ref) not in mapping["evidence_refs"]:
+                mapping["evidence_refs"].append(str(ref))
+        if not mapping["source_tool"]:
+            mapping["source_tool"] = str(observation.get("source_tool") or "")
+
+    mappings = sorted(
+        merged.values(),
+        key=lambda item: (
+            item["mapping_kind"] != "observed",
+            item["technique_id"],
+            item["rule_id"],
+        ),
+    )
+    observed_count = sum(1 for item in mappings if item["mapping_kind"] == "observed")
+    return {
+        "target": str(target or ""),
+        "vocabulary_version": vocab.vocabulary_version,
+        "attack_version": vocab.attack_version,
+        "attack_source": dict(vocab.attack_source),
+        "attribution": vocab.attribution(),
+        "mappings": mappings,
+        "counts": {
+            "observed": observed_count,
+            "inferred": len(mappings) - observed_count,
+            "observations_mapped": sum(
+                len(item["source_observation_ids"]) for item in mappings
+            ),
+            "observations_unmapped": unmapped,
+        },
+        "limitations": list(MAPPING_LIMITATIONS),
+    }

@@ -609,9 +609,13 @@ def build_parser() -> argparse.ArgumentParser:
     memory_gc_parser.add_argument(
         "--apply", action="store_true",
         help=(
-            "Collect entries (refused: memory death conditions belong to the "
-            "Phase 3 invalidation model and the journal is append-only)"
+            "Prune verified superseded compaction snapshots (requires --confirm; "
+            "journal events and memory entries are never deleted)"
         ),
+    )
+    memory_gc_parser.add_argument(
+        "--confirm", action="store_true",
+        help="Confirm destructive snapshot retention for --apply",
     )
     memory_gc_parser.add_argument("--json", action="store_true", help="Emit the report as JSON")
     memory_gc_parser.add_argument(

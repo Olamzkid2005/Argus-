@@ -27,6 +27,7 @@ DEFAULT_DISABLED_REASON = "disabled by configuration"
 # ---------------------------------------------------------------------------
 CAPABILITY_TO_PHASES: dict[str, list[str]] = {
     "web_recon": ["recon"],
+    "source_map_extraction": ["recon"],
     "port_scanning": ["recon"],
     "technology_detection": ["recon"],
     "content_discovery": ["recon", "scan"],
@@ -212,6 +213,21 @@ def _build_tool_registration(data: dict) -> str:
     if heads_up:
         notes = ", ".join(f'"{v}"' for v in heads_up)
         lines.append(_indent(f"heads_up=({notes},),"))
+    for field_name in (
+        "permissions",
+        "output_schema",
+        "side_effects",
+        "auth_requirements",
+        "prerequisites",
+    ):
+        values = [
+            str(v).replace('"', '\\"')
+            for v in (data.get(field_name) or [])
+            if str(v).strip()
+        ]
+        if values:
+            rendered = ", ".join(f'"{v}"' for v in values)
+            lines.append(_indent(f"{field_name}=({rendered},),"))
     # The YAML explanation is what the worker publishes for a tool it cannot
     # dispatch; dropping it here made every disabled tool report the generic
     # "no execution phase" sentence instead of its real reason.

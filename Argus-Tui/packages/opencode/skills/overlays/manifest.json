@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "corrections": [
+    {
+      "id": "web-exploit/source-leak--hunt-source-leak",
+      "path": "web-exploit/source-leak--hunt-source-leak",
+      "mode": "replace",
+      "reason": "Repairs the PATH variable collision, the malformed JavaScript-analysis fallback, wildcard bundle discovery, Next.js buildId extraction and sourceMappingURL resolution. Delivered as an Argus-owned replacement so the upstream document and its hash remain untouched."
+    },
+    {
+      "id": "methodology/js-endpoint-mining--07-js-analysis",
+      "path": "methodology/js-endpoint-mining--07-js-analysis",
+      "mode": "append",
+      "reason": "Points source-map extraction at the canonical independent-map procedure instead of the duplicated ad-hoc snippet."
+    },
+    {
+      "id": "web-exploit/supabase--hunt-supabase",
+      "path": "web-exploit/supabase--hunt-supabase",
+      "mode": "append",
+      "reason": "Points source-map extraction at the canonical procedure and forbids concatenating multiple maps into one json.load()."
+    },
+    {
+      "id": "web-exploit/firebase--hunt-firebase",
+      "path": "web-exploit/firebase--hunt-firebase",
+      "mode": "append",
+      "reason": "Points source-map extraction at the canonical procedure and forbids concatenating multiple maps into one json.load()."
+    }
+  ]
+}

@@ -16,7 +16,7 @@
 import { describe, expect, test } from "bun:test"
 
 import { SkillRegistry } from "../../../../src/argus/skills/registry"
-import { SkillLoader } from "../../../../src/argus/skills/loader"
+import { SkillLoader, SkillPrerequisiteError } from "../../../../src/argus/skills/loader"
 import type { SkillReference } from "../../../../src/argus/skills/types"
 
 describe("full library loadability", () => {
@@ -27,6 +27,7 @@ describe("full library loadability", () => {
 
     const loader = new SkillLoader(registry, { maxBytesPerSkill: 4 * 1024 * 1024 })
     const failures: Array<{ id: string; error: string }> = []
+    const prerequisiteSkips: Array<{ id: string; missing: string[] }> = []
     let truncatedAtDefault = 0
 
     for (const record of records) {
@@ -35,6 +36,22 @@ describe("full library loadability", () => {
         libraryVersion: registry.libraryVersion,
         contentHash: record.contentHash,
         reason: "exhaustive loadability test",
+      }
+      const missing = (record.requiresSkills ?? []).filter((dependency) => !registry.hasSkill(dependency))
+      if (missing.length > 0) {
+        // A declared prerequisite that is absent must be refused explicitly,
+        // never loaded as if it existed.
+        try {
+          loader.load(ref)
+          failures.push({ id: record.id, error: "loaded despite a missing prerequisite" })
+        } catch (error) {
+          if (!(error instanceof SkillPrerequisiteError)) {
+            failures.push({ id: record.id, error: `${(error as Error).name}: ${(error as Error).message}` })
+          } else {
+            prerequisiteSkips.push({ id: record.id, missing })
+          }
+        }
+        continue
       }
       try {
         const loaded = loader.load(ref)
@@ -54,6 +71,9 @@ describe("full library loadability", () => {
       throw new Error(`${failures.length} of ${records.length} skills failed to load:\n${detail}`)
     }
     expect(failures).toHaveLength(0)
+    expect(prerequisiteSkips).toEqual([
+      { id: "web-exploit/ctf-competition-scenarios--competition-bundle-sourcemap-recovery", missing: ["ctf-sandbox-orchestrator"] },
+    ])
     // Only a minority of skills should exceed the default worker budget; if this
     // creeps up, the per-phase byte budget deserves a revisit.
     expect(truncatedAtDefault).toBeLessThan(records.length)

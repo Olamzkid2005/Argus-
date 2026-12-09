@@ -136,11 +136,16 @@ class StructuredLogger:
         self.connection_string = connection_string or os.getenv("DATABASE_URL")
 
     def log(self, event_type: str, message: str, metadata: dict = None) -> None:
-        from utils.logging_utils import ScanLogger
+        from utils.logging_utils import ScanLogger, redact_dict, redact_string
 
         trace_id = TraceContext.get_trace_id()
         context = TraceContext.get_context()
         slog = ScanLogger("tracing")
+
+        # Redact at the boundary, before either console output or persistence.
+        # `_store_log` redacts again as defence in depth.
+        message = redact_string(str(message))
+        metadata = redact_dict(metadata or {})
 
         if not trace_id:
             slog.info("[NO_TRACE] %s: %s", event_type, message)
@@ -151,7 +156,7 @@ class StructuredLogger:
             "engagement_id": context.engagement_id if context else None,
             "event_type": event_type,
             "message": message,
-            "metadata": metadata or {},
+            "metadata": metadata,
             "created_at": datetime.now(utc).isoformat(),
         }
 
@@ -173,7 +178,10 @@ class StructuredLogger:
                 return
         try:
             from database.connection import get_db
+            from utils.logging_utils import redact_dict, redact_string
 
+            log_entry["message"] = redact_string(str(log_entry.get("message", "")))
+            log_entry["metadata"] = redact_dict(log_entry.get("metadata") or {})
             db = get_db()
             conn = db.get_connection()
             cursor = conn.cursor()
@@ -221,12 +229,14 @@ class StructuredLogger:
         success: bool,
         return_code: int = None,
     ) -> None:
+        from utils.logging_utils import redact_tool_arguments
+
         self.log(
             self.EVENT_TOOL_EXECUTED,
             f"Tool executed: {tool_name}",
             {
                 "tool_name": tool_name,
-                "arguments": arguments,
+                "arguments": redact_tool_arguments(arguments),
                 "duration_ms": duration_ms,
                 "success": success,
                 "return_code": return_code,
@@ -261,11 +271,14 @@ class StructuredLogger:
 
 
 def _serialize_attr(v: Any):
-    if isinstance(v, (bool, int, float)):
-        return v
-    if isinstance(v, (list, dict)):
-        return json.dumps(v)
-    return str(v)
+    from utils.logging_utils import redact_value
+
+    redacted = redact_value(v)
+    if isinstance(redacted, (bool, int, float)):
+        return redacted
+    if isinstance(redacted, (list, dict)):
+        return json.dumps(redacted)
+    return str(redacted)
 
 
 class ExecutionSpan:
@@ -280,13 +293,13 @@ class ExecutionSpan:
 
     @contextmanager
     def span(self, span_name: str, metadata: dict = None):
-        from utils.logging_utils import ScanLogger
+        from utils.logging_utils import ScanLogger, redact_dict
 
         slog = ScanLogger("tracing")
 
         trace_id = TraceContext.get_trace_id()
         start_time = time.time()
-        metadata = metadata or {}
+        metadata = redact_dict(metadata or {})
 
         with self._tracer.start_as_current_span(span_name) as otel_span:
             for k, v in metadata.items():

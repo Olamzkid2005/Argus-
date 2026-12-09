@@ -86,6 +86,33 @@ export function validateIndex(registry: SkillRegistry): SkillValidationIssue[] {
     } else if (!record.source.licence) {
       problem("missing licence attribution")
     }
+    if (record.correction) {
+      const correction = record.correction
+      if (correction.author !== "argus") problem("correction is not Argus-authored")
+      if (correction.mode !== "replace" && correction.mode !== "append") {
+        problem("correction has an unknown mode")
+      }
+      if (
+        correction.path.startsWith("/") ||
+        correction.path.split(/[\\/]/).includes("..") ||
+        !/^[0-9a-f]{64}$/.test(correction.sha256)
+      ) {
+        problem("correction path or hash is invalid")
+      }
+      const correctionFile = record.files.find((file) => file.path === correction.path)
+      if (!correctionFile) {
+        problem("correction document is not among the recorded files")
+      } else if (correctionFile.sha256 !== correction.sha256) {
+        problem("correction hash does not match the recorded file hash")
+      }
+    }
+    if (record.requiresSkills) {
+      for (const dependency of record.requiresSkills) {
+        if (typeof dependency !== "string" || dependency.trim() === "") {
+          problem("requiresSkills contains an empty dependency")
+        }
+      }
+    }
     for (const phase of record.phases) {
       if (!KNOWN_PHASES.has(phase)) problem(`unknown assessment phase '${phase}'`, false)
     }

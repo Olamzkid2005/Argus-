@@ -15,6 +15,7 @@
 
 export type {
   SkillRecord,
+  SkillCorrection,
   SkillSourceRef,
   SkillFileRef,
   SkillReference,
@@ -43,6 +44,7 @@ export {
   SkillNotFoundError,
   SkillIntegrityError,
   SkillVersionMismatchError,
+  SkillPrerequisiteError,
   DEFAULT_MAX_BYTES_PER_SKILL,
   DEFAULT_MAX_TOTAL_BYTES,
   isInsideLibrary,
@@ -67,7 +69,7 @@ import type { SkillDiscoveryContext, SkillDiscoveryResult, SkillReference } from
  */
 export function discoverSkills(context: SkillDiscoveryContext): SkillDiscoveryResult {
   const registry = SkillRegistry.tryLoad()
-  if (!registry) return { libraryVersion: "", selected: [], considered: 0 }
+  if (!registry) return { libraryVersion: "", selected: [], considered: 0, skipped: [] }
   return new SkillDiscovery(registry).discover(context)
 }
 

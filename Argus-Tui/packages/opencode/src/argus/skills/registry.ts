@@ -141,6 +141,16 @@ export class SkillRegistry {
     return this.byId.get(id)
   }
 
+  /** True when a skill id or declared name exists in this library. */
+  hasSkill(reference: string): boolean {
+    const needle = reference.trim().toLowerCase()
+    if (!needle) return false
+    if (this.byId.has(reference)) return true
+    return this.index.skills.some(
+      (record) => record.name.toLowerCase() === needle || record.id.toLowerCase() === needle,
+    )
+  }
+
   /** Case-insensitive lookup by exact name, then by id suffix. */
   find(query: string): SkillRecord[] {
     const needle = query.trim().toLowerCase()

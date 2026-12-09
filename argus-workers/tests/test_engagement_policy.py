@@ -620,3 +620,14 @@ class TestTargetProtocolAndAllowlistPresence:
 
     def test_whole_number_rate_limit_is_accepted(self):
         assert RateLimits.from_dict({"requests_per_second": 1}).requests_per_second == 1.0
+
+
+def test_per_engagement_budget_is_not_reported_as_enforced():
+    """A declared cap with no counter must stay visibly unsupported."""
+    from runtime.engagement_policy import ENFORCEMENT
+
+    report = EngagementPolicy().enforcement_report()
+    assert report["rate_limits.max_requests_per_engagement"] == "unsupported"
+    entry = ENFORCEMENT["rate_limits.max_requests_per_engagement"]
+    assert entry["enforced"] == ""
+    assert "not enforced" in entry["note"]

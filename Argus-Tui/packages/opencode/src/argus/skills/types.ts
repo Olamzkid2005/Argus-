@@ -45,6 +45,20 @@ export interface SkillSourceRef {
  * and is stable across imports. `contentHash` covers the entry document only;
  * every imported file also carries its own hash in `files`.
  */
+export interface SkillCorrection {
+  /** Correction document path, relative to the skill's collection directory. */
+  path: string
+  /** SHA-256 of the correction document bytes. */
+  sha256: string
+  bytes: number
+  /** Replace the upstream entry, or append the correction to it. */
+  mode: "replace" | "append"
+  /** Why Argus authored this correction. */
+  reason: string
+  /** Only Argus-authored corrections are accepted. */
+  author: "argus"
+}
+
 export interface SkillRecord {
   id: string
   name: string
@@ -61,6 +75,10 @@ export interface SkillRecord {
   concepts: string[]
   /** Assessment phases where this skill can guide work (advisory). */
   phases: string[]
+  /** Skills that must exist before this skill may be selected. */
+  requiresSkills?: string[]
+  /** Argus-owned correction delivered with (or instead of) the upstream entry. */
+  correction?: SkillCorrection
   /** Existing Argus capabilities this skill can inform (advisory, never authority). */
   relatedCapabilities: string[]
   tier: string
@@ -117,6 +135,8 @@ export interface LoadedSkill {
   name: string
   category: string
   source: SkillSourceRef
+  /** Present when an Argus correction was applied to the delivered body. */
+  correction?: { author: "argus"; mode: "replace" | "append"; reason: string }
   /** Bounded document text. */
   body: string
   /** True when `body` was cut to satisfy the size limit. */
@@ -172,6 +192,8 @@ export interface SkillDiscoveryResult {
   selected: SkillSelection[]
   /** Candidates that were considered but not selected (bounded for diagnostics). */
   considered: number
+  /** Candidates excluded before scoring, with the reason (for example a missing prerequisite). */
+  skipped: Array<{ id: string; reason: string }>
 }
 
 export interface SkillValidationIssue {

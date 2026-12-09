@@ -436,7 +436,7 @@ class TestRemember:
 
 
 class TestMemoryGc:
-    def test_reports_state_and_collects_nothing(self, continuity_db, capsys):
+    def test_reports_state_and_plans_without_deleting(self, continuity_db, capsys):
         assert cmd_remember(
             _ns(local=True, db=continuity_db, engagement_id="ENG-1", text="a hypothesis")
         ) == 0
@@ -445,7 +445,7 @@ class TestMemoryGc:
         out = capsys.readouterr().out
         assert "Journal    : 1 event(s), last sequence 1" in out
         assert "Collectable: 0" in out
-        assert "Phase 3" in out
+        assert "retention" in out.lower() or "journal" in out.lower()
 
     def test_json_states_the_report_is_read_only(self, continuity_db, capsys):
         assert cmd_memory_gc(
@@ -460,13 +460,54 @@ class TestMemoryGc:
         assert payload["engagements"][0]["empty"] is True
         assert payload["engagements"][0]["reconstruction_incomplete"] is False
 
-    def test_apply_is_refused_and_names_the_owner(self, continuity_db, capsys):
+    def test_apply_requires_explicit_confirmation(self, continuity_db, capsys):
         assert cmd_memory_gc(
             _ns(local=True, db=continuity_db, engagement_id=["ENG-1"], apply=True)
         ) == 2
         out = capsys.readouterr().out
-        assert "Phase 3 invalidation model" in out
-        assert "append-only" in out
+        assert "--confirm" in out
+        assert "never deleted" in out
+
+    def test_confirmed_apply_prunes_only_superseded_snapshots(self, continuity_db, capsys):
+        from tests.test_memory_cold_reader import ENGAGEMENT
+        from tests.test_memory_retention import (
+            journal_events,
+            seed_snapshots,
+            snapshots_in,
+        )
+
+        seed_snapshots(continuity_db, count=5)
+        before = snapshots_in(continuity_db)
+        events_before = journal_events(continuity_db)
+
+        assert cmd_memory_gc(
+            _ns(
+                local=True,
+                db=continuity_db,
+                engagement_id=[ENGAGEMENT],
+                apply=True,
+                confirm=True,
+            )
+        ) == 0
+        out = capsys.readouterr().out
+        assert "Pruned" in out
+        after = snapshots_in(continuity_db)
+        assert len(after) < len(before)
+        assert after[0] == before[0]
+        assert journal_events(continuity_db) == events_before
+
+    def test_unconfirmed_apply_never_reaches_the_retention_service(
+        self, continuity_db, monkeypatch, capsys
+    ):
+        from agent.memory_retention import MemoryRetention
+
+        def _boom(self, *_args, **_kwargs):
+            raise AssertionError("unconfirmed --apply must not delete anything")
+
+        monkeypatch.setattr(MemoryRetention, "apply", _boom)
+        assert cmd_memory_gc(
+            _ns(local=True, db=continuity_db, engagement_id=["ENG-1"], apply=True)
+        ) == 2
 
     def test_an_engagement_requires_at_least_one_id(self, continuity_db, capsys):
         assert cmd_memory_gc(_ns(local=True, db=continuity_db, engagement_id=[])) == 2

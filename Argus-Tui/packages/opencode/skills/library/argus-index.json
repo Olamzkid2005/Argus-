@@ -507,11 +507,9 @@
         "attack-path",
         "ad-enumeration",
         "graph-theory",
-        "azure",
         "active_directory"
       ],
       "technologies": [
-        "azure",
         "active_directory"
       ],
       "concepts": [],
@@ -616,11 +614,9 @@
         "entra-id",
         "attack-paths",
         "hybrid-identity",
-        "azure",
         "active_directory"
       ],
       "technologies": [
-        "azure",
         "active_directory",
         "entra"
       ],
@@ -1756,12 +1752,10 @@
         "prompt-injection",
         "llm-red-teaming",
         "owasp-llm",
-        "rails",
         "llm",
         "prompt_injection"
       ],
       "technologies": [
-        "rails",
         "llm"
       ],
       "concepts": [
@@ -4351,23 +4345,19 @@
         "enabling",
         "issuing",
         "verifying",
-        "crypto-agility",
-        "verification"
+        "crypto-agility"
       ],
       "technologies": [
         "vpn"
       ],
       "concepts": [
-        "cryptography",
-        "verification"
+        "cryptography"
       ],
       "phases": [
-        "vuln_scan",
-        "verification"
+        "vuln_scan"
       ],
       "relatedCapabilities": [
-        "vulnerability_scanning",
-        "finding_verification"
+        "vulnerability_scanning"
       ],
       "tier": "strong",
       "score": 23,
@@ -6091,7 +6081,6 @@
         "puzzles",
         "llm",
         "prompt_injection",
-        "llm_jailbreak",
         "ai_info_disclosure"
       ],
       "technologies": [
@@ -6099,7 +6088,6 @@
       ],
       "concepts": [
         "prompt_injection",
-        "llm_jailbreak",
         "ai_info_disclosure"
       ],
       "phases": [
@@ -7216,7 +7204,6 @@
       ],
       "technologies": [
         "java",
-        "apache",
         "tomcat"
       ],
       "concepts": [
@@ -7545,8 +7532,7 @@
         "crypto",
         "math",
         "privilege_escalation",
-        "reverse_engineering",
-        "exploit_development"
+        "reverse_engineering"
       ],
       "technologies": [
         "windows",
@@ -7554,15 +7540,13 @@
       ],
       "concepts": [
         "privilege_escalation",
-        "reverse_engineering",
-        "exploit_development"
+        "reverse_engineering"
       ],
       "phases": [
         "vuln_scan"
       ],
       "relatedCapabilities": [
-        "post_exploitation",
-        "vulnerability_scanning"
+        "post_exploitation"
       ],
       "tier": "elite",
       "score": 28,
@@ -8076,21 +8060,16 @@
         "srop",
         "linux",
         "userland",
-        "binaries",
-        "exploit_development"
+        "binaries"
       ],
       "technologies": [
         "linux"
       ],
-      "concepts": [
-        "exploit_development"
-      ],
+      "concepts": [],
       "phases": [
         "vuln_scan"
       ],
-      "relatedCapabilities": [
-        "vulnerability_scanning"
-      ],
+      "relatedCapabilities": [],
       "tier": "elite",
       "score": 25,
       "entry": "SKILL.md",
@@ -8175,22 +8154,17 @@
         "idempotency",
         "modern",
         "race-amplification",
-        "jwt",
-        "path_traversal"
+        "jwt"
       ],
       "technologies": [
         "kubernetes",
         "jwt"
       ],
-      "concepts": [
-        "path_traversal"
-      ],
+      "concepts": [],
       "phases": [
         "vuln_scan"
       ],
-      "relatedCapabilities": [
-        "content_discovery"
-      ],
+      "relatedCapabilities": [],
       "tier": "elite",
       "score": 25,
       "entry": "SKILL.md",
@@ -13734,12 +13708,9 @@
         "hardened",
         "deployment",
         "attack",
-        "surface",
-        "linux"
+        "surface"
       ],
-      "technologies": [
-        "linux"
-      ],
+      "technologies": [],
       "concepts": [],
       "phases": [
         "recon",
@@ -14457,11 +14428,9 @@
         "recovering",
         "common",
         "pitfalls",
-        "rails",
         "osint"
       ],
       "technologies": [
-        "rails",
         "okta",
         "oauth"
       ],
@@ -14549,12 +14518,9 @@
         "intelligence",
         "extortion",
         "threat-intelligence",
-        "react",
         "osint"
       ],
-      "technologies": [
-        "react"
-      ],
+      "technologies": [],
       "concepts": [
         "ransomware",
         "osint"
@@ -15538,23 +15504,18 @@
         "cyber-deception",
         "threat-intelligence",
         "detection-engineering",
-        "active_directory",
-        "web3"
+        "active_directory"
       ],
       "technologies": [
         "active_directory"
       ],
-      "concepts": [
-        "web3"
-      ],
+      "concepts": [],
       "phases": [
         "recon",
         "vuln_scan",
         "verification"
       ],
-      "relatedCapabilities": [
-        "vulnerability_scanning"
-      ],
+      "relatedCapabilities": [],
       "tier": "strong",
       "score": 22,
       "entry": "SKILL.md",
@@ -18810,13 +18771,11 @@
         "injection",
         "authorization",
         "bypasses",
-        "oauth",
         "openid"
       ],
       "technologies": [
         "spring",
         "jwt",
-        "oauth",
         "openid"
       ],
       "concepts": [
@@ -19394,23 +19353,18 @@
         "bug-bounty-platform",
         "policy",
         "disclosed-reports",
-        "llm",
-        "web3"
+        "llm"
       ],
       "technologies": [
         "llm"
       ],
-      "concepts": [
-        "web3"
-      ],
+      "concepts": [],
       "phases": [
         "recon",
         "vuln_scan",
         "verification"
       ],
-      "relatedCapabilities": [
-        "vulnerability_scanning"
-      ],
+      "relatedCapabilities": [],
       "tier": "usable",
       "score": 16,
       "entry": "SKILL.md",
@@ -21299,11 +21253,10 @@
         "mine",
         "attack",
         "surface",
-        "visible",
-        "java"
+        "visible"
       ],
       "technologies": [
-        "java"
+        "javascript"
       ],
       "concepts": [],
       "phases": [
@@ -21320,6 +21273,11 @@
           "path": "SKILL.md",
           "sha256": "9b38ea7d3f0c888a1ded2239b6a93ce2dce098ed2b7fa051dd8a9bc6f02c891d",
           "bytes": 9439
+        },
+        {
+          "path": "argus-correction/SKILL.md",
+          "sha256": "1dcfff0191d43c77524de59fbc5ab4dbe290f008748b5e3ea987e0846e9a6a43",
+          "bytes": 877
         }
       ],
       "contentHash": "9b38ea7d3f0c888a1ded2239b6a93ce2dce098ed2b7fa051dd8a9bc6f02c891d",
@@ -21330,6 +21288,14 @@
         "link": "https://github.com/0xGhostCAT/claude-ai-cyber-security-skills/blob/78a9d57d8b76abcde3b0cf7a311fbc7c37964e25/skills/07-js-analysis/SKILL.md",
         "licence": "MIT",
         "licenceEvidence": "upstream-licenses/0xGhostCAT__claude-ai-cyber-security-skills.txt"
+      },
+      "correction": {
+        "path": "argus-correction/SKILL.md",
+        "sha256": "1dcfff0191d43c77524de59fbc5ab4dbe290f008748b5e3ea987e0846e9a6a43",
+        "bytes": 877,
+        "mode": "append",
+        "reason": "Points source-map extraction at the canonical independent-map procedure instead of the duplicated ad-hoc snippet.",
+        "author": "argus"
       }
     },
     {
@@ -23896,15 +23862,13 @@
         "post-exploitation",
         "privilege",
         "escalation",
-        "privilege_escalation",
-        "container_escape"
+        "privilege_escalation"
       ],
       "technologies": [
         "linux"
       ],
       "concepts": [
-        "privilege_escalation",
-        "container_escape"
+        "privilege_escalation"
       ],
       "phases": [
         "recon",
@@ -27525,13 +27489,11 @@
         "foliage",
         "weather",
         "archives",
-        "osint",
-        "verification"
+        "osint"
       ],
       "technologies": [],
       "concepts": [
-        "osint",
-        "verification"
+        "osint"
       ],
       "phases": [
         "recon",
@@ -27539,8 +27501,7 @@
         "verification"
       ],
       "relatedCapabilities": [
-        "web_recon",
-        "finding_verification"
+        "web_recon"
       ],
       "tier": "elite",
       "score": 25,
@@ -27707,13 +27668,11 @@
         "where",
         "message",
         "actually",
-        "came",
-        "verification"
+        "came"
       ],
       "technologies": [],
       "concepts": [
-        "osint",
-        "verification"
+        "osint"
       ],
       "phases": [
         "recon",
@@ -27721,8 +27680,7 @@
         "verification"
       ],
       "relatedCapabilities": [
-        "web_recon",
-        "finding_verification"
+        "web_recon"
       ],
       "tier": "strong",
       "score": 20,
@@ -28618,11 +28576,10 @@
         "triage",
         "pdf-analysis",
         "document-malware",
-        "static-analysis",
-        "java"
+        "static-analysis"
       ],
       "technologies": [
-        "java"
+        "javascript"
       ],
       "concepts": [],
       "phases": [
@@ -28987,12 +28944,9 @@
         "automated",
         "security",
         "action",
-        "before",
-        "rails"
+        "before"
       ],
-      "technologies": [
-        "rails"
-      ],
+      "technologies": [],
       "concepts": [],
       "phases": [
         "recon",
@@ -30120,11 +30074,10 @@
         "asked",
         "identify",
         "technologies",
-        "website",
-        "java"
+        "website"
       ],
       "technologies": [
-        "java"
+        "javascript"
       ],
       "concepts": [],
       "phases": [
@@ -31762,21 +31715,16 @@
         "owasp",
         "web-security",
         "api-keys",
-        "secrets",
-        "secret_exposure"
+        "secrets"
       ],
       "technologies": [],
-      "concepts": [
-        "secret_exposure"
-      ],
+      "concepts": [],
       "phases": [
         "recon",
         "vuln_scan",
         "verification"
       ],
-      "relatedCapabilities": [
-        "secret_detection"
-      ],
+      "relatedCapabilities": [],
       "tier": "strong",
       "score": 19,
       "entry": "SKILL.md",
@@ -31945,21 +31893,16 @@
         "protobuf",
         "rather",
         "than",
-        "json",
-        "web3"
+        "json"
       ],
       "technologies": [],
-      "concepts": [
-        "web3"
-      ],
+      "concepts": [],
       "phases": [
         "recon",
         "vuln_scan",
         "verification"
       ],
-      "relatedCapabilities": [
-        "vulnerability_scanning"
-      ],
+      "relatedCapabilities": [],
       "tier": "elite",
       "score": 25,
       "entry": "SKILL.md",
@@ -32349,23 +32292,18 @@
         "written",
         "model",
         "memory",
-        "llm",
-        "verification"
+        "llm"
       ],
       "technologies": [
         "llm"
       ],
-      "concepts": [
-        "verification"
-      ],
+      "concepts": [],
       "phases": [
         "recon",
         "vuln_scan",
         "verification"
       ],
-      "relatedCapabilities": [
-        "finding_verification"
-      ],
+      "relatedCapabilities": [],
       "tier": "strong",
       "score": 21,
       "entry": "SKILL.md",
@@ -32568,13 +32506,11 @@
         "xml-injection",
         "penetration-testing",
         "soapaction-spoofing",
-        "xpath-injection",
-        "web3"
+        "xpath-injection"
       ],
       "technologies": [],
       "concepts": [
-        "xxe",
-        "web3"
+        "xxe"
       ],
       "phases": [
         "recon",
@@ -34212,23 +34148,16 @@
         "mitre-attack",
         "stix",
         "infrastructure-tracking",
-        "passive-dns",
-        "c2",
-        "verification"
+        "passive-dns"
       ],
       "technologies": [],
-      "concepts": [
-        "c2",
-        "verification"
-      ],
+      "concepts": [],
       "phases": [
         "recon",
         "vuln_scan",
         "verification"
       ],
-      "relatedCapabilities": [
-        "finding_verification"
-      ],
+      "relatedCapabilities": [],
       "tier": "strong",
       "score": 19,
       "entry": "SKILL.md",
@@ -35323,11 +35252,10 @@
         "social-engineering",
         "dmarc",
         "awareness",
-        "threat-intelligence",
-        "java"
+        "threat-intelligence"
       ],
       "technologies": [
-        "java"
+        "javascript"
       ],
       "concepts": [],
       "phases": [
@@ -40316,7 +40244,6 @@
         "llm",
         "telegram",
         "llm_jailbreak",
-        "secret_exposure",
         "reverse_engineering",
         "web3"
       ],
@@ -40333,7 +40260,6 @@
       ],
       "concepts": [
         "llm_jailbreak",
-        "secret_exposure",
         "reverse_engineering",
         "web3"
       ],
@@ -40343,7 +40269,6 @@
       ],
       "relatedCapabilities": [
         "ai_vulnerability_testing",
-        "secret_detection",
         "vulnerability_scanning"
       ],
       "tier": "elite",
@@ -41443,22 +41368,18 @@
         "secure-boot",
         "firmware-forensics",
         "threat-hunting",
-        "measured-boot",
-        "verification"
+        "measured-boot"
       ],
       "technologies": [],
       "concepts": [
         "persistence",
-        "firmware",
-        "verification"
+        "firmware"
       ],
       "phases": [
-        "post_exploitation",
-        "verification"
+        "post_exploitation"
       ],
       "relatedCapabilities": [
-        "post_exploitation",
-        "finding_verification"
+        "post_exploitation"
       ],
       "tier": "strong",
       "score": 23,
@@ -44235,10 +44156,10 @@
         "attributes",
         "bundle",
         "patterns",
-        "java"
+        "javascript"
       ],
       "technologies": [
-        "java"
+        "javascript"
       ],
       "concepts": [],
       "phases": [
@@ -44593,11 +44514,10 @@
         "web-recon",
         "bug-bounty",
         "asset-discovery",
-        "attack-surface",
-        "java"
+        "attack-surface"
       ],
       "technologies": [
-        "java"
+        "javascript"
       ],
       "concepts": [],
       "phases": [
@@ -45866,11 +45786,10 @@
         "malware",
         "deobfuscation",
         "web-malware",
-        "script-analysis",
-        "java"
+        "script-analysis"
       ],
       "technologies": [
-        "java"
+        "javascript"
       ],
       "concepts": [],
       "phases": [
@@ -46334,16 +46253,14 @@
         "pentesting",
         "microservices",
         "security",
-        "mass_assignment",
-        "api_security"
+        "mass_assignment"
       ],
       "technologies": [
         "graphql"
       ],
       "concepts": [
         "idor",
-        "mass_assignment",
-        "api_security"
+        "mass_assignment"
       ],
       "phases": [
         "vuln_scan",
@@ -48106,11 +48023,10 @@
         "sandbox",
         "assumptions",
         "routed",
-        "here",
-        "java"
+        "here"
       ],
       "technologies": [
-        "java"
+        "javascript"
       ],
       "concepts": [],
       "phases": [
@@ -48141,7 +48057,10 @@
         "link": "https://github.com/zhaoxuya520/reverse-skill/blob/b28f7d27606cc6c4eb0449ff40f45307141c9618/CTF-Sandbox-Orchestrator/competition-bundle-sourcemap-recovery/SKILL.md",
         "licence": "MIT",
         "licenceEvidence": "upstream-licenses/zhaoxuya520__reverse-skill.txt"
-      }
+      },
+      "requiresSkills": [
+        "ctf-sandbox-orchestrator"
+      ]
     },
     {
       "id": "web-exploit/dangling-markup-injection--dangling-markup-injection",
@@ -48179,11 +48098,10 @@
         "injecting",
         "unclosed",
         "capture",
-        "subsequent",
-        "java"
+        "subsequent"
       ],
       "technologies": [
-        "java"
+        "javascript"
       ],
       "concepts": [
         "csrf"
@@ -48561,11 +48479,9 @@
         "container-scanning",
         "dependency-scanning",
         "secret-detection",
-        "cicd-security",
-        "nodejs"
+        "cicd-security"
       ],
       "technologies": [
-        "nodejs",
         "gitlab"
       ],
       "concepts": [],
@@ -48828,11 +48744,9 @@
         "dotnet",
         "deserialization",
         "rce",
-        "gadget-chain",
-        "java"
+        "gadget-chain"
       ],
       "technologies": [
-        "java",
         "dotnet"
       ],
       "concepts": [
@@ -48973,11 +48887,9 @@
         "struts2",
         "confluence",
         "similar",
-        "frameworks",
-        "express"
+        "frameworks"
       ],
       "technologies": [
-        "express",
         "java",
         "confluence"
       ],
@@ -49471,9 +49383,11 @@
         "reveals",
         "aizas",
         "redteam",
+        "javascript",
         "mobile_security"
       ],
       "technologies": [
+        "javascript",
         "gcp"
       ],
       "concepts": [
@@ -49492,6 +49406,11 @@
           "path": "SKILL.md",
           "sha256": "5a206a5e5f5b5accd6ae8ae9d10adeb01944211653ebfbc6172324ffdfd853c3",
           "bytes": 18187
+        },
+        {
+          "path": "argus-correction/SKILL.md",
+          "sha256": "41f3e7335f1fe31602f954280bf491e797e01e5df77bd21b24cf179681a4bbe2",
+          "bytes": 739
         }
       ],
       "contentHash": "5a206a5e5f5b5accd6ae8ae9d10adeb01944211653ebfbc6172324ffdfd853c3",
@@ -49502,6 +49421,14 @@
         "link": "https://github.com/uphiago/recon-skills/blob/1db898cec0ce8775a5c5ce12e97632fce858f6a1/redteam/hunt-firebase/SKILL.md",
         "licence": "MIT",
         "licenceEvidence": "upstream-licenses/uphiago__recon-skills.txt"
+      },
+      "correction": {
+        "path": "argus-correction/SKILL.md",
+        "sha256": "41f3e7335f1fe31602f954280bf491e797e01e5df77bd21b24cf179681a4bbe2",
+        "bytes": 739,
+        "mode": "append",
+        "reason": "Points source-map extraction at the canonical procedure and forbids concatenating multiple maps into one json.load().",
+        "author": "argus"
       }
     },
     {
@@ -49903,11 +49830,10 @@
         "markup",
         "executes",
         "escalate",
-        "hunt-xss",
-        "java"
+        "hunt-xss"
       ],
       "technologies": [
-        "java"
+        "javascript"
       ],
       "concepts": [
         "xss"
@@ -50193,11 +50119,9 @@
         "pivot",
         "exit",
         "criteria",
-        "express",
         "sql_injection"
       ],
       "technologies": [
-        "express",
         "ldap"
       ],
       "concepts": [
@@ -51260,7 +51184,8 @@
         "graphql"
       ],
       "technologies": [
-        "graphql"
+        "graphql",
+        "typescript"
       ],
       "concepts": [],
       "phases": [
@@ -51342,13 +51267,12 @@
         "nestjs",
         "redteam",
         "javascript",
-        "java",
         "path_traversal"
       ],
       "technologies": [
+        "javascript",
         "nodejs",
-        "express",
-        "java"
+        "express"
       ],
       "concepts": [
         "rce",
@@ -51646,8 +51570,7 @@
         "device-code",
         "phishing",
         "github",
-        "path_traversal",
-        "open_redirect"
+        "path_traversal"
       ],
       "technologies": [
         "oauth",
@@ -51657,7 +51580,6 @@
       "concepts": [
         "path_traversal",
         "csrf",
-        "open_redirect",
         "oauth"
       ],
       "phases": [
@@ -51667,8 +51589,7 @@
       ],
       "relatedCapabilities": [
         "content_discovery",
-        "session_hijack_attempt",
-        "phishing_chain"
+        "session_hijack_attempt"
       ],
       "tier": "elite",
       "score": 27,
@@ -52696,12 +52617,10 @@
         "schema",
         "enumeration",
         "hunt",
-        "redteam",
-        "postgresql"
+        "redteam"
       ],
       "technologies": [
-        "graphql",
-        "postgresql"
+        "graphql"
       ],
       "concepts": [],
       "phases": [
@@ -53184,6 +53103,7 @@
         "llm"
       ],
       "technologies": [
+        "typescript",
         "llm"
       ],
       "concepts": [],
@@ -53270,14 +53190,15 @@
         "attack",
         "surface",
         "leak",
-        "redteam",
-        "java"
+        "redteam"
       ],
       "technologies": [
-        "java"
+        "javascript",
+        "typescript"
       ],
       "concepts": [],
       "phases": [
+        "recon",
         "vuln_scan",
         "verification"
       ],
@@ -53295,6 +53216,16 @@
           "path": "SKILL.md",
           "sha256": "cb20f6601c01c953606394de30fbab75890e9d3b2ed08578c53d38898c277a76",
           "bytes": 15383
+        },
+        {
+          "path": "argus-correction/references/source-map-extraction.md",
+          "sha256": "eceda4c571661d19de60e36b4c3b94b88f20a43cb74aeaf442e2acc163436bad",
+          "bytes": 5512
+        },
+        {
+          "path": "argus-correction/SKILL.md",
+          "sha256": "c9bb2ef88807eaf7d5ee202551d778f8b2c6a07145d5c2762803595d3866075d",
+          "bytes": 13416
         }
       ],
       "contentHash": "cb20f6601c01c953606394de30fbab75890e9d3b2ed08578c53d38898c277a76",
@@ -53305,6 +53236,14 @@
         "link": "https://github.com/uphiago/recon-skills/blob/1db898cec0ce8775a5c5ce12e97632fce858f6a1/redteam/hunt-source-leak/SKILL.md",
         "licence": "MIT",
         "licenceEvidence": "upstream-licenses/uphiago__recon-skills.txt"
+      },
+      "correction": {
+        "path": "argus-correction/SKILL.md",
+        "sha256": "c9bb2ef88807eaf7d5ee202551d778f8b2c6a07145d5c2762803595d3866075d",
+        "bytes": 13416,
+        "mode": "replace",
+        "reason": "Repairs the PATH variable collision, the malformed JavaScript-analysis fallback, wildcard bundle discovery, Next.js buildId extraction and sourceMappingURL resolution. Delivered as an Argus-owned replacement so the upstream document and its hash remain untouched.",
+        "author": "argus"
       }
     },
     {
@@ -53369,9 +53308,11 @@
         "react",
         "angular",
         "next",
-        "console"
+        "console",
+        "javascript"
       ],
       "technologies": [
+        "javascript",
         "react",
         "angular"
       ],
@@ -53456,11 +53397,9 @@
         "java",
         "stack",
         "traces",
-        "redteam",
-        "express"
+        "redteam"
       ],
       "technologies": [
-        "express",
         "spring",
         "java"
       ],
@@ -53659,11 +53598,14 @@
         "url",
         "project.supabase.co",
         "redteam",
+        "javascript",
         "file_upload",
         "api_security",
         "mobile_security"
       ],
-      "technologies": [],
+      "technologies": [
+        "javascript"
+      ],
       "concepts": [
         "file_upload",
         "api_security",
@@ -53686,6 +53628,11 @@
           "path": "SKILL.md",
           "sha256": "24b012675744f07ebc3c381e7afc6edb84ef4ee581a23281c5a370a5836477ea",
           "bytes": 17962
+        },
+        {
+          "path": "argus-correction/SKILL.md",
+          "sha256": "b224a6ea63494035d2b358bce4221bd10f5ccafc2a551992b3a04a17860bcadf",
+          "bytes": 650
         }
       ],
       "contentHash": "24b012675744f07ebc3c381e7afc6edb84ef4ee581a23281c5a370a5836477ea",
@@ -53696,6 +53643,14 @@
         "link": "https://github.com/uphiago/recon-skills/blob/1db898cec0ce8775a5c5ce12e97632fce858f6a1/redteam/hunt-supabase/SKILL.md",
         "licence": "MIT",
         "licenceEvidence": "upstream-licenses/uphiago__recon-skills.txt"
+      },
+      "correction": {
+        "path": "argus-correction/SKILL.md",
+        "sha256": "b224a6ea63494035d2b358bce4221bd10f5ccafc2a551992b3a04a17860bcadf",
+        "bytes": 650,
+        "mode": "append",
+        "reason": "Points source-map extraction at the canonical procedure and forbids concatenating multiple maps into one json.load().",
+        "author": "argus"
       }
     },
     {
@@ -53761,12 +53716,9 @@
         "edge",
         "functions",
         "service",
-        "exposure",
-        "postgresql"
+        "exposure"
       ],
-      "technologies": [
-        "postgresql"
-      ],
+      "technologies": [],
       "concepts": [],
       "phases": [
         "vuln_scan",
@@ -54135,13 +54087,11 @@
         "recon",
         "redteam",
         "active_directory",
-        "saml",
         "file_upload"
       ],
       "technologies": [
         "active_directory",
-        "ldap",
-        "saml"
+        "ldap"
       ],
       "concepts": [
         "rce",
@@ -54535,8 +54485,7 @@
         "exploiting",
         "owasp",
         "sql_injection",
-        "command_injection",
-        "file_upload"
+        "command_injection"
       ],
       "technologies": [
         "jwt"
@@ -54546,7 +54495,6 @@
         "xss",
         "ssrf",
         "command_injection",
-        "file_upload",
         "xxe"
       ],
       "phases": [

@@ -843,6 +843,7 @@
 {"path":"methodology/iot-uart-console--picocom/OBSERVING_SESSIONS.md","sha256":"770327f648f963d4c3a7c848c58df47dab8ac166bbb5b404c91947837b22e1b0","bytes":9102}
 {"path":"methodology/iot-uart-console--picocom/SKILL.md","sha256":"852c104bfbfa54138c1ca6b886b71026611f200e00c078892b19d7689eb76394","bytes":27500}
 {"path":"methodology/js-endpoint-mining--07-js-analysis/SKILL.md","sha256":"9b38ea7d3f0c888a1ded2239b6a93ce2dce098ed2b7fa051dd8a9bc6f02c891d","bytes":9439}
+{"path":"methodology/js-endpoint-mining--07-js-analysis/argus-correction/SKILL.md","sha256":"1dcfff0191d43c77524de59fbc5ab4dbe290f008748b5e3ea987e0846e9a6a43","bytes":877}
 {"path":"methodology/js-reverse-engineering--skill.md/cases/_camoufox-rs412-template.md","sha256":"e658c9bccab23883f258bb8fc4dcbf62c3a6472c40f92a9fb64728c9f6bfd873","bytes":8365}
 {"path":"methodology/js-reverse-engineering--skill.md/cases/_template.md","sha256":"edf58b2bb3b690e1e0f0ec449f851eb8985fd77b07cc980f62895b12f221c47a","bytes":2888}
 {"path":"methodology/js-reverse-engineering--skill.md/cases/README.md","sha256":"228907948a3608265138aca6cc26331af2792b209466800d2a0d31b270a4c7ab","bytes":560}
@@ -2323,6 +2324,7 @@
 {"path":"web-exploit/exploit-chaining--web-exploit-chain/SKILL.md","sha256":"f467608aa85911328ce9a8603a96169bb1abf612f6461812184551a03de1bb56","bytes":5404}
 {"path":"web-exploit/fastapi--hunt-fastapi/SKILL.md","sha256":"f29a0bd791a612eaf4e195029d37586d50cd417ee34ad4860cab789088e97f1e","bytes":6985}
 {"path":"web-exploit/firebase--hunt-firebase/SKILL.md","sha256":"5a206a5e5f5b5accd6ae8ae9d10adeb01944211653ebfbc6172324ffdfd853c3","bytes":18187}
+{"path":"web-exploit/firebase--hunt-firebase/argus-correction/SKILL.md","sha256":"41f3e7335f1fe31602f954280bf491e797e01e5df77bd21b24cf179681a4bbe2","bytes":739}
 {"path":"web-exploit/forgot-password--hunt-forgot-password/SKILL.md","sha256":"d8e7357b7999a597c6c008f00c935bb84a826f33e7552e2ebe33467fed1c009a","bytes":5399}
 {"path":"web-exploit/function-level-authz--hunt-broken-function-level-auth/SKILL.md","sha256":"afa3819d0afdc3138704d9e54c5dd83f139a7aa0d43b4abe4fd9083325f54e6f","bytes":6448}
 {"path":"web-exploit/grpc--hunt-grpc/SKILL.md","sha256":"72446f1bb7d1bd662882afd66889fa353f0bb31f0e0bf608af827c65992733de","bytes":21693}
@@ -2442,10 +2444,13 @@
 {"path":"web-exploit/skill-building-meta--SKILL/SKILL.md","sha256":"d5b2dd6283dc8ec89838046df0c53b410f69b82886be3991f98b7d2cde9b867f","bytes":11921}
 {"path":"web-exploit/source-leak--hunt-source-leak/references/react-api-extraction.md","sha256":"b4986af3496c9cf23ff7bdf90b1ff50ccca50ef35d6adcc4691a1c641713525b","bytes":3048}
 {"path":"web-exploit/source-leak--hunt-source-leak/SKILL.md","sha256":"cb20f6601c01c953606394de30fbab75890e9d3b2ed08578c53d38898c277a76","bytes":15383}
+{"path":"web-exploit/source-leak--hunt-source-leak/argus-correction/references/source-map-extraction.md","sha256":"eceda4c571661d19de60e36b4c3b94b88f20a43cb74aeaf442e2acc163436bad","bytes":5512}
+{"path":"web-exploit/source-leak--hunt-source-leak/argus-correction/SKILL.md","sha256":"c9bb2ef88807eaf7d5ee202551d778f8b2c6a07145d5c2762803595d3866075d","bytes":13416}
 {"path":"web-exploit/spa-api--hunt-spa-api/SKILL.md","sha256":"0f73f7ccc9ddb04da57659262219283f53b7746a04f0e31d2eb0a7893516a866","bytes":8688}
 {"path":"web-exploit/springboot--hunt-springboot/SKILL.md","sha256":"364fa18ec45511152f6110099677e314b07abc0411eb2792fee6205ce7bb2f4e","bytes":12015}
 {"path":"web-exploit/subdomain-takeover--hunt-subdomain/SKILL.md","sha256":"55c6462e7ff48040d1f8e3160a69d12629604676c6db6414fa15b65f080c3c52","bytes":28935}
 {"path":"web-exploit/supabase--hunt-supabase/SKILL.md","sha256":"24b012675744f07ebc3c381e7afc6edb84ef4ee581a23281c5a370a5836477ea","bytes":17962}
+{"path":"web-exploit/supabase--hunt-supabase/argus-correction/SKILL.md","sha256":"b224a6ea63494035d2b358bce4221bd10f5ccafc2a551992b3a04a17860bcadf","bytes":650}
 {"path":"web-exploit/supabase-auth-audit--supabase-audit-auth-config/SKILL.md","sha256":"246fde020b4e6b3afa0327df6a31392df5fec4dcaa902680809aa2073eaf439b","bytes":13438}
 {"path":"web-exploit/supabase-security-audit--supabase-security-testing/SKILL.md","sha256":"8bfcc350f22b06c67fe425578a6005875593e81630eb98a392065574ccf62d5e","bytes":20269}
 {"path":"web-exploit/targeted-web-attack-recon--deep-invade/SKILL.md","sha256":"7f0c6217f40b36b2a5b3b4219358bb46bf67b851b0c130820d158f850dddac50","bytes":18277}

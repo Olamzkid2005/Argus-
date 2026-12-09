@@ -1343,6 +1343,7 @@ class MCPServer:
         engagement_id: str | None = None,
         scope_validator: Any = None,
         worker_id: str | None = None,
+        task_id: str | None = None,
     ) -> dict:
         """
         Execute a tool by name with arguments (mcp.tools/call equivalent).
@@ -1598,6 +1599,27 @@ class MCPServer:
             and any(os.path.basename(arg) == "run_agent_tool.py" for arg in cmd[1:])
         ):
             cmd.extend(["--engagement-id", str(engagement_id)])
+        # Source-map artifacts are engagement-scoped. The caller may omit the
+        # id because it is already known to this dispatch route, but the shim
+        # needs it for the artifact tree and for its own scope re-check.
+        if (
+            engagement_id
+            and "--engagement-id" not in cmd
+            and "engagement_id" not in (arguments or {})
+            and any(os.path.basename(arg) == "source_map_shim.py" for arg in cmd[1:])
+        ):
+            cmd.extend(["--engagement-id", str(engagement_id)])
+        # A caller that already knows the owning task can pass it on the call;
+        # the shim then stores the artifact run under that task instead of a
+        # synthetic source-map run id. The argument form is handled by the
+        # normal parameter mapping below, so only inject when it was not given.
+        if (
+            task_id
+            and "--task-id" not in cmd
+            and "task_id" not in (arguments or {})
+            and any(os.path.basename(arg) == "source_map_shim.py" for arg in cmd[1:])
+        ):
+            cmd.extend(["--task-id", str(task_id)])
 
         # Forward the claimed intent's goal the same way: the tool run stamps it
         # on the findings it produced, including findings built without a
@@ -2173,7 +2195,7 @@ class MCPServer:
             self.session_store.set_continuity(
                 session_id, continuity.identity.continuity_id
             )
-            recovery = continuity.recover()
+            recovery = continuity.recover(phase=params.get("phase"))
             if recovery.reason.startswith("continuity unavailable"):
                 return {
                     "error": recovery.reason,
@@ -2244,6 +2266,13 @@ class MCPServer:
                     "authorization": recovery.scope.reference(),
                     "done": True,
                 }
+
+        if recovery is not None:
+            # The only durable memory the session may use. It is already
+            # filtered; an absent packet means none was established.
+            self.session_store.set_memory_context(
+                session_id, recovery.memory_context or ""
+            )
 
         restored_plan = None
         if (
@@ -2439,6 +2468,18 @@ class MCPServer:
             "outstanding_action": (
                 recovery.outstanding_action if recovery is not None else None
             ),
+            # The only durable memory a model may receive. It is rendered from
+            # the filtered view after a completed invalidation pass; absent when
+            # that could not be established.
+            "memory_context": (
+                recovery.memory_context if recovery is not None else None
+            ),
+            "memory_context_available": bool(
+                recovery is not None and recovery.memory_context is not None
+            ),
+            "snapshot_verified": (
+                recovery.snapshot_verified if recovery is not None else None
+            ),
             "plan": plan["tool_order"],
             "reasoning": plan["reasoning"],
             "phase": params.get("phase", ""),
@@ -2566,6 +2607,7 @@ class MCPServer:
             decision_repo=_agent_decision_repo(),
             engagement_id=getattr(session, "engagement_id", "") or None,
             phase=_canonical_phase_name(session.phase),
+            continuity_context=getattr(session, "memory_context", ""),
         )
         recon_context = self._recon_context_for(session)
         task = f"{session.phase}: {session.target}"
@@ -3147,6 +3189,7 @@ class MCPServer:
                 llm_client=llm_client,
                 engagement_id=engagement_id,
                 decision_repo=decision_repo,
+                continuity_context=getattr(session, "memory_context", ""),
             )
         except Exception as e:
             logger.debug(
@@ -3161,6 +3204,7 @@ class MCPServer:
                 engagement_id=engagement_id,
                 decision_repo=decision_repo,
                 phase=phase,
+                continuity_context=getattr(session, "memory_context", ""),
             )
 
         # Register the driver-eligible tools beyond the phase pipeline, so a
@@ -4423,8 +4467,10 @@ def main():
     # The setup is idempotent — if celery_app already initialized it,
     # this call is a no-op.
     from tracing import setup_tracing
+    from utils.logging_utils import setup_logging as setup_redaction
 
     setup_tracing()
+    setup_redaction()
 
     logging.basicConfig(
         level=logging.INFO,
@@ -4455,6 +4501,7 @@ def main():
         # interrupted one, which is the difference between "retry" and
         # "reconcile before retry".
         action_id = str(params.get("action_id") or "")
+        task_id = str(params.get("task_id") or params.get("taskId") or "")
         continuity_id = str(params.get("continuity_id") or params.get("continuityId") or "")
         continuity = None
         dispatched = None
@@ -4544,6 +4591,7 @@ def main():
             engagement_id=engagement_id,
             scope_validator=_scope_validator,
             worker_id=worker_id or None,
+            task_id=task_id or None,
         )
         if continuity is not None and dispatched is not None:
             try:

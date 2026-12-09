@@ -18,10 +18,10 @@ from __future__ import annotations
 import re
 import threading
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 OBSERVATION_KINDS = ("endpoint", "parameter", "auth", "finding", "failure")
 
@@ -56,7 +56,23 @@ def _is_secret_key(key: str) -> bool:
 
 
 def _clean_url(value: str) -> str:
-    return value.rstrip(".,;:)]}>")
+    """Strip query/fragment and trailing punctuation from an observation URL.
+
+    Query strings are where tools usually echo tokens, signed parameters and
+    session ids. Parameter names are extracted separately before this runs; the
+    persisted endpoint identity never includes the values.
+    """
+    cleaned = value.rstrip(".,;:)]}>")
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return cleaned.split("?", 1)[0].split("#", 1)[0]
+    if parsed.scheme in ("http", "https"):
+        # Drop embedded credentials as well as query/fragment. An endpoint
+        # observation is a location, never a place to persist a bearer token.
+        netloc = parsed.netloc.rsplit("@", 1)[-1]
+        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    return cleaned.split("?", 1)[0].split("#", 1)[0]
 
 
 @dataclass(frozen=True)
@@ -70,6 +86,9 @@ class Observation:
     action_id: str = ""
     detail: str = ""
     observed_at: str = field(default_factory=_now)
+    #: Every source that reported this observation. A duplicate adds an entry;
+    #: it never replaces the first source or its evidence.
+    sources: tuple[dict[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -88,12 +107,40 @@ class EngagementObservationStore:
             return False
         if observation.kind not in OBSERVATION_KINDS:
             raise ValueError(f"Unknown observation kind: {observation.kind}")
+        # The store is a persistence boundary too, not only the extractor: a
+        # direct caller must not be able to persist a credential in an endpoint
+        # query string. Parameter names are extracted before this point.
+        if observation.kind == "endpoint":
+            observation = replace(
+                observation, value=_clean_url(observation.value)
+            )
         with self._lock:
             kinds = self._by_engagement.setdefault(observation.engagement_id, {})
             bucket = kinds.setdefault(observation.kind, [])
-            if any(existing.value == observation.value for existing in bucket):
+            source = {
+                "source_tool": observation.source_tool,
+                "action_id": observation.action_id,
+                "observed_at": observation.observed_at,
+            }
+            for index, existing in enumerate(bucket):
+                if existing.value != observation.value:
+                    continue
+                sources = tuple(existing.sources)
+                key = (source["source_tool"], source["action_id"])
+                if not any(
+                    (item.get("source_tool"), item.get("action_id")) == key
+                    for item in sources
+                ):
+                    sources = (*sources, source)
+                bucket[index] = replace(
+                    existing,
+                    sources=sources or (source,),
+                    detail=existing.detail or observation.detail,
+                )
                 return False
-            bucket.append(observation)
+            bucket.append(
+                replace(observation, sources=(source,))
+            )
             return True
 
     def record_many(self, observations: Iterable[Observation]) -> int:
@@ -171,7 +218,7 @@ def _extract_endpoints(argument_targets: list[str], result: Any, summary: str) -
     return endpoints
 
 
-def _extract_parameters(endpoints: list[str], result: Any, arguments: dict) -> list[str]:
+def _extract_parameters(result: Any, arguments: dict) -> list[str]:
     parameters: list[str] = []
     seen: set[str] = set()
 
@@ -181,10 +228,22 @@ def _extract_parameters(endpoints: list[str], result: Any, arguments: dict) -> l
             seen.add(candidate)
             parameters.append(candidate)
 
-    # Query parameters of discovered endpoints are discovered parameters.
-    for endpoint in endpoints:
+    # Query parameter names come from the raw URLs, before _clean_url strips the
+    # query values from endpoint observations. Arguments are included so a
+    # target's own ``?q=1`` still yields the parameter even when the tool
+    # returns no URL strings.
+    raw_urls: list[str] = []
+    for key in _TARGET_KEYS:
+        value = arguments.get(key) if isinstance(arguments, dict) else None
+        if isinstance(value, str) and value.startswith(("http://", "https://")):
+            raw_urls.append(value)
+    for text in list(_iter_strings(result)) + [""]:
+        raw_urls.extend(_URL_RE.findall(text))
+    for raw in raw_urls:
         try:
-            for key, _value in parse_qsl(urlsplit(endpoint).query, keep_blank_values=True):
+            for key, _value in parse_qsl(
+                urlsplit(raw.rstrip(".,;:)]}>")).query, keep_blank_values=True
+            ):
                 add(key)
         except Exception:  # pragma: no cover - malformed URL
             continue
@@ -283,7 +342,7 @@ def extract_observations(
                 detail="observed endpoint",
             )
         )
-    for parameter in _extract_parameters(endpoints, result, arguments):
+    for parameter in _extract_parameters(result, arguments):
         observations.append(
             Observation(
                 engagement_id=engagement_id,

@@ -25,7 +25,7 @@ class TestExtractObservations:
             summary="scan complete",
         )
         kinds = {obs.kind: obs.value for obs in observations}
-        assert kinds["endpoint"] == "https://app.example.com/search?q=test"
+        assert kinds["endpoint"] == "https://app.example.com/search"
         assert kinds["parameter"] == "q"
 
     def test_endpoints_found_in_result_payload(self):
@@ -38,6 +38,18 @@ class TestExtractObservations:
         endpoints = [obs.value for obs in observations if obs.kind == "endpoint"]
         assert "https://app.example.com/api/users/1" in endpoints
         assert "https://app.example.com/login" in endpoints
+
+    def test_endpoint_query_secrets_do_not_reach_the_store(self, store):
+        observations = extract_observations(
+            "eng-1",
+            "nuclei",
+            {"target": "https://app.example.com/search?token=endpoint-secret"},
+        )
+        store.record_many(observations)
+        persisted = store.values("eng-1", "endpoint")
+        assert persisted == ["https://app.example.com/search"]
+        assert all("endpoint-secret" not in value for value in persisted)
+        assert store.values("eng-1", "parameter") == ["token"]
 
     def test_parameters_reported_by_the_tool(self):
         observations = extract_observations(
@@ -119,7 +131,7 @@ class TestObservationStore:
         store.record(Observation("eng-a", "failure", "sqlmap: timeout"))
         section = store.prompt_section("eng-a")
         assert "ENDPOINT (1)" in section
-        assert "https://a.example.com/search?q=1" in section
+        assert "https://a.example.com/search" in section
         assert "PARAMETER (1)" in section
         assert "FAILURE (1)" in section
 

@@ -69,6 +69,18 @@ export interface RegistryToolSpec {
    */
   readonly risk: string
   /**
+   * Descriptive registry metadata. These fields never grant permissions or
+   * bypass scope/policy checks; absent fields mean the registry did not
+   * declare a value. The generated specs always include them.
+   */
+  readonly headsUp?: readonly string[]
+  readonly permissions?: readonly string[]
+  readonly outputSchema?: readonly string[]
+  readonly sideEffects?: readonly string[]
+  readonly authRequirements?: readonly string[]
+  readonly prerequisites?: readonly string[]
+  readonly metadataEnforcement?: "descriptive_only"
+  /**
    * Non-zero exits that mean "findings present, not an error" for this tool.
    * Mirrors the worker's FINDINGS_EXIT_CODES (mcp_server.py,
    * tools/tool_runner.py, tool_core/async_runner.py): exactly the seven

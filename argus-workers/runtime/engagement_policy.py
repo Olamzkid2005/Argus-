@@ -1694,7 +1694,10 @@ ENFORCEMENT: dict[str, dict[str, str]] = {
     "rate_limits.max_requests_per_engagement": {
         "enforced": "",
         "status": "unsupported",
-        "note": "a restrictive value is rejected at load time rather than ignored",
+        "note": (
+            "no runtime seam counts requests per engagement; the value is parsed "
+            "and reported here, but it is not enforced"
+        ),
     },
     "data_handling.external_transmission_allowed": {
         # Governs CVE enrichment's outbound lookup. Model-provider calls and

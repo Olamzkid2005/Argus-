@@ -465,10 +465,34 @@ def _reduce_observation_recorded(memory: EngagementMemory, event: ContinuityEven
         "source_tool": event.payload.get("source_tool", event.tool),
         "sequence": event.sequence,
     }
-    if not any(
-        item.get("kind") == kind and item.get("value") == value for item in memory.observations
-    ):
+    existing = next(
+        (
+            item
+            for item in memory.observations
+            if item.get("kind") == kind and item.get("value") == value
+        ),
+        None,
+    )
+    if existing is None:
         _append_capped(memory.observations, observation, MAX_OBSERVATIONS)
+    else:
+        # Keep the first record and add the later source. A duplicate is
+        # evidence that another tool/pass saw the same thing, not a reason to
+        # erase where it was first seen.
+        sources = list(existing.get("sources") or [])
+        first = {
+            "source_tool": existing.get("source_tool", ""),
+            "sequence": existing.get("sequence"),
+        }
+        if not sources:
+            sources.append(first)
+        candidate = {
+            "source_tool": observation.get("source_tool", ""),
+            "sequence": observation.get("sequence"),
+        }
+        if candidate not in sources:
+            sources.append(candidate)
+        existing["sources"] = sources
     if kind == "endpoint" and value not in memory.discovered_endpoints:
         _append_capped(memory.discovered_endpoints, value, MAX_OBSERVATIONS)
     elif kind == "parameter" and value not in memory.discovered_parameters:
