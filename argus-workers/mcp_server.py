@@ -2173,7 +2173,7 @@ class MCPServer:
             self.session_store.set_continuity(
                 session_id, continuity.identity.continuity_id
             )
-            recovery = continuity.recover()
+            recovery = continuity.recover(phase=params.get("phase"))
             if recovery.reason.startswith("continuity unavailable"):
                 return {
                     "error": recovery.reason,
@@ -2227,6 +2227,13 @@ class MCPServer:
                     "authorization": recovery.scope.reference(),
                     "done": True,
                 }
+
+        if recovery is not None:
+            # The only durable memory the session may use. It is already
+            # filtered; an absent packet means none was established.
+            self.session_store.set_memory_context(
+                session_id, recovery.memory_context or ""
+            )
 
         restored_plan = None
         if (
@@ -2407,6 +2414,18 @@ class MCPServer:
             "outstanding_action": (
                 recovery.outstanding_action if recovery is not None else None
             ),
+            # The only durable memory a model may receive. It is rendered from
+            # the filtered view after a completed invalidation pass; absent when
+            # that could not be established.
+            "memory_context": (
+                recovery.memory_context if recovery is not None else None
+            ),
+            "memory_context_available": bool(
+                recovery is not None and recovery.memory_context is not None
+            ),
+            "snapshot_verified": (
+                recovery.snapshot_verified if recovery is not None else None
+            ),
             "plan": plan["tool_order"],
             "reasoning": plan["reasoning"],
             "phase": params.get("phase", ""),
@@ -2534,6 +2553,7 @@ class MCPServer:
             decision_repo=_agent_decision_repo(),
             engagement_id=getattr(session, "engagement_id", "") or None,
             phase=_canonical_phase_name(session.phase),
+            continuity_context=getattr(session, "memory_context", ""),
         )
         recon_context = self._recon_context_for(session)
         task = f"{session.phase}: {session.target}"
@@ -3115,6 +3135,7 @@ class MCPServer:
                 llm_client=llm_client,
                 engagement_id=engagement_id,
                 decision_repo=decision_repo,
+                continuity_context=getattr(session, "memory_context", ""),
             )
         except Exception as e:
             logger.debug(
@@ -3129,6 +3150,7 @@ class MCPServer:
                 engagement_id=engagement_id,
                 decision_repo=decision_repo,
                 phase=phase,
+                continuity_context=getattr(session, "memory_context", ""),
             )
 
         # Register the driver-eligible tools beyond the phase pipeline, so a
@@ -4296,8 +4318,10 @@ def main():
     # The setup is idempotent — if celery_app already initialized it,
     # this call is a no-op.
     from tracing import setup_tracing
+    from utils.logging_utils import setup_logging as setup_redaction
 
     setup_tracing()
+    setup_redaction()
 
     logging.basicConfig(
         level=logging.INFO,

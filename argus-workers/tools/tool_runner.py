@@ -42,7 +42,11 @@ from tools.process_ownership import get_process_registry
 from tools.tool_utils import env_for_declared_vars
 from tracing import ExecutionSpan, StructuredLogger
 from utils.error_hints import build_error_hint
-from utils.logging_utils import ScanLogger
+from utils.logging_utils import (
+    ScanLogger,
+    redact_string,
+    redact_tool_arguments,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -448,7 +452,7 @@ class ToolRunner:
         )
         result = UnifiedToolResult(
             tool_name=tool,
-            command=[tool, *args],
+            command=[tool, *redact_tool_arguments(args)],
             target=self._extract_target(args) or "",
             status=ToolStatus.SKIPPED,
             error_type="MissingCredentials",
@@ -955,7 +959,7 @@ class ToolRunner:
                 )
                 result = UnifiedToolResult.not_installed(
                     tool,
-                    command=[tool] + args,
+                    command=[tool] + redact_tool_arguments(args),
                     target=self._extract_target(args) or "",
                     reason=reason,
                 )
@@ -972,7 +976,7 @@ class ToolRunner:
                 )
                 result = UnifiedToolResult.not_installed(
                     tool,
-                    command=[tool_path] + args,
+                    command=[tool_path] + redact_tool_arguments(args),
                     target=self._extract_target(args) or "",
                 )
                 result.mark_finished()
@@ -1059,7 +1063,7 @@ class ToolRunner:
                 try:
                     self.logger.log_tool_executed(
                         tool_name=tool,
-                        arguments=args,
+                        arguments=redact_tool_arguments(args),
                         duration_ms=duration_ms,
                         success=success,
                         return_code=proc_result.returncode,
@@ -1069,7 +1073,7 @@ class ToolRunner:
 
                 tool_result = UnifiedToolResult(
                     tool_name=tool,
-                    command=[tool_path] + args,
+                    command=[tool_path] + redact_tool_arguments(args),
                     target="",
                     status=ToolStatus.SUCCESS
                     if (
@@ -1126,7 +1130,7 @@ class ToolRunner:
                 # Log timeout
                 self.logger.log_tool_executed(
                     tool_name=tool,
-                    arguments=args,
+                    arguments=redact_tool_arguments(args),
                     duration_ms=duration_ms,
                     success=False,
                     return_code=-1,
@@ -1149,7 +1153,7 @@ class ToolRunner:
 
                 return UnifiedToolResult(
                     tool_name=tool,
-                    command=[tool_path] + args,
+                    command=[tool_path] + redact_tool_arguments(args),
                     status=ToolStatus.TIMEOUT,
                     stderr=f"Tool execution timed out after {timeout} seconds",
                     exit_code=-1,
@@ -1173,7 +1177,7 @@ class ToolRunner:
                 # Log error
                 self.logger.log_tool_executed(
                     tool_name=tool,
-                    arguments=args,
+                    arguments=redact_tool_arguments(args),
                     duration_ms=duration_ms,
                     success=False,
                     return_code=-1,
@@ -1195,13 +1199,14 @@ class ToolRunner:
                         "Failed to generate error hint for exception", exc_info=True
                     )
 
+                safe_error = redact_string(str(e))
                 return UnifiedToolResult(
                     tool_name=tool,
-                    command=[tool_path] + args,
+                    command=[tool_path] + redact_tool_arguments(args),
                     status=ToolStatus.EXCEPTION,
-                    stderr=str(e),
+                    stderr=safe_error,
                     exit_code=-1,
-                    error_message=str(e),
+                    error_message=safe_error,
                 )
 
     def _run_bounded(
@@ -1311,7 +1316,7 @@ class ToolRunner:
 
             result = UnifiedToolResult.not_installed(
                 tool,
-                command=[tool] + args,
+                command=[tool] + redact_tool_arguments(args),
                 target=self._extract_target(args) or "",
                 reason=shadowing_diagnostic(tool),
             )
@@ -1531,7 +1536,7 @@ class ToolRunner:
         slog.tool_complete(tool, success=returncode == 0, duration_ms=duration_ms)
         return UnifiedToolResult(
             tool_name=tool,
-            command=[tool_path] + args,
+            command=[tool_path] + redact_tool_arguments(args),
             status=ToolStatus.TIMEOUT
             if timed_out
             else ToolStatus.SUCCESS

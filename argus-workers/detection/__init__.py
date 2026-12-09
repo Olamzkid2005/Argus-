@@ -32,7 +32,13 @@ from .cve import (
     merge_intel,
 )
 from .footprint import build_footprint, render_markdown
-from .mapping import MAPPING_LIMITATIONS, map_finding, map_findings
+from .mapping import (
+    MAPPING_LIMITATIONS,
+    OBSERVATION_RULES,
+    map_finding,
+    map_findings,
+    map_observations,
+)
 from .products import collect_products, parse_technology
 from .vocabulary import (
     CATALOG_PATH,
@@ -54,6 +60,7 @@ __all__ = [
     "EXTERNAL_DATA_NOTE",
     "MAPPING_KINDS",
     "MAPPING_LIMITATIONS",
+    "OBSERVATION_RULES",
     "PREDICATE_KINDS",
     "EnrichmentOutcome",
     "MappingRule",
@@ -70,6 +77,7 @@ __all__ = [
     "load_vocabulary",
     "map_finding",
     "map_findings",
+    "map_observations",
     "merge_blocks",
     "merge_intel",
     "normalize_finding_type",

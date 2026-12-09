@@ -1,13 +1,17 @@
-"""
-MemoryRetriever — 3-tier memory retrieval for agent prompts.
+"""Ephemeral execution context for agent prompts — not evidence-gated memory.
 
 Architecture:
-- Short-term: EngagementState.observations (replaces ReActAgent.history)
-- Medium-term: agent_decision_log table (compressed reasoning summaries)
-- Long-term: target_profiles table (historical findings and patterns)
+- Short-term: EngagementState.observations (the current run's recent work)
+- Medium-term: agent_decision_log (an audit log of prior decisions)
+- Long-term: target_profiles (cross-engagement history, never proof)
 
-The retriever is called by the agent loop before prompt building to inject
-relevant context from all three tiers.
+This module deliberately does **not** read ``agent/continuity_memory.py``. The
+durable, evidence-gated continuity view is produced by
+``agent/continuity_session.py::RecoveryOutcome.usable_memory`` after an
+invalidation pass. A prompt that needs durable knowledge must use that view; a
+target profile is background history and must never be presented as a verified
+finding. The headings below say so explicitly so a model cannot mistake the
+two.
 """
 
 import logging
@@ -73,7 +77,10 @@ class MemoryRetriever:
                 role = obs.get("role", "?")
                 content = obs.get("content", "")[:200]
                 recent.append(f"[{role}]: {content}")
-            parts.append("=== RECENT OBSERVATIONS ===\n" + "\n".join(recent[-4:]))
+            parts.append(
+                "=== RECENT EXECUTION OBSERVATIONS (this run, unverified) ===\n"
+                + "\n".join(recent[-4:])
+            )
 
         # Medium-term: compressed from decision_snapshots
         medium = self._get_medium_term(state)
@@ -85,7 +92,8 @@ class MemoryRetriever:
                 snapshot_summaries.append(f"  - {tool}: {reasoning}")
             if snapshot_summaries:
                 parts.append(
-                    "=== PRIOR DECISIONS ===\n" + "\n".join(snapshot_summaries)
+                    "=== PRIOR DECISIONS (AUDIT LOG, NOT EVIDENCE) ===\n"
+                    + "\n".join(snapshot_summaries)
                 )
 
         # Long-term: target profile highlights
@@ -101,7 +109,10 @@ class MemoryRetriever:
             if hot:
                 summary_parts.append(f"Hot endpoints: {', '.join(hot)}")
             if summary_parts:
-                parts.append("=== TARGET HISTORY ===\n" + " | ".join(summary_parts))
+                parts.append(
+                    "=== TARGET HISTORY (CROSS-ENGAGEMENT, NOT VERIFIED EVIDENCE) ===\n"
+                    + " | ".join(summary_parts)
+                )
 
         combined = "\n\n".join(parts)
 

@@ -222,6 +222,25 @@ class ToolDefinition:
     #: behaviour it describes cannot drift apart.
     heads_up: tuple[str, ...] = ()
 
+    #: Declared capabilities this tool is allowed to exercise. Descriptive
+    #: only: the dispatcher does not grant permissions from this list.
+    permissions: tuple[str, ...] = ()
+
+    #: Declared shape of the tool's output (for example ``findings``,
+    #: ``observations``). Empty means the registry cannot derive it.
+    output_schema: tuple[str, ...] = ()
+
+    #: Observable side effects (``network_traffic``, ``writes_files``, ...).
+    side_effects: tuple[str, ...] = ()
+
+    #: Credentials or roles the tool needs. Empty means not declared; it is
+    #: not a claim that the tool is unauthenticated.
+    auth_requirements: tuple[str, ...] = ()
+
+    #: Behavioural prerequisites the planner must satisfy before dispatch
+    #: (for example ``resolver_list``, ``authorized_scope``).
+    prerequisites: tuple[str, ...] = ()
+
     #: Estimated cost per invocation in USD
     estimated_cost: float | None = None
 
@@ -248,6 +267,30 @@ class ToolDefinition:
 
     #: Optional static metadata (vendor, version, download URL, etc.)
     metadata: ToolMetadata | None = None
+
+    def registry_metadata(self) -> dict[str, object]:
+        """Return declared tool metadata, marking what was never declared.
+
+        ``enforcement`` is ``descriptive_only``: none of these fields grant
+        permissions or bypass scope/policy checks. An empty list is reported as
+        ``not_declared`` so a consumer cannot mistake silence for "no effect".
+        """
+
+        def declared(values: tuple[str, ...]) -> list[str]:
+            return list(values) if values else ["not_declared"]
+
+        return {
+            "permissions": declared(self.permissions),
+            "input_schema": (
+                "derived:parameters" if self.parameters else "not_declared"
+            ),
+            "output_schema": declared(self.output_schema),
+            "side_effects": declared(self.side_effects),
+            "auth_requirements": declared(self.auth_requirements),
+            "prerequisites": declared(self.prerequisites),
+            "heads_up": list(self.heads_up_notes()),
+            "enforcement": "descriptive_only",
+        }
 
     def heads_up_notes(self) -> tuple[str, ...]:
         """Return this tool's operational warnings, authored entries first.

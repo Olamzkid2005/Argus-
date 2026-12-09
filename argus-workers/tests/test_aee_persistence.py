@@ -107,7 +107,7 @@ class TestExecutionPersistence:
         log_text = (store.base_dir / ref["log_path"]).read_text("utf-8")
         assert secret not in persisted
         assert secret not in log_text
-        assert "****" in persisted
+        assert "[REDACTED]" in persisted
 
     def test_manifest_verification_detects_tampering(self, tmp_path):
         store = build_bundle(tmp_path).store

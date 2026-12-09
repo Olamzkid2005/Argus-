@@ -317,6 +317,62 @@ def _dedup_fingerprint(engagement_id: str, fp: str) -> bool:
         return True
 
 
+def _finding_fingerprint(normalized: dict) -> str:
+    """Identity of one finding for live emission dedup.
+
+    The source tool is deliberately excluded: the same finding reported by two
+    tools is the same observation, and the second tool's provenance is appended
+    to the index instead of producing a second row. Payload, parameter and
+    method are included so two distinct vulnerabilities on one endpoint never
+    collapse.
+    """
+    payload = (
+        normalized.get("payload")
+        or normalized.get("evidence", {}).get("payload")
+        or normalized.get("evidence", {}).get("parameter")
+    )
+    if isinstance(payload, (dict, list)):
+        payload = json.dumps(payload, sort_keys=True, default=str)
+    return "|".join(
+        str(value or "")
+        for value in (
+            normalized.get("type"),
+            normalized.get("endpoint"),
+            str(normalized.get("method") or "").upper(),
+            normalized.get("parameter"),
+            payload,
+        )
+    )
+
+
+def _dedup_with_provenance(
+    engagement_id: str, normalized: dict, tool_name: str
+) -> bool:
+    """Return True when this is the first emission; always record provenance."""
+    fp = _finding_fingerprint(normalized)
+    is_new = _dedup_fingerprint(engagement_id, fp)
+    try:
+        from agent.observation_index import get_observation_index
+
+        get_observation_index().record(
+            engagement_id,
+            kind="finding",
+            value=str(normalized.get("title") or normalized.get("endpoint") or fp),
+            source_tool=str(normalized.get("source_tool") or tool_name or ""),
+            endpoint=str(normalized.get("endpoint") or ""),
+            method=str(normalized.get("method") or ""),
+            parameter=str(normalized.get("parameter") or ""),
+            payload=normalized.get("payload"),
+            finding_type=str(normalized.get("type") or ""),
+            contract_id=str(normalized.get("contract_id") or ""),
+            target=str(normalized.get("endpoint") or ""),
+            detail="emitted finding",
+        )
+    except Exception as exc:  # noqa: BLE001 - a projection must not stop a scan
+        logger.debug("Observation provenance unavailable for %s: %s", tool_name, exc)
+    return is_new
+
+
 _streaming_tools: dict[str, dict] = {
     "dalfox": {"flag": "--json", "json_lines": True},
     "sqlmap": {"flag": "--output-format=json", "json_lines": False, "batch_json": True},
@@ -387,8 +443,7 @@ def _parse_line_buffer(ctx, tool_name, line_buffer, all_findings):
         if isinstance(item, dict):
             normalized = ctx._normalize_finding(item, tool_name)
             if normalized:
-                fp = f"{normalized.get('type')}|{normalized.get('endpoint')}|{normalized.get('source_tool', tool_name)}"
-                if not _dedup_fingerprint(ctx.engagement_id, fp):
+                if not _dedup_with_provenance(ctx.engagement_id, normalized, tool_name):
                     continue
                 emit_finding_rt(ctx.engagement_id, normalized, tool_name)
                 all_findings.append(normalized)
@@ -436,8 +491,7 @@ def _run_scan_tool(
                 for p in parsed:
                     normalized = ctx._normalize_finding(p, tool_name)
                     if normalized:
-                        fp = f"{normalized.get('type')}|{normalized.get('endpoint')}|{normalized.get('source_tool', tool_name)}"
-                        if not _dedup_fingerprint(ctx.engagement_id, fp):
+                        if not _dedup_with_provenance(ctx.engagement_id, normalized, tool_name):
                             continue
                         emit_finding_rt(ctx.engagement_id, normalized, tool_name)
                         all_findings.append(normalized)
@@ -665,8 +719,9 @@ def execute_scan_tools(
                 normalized = ctx._normalize_finding(validated, "nuclei")
                 if normalized:
                     # In-flight dedup: check fingerprint before emitting
-                    fp = f"{normalized.get('type')}|{normalized.get('endpoint')}|{normalized.get('source_tool', 'nuclei')}"
-                    if not _dedup_fingerprint(ctx.engagement_id, fp):
+                    if not _dedup_with_provenance(
+                        ctx.engagement_id, normalized, "nuclei"
+                    ):
                         return
                     # Emit in real-time as nuclei streams findings
                     emit_finding_rt(ctx.engagement_id, normalized, "nuclei")
@@ -701,8 +756,9 @@ def execute_scan_tools(
                     return True
                 normalized = ctx._normalize_finding(finding, tool_name)
                 if normalized:
-                    fp = f"{normalized.get('type')}|{normalized.get('endpoint')}|{normalized.get('source_tool', tool_name)}"
-                    if not _dedup_fingerprint(ctx.engagement_id, fp):
+                    if not _dedup_with_provenance(
+                        ctx.engagement_id, normalized, tool_name
+                    ):
                         return True
                     emit_finding_rt(ctx.engagement_id, normalized, tool_name)
                     all_findings.append(normalized)
@@ -1281,8 +1337,7 @@ def execute_scan_tools(
             for af in ai_findings:
                 normalized = ctx._normalize_finding(af, "ai_vuln_scanner")
                 if normalized:
-                    fp = f"{normalized.get('type')}|{normalized.get('endpoint')}|ai_vuln_scanner"
-                    if not _dedup_fingerprint(ctx.engagement_id, fp):
+                    if not _dedup_with_provenance(ctx.engagement_id, normalized, "ai_vuln_scanner"):
                         continue
                     emit_finding_rt(ctx.engagement_id, normalized, "ai_vuln_scanner")
                     all_findings.append(normalized)
@@ -1364,8 +1419,9 @@ def execute_scan_tools(
                 for wf in ws_findings:
                     normalized = ctx._normalize_finding(wf, "websocket_scanner")
                     if normalized:
-                        fp = f"{normalized.get('type')}|{normalized.get('endpoint')}|websocket_scanner"
-                        if not _dedup_fingerprint(ctx.engagement_id, fp):
+                        if not _dedup_with_provenance(
+                            ctx.engagement_id, normalized, "websocket_scanner"
+                        ):
                             continue
                         emit_finding_rt(
                             ctx.engagement_id, normalized, "websocket_scanner"

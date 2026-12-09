@@ -608,6 +608,51 @@ def _verification_items(
     return items
 
 
+def _observation_items(
+    rows: Iterable[Mapping[str, Any]], *, default_target: str = ""
+) -> list[PriorWorkItem]:
+    """Prior observations are context, never proof that work is complete.
+
+    An observation can name an endpoint or parameter without a test having run.
+    Marking it ``completed=False`` keeps it visible to the planning path while
+    ensuring it can never suppress a legitimate retest.
+    """
+    items: list[PriorWorkItem] = []
+    for row in rows:
+        payload = row.get("payload") or {}
+        if not isinstance(payload, Mapping):
+            payload = {}
+        kind = str(payload.get("kind") or "")
+        value = str(payload.get("value") or "")
+        target = _record_target(
+            payload.get("target"), value, default_target=default_target
+        )
+        endpoint = value if kind == "endpoint" else str(payload.get("endpoint") or "")
+        parameter = value if kind == "parameter" else ""
+        items.append(
+            PriorWorkItem(
+                key=work_key(
+                    tool=str(payload.get("source_tool") or row.get("tool") or ""),
+                    target=target or endpoint,
+                    endpoint=endpoint,
+                    method=str(payload.get("method") or ""),
+                    parameter=parameter,
+                ),
+                kind="observation",
+                target=target,
+                endpoint=endpoint,
+                method=str(payload.get("method") or ""),
+                parameter=parameter,
+                tool=str(payload.get("source_tool") or row.get("tool") or ""),
+                completed=False,
+                verified=False,
+                source="continuity_journal",
+                recorded_at=str(row.get("recorded_at") or ""),
+            )
+        )
+    return items
+
+
 def _action_items(
     rows: Iterable[Mapping[str, Any]], *, default_target: str = ""
 ) -> list[PriorWorkItem]:
@@ -769,6 +814,31 @@ def default_verifications_reader(engagement_id: str) -> list[dict]:
         return [dict(zip(columns, row, strict=False)) for row in cursor.fetchall()]
 
 
+def default_observations_reader(engagement_id: str) -> list[dict]:
+    """Observation events from the durable continuity journal (read-only)."""
+    from agent.continuity_repository import (
+        OBSERVATION_RECORDED,
+        open_continuity_journal,
+    )
+
+    journal = open_continuity_journal()
+    try:
+        events = journal.events(engagement_id, event_types=[OBSERVATION_RECORDED])
+    finally:
+        try:
+            journal.close()
+        except Exception:  # pragma: no cover - best-effort cleanup
+            pass
+    return [
+        {
+            "tool": event.tool,
+            "payload": dict(event.payload),
+            "recorded_at": str(getattr(event, "recorded_at", "") or ""),
+        }
+        for event in events
+    ]
+
+
 def default_actions_reader(engagement_id: str) -> list[dict]:
     """Completed actions from the durable continuity journal (read-only).
 
@@ -883,6 +953,7 @@ class ReadOnlyPreGate:
         findings_reader: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
         verifications_reader: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
         actions_reader: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
+        observations_reader: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
         scope_resolver: Callable[[str], Any] | None = None,
     ) -> None:
         self._findings_reader = findings_reader or default_findings_reader
@@ -890,6 +961,7 @@ class ReadOnlyPreGate:
             verifications_reader or default_verifications_reader
         )
         self._actions_reader = actions_reader or default_actions_reader
+        self._observations_reader = observations_reader or default_observations_reader
         self._scope_resolver = scope_resolver
 
     # -- scope --
@@ -952,6 +1024,12 @@ class ReadOnlyPreGate:
         )
         sources.append(status)
         prior.extend(_action_items(action_rows, default_target=target))
+
+        observation_rows, status = _read_with(
+            "continuity_observations", self._observations_reader, engagement_id
+        )
+        sources.append(status)
+        prior.extend(_observation_items(observation_rows, default_target=target))
 
         for source in sources:
             if not source.ok:
