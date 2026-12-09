@@ -892,15 +892,18 @@ class TestFindingPromoter:
         from tools.verification.finding_promoter import promote_finding
 
         finding = {"id": "1", "confidence": 0.5}
-        # Confirmation needs a reproduction, a reference to audit and the
-        # versioned contract that ran (Stage 4.1 / P6); a bare reproduction is
-        # only recorded as such.
+        contract = contract_by_id("sql-injection-differential-response")
+        # Confirmation needs a reproduction, a reference to audit, the
+        # versioned contract that ran and a real-HTTP attestation
+        # (Stage 4.1 / P6); a bare reproduction is only recorded as such.
         result = promote_finding(
             finding,
             0.9,
             True,
             evidence_refs=["evidence/pkg-1/har.har"],
-            contract=contract_by_id("sql-injection-differential-response"),
+            contract=contract,
+            verifier_version=contract.verifier_version,
+            real_http=True,
         )
         assert result["status"] == "CONFIRMED"
         assert result["proof_status"] == "reproduced"

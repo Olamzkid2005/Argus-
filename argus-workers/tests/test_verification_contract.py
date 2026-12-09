@@ -71,6 +71,7 @@ def test_promotion_requires_a_reproduction_with_captured_proof():
         True,
         evidence_refs=["evidence/f-1.png"],
         contract=SQLI_CONTRACT,
+        real_http=True,
     )
     assert confirmed["status"] == "CONFIRMED"
 
@@ -82,6 +83,17 @@ def test_promotion_requires_a_reproduction_with_captured_proof():
 
     unsupported = promote_finding(dict(FINDING), 0.95, True, supported=False)
     assert unsupported["status"] != "CONFIRMED"
+
+    # A reproduction with no real-HTTP attestation is not a target
+    # interaction, so it cannot confirm either.
+    mocked = promote_finding(
+        dict(FINDING),
+        0.95,
+        True,
+        evidence_refs=["evidence/f-1.png"],
+        contract=SQLI_CONTRACT,
+    )
+    assert mocked["status"] != "CONFIRMED"
 
 
 def test_status_vocabulary_is_canonical():
@@ -112,6 +124,14 @@ def test_verification_agent_carries_status_and_proof_into_the_finding():
 
 def test_persistence_canonicalises_a_verifier_verdict():
     svc = FindingPersistenceService("eng-d1", finding_repo=None)
+    proof = {
+        "real_http": True,
+        "verification_contract_id": SQLI_CONTRACT.contract_id,
+        "verification_contract_version": SQLI_CONTRACT.version,
+        "verifier_id": SQLI_CONTRACT.verifier_id,
+        "verifier_version": SQLI_CONTRACT.verifier_version,
+        "verification_timestamp": "2026-12-03T00:00:00+00:00",
+    }
     lowered = {
         "type": "XSS",
         "severity": "HIGH",
@@ -119,11 +139,23 @@ def test_persistence_canonicalises_a_verifier_verdict():
         "status": "confirmed",
         "verification_status": "confirmed",
         "source_tool": "verification_agent",
-        "evidence": {"verification_status": "CONFIRMED", "artifacts": [{"path": "e.png"}]},
+        "evidence": {
+            "verification_status": "CONFIRMED",
+            "artifacts": [{"path": "e.png"}],
+            **proof,
+        },
     }
     processed = svc._preprocess([lowered])[0]
     assert processed["status"] == "CONFIRMED"
     assert processed["verification_status"] == "CONFIRMED"
+
+    # Canonicalisation is not authorization: the same lowercase verdict
+    # without real-HTTP provenance does not bypass the gate.
+    unproven = {**lowered, "endpoint": "http://lab.local/z", "evidence": {
+        "verification_status": "CONFIRMED",
+        "artifacts": [{"path": "e.png"}],
+    }}
+    assert svc._preprocess([unproven])[0]["status"] == "PENDING"
 
     unknown = {
         "type": "XSS",
@@ -143,6 +175,7 @@ def test_preprocess_keeps_proof_evidence_for_the_graph_gate():
         True,
         evidence_refs=["evidence/f-1.png"],
         contract=SQLI_CONTRACT,
+        real_http=True,
     )
     finding = {
         "type": promoted["type"],
@@ -209,7 +242,12 @@ class TestStatusSurvivesPersistence:
     def test_confirmed_with_provenance_survives_a_reload(self):
         repo = self._repo()
         promoted = promote_finding(
-            dict(FINDING), 0.95, True, evidence_refs=["evidence/f-1.png"]
+            dict(FINDING),
+            0.95,
+            True,
+            evidence_refs=["evidence/f-1.png"],
+            contract=SQLI_CONTRACT,
+            real_http=True,
         )
         evidence = evidence_with_proof(promoted, base={})
         finding_id = repo.create_finding(
