@@ -366,3 +366,11 @@ def test_evidence_limitations_are_preserved_in_the_result() -> None:
         evidence(limitations=("run_id_does_not_scope_execution_rows",))
     )
     assert result.limitations == ("run_id_does_not_scope_execution_rows",)
+
+
+def test_cve_match_without_verification_is_never_verified_coverage() -> None:
+    """A CVE finding is an observation, not a proof of verified coverage."""
+    result = service().evaluate(
+        evidence(findings=(finding("f-cve", "CVE"),))
+    )
+    assert all(record.verified is False for record in result.records)

@@ -75,11 +75,23 @@ DEFERRED_METRICS = (
     "the surviving row is stored, so the merged attempts cannot be counted",
     "per_pass_metrics: no assessment-pass identity exists; `phase` is reused "
     "on resume and timestamps cannot separate two workers",
-    "provider_model_breakdown: the values exist only at call time and are "
-    "logged; `agent_decisions` has no provider or model column",
     "per_finding_tokens: no row links a token to a finding; the ledger is "
     "engagement-scoped",
 )
+
+_DECISIONS_SQL = """
+    SELECT phase,
+           COALESCE(llm_provider, 'unknown') AS provider,
+           COALESCE(llm_model, 'unknown') AS model,
+           COUNT(*) AS decisions,
+           COALESCE(SUM(input_tokens), 0) AS input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(cost_usd), 0) AS cost_usd
+    FROM agent_decisions
+    WHERE engagement_id = %s::uuid
+    GROUP BY phase, provider, model
+    ORDER BY phase, provider, model
+"""
 
 _ENGAGEMENT_SQL = """
     SELECT started_at, completed_at
@@ -248,6 +260,19 @@ class ToolHealth:
 
 
 @dataclass(frozen=True)
+class ProviderModelBreakdown:
+    """Provider/model/phase attribution from agent decisions.
+
+    Legacy rows have NULL provider/model and are grouped as ``unknown``; that
+    is an honest label, not a claim about the model that ran.
+    """
+
+    available: bool = False
+    reason: str = ""
+    rows: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
 class AssessmentMetrics:
     """The v1 report: persisted, engagement-scoped and honest about scope."""
 
@@ -304,6 +329,11 @@ class AssessmentMetrics:
     unscoped_tool_metric_rows: MetricValue = field(
         default_factory=lambda: MetricValue.unavailable(
             REASON_NOT_COMPUTED, label="unscoped_tool_metric_rows"
+        )
+    )
+    provider_model: ProviderModelBreakdown = field(
+        default_factory=lambda: ProviderModelBreakdown(
+            available=False, reason=REASON_NOT_COMPUTED
         )
     )
     unsupported_metrics: tuple[str, ...] = DEFERRED_METRICS
@@ -387,6 +417,7 @@ def _unavailable(engagement_id: str, reason: str) -> AssessmentMetrics:
         unscoped_tool_metric_rows=MetricValue.unavailable(
             reason, label="unscoped_tool_metric_rows"
         ),
+        provider_model=ProviderModelBreakdown(available=False, reason=reason),
     )
 
 
@@ -461,6 +492,9 @@ def compute_assessment_metrics(
 
             cursor.execute(_BUDGET_SQL, (engagement_id,))
             budget = cursor.fetchone()
+
+            cursor.execute(_DECISIONS_SQL, (engagement_id,))
+            decision_rows = cursor.fetchall()
     except Exception as exc:  # noqa: BLE001 - a report must not fail a caller
         logger.warning(
             "Assessment metrics unavailable for engagement %s: %s",
@@ -477,6 +511,7 @@ def compute_assessment_metrics(
         tool_rows=tool_rows,
         unscoped=unscoped,
         budget=budget,
+        decision_rows=decision_rows,
     )
 
 
@@ -489,6 +524,7 @@ def _build(
     tool_rows: list[tuple[Any, ...]],
     unscoped: MetricValue,
     budget: tuple[Any, ...] | None,
+    decision_rows: list[tuple[Any, ...]] | None = None,
 ) -> AssessmentMetrics:
     """Assemble the report from the engagement-scoped rows already fetched."""
     attempts_by_finding: dict[str, list[dict[str, Any]]] = {}
@@ -611,6 +647,7 @@ def _build(
     tools = _tool_health(tool_rows, unscoped)
     budget_metrics = _budget_metrics(budget, verified)
     time_metric = _time_to_first_verified(started_at, first_verified)
+    provider_model = _provider_model_breakdown(decision_rows or [])
 
     return AssessmentMetrics(
         engagement_id=engagement_id,
@@ -626,7 +663,32 @@ def _build(
         tokens_per_verified_finding=budget_metrics["tokens_per_verified_finding"],
         time_to_first_verified_seconds=time_metric,
         unscoped_tool_metric_rows=unscoped,
+        provider_model=provider_model,
     )
+
+
+def _provider_model_breakdown(
+    rows: list[tuple[Any, ...]],
+) -> ProviderModelBreakdown:
+    """Group persisted decisions by phase/provider/model."""
+    if not rows:
+        return ProviderModelBreakdown(
+            available=False, reason="no_agent_decisions"
+        )
+    entries = []
+    for phase, provider, model, decisions, input_tokens, output_tokens, cost in rows:
+        entries.append(
+            {
+                "phase": str(phase or ""),
+                "provider": str(provider or "unknown"),
+                "model": str(model or "unknown"),
+                "decisions": int(decisions or 0),
+                "input_tokens": int(input_tokens or 0),
+                "output_tokens": int(output_tokens or 0),
+                "cost_usd": float(cost or 0),
+            }
+        )
+    return ProviderModelBreakdown(available=True, rows=tuple(entries))
 
 
 def _surface_counts(

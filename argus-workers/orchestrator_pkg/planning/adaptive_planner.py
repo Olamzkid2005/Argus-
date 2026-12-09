@@ -422,7 +422,13 @@ class AdaptiveWorkflowPlanner:
             lines.append(f"    {phase.description}")
             lines.append(f"    Reason: {phase.activation_reason}")
             for task in phase.tools:
-                lines.append(f"    Tool: {task.tool_name} — {task.description}")
+                line = f"    Tool: {task.tool_name} — {task.description}"
+                if not task.admitted:
+                    line += (
+                        " [DUPLICATE WORK — planning guidance only: "
+                        f"{task.duplicate_reason or 'already completed'}]"
+                    )
+                lines.append(line)
             if phase.triggers:
                 lines.append(f"    Follow-up: {', '.join(phase.triggers)}")
             lines.append("")
@@ -621,6 +627,32 @@ class AdaptiveWorkflowPlanner:
             plan.phases = self._order_phases(plan.phases)
             plan.summary += f"; triggered: {', '.join(p.name for p in new_phases)}"
 
+        return plan
+
+    @staticmethod
+    def apply_duplicate_decisions(plan: WorkflowPlan, decisions) -> WorkflowPlan:
+        """Annotate planned tasks with the Phase 7 duplicate-work verdict.
+
+        The gate is advisory: it never removes a task, never authorizes one and
+        never overrides scope or policy. A duplicate is marked so the planner
+        and the operator can see it; an unverified prior attempt stays admitted
+        and can be retested.
+        """
+        by_index = {decision.step.index: decision for decision in decisions}
+        index = 0
+        for phase in plan.phases:
+            for task in phase.tools:
+                decision = by_index.get(index)
+                index += 1
+                if decision is None:
+                    continue
+                task.admitted = not decision.duplicate
+                task.duplicate_reason = decision.reason if decision.duplicate else ""
+                task.duplicate_of = (
+                    decision.existing.source
+                    if decision.duplicate and decision.existing is not None
+                    else ""
+                )
         return plan
 
     @staticmethod

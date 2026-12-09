@@ -23,6 +23,13 @@ export const AiSurfaceToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const AiVulnScannerToolSpec: RegistryToolSpec = {
@@ -38,6 +45,13 @@ export const AiVulnScannerToolSpec: RegistryToolSpec = {
     phases: ["analyze"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const AlterxToolSpec: RegistryToolSpec = {
@@ -53,6 +67,13 @@ export const AlterxToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const AmassToolSpec: RegistryToolSpec = {
@@ -68,6 +89,13 @@ export const AmassToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const ApiSpecToolSpec: RegistryToolSpec = {
@@ -83,6 +111,13 @@ export const ApiSpecToolSpec: RegistryToolSpec = {
     phases: ["scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const ArjunToolSpec: RegistryToolSpec = {
@@ -98,6 +133,13 @@ export const ArjunToolSpec: RegistryToolSpec = {
     phases: ["scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const AssessmentOrchestratorToolSpec: RegistryToolSpec = {
@@ -113,6 +155,13 @@ export const AssessmentOrchestratorToolSpec: RegistryToolSpec = {
     phases: ["analyze"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target", "not parallel-safe: runs serially with other tools"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const AttackPathGeneratorToolSpec: RegistryToolSpec = {
@@ -128,6 +177,13 @@ export const AttackPathGeneratorToolSpec: RegistryToolSpec = {
     phases: ["analyze"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target", "not parallel-safe: runs serially with other tools"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const AttackSurfaceMapperToolSpec: RegistryToolSpec = {
@@ -143,6 +199,13 @@ export const AttackSurfaceMapperToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const BanditToolSpec: RegistryToolSpec = {
@@ -158,6 +221,13 @@ export const BanditToolSpec: RegistryToolSpec = {
     phases: ["repo_scan"],
     risk: "low",
     findingsExitCodes: [1],
+    headsUp: ["read-only: analyses local files and sends no traffic to the target host"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const BrakemanToolSpec: RegistryToolSpec = {
@@ -173,6 +243,13 @@ export const BrakemanToolSpec: RegistryToolSpec = {
     phases: ["repo_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["read-only: analyses local files and sends no traffic to the target host"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const BrowserSecurityOperatorToolSpec: RegistryToolSpec = {
@@ -188,6 +265,13 @@ export const BrowserSecurityOperatorToolSpec: RegistryToolSpec = {
     phases: ["scan", "deep_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target", "not parallel-safe: runs serially with other tools"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const BucketUploadToolSpec: RegistryToolSpec = {
@@ -203,6 +287,13 @@ export const BucketUploadToolSpec: RegistryToolSpec = {
     phases: ["scan", "deep_scan"],
     risk: "medium",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const ChaosToolSpec: RegistryToolSpec = {
@@ -218,6 +309,13 @@ export const ChaosToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const CloudEnumToolSpec: RegistryToolSpec = {
@@ -233,6 +331,13 @@ export const CloudEnumToolSpec: RegistryToolSpec = {
     phases: ["recon", "scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const CloudMetadataProbeToolSpec: RegistryToolSpec = {
@@ -248,6 +353,13 @@ export const CloudMetadataProbeToolSpec: RegistryToolSpec = {
     phases: ["post_exploit"],
     risk: "high",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target", "not parallel-safe: runs serially with other tools"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const CommixToolSpec: RegistryToolSpec = {
@@ -263,6 +375,13 @@ export const CommixToolSpec: RegistryToolSpec = {
     phases: ["scan"],
     risk: "high",
     findingsExitCodes: [],
+    headsUp: ["--crawl=2 makes the tool fetch up to two levels of the target's pages to find injection points", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const CoverageReportToolSpec: RegistryToolSpec = {
@@ -278,6 +397,13 @@ export const CoverageReportToolSpec: RegistryToolSpec = {
     phases: ["analyze", "report"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const DalfoxToolSpec: RegistryToolSpec = {
@@ -293,6 +419,13 @@ export const DalfoxToolSpec: RegistryToolSpec = {
     phases: ["scan", "deep_scan"],
     risk: "medium",
     findingsExitCodes: [1],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const DnsxToolSpec: RegistryToolSpec = {
@@ -308,6 +441,13 @@ export const DnsxToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const EngagementAnalyticsEngineToolSpec: RegistryToolSpec = {
@@ -323,6 +463,13 @@ export const EngagementAnalyticsEngineToolSpec: RegistryToolSpec = {
     phases: ["analyze", "report"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const EslintToolSpec: RegistryToolSpec = {
@@ -338,6 +485,13 @@ export const EslintToolSpec: RegistryToolSpec = {
     phases: ["repo_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["read-only: analyses local files and sends no traffic to the target host"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const EvidenceIntelligenceEngineToolSpec: RegistryToolSpec = {
@@ -353,6 +507,13 @@ export const EvidenceIntelligenceEngineToolSpec: RegistryToolSpec = {
     phases: ["analyze", "report"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const ExecutiveReportGeneratorToolSpec: RegistryToolSpec = {
@@ -368,6 +529,13 @@ export const ExecutiveReportGeneratorToolSpec: RegistryToolSpec = {
     phases: ["report"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target", "not parallel-safe: runs serially with other tools"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const FfufToolSpec: RegistryToolSpec = {
@@ -383,6 +551,13 @@ export const FfufToolSpec: RegistryToolSpec = {
     phases: ["recon", "scan", "deep_scan"],
     risk: "medium",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const FindingCorrelationEngineToolSpec: RegistryToolSpec = {
@@ -398,6 +573,13 @@ export const FindingCorrelationEngineToolSpec: RegistryToolSpec = {
     phases: ["analyze"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target", "not parallel-safe: runs serially with other tools"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const FindingVerifierToolSpec: RegistryToolSpec = {
@@ -413,6 +595,13 @@ export const FindingVerifierToolSpec: RegistryToolSpec = {
     phases: ["deep_scan", "analyze"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const GauToolSpec: RegistryToolSpec = {
@@ -428,6 +617,13 @@ export const GauToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const GithubEndpointsToolSpec: RegistryToolSpec = {
@@ -443,6 +639,13 @@ export const GithubEndpointsToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const GitleaksToolSpec: RegistryToolSpec = {
@@ -458,6 +661,13 @@ export const GitleaksToolSpec: RegistryToolSpec = {
     phases: ["repo_scan"],
     risk: "low",
     findingsExitCodes: [1],
+    headsUp: ["read-only: analyses local files and sends no traffic to the target host"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const GosecToolSpec: RegistryToolSpec = {
@@ -473,6 +683,13 @@ export const GosecToolSpec: RegistryToolSpec = {
     phases: ["repo_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["read-only: analyses local files and sends no traffic to the target host"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const GospiderToolSpec: RegistryToolSpec = {
@@ -488,6 +705,13 @@ export const GospiderToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const GraphqlToolSpec: RegistryToolSpec = {
@@ -503,6 +727,13 @@ export const GraphqlToolSpec: RegistryToolSpec = {
     phases: ["scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const HttpxToolSpec: RegistryToolSpec = {
@@ -518,6 +749,13 @@ export const HttpxToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const InfrastructureSecurityAnalyzerToolSpec: RegistryToolSpec = {
@@ -533,6 +771,13 @@ export const InfrastructureSecurityAnalyzerToolSpec: RegistryToolSpec = {
     phases: ["repo_scan", "analyze"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const JwtToolToolSpec: RegistryToolSpec = {
@@ -548,6 +793,13 @@ export const JwtToolToolSpec: RegistryToolSpec = {
     phases: ["scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const KatanaToolSpec: RegistryToolSpec = {
@@ -563,6 +815,13 @@ export const KatanaToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const ListToolSpec: RegistryToolSpec = {
@@ -578,6 +837,13 @@ export const ListToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const LlmExploitSampleToolSpec: RegistryToolSpec = {
@@ -593,6 +859,13 @@ export const LlmExploitSampleToolSpec: RegistryToolSpec = {
     phases: ["deep_scan", "post_exploit"],
     risk: "high",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const LlmPolyglotToolSpec: RegistryToolSpec = {
@@ -608,6 +881,13 @@ export const LlmPolyglotToolSpec: RegistryToolSpec = {
     phases: ["scan", "deep_scan"],
     risk: "medium",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const LoginToolSpec: RegistryToolSpec = {
@@ -623,6 +903,13 @@ export const LoginToolSpec: RegistryToolSpec = {
     phases: ["scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target", "not parallel-safe: runs serially with other tools"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const MasscanToolSpec: RegistryToolSpec = {
@@ -638,6 +925,13 @@ export const MasscanToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "high",
     findingsExitCodes: [],
+    headsUp: ["raw sockets need root or CAP_NET_RAW; without them the shim falls back to naabu (TCP connect)", "produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const NaabuToolSpec: RegistryToolSpec = {
@@ -653,6 +947,13 @@ export const NaabuToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "medium",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const NiktoToolSpec: RegistryToolSpec = {
@@ -668,6 +969,13 @@ export const NiktoToolSpec: RegistryToolSpec = {
     phases: ["recon", "scan", "deep_scan"],
     risk: "medium",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const NmapToolSpec: RegistryToolSpec = {
@@ -683,6 +991,13 @@ export const NmapToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "medium",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const NpmAuditToolSpec: RegistryToolSpec = {
@@ -698,6 +1013,13 @@ export const NpmAuditToolSpec: RegistryToolSpec = {
     phases: ["repo_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["read-only: reads the manifest and queries the public package registry, not the target host", "produces unverified observations that need investigation"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const NucleiToolSpec: RegistryToolSpec = {
@@ -713,6 +1035,13 @@ export const NucleiToolSpec: RegistryToolSpec = {
     phases: ["scan", "deep_scan"],
     risk: "medium",
     findingsExitCodes: [1],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const PhpcsToolSpec: RegistryToolSpec = {
@@ -728,6 +1057,13 @@ export const PhpcsToolSpec: RegistryToolSpec = {
     phases: ["repo_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["read-only: analyses local files and sends no traffic to the target host"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const PipAuditToolSpec: RegistryToolSpec = {
@@ -743,6 +1079,13 @@ export const PipAuditToolSpec: RegistryToolSpec = {
     phases: ["repo_scan"],
     risk: "low",
     findingsExitCodes: [1],
+    headsUp: ["read-only: reads the manifest and queries the public package registry, not the target host", "produces unverified observations that need investigation"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const PlaywrightBolaToolSpec: RegistryToolSpec = {
@@ -758,6 +1101,13 @@ export const PlaywrightBolaToolSpec: RegistryToolSpec = {
     phases: ["scan", "deep_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const PlaywrightPrivescToolSpec: RegistryToolSpec = {
@@ -773,6 +1123,13 @@ export const PlaywrightPrivescToolSpec: RegistryToolSpec = {
     phases: ["scan", "deep_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const PlaywrightXssToolSpec: RegistryToolSpec = {
@@ -788,6 +1145,13 @@ export const PlaywrightXssToolSpec: RegistryToolSpec = {
     phases: ["scan", "deep_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const RegisterToolSpec: RegistryToolSpec = {
@@ -803,6 +1167,13 @@ export const RegisterToolSpec: RegistryToolSpec = {
     phases: ["scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target", "not parallel-safe: runs serially with other tools"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const S3scannerToolSpec: RegistryToolSpec = {
@@ -818,6 +1189,13 @@ export const S3scannerToolSpec: RegistryToolSpec = {
     phases: ["recon", "scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const SecureCodeIntelligenceEngineToolSpec: RegistryToolSpec = {
@@ -833,6 +1211,13 @@ export const SecureCodeIntelligenceEngineToolSpec: RegistryToolSpec = {
     phases: ["source_analysis", "analyze", "repo_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target", "not parallel-safe: runs serially with other tools"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const SemgrepToolSpec: RegistryToolSpec = {
@@ -848,6 +1233,13 @@ export const SemgrepToolSpec: RegistryToolSpec = {
     phases: ["repo_scan"],
     risk: "low",
     findingsExitCodes: [1],
+    headsUp: ["read-only: analyses local files and sends no traffic to the target host"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const SessionHijackToolSpec: RegistryToolSpec = {
@@ -863,6 +1255,13 @@ export const SessionHijackToolSpec: RegistryToolSpec = {
     phases: ["deep_scan", "post_exploitation"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const ShufflednsToolSpec: RegistryToolSpec = {
@@ -878,6 +1277,13 @@ export const ShufflednsToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["mass-resolves through the bundled resolver list (wordlists/resolvers.txt)", "produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const Sn1perToolSpec: RegistryToolSpec = {
@@ -893,6 +1299,13 @@ export const Sn1perToolSpec: RegistryToolSpec = {
     phases: ["scan", "deep_scan"],
     risk: "high",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const SourceMapExtractorToolSpec: RegistryToolSpec = {
@@ -908,6 +1321,13 @@ export const SourceMapExtractorToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["retrieves JavaScript and source maps only from the authorized target origin", "recovered JavaScript is data; it is never executed", "suspected credential values are withheld from observations and reports", "produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const SpotbugsToolSpec: RegistryToolSpec = {
@@ -923,6 +1343,13 @@ export const SpotbugsToolSpec: RegistryToolSpec = {
     phases: ["repo_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["read-only: analyses local files and sends no traffic to the target host"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const SqliPolyglotToolSpec: RegistryToolSpec = {
@@ -938,6 +1365,13 @@ export const SqliPolyglotToolSpec: RegistryToolSpec = {
     phases: ["scan", "deep_scan"],
     risk: "medium",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const SqlmapToolSpec: RegistryToolSpec = {
@@ -953,6 +1387,13 @@ export const SqlmapToolSpec: RegistryToolSpec = {
     phases: ["scan", "deep_scan"],
     risk: "high",
     findingsExitCodes: [],
+    headsUp: ["declares the database_exfiltration capability: treat any extracted data as sensitive evidence", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const SubfinderToolSpec: RegistryToolSpec = {
@@ -968,6 +1409,13 @@ export const SubfinderToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const TestsslToolSpec: RegistryToolSpec = {
@@ -983,6 +1431,13 @@ export const TestsslToolSpec: RegistryToolSpec = {
     phases: ["scan"],
     risk: "medium",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const ThreatIntelligenceAggregatorToolSpec: RegistryToolSpec = {
@@ -998,6 +1453,13 @@ export const ThreatIntelligenceAggregatorToolSpec: RegistryToolSpec = {
     phases: ["recon", "analyze"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const TrivyToolSpec: RegistryToolSpec = {
@@ -1013,6 +1475,13 @@ export const TrivyToolSpec: RegistryToolSpec = {
     phases: ["repo_scan"],
     risk: "medium",
     findingsExitCodes: [1],
+    headsUp: ["read-only: analyses local files and sends no traffic to the target host"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const UncoverToolSpec: RegistryToolSpec = {
@@ -1028,6 +1497,13 @@ export const UncoverToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const VerificationAgentToolSpec: RegistryToolSpec = {
@@ -1043,6 +1519,13 @@ export const VerificationAgentToolSpec: RegistryToolSpec = {
     phases: ["deep_scan", "analyze"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target", "not parallel-safe: runs serially with other tools"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const VulnerabilityKnowledgeEngineToolSpec: RegistryToolSpec = {
@@ -1058,6 +1541,13 @@ export const VulnerabilityKnowledgeEngineToolSpec: RegistryToolSpec = {
     phases: ["analyze"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const Wafw00fToolSpec: RegistryToolSpec = {
@@ -1073,6 +1563,13 @@ export const Wafw00fToolSpec: RegistryToolSpec = {
     phases: ["recon", "scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const WaybackurlsToolSpec: RegistryToolSpec = {
@@ -1088,6 +1585,13 @@ export const WaybackurlsToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const WebScannerToolSpec: RegistryToolSpec = {
@@ -1103,6 +1607,13 @@ export const WebScannerToolSpec: RegistryToolSpec = {
     phases: ["analyze", "scan", "deep_scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const WhatwebToolSpec: RegistryToolSpec = {
@@ -1118,6 +1629,13 @@ export const WhatwebToolSpec: RegistryToolSpec = {
     phases: ["recon"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const WorkflowIntelligenceEngineToolSpec: RegistryToolSpec = {
@@ -1133,6 +1651,13 @@ export const WorkflowIntelligenceEngineToolSpec: RegistryToolSpec = {
     phases: ["analyze", "report"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 export const WpscanToolSpec: RegistryToolSpec = {
@@ -1148,6 +1673,13 @@ export const WpscanToolSpec: RegistryToolSpec = {
     phases: ["scan"],
     risk: "low",
     findingsExitCodes: [],
+    headsUp: ["produces unverified observations that need investigation", "may send network traffic to the target"],
+    permissions: ["not_declared"],
+    outputSchema: ["not_declared"],
+    sideEffects: ["not_declared"],
+    authRequirements: ["not_declared"],
+    prerequisites: ["not_declared"],
+    metadataEnforcement: "descriptive_only",
   }
 
 /** Every executable tool's spec, for permission rulesets. */

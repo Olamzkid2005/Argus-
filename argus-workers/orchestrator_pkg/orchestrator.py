@@ -931,6 +931,43 @@ class Orchestrator:
             self._adaptive_plan = AdaptiveWorkflowPlanner.deduplicate_tools(
                 self._adaptive_plan
             )
+            # Phase 7/10: annotate steps that repeat completed work in the
+            # recorded history. This is planning guidance only; it cannot
+            # authorize, widen scope or remove a step, and an unverified prior
+            # attempt remains eligible for retesting.
+            try:
+                from runtime.pre_gate import run_pre_gate
+
+                proposed = [
+                    {
+                        "tool": task.tool_name,
+                        "target": self._adaptive_plan.target_url,
+                        "phase": phase.name,
+                    }
+                    for phase in self._adaptive_plan.phases
+                    for task in phase.tools
+                ]
+                duplicate_report = run_pre_gate(
+                    self.engagement_id,
+                    target=self._adaptive_plan.target_url or "",
+                    proposed_steps=proposed,
+                )
+                self._adaptive_plan = (
+                    AdaptiveWorkflowPlanner.apply_duplicate_decisions(
+                        self._adaptive_plan, duplicate_report.decisions
+                    )
+                )
+                duplicate_count = len(duplicate_report.duplicates)
+                if duplicate_count:
+                    slog.info(
+                        "Adaptive plan: %d step(s) repeat completed work "
+                        "(planning guidance only; not authorization)",
+                        duplicate_count,
+                    )
+            except Exception as _dup_err:  # noqa: BLE001 - planning must not fail
+                logger.debug(
+                    "Duplicate-work planning context unavailable: %s", _dup_err
+                )
             # Pre-format the plan text for LLM agent consumption
             self._adaptive_plan_text = self._adaptive_planner.format_plan_for_agent(
                 self._adaptive_plan

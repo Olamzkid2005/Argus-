@@ -43,6 +43,9 @@ class AgentDecisionRepository:
         was_fallback: bool = False,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
+        llm_provider: str | None = None,
+        llm_model: str | None = None,
+        assessment_pass_id: str | None = None,
     ) -> str | None:
         """
         Insert one row into agent_decisions.
@@ -70,8 +73,9 @@ class AgentDecisionRepository:
                     INSERT INTO agent_decisions
                         (engagement_id, phase, iteration, tool_selected,
                          arguments, reasoning, was_fallback,
-                         input_tokens, output_tokens, cost_usd)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                         input_tokens, output_tokens, cost_usd,
+                         llm_provider, llm_model, assessment_pass_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id
                     """,
                     (
@@ -85,6 +89,9 @@ class AgentDecisionRepository:
                         input_tokens,
                         output_tokens,
                         cost,
+                        llm_provider,
+                        llm_model,
+                        assessment_pass_id,
                     ),
                 )
                 row = cursor.fetchone()

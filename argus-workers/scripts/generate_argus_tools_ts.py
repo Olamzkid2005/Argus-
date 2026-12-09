@@ -125,6 +125,24 @@ def _emit_spec(tool) -> str:
     lines.append(f"    risk: {_ts_string(str(tool.risk_level or 'unclassified'))},")
     codes = _findings_codes(tool)
     lines.append(f"    findingsExitCodes: [{', '.join(str(c) for c in codes)}],")
+
+    def ts_list(values) -> str:
+        return ", ".join(_ts_string(str(v)) for v in (values or ()))
+
+    metadata = tool.registry_metadata()
+    lines.append(f"    headsUp: [{ts_list(tool.heads_up_notes())}],")
+    lines.append(f"    permissions: [{ts_list(metadata['permissions'])}],")
+    lines.append(
+        f"    outputSchema: [{ts_list(metadata['output_schema'])}],"
+    )
+    lines.append(f"    sideEffects: [{ts_list(metadata['side_effects'])}],")
+    lines.append(
+        f"    authRequirements: [{ts_list(metadata['auth_requirements'])}],"
+    )
+    lines.append(
+        f"    prerequisites: [{ts_list(metadata['prerequisites'])}],"
+    )
+    lines.append('    metadataEnforcement: "descriptive_only",')
     lines.append("  }")
     return "\n".join(lines)
 
