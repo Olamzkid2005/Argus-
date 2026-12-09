@@ -885,6 +885,111 @@ class Orchestrator:
 
         return all_findings
 
+    def _apply_pre_gate_context(self, plan, slog):
+        """Attach the Phase 7 duplicate-work verdict to *plan*, recording the outcome.
+
+        The gate is planning guidance only: it cannot authorize, widen scope or
+        remove a step. What this method adds is visibility (Phase 11 / P-I). An
+        evaluation that raises, returns nothing usable or reports a partial
+        inspection is recorded on the plan, emitted at ``warning`` and written to
+        the audit log, because a plan with no duplicate annotations is otherwise
+        indistinguishable from a plan whose recorded history was searched and
+        found clean.
+
+        Nothing here can turn an evaluation failure into permission: a failure
+        leaves every task's admission exactly as it was, and the scope and
+        engagement-policy gates stay the only execution authorities. A denial is
+        recorded as ``denied`` — a verdict, not an evaluation failure.
+        """
+        from orchestrator_pkg.planning.adaptive_planner import AdaptiveWorkflowPlanner
+        from runtime.pre_gate import (
+            PRE_GATE_DENIED,
+            PreGateEvaluation,
+            record_pre_gate_evaluation,
+            run_pre_gate,
+        )
+
+        operation = "run_pre_gate"
+        target = getattr(plan, "target_url", "") or ""
+        try:
+            proposed = [
+                {
+                    "tool": task.tool_name,
+                    "target": plan.target_url,
+                    "phase": phase.name,
+                }
+                for phase in plan.phases
+                for task in phase.tools
+            ]
+            duplicate_report = run_pre_gate(
+                self.engagement_id,
+                target=target,
+                proposed_steps=proposed,
+            )
+            evaluation = PreGateEvaluation.from_result(
+                self.engagement_id,
+                duplicate_report,
+                operation=operation,
+                target=target,
+            )
+            if evaluation.report_produced:
+                plan = AdaptiveWorkflowPlanner.apply_duplicate_decisions(
+                    plan, duplicate_report.decisions
+                )
+        except Exception as _pre_gate_err:  # noqa: BLE001 - planning must not fail
+            evaluation = PreGateEvaluation.failed(
+                self.engagement_id,
+                operation=operation,
+                exc=_pre_gate_err,
+                target=target,
+            )
+
+        # Recording is the point of this method and must never cost the plan, so
+        # a bug here is reported at ``warning`` instead of propagating. That is
+        # still not a silent path: the message names the failure.
+        try:
+            plan.record_pre_gate(evaluation.to_dict())
+        except Exception as _record_err:  # noqa: BLE001 - keep the plan intact
+            logger.warning(
+                "Could not record the pre-gate outcome for engagement %s: %s",
+                self.engagement_id,
+                _record_err,
+            )
+            return plan
+
+        if evaluation.degraded:
+            slog.warning(
+                "Duplicate-work pre-gate %s (%s): %s — continuing without "
+                "duplicate context. This is a guidance failure, not an "
+                "authorization.",
+                evaluation.status,
+                evaluation.category or "unknown",
+                evaluation.detail or evaluation.reason or "no detail",
+            )
+            logger.warning(
+                "Pre-gate %s for engagement %s (%s): %s",
+                evaluation.status,
+                self.engagement_id,
+                evaluation.category or "unknown",
+                evaluation.detail or evaluation.reason or "no detail",
+            )
+            record_pre_gate_evaluation(self.engagement_id, evaluation)
+        elif evaluation.status == PRE_GATE_DENIED:
+            # A denial is a verdict the scope authority owns and already records;
+            # repeat it, do not relabel it as an evaluation failure.
+            slog.info(
+                "Duplicate-work pre-gate ran but the engagement is not "
+                "authorized: %s",
+                evaluation.reason or "not authorized",
+            )
+        elif evaluation.duplicate_count:
+            slog.info(
+                "Adaptive plan: %d step(s) repeat completed work "
+                "(planning guidance only; not authorization)",
+                evaluation.duplicate_count,
+            )
+        return plan
+
     def run_scan(self, job: dict) -> dict:
         slog = ScanLogger("orchestrator", engagement_id=self.engagement_id)
         slog.tool_start(
@@ -934,39 +1039,16 @@ class Orchestrator:
             # Phase 7/10: annotate steps that repeat completed work in the
             # recorded history. This is planning guidance only; it cannot
             # authorize, widen scope or remove a step, and an unverified prior
-            # attempt remains eligible for retesting.
+            # attempt remains eligible for retesting. Phase 11 / P-I: the
+            # outcome — including a failed or partial evaluation — is recorded on
+            # the plan and in the audit log rather than only debug-logged.
             try:
-                from runtime.pre_gate import run_pre_gate
-
-                proposed = [
-                    {
-                        "tool": task.tool_name,
-                        "target": self._adaptive_plan.target_url,
-                        "phase": phase.name,
-                    }
-                    for phase in self._adaptive_plan.phases
-                    for task in phase.tools
-                ]
-                duplicate_report = run_pre_gate(
-                    self.engagement_id,
-                    target=self._adaptive_plan.target_url or "",
-                    proposed_steps=proposed,
+                self._adaptive_plan = self._apply_pre_gate_context(
+                    self._adaptive_plan, slog
                 )
-                self._adaptive_plan = (
-                    AdaptiveWorkflowPlanner.apply_duplicate_decisions(
-                        self._adaptive_plan, duplicate_report.decisions
-                    )
-                )
-                duplicate_count = len(duplicate_report.duplicates)
-                if duplicate_count:
-                    slog.info(
-                        "Adaptive plan: %d step(s) repeat completed work "
-                        "(planning guidance only; not authorization)",
-                        duplicate_count,
-                    )
             except Exception as _dup_err:  # noqa: BLE001 - planning must not fail
-                logger.debug(
-                    "Duplicate-work planning context unavailable: %s", _dup_err
+                logger.warning(
+                    "Duplicate-work pre-gate stage failed: %s", _dup_err
                 )
             # Pre-format the plan text for LLM agent consumption
             self._adaptive_plan_text = self._adaptive_planner.format_plan_for_agent(

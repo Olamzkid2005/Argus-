@@ -43,6 +43,7 @@ Add new phases by appending to PHASE_DEFINITIONS. Each definition requires:
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,6 +66,14 @@ _EXECUTION_COVERAGE_NOTE = (
     "caller recorded phase outcomes (see WorkflowPlan.record_execution). "
     "Absence of data is not evidence that no phase ran."
 )
+
+#: Pre-gate outcomes that are a failure or an uncertainty rather than a result.
+#: Mirrors the vocabulary in :mod:`runtime.pre_gate`; kept as literals so the
+#: planner does not import the gate (the plan outlives the gate's execution),
+#: and a status outside the set is treated as not degraded rather than silently
+#: promoting an unknown state to success — the coverage report always shows the
+#: raw ``pre_gate`` record as well.
+_DEGRADED_PRE_GATE_STATUSES = frozenset({"failed", "incomplete"})
 
 
 # ── Data Structures ────────────────────────────────────────────────────
@@ -108,6 +117,8 @@ class WorkflowPlan:
         total_phases: Number of phases in the plan.
         activated_phases: Number of phases that were activated (vs. skipped).
         skipped_phases: Phase names that were evaluated but not activated, with reasons.
+        pre_gate: The Phase 7 duplicate-work evaluation that produced this plan's
+            duplicate annotations (see :meth:`record_pre_gate`).
     """
 
     phases: list[TestingPhase] = field(default_factory=list)
@@ -120,6 +131,45 @@ class WorkflowPlan:
     # phase name -> "completed" | "failed" | "skipped". Activation is not
     # execution — a phase can be activated (planned) without ever running.
     executed: dict[str, str] = field(default_factory=dict)
+    #: Outcome of the pre-gate evaluation (Phase 11 / P-I). ``None`` means the
+    #: gate did not run. A failed or uncertain evaluation is recorded here
+    #: rather than dropped: a plan with no duplicate annotations would otherwise
+    #: be indistinguishable from a plan whose recorded history was searched and
+    #: found clean.
+    pre_gate: dict[str, Any] | None = None
+
+    def record_pre_gate(self, outcome: Mapping[str, Any]) -> dict[str, Any]:
+        """Record the pre-gate evaluation outcome, replacing the previous one.
+
+        One slot, not an append log: the plan is a snapshot of this run's
+        planning state, and a stale failure left next to a fresh success (or the
+        reverse) would let a reader take the wrong verdict. ``attempts`` records
+        that the gate was evaluated more than once, so a repeated pass is visible
+        without stacking duplicate records.
+
+        The record is observability, never permission: nothing here can mark a
+        tool task admitted, and a caller must not read ``authorized`` from this
+        dict as an execution decision — the scope and engagement-policy gates
+        remain the only authorities.
+        """
+        if not isinstance(outcome, Mapping):
+            raise TypeError("a pre-gate outcome must be a mapping")
+        if not outcome.get("status"):
+            raise ValueError("a pre-gate outcome must name its status")
+        previous = self.pre_gate or {}
+        record = dict(outcome)
+        record["attempts"] = int(previous.get("attempts", 0)) + 1
+        self.pre_gate = record
+        return record
+
+    def _pre_gate_report(self) -> dict[str, Any]:
+        """The pre-gate outcome in the shape the coverage report exposes."""
+        record = dict(self.pre_gate) if self.pre_gate else None
+        degraded = bool(record) and record.get("status") in _DEGRADED_PRE_GATE_STATUSES
+        return {
+            "pre_gate": record,
+            "degradations": [record] if degraded else [],
+        }
 
     def record_execution(self, phase_name: str, status: str = "completed") -> None:
         """Record the outcome of running a plan phase.
@@ -169,6 +219,7 @@ class WorkflowPlan:
                 "execution_coverage_pct": None,
                 "execution_coverage_status": "unavailable",
                 "execution_coverage_note": _EXECUTION_COVERAGE_NOTE,
+                **self._pre_gate_report(),
                 "summary": self.summary,
             }
         activated_names = [p.name for p in self.phases]
@@ -202,6 +253,7 @@ class WorkflowPlan:
             "execution_coverage_note": (
                 None if observed else _EXECUTION_COVERAGE_NOTE
             ),
+            **self._pre_gate_report(),
             "summary": self.summary,
         }
 
