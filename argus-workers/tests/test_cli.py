@@ -36,6 +36,8 @@ class TestBuildParser:
             # Phase 4 — command surface
             "scope", "surface", "recon", "chain", "diff", "triage", "remember",
             "memory-gc",
+            # Execution timeline
+            "timeline",
         }
 
     def test_main_no_command_prints_help(self):
