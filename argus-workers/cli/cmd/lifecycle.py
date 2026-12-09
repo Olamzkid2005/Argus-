@@ -158,20 +158,41 @@ def _print_pre_gate(payload: dict) -> None:
 
 
 def _cmd_pre_gate(args: argparse.Namespace, engagement_id: str) -> int:
-    from runtime.pre_gate import run_pre_gate
+    from runtime.pre_gate import (
+        PreGateEvaluation,
+        record_pre_gate_evaluation,
+        run_pre_gate,
+    )
 
     steps = []
     for raw in getattr(args, "step", None) or []:
         tool, _, endpoint = raw.partition(":")
         steps.append({"tool": tool, "arguments": {"endpoint": endpoint}})
+    target = getattr(args, "target", "") or ""
     try:
         report = run_pre_gate(
             engagement_id,
-            target=getattr(args, "target", "") or "",
+            target=target,
             proposed_steps=steps,
         )
     except Exception as exc:  # noqa: BLE001 — reported, not hidden
-        print(f"error: pre-gate failed: {exc}")
+        # Phase 11 / P-I: the same structured record the orchestrator writes, so
+        # a failed evaluation is auditable from the CLI too. A non-zero exit here
+        # is the fail-closed part: an evaluation that did not happen is not a
+        # clean history.
+        evaluation = PreGateEvaluation.failed(
+            engagement_id,
+            operation="cli.pre_gate",
+            exc=exc,
+            target=target,
+        )
+        record_pre_gate_evaluation(
+            engagement_id, evaluation, enforcement_point="cli.pre_gate"
+        )
+        print(
+            "error: pre-gate failed: "
+            f"[{evaluation.category}] {evaluation.detail}"
+        )
         return 2
     payload = report.to_dict()
     if getattr(args, "json", False):

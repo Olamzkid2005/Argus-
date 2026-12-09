@@ -3665,28 +3665,47 @@ class MCPServer:
         steps repeat completed work. It performs no active testing and writes
         nothing; ``active_testing_performed`` is always false.
         """
-        from runtime.pre_gate import run_pre_gate
+        from runtime.pre_gate import (
+            PreGateEvaluation,
+            record_pre_gate_evaluation,
+            run_pre_gate,
+        )
 
         params = params or {}
         engagement_id = str(params.get("engagement_id") or "")
         if not engagement_id:
             return {"error": "engagement_id is required", "read_only": True}
         steps = params.get("proposed_steps") or params.get("steps") or []
+        target = str(params.get("target") or "")
         try:
             report = run_pre_gate(
                 engagement_id,
-                target=str(params.get("target") or ""),
+                target=target,
                 objective=str(params.get("objective") or ""),
                 proposed_steps=steps,
             )
         except ValueError as exc:
             return {"error": str(exc), "read_only": True}
         except Exception as exc:  # noqa: BLE001 — reported, not hidden
+            # Phase 11 / P-I: the failure carries the same structured record the
+            # orchestrator writes, and is recorded in the audit log. It never
+            # becomes an empty ("nothing found") report.
+            evaluation = PreGateEvaluation.failed(
+                engagement_id,
+                operation="mcp.engagement_pre_gate",
+                exc=exc,
+                target=target,
+            )
+            record_pre_gate_evaluation(
+                engagement_id, evaluation, enforcement_point="mcp.engagement_pre_gate"
+            )
             logger.warning("Pre-gate failed for %s: %s", engagement_id, exc)
             return {
                 "error": f"pre-gate failed: {exc}",
                 "read_only": True,
                 "active_testing_performed": False,
+                "authorized": False,
+                "evaluation": evaluation.to_dict(),
             }
         return report.to_dict()
 
