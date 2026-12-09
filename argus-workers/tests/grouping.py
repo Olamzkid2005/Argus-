@@ -123,6 +123,10 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_security_coverage_engine.py": ("security", "reporting"),
     "test_security_coverage_aggregation.py": ("reporting",),
     "test_security_coverage_security.py": ("security",),
+    # Source-map discovery is recon; extraction and artifact integrity are
+    # tool execution concerns. The parser feeds the scan pipeline.
+    "test_source_map_extraction.py": ("tools", "recon"),
+    "test_source_map_methodology.py": ("tools", "recon"),
     "test_security_coverage_repository.py": ("database", "reporting"),
     "test_coverage_cli.py": ("reporting",),
     "test_commix.py": ("tools", "scanning"),

@@ -1,0 +1,44 @@
+name: source_map_extractor
+command: python3
+description: "Discover JavaScript assets through authorized execution, retrieve each bundle's source map, validate it independently, recover original sources with hashes and persist them as engagement artifacts. Returns hypotheses, never confirmed vulnerabilities. Artifacts are task-scoped when task_id is supplied; otherwise they use a dedicated source-map run id."
+args:
+  - argus-workers/tools/scripts/source_map_shim.py
+parameters:
+  - name: target
+    type: string
+    description: "Authorized target base URL"
+    required: true
+    flag: "--target"
+  - name: engagement_id
+    type: string
+    description: "Engagement id used for scope re-checks and artifact storage"
+    required: false
+    flag: "--engagement-id"
+  - name: task_id
+    type: string
+    description: "Optional owning AEE task id; omit for a dedicated source-map artifact run"
+    required: false
+    flag: "--task-id"
+  - name: js_url
+    type: string
+    description: "Additional JavaScript URL from existing reconnaissance"
+    required: false
+    flag: "--js-url"
+  - name: max_bundles
+    type: integer
+    description: "Maximum JavaScript assets to retrieve"
+    required: false
+    flag: "--max-bundles"
+    default: 8
+capabilities:
+  - source_map_extraction
+  - web_recon
+signal_quality: CANDIDATE
+risk_level: low
+priority: 74
+cost: low
+timeout: 300
+heads_up:
+  - "retrieves JavaScript and source maps only from the authorized target origin"
+  - "recovered JavaScript is data; it is never executed"
+  - "suspected credential values are withheld from observations and reports"
