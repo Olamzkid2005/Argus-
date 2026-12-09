@@ -116,6 +116,23 @@ export ARGUS_ZWORD_BIN="$HOME/.local/share/argus-zword/bin/zword"
 export ARGUS_ZWORD_MCP_BIN="$HOME/.local/share/argus-zword/bin/zword-mcp"
 ```
 
+All three work on their own. The resolution contract is one table,
+`DECLARED_BINARY_ENV_OVERRIDES` in `argus-workers/tools/tool_utils.py` (mirrored
+by `DECLARED_DEPENDENCY_ENV_OVERRIDES` in
+`Argus-Tui/packages/opencode/src/tool/argus-tools.ts`), and every gate reads it:
+
+1. `ARGUS_ZWORD_BIN`, when set, must name an executable file — otherwise Zword
+   is reported unavailable. A bad override never falls back to a different
+   build on `PATH`.
+2. Otherwise the search path is `ARGUS_EXTRA_PATH` followed by the inherited
+   `PATH` (the same order the worker resolves with).
+
+That single answer is used by the Zword adapter, the declarative registry (and
+so the MCP server's `list_tools` and `call_tool`), the worker's launch check,
+the native TUI runner and the doctor. An explicit `ARGUS_ZWORD_BIN` therefore
+produces the same verdict everywhere: a healthy adapter and nine tools the
+planner will actually schedule.
+
 | Variable | Meaning | Default |
 |---|---|---|
 | `ARGUS_ZWORD_BIN` | absolute path to `zword` | resolved on (augmented) `PATH` |

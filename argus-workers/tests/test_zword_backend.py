@@ -139,7 +139,7 @@ def test_missing_binary_is_reported_without_raising(data_dir):
     install = zword_backend.detect_install()
 
     assert install.available is False
-    assert "not found on PATH" in (install.reason or "")
+    assert "zword executable not found" in (install.reason or "")
     assert zword_backend.is_available() is False
 
 
@@ -193,7 +193,7 @@ def test_selection_falls_back_when_zword_is_missing(data_dir):
     decision = zword_backend.select_backend("decompile", artifact_size=1024)
 
     assert decision["backend"] == "existing"
-    assert "not found on PATH" in decision["reason"]
+    assert "zword executable not found" in decision["reason"]
 
 
 def test_selection_respects_the_size_budget(fake_zword):

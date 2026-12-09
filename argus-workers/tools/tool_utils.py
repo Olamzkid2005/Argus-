@@ -471,6 +471,53 @@ def resolve_tool_binary(
     return candidates[0]
 
 
+#: Declared dependency name -> environment variable that may name its
+#: executable. A dependency resolves as: that variable (when it names an
+#: executable file), else the augmented PATH.
+#:
+#: One table, because three gates must reach the same verdict. The registry's
+#: availability reason, the MCP server's launch check and an adapter's own
+#: detection each answer "can this tool run?", and when they disagree an
+#: explicitly configured binary produces a healthy adapter behind tools the
+#: planner silently filtered out. ``zword`` is the first declared dependency
+#: configured this way; adding another is one entry here plus its own adapter.
+DECLARED_BINARY_ENV_OVERRIDES: dict[str, str] = {
+    "zword": "ARGUS_ZWORD_BIN",
+}
+
+
+def resolve_declared_binary(name: str) -> str | None:
+    """Full path to a *declared dependency*'s executable, or None.
+
+    An explicit override is authoritative and fail-closed: when the variable is
+    set but does not name an executable file, the dependency is unavailable
+    rather than silently resolving to a different build on PATH. With no
+    override, resolution is the augmented PATH (``ARGUS_EXTRA_PATH``, Go bin,
+    venv, inherited PATH), i.e. the same search the child process runs with.
+    """
+    env_var = DECLARED_BINARY_ENV_OVERRIDES.get(name, "")
+    override = os.environ.get(env_var, "").strip() if env_var else ""
+    if override:
+        candidate = Path(override).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        logger.warning("%s=%r does not name an executable file; %r is unavailable", env_var, override, name)
+        return None
+    return resolve_tool_binary(name)
+
+
+def is_declared_binary_available(name: str) -> bool:
+    """True when a declared dependency resolves to an executable.
+
+    Only a dependency with an override entry takes the new path; every other
+    one keeps answering through :func:`is_tool_available`, so this contract
+    widens nothing that already worked.
+    """
+    if name not in DECLARED_BINARY_ENV_OVERRIDES:
+        return is_tool_available(name)
+    return resolve_declared_binary(name) is not None
+
+
 def is_tool_available(tool_name: str, extra_dirs: list[str] | None = None) -> bool:
     """Check if a tool binary is available on the system or augmented PATH.
 
@@ -559,7 +606,7 @@ def _tool_launch_problem(
     missing = [
         str(dep)
         for dep in (dependencies or ())
-        if str(dep).strip() and not is_tool_available(str(dep))
+        if str(dep).strip() and not is_declared_binary_available(str(dep))
     ]
     if missing:
         formatted = ", ".join(repr(dep) for dep in missing)

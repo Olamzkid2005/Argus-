@@ -206,10 +206,23 @@ _VERSION_RE = re.compile(r"(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?)")
 def _resolve_binary(env_var: str, name: str) -> str | None:
     """Resolve an executable: explicit env override, then the worker PATH.
 
-    ``tools/tool_utils.resolve_tool_binary`` is reused rather than a second
-    PATH walk, so the adapter and the registry's availability check agree on
-    what "installed" means (it honours ``ARGUS_EXTRA_PATH``).
+    For ``zword`` this delegates to ``tools.tool_utils.resolve_declared_binary``
+    — the one contract the registry's dependency gate, the MCP launch check and
+    this adapter share. Otherwise an explicit ``ARGUS_ZWORD_BIN`` would produce
+    a healthy adapter behind nine tools the planner had already filtered out as
+    "dependency not installed on PATH".
     """
+    try:
+        from tools.tool_utils import (
+            DECLARED_BINARY_ENV_OVERRIDES,
+            resolve_declared_binary,
+        )
+
+        if name in DECLARED_BINARY_ENV_OVERRIDES:
+            return resolve_declared_binary(name)
+    except Exception:  # pragma: no cover - import machinery failure
+        pass
+
     override = os.environ.get(env_var, "").strip()
     if override:
         candidate = Path(override).expanduser()
@@ -241,8 +254,8 @@ def detect_install(*, probe_version: bool = True) -> ZwordInstall:
         return ZwordInstall(
             available=False,
             reason=(
-                "zword executable not found on PATH (set "
-                f"{ENV_BIN} or add its directory to ARGUS_EXTRA_PATH)"
+                "zword executable not found (set "
+                f"{ENV_BIN} to its absolute path, or add its directory to ARGUS_EXTRA_PATH/PATH)"
             ),
             store=str(store_dir()),
         )
