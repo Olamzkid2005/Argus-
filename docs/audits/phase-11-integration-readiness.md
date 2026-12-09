@@ -63,45 +63,52 @@ stated in the Stage 11.0 authorization.
 ### 0.4 Zword snapshot (corrected against the briefing)
 
 The briefing described Zword as uncommitted work in another agent's worktree at
-`72a8acc9`. That is no longer accurate. Verified state:
+`72a8acc9`. That is no longer accurate. Verified live via `gh pr view 67` and
+`git rev-list --left-right --count master...origin/feat/zword-rea-integration`:
 
 | Field | Value |
 |---|---|
 | Branch | `feat/zword-rea-integration` |
 | Remote head | `9380dac8febeb7260c4bef1385b0f7120155b2ca` |
 | Pull request | **#67, OPEN** |
-| Divergence | 5 commits ahead / **46 behind** `master` |
-| Merge base | `72a8acc9` (`docs(roadmap): record master green at 9cffd762 and the recurring stall`) |
+| Base | `e8e8d967f41e14c19e7f0afa1386347dbad389d4` — **the audited master** |
+| Divergence | **6 commits ahead / 0 behind** — already based on current master |
+| Merge base | `e8e8d967` (identical to base; no drift) |
 | Diff size | 31 files, +4020 / −12 |
-| Merge state | `MERGEABLE` / `UNSTABLE` (2 failing checks) |
+| Merge state | `mergeable: true` / `mergeable_state: unstable` (2 failing checks) |
+| Failing checks | `unit (linux)`, `unit results (linux)` — **on its own head** |
 | Zword on `master` | **0 matches** (`git grep -il zword master` → empty) |
 
-The five commits, all dated 2026-12-09:
+The six commits, all dated 2026-12-09:
 
-1. `9831f0ad` feat(workers): add an optional Zword static-analysis adapter
-2. `e73beec1` feat(workers): register the zword_* analysis tools
-3. `ec48d581` feat(tui): report the optional Zword backend in doctor
-4. `5b62214b` test(workers): cover the Zword backend, parser and MCP dispatch
-5. `cba8d6c7` docs: document the optional Zword backend
+1. `947e4e4f` feat(workers): add an optional Zword static-analysis adapter
+2. `efe81c3e` feat(workers): register the zword_* analysis tools
+3. `2a5e6c74` feat(tui): report the optional Zword backend in doctor
+4. `5312ed77` test(workers): cover the Zword backend, parser and MCP dispatch
+5. `365c6eaf` docs: document the optional Zword backend
+6. `9380dac8` feat(workers): declare zword tool metadata for the registry surface
 
 Consequences for this audit:
 
-- Zword is **no longer an uncommitted-worktree hazard**; it is a diverged open PR. The
-  §4 hot-file collision risk described in the briefing is now a *rebase* risk, not a
-  *lost-work* risk.
+- Zword is **no longer an uncommitted-worktree hazard**, and it is **not a diverged PR**.
+  It is an open PR already based on the audited master. It does **not** need a rebase.
+- The blocker is **two failing checks on its own head**, not drift from master. The Zword
+  gate (11.5) cannot pass until `unit (linux)` and `unit results (linux)` are green, and the
+  documented TUI `unit (linux)` stall (`docs/testing/tui-unit-ci-termination.md`) is a
+  plausible — but unproven — cause. Diagnosing that stall belongs to PR #67's owner; it is
+  recorded here as evidence, and no timeout inflation is proposed.
+- Because the base is current master, a merge-then-re-run is a real option for the owner; a
+  rebase is not required.
+- The §4 hot-file collision risk still holds, unchanged: PR #67 modifies generated registry
+  outputs and shared worker files that Phase 11 also needs (§7.2). The wait-list in §7.4 is
+  therefore unaffected by the base being current.
 - The exclusion still holds and is unchanged in force: this branch, this worktree and
-  the Zword worktree are **not touched** by Stage 11.0.
-- The five commits are unreviewed against post-#64/#66 master. Its two failing checks
-  (`unit (linux)`, `unit results (linux)`) sit on the pre-#64 base and therefore say
-  nothing about correctness after rebase. A rebase result is unknown until it happens.
+  the Zword worktree are **not touched** by Phase 11.
 
-**Local Zword worktree note:** `.worktrees/zword-rea-integration` is currently at a
-*detached* `HEAD` of `e8e8d967` with 5 entries staged in the index that are not present in
-the working tree at those paths (`git status --porcelain`:
-`M argus-workers/tool_core/parser/dispatcher.py`, `A .../parsers/zword.py`,
-`A .../tools/scripts/zword_shim.py`, `M argus-workers/tools/tool_utils.py`,
-`A argus-workers/tools/zword_backend.py`). This looks like an interrupted
-rebase/merge. **It was not modified, reset or cleaned.** Its owner must resolve it.
+**Local Zword worktree note:** `.worktrees/zword-rea-integration` is at `9380dac8`
+(the pushed head) with 8 uncommitted entries — 7 modified files plus an untracked
+`argus-workers/tests/test_zword_resolution.py`. Its owner is actively working in it.
+**It was not modified, reset or cleaned.** Nothing in this audit depends on its contents.
 
 ### 0.5 Stray ref determination
 
@@ -147,7 +154,7 @@ briefing text.
 | # | Briefing claim | Verified reality | Impact |
 |---|---|---|---|
 | C1 | Baseline master is `78d4c1dc` (#64) | `e8e8d967` (#66). PR #65 and #66 both merged. | Start SHA; all citations below are against `e8e8d967` |
-| C2 | Zword is uncommitted WIP in another worktree at `72a8acc9` | **PR #67 open**, head `9380dac8`, 5 ahead / 46 behind, 2 failing checks (§0.4) | Dependency flips from "lost work" to "diverged PR needing rebase" |
+| C2 | Zword is uncommitted WIP in another worktree at `72a8acc9` | **PR #67 open**, head `9380dac8`, base = audited master, **6 ahead / 0 behind**, 31 files, 2 failing checks on its own head (§0.4) | Dependency flips from "lost work" to "open PR blocked on its own failing checks"; **no rebase needed** |
 | C3 | `feat/proxy-egress-replay-timeline` @ `8600c317` — "determine whether superseded" | **Superseded**: fully contained in `master`, 0 commits ahead (§0.5) | Closed as non-actionable |
 | C4 | P-B: `MemoryRetriever` "reads EngagementState/agent_decision_log/target_profiles, appended unfiltered next to filtered context" | **Dormant, not active.** `MemoryRetriever` has **no production constructor** (`grep` finds importers only in `tests/test_runtime.py:19`, `tests/test_memory.py:4`). `AgentRuntime` — its only would-be wiring point — has **no production caller** (`agent/__init__.py:30` export only). `mcp_server.py` builds `ReActAgent(...)` directly at `:2604`, `:3201`, `:3610` and never passes `memory_retriever`. | Severity **downgraded** from active leak to latent dead path; still must be closed because enabling the flag is a one-line change |
 | C5 | P-B: the bypass is entirely unlabelled | The three tiers already emit explicit non-evidence headings (`runtime/memory.py:81`, `:95`, `:113`) and the module docstring (`:1-15`) states it deliberately does not read continuity memory | Remaining work is narrower than described: label + source the *invalidation filter*, not "add honesty labels" |
@@ -159,7 +166,7 @@ briefing text.
 | C11 | Blocked: "Linux egress/seccomp validation on this macOS workstation — local macOS results = Not executed, not passed" | **Partly wrong.** `aee/target_egress.py:960-985` selects `sandbox_exec` on `sys.platform == "darwin"` and `seccomp` on Linux. On this host `confinement_kind()` returns `'sandbox_exec'`, and the real-confined-child bypass test **runs and passes locally**: `tests/test_target_egress.py::test_confined_child_cannot_bypass_the_broker` → `1 passed`. Only the seccomp-specific kernel probes remain Linux-only (`tests/test_target_egress_linux.py` → `5 skipped`). | macOS confinement moves from *Not executed* to **Passed**; Linux seccomp stays *Blocked-by-infra* (CI-only) |
 | C12 | PASS table: "continuity_repository scrubs payloads" | Correct, and the path is `agent/continuity_repository.py:163-209` (uses `agent.auth_sessions.redact_arguments` + `_redact_body_keys` + known-secret scrubbing). `database/repositories/continuity_repository.py` does not exist. | Citation corrected; this is also the P-G exposure (§4) |
 | C13 | PASS table cites `orchestrator.py:938-960` / `:967-970` | Path is `orchestrator_pkg/orchestrator.py:938-975`; the silent-degrade `logger.debug` is at `:970-972`. | Citation corrected |
-| C14 | Pass/fail green on `unit (linux)` was a stated external risk | At `e8e8d967`, `unit (linux)` and `unit results (linux)` are **`SUCCESS`** on master. The documented stall (`docs/testing/tui-unit-ci-termination.md`) currently manifests on **PR #67's** pre-#64 base, not on master. | Risk restated accurately |
+| C14 | Pass/fail green on `unit (linux)` was a stated external risk | At `e8e8d967`, `unit (linux)` and `unit results (linux)` are **`SUCCESS`** on master. The documented stall (`docs/testing/tui-unit-ci-termination.md`) manifests on **PR #67's own head**, which is based on that same master commit — so it is a PR-content or runner issue, not master drift. | Risk restated accurately |
 
 ---
 
@@ -375,11 +382,29 @@ The briefing's claim ("no lookup API, no cross-process dedup query path") is **i
 1. **`entries()` has zero non-test callers.** `grep -rn "\.entries("` → `tests/test_observation_index.py:40, 61, 80, 95` and the facade's own delegation at `agent/observation_index.py:509`. Nothing in `orchestrator_pkg/`, `runtime/`, `cli/` or `mcp_server.py` reads the index. Context that *should* read it reads the journal instead: `runtime/pre_gate.py:817-831` `default_observations_reader` replays `OBSERVATION_RECORDED` events.
 2. **The live dedup decision is a process-local set, not the durable index.** `orchestrator_pkg/scan.py:283` `_emitted_fingerprints: dict[str, set[str]] = {}`, guarded by `:284`, cleared at `:291` and registered `atexit` at `:296`. The decision is `_dedup_fingerprint` (`:307-318`); the index write happens **afterwards** at `:354-357`.
 
-So the index is a durable, transactional, provenance-merging projection whose entire value — cross-process identity, `first_seen_at`/`last_seen_at`, source attribution — is **written and never read**. A restarted worker re-emits the same finding because the gate it consults is in memory and the gate that would know better is never consulted.
+So the index is a durable, transactional, provenance-merging projection whose entire value — cross-process identity, `first_seen_at`/`last_seen_at`, source attribution — is **written and never read**.
 
-**Recommended 11.2 shape:** give `entries()` one production caller. The natural one is `runtime/pre_gate.py::default_observations_reader`, reading the index first and falling back to the journal for rows written before migration 051. Do **not** add a second dedup engine: `_dedup_fingerprint` stays the live emission gate, and the index becomes the cross-process/provenance view.
+#### Two guarantees that must not be conflated
 
-**Also recorded:** `ObservationIndex.record` is called from only two production sites (`orchestrator_pkg/scan.py:357`, `agent/continuity_session.py:675`), so index coverage is exactly "findings from scans" plus "observations through the continuity journal" — not every tool result.
+Giving the index a reader delivers **only the first** of these. The audit's earlier phrasing implied otherwise; the corrected position is:
+
+| # | Guarantee | What it means | Delivered by |
+|---|---|---|---|
+| **G1** | **Durable observation visibility to the planner** | A `pre_gate` run in process B can see an observation recorded by process A, because the index is durable and shared. Today it cannot: B replays only its own journal view and, for cross-run history, sees nothing. | A reader on `ObservationIndex.entries()` in `pre_gate` |
+| **G2** | **Duplicate emission prevented across worker/process restarts** | A fresh process **refuses to emit** an observation a prior process already recorded, instead of emitting a duplicate finding. | **Not delivered by G1.** Requires the emission gate itself (`_dedup_fingerprint`) to consult durable state, or to be replaced by one |
+
+**G1 does not imply G2.** `_dedup_fingerprint` (`scan.py:307-318`) decides whether to emit, and it reads a module-level `set` that is populated at import time and cleared at exit (`:283-296`). Adding a durable reader in `pre_gate` changes *what the planner can see*; it does not touch *whether a second process emits*. A restarted worker will still re-emit, and the durable index will faithfully record the second emission with a grown provenance list — which is G1 working correctly, not G2 failing silently.
+
+**Acceptance criterion for the P-C fix — pick one behaviour and prove it:**
+
+- If the intent is **G1** (recommended: it is what the missing reader actually buys, and it needs no change to the emission gate), the required test is: process A records an observation through `ObservationIndex.record()`; a **fresh process B** running `pre_gate.default_observations_reader` returns it. The test must assert nothing about emission counts, and the docs must not claim cross-restart dedup.
+- If the intent is **G2**, that is a **different, larger change** with its own risk (a durable check on the hot emission path), and it needs its own test: two sequential processes scanning the same target produce exactly one emitted finding. Do not bundle it into P-C.
+
+**No second dedup engine** in either case: `_dedup_fingerprint` stays the emission gate; the index is the durable view.
+
+#### `ObservationIndex.record` production coverage
+
+`record` is called from only two production sites (`orchestrator_pkg/scan.py:357`, `agent/continuity_session.py:675`), so index coverage is exactly "findings from scans" plus "observations through the continuity journal" — not every tool result.
 
 ### P-D — `map_observations` exists, tested, unwired — PARTIAL (confirmed)
 
@@ -594,7 +619,7 @@ Scenarios marked *Held* were verified by the passing test named, not by reading 
 | S4 | Corrupted snapshot at recovery | Snapshot not trusted; journal replay used; `snapshot_verified=False` reported | `continuity_session.py:283-292` | **Held in code; test gap** | The fallback exists and is commented; no test drives a *corrupted* snapshot through `recover()`. Add in 11.3. |
 | S5 | Invalidation inspection fails | No memory context at all; problem recorded; no unfiltered fallback | `continuity_session.py:389-402` | **Held** | `require_filtered=True` at `:387`; `tests/test_memory_invalidation.py` — Passed |
 | S6 | Duplicate observations with **distinct** payloads | Two identities, two rows — must not collapse | `ObservationIdentity.canonical()` includes `payload_digest`/`parameter`/`method` | **Held** | `agent/observation_index.py:96-102`; `tests/test_observation_index.py` — Passed |
-| S7 | Same observation from two tools / two passes | One identity, provenance grows, `merged=True` | `_merge_provenance` | **Held (write side)** | `agent/observation_index.py:315-320`; Passed. **But** dedup gate is process-local (§4 P-C), so a restart re-emits — the durable record knows and nobody asks. |
+| S7 | Same observation from two tools / two passes | One identity, provenance grows, `merged=True` | `_merge_provenance` | **Held (write side)** | `agent/observation_index.py:315-320`; Passed. Scope limit: this holds *within* one process and for any process that **reads** the index. No production code reads it (§4 P-C, guarantee G1), and the emission gate is process-local (`scan.py:283-318`, G2), so a restarted worker re-emits — a duplicate the durable record knows about and nobody consults. |
 | S8 | Replayed fix-gate observation counted as fixed | Replay distinguished from a fresh attempt; only a fresh verified pass closes | `runtime/fix_gate_store.py:4`, append-only triggers `:504-524` | **Held** | `tests/test_fix_gate.py` — Passed |
 | S9 | Missing binary / tool not installed | Tool reports unavailable with a reason; never dispatched | `mcp_server.py:462-532, 584-587`; `tool-registry.ts:141`; blocks at `workflow-runner.ts:1557`, `resume.ts:242` | **Held** | `tool-registry.test.ts:434-550` (CI); `TOOL_AVAILABILITY` audit entry |
 | S10 | Interrupted execution / crash mid-run | Journal keeps the accepted event; index is rebuildable; workspace survives until closeout | `continuity_session.py:669-671` comment; `tasks/base.py:383-390` | **Held** | `tests/test_egress_crash_recovery.py` — Passed |
@@ -625,7 +650,7 @@ Scenarios marked *Held* were verified by the passing test named, not by reading 
 | Metrics doc correction (11.2) | #64 Phase 5 | **Stale text — C10** | `metrics/assessment_metrics.py` |
 | Source-map / skill validation (11.1) | PR #65 (landed) | Validate now | `source_map/`, `agent_prompts.py` ⚠️ Zword overlap, TS `skills/` |
 | Egress / timeline validation (11.1, 11.4) | PR #66 (landed) | Validate now; macOS executable, Linux CI-only | `aee/*`, `mcp_server.py` ⚠️, `agent/execution_timeline.py` |
-| Zword validation (11.5) | PR #67 rebase | **BLOCKED — diverged, 46 behind** | every file in PR #67 (31 files) |
+| Zword validation (11.5) | PR #67 to pass its own checks | **BLOCKED — 2 failing checks on its head** (base is current master; no rebase needed) | every file in PR #67 (31 files) |
 | Controlled-target E2E (11.4) | fixtures | Partial — 1 manifest of 526 modules | `test_fixtures/`, `live-testing/` |
 
 ### 7.2 Exact file overlap with PR #67 (`master...origin/feat/zword-rea-integration`)
@@ -654,7 +679,8 @@ Note that `argus-workers/scripts/generate_argus_tools_ts.py` is **not** in PR #6
 generated **outputs** are. That distinction matters for §7.4 below.
 
 **Rule:** any change that regenerates a registry, edits `dispatcher.py`, or regenerates
-`test-inventory.md` must wait for PR #67 to rebase and merge, then this branch rebases and
+`test-inventory.md` must wait for PR #67 to **merge**, then this branch rebases onto the new
+master and
 re-runs all four `--check` generators.
 
 ### 7.3 Safe in parallel with Zword reconciliation
@@ -683,7 +709,7 @@ re-runs all four `--check` generators.
 | `agent_prompts.py` skills-guidance edits | PR #67 edits 9 lines there |
 | `test-inventory.md` regeneration | PR #67 regenerates it too |
 | `mcp_server.py` handler changes | ⚠️ high traffic (PR #66 added ~154 lines); not a PR #67 conflict but a rebase risk — treat as wait-unless-required |
-| Zword validation (11.5) | PR #67 is 46 behind and 2 checks failing |
+| Zword validation (11.5) | PR #67 has 2 failing checks on its own head (base is current master) |
 
 ---
 
@@ -760,9 +786,9 @@ the precondition for trusting any later regeneration.
 
 | Item | Why | Release condition |
 |---|---|---|
-| Zword validation (11.5) | PR #67 is `OPEN`, 5 ahead / **46 behind**, `mergeStateStatus = UNSTABLE`, 2 failing checks on a pre-#64 base | Owner rebases onto `e8e8d967`+ and checks go green; then re-audit generated registries, doctor expectations, parser dispatch |
+| Zword validation (11.5) | PR #67 is `OPEN`, base = `e8e8d967` (current master), 6 ahead / 0 behind, `mergeable_state = unstable`, 2 failing checks (`unit (linux)`, `unit results (linux)`) | Its two failing checks go green on its current base — **no rebase required**; then re-audit generated registries, doctor expectations, parser dispatch |
 | Local Linux egress validation | macOS host | Stays CI-only. Not a gap — `egress-linux-confinement` is green. |
-| Zword worktree integrity | `.worktrees/zword-rea-integration` is at detached `e8e8d967` with 5 staged-but-absent index entries (interrupted rebase) | Its owner resolves it. **Not touched by Stage 11.0.** |
+| Zword worktree integrity | `.worktrees/zword-rea-integration` sits at head `9380dac8` with 8 uncommitted entries (7 modified + 1 untracked test), i.e. owner WIP | Its owner resolves it. **Not touched by Phase 11.** Stage 11.0 reads nothing from it. |
 
 ### 9.2 UNSUPPORTED (must stay explicitly reported, never faked)
 
@@ -784,8 +810,9 @@ the precondition for trusting any later regeneration.
 
 The TUI `unit (linux)` runner stall is documented at
 `docs/testing/tui-unit-ci-termination.md`. It is **not** present on master at `e8e8d967`
-(`unit (linux)` and `unit results (linux)` are `SUCCESS`) but **is** failing on PR #67's
-pre-#64 base. No timeout inflation is proposed. Evidence only.
+(`unit (linux)` and `unit results (linux)` are `SUCCESS`) but **is** failing on PR #67's own
+head, which is built on that same master commit. The cause is therefore PR content or runner
+behaviour, not base drift. No timeout inflation is proposed. Evidence only.
 
 ---
 

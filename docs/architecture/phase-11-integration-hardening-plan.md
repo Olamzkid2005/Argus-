@@ -99,8 +99,8 @@ Full mapping in audit §9.2.
 
 ### 3.5 BLOCKED
 
-Zword validation (PR #67 diverged) · local Linux egress (macOS host) · Zword worktree
-integrity (owner's interrupted rebase).
+Zword validation (PR #67 open, 2 failing checks on its own head) · local Linux egress (macOS host) · Zword worktree
+integrity (owner's uncommitted WIP).
 
 ---
 
@@ -140,7 +140,7 @@ Ordered by risk-reduction per line changed. Stop after each and re-run 11.1.
 |---|---|---|
 | 11.2.1 | **P-B**: decide wire-vs-delete. Default: **delete the flag and the `memory_retriever` kwarg** — 0 production constructors means it has never run; deleting removes the second window instead of filtering it. Alternative: feed the ephemeral section from `usable_memory`. | Closes the *prioritized* gap at the smallest correct size. Guarded by 11.1.2. |
 | 11.2.2 | **P-G**: one redactor. `auth_sessions.redact_arguments` and `execution_engine.redact_arguments` delegate to `utils/logging_utils.redact_tool_arguments`. One marker string. Subprocess args still untouched. | Measured leak in `agent_decisions.arguments`. Highest real security value in the set. |
-| 11.2.3 | **P-C**: give `entries()` one consumer — `runtime/pre_gate.py::default_observations_reader` reads the index first, journal as fallback for pre-051 rows. `_dedup_fingerprint` **stays** the live gate. | Uses the existing reader; no second dedup engine. |
+| 11.2.3 | **P-C**: give `entries()` one consumer — `runtime/pre_gate.py::default_observations_reader` reads the index first, journal as fallback for pre-051 rows. Scope is **G1 only** (durable visibility to planning). `_dedup_fingerprint` **stays** the live emission gate and is not replaced. Proof required before the change: a fresh-process read test (11.3b). | Uses the existing reader; no second dedup engine; does not claim cross-restart suppression. |
 | 11.2.4 | **P-I**: record pre-gate degradation on the plan + `warning` log (+ audit entry where available). | Small, and makes a silent failure visible. |
 | 11.2.5 | **P-D**: `_threat_section` consumes `detection.mapping.map_observations` using its existing vocabulary. | Reuses the engine; no second mapping. |
 | 11.2.6 | **P-A**: `memory-gc --verify` runs `ColdReader` and reports disagreement; never mutates. | Turns a test-only oracle into a production check, CLI-only. |
@@ -161,10 +161,26 @@ Assert fail-closed/visible states. Fixes only where a test proves a real defect.
 | Corrupted snapshot → recovery | `verify_snapshot` fails → journal replay → `snapshot_verified=False` reported (audit S4) |
 | Expired policy mid-run | dispatch refused at the scope seam, not at plan time (S1) |
 | Missing binary dispatch | `disabled_reason` set; TS blocks selection **and** dispatch (S9) |
-| Duplicate-observation storm | N identical observations → 1 identity, N provenance entries; distinct payloads stay distinct (S6/S7) |
+| Duplicate-observation storm | N identical observations → 1 identity, N provenance entries; distinct payloads stay distinct (S6/S7). **Asserts the write-side contract only** — within one process, and for any reader of the index. It does not assert cross-restart emission suppression (see G2 below). |
 | Interrupted worker resume | accepted journal events not duplicated on resume (S10) |
 | Failed closeout → retry | same `run_key` row reaches complete; `partial` was visible in between (S11) |
 | Redactor agreement matrix | the five measured shapes redact identically across all boundaries (P-G regression) |
+
+### 11.3b — P-C: two guarantees, pick one before implementing
+
+The `pre_gate` reader delivers **durable observation visibility to the planner** (G1). It
+does **not** prevent duplicate emission across a worker/process restart (G2) — that requires
+the emission gate itself (`_dedup_fingerprint`, `orchestrator_pkg/scan.py:307-318`) to consult
+durable state. Full analysis in audit §4 P-C.
+
+| Guarantee | Test that must exist **before** the fix | Asserts | Must not assert |
+|---|---|---|---|
+| **G1** — durable visibility (recommended scope for 11.2.3) | process A records via `ObservationIndex.record()`; a **fresh process B** running `pre_gate.default_observations_reader` returns that observation | cross-process **read** visibility | emission counts, dedup behaviour |
+| **G2** — cross-restart emission suppression (separate, larger change) | two sequential processes scanning the same target emit exactly **one** finding | exactly-one-emission | nothing about reader visibility |
+
+Default: implement **G1** in 11.2.3 and record G2 as explicitly unsupported until a durable
+gate is designed. Do **not** claim in any doc or acceptance criterion that the P-C reader
+alone guarantees a restarted worker cannot re-emit. No second dedup engine either way.
 
 ### 11.4 — Controlled-target validation
 
@@ -178,9 +194,14 @@ Assert fail-closed/visible states. Fixes only where a test proves a real defect.
 **Exit criteria:** each fixture target produces findings with provenance; the same finding
 from two tools merges provenance in the index; report formats agree on those findings.
 
-### 11.5 — Zword gate (only when PR #67 rebases and goes green)
+### 11.5 — Zword gate (only when PR #67 goes green)
 
-1. Re-read `gh pr view 67`; confirm base is `e8e8d967`+ and checks green.
+PR #67's base is already the audited master (`e8e8d967`), 6 commits ahead / 0 behind, so **no
+rebase is required**. The gate is held by two failing checks on its own head:
+`unit (linux)` and `unit results (linux)`.
+
+1. Re-read `gh pr view 67`; confirm its two failing checks are green on its current head and
+   that the base is still `e8e8d967`+.
 2. Rebase this branch; re-run all four `--check` generators.
 3. Re-audit: generated registries (`_generated_tools.py`, both TS artifacts, `docs/llms.txt`),
    doctor expectations, `dispatcher.py` parser dispatch, `agent_prompts.py`.
@@ -246,7 +267,8 @@ generated registry silently mis-reports tool availability.
 |---|---|---|---|
 | Cross-component integration proven, not asserted | 9 integration tests exist and pass; each names producer→receiver→contract | 11.1 | §4 11.1 table |
 | Memory is evidence-gated on every path | No enabled path can surface an invalidated entry | 11.1.2 + 11.2.1 | flag-on regression test |
-| Dedup is durable, not process-local | Index has a production reader; restart does not re-emit | 11.2.3 | P-C test |
+| Dedup observations are **durable-visible** to planning | Index has a production reader; a **fresh process** sees an observation recorded by another process (G1) | 11.2.3 + 11.3b | cross-process read test |
+| Cross-restart duplicate emission | **Explicitly unsupported** unless G2 is designed and its own test exists; never claimed from the G1 reader | — | 11.3b G2 test, if ever scoped |
 | Secret redaction is uniform at log/persist boundaries | All boundaries redact the five measured shapes identically | 11.2.2 | agreement matrix |
 | Threat reporting reflects observations | Report threat section can express observation-derived mapping | 11.2.5 | P-D test |
 | Degradation is never silent | Pre-gate degradation recorded on plan + audit log | 11.2.4 | P-I test |
@@ -254,7 +276,7 @@ generated registry silently mis-reports tool availability.
 | Reports agree across formats | Same findings/severities in JSON/MD/HTML/SARIF; SARIF conforms to 2.1.0 | 11.2.7 | cross-format + conformance test |
 | Failure modes fail closed | 7 recovery scenarios assert visible, fail-closed states | 11.3 | §4 11.3 table |
 | Validation is controlled-target only | Local fixtures; PG/Redis via CI; Gate A/B honest | 11.4 | fixture run record |
-| Zword integrated without weakening gates | Rebased PR #67 + registry parity + dispatch E2E | 11.5 | rebase + E2E |
+| Zword integrated without weakening gates | PR #67 checks green on its own head (no rebase needed) + registry parity + dispatch E2E | 11.5 | check state + E2E |
 | Unsupported stays reported | §9.2 of the audit unchanged or narrowed, never silently dropped | all | release-limitations register |
 
 ---
@@ -286,7 +308,7 @@ generated registry silently mis-reports tool availability.
 | **Silent degradation mistaken for success** | P-I fix; 11.3 asserts fail-closed/visible states |
 | **Deleting the P-B flag breaks a hidden consumer** | 0 production constructors verified by `grep`; the 11.1.2 test exists first; `AgentRuntime` retains the kwarg until 11.2.1 explicitly decides |
 | **P-G unification changes log output a parser depends on** | One marker string chosen deliberately; agreement matrix test added before the change lands |
-| **PR #67 rebase invalidates §7.2 of the audit** | Recompute the matrix immediately after its rebase, before 11.2.10 |
+| **PR #67 base drift invalidates §7.2 of the audit** | The audit records base `e8e8d967`, 6 ahead / 0 behind. If master advances before PR #67 merges, recompute the file-overlap matrix immediately, before 11.2.10 |
 | **Skip-counted-as-pass** | Every table separates Passed / Failed / Skipped / Not executed / Blocked-by-infra |
 
 ---
