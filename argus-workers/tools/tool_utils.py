@@ -116,6 +116,8 @@ OPERATIONAL_ENV_VARS: tuple[str, ...] = (
     "ARGUS_ZWORD_IMPORT_ROOT",
     "ARGUS_ZWORD_EVIDENCE_DIR",
     "ARGUS_ZWORD_MAX_BYTES",
+    "ARGUS_ZWORD_BUDGET_BYTES",
+    "ARGUS_ZWORD_SOURCE_ROOTS",
     "ARGUS_ZWORD_TIMEOUT",
     "ARGUS_ZWORD_COMMIT",
     "ARGUS_CONTINUITY_DB",
@@ -485,6 +487,25 @@ DECLARED_BINARY_ENV_OVERRIDES: dict[str, str] = {
     "zword": "ARGUS_ZWORD_BIN",
 }
 
+#: Declared dependency name -> environment variable that switches it off.
+#: Disablement belongs here, not only in the adapter: a tool the operator turned
+#: off must disappear from the planner's tool list in every execution path
+#: (MCP discovery, the native TUI runner, the launch check), not merely refuse
+#: once scheduled.
+DECLARED_BINARY_DISABLED_ENV: dict[str, str] = {
+    "zword": "ARGUS_ZWORD_DISABLED",
+}
+
+_TRUTHY_SETTINGS = frozenset({"1", "true", "yes", "on"})
+
+
+def declared_dependency_disabled(name: str) -> bool:
+    """True when the operator switched this declared dependency off."""
+    env_var = DECLARED_BINARY_DISABLED_ENV.get(name, "")
+    if not env_var:
+        return False
+    return os.environ.get(env_var, "").strip().lower() in _TRUTHY_SETTINGS
+
 
 def resolve_declared_binary(name: str) -> str | None:
     """Full path to a *declared dependency*'s executable, or None.
@@ -494,14 +515,24 @@ def resolve_declared_binary(name: str) -> str | None:
     rather than silently resolving to a different build on PATH. With no
     override, resolution is the augmented PATH (``ARGUS_EXTRA_PATH``, Go bin,
     venv, inherited PATH), i.e. the same search the child process runs with.
+
+    A disabled dependency resolves to None whatever is installed: turning a
+    backend off must not depend on the operator also uninstalling it.
     """
+    if declared_dependency_disabled(name):
+        return None
     env_var = DECLARED_BINARY_ENV_OVERRIDES.get(name, "")
     override = os.environ.get(env_var, "").strip() if env_var else ""
     if override:
         candidate = Path(override).expanduser()
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
-        logger.warning("%s=%r does not name an executable file; %r is unavailable", env_var, override, name)
+        logger.warning(
+            "%s=%r does not name an executable file; %r is unavailable",
+            env_var,
+            override,
+            name,
+        )
         return None
     return resolve_tool_binary(name)
 
@@ -516,6 +547,23 @@ def is_declared_binary_available(name: str) -> bool:
     if name not in DECLARED_BINARY_ENV_OVERRIDES:
         return is_tool_available(name)
     return resolve_declared_binary(name) is not None
+
+
+def declared_binary_unavailable_reason(name: str) -> str | None:
+    """Why a declared dependency cannot be used, or None when it can.
+
+    Disabled, misconfigured and missing stay distinguishable because they need
+    different fixes: an operator switch, a corrected path, or an install.
+    """
+    if not declared_dependency_disabled(name) and is_declared_binary_available(name):
+        return None
+    if declared_dependency_disabled(name):
+        env_var = DECLARED_BINARY_DISABLED_ENV.get(name, "the disable switch")
+        return f"is disabled by {env_var}"
+    env_var = DECLARED_BINARY_ENV_OVERRIDES.get(name, "")
+    if env_var and os.environ.get(env_var, "").strip():
+        return f"is unusable ({env_var} does not name an executable file)"
+    return "is not installed on PATH"
 
 
 def is_tool_available(tool_name: str, extra_dirs: list[str] | None = None) -> bool:
@@ -603,14 +651,16 @@ def _tool_launch_problem(
     if script is not None and resolve_launcher_script(script) is None:
         return "script", f"launcher script {script!r} is missing from the repository"
 
-    missing = [
-        str(dep)
-        for dep in (dependencies or ())
-        if str(dep).strip() and not is_declared_binary_available(str(dep))
-    ]
-    if missing:
-        formatted = ", ".join(repr(dep) for dep in missing)
-        return "dependency", f"required dependency {formatted} is not installed on PATH"
+    problems: list[str] = []
+    for dep in dependencies or ():
+        name = str(dep).strip()
+        if not name:
+            continue
+        reason = declared_binary_unavailable_reason(name)
+        if reason:
+            problems.append(f"{name!r} {reason}")
+    if problems:
+        return "dependency", "required dependency " + ", ".join(problems)
     return None, None
 
 
