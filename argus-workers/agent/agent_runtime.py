@@ -6,7 +6,10 @@ Wires together:
 - EngagementState (canonical state tracking)
 - ExecutionEngine (tool dispatch with middleware chain)
 - Governance (safety controls)
-- MemoryRetriever (3-tier context retrieval)
+
+Memory context is not wired here. The agent renders only the invalidation-
+filtered `continuity_context`; the dormant `MemoryRetriever` prompt window was
+removed in Phase 11.2.1 (see `agent/react_agent.py::_call_llm_for_action`).
 
 Usage:
     runtime = AgentRuntime(
@@ -28,8 +31,8 @@ class AgentRuntime:
     Clean facade integrating ReActAgent with runtime modules.
 
     Single entry point for running an agent-driven engagement phase.
-    Automatically wires EngagementState, ExecutionEngine, Governance,
-    and MemoryRetriever when available.
+    Automatically wires EngagementState, ExecutionEngine and Governance when
+    available.
     """
 
     def __init__(
@@ -42,7 +45,6 @@ class AgentRuntime:
         authorized_scope: list[str] | None = None,
         decision_repo: Any = None,
         governance: Any | None = None,
-        memory_retriever: Any | None = None,
         engagement_state: Any | None = None,
     ):
         self.engagement_id = engagement_id
@@ -53,7 +55,6 @@ class AgentRuntime:
         self.authorized_scope = authorized_scope
         self.decision_repo = decision_repo
         self.governance = governance
-        self.memory_retriever = memory_retriever
         self.engagement_state = engagement_state
 
         # Lazy imports to avoid circular deps
@@ -78,7 +79,6 @@ class AgentRuntime:
             phase=self.phase,
             mode=self.mode,
             governance=self.governance,
-            memory_retriever=self.memory_retriever,
             engagement_state=self.engagement_state,
         )
         agent.set_tool_runner(self.tool_runner)

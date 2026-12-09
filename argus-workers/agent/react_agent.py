@@ -387,7 +387,6 @@ class ReActAgent:
         decision_repo=None,
         mode: str | None = None,
         governance=None,
-        memory_retriever=None,
         engagement_state=None,
         degradation_awareness=None,
         continuity_context: str = "",
@@ -403,7 +402,6 @@ class ReActAgent:
             decision_repo: Optional AgentDecisionRepository for logging
             mode: Optional mode ('bugbounty' for Bug-Reaper methodology)
             governance: Optional Governance instance for safety controls
-            memory_retriever: Optional MemoryRetriever for context retrieval
             engagement_state: Optional EngagementState for canonical state
             degradation_awareness: Optional DegradationAwareness for self-diagnosis
 
@@ -420,7 +418,6 @@ class ReActAgent:
             phase=phase,
             mode=mode,
             governance=governance,
-            memory_retriever=memory_retriever,
             engagement_state=engagement_state,
             degradation_awareness=degradation_awareness,
             continuity_context=continuity_context,
@@ -444,7 +441,6 @@ class ReActAgent:
         phase: str = "scan",
         mode: str | None = None,
         governance: Any = None,
-        memory_retriever: Any = None,
         engagement_state: Any = None,
         degradation_awareness: Any = None,
         budget_ledger: Any = None,
@@ -456,7 +452,6 @@ class ReActAgent:
         self.decision_repo = decision_repo
         self.engagement_id = engagement_id
         self.governance = governance
-        self.memory_retriever = memory_retriever
         # Already filtered by the Phase 3 invalidation pass in `agent_start`.
         self.continuity_context = str(continuity_context or "")
         self.engagement_state = engagement_state
@@ -1333,30 +1328,37 @@ class ReActAgent:
             else None
         )
 
-        # ── Memory context retrieval (Phase 5) ──
+        # ── Memory context (Phase 5) ──
+        #
+        # Exactly one memory window reaches the model, and it is the one the
+        # Phase 3 invalidation pass already filtered (`continuity_context`,
+        # produced with `require_filtered=True` in `agent/continuity_session.py`).
+        #
+        # There used to be a second window here: when `MEMORY_RETRIEVAL` was
+        # enabled and a `MemoryRetriever` had been injected, this method
+        # appended `memory_retriever.get_observation_summary(self, ...)` to
+        # `_memory_context`. That summary renders `state.observations` directly
+        # and applies no invalidation filter, so an entry the invalidator had
+        # marked untrusted (for example after an authorization change) could
+        # reappear in the prompt through it. The path was dormant in production
+        # -- nothing constructs a `MemoryRetriever` or injects one -- but it was
+        # one flag flip away from being live, and it gave memory a second,
+        # unfiltered route to the model.
+        #
+        # It is removed rather than filtered. Filtering would have meant
+        # threading an invalidation verdict into the agent and trusting it to
+        # sanitise rendered free text, which cannot be done reliably and would
+        # have created a second memory authority beside the continuity session.
+        # Memory reaches this prompt only through the evidence gate, and
+        # `MEMORY_RETRIEVAL` no longer confers a prompt window at all.
+        #
+        # Guarded by `tests/test_phase11_memory_retrieval_guard.py`.
         _memory_context = ""
         if self.continuity_context:
             _memory_context = (
                 "=== EVIDENCE-GATED CONTINUITY MEMORY ===\n"
                 f"{self.continuity_context}\n"
             )
-        if (
-            _ff_enabled("MEMORY_RETRIEVAL", default=False)
-            and self.memory_retriever is not None
-        ):
-            try:
-                _ephemeral = self.memory_retriever.get_observation_summary(
-                    self,
-                    max_tokens=800,
-                )
-                if _ephemeral:
-                    _memory_context = (
-                        f"{_memory_context}\n{_ephemeral}"
-                        if _memory_context
-                        else _ephemeral
-                    )
-            except Exception as e:
-                logger.debug("Memory retrieval failed: %s", e)
 
         # ── Load active hypotheses from EngagementState ──
         _hypotheses = hypotheses
