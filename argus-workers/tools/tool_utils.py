@@ -102,6 +102,22 @@ OPERATIONAL_ENV_VARS: tuple[str, ...] = (
     # numbers, never credentials. Without them a shim silently falls back to a
     # different database, cache directory or budget than the one the run
     # configured.
+    "ARGUS_DATA_DIR",
+    # Optional Zword backend: where it is installed, where its private store and
+    # approved import directory live, and the sample/time budgets. These are
+    # paths and numbers, never credentials. The worker and the zword shim it
+    # spawns must resolve the SAME import root, store and binaries — without
+    # them the shim silently uses ~/.argus while the worker imported into a
+    # different directory and every call is refused as out of scope.
+    "ARGUS_ZWORD_BIN",
+    "ARGUS_ZWORD_MCP_BIN",
+    "ARGUS_ZWORD_DISABLED",
+    "ARGUS_ZWORD_STORE",
+    "ARGUS_ZWORD_IMPORT_ROOT",
+    "ARGUS_ZWORD_EVIDENCE_DIR",
+    "ARGUS_ZWORD_MAX_BYTES",
+    "ARGUS_ZWORD_TIMEOUT",
+    "ARGUS_ZWORD_COMMIT",
     "ARGUS_CONTINUITY_DB",
     "ARGUS_LOCAL_DB",
     "ARGUS_TOOL_CACHE_DIR",
