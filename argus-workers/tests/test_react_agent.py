@@ -430,6 +430,24 @@ class _RecordingRunner:
         return AgentResult(tool=tool, success=True, output="ok")
 
 
+class TestPhaseToolsCache:
+    """The shared phase-tools cache can never be trusted empty."""
+
+    def test_an_empty_cache_is_rebuilt_even_when_the_flag_says_loaded(self, monkeypatch):
+        from agent.react_agent import ReActAgent
+
+        monkeypatch.setattr(ReActAgent, "PHASE_TOOLS", {})
+        monkeypatch.setattr(ReActAgent, "PHASE_AGENTS", {})
+        monkeypatch.setattr(ReActAgent, "_phase_tools_loaded", True)
+
+        ReActAgent._ensure_phase_tools()
+
+        # A polluter that restores the dict but not the flag used to leave every
+        # later reader with PHASE_TOOLS == {} and a short-circuited cache.
+        assert "recon" in ReActAgent.PHASE_TOOLS
+        assert "recon" in ReActAgent.PHASE_AGENTS
+
+
 class TestPhaseFactoryDispatch:
     """The phase factory must dispatch like a live agent, not a weaker copy."""
 

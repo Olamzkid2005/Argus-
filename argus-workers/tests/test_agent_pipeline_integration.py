@@ -278,8 +278,13 @@ class TestAgentFallbackRegression:
             )
 
         agent = ReActAgent(registry, max_iterations=10, engagement_id="eng-order")
+        # The cache is class-wide shared state: restore the loaded flag with the
+        # dict, or a later reader short-circuits on the flag and sees this test's
+        # stub (or an empty dict) as the real phase tools.
         original = ReActAgent.PHASE_TOOLS
+        original_loaded = ReActAgent._phase_tools_loaded
         ReActAgent.PHASE_TOOLS = {"scan": ["z_tool", "a_tool", "m_tool"]}
+        ReActAgent._phase_tools_loaded = True
         agent._phase = "scan"
         try:
             agent.run(task="scan: test")
@@ -288,6 +293,7 @@ class TestAgentFallbackRegression:
             )
         finally:
             ReActAgent.PHASE_TOOLS = original
+            ReActAgent._phase_tools_loaded = original_loaded
 
     def test_deterministic_empty_phase(self):
         """Phase with no tools should return empty results."""
