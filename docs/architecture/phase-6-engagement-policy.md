@@ -114,32 +114,47 @@ Three properties make that ceiling real:
 
 ### What the AEE backend can and cannot enforce about egress
 
-The restricted subprocess backend runs the script as the worker's own OS user
-with the worker's own network access. It has **no mechanism to confine egress to
-a set of authorized targets**: no netfilter rule set, no proxy the child cannot
-bypass. `BackendCapabilities` therefore reports `target_only_network_enforced:
-false`, and the isolation metadata of every execution says the same thing.
+The restricted subprocess backend now has an enforced target-only boundary on
+hosts that provide a confinement mechanism. On macOS the child runs under
+`sandbox-exec` with all network operations denied; on Linux it runs under a
+seccomp filter that denies `socket(2)`, `io_uring_setup(2)` and the x32 syscall
+bit. The child never gets a usable socket API: it inherits a bounded pool of
+pre-connected channels served by a parent-side broker.
 
-The consequence is stated rather than hidden:
+`BackendCapabilities` reports the mechanism it actually has (`sandbox_exec`,
+`seccomp`, or `unavailable`). The consequences are stated rather than hidden:
 
+* Every CONNECT re-evaluates **current** authorization: the engagement policy
+  is resolved uncached, so expiry, a closed testing window, a changed target or
+  a revoked policy denies the next connection. There is no fallback to the
+  decision captured at dispatch. A live tunnel is rechecked on an interval
+  (`AEE_EGRESS_REVALIDATE_SECONDS`, default 5) and closed when authorization is
+  no longer valid.
+* The broker validates the requested host, port and scheme, and every resolved
+  address, then pins the connection to an address it authorized. A later DNS
+  answer cannot redirect it. Loopback, private, link-local and cloud metadata
+  addresses require an explicit grant of that exact address (metadata is never
+  granted).
+* Each verdict is appended to the existing continuity journal **before it takes
+  effect**: an allow is durable before the child receives `OK`, a deny before it
+  receives `DENY`. A journal append failure refuses the connection; it is not a
+  silent allow. The event carries the engagement, execution, action, host, port,
+  protocol and verdict, never a credential or body.
 * `NetworkPolicy.TARGET_ONLY_STATIC` (what the `http-testing` and
-  `web-assessment` profiles use) means **literal URLs were validated before
-  dispatch**. It is not a network boundary. A script that assembles a URL at
-  runtime, resolves a host itself, opens a raw socket or uses a different
-  networking library can reach anything the worker can reach.
-* `NetworkPolicy.TARGET_ONLY` means **enforced** confinement. It is a
-  requirement, not a label: `request_environment` refuses with
-  `IsolationUnavailable` unless the backend reports that it enforces
-  `target_only_network`. The restricted subprocess backend does not, so a task
-  requiring it fails closed instead of proceeding under a guarantee that does not
-  exist. No shipped profile claims it.
-* `NetworkPolicy.NONE` profiles are wrapped in `unshare -rn` when the host can
-  create a network namespace, and the capability report says so when it cannot.
+  `web-assessment` profiles use) keeps the literal-URL pre-dispatch scan and
+  gains the broker boundary when a confinement mechanism exists. On a host with
+  no mechanism it remains **static validation only**, and the capability report
+  says `target_only_network_enforced: false`.
+* `NetworkPolicy.TARGET_ONLY` is a requirement, not a label:
+  `request_environment` refuses with `IsolationUnavailable` unless the backend
+  reports enforced `target_only_network`. No shipped profile claims it.
+* `NetworkPolicy.NONE` profiles are confined by the same sandbox/seccomp
+  mechanism; a network namespace is used when the host can create one.
 
-An enforced target-only boundary needs an isolation mechanism the capability
-model can actually report — a netfilter rule set the child cannot rewrite, or a
-forward proxy with an allowlist and no direct route. Neither is implemented, so
-neither is claimed.
+The remaining limits are explicit: the scheme is inferred from the port (a
+CONNECT tunnel cannot inspect TLS content), the static URL scan cannot see a URL
+assembled at runtime (the broker covers the connection, not the intent), and
+filesystem isolation is not claimed.
 
 ### Authentication without credentials
 

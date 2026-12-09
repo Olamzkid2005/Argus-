@@ -115,14 +115,42 @@ def _run(backend, session, content: str, authorize=_allow_everything):
 # --- manager destination decision (one authority) ---------------------------
 
 
-class _AllowPolicy:
+class _Policy:
+    """A current-authorization stub: execution gate plus target decision."""
+
+    def __init__(
+        self,
+        *,
+        execution: bool = True,
+        targets: bool = True,
+        execution_reason: str = "allowed",
+        target_reason: str = "prohibited by engagement policy",
+    ) -> None:
+        self.execution = execution
+        self.targets = targets
+        self.execution_reason = execution_reason
+        self.target_reason = target_reason
+
+    def check_execution(self, **_kwargs):
+        return SimpleNamespace(
+            allowed=self.execution,
+            reason="" if self.execution else self.execution_reason,
+        )
+
     def check_target(self, _host, port=None, scheme=None):
-        return SimpleNamespace(allowed=True, reason="")
+        return SimpleNamespace(
+            allowed=self.targets,
+            reason="" if self.targets else self.target_reason,
+        )
 
 
-class _DenyPolicy:
-    def check_target(self, _host, port=None, scheme=None):
-        return SimpleNamespace(allowed=False, reason="prohibited by engagement policy")
+def _manager(policy, name: str) -> AEEManager:
+    return AEEManager(
+        workspace_manager=WorkspaceManager(f"/tmp/argus-egress-unit-ws-{name}"),
+        backend=RestrictedSubprocessBackend(egress_confinement_probe=lambda: ""),
+        artifact_store=TaskArtifactStore(f"/tmp/argus-egress-unit-artifacts-{name}"),
+        egress_policy_resolver=lambda _engagement: policy,
+    )
 
 
 def _manager_session(targets: tuple[str, ...]) -> EnvironmentSession:
@@ -132,13 +160,9 @@ def _manager_session(targets: tuple[str, ...]) -> EnvironmentSession:
 
 
 def test_public_destination_inside_authorized_scope_is_allowed():
-    manager = AEEManager(
-        workspace_manager=WorkspaceManager("/tmp/argus-egress-unit-ws"),
-        backend=RestrictedSubprocessBackend(egress_confinement_probe=lambda: ""),
-        artifact_store=TaskArtifactStore("/tmp/argus-egress-unit-artifacts"),
-    )
+    manager = _manager(_Policy(), "allow")
     session = _manager_session(("example.com",))
-    authorize = manager._make_egress_authorizer(session, _AllowPolicy())
+    authorize = manager._make_egress_authorizer(session)
 
     allowed, reason = authorize("example.com", 443, "https", "93.184.216.34")
 
@@ -146,13 +170,9 @@ def test_public_destination_inside_authorized_scope_is_allowed():
 
 
 def test_unauthorized_host_is_denied():
-    manager = AEEManager(
-        workspace_manager=WorkspaceManager("/tmp/argus-egress-unit-ws2"),
-        backend=RestrictedSubprocessBackend(egress_confinement_probe=lambda: ""),
-        artifact_store=TaskArtifactStore("/tmp/argus-egress-unit-artifacts2"),
-    )
+    manager = _manager(_Policy(), "host")
     session = _manager_session(("example.com",))
-    authorize = manager._make_egress_authorizer(session, _AllowPolicy())
+    authorize = manager._make_egress_authorizer(session)
 
     allowed, reason = authorize("evil.test", 443, "https", "93.184.216.34")
 
@@ -161,13 +181,9 @@ def test_unauthorized_host_is_denied():
 
 
 def test_dns_rebinding_to_loopback_is_denied_even_for_an_authorized_host():
-    manager = AEEManager(
-        workspace_manager=WorkspaceManager("/tmp/argus-egress-unit-ws3"),
-        backend=RestrictedSubprocessBackend(egress_confinement_probe=lambda: ""),
-        artifact_store=TaskArtifactStore("/tmp/argus-egress-unit-artifacts3"),
-    )
+    manager = _manager(_Policy(), "rebind")
     session = _manager_session(("example.com",))
-    authorize = manager._make_egress_authorizer(session, _AllowPolicy())
+    authorize = manager._make_egress_authorizer(session)
 
     allowed, reason = authorize("example.com", 80, "http", "127.0.0.1")
     private, private_reason = authorize("example.com", 80, "http", "10.0.0.5")
@@ -179,13 +195,9 @@ def test_dns_rebinding_to_loopback_is_denied_even_for_an_authorized_host():
 
 
 def test_loopback_is_allowed_only_when_the_scope_names_it():
-    manager = AEEManager(
-        workspace_manager=WorkspaceManager("/tmp/argus-egress-unit-ws4"),
-        backend=RestrictedSubprocessBackend(egress_confinement_probe=lambda: ""),
-        artifact_store=TaskArtifactStore("/tmp/argus-egress-unit-artifacts4"),
-    )
+    manager = _manager(_Policy(), "loopback")
     authorize = manager._make_egress_authorizer(
-        _manager_session(("127.0.0.1",)), _AllowPolicy()
+        _manager_session(("127.0.0.1",))
     )
 
     allowed, reason = authorize("127.0.0.1", 8080, "http", "127.0.0.1")
@@ -194,13 +206,9 @@ def test_loopback_is_allowed_only_when_the_scope_names_it():
 
 
 def test_cloud_metadata_is_never_authorized_even_when_named():
-    manager = AEEManager(
-        workspace_manager=WorkspaceManager("/tmp/argus-egress-unit-ws-meta"),
-        backend=RestrictedSubprocessBackend(egress_confinement_probe=lambda: ""),
-        artifact_store=TaskArtifactStore("/tmp/argus-egress-unit-artifacts-meta"),
-    )
+    manager = _manager(_Policy(), "meta")
     authorize = manager._make_egress_authorizer(
-        _manager_session(("169.254.169.254",)), _AllowPolicy()
+        _manager_session(("169.254.169.254",))
     )
 
     direct, direct_reason = authorize(
@@ -217,13 +225,9 @@ def test_cloud_metadata_is_never_authorized_even_when_named():
 
 
 def test_scheme_and_port_grant_are_enforced():
-    manager = AEEManager(
-        workspace_manager=WorkspaceManager("/tmp/argus-egress-unit-ws5"),
-        backend=RestrictedSubprocessBackend(egress_confinement_probe=lambda: ""),
-        artifact_store=TaskArtifactStore("/tmp/argus-egress-unit-artifacts5"),
-    )
+    manager = _manager(_Policy(), "port")
     session = _manager_session(("https://example.com:8443",))
-    authorize = manager._make_egress_authorizer(session, _AllowPolicy())
+    authorize = manager._make_egress_authorizer(session)
 
     allowed, _ = authorize("example.com", 8443, "https", "93.184.216.34")
     wrong_port, _ = authorize("example.com", 80, "http", "93.184.216.34")
@@ -233,13 +237,12 @@ def test_scheme_and_port_grant_are_enforced():
 
 
 def test_engagement_policy_refusal_is_the_broker_decision():
-    manager = AEEManager(
-        workspace_manager=WorkspaceManager("/tmp/argus-egress-unit-ws6"),
-        backend=RestrictedSubprocessBackend(egress_confinement_probe=lambda: ""),
-        artifact_store=TaskArtifactStore("/tmp/argus-egress-unit-artifacts6"),
+    manager = _manager(
+        _Policy(targets=False, target_reason="prohibited by engagement policy"),
+        "deny",
     )
     session = _manager_session(("example.com",))
-    authorize = manager._make_egress_authorizer(session, _DenyPolicy())
+    authorize = manager._make_egress_authorizer(session)
 
     allowed, reason = authorize("example.com", 443, "https", "93.184.216.34")
 

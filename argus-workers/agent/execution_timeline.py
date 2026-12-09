@@ -465,10 +465,13 @@ def build_execution_timeline(
             continue
 
         if event_type == EGRESS_DECISION:
+            execution_id = str((event.payload or {}).get("execution_id", "") or "")
             if event.action_id:
                 action = _ensure_action(actions, event.action_id)
                 action.egress.append(record)
                 action.sequences.append(event.sequence)
+                if execution_id and execution_id not in action.execution_ids:
+                    action.execution_ids.append(execution_id)
             else:
                 unattributed_egress.append(record)
             continue

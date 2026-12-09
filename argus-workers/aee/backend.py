@@ -110,6 +110,7 @@ class ExecutionBackend(ABC):
         timeout_seconds: int,
         output_limit_bytes: int,
         egress_authorizer: Any | None = None,
+        egress_decision_sink: Any | None = None,
     ) -> BackendOutcome:
         """Run one script for one session."""
 
@@ -357,6 +358,7 @@ class RestrictedSubprocessBackend(ExecutionBackend):
         timeout_seconds: int,
         output_limit_bytes: int,
         egress_authorizer: Any | None = None,
+        egress_decision_sink: Any | None = None,
     ) -> BackendOutcome:
         profile = session.profile
         started = time.monotonic()
@@ -472,7 +474,20 @@ class RestrictedSubprocessBackend(ExecutionBackend):
                     ],
                     isolation=isolation,
                 )
-            broker = TargetEgressBroker(egress_authorizer)
+            try:
+                revalidate_seconds = float(
+                    os.environ.get("AEE_EGRESS_REVALIDATE_SECONDS", "5")
+                )
+            except (TypeError, ValueError):
+                revalidate_seconds = 5.0
+            broker = TargetEgressBroker(
+                egress_authorizer,
+                on_decision=egress_decision_sink,
+                # A live tunnel is rechecked against current authorization, not
+                # the decision that was current when it opened.
+                revalidate=egress_authorizer,
+                revalidate_interval=revalidate_seconds,
+            )
             try:
                 pass_fds = tuple(broker.start()) + (broker.control_fd(),)
                 command = bootstrap_command(
@@ -608,6 +623,14 @@ class RestrictedSubprocessBackend(ExecutionBackend):
             isolation["egress_denied"] = sum(
                 1 for item in egress_decisions if item.get("decision") == "deny"
             )
+            isolation["egress_decisions_recorded"] = (
+                egress_decision_sink is not None and broker.audit_failures == 0
+            )
+            isolation["egress_decision_sink"] = egress_decision_sink is not None
+            if broker.audit_failures:
+                # The broker refused the affected connection; say so rather
+                # than reporting a clean run whose audit trail has holes.
+                isolation["egress_audit_failures"] = broker.audit_failures
             broker.close()
 
         duration_ms = int((time.monotonic() - started) * 1000)

@@ -50,6 +50,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -81,6 +82,28 @@ _HTTPS_PORTS = frozenset({443, 8443, 9443})
 
 DecisionCallback = Callable[[dict[str, Any]], None]
 AuthorizeCallback = Callable[[str, int, str, str], tuple[bool, str]]
+
+
+class EgressAuditError(RuntimeError):
+    """An egress verdict could not be made durable.
+
+    Raised on the allow path so the broker refuses the connection. A security
+    decision that cannot be journaled must not be handed to the child.
+    """
+
+
+@dataclass
+class _Tunnel:
+    """One live relay, tracked so authorization can be rechecked while it runs."""
+
+    conn: socket.socket
+    upstream: socket.socket
+    host: str
+    port: int
+    protocol: str
+    connected_ip: str
+    last_checked: float
+    revoked: bool = False
 
 
 @dataclass(frozen=True)
@@ -182,10 +205,14 @@ class TargetEgressBroker:
         connector: Callable[..., Any] | None = None,
         timeout: float = 15.0,
         on_decision: DecisionCallback | None = None,
+        revalidate: AuthorizeCallback | None = None,
+        revalidate_interval: float = 5.0,
     ) -> None:
         if not callable(authorize):
             raise ValueError("authorize callback is required for target-only egress")
         self._authorize = authorize
+        self._revalidate = revalidate
+        self._revalidate_interval = max(0.0, float(revalidate_interval))
         if pool_size is None:
             try:
                 configured = int(
@@ -213,6 +240,8 @@ class TargetEgressBroker:
         self._closed = threading.Event()
         self._lock = threading.Lock()
         self._decisions: list[EgressDecisionRecord] = []
+        self._tunnels: dict[int, _Tunnel] = {}
+        self._audit_failures = 0
         self.started = False
 
     # ----- lifecycle -----
@@ -243,6 +272,14 @@ class TargetEgressBroker:
             )
             thread.start()
             self._threads.append(thread)
+        if self._revalidate is not None and self._revalidate_interval > 0:
+            monitor = threading.Thread(
+                target=self._monitor_tunnels,
+                name="argus-egress-revalidate",
+                daemon=True,
+            )
+            monitor.start()
+            self._threads.append(monitor)
         self.started = True
         return [sock.fileno() for sock in self._child_sockets]
 
@@ -320,16 +357,106 @@ class TargetEgressBroker:
         with self._lock:
             return list(self._decisions)
 
+    @property
+    def audit_failures(self) -> int:
+        """How many verdicts could not be made durable by the sink."""
+        with self._lock:
+            return self._audit_failures
+
     # ----- serving -----
 
-    def _record(self, record: EgressDecisionRecord) -> None:
-        with self._lock:
-            self._decisions.append(record)
+    def _record(
+        self, record: EgressDecisionRecord, *, required: bool = False
+    ) -> None:
+        """Publish one verdict, durably before it has any effect.
+
+        The in-memory list is appended only after the sink accepts the record,
+        so a verdict that was never persisted cannot be reported as if it had
+        been. When ``required`` is set (the allow path), a sink failure raises
+        and the caller refuses the connection instead of failing open.
+        """
         if self._on_decision is not None:
             try:
                 self._on_decision(record.to_dict())
-            except Exception:  # noqa: BLE001 - a callback must not kill the tunnel
-                logger.debug("egress decision callback failed", exc_info=True)
+            except Exception as exc:
+                with self._lock:
+                    self._audit_failures += 1
+                logger.warning(
+                    "egress decision could not be persisted (%s %s:%s): %s",
+                    record.decision,
+                    record.host,
+                    record.port,
+                    exc,
+                )
+                if required:
+                    raise EgressAuditError(str(exc)) from exc
+        with self._lock:
+            self._decisions.append(record)
+
+    def _monitor_tunnels(self) -> None:
+        """Close established tunnels whose authorization is no longer valid.
+
+        A tunnel is one continuous connection. Authorization is not a property
+        of the process that opened it, so it is rechecked while bytes flow. A
+        revocation, expiry or closed window shuts the tunnel down; it is not
+        left running on the dispatch-time decision.
+        """
+        while not self._closed.wait(self._revalidate_interval):
+            now = time.monotonic()
+            revalidate = self._revalidate
+            if revalidate is None:
+                return
+            with self._lock:
+                tunnels = [
+                    tunnel
+                    for tunnel in self._tunnels.values()
+                    if not tunnel.revoked
+                    and now - tunnel.last_checked >= self._revalidate_interval
+                ]
+            for tunnel in tunnels:
+                tunnel.last_checked = now
+                try:
+                    allowed, reason = revalidate(
+                        tunnel.host,
+                        tunnel.port,
+                        tunnel.protocol,
+                        tunnel.connected_ip,
+                    )
+                except Exception as exc:  # noqa: BLE001 - reevaluation failure denies
+                    allowed, reason = (
+                        False,
+                        f"authorization could not be evaluated: {exc}",
+                    )
+                if allowed:
+                    continue
+                with self._lock:
+                    if tunnel.revoked:
+                        continue
+                    tunnel.revoked = True
+                try:
+                    self._record(
+                        EgressDecisionRecord(
+                            host=tunnel.host,
+                            port=tunnel.port,
+                            protocol=tunnel.protocol,
+                            decision="deny",
+                            reason=f"tunnel closed: {reason or 'not authorized'}",
+                            resolved_ips=(tunnel.connected_ip,),
+                            connected_ip=tunnel.connected_ip,
+                        )
+                    )
+                except EgressAuditError:
+                    # The tunnel is closed regardless; the failure is counted.
+                    pass
+                self._shutdown_tunnel(tunnel)
+
+    @staticmethod
+    def _shutdown_tunnel(tunnel: _Tunnel) -> None:
+        for endpoint in (tunnel.conn, tunnel.upstream):
+            try:
+                endpoint.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def _serve_control(self) -> None:
         """Grant one fresh channel per ``NEW`` request from the child.
@@ -474,22 +601,50 @@ class TargetEgressBroker:
                 return
 
             connected_ip = str(upstream.getpeername()[0])
-            conn.sendall(b"OK\n")
-            self._record(
-                EgressDecisionRecord(
-                    host=host,
-                    port=port,
-                    protocol=protocol,
-                    decision="allow",
-                    reason="destination authorized by the engagement scope",
-                    resolved_ips=tuple(addresses),
-                    connected_ip=connected_ip,
+            try:
+                self._record(
+                    EgressDecisionRecord(
+                        host=host,
+                        port=port,
+                        protocol=protocol,
+                        decision="allow",
+                        reason="destination authorized by the engagement scope",
+                        resolved_ips=tuple(addresses),
+                        connected_ip=connected_ip,
+                    ),
+                    required=True,
                 )
+            except EgressAuditError as exc:
+                upstream.close()
+                upstream = None
+                self._deny(
+                    conn,
+                    host,
+                    port,
+                    "the egress decision could not be journaled, so the "
+                    f"connection is refused: {exc}",
+                    protocol=protocol,
+                    resolved=addresses,
+                )
+                return
+            tunnel = _Tunnel(
+                conn=conn,
+                upstream=upstream,
+                host=host,
+                port=port,
+                protocol=protocol,
+                connected_ip=connected_ip,
+                last_checked=time.monotonic(),
             )
+            with self._lock:
+                self._tunnels[id(conn)] = tunnel
+            conn.sendall(b"OK\n")
             self._relay(conn, upstream)
         except (OSError, ValueError) as exc:
             logger.debug("egress channel closed: %s", exc)
         finally:
+            with self._lock:
+                self._tunnels.pop(id(conn), None)
             if upstream is not None:
                 try:
                     upstream.close()
