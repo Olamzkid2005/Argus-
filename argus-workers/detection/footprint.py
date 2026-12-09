@@ -17,6 +17,7 @@ from .mapping import (
     finding_type_of,
     is_present,
     map_findings,
+    map_observations,
     proof_status_of,
     source_tool_of,
 )
@@ -160,6 +161,7 @@ def build_footprint(
     *,
     vocabulary: ThreatVocabulary | None = None,
     attack: dict | None = None,
+    observations: list[dict] | None = None,
 ) -> dict:
     """Build the footprint report from findings the assessment already has.
 
@@ -169,11 +171,22 @@ def build_footprint(
         vocabulary: Optional pre-loaded threat vocabulary.
         attack: Optional pre-computed :func:`~detection.mapping.map_findings`
             report, so one mapping pass serves both outputs.
+        observations: Optional structured observations recorded during the
+            engagement. When supplied, they are mapped with the existing
+            :func:`~detection.mapping.map_observations` contract and reported in
+            their own ``attack.from_observations`` block. ``None`` (the
+            default) leaves the footprint exactly as it was before this
+            argument existed, so existing reports stay comparable.
 
     Returns:
         A JSON-serialisable footprint. Every statement is a rearrangement of
         stored evidence; ``unsupported_conclusions`` names what the report
         deliberately does not claim.
+
+    Observation-derived techniques are kept in their own list rather than
+    merged into ``attack.observed``/``attack.inferred``. The two have different
+    provenance -- a finding was adjudicated, an observation was merely seen --
+    and merging them would let a reconnaissance fact read as finding evidence.
     """
     items = [item for item in (findings or []) if isinstance(item, dict)]
     sources = Counter(source_tool_of(finding) or "unknown" for finding in items)
@@ -224,6 +237,15 @@ def build_footprint(
     observed = [m for m in mappings if m.get("mapping_kind") == "observed"]
     inferred = [m for m in mappings if m.get("mapping_kind") == "inferred"]
 
+    # Observations are a separate input with separate provenance. They are only
+    # mapped when the caller supplies them, so a findings-only call produces
+    # exactly the footprint it produced before this parameter existed.
+    observation_report: dict | None = None
+    if observations is not None:
+        observation_report = map_observations(
+            observations, target=target, vocabulary=vocabulary
+        )
+
     caveats = list(_CAVEATS)
     if unversioned:
         caveats.insert(
@@ -244,6 +266,11 @@ def build_footprint(
             "threat_intel_enrichment": any(
                 isinstance(evidence_of(finding).get("threat_intel"), dict)
                 for finding in items
+            ),
+            **(
+                {"observations": len(observations or [])}
+                if observation_report is not None
+                else {}
             ),
         },
         "assets": {
@@ -296,6 +323,27 @@ def build_footprint(
             "inferred": inferred,
             "counts": mapping_report.get("counts", {}),
             "limitations": mapping_report.get("limitations", []),
+            **(
+                {
+                    "from_observations": {
+                        "observed": [
+                            m
+                            for m in observation_report["mappings"]
+                            if m.get("mapping_kind") == "observed"
+                        ],
+                        "inferred": [
+                            m
+                            for m in observation_report["mappings"]
+                            if m.get("mapping_kind") == "inferred"
+                        ],
+                        "mappings": list(observation_report["mappings"]),
+                        "counts": observation_report.get("counts", {}),
+                        "limitations": observation_report.get("limitations", []),
+                    }
+                }
+                if observation_report is not None
+                else {}
+            ),
         },
         "unsupported_conclusions": caveats,
         "attribution": mapping_report.get("attribution", ""),
@@ -432,6 +480,42 @@ def render_markdown(footprint: dict) -> str:
         )
     if not (attack.get("observed") or attack.get("inferred")):
         lines.append("- no finding mapped to a technique in this vocabulary")
+
+    # Observations are rendered in their own section, after the finding-derived
+    # list, so a reader can tell what was adjudicated from what was merely seen.
+    from_observations = attack.get("from_observations")
+    if from_observations is not None:
+        counts = from_observations.get("counts") or {}
+        lines.extend(
+            [
+                "",
+                "## ATT&CK relevance from observations",
+                "",
+                (
+                    f"Derived from {counts.get('observations_mapped', 0)} "
+                    "observation association(s) recorded during the "
+                    f"assessment; {counts.get('observations_unmapped', 0)} "
+                    "observation(s) had no pinned technique. "
+                    "Reconnaissance observations are not findings: an "
+                    "association is inferred unless the observation itself "
+                    "carries reproduced evidence."
+                ),
+                "",
+            ]
+        )
+        observation_mappings = from_observations.get("mappings") or []
+        for mapping in observation_mappings:
+            sources = mapping.get("source_observation_ids") or []
+            evidence = mapping.get("evidence_refs") or []
+            lines.append(
+                f"- {mapping.get('technique_id')} {mapping.get('technique_name')} "
+                f"({mapping.get('mapping_kind')}, "
+                f"from {len(sources)} observation(s), "
+                f"rule {mapping.get('rule_id')} v{mapping.get('rule_version')}"
+                f"{f', {len(evidence)} evidence ref(s)' if evidence else ''})"
+            )
+        if not observation_mappings:
+            lines.append("- no observation mapped to a technique in this vocabulary")
 
     lines.extend(
         [

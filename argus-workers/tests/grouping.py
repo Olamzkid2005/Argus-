@@ -231,6 +231,9 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # agent decisions and continuity payloads.
     "test_phase11_cross_redactor_guard.py": ("security", "agent"),
     "test_phase11_redaction_boundaries.py": ("security", "agent", "continuity"),
+    # Phase 11 / P-D: mapped observations reaching the threat report. The claim
+    # is about reporting, on top of the mapping contract in intelligence.
+    "test_phase11_observation_reporting.py": ("intelligence", "reporting"),
     "test_phase7_wiring.py": ("orchestrator", "agent", "continuity"),
     "test_observation_index.py": ("continuity", "scanning", "intelligence"),
     "test_secret_redaction.py": ("security",),
