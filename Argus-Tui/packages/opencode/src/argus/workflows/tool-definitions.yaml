@@ -1502,3 +1502,179 @@ tools:
     signal_quality: CANDIDATE
     priority: 50
     cost: low
+
+  # ── Optional Zword static-analysis backend ────────────────────────────────
+  # These entries let the planner know a binary-analysis capability exists.
+  # Execution metadata lives in argus-workers/tools/definitions/zword_*.yaml,
+  # and the tools are only dispatchable when `zword` resolves on the worker
+  # PATH. Zword never executes a sample: dynamic questions stay with the
+  # existing angr/Ghidra/radare2/Qiling tools. See docs/ZWORD_INTEGRATION.md.
+  - name: zword_import_artifact
+    label: Zword Import Artifact
+    description: Import an approved binary into Zword's content-addressed store
+    capabilities:
+      - binary_analysis
+    requires_auth: false
+    destructive: false
+    supports_api: false
+    supports_web: false
+    timeout_seconds: 300
+    scoring:
+      confidence_score: 70
+      coverage_score: 30
+    signal_quality: CANDIDATE
+    priority: 70
+    cost: low
+    provides: [binary_identity]
+
+  - name: zword_inspect_artifact
+    label: Zword Inspect Artifact
+    description: Identify a binary's format, architecture and entry point
+    capabilities:
+      - binary_analysis
+    requires_auth: false
+    destructive: false
+    supports_api: false
+    supports_web: false
+    timeout_seconds: 180
+    scoring:
+      confidence_score: 85
+      coverage_score: 40
+    signal_quality: CANDIDATE
+    priority: 72
+    cost: low
+    consumes: [binary_identity]
+    provides: [binary_format]
+
+  - name: zword_find_function
+    label: Zword Find Function
+    description: Locate a function by name and report its address and extent
+    capabilities:
+      - binary_analysis
+    requires_auth: false
+    destructive: false
+    supports_api: false
+    supports_web: false
+    timeout_seconds: 300
+    scoring:
+      confidence_score: 80
+      coverage_score: 50
+    signal_quality: CANDIDATE
+    priority: 68
+    cost: low
+    consumes: [binary_identity]
+    provides: [function_index]
+
+  - name: zword_decompile
+    label: Zword Decompile
+    description: Recover typed C pseudocode with instruction-byte evidence
+    capabilities:
+      - binary_analysis
+    requires_auth: false
+    destructive: false
+    supports_api: false
+    supports_web: false
+    timeout_seconds: 300
+    scoring:
+      confidence_score: 75
+      coverage_score: 60
+    signal_quality: CANDIDATE
+    priority: 75
+    cost: low
+    consumes: [function_index]
+    provides: [pseudocode]
+
+  - name: zword_callers
+    label: Zword Callers
+    description: Trace the functions that call a given function
+    capabilities:
+      - binary_analysis
+    requires_auth: false
+    destructive: false
+    supports_api: false
+    supports_web: false
+    timeout_seconds: 300
+    scoring:
+      confidence_score: 80
+      coverage_score: 50
+    signal_quality: CANDIDATE
+    priority: 66
+    cost: low
+    consumes: [function_index]
+    provides: [call_graph]
+
+  - name: zword_callees
+    label: Zword Callees
+    description: Trace the functions a given function calls
+    capabilities:
+      - binary_analysis
+    requires_auth: false
+    destructive: false
+    supports_api: false
+    supports_web: false
+    timeout_seconds: 300
+    scoring:
+      confidence_score: 80
+      coverage_score: 50
+    signal_quality: CANDIDATE
+    priority: 64
+    cost: low
+    consumes: [function_index]
+    provides: [call_graph]
+
+  - name: zword_xrefs
+    label: Zword Cross-References
+    description: Resolve cross-references to a function, import or address
+    capabilities:
+      - binary_analysis
+    requires_auth: false
+    destructive: false
+    supports_api: false
+    supports_web: false
+    timeout_seconds: 300
+    scoring:
+      confidence_score: 80
+      coverage_score: 50
+    signal_quality: CANDIDATE
+    priority: 64
+    cost: low
+    consumes: [function_index]
+    provides: [cross_references]
+
+  - name: zword_find_string
+    label: Zword Find String
+    description: Locate strings and the functions that reference them
+    capabilities:
+      - binary_analysis
+    requires_auth: false
+    destructive: false
+    supports_api: false
+    supports_web: false
+    timeout_seconds: 300
+    scoring:
+      confidence_score: 75
+      coverage_score: 45
+    signal_quality: CANDIDATE
+    priority: 70
+    cost: low
+    consumes: [binary_identity]
+    provides: [string_references]
+
+  - name: zword_diff_binaries
+    label: Zword Binary Diff
+    description: Compare two authorised builds and list changed functions
+    capabilities:
+      - binary_analysis
+    requires_auth: false
+    destructive: false
+    supports_api: false
+    supports_web: false
+    timeout_seconds: 600
+    scoring:
+      confidence_score: 75
+      coverage_score: 70
+    signal_quality: CANDIDATE
+    priority: 60
+    cost: low
+    consumes: [binary_identity]
+    provides: [binary_diff]

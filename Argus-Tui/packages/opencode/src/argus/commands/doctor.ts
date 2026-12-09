@@ -102,6 +102,7 @@ export async function doctorCommand(options?: {
     playwrightCheck(),
     plannerLLMCheck(),
     toolchainCheck(),
+    zwordCheck(options?.pythonPath),
   ])
   // Preserve the historical check order in the output.
   const byName = new Map<string, CheckResult>(
@@ -121,6 +122,7 @@ export async function doctorCommand(options?: {
     "DNS Resolution",
     "Config Validation",
     "Toolchain",
+    "Zword (optional)",
     "Security Agents",
   ]
   const results: CheckResult[] = order.map((name) => byName.get(name)!)
@@ -804,6 +806,75 @@ export function compareVersions(a: string, b: string): number {
  * probe per tool back-to-back on the main thread, which alone cost tens of
  * seconds on a loaded machine and stalled every other check behind it.
  */
+/**
+ * Report the optional Zword backend — never a failure.
+ *
+ * Zword adds fast whole-binary static analysis (pseudocode, cross-references,
+ * binary diffing) for REA; its absence leaves every existing reversing tool in
+ * place. So this check is PASS when it resolves a version, WARN when it is
+ * missing or disabled, and never FAIL: a machine without Zword is a supported
+ * configuration, not a broken one.
+ *
+ * The probe runs the worker's own adapter (`--op availability`) so the doctor
+ * reports exactly what the tool calls will see — same PATH augmentation,
+ * same import root and store — instead of a second, drifting resolution.
+ */
+async function zwordCheck(pythonPath?: string): Promise<CheckResult> {
+  const py = pythonPath ?? resolveDefaultPython()
+  const shim = join(PROJECT_ROOT, "argus-workers/tools/scripts/zword_shim.py")
+  const name = "Zword (optional)"
+
+  if (!existsSync(shim)) {
+    return { name, status: "WARN", message: `adapter missing at ${shim}; REA runs without Zword` }
+  }
+
+  try {
+    const output = await execCapture(py, [shim, "--op", "availability"], 20000)
+    const document = JSON.parse(output) as {
+      success?: boolean
+      zword?: { available?: boolean; version?: string; binary?: string; reason?: string; mcp_binary?: string }
+      import_root?: string
+    }
+    const zword = document.zword ?? {}
+    if (document.success && zword.available) {
+      return {
+        name,
+        status: "PASS",
+        message: `zword ${zword.version ?? "(version unknown)"} at ${zword.binary}` +
+          (zword.mcp_binary ? `; mcp: ${zword.mcp_binary}` : "; zword-mcp not found") +
+          (document.import_root ? `; imports: ${document.import_root}` : ""),
+      }
+    }
+    return {
+      name,
+      status: "WARN",
+      message: `${zword.reason ?? "not available"}; REA continues with its existing reversing tools`,
+    }
+  } catch (error) {
+    // execCapture rejects on a non-zero exit, which is exactly what an absent
+    // or disabled Zword returns — that is the WARN path, not an error.
+    const message = (error as Error).message ?? String(error)
+    const detail = message.match(/\{.*\}/s)?.[0]
+    if (detail) {
+      try {
+        const document = JSON.parse(detail) as { zword?: { reason?: string } }
+        return {
+          name,
+          status: "WARN",
+          message: `${document.zword?.reason ?? "not available"}; REA continues with its existing reversing tools`,
+        }
+      } catch {
+        // fall through to the generic wording
+      }
+    }
+    return {
+      name,
+      status: "WARN",
+      message: `availability probe failed (${message}); REA continues with its existing reversing tools`,
+    }
+  }
+}
+
 async function toolchainCheck(): Promise<CheckResult> {
   const found: string[] = []
   const missing: string[] = []
