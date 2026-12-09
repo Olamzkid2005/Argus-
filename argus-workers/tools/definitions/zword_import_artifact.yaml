@@ -24,7 +24,11 @@ capabilities:
   - binary_analysis
 target_kind: path
 signal_quality: CANDIDATE
-risk_level: low
+# Higher than the read-only zword_* tools: this one copies a local file into
+# the engagement's analysis store, so it is also the only one whose input comes
+# from outside the import directory. The recon role (phase=recon, risk=low) and
+# the verifier role (low/medium) therefore do not see it; the scanner role does.
+risk_level: medium
 priority: 70
 cost: low
 timeout: 300
@@ -33,9 +37,11 @@ phases:
 dependencies:
   - zword
 heads_up:
+  - "copies a local file into the engagement's Zword store; the source must be inside ARGUS_ZWORD_SOURCE_ROOTS or the import directory"
   - "static analysis only: zword reads the sample and never executes it"
   - "reads an approved copy in the Argus import directory, not the original path"
   - "observations are candidates: verify them with the existing REA tools before reporting a finding"
+  - "on a sample or status Zword cannot analyse, the result is a handoff to the existing REA tools, never a claimed analysis"
 permissions:
   - read_local_files
   - write_engagement_artifacts

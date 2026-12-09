@@ -292,8 +292,10 @@ def test_resolved_artifact_carries_its_identity(sample):
 # ── import ──────────────────────────────────────────────────────────────────
 
 
-def test_import_copies_into_a_read_only_content_addressed_path(tmp_path, sample, data_dir):
-    source = tmp_path / "incoming.bin"
+def test_import_copies_into_a_read_only_content_addressed_path(sample, data_dir):
+    sources = data_dir / "zword" / "sources"
+    sources.mkdir(parents=True, exist_ok=True)
+    source = sources / "incoming.bin"
     source.write_bytes(b"MZ" + b"\x01" * 30)
 
     first = zword_backend.import_artifact(source, engagement_id="ENG-1")
@@ -301,14 +303,18 @@ def test_import_copies_into_a_read_only_content_addressed_path(tmp_path, sample,
 
     assert first.path == second.path
     assert Path(first.path).read_bytes() == source.read_bytes()
-    assert first.sha256[:16] in Path(first.path).name
+    # Content-addressed by the *full* digest: a truncated name cannot be
+    # mistaken for "same content".
+    assert first.sha256 in Path(first.path).name
     assert Path(first.path).is_relative_to(data_dir / "zword" / "imports" / "ENG-1")
     mode = Path(first.path).stat().st_mode
     assert not mode & stat.S_IWUSR, "the imported copy must be read-only"
 
 
-def test_import_rejects_an_unsafe_engagement_id(tmp_path, sample):
-    source = tmp_path / "incoming.bin"
+def test_import_rejects_an_unsafe_engagement_id(data_dir, sample):
+    sources = data_dir / "zword" / "sources"
+    sources.mkdir(parents=True, exist_ok=True)
+    source = sources / "incoming.bin"
     source.write_bytes(b"MZ")
 
     with pytest.raises(zword_backend.ZwordArtifactError, match="engagement_id"):
@@ -353,7 +359,7 @@ def test_decompile_returns_observations_and_evidence(fake_zword, sample, data_di
 
     evidence = result.provenance["evidence"]
     types = {ref["type"] for ref in evidence}
-    assert types == {"analysis_record", "decompilation"}
+    assert types == {"analysis_record", "decompilation", "analysis_output"}
     for ref in evidence:
         path = Path(ref["path"])
         assert path.is_file()
@@ -575,8 +581,15 @@ print(json.dumps({"status": "preparing"}))
     result = zword_backend.run("decompile", artifact=str(sample), address="0x401136")
 
     assert result.status == "preparing"
-    assert result.success is True
+    # Still preparing is not an analysis: no success, no empty decompilation,
+    # and an explicit handoff instead.
+    assert result.success is False
+    assert result.completed is False
     assert result.provenance["status"] == "preparing"
+    assert [o["type"] for o in result.observations] == ["decompile_pending"]
+    # No pseudocode length is claimed: nothing was decompiled.
+    assert "chars" not in result.observations[0]
+    assert result.handoff and result.handoff["tools"]
 
 
 # ── graceful degradation ────────────────────────────────────────────────────
@@ -730,3 +743,64 @@ def test_the_worker_refuses_a_zword_tool_cleanly_when_unavailable(data_dir, samp
     assert "not runnable" in message
     assert "zword" in message
     assert "'zword' is not installed on PATH" in message
+
+
+# ── the analysis budget covers both diff inputs ─────────────────────────────
+
+
+def test_the_budget_applies_to_both_diff_inputs(fake_zword, sample, data_dir, monkeypatch):
+    """A small primary with an over-budget second build is still a handoff.
+
+    The sweep Zword would run covers both binaries, so checking only
+    ``primary.size`` authorized a whole-binary analysis of an input the budget
+    was supposed to exclude.
+    """
+    monkeypatch.setenv("ARGUS_ZWORD_BUDGET_BYTES", "100")
+    secondary = sample.parent / "second.elf"
+    secondary.write_bytes(b"\x7fELF" + b"\x00" * 200)
+
+    calls: list[list[str]] = []
+    real_invoke = zword_backend._invoke
+
+    def _spy(argv, *, timeout):
+        calls.append(list(argv))
+        return real_invoke(argv, timeout=timeout)
+
+    monkeypatch.setattr(zword_backend, "_invoke", _spy)
+
+    result = zword_backend.run(
+        "diff_binaries",
+        artifact=sample,
+        artifact_b=secondary,
+        engagement_id="ENG-1",
+    )
+
+    # Zword is never invoked: the refusal happens before any process starts.
+    assert calls == []
+    assert result.status == "handoff"
+    assert result.success is False
+    assert result.completed is False
+
+    # The handoff names the input that exceeded the budget and both identities.
+    assert result.handoff is not None
+    over = result.handoff["exceeded"]
+    assert over["role"] == "secondary"
+    assert over["name"] == "second.elf"
+    assert over["size"] == secondary.stat().st_size
+    assert over["budget_bytes"] == 100
+    assert "secondary" in result.error and "budget" in result.error
+
+    roles = {entry["role"]: entry for entry in result.provenance["binaries"]}
+    assert roles["primary"]["sha256"] == result.artifact.sha256
+    assert roles["secondary"]["sha256"] == over["sha256"]
+    assert result.provenance["budget_exceeded"] == over
+
+
+def test_a_single_artifact_over_budget_still_hands_off(fake_zword, sample, data_dir, monkeypatch):
+    monkeypatch.setenv("ARGUS_ZWORD_BUDGET_BYTES", "10")
+
+    result = zword_backend.run("inspect_artifact", artifact=sample, engagement_id="ENG-1")
+
+    assert result.status == "handoff"
+    assert result.handoff["exceeded"]["role"] == "primary"
+    assert result.handoff["tools"]

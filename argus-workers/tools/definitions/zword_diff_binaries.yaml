@@ -48,6 +48,7 @@ heads_up:
   - "static analysis only: zword reads the sample and never executes it"
   - "reads an approved copy in the Argus import directory, not the original path"
   - "observations are candidates: verify them with the existing REA tools before reporting a finding"
+  - "on a sample or status Zword cannot analyse, the result is a handoff to the existing REA tools, never a claimed analysis"
 permissions:
   - read_local_files
   - write_engagement_artifacts

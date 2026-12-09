@@ -25,14 +25,44 @@ _OBSERVATION_CONFIDENCE = 2
 _OBSERVATION_SEVERITY = 0
 
 #: Keys of an observation that belong in the finding's evidence payload.
+#:
+#: Everything an operator needs to re-read the answer is carried across: which
+#: binary and which operation produced it, the addresses on both sides of a
+#: diff, what changed, which functions reference a string, the class of a
+#: change and the original instruction bytes. Dropping these left the finding
+#: referencing an evidence record it could not be reconstituted from.
 _EVIDENCE_KEYS = (
     "operation",
     "binary_sha256",
     "binary_name",
+    # The subject of the observation: a function name, or the string literal a
+    # reference row is about. A row without it cannot be looked up again.
+    "name",
+    "text",
     "address",
+    "old_address",
+    "new_address",
+    # Cross-reference evidence: which call site, in which function, and the
+    # instruction bytes that make the edge — without them a reference row says
+    # "something references something" and cannot be re-checked.
+    "from_function",
+    "from_address",
+    "to_function",
+    "to_address",
+    "instruction",
+    "changes",
+    "extent",
+    "size",
+    "named_by",
     "bytes",
     "via",
     "call_sites",
+    "callers",
+    "caller_sites",
+    "section",
+    "encoding",
+    "byte_length",
+    "references_total",
     "binary_id",
     "kind",
     "architecture",
@@ -41,6 +71,9 @@ _EVIDENCE_KEYS = (
     "partial",
     "status",
     "confidence",
+    "detail",
+    "handoff",
+    "retryable",
 )
 
 
@@ -104,11 +137,25 @@ def parse(output: str) -> list[NormalizedFinding]:
                 }
             )
 
+        provenance_note = ""
+        if payload.get("handoff"):
+            tools = ", ".join(str(t) for t in (payload.get("handoff") or []))
+            provenance_note = (
+                f" Zword cannot answer this for the sample; hand it to the existing"
+                f" REA tools ({tools})."
+            )
+        elif provenance.get("completed") is False:
+            provenance_note = (
+                " The run is not a completed analysis (status"
+                f" {provenance.get('status') or observation.get('status')!r})."
+            )
+
         description = (
             f"Zword {operation} on {artifact.get('name') or 'the sample'}"
             f" (sha256 {str(artifact.get('sha256') or '')[:16] or 'unknown'})"
             f" produced this candidate observation. It is not a confirmed finding:"
             f" verify it with the existing REA tools before reporting it."
+            f"{provenance_note}"
         )
 
         findings.append(

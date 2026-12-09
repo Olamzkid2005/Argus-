@@ -344,8 +344,14 @@ class ReActAgent:
 
     @classmethod
     def _ensure_phase_tools(cls):
-        """Lazy-load PHASE_TOOLS and PHASE_AGENTS from tool_definitions SSOT."""
-        if not cls._phase_tools_loaded:
+        """Lazy-load PHASE_TOOLS and PHASE_AGENTS from tool_definitions SSOT.
+
+        An empty PHASE_TOOLS is never a valid loaded state, so it is rebuilt
+        even when the flag says loaded: a test that swaps the dict and restores
+        it, or code that clears it, would otherwise leave every later reader
+        short-circuited on an empty cache.
+        """
+        if not cls._phase_tools_loaded or not cls.PHASE_TOOLS:
             from tool_definitions import build_phase_tools_dict, get_tools_for_phase
 
             cls.PHASE_TOOLS = build_phase_tools_dict()
