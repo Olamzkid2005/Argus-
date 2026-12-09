@@ -273,6 +273,22 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_aee_workspace.py": ("workers", "security"),
     "test_aee_backend.py": ("workers", "tools", "security"),
     "test_target_egress.py": ("workers", "tools", "security"),
+    "test_target_egress_revalidation.py": (
+        "workers",
+        "tools",
+        "security",
+        "continuity",
+    ),
+    # Verdicts are security decisions; their durability is the continuity
+    # journal and the read-only timeline is the reporting surface.
+    "test_target_egress_journal.py": ("workers", "security", "continuity"),
+    "test_target_egress_linux.py": ("workers", "security", "integration"),
+    "test_egress_crash_recovery.py": (
+        "workers",
+        "security",
+        "continuity",
+        "integration",
+    ),
     # The execution timeline is reconstructed from the continuity journal and
     # rendered by the reporting/export surface.
     "test_execution_timeline.py": ("continuity", "reporting"),
