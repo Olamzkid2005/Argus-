@@ -556,55 +556,55 @@ Argus has two phase vocabularies and they are not interchangeable. `phases.PHASE
 - description: List the functions and imports a function calls, jumps to or branches into
 - run: `python3 argus-workers/tools/scripts/zword_shim.py --op callees --artifact <target> --function <function>`
 - facts: risk low · signal candidate · cost low · timeout 300s · parallel-safe yes · target path
-- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; produces unverified observations that need investigation
+- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; on a sample or status Zword cannot analyse, the result is a handoff to the existing REA tools, never a claimed analysis; produces unverified observations that need investigation
 
 #### `zword_callers`
 - description: List the functions that call, tail-jump to or branch into a function, with call sites
 - run: `python3 argus-workers/tools/scripts/zword_shim.py --op callers --artifact <target> --function <function>`
 - facts: risk low · signal candidate · cost low · timeout 300s · parallel-safe yes · target path
-- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; produces unverified observations that need investigation
+- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; on a sample or status Zword cannot analyse, the result is a handoff to the existing REA tools, never a claimed analysis; produces unverified observations that need investigation
 
 #### `zword_decompile`
 - description: Recover typed C pseudocode for one function with original instruction-byte evidence
 - run: `python3 argus-workers/tools/scripts/zword_shim.py --op decompile --artifact <target>`
 - facts: risk low · signal candidate · cost low · timeout 300s · parallel-safe yes · target path
-- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; produces unverified observations that need investigation
+- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; on a sample or status Zword cannot analyse, the result is a handoff to the existing REA tools, never a claimed analysis; produces unverified observations that need investigation
 
 #### `zword_diff_binaries`
 - description: Compare two authorised versions of a binary and list changed, added and removed functions
 - run: `python3 argus-workers/tools/scripts/zword_shim.py --op diff_binaries --artifact <target> --artifact-b <target_b>`
 - facts: risk low · signal candidate · cost low · timeout 600s · parallel-safe yes · target path
-- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; produces unverified observations that need investigation
+- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; on a sample or status Zword cannot analyse, the result is a handoff to the existing REA tools, never a claimed analysis; produces unverified observations that need investigation
 
 #### `zword_find_function`
 - description: Locate a function by name and report its address, extent and how the name was resolved
 - run: `python3 argus-workers/tools/scripts/zword_shim.py --op find_function --artifact <target> --function <function>`
 - facts: risk low · signal candidate · cost low · timeout 300s · parallel-safe yes · target path
-- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; produces unverified observations that need investigation
+- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; on a sample or status Zword cannot analyse, the result is a handoff to the existing REA tools, never a claimed analysis; produces unverified observations that need investigation
 
 #### `zword_find_string`
 - description: Locate strings in a binary and the functions that reference them
 - run: `python3 argus-workers/tools/scripts/zword_shim.py --op find_string --artifact <target> --text <text>`
 - facts: risk low · signal candidate · cost low · timeout 300s · parallel-safe yes · target path
-- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; produces unverified observations that need investigation
+- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; on a sample or status Zword cannot analyse, the result is a handoff to the existing REA tools, never a claimed analysis; produces unverified observations that need investigation
 
 #### `zword_import_artifact`
 - description: Import an approved binary into Zword's content-addressed store and return its identity (SHA-256, binary id)
 - run: `python3 argus-workers/tools/scripts/zword_shim.py --op import_artifact --artifact <target>`
-- facts: risk low · signal candidate · cost low · timeout 300s · parallel-safe yes · target path
-- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; produces unverified observations that need investigation
+- facts: risk medium · signal candidate · cost low · timeout 300s · parallel-safe yes · target path
+- heads-up: copies a local file into the engagement's Zword store; the source must be inside ARGUS_ZWORD_SOURCE_ROOTS or the import directory; static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; on a sample or status Zword cannot analyse, the result is a handoff to the existing REA tools, never a claimed analysis; produces unverified observations that need investigation
 
 #### `zword_inspect_artifact`
 - description: Identify a binary's format, architecture and entry point (ELF, PE, Mach-O, firmware, app packages)
 - run: `python3 argus-workers/tools/scripts/zword_shim.py --op inspect_artifact --artifact <target>`
 - facts: risk low · signal candidate · cost low · timeout 180s · parallel-safe yes · target path
-- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; produces unverified observations that need investigation
+- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; on a sample or status Zword cannot analyse, the result is a handoff to the existing REA tools, never a claimed analysis; produces unverified observations that need investigation
 
 #### `zword_xrefs`
 - description: Resolve cross-references to a function, import or address
 - run: `python3 argus-workers/tools/scripts/zword_shim.py --op xrefs --artifact <target> --function <function>`
 - facts: risk low · signal candidate · cost low · timeout 300s · parallel-safe yes · target path
-- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; produces unverified observations that need investigation
+- heads-up: static analysis only: zword reads the sample and never executes it; reads an approved copy in the Argus import directory, not the original path; observations are candidates: verify them with the existing REA tools before reporting a finding; on a sample or status Zword cannot analyse, the result is a handoff to the existing REA tools, never a claimed analysis; produces unverified observations that need investigation
 
 ### `post_exploit`
 
