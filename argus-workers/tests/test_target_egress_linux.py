@@ -277,6 +277,41 @@ def test_seccomp_installation_denies_socket_before_exec():
     assert probe.returncode != 0
 
 
+def test_linux_seccomp_denies_io_uring_setup_with_eacces():
+    """Prove the filter itself rejects io_uring, not merely an absent kernel.
+
+    The broader confinement test accepts ``ENOSYS`` as "io_uring cannot be a
+    bypass here". This test is stricter: the kernel used by CI supports
+    io_uring, so the syscall must reach the filter and return ``EACCES``.
+    """
+    _require_seccomp()
+    code = """
+import ctypes, errno
+libc = ctypes.CDLL(None, use_errno=True)
+params = ctypes.create_string_buffer(120)
+result = libc.syscall(425, 2, ctypes.byref(params))
+error = ctypes.get_errno()
+if result != -1:
+    print('ALLOWED', result)
+else:
+    print('DENIED', error)
+"""
+    probe = subprocess.run(  # noqa: S603 - fixed argv, fixture code
+        [sys.executable, "-c", code],
+        preexec_fn=install_seccomp_socket_filter,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+    assert probe.returncode == 0, probe.stderr
+    assert "DENIED 13" in probe.stdout, (
+        "io_uring_setup was not blocked by the seccomp filter: "
+        f"{probe.stdout.strip()!r}"
+    )
+
+
 @pytest.mark.skipif(
     sys.platform != "linux"
     or platform.machine().lower() not in ("x86_64", "amd64"),
