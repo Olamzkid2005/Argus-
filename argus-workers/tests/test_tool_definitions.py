@@ -872,7 +872,10 @@ class TestGeneratedDefinitionsMatchTheRegistry:
             if not tool.dependencies:
                 continue
             expected = ", ".join(f'"{dep}"' for dep in tool.dependencies)
-            marker = f'id: "{name}"'
+            # `id` is kebab-case and the registry name survives in `toolName`;
+            # anchoring on `id` missed every tool whose name has an underscore
+            # (zword_decompile, browser_security_operator, ...).
+            marker = f'toolName: "{name}"'
             start = text.index(marker)
             end = text.index("\n  }\n", start)
             block = text[start:end]
