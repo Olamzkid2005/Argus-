@@ -309,6 +309,7 @@ generated registry silently mis-reports tool availability.
 | **Deleting the P-B flag breaks a hidden consumer** | 0 production constructors verified by `grep`; the 11.1.2 test exists first; `AgentRuntime` retains the kwarg until 11.2.1 explicitly decides |
 | **P-G unification changes log output a parser depends on** | One marker string chosen deliberately; agreement matrix test added before the change lands |
 | **PR #67 base drift invalidates §7.2 of the audit** | The audit records base `e8e8d967`, 6 ahead / 0 behind. If master advances before PR #67 merges, recompute the file-overlap matrix immediately, before 11.2.10 |
+| **`unit (linux)` flake misread as a Zword defect** | Measured: the flake hit a **docs-only** PR (#68) and cleared on re-dispatch of the same SHA (audit §9.3). Triage a red `unit (linux)` with the repo runbook before attributing it to PR #67 content; a real failure names a `zword_*` test |
 | **Skip-counted-as-pass** | Every table separates Passed / Failed / Skipped / Not executed / Blocked-by-infra |
 
 ---

@@ -166,7 +166,7 @@ briefing text.
 | C11 | Blocked: "Linux egress/seccomp validation on this macOS workstation — local macOS results = Not executed, not passed" | **Partly wrong.** `aee/target_egress.py:960-985` selects `sandbox_exec` on `sys.platform == "darwin"` and `seccomp` on Linux. On this host `confinement_kind()` returns `'sandbox_exec'`, and the real-confined-child bypass test **runs and passes locally**: `tests/test_target_egress.py::test_confined_child_cannot_bypass_the_broker` → `1 passed`. Only the seccomp-specific kernel probes remain Linux-only (`tests/test_target_egress_linux.py` → `5 skipped`). | macOS confinement moves from *Not executed* to **Passed**; Linux seccomp stays *Blocked-by-infra* (CI-only) |
 | C12 | PASS table: "continuity_repository scrubs payloads" | Correct, and the path is `agent/continuity_repository.py:163-209` (uses `agent.auth_sessions.redact_arguments` + `_redact_body_keys` + known-secret scrubbing). `database/repositories/continuity_repository.py` does not exist. | Citation corrected; this is also the P-G exposure (§4) |
 | C13 | PASS table cites `orchestrator.py:938-960` / `:967-970` | Path is `orchestrator_pkg/orchestrator.py:938-975`; the silent-degrade `logger.debug` is at `:970-972`. | Citation corrected |
-| C14 | Pass/fail green on `unit (linux)` was a stated external risk | At `e8e8d967`, `unit (linux)` and `unit results (linux)` are **`SUCCESS`** on master. The documented stall (`docs/testing/tui-unit-ci-termination.md`) manifests on **PR #67's own head**, which is based on that same master commit — so it is a PR-content or runner issue, not master drift. | Risk restated accurately |
+| C14 | Pass/fail green on `unit (linux)` was a stated external risk | At `e8e8d967`, `unit (linux)` and `unit results (linux)` are **`SUCCESS`** on master. The documented stall (`docs/testing/tui-unit-ci-termination.md`) manifests on **PR #67's own head**, which is based on that same master commit. **Measured during Stage 11.0 on PR #68: the same two checks failed on a docs-only commit and passed on a re-run of the identical SHA (§9.3).** The stall is therefore intermittent runner behaviour, not a property of a PR's content — so it must not be read as evidence against PR #67. | Risk restated, and the attribution corrected: **environment, not PR content** |
 
 ---
 
@@ -806,13 +806,35 @@ the precondition for trusting any later regeneration.
 12. **Merged Python/TS registries** — prohibited; parity is validated instead.
 13. **Full autonomy proof** — Gate A historically ends `PARTIAL` under the two escape hatches. Not claimed complete without a run that avoids both.
 
-### 9.3 Known external risk (evidence only, no mitigation in 11.0)
+### 9.3 Known external risk — measured on a docs-only change
 
-The TUI `unit (linux)` runner stall is documented at
-`docs/testing/tui-unit-ci-termination.md`. It is **not** present on master at `e8e8d967`
-(`unit (linux)` and `unit results (linux)` are `SUCCESS`) but **is** failing on PR #67's own
-head, which is built on that same master commit. The cause is therefore PR content or runner
-behaviour, not base drift. No timeout inflation is proposed. Evidence only.
+The TUI `unit (linux)` stall is documented at `docs/testing/tui-unit-ci-termination.md`. It is
+**not** present on master at `e8e8d967` (`unit (linux)` and `unit results (linux)` are
+`SUCCESS`) but **is** failing on PR #67's own head.
+
+**Decisive attribution test (this stage).** PR #68 contains **only two Markdown files** — no
+TypeScript, no Python, no generated artifact. Its `unit (linux)` job still failed:
+
+| Measurement | Value |
+|---|---|
+| Run / job | `48301837571` / `148296265656`, head `d0ed8039` (docs-only) |
+| Suite totals | 2,180 tests run, 2,119 passed, 60 skipped, **1 failed** |
+| Failing test | `test/argus/regression/edge-cases.test.ts:367` — “enters degraded mode after the maximum failed restart attempts” |
+| Reported duration | **116.53 s** against a **10 s** budget — a ~106 s late timeout, i.e. the file's documented "mode 2 delayed timeout" |
+| Re-run of the **identical SHA** | **green** (`mergeState: CLEAN`, 0 failures) |
+
+That single comparison settles the question the briefing left open: **a docs-only tree cannot
+cause a 116-second test stall, and an unchanged SHA passed on re-dispatch.** This is
+environment, not PR content. It follows that PR #67's two red checks are **not** evidence
+about Zword's correctness either — they are most likely the same flake.
+
+**Consequence for the Zword gate (11.5):** "checks green on its head" is a necessary
+condition, but a red `unit (linux)` alone must not be read as a Zword defect. Use the
+repository's own triage runbook (`docs/testing/tui-unit-ci-termination.md`): open annotations,
+search the log for `(fail)` and `shutdown signal`, and re-dispatch the same SHA. A real Zword
+failure will name a `zword_*` test; this flake names a terminal-spawning or degraded-mode case.
+
+No timeout inflation is proposed and no workflow file was changed. Evidence only.
 
 ---
 
