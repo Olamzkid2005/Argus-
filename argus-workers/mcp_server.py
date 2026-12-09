@@ -221,6 +221,56 @@ def _normalise_skill_context(raw: Any) -> list[dict]:
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 
 
+def _is_artifact_input(tool: "ToolDefinition") -> bool:
+    """True when the tool's target is a *binary artifact*, not a repo path.
+
+    Both kinds declare ``target_kind: path``. Only an artifact tool
+    (``zword_*``) may have its target treated as a single sample: the
+    repository scanners take a directory, a module path or a glob, so applying
+    the one-file rule to them would refuse legitimate calls. The distinction is
+    the declaration itself — the target parameter of an artifact tool is the
+    same flag the TypeScript generator emits ``targetKind`` for.
+    """
+    if str(getattr(tool, "target_kind", "any") or "any") != "path":
+        return False
+    for param in getattr(tool, "parameters", []) or []:
+        if getattr(param, "name", "") == "target":
+            return str(getattr(param, "flag", "") or "") in ("--artifact", "--artifact-b")
+    return False
+
+
+def _local_path_input_error(raw: str) -> str | None:
+    """Why a path-only tool cannot read *raw*, or None when the path is usable.
+
+    This is the shared half of local-file authorization: the input must be an
+    existing regular file that resolves through no symlink, and it must be
+    bounded like every other tool input. The tool-specific half — which
+    directories its inputs may come from, and where copies may land — belongs
+    to the tool, because only it knows its own destination and staging rules
+    (Zword's is ``tools/zword_backend.py::authorize_source``). Both run before
+    any subprocess, and neither replaces the engagement policy gate.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None  # a missing value is handled by the tool's own validation
+    if "\x00" in text or "\n" in text or "\r" in text:
+        return "local input path contains control characters"
+    if _URL_SCHEME_RE.match(text):
+        return f"local input {text!r} is a URL, not a filesystem path"
+    candidate = Path(text).expanduser()
+    if candidate.is_symlink():
+        return f"local input {text!r} is a symlink; pass the real file"
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError:
+        return f"local input {text!r} does not exist"
+    except OSError as exc:  # pragma: no cover - unreadable parent
+        return f"local input {text!r} is unreadable: {exc}"
+    if not resolved.is_file():
+        return f"local input {text!r} is not a regular file"
+    return None
+
+
 def _target_kind_violation(tool: "ToolDefinition", arguments: dict | None) -> str | None:
     """Return a refusal message when ``target`` contradicts the definition.
 
@@ -1534,7 +1584,14 @@ class MCPServer:
         # Extract the target URL/domain from the raw arguments before argument
         # mapping (which may strip the scheme). Use the original value for
         # scope validation.
-        if scope_validator is not None:
+        #
+        # A path-only tool is NOT scope-validated as a hostname: a filesystem
+        # artifact is not a DNS name, and running it through the URL/DNS
+        # validator either rejects a legitimate sample or (worse) treats a
+        # directory name as a domain. Its authorization is the local-file
+        # decision below, and the engagement policy gate above still applies.
+        _path_input = _is_artifact_input(tool)
+        if scope_validator is not None and not _path_input:
             arguments = arguments or {}
             _scope_violations: list[str] = []
             for _scope_param in ("target", "url", "host", "domain"):
@@ -1572,6 +1629,22 @@ class MCPServer:
                 tool=name,
                 signal_quality=tool_signal_quality,
             ).to_dict()
+
+        # Reject a path-only target that is not an existing regular file before
+        # any subprocess runs. The tool's own authorization (which directories
+        # it may read) is enforced by the tool; this gate is the one every
+        # path-only definition shares, and it keeps a mistyped or model-invented
+        # path from surfacing as a confusing CLI failure.
+        if _path_input:
+            _path_error = _local_path_input_error(str((arguments or {}).get("target") or ""))
+            if _path_error:
+                logger.warning("Local input refused for tool '%s': %s", name, _path_error)
+                return MCPToolResult(
+                    success=False,
+                    error=_path_error,
+                    tool=name,
+                    signal_quality=tool_signal_quality,
+                ).to_dict()
 
         # Build command line from tool definition + arguments
         # Python launchers must run under the interpreter that already has the
@@ -1680,8 +1753,21 @@ class MCPServer:
                 arguments = dict(arguments)
                 arguments["target"] = _ffuf_target.rstrip("/") + "/FUZZ"
 
-        # Map named arguments to CLI flags
+        # A tool whose schema declares an `engagement_id` parameter gets the
+        # dispatch route's engagement when the caller did not pass one. The
+        # engagement is already known here — the policy gate above used it —
+        # so requiring the model to repeat it in the arguments was redundant
+        # double-entry, and a model that omitted it produced evidence with no
+        # engagement identity at all.
         arguments = arguments or {}
+        if engagement_id and "engagement_id" not in arguments:
+            for param in tool.parameters:
+                if getattr(param, "name", "") == "engagement_id":
+                    arguments = dict(arguments)
+                    arguments["engagement_id"] = str(engagement_id)
+                    break
+
+        # Map named arguments to CLI flags
         for param in tool.parameters:
             if param.name in arguments:
                 value = arguments[param.name]
