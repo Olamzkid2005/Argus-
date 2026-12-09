@@ -352,6 +352,10 @@ The `vendor/` directory is `COPY`ed into the image and its contents should inclu
   Ruby/PHP runtime and a launcher `.exe` per tool. sn1per runs with root and a
   PostgreSQL backend, i.e. from WSL or a Kali container.)
 - **Playwright** — Browser verification (`npx playwright install chromium`)
+- **Zword** (optional) — fast whole-binary decompilation, function discovery,
+  cross-references and binary diffing for REA. Not required: without it REA
+  keeps using angr/Ghidra/radare2/Qiling. See
+  [docs/ZWORD_INTEGRATION.md](docs/ZWORD_INTEGRATION.md)
 - **Docker** — Containerized deployment (optional, for docker-compose)
 - **PostgreSQL** — Database for engagement/finding storage (docker-compose or local)
 - **Redis** — Cache and Celery message broker (docker-compose or local)
