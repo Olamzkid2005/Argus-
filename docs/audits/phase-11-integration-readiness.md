@@ -737,7 +737,8 @@ would rewrite artifacts PR #67 also rewrites.
 | Work | Why safe |
 |---|---|
 | This audit + both docs | new files only |
-| 11.1 integration tests in **new** test files | no source edits; `tests/grouping.py` is not in PR #67. **Caveat:** 11.1 must *register* its files in `tests/grouping.py` but must **not** regenerate `docs/testing/test-inventory.md`, which PR #67 also regenerates — leave the generated inventory stale on the branch and regenerate after PR #67 merges |
+| 11.1 **test authoring** in new test files | no source edits; `tests/grouping.py` is not in PR #67 |
+| 11.1 **registration** — `tests/grouping.py` + `docs/testing/test-inventory.md` | ⚠️ **Not actually parallel-safe, measured.** See §7.3b. Registration works, but it necessarily regenerates `docs/testing/test-inventory.md`, which is one of PR #67's 37 files |
 | P-B regression test (flag on → invalidated entry must not surface) | test-only, `tests/` |
 | P-C reader: give `entries()` one consumer in `runtime/pre_gate.py` | `runtime/pre_gate.py` is **not** in PR #67 |
 | P-D: `cli/cmd/report.py` threat section | not in PR #67 |
@@ -747,6 +748,37 @@ would rewrite artifacts PR #67 also rewrites.
 | P-E: documentation-only decision | docs |
 | P-H: cross-format + SARIF conformance tests | test-only |
 | C10: correct `metrics/assessment_metrics.py` `DEFERRED_METRICS` | not in PR #67 |
+
+### 7.3b Measured caveat — registration collides even though authoring does not
+
+This was discovered empirically while delivering 11.1.2 (draft PR #69), not by reasoning, and
+it corrects the convenient claim that "new test files are always safe".
+
+| Step | Parallel-safe? | Evidence |
+|---|---|---|
+| Authoring a new test module | **Yes** | PR #69's test ran on its own; no existing file changed |
+| Registering it in `tests/grouping.py` | **Yes** | `tests/grouping.py` is not in PR #67 |
+| Keeping `tests/test_test_tooling.py` green afterwards | **No** | It failed with `docs/testing/test-inventory.md is stale: run python scripts/test_inventory.py --write-doc` |
+
+`tests/test_test_tooling.py::test_published_inventory_is_current` recomputes
+`test_inventory.render()` and compares it to the committed document, so **any** new module in
+`tests/` makes that document stale. Regenerating it is mandatory, and
+`docs/testing/test-inventory.md` is one of PR #67's 37 files.
+
+**Resolution used on PR #69:** regenerate with the official writer
+(`python scripts/test_inventory.py --write-doc`). The diff is mechanical counts only
+(556 → 557 modules; `agent` 58 → 59; `+4 / −4` lines). Generated files merge by re-running the
+generator, so the correct rule is not "never regenerate" but:
+
+> Registering a test in 11.1 **must** regenerate `docs/testing/test-inventory.md`. That
+> guarantees a conflict with PR #67's copy, which is resolved by re-running the generator after
+> PR #67 merges. Whichever branch regenerates last wins, and the result is deterministic — so
+> this is a **scheduling** constraint, not a correctness one. Do not hand-edit the document.
+
+Consequence for the plan: 11.1 tests can be **written** in parallel and **reviewed** in parallel,
+but each 11.1 PR that registers a module should expect one generated-file conflict on
+`docs/testing/test-inventory.md` and resolve it by regeneration — not by rebasing away its own
+test module.
 
 ### 7.4 Must wait
 
@@ -758,7 +790,7 @@ Everything below is blocked by one of the **14 overlapping files** in §7.2.
 | Any registry regeneration (`generate_tool_defs.py`, `generate_argus_tools_ts.py`, `generate_llms_txt.py`) | rewrites `_generated_tools.py`, `docs/llms.txt` and both TS artifacts, all of which PR #67 rewrites |
 | `dispatcher.py` / `tool_utils.py` edits | direct textual conflict |
 | `agent_prompts.py` skills-guidance edits | PR #67 edits the same lines |
-| `docs/testing/test-inventory.md` regeneration | PR #67 regenerates it; 11.1 registers files in `tests/grouping.py` only and defers this |
+| `docs/testing/test-inventory.md` regeneration | PR #67 regenerates it. 11.1 cannot avoid regenerating it (§7.3b) — expect one deterministic conflict per 11.1 registration PR and resolve by re-running the generator after PR #67 merges |
 | `tests/test_tool_definitions.py` changes | PR #67 edits the registry contract assertions |
 | `capabilities.ts` / `doctor.ts` availability or doctor-expectation changes | PR #67 edits both |
 | `edge-cases.test.ts`, `argus-tools.test.ts` and the other 3 TUI test files | occupied by PR #67; a Phase 11 edit guarantees a rebase conflict |
