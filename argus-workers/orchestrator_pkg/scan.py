@@ -6,12 +6,16 @@ import asyncio
 import ipaddress
 import json
 import logging
+import os
 import socket
 import threading
+import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
 
 from config.constants import (
     DEFAULT_AGGRESSIVENESS,
@@ -276,45 +280,206 @@ def _run_async(coro) -> Any:
     return fut.result()
 
 
-# Per-engagement in-memory dedup to prevent emitting duplicate findings during
-# streaming across concurrent engagements (H-v4-05). Previously a single module-
-# level set was used, causing findings from one engagement to be silently
-# suppressed in another engagement scanning the same target.
-_emitted_fingerprints: dict[str, set[str]] = {}
-_emitted_fingerprints_lock = threading.Lock()
+# Durable finding-emission dedup (Phase 11 / P-C G2).
+#
+# The gate used to be a module-level set, so a restarted worker started empty
+# and emitted the same finding again. The decision now lives in the existing
+# durable ObservationIndex: a two-phase claim keyed by engagement, normalized
+# target and canonical fingerprint. The claim is marked emitted only after the
+# caller has actually emitted, and a pending claim left by a crash is
+# recoverable after its lease; an unavailable store fails open, never drops.
 
-# L-19: Register atexit cleanup to prevent memory leaks if the worker
-# process crashes mid-scan without reaching the cleanup code.
-import atexit as _atexit
-
-
-def _cleanup_emitted_fingerprints():
-    with _emitted_fingerprints_lock:
-        _emitted_fingerprints.clear()
+_PROCESS_PASS_ID = os.getenv("ARGUS_ASSESSMENT_PASS_ID") or (
+    f"scan-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+)
 
 
-_atexit.register(_cleanup_emitted_fingerprints)
+def _emission_target(normalized: dict, target: str = "") -> str:
+    """Resolve the asset scope for a finding emission.
+
+    An explicit target (the scan loop's target) wins. Otherwise an absolute
+    endpoint carries its own origin. A relative endpoint leaves the claim
+    engagement-scoped rather than inventing an asset.
+    """
+    explicit = target or normalized.get("target") or normalized.get("target_url")
+    if explicit:
+        return str(explicit)
+    parsed = urlsplit(str(normalized.get("endpoint") or ""))
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return ""
 
 
-def _get_fingerprint_set(engagement_id: str) -> set[str]:
-    """Get or create a per-engagement fingerprint dedup set."""
-    with _emitted_fingerprints_lock:
-        if engagement_id not in _emitted_fingerprints:
-            _emitted_fingerprints[engagement_id] = set()
-        return _emitted_fingerprints[engagement_id]
+def _claim_emission(
+    engagement_id: str,
+    normalized: dict,
+    tool_name: str,
+    target: str = "",
+    lease_seconds: int | None = None,
+):
+    """Claim durable emission and record provenance for this observation.
+
+    Returns ``None`` when a previous worker already emitted the same scoped
+    finding. When the durable store cannot be consulted, returns a non-durable
+    granted claim so the caller still emits and can report the degradation.
+    """
+    from agent.observation_index import EmissionClaim, get_observation_index
+
+    fingerprint = _finding_fingerprint(normalized)
+    resolved_target = _emission_target(normalized, target)
+    index = None
+    try:
+        index = get_observation_index()
+        claim = index.claim_emission(
+            engagement_id,
+            fingerprint=fingerprint,
+            target=resolved_target,
+            source_tool=str(normalized.get("source_tool") or tool_name or ""),
+            lease_seconds=lease_seconds,
+        )
+    except Exception as exc:  # noqa: BLE001 - an unavailable gate must fail open
+        logger.warning(
+            "Durable emission dedup unavailable for %s (%s); emitting without "
+            "durable suppression: %s",
+            tool_name or "finding",
+            engagement_id or "<no-engagement>",
+            exc,
+        )
+        claim = EmissionClaim(
+            engagement_id=engagement_id,
+            target=resolved_target,
+            fingerprint=fingerprint,
+            granted=True,
+            durable=False,
+            reason=str(exc),
+        )
+
+    # Provenance is recorded for the first emission and for every suppressed
+    # duplicate: suppression must not discard corroborating evidence. It is
+    # attempted even when the claim table itself is unavailable, because the
+    # observation table can still be healthy.
+    if index is not None:
+        try:
+            index.record(
+                engagement_id,
+                kind="finding",
+                value=str(
+                    normalized.get("title")
+                    or normalized.get("endpoint")
+                    or fingerprint
+                ),
+                source_tool=str(normalized.get("source_tool") or tool_name or ""),
+                pass_id=_PROCESS_PASS_ID,
+                endpoint=str(normalized.get("endpoint") or ""),
+                method=str(normalized.get("method") or ""),
+                parameter=str(normalized.get("parameter") or ""),
+                payload=_finding_payload(normalized),
+                finding_type=str(normalized.get("type") or ""),
+                contract_id=str(normalized.get("contract_id") or ""),
+                target=resolved_target,
+                detail=(
+                    "emitted finding"
+                    if claim.granted
+                    else "corroborated finding (emission suppressed)"
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - a projection must not stop a scan
+            logger.debug(
+                "Observation provenance unavailable for %s: %s", tool_name, exc
+            )
+
+    return claim if claim.granted else None
 
 
-def _dedup_fingerprint(engagement_id: str, fp: str) -> bool:
-    """Atomically check-and-add a fingerprint. Returns True if new (not a dup)."""
-    with _emitted_fingerprints_lock:
-        fps = _emitted_fingerprints.get(engagement_id)
-        if fps is None:
-            fps = set()
-            _emitted_fingerprints[engagement_id] = fps
-        if fp in fps:
-            return False
-        fps.add(fp)
-        return True
+def _finish_emission(claim) -> None:
+    """Mark a claim emitted after the caller's emission succeeded."""
+    if not claim.durable or not claim.token:
+        return
+    from agent.observation_index import (
+        EMISSION_CLAIM_LEASE_SECONDS,
+        get_observation_index,
+    )
+
+    try:
+        if not get_observation_index().mark_emission_emitted(claim):
+            logger.warning(
+                "Durable emission claim %s for %s was not marked emitted; "
+                "another worker may re-emit it after the lease",
+                claim.fingerprint,
+                claim.engagement_id,
+            )
+    except Exception as exc:  # noqa: BLE001 - emission already happened
+        logger.warning(
+            "Could not mark durable emission %s emitted; it is recoverable "
+            "after %ss: %s",
+            claim.fingerprint,
+            EMISSION_CLAIM_LEASE_SECONDS,
+            exc,
+        )
+
+
+def _release_emission(claim) -> None:
+    """Return a pending claim when the emission block failed."""
+    if not claim.durable or not claim.token:
+        return
+    try:
+        from agent.observation_index import get_observation_index
+
+        get_observation_index().release_emission(claim)
+    except Exception as exc:  # noqa: BLE001 - the lease is the fallback
+        logger.warning(
+            "Could not release durable emission claim %s; it remains "
+            "recoverable after its lease: %s",
+            claim.fingerprint,
+            exc,
+        )
+
+
+@contextmanager
+def _durable_emission(
+    engagement_id: str,
+    normalized: dict,
+    tool_name: str,
+    target: str = "",
+    lease_seconds: int | None = None,
+):
+    """Yield True exactly once for a durable, scoped finding emission.
+
+    The block must perform the emission. Leaving it normally marks the claim
+    emitted; raising releases the claim so a later attempt can deliver the
+    finding instead of suppressing one that was never emitted.
+    """
+    claim = _claim_emission(
+        engagement_id,
+        normalized,
+        tool_name,
+        target=target,
+        lease_seconds=lease_seconds,
+    )
+    if claim is None:
+        yield False
+        return
+    try:
+        yield True
+    except BaseException:
+        _release_emission(claim)
+        raise
+    else:
+        _finish_emission(claim)
+
+
+def _finding_payload(normalized: dict):
+    """The payload evidence that discriminates two findings on one endpoint.
+
+    Parsers put it at the top level or inside ``evidence``; both forms are part
+    of the canonical fingerprint and must also reach the observation index, or
+    two materially different findings would merge in its provenance.
+    """
+    payload = normalized.get("payload")
+    evidence = normalized.get("evidence")
+    if payload in (None, "") and isinstance(evidence, dict):
+        payload = evidence.get("payload") or evidence.get("parameter")
+    return payload
 
 
 def _finding_fingerprint(normalized: dict) -> str:
@@ -326,11 +491,7 @@ def _finding_fingerprint(normalized: dict) -> str:
     method are included so two distinct vulnerabilities on one endpoint never
     collapse.
     """
-    payload = (
-        normalized.get("payload")
-        or normalized.get("evidence", {}).get("payload")
-        or normalized.get("evidence", {}).get("parameter")
-    )
+    payload = _finding_payload(normalized)
     if isinstance(payload, (dict, list)):
         payload = json.dumps(payload, sort_keys=True, default=str)
     return "|".join(
@@ -343,34 +504,6 @@ def _finding_fingerprint(normalized: dict) -> str:
             payload,
         )
     )
-
-
-def _dedup_with_provenance(
-    engagement_id: str, normalized: dict, tool_name: str
-) -> bool:
-    """Return True when this is the first emission; always record provenance."""
-    fp = _finding_fingerprint(normalized)
-    is_new = _dedup_fingerprint(engagement_id, fp)
-    try:
-        from agent.observation_index import get_observation_index
-
-        get_observation_index().record(
-            engagement_id,
-            kind="finding",
-            value=str(normalized.get("title") or normalized.get("endpoint") or fp),
-            source_tool=str(normalized.get("source_tool") or tool_name or ""),
-            endpoint=str(normalized.get("endpoint") or ""),
-            method=str(normalized.get("method") or ""),
-            parameter=str(normalized.get("parameter") or ""),
-            payload=normalized.get("payload"),
-            finding_type=str(normalized.get("type") or ""),
-            contract_id=str(normalized.get("contract_id") or ""),
-            target=str(normalized.get("endpoint") or ""),
-            detail="emitted finding",
-        )
-    except Exception as exc:  # noqa: BLE001 - a projection must not stop a scan
-        logger.debug("Observation provenance unavailable for %s: %s", tool_name, exc)
-    return is_new
 
 
 _streaming_tools: dict[str, dict] = {
@@ -443,10 +576,13 @@ def _parse_line_buffer(ctx, tool_name, line_buffer, all_findings):
         if isinstance(item, dict):
             normalized = ctx._normalize_finding(item, tool_name)
             if normalized:
-                if not _dedup_with_provenance(ctx.engagement_id, normalized, tool_name):
-                    continue
-                emit_finding_rt(ctx.engagement_id, normalized, tool_name)
-                all_findings.append(normalized)
+                with _durable_emission(
+                    ctx.engagement_id, normalized, tool_name
+                ) as emit:
+                    if not emit:
+                        continue
+                    emit_finding_rt(ctx.engagement_id, normalized, tool_name)
+                    all_findings.append(normalized)
 
 
 def _run_scan_tool(
@@ -491,10 +627,13 @@ def _run_scan_tool(
                 for p in parsed:
                     normalized = ctx._normalize_finding(p, tool_name)
                     if normalized:
-                        if not _dedup_with_provenance(ctx.engagement_id, normalized, tool_name):
-                            continue
-                        emit_finding_rt(ctx.engagement_id, normalized, tool_name)
-                        all_findings.append(normalized)
+                        with _durable_emission(
+                            ctx.engagement_id, normalized, tool_name
+                        ) as emit:
+                            if not emit:
+                                continue
+                            emit_finding_rt(ctx.engagement_id, normalized, tool_name)
+                            all_findings.append(normalized)
                 success = True
             return tool_name, success, result.stdout if success else None
     except Exception as e:
@@ -554,11 +693,6 @@ def execute_scan_tools(
         targets=f"{len(targets)} target(s)",
         aggressiveness=aggressiveness,
     )
-    # Clear per-engagement dedup fingerprints to prevent unbounded memory growth
-    # across multiple execute_scan_tools invocations and cross-engagement pollution (H-v4-05).
-    engagement_id = getattr(ctx, "engagement_id", "")
-    with _emitted_fingerprints_lock:
-        _emitted_fingerprints.pop(engagement_id, None)
     all_findings: list[dict] = []
     # M-v5-04: Track temp output files for cleanup to prevent disk exhaustion.
     _temp_outputs: list[str] = []
@@ -718,14 +852,14 @@ def execute_scan_tools(
             if validated:
                 normalized = ctx._normalize_finding(validated, "nuclei")
                 if normalized:
-                    # In-flight dedup: check fingerprint before emitting
-                    if not _dedup_with_provenance(
+                    with _durable_emission(
                         ctx.engagement_id, normalized, "nuclei"
-                    ):
-                        return
-                    # Emit in real-time as nuclei streams findings
-                    emit_finding_rt(ctx.engagement_id, normalized, "nuclei")
-                    all_findings.append(normalized)
+                    ) as emit:
+                        if not emit:
+                            return
+                        # Emit in real-time as nuclei streams findings
+                        emit_finding_rt(ctx.engagement_id, normalized, "nuclei")
+                        all_findings.append(normalized)
         except Exception as e:
             logger.warning(
                 "Nuclei streaming: failed to process line (%s): %s",
@@ -734,7 +868,12 @@ def execute_scan_tools(
             )
 
     # Factory for per-tool streaming callbacks (captures ctx, all_findings via closure)
-    def _make_on_tool_line(tool_name: str, json_lines: bool = True, line_buffer: list[str] | None = None):
+    def _make_on_tool_line(
+        tool_name: str,
+        json_lines: bool = True,
+        line_buffer: list[str] | None = None,
+        target: str = "",
+    ):
         _json_acc = ""
 
         def on_tool_line(line: str) -> bool:
@@ -756,12 +895,13 @@ def execute_scan_tools(
                     return True
                 normalized = ctx._normalize_finding(finding, tool_name)
                 if normalized:
-                    if not _dedup_with_provenance(
-                        ctx.engagement_id, normalized, tool_name
-                    ):
-                        return True
-                    emit_finding_rt(ctx.engagement_id, normalized, tool_name)
-                    all_findings.append(normalized)
+                    with _durable_emission(
+                        ctx.engagement_id, normalized, tool_name, target=target
+                    ) as emit:
+                        if not emit:
+                            return True
+                        emit_finding_rt(ctx.engagement_id, normalized, tool_name)
+                        all_findings.append(normalized)
             else:
                 if line_buffer is not None:
                     line_buffer.append(line)
@@ -846,8 +986,14 @@ def execute_scan_tools(
                     }
                     normalized = ctx._normalize_finding(waf_finding, "wafw00f")
                     if normalized:
-                        emit_finding_rt(ctx.engagement_id, normalized, "wafw00f")
-                        all_findings.append(normalized)
+                        with _durable_emission(
+                            ctx.engagement_id, normalized, "wafw00f", target=target
+                        ) as emit:
+                            if emit:
+                                emit_finding_rt(
+                                    ctx.engagement_id, normalized, "wafw00f"
+                                )
+                                all_findings.append(normalized)
                 slog.tool_complete("wafw00f", success=waf_result.success)
             except Exception as e:
                 slog.tool_complete("wafw00f", success=False)
@@ -1080,6 +1226,7 @@ def execute_scan_tools(
                             name,
                             json_lines=config["json_lines"],
                             line_buffer=line_buffer,
+                            target=target,
                         )
                         future = pool.submit(
                             _run_scan_tool,
@@ -1152,11 +1299,13 @@ def execute_scan_tools(
         def _stream_finding(eng_id, finding, tool):
             normalized = ctx._normalize_finding(finding, tool)
             if normalized:
-                fingerprint = f"{normalized.get('type')}|{normalized.get('endpoint')}|{normalized.get('source_tool', tool)}"
-                if not _dedup_fingerprint(eng_id, fingerprint):
-                    return
-                emit_finding_rt(eng_id, normalized, tool)
-                all_findings.append(normalized)
+                with _durable_emission(
+                    eng_id, normalized, tool, target=target
+                ) as emit:
+                    if not emit:
+                        return
+                    emit_finding_rt(eng_id, normalized, tool)
+                    all_findings.append(normalized)
 
         # Execute comprehensive web scanner
         slog.tool_start("web_scanner", [target])
@@ -1204,12 +1353,11 @@ def execute_scan_tools(
             for wf in web_findings:
                 normalized = ctx._normalize_finding(wf, "web_scanner")
                 if normalized:
-                    dedup_key = (normalized.get("type"), normalized.get("endpoint"))
-                    if not any(
-                        f.get("type") == dedup_key[0]
-                        and f.get("endpoint") == dedup_key[1]
-                        for f in all_findings
-                    ):
+                    with _durable_emission(
+                        ctx.engagement_id, normalized, "web_scanner", target=target
+                    ) as emit:
+                        if not emit:
+                            continue
                         emit_finding_rt(ctx.engagement_id, normalized, "web_scanner")
                         all_findings.append(normalized)
         except Exception as e:
@@ -1279,12 +1427,14 @@ def execute_scan_tools(
                 for df in dual_findings:
                     normalized = ctx._normalize_finding(df, "dual_auth_scanner")
                     if normalized:
-                        dedup_key = (normalized.get("type"), normalized.get("endpoint"))
-                        if not any(
-                            f.get("type") == dedup_key[0]
-                            and f.get("endpoint") == dedup_key[1]
-                            for f in all_findings
-                        ):
+                        with _durable_emission(
+                            ctx.engagement_id,
+                            normalized,
+                            "dual_auth_scanner",
+                            target=target,
+                        ) as emit:
+                            if not emit:
+                                continue
                             emit_finding_rt(
                                 ctx.engagement_id, normalized, "dual_auth_scanner"
                             )
@@ -1337,10 +1487,18 @@ def execute_scan_tools(
             for af in ai_findings:
                 normalized = ctx._normalize_finding(af, "ai_vuln_scanner")
                 if normalized:
-                    if not _dedup_with_provenance(ctx.engagement_id, normalized, "ai_vuln_scanner"):
-                        continue
-                    emit_finding_rt(ctx.engagement_id, normalized, "ai_vuln_scanner")
-                    all_findings.append(normalized)
+                    with _durable_emission(
+                        ctx.engagement_id,
+                        normalized,
+                        "ai_vuln_scanner",
+                        target=target,
+                    ) as emit:
+                        if not emit:
+                            continue
+                        emit_finding_rt(
+                            ctx.engagement_id, normalized, "ai_vuln_scanner"
+                        )
+                        all_findings.append(normalized)
             emit_tool_complete(
                 ctx.engagement_id,
                 "ai_vuln_scanner",
@@ -1419,14 +1577,18 @@ def execute_scan_tools(
                 for wf in ws_findings:
                     normalized = ctx._normalize_finding(wf, "websocket_scanner")
                     if normalized:
-                        if not _dedup_with_provenance(
-                            ctx.engagement_id, normalized, "websocket_scanner"
-                        ):
-                            continue
-                        emit_finding_rt(
-                            ctx.engagement_id, normalized, "websocket_scanner"
-                        )
-                        all_findings.append(normalized)
+                        with _durable_emission(
+                            ctx.engagement_id,
+                            normalized,
+                            "websocket_scanner",
+                            target=target,
+                        ) as emit:
+                            if not emit:
+                                continue
+                            emit_finding_rt(
+                                ctx.engagement_id, normalized, "websocket_scanner"
+                            )
+                            all_findings.append(normalized)
                 emit_tool_complete(
                     ctx.engagement_id,
                     "websocket_scanner",
@@ -1450,9 +1612,6 @@ def execute_scan_tools(
     eng_id = getattr(ctx, "engagement_id", "")
     if eng_id:
         clear_engagement_rt_fingerprints(eng_id)
-        # Also clean up the in-memory dedup set to prevent leaks on crash
-        with _emitted_fingerprints_lock:
-            _emitted_fingerprints.pop(eng_id, None)
 
     # M-v5-04: Clean up temporary tool output files to prevent disk exhaustion.
     # These files are created by tools like arjun, sqlmap, commix, testssl when
