@@ -226,6 +226,11 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # the MemoryRetriever window either. Prompt assembly is agent behaviour, the
     # invalidation verdict is continuity, and the exposure is a security claim.
     "test_phase11_memory_retrieval_guard.py": ("continuity", "agent", "security"),
+    # Phase 11 / P-G: one argument redactor, and the persistence boundaries that
+    # must use it. The claim is a security claim; the records it protects are
+    # agent decisions and continuity payloads.
+    "test_phase11_cross_redactor_guard.py": ("security", "agent"),
+    "test_phase11_redaction_boundaries.py": ("security", "agent", "continuity"),
     "test_phase7_wiring.py": ("orchestrator", "agent", "continuity"),
     "test_observation_index.py": ("continuity", "scanning", "intelligence"),
     "test_secret_redaction.py": ("security",),

@@ -246,13 +246,31 @@ def test_credential_keys_are_redacted_by_every_redactor(key: str) -> None:
         assert out[key] != CANARY, f"{name} stopped redacting key {key!r}"
 
 
-@pytest.mark.parametrize("key", ["input_tokens", "output_tokens", "token_budget"])
+@pytest.mark.parametrize(
+    "key",
+    ["input_tokens", "output_tokens", "token_budget", "sessions", "user_sessions"],
+)
 def test_telemetry_counts_stay_readable(key: str) -> None:
     """Counts are not credentials; over-redaction destroys the audit trail."""
     payload = {key: 1234}
     for name, fn in REDACTORS.items():
         out = fn(payload)
         assert out[key] == 1234, f"{name} over-redacted the telemetry key {key!r}"
+
+
+@pytest.mark.parametrize("key", ["session", "session_id", "session_ids"])
+def test_session_identifiers_are_redacted_but_their_count_is_not(key: str) -> None:
+    """``session`` is a credential; ``sessions`` is how many there were.
+
+    Broadening the key markers to keep the two weaker helpers' coverage must not
+    swallow the plural count: the budget ledger reports ``sessions`` and an
+    erased number cannot be reconciled.
+    """
+    payload = {key: CANARY}
+    for name, fn in REDACTORS.items():
+        out = fn(payload)
+        _assert_no_canary(out, redactor=name, shape=f"key/{key}")
+        assert out[key] == CANONICAL_REDACTED
 
 
 # ---------------------------------------------------------------------------
