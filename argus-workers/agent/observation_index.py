@@ -224,6 +224,27 @@ def _provenance_entry(
     }
 
 
+def _provenance_list(raw: Any) -> tuple[list[dict], bool]:
+    """Parse a stored provenance value without ever raising.
+
+    Returns the usable source list and whether the stored value was readable at
+    all. A row whose provenance cannot be parsed is kept, with an empty source
+    list flagged ``unreadable``, instead of aborting the read: one corrupt row
+    must not hide every other durable observation from a consumer.
+    """
+    if isinstance(raw, (list, tuple)):
+        return [item for item in raw if isinstance(item, Mapping)], True
+    if raw in (None, ""):
+        return [], True
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return [], False
+    if not isinstance(parsed, list):
+        return [], False
+    return [item for item in parsed if isinstance(item, Mapping)], True
+
+
 def _merge_provenance(existing: Iterable[Mapping], new: Mapping) -> list[dict]:
     merged = [dict(item) for item in existing if isinstance(item, Mapping)]
     seen = {_provenance_key(item) for item in merged}
@@ -237,12 +258,22 @@ def _merge_provenance(existing: Iterable[Mapping], new: Mapping) -> list[dict]:
 class _SQLiteIndex:
     backend = "sqlite"
 
-    def __init__(self, db_path: str | None = None) -> None:
+    def __init__(self, db_path: str | None = None, *, read_only: bool = False) -> None:
         self._path = db_path or default_local_observation_path()
+        self._read_only = bool(read_only)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self._path, check_same_thread=False)
+        if self._read_only:
+            # A reader must not create the schema: opening the index from a
+            # planning pass has to stay side-effect free, and a database that
+            # has no index table is "unreadable", not "empty".
+            self._conn = sqlite3.connect(
+                f"file:{self._path}?mode=ro", uri=True, check_same_thread=False
+            )
+        else:
+            self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._ensure_schema()
+        if not self._read_only:
+            self._ensure_schema()
 
     def _ensure_schema(self) -> None:
         self._conn.execute(
@@ -273,6 +304,8 @@ class _SQLiteIndex:
         identity: ObservationIdentity,
         provenance: Mapping[str, Any],
     ) -> RecordResult:
+        if self._read_only:
+            raise RuntimeError("this observation index was opened read-only")
         key = identity.identity
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -335,8 +368,10 @@ class _SQLiteIndex:
                 "ORDER BY last_seen_at DESC LIMIT ?",
                 (engagement_id, int(limit)),
             ).fetchall()
-        return [
-            ObservationEntry(
+        result = []
+        for row in rows:
+            provenance, readable = _provenance_list(row["provenance"])
+            entry = ObservationEntry(
                 engagement_id=row["engagement_id"],
                 identity=row["identity"],
                 kind=row["kind"],
@@ -347,12 +382,14 @@ class _SQLiteIndex:
                 finding_type=row["finding_type"],
                 contract_id=row["contract_id"],
                 target=row["target"],
-                provenance=json.loads(row["provenance"] or "[]"),
+                provenance=provenance,
                 first_seen_at=row["first_seen_at"],
                 last_seen_at=row["last_seen_at"],
             ).to_dict()
-            for row in rows
-        ]
+            if not readable:
+                entry["provenance_unreadable"] = True
+            result.append(entry)
+        return result
 
     def close(self) -> None:
         with self._lock:
@@ -437,11 +474,11 @@ class _PostgresIndex:
         result = []
         for row in rows:
             data = dict(zip(columns, row, strict=False))
-            provenance = data.get("provenance") or []
-            if isinstance(provenance, str):
-                provenance = json.loads(provenance or "[]")
-            data["provenance"] = list(provenance)
-            data["source_count"] = len(data["provenance"])
+            provenance, readable = _provenance_list(data.get("provenance"))
+            data["provenance"] = provenance
+            data["source_count"] = len(provenance)
+            if not readable:
+                data["provenance_unreadable"] = True
             result.append(data)
         return result
 
@@ -517,9 +554,19 @@ _index_lock = threading.Lock()
 
 
 def get_observation_index(
-    db_path: str | None = None, *, force_backend: str | None = None
+    db_path: str | None = None,
+    *,
+    force_backend: str | None = None,
+    read_only: bool = False,
 ) -> ObservationIndex:
-    """Return the process-wide index, or a fresh one for an explicit path."""
+    """Return the process-wide index, or a fresh one for an explicit path.
+
+    ``read_only`` gives a caller that must not write (the pre-gate) a view of
+    the durable index through the same :meth:`ObservationIndex.entries`
+    interface: a SQLite connection opened in ``mode=ro`` that never creates the
+    schema. A read-only index is never cached, so a reader cannot hand its
+    connection to a writer later in the process.
+    """
     global _index
     backend = force_backend or (
         "postgres"
@@ -527,9 +574,11 @@ def get_observation_index(
         and _postgres_available()
         else "sqlite"
     )
-    if db_path is not None or force_backend is not None:
+    if db_path is not None or force_backend is not None or read_only:
         return ObservationIndex(
-            _SQLiteIndex(db_path) if backend == "sqlite" else _PostgresIndex()
+            _SQLiteIndex(db_path, read_only=read_only)
+            if backend == "sqlite"
+            else _PostgresIndex()
         )
     with _index_lock:
         if _index is None:

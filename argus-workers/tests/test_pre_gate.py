@@ -53,6 +53,7 @@ def build_gate(
     findings=(),
     verifications=(),
     actions=(),
+    observation_index=(),
     scope=None,
     reader_errors=None,
     gate_kwargs=None,
@@ -72,6 +73,10 @@ def build_gate(
         findings_reader=reader("findings", findings),
         verifications_reader=reader("verifications", verifications),
         actions_reader=reader("actions", actions),
+        # The durable observation index is optional enrichment with its own
+        # suite (test_phase11_observation_reader.py). Pin it here so these
+        # cases keep testing the required-source contract.
+        observation_index_reader=reader("observation_index", observation_index),
         scope_resolver=lambda engagement_id: scope or Scope(),
         **(gate_kwargs or {}),
     )
@@ -176,6 +181,8 @@ def test_empty_engagement_has_no_duplicates_and_no_problems():
     assert report.duplicates == []
     assert report.problems == []
     assert all(source.ok for source in report.sources)
+    assert report.observation_context["available"] is True
+    assert report.observation_context["durable_observations"] == 0
 
 
 # ── duplicate work ─────────────────────────────────────────────────────
@@ -428,11 +435,16 @@ def test_each_engagement_reads_only_its_own_records():
         findings_reader=reader,
         verifications_reader=reader,
         actions_reader=reader,
+        observations_reader=reader,
+        observation_index_reader=reader,
         scope_resolver=lambda _e: Scope(),
     )
     gate.run("ENG-a")
     gate.run("ENG-b")
-    assert seen == ["ENG-a", "ENG-a", "ENG-a", "ENG-b", "ENG-b", "ENG-b"]
+    # One call per source and per run: findings, verification_results,
+    # continuity_journal, continuity_observations and (Phase 11 / P-C) the
+    # durable observation_index. Every one of them is engagement-scoped.
+    assert seen == ["ENG-a"] * 5 + ["ENG-b"] * 5
 
 
 def test_gate_is_safe_to_run_concurrently():

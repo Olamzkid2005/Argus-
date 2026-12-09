@@ -240,6 +240,10 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # is never permission" is a security claim.
     "test_phase11_pregate_visibility.py": ("orchestrator", "security", "database"),
     "test_phase7_wiring.py": ("orchestrator", "agent", "continuity"),
+    # Phase 11 / P-C: the durable observation index's first production consumer.
+    # The index is a continuity projection, the consumer is the pre-gate, and
+    # the observations it exposes are recorded by the scanning path.
+    "test_phase11_observation_reader.py": ("continuity", "orchestrator", "scanning"),
     "test_observation_index.py": ("continuity", "scanning", "intelligence"),
     "test_secret_redaction.py": ("security",),
     "test_threat_observation_mapping.py": ("intelligence",),

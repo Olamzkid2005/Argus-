@@ -68,15 +68,28 @@ COMPLETED_FINDING_STATUSES: frozenset[str] = frozenset(
 
 @dataclass(frozen=True)
 class SourceStatus:
-    """What one read-only source returned, including why it could not be read."""
+    """What one read-only source returned, including why it could not be read.
+
+    ``required`` distinguishes the sources a duplicate-work verdict depends on
+    from optional enrichment. An unreadable required source makes the
+    inspection incomplete ("not found" must never read as "never done"); an
+    unreadable optional source is reported without claiming the history was
+    searched or that the data was retrieved.
+    """
 
     name: str
     ok: bool
     rows: int = 0
     reason: str = ""
+    required: bool = True
 
     def to_dict(self) -> dict:
-        payload = {"name": self.name, "ok": self.ok, "rows": self.rows}
+        payload = {
+            "name": self.name,
+            "ok": self.ok,
+            "rows": self.rows,
+            "required": self.required,
+        }
         if self.reason:
             payload["reason"] = self.reason
         return payload
@@ -100,6 +113,15 @@ class PriorWorkItem:
     verified: bool = False
     source: str = ""
     recorded_at: str = ""
+    #: The durable ``ObservationIndex`` identity, when the item came from index
+    #: entries. Empty for every other source; it is the identifier a reader can
+    #: cite back to the stored row.
+    observation_id: str = ""
+    #: How many independent sources observed this entry (the index's
+    #: ``source_count``). Only provided by the index; 0 means "not reported".
+    corroboration: int = 0
+    #: When the durable index first saw this observation. Empty elsewhere.
+    first_seen_at: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -117,6 +139,9 @@ class PriorWorkItem:
             "verified": self.verified,
             "source": self.source,
             "recorded_at": self.recorded_at,
+            "observation_id": self.observation_id,
+            "corroboration": self.corroboration,
+            "first_seen_at": self.first_seen_at,
         }
 
 
@@ -617,6 +642,10 @@ def _observation_items(
     An observation can name an endpoint or parameter without a test having run.
     Marking it ``completed=False`` keeps it visible to the planning path while
     ensuring it can never suppress a legitimate retest.
+
+    Rows carry their own ``source`` so a durable-index entry stays attributable
+    to the index rather than being relabelled as a journal event, and the
+    index's identity and corroboration count are preserved on the item.
     """
     items: list[PriorWorkItem] = []
     for row in rows:
@@ -647,8 +676,11 @@ def _observation_items(
                 tool=str(payload.get("source_tool") or row.get("tool") or ""),
                 completed=False,
                 verified=False,
-                source="continuity_journal",
+                source=str(row.get("source") or "continuity_journal"),
                 recorded_at=str(row.get("recorded_at") or ""),
+                observation_id=str(row.get("observation_id") or ""),
+                corroboration=int(row.get("source_count") or 0),
+                first_seen_at=str(row.get("first_seen_at") or ""),
             )
         )
     return items
@@ -684,20 +716,47 @@ def _action_items(
     return items
 
 
+def _matches_engagement_target(row: Mapping[str, Any], target: str) -> bool:
+    """Whether a durable observation belongs to the target being planned.
+
+    The index is engagement-scoped already, but an engagement can hold
+    observations from more than one host (a subdomain, an unrelated pivot). The
+    plan for *this* target must not inherit them. A row whose target is not
+    host-like carries no host to compare and is attributed to the engagement
+    target, exactly as the journal path does.
+    """
+    if not target:
+        return True
+    payload = row.get("payload") or {}
+    explicit = payload.get("target") if isinstance(payload, Mapping) else ""
+    if not _looks_like_host(explicit):
+        return True
+    return normalize_target(explicit) == normalize_target(target)
+
+
 def _read_with(
-    name: str, reader: Callable[[str], Sequence[Mapping[str, Any]]] | None,
+    name: str,
+    reader: Callable[[str], Sequence[Mapping[str, Any]]] | None,
     engagement_id: str,
+    *,
+    required: bool = True,
 ) -> tuple[list[Mapping[str, Any]], SourceStatus]:
     if reader is None:
-        return [], SourceStatus(name=name, ok=False, reason="no reader configured")
+        return [], SourceStatus(
+            name=name, ok=False, reason="no reader configured", required=required
+        )
     try:
         rows = list(reader(engagement_id) or [])
     except StoreUnavailable as exc:
-        return [], SourceStatus(name=name, ok=False, reason=str(exc))
+        return [], SourceStatus(
+            name=name, ok=False, reason=str(exc), required=required
+        )
     except Exception as exc:  # noqa: BLE001 — reported, never swallowed silently
         logger.warning("Pre-gate source %s unavailable: %s", name, exc)
-        return [], SourceStatus(name=name, ok=False, reason=f"read failed: {exc}")
-    return rows, SourceStatus(name=name, ok=True, rows=len(rows))
+        return [], SourceStatus(
+            name=name, ok=False, reason=f"read failed: {exc}", required=required
+        )
+    return rows, SourceStatus(name=name, ok=True, rows=len(rows), required=required)
 
 
 # ── default readers ────────────────────────────────────────────────────
@@ -840,6 +899,130 @@ def default_observations_reader(engagement_id: str) -> list[dict]:
     ]
 
 
+#: Name of the optional durable-observation source on a pre-gate report.
+OBSERVATION_INDEX_SOURCE = "observation_index"
+
+#: How many durable index rows one pass inspects. The index bounds the
+#: provenance of a row already; this bounds the number of rows.
+OBSERVATION_INDEX_LIMIT = 500
+
+
+def _index_entry_row(entry: Mapping[str, Any]) -> dict:
+    """Turn one durable index entry into a pre-gate observation row.
+
+    A stored row that cannot be interpreted (unparseable provenance, no source
+    attribution, no identity, no kind and no value) is returned with
+    ``unreadable=True`` rather than silently dropped: the consumer counts it, so
+    a partly corrupted index is not reported as a clean one. It is never turned
+    into an observation.
+
+    Values are scrubbed at this boundary. An observation value can be a URL with
+    credentials in the userinfo or a token in the query string, and the row ends
+    up in a plan, a report and possibly an audit record.
+    """
+    identity = str(entry.get("identity") or "").strip()
+    provenance = entry.get("provenance")
+    if isinstance(provenance, str):
+        try:
+            provenance = json.loads(provenance or "[]")
+        except (json.JSONDecodeError, TypeError):
+            provenance = None
+    sources = [
+        item for item in (provenance or []) if isinstance(item, Mapping)
+    ] if isinstance(provenance, (list, tuple)) else []
+    if entry.get("provenance_unreadable"):
+        sources = []
+    kind = str(entry.get("kind") or "").strip()
+    value = str(entry.get("value") or "").strip()
+    if not identity or not sources or (not kind and not value):
+        logger.warning(
+            "Pre-gate ignored an unreadable durable observation (%s): it has no "
+            "usable identity or provenance",
+            identity or "no identity",
+        )
+        return {"unreadable": True, "observation_id": identity}
+    first_tool = str(sources[0].get("source_tool") or "").strip()
+    return {
+        "tool": first_tool,
+        "payload": {
+            "kind": kind,
+            "value": _scrub_target(value),
+            "endpoint": _scrub_target(entry.get("endpoint") or ""),
+            "method": str(entry.get("method") or ""),
+            "parameter": str(entry.get("parameter") or ""),
+            "finding_type": str(entry.get("finding_type") or ""),
+            "contract_id": str(entry.get("contract_id") or ""),
+            "target": _scrub_target(entry.get("target") or ""),
+            "source_tool": first_tool,
+        },
+        "recorded_at": str(entry.get("last_seen_at") or ""),
+        "source": OBSERVATION_INDEX_SOURCE,
+        "observation_id": identity,
+        "source_count": len(sources),
+        "sources": sorted(
+            {
+                str(item.get("source_tool") or "").strip()
+                for item in sources
+                if str(item.get("source_tool") or "").strip()
+            }
+        ),
+        "passes": sorted(
+            {
+                str(item.get("pass_id") or "").strip()
+                for item in sources
+                if str(item.get("pass_id") or "").strip()
+            }
+        ),
+        "first_seen_at": str(entry.get("first_seen_at") or ""),
+    }
+
+
+def default_observation_index_reader(engagement_id: str) -> list[dict]:
+    """Durable observations from the shared :class:`ObservationIndex`.
+
+    This is the durable counterpart of :func:`default_observations_reader` and
+    the missing production consumer of ``ObservationIndex.entries``. The
+    continuity journal remains the canonical observation record; this reader
+    adds the projection only the index can answer:
+
+    * observations written by a **different process** — notably every finding
+      emitted by ``orchestrator_pkg.scan``, which records an index row and
+      appends no journal event, so the journal-only path never saw it;
+    * cross-tool / cross-pass **corroboration** for one observation identity,
+      with ``first_seen_at``/``last_seen_at`` and the contributing tools.
+
+    The connection is opened read-only, so a planning pass cannot create the
+    index schema or mutate a row. A missing, unreadable or corrupt index raises
+    :class:`StoreUnavailable` — durability context that could not be read is
+    reported as unavailable, never as "no observations exist".
+    """
+    from agent.observation_index import (
+        default_local_observation_path,
+        get_observation_index,
+    )
+
+    try:
+        location = default_local_observation_path()
+    except Exception:  # noqa: BLE001 - the path hint is diagnostic only
+        location = "the configured index"
+    index = None
+    try:
+        index = get_observation_index(read_only=True)
+        entries = index.entries(engagement_id, limit=OBSERVATION_INDEX_LIMIT)
+    except Exception as exc:  # noqa: BLE001 — reported as unavailable, not empty
+        raise StoreUnavailable(
+            f"durable observation index at {location} could not be read ({exc}); "
+            "observation context is unavailable, not empty"
+        ) from exc
+    finally:
+        if index is not None:
+            try:
+                index.close()
+            except Exception:  # pragma: no cover - best-effort cleanup
+                pass
+    return [_index_entry_row(entry) for entry in entries or []]
+
+
 def default_actions_reader(engagement_id: str) -> list[dict]:
     """Completed actions from the durable continuity journal (read-only).
 
@@ -884,6 +1067,11 @@ class PreGateReport:
     prior_work: list[PriorWorkItem] = field(default_factory=list)
     decisions: list[DuplicateDecision] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    #: What the durable observation index contributed: corroboration counts and
+    #: the tools/passes that observed this engagement's target. Counts and
+    #: identifiers only — never an observation value. Empty when the reader is
+    #: disabled; ``available: False`` when it exists but could not be read.
+    observation_context: dict = field(default_factory=dict)
 
     @property
     def read_only(self) -> bool:
@@ -895,16 +1083,33 @@ class PreGateReport:
 
     @property
     def unavailable_sources(self) -> list[SourceStatus]:
-        return [source for source in self.sources if not source.ok]
+        """Required sources that could not be read.
+
+        These are the ones whose absence weakens the duplicate-work verdict.
+        An unreadable *optional* source is reported by
+        :attr:`degraded_sources` and by ``observation_context`` instead: it
+        costs corroboration context, not history.
+        """
+        return [source for source in self.sources if not source.ok and source.required]
+
+    @property
+    def degraded_sources(self) -> list[SourceStatus]:
+        """Optional sources that could not be read (declared, not pretended)."""
+        return [
+            source for source in self.sources if not source.ok and not source.required
+        ]
 
     @property
     def inspection_complete(self) -> bool:
-        """Whether every historical source could actually be read.
+        """Whether every *required* historical source could actually be read.
 
         ``False`` means the report is a partial view. It is never evidence that
-        no findings, verifications or completed work exist.
+        no findings, verifications or completed work exist. Optional sources
+        (the durable observation index) are excluded: they add corroboration
+        context, they are not where completed work is recorded, and an optional
+        failure must not relabel a clean duplicate-work verdict as uncertain.
         """
-        return all(source.ok for source in self.sources)
+        return all(source.ok for source in self.sources if source.required)
 
     @property
     def proposed_plan(self) -> list[dict]:
@@ -937,8 +1142,12 @@ class PreGateReport:
             "unavailable_sources": [
                 source.to_dict() for source in self.unavailable_sources
             ],
+            "degraded_sources": [
+                source.to_dict() for source in self.degraded_sources
+            ],
             "prior_work_count": len(self.prior_work),
             "duplicate_count": len(self.duplicates),
+            "observation_context": dict(self.observation_context),
             "duplicates": [decision.to_dict() for decision in self.duplicates],
             "proposed_plan": self.proposed_plan,
             "problems": list(self.problems),
@@ -1062,6 +1271,11 @@ class PreGateEvaluation:
     report_produced: bool = False
     scope_source: str = ""
     recorded_at: str = ""
+    #: What the durable observation index contributed (counts and identifiers
+    #: only). Carried on the plan and the audit row so "searched the durable
+    #: history" is visible instead of being indistinguishable from "the index was
+    #: never read". Never permission, and never a finding.
+    observation_context: dict = field(default_factory=dict)
 
     @property
     def status_known(self) -> bool:
@@ -1088,6 +1302,7 @@ class PreGateEvaluation:
             "report_produced": self.report_produced,
             "scope_source": self.scope_source,
             "recorded_at": self.recorded_at,
+            "observation_context": dict(self.observation_context),
         }
 
     # -- constructors --
@@ -1176,6 +1391,7 @@ class PreGateEvaluation:
             report_produced=True,
             scope_source=str(result.scope_source or ""),
             recorded_at=_now(),
+            observation_context=dict(result.observation_context or {}),
         )
 
 
@@ -1277,6 +1493,9 @@ class ReadOnlyPreGate:
         verifications_reader: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
         actions_reader: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
         observations_reader: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
+        observation_index_reader: (
+            Callable[[str], Sequence[Mapping[str, Any]]] | None
+        ) = None,
         scope_resolver: Callable[[str], Any] | None = None,
     ) -> None:
         self._findings_reader = findings_reader or default_findings_reader
@@ -1285,6 +1504,9 @@ class ReadOnlyPreGate:
         )
         self._actions_reader = actions_reader or default_actions_reader
         self._observations_reader = observations_reader or default_observations_reader
+        self._observation_index_reader = (
+            observation_index_reader or default_observation_index_reader
+        )
         self._scope_resolver = scope_resolver
 
     # -- scope --
@@ -1354,12 +1576,58 @@ class ReadOnlyPreGate:
         sources.append(status)
         prior.extend(_observation_items(observation_rows, default_target=target))
 
+        # Phase 11 / P-C: the durable index is read as *optional enrichment*.
+        # It is the only view of observations written by a previous process that
+        # never entered this engagement's journal (every scan-emitted finding),
+        # and the only view that carries cross-tool corroboration. It never
+        # contributes completed work, so it cannot make a step a duplicate, and
+        # an unreadable index degrades observation context without turning a
+        # clean duplicate-work verdict into an uncertain one.
+        index_rows, index_status = _read_with(
+            OBSERVATION_INDEX_SOURCE,
+            self._observation_index_reader,
+            engagement_id,
+            required=False,
+        )
+        sources.append(index_status)
+        readable_index_rows = [row for row in index_rows if not row.get("unreadable")]
+        dropped = len(index_rows) - len(readable_index_rows)
+        scoped_index_rows = [
+            row for row in readable_index_rows if _matches_engagement_target(row, target)
+        ]
+        out_of_scope = len(readable_index_rows) - len(scoped_index_rows)
+        index_items = _observation_items(scoped_index_rows, default_target=target)
+        # The journal is the canonical observation record, so an identity it
+        # already supplied is not repeated: the index adds corroboration, it does
+        # not add a second row for the same observation.
+        known_keys = {item.key for item in prior if item.kind == "observation"}
+        index_items = [item for item in index_items if item.key not in known_keys]
+        prior.extend(index_items)
+
+        observation_context = {
+            "available": index_status.ok,
+            "durable_observations": len(index_items),
+            "corroborated": sum(1 for item in index_items if item.corroboration >= 2),
+            "sources": sorted(
+                {tool for row in scoped_index_rows for tool in row.get("sources") or []}
+            ),
+            "passes": len(
+                {name for row in scoped_index_rows for name in row.get("passes") or []}
+            ),
+            "out_of_scope": out_of_scope,
+            "dropped": dropped,
+            "reason": "" if index_status.ok else index_status.reason,
+        }
+
+        # Only required sources make the duplicate-work inspection incomplete.
+        # The durable index is reported on ``sources`` and
+        # ``observation_context``; it is not a store where completed work lives.
         for source in sources:
-            if not source.ok:
+            if not source.ok and source.required:
                 problems.append(f"{source.name} unavailable: {source.reason}")
 
         steps = to_proposed_steps(proposed_steps, default_target=target)
-        unavailable = [source for source in sources if not source.ok]
+        unavailable = [source for source in sources if not source.ok and source.required]
         decisions = DuplicateWorkGate(
             prior,
             history_complete=not unavailable,
@@ -1380,6 +1648,7 @@ class ReadOnlyPreGate:
             prior_work=prior,
             decisions=decisions,
             problems=problems,
+            observation_context=observation_context,
         )
 
 

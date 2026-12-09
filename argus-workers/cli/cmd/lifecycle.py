@@ -145,6 +145,22 @@ def _print_pre_gate(payload: dict) -> None:
         print("         Unreadable sources are listed above; nothing was found in")
         print("         the sources that were readable.")
     print(f"Prior work  : {payload.get('prior_work_count', 0)} record(s)")
+    context = payload.get("observation_context") or {}
+    if context.get("available"):
+        tools = ", ".join(context.get("sources") or []) or "unknown"
+        print(
+            "Observations: "
+            f"{context.get('durable_observations', 0)} durable "
+            f"({context.get('corroborated', 0)} corroborated by 2+ sources, "
+            f"{context.get('passes', 0)} pass(es); sources: {tools})"
+        )
+    elif context:
+        # Optional enrichment: say it could not be read instead of printing a
+        # zero that reads as "no durable observation exists".
+        print(
+            "Observations: durable context UNAVAILABLE — "
+            f"{context.get('reason', '')}"
+        )
     print(f"Duplicates  : {payload.get('duplicate_count', 0)}")
     for entry in payload.get("proposed_plan", []):
         verdict = "skip (already done)" if not entry.get("admitted") else "admitted"
