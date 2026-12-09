@@ -39,12 +39,16 @@ from agent.observation_index import (
     ObservationIndex,
     _PostgresIndex,
     get_observation_index,
+    normalize_emission_target,
     reset_observation_index,
 )
 from orchestrator_pkg.scan import (
     _claim_emission,
     _durable_emission,
+    _emission_target,
     _finding_fingerprint,
+    _finish_emission,
+    _release_emission,
 )
 
 WORKERS_DIR = Path(__file__).resolve().parent.parent
@@ -440,7 +444,172 @@ def test_claims_do_not_change_observation_index_read_contract(store):
 
 
 # ---------------------------------------------------------------------------
-# 7. PostgreSQL: the same contract, using row locks and one UPSERT
+# 7. Identity normalization and degradation branches
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", ""),
+        ("API.TEST/", "api.test"),
+        ("https://User:pass@API.TEST:443/item?token=x#frag", "https://api.test"),
+        ("http://api.test:8080/path", "http://api.test:8080"),
+        ("https:///no-host", "https:///no-host"),
+        ("http://[::1]:8080/x", "http://[::1]:8080"),
+        ("https://api.test:not-a-port", "https://api.test"),
+    ],
+)
+def test_emission_target_normalization(raw, expected):
+    assert normalize_emission_target(raw) == expected
+
+
+def test_emission_claim_serializes_its_decision():
+    claim = EmissionClaim(
+        engagement_id=ENGAGEMENT,
+        target=TARGET,
+        fingerprint="fp",
+        granted=True,
+    )
+    assert claim.to_dict() == {
+        "engagement_id": ENGAGEMENT,
+        "target": TARGET,
+        "fingerprint": "fp",
+        "granted": True,
+        "durable": True,
+        "reason": "",
+    }
+
+
+def test_emission_target_prefers_explicit_and_derives_endpoint_origin():
+    assert _emission_target({"endpoint": "https://api.test/item"}) == (
+        "https://api.test"
+    )
+    assert _emission_target({"endpoint": "/relative"}) == ""
+    assert _emission_target({"endpoint": "/relative"}, OTHER_TARGET) == OTHER_TARGET
+    assert _emission_target(
+        {"endpoint": "https://ignored.test/x", "target": TARGET}
+    ) == TARGET
+
+
+def test_claim_requires_engagement_and_fingerprint(tmp_path):
+    index = get_observation_index(str(tmp_path / "validate.db"), force_backend="sqlite")
+    try:
+        with pytest.raises(ValueError, match="engagement"):
+            index.claim_emission("", fingerprint="fp")
+        with pytest.raises(ValueError, match="fingerprint"):
+            index.claim_emission(ENGAGEMENT, fingerprint="")
+    finally:
+        index.close()
+
+
+def test_claim_methods_refuse_a_read_only_index(tmp_path):
+    path = tmp_path / "read-only.db"
+    writer = get_observation_index(str(path), force_backend="sqlite")
+    writer.close()
+    reader = get_observation_index(
+        str(path), force_backend="sqlite", read_only=True
+    )
+    claim = EmissionClaim(ENGAGEMENT, TARGET, "fp", token="token")
+    try:
+        with pytest.raises(RuntimeError, match="read-only"):
+            reader.claim_emission(ENGAGEMENT, fingerprint="fp")
+        with pytest.raises(RuntimeError, match="read-only"):
+            reader.mark_emission_emitted(claim)
+        with pytest.raises(RuntimeError, match="read-only"):
+            reader.release_emission(claim)
+    finally:
+        reader.close()
+
+
+def test_claim_failure_still_records_provenance(monkeypatch):
+    """A missing claim table must not stop the observation projection."""
+    recorded = {}
+
+    class _ClaimsUnavailable:
+        def claim_emission(self, *args, **kwargs):
+            raise RuntimeError("claim table missing")
+
+        def record(self, engagement_id, **kwargs):
+            recorded.update(kwargs)
+
+    monkeypatch.setattr(
+        "agent.observation_index.get_observation_index",
+        lambda: _ClaimsUnavailable(),
+    )
+    claim = _claim_emission(ENGAGEMENT, FINDING, "sqlmap", target=TARGET)
+    assert claim.granted is True
+    assert claim.durable is False
+    assert recorded["endpoint"] == FINDING["endpoint"]
+    assert recorded["detail"] == "emitted finding"
+
+
+def test_provenance_failure_does_not_override_a_granted_claim(monkeypatch):
+    granted = EmissionClaim(
+        ENGAGEMENT, TARGET, "fp", token="token", granted=True
+    )
+
+    class _ObservationUnavailable:
+        def claim_emission(self, *args, **kwargs):
+            return granted
+
+        def record(self, *args, **kwargs):
+            raise RuntimeError("observation table broken")
+
+    monkeypatch.setattr(
+        "agent.observation_index.get_observation_index",
+        lambda: _ObservationUnavailable(),
+    )
+    assert _claim_emission(ENGAGEMENT, FINDING, "sqlmap") is granted
+
+
+def test_finish_emission_warns_when_the_claim_was_lost(monkeypatch, caplog):
+    claim = EmissionClaim(ENGAGEMENT, TARGET, "fp", token="token", granted=True)
+
+    class _ClaimLost:
+        def mark_emission_emitted(self, _claim):
+            return False
+
+    monkeypatch.setattr(
+        "agent.observation_index.get_observation_index", lambda: _ClaimLost()
+    )
+    with caplog.at_level("WARNING"):
+        _finish_emission(claim)
+    assert "was not marked emitted" in caplog.text
+
+
+def test_finish_emission_warns_when_the_store_raises(monkeypatch, caplog):
+    claim = EmissionClaim(ENGAGEMENT, TARGET, "fp", token="token", granted=True)
+
+    class _StoreDown:
+        def mark_emission_emitted(self, _claim):
+            raise RuntimeError("db down")
+
+    monkeypatch.setattr(
+        "agent.observation_index.get_observation_index", lambda: _StoreDown()
+    )
+    with caplog.at_level("WARNING"):
+        _finish_emission(claim)
+    assert "could not mark durable emission" in caplog.text.lower()
+
+
+def test_release_emission_warns_when_the_store_raises(monkeypatch, caplog):
+    claim = EmissionClaim(ENGAGEMENT, TARGET, "fp", token="token", granted=True)
+
+    class _StoreDown:
+        def release_emission(self, _claim):
+            raise RuntimeError("db down")
+
+    monkeypatch.setattr(
+        "agent.observation_index.get_observation_index", lambda: _StoreDown()
+    )
+    with caplog.at_level("WARNING"):
+        _release_emission(claim)
+    assert "could not release durable emission" in caplog.text.lower()
+
+
+# ---------------------------------------------------------------------------
+# 8. PostgreSQL: the same contract, using row locks and one UPSERT
 # ---------------------------------------------------------------------------
 
 
