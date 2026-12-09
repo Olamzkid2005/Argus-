@@ -99,6 +99,20 @@ def _emit_spec(tool) -> str:
     lines.append(f"    id: {_ts_string(tool_id)},")
     lines.append(f"    toolName: {_ts_string(tool.name)},")
     lines.append(f"    command: {_ts_string(command)},")
+    # What kind of value `target` carries. A path-only tool must never be
+    # scope-validated as a hostname, and the native gate needs to know that
+    # before it reads the argument.
+    # Emitted only for tools that take an *artifact* (`--artifact`) rather than
+    # a repository directory: the native gate validates a repo path the way it
+    # always has, and only an artifact gets the local-file decision that keeps a
+    # filesystem path from being read as a hostname.
+    target_flags = {
+        str(getattr(param, "flag", "") or "")
+        for param in getattr(tool, "parameters", []) or []
+        if getattr(param, "name", "") == "target"
+    }
+    if getattr(tool, "target_kind", "any") == "path" and target_flags & {"--artifact", "--artifact-b"}:
+        lines.append('    targetKind: "path",')
     args = ", ".join(_ts_string(str(a)) for a in (tool.default_args or []))
     lines.append(f"    args: [{args}],")
     param_specs = ", ".join(

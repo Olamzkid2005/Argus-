@@ -16,7 +16,7 @@
 import { join, dirname, delimiter } from "path"
 import { homedir } from "os"
 import { fileURLToPath } from "url"
-import { accessSync, constants } from "fs"
+import { accessSync, constants, lstatSync, statSync } from "fs"
 import { execFile, execFileSync } from "child_process"
 import { isIP } from "net"
 import {
@@ -40,6 +40,12 @@ export interface RegistryToolSpec {
   readonly toolName: string
   /** Binary on PATH, or "python3" for shim/launcher tools. */
   readonly command: string
+  /**
+   * What kind of value `target` carries (mirrors `tool_definitions.TOOLS`).
+   * `path` means a local filesystem artifact: it is never scope-validated as a
+   * hostname. Absent means `any`.
+   */
+  readonly targetKind?: "any" | "url" | "host" | "path"
   /** Static argv prefix (shim scripts, subcommands, fixed flags). */
   readonly args: readonly string[]
   /** Declared parameters in registry order. */
@@ -374,6 +380,38 @@ export function checkNativeScope(target: unknown): { ok: true } | { ok: false; r
   }
 }
 
+/**
+ * Local-file verdict for a path-only tool: `{ ok: true }` runs, else refused.
+ *
+ * Mirrors `_local_path_input_error` in `argus-workers/mcp_server.py`. It is a
+ * shape check only — an existing regular file reached without a symlink — so
+ * the same input is accepted or refused on both execution paths. Directory
+ * authorization stays with the tool.
+ */
+export function checkLocalPathInput(target: unknown): { ok: true } | { ok: false; reason: string } {
+  if (typeof target !== "string" || target.trim() === "") {
+    return { ok: false, reason: "refusing to run: no local input path was supplied" }
+  }
+  const text = target.trim()
+  if (text.includes("\0") || text.includes("\n") || text.includes("\r")) {
+    return { ok: false, reason: "refusing to run: local input path contains control characters" }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text)) {
+    return { ok: false, reason: `refusing to run: local input ${text} is a URL, not a filesystem path` }
+  }
+  try {
+    if (!statSync(text).isFile()) {
+      return { ok: false, reason: `refusing to run: local input ${text} is not a regular file` }
+    }
+    if (lstatSync(text).isSymbolicLink()) {
+      return { ok: false, reason: `refusing to run: local input ${text} is a symlink; pass the real file` }
+    }
+  } catch {
+    return { ok: false, reason: `refusing to run: local input ${text} does not exist` }
+  }
+  return { ok: true }
+}
+
 // ── Runtime availability ─────────────────────────────────────────────
 //
 // The generated registry exposes a tool as soon as the Python registry
@@ -425,16 +463,43 @@ const DECLARED_DEPENDENCY_ENV_OVERRIDES: Readonly<Record<string, string>> = {
 }
 
 /**
+ * Declared dependency -> environment variable that switches it off.
+ *
+ * Mirrors `DECLARED_BINARY_DISABLED_ENV` in
+ * `argus-workers/tools/tool_utils.py`. Disablement belongs in the dependency
+ * contract, not only in the adapter: a backend the operator turned off must
+ * leave the tool list in every path, including this one.
+ */
+const DECLARED_DEPENDENCY_DISABLED_ENV: Readonly<Record<string, string>> = {
+  zword: "ARGUS_ZWORD_DISABLED",
+}
+
+/** True when a declared dependency is switched off by the operator. */
+export function declaredDependencyDisabled(name: string): boolean {
+  const envVar = DECLARED_DEPENDENCY_DISABLED_ENV[name]
+  if (!envVar) return false
+  const raw = (process.env[envVar] ?? "").trim().toLowerCase()
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on"
+}
+
+/**
  * Resolve a declared dependency: explicit override first, then the search PATH.
  *
  * Fail-closed on a bad override: a variable that names a missing or
  * non-executable file does not fall through to a different binary on PATH.
+ * A disabled dependency resolves to null whatever is installed, matching the
+ * Python resolver.
  */
 export function resolveDeclaredDependency(name: string): string | null {
+  if (declaredDependencyDisabled(name)) return null
   const envVar = DECLARED_DEPENDENCY_ENV_OVERRIDES[name]
   const override = envVar ? (process.env[envVar] ?? "").trim() : ""
   if (override) {
+    // A regular *executable file*, matching the Python resolver: a directory
+    // that happens to be executable passes `accessSync(X_OK)` alone and then
+    // fails at spawn time with a confusing error.
     try {
+      if (!statSync(override).isFile()) return null
       accessSync(override, constants.X_OK)
       return override
     } catch {
@@ -478,13 +543,16 @@ export function checkNativeAvailability(spec: RegistryToolSpec): string | null {
   // its interpreter exists: pip-audit without trivy, or bandit without semgrep,
   // can only fail — and zword without ARGUS_ZWORD_BIN still resolves on PATH.
   for (const dependency of spec.dependencies ?? []) {
-    if (!resolveDeclaredDependency(dependency)) {
-      const envVar = DECLARED_DEPENDENCY_ENV_OVERRIDES[dependency]
-      return (
-        `Tool ${spec.id} is unavailable: required dependency ${dependency} is not installed` +
-        ` (not on PATH${envVar ? `, and ${envVar} is not set to an executable` : ""}).`
-      )
+    if (resolveDeclaredDependency(dependency)) continue
+    const disableVar = DECLARED_DEPENDENCY_DISABLED_ENV[dependency]
+    if (declaredDependencyDisabled(dependency)) {
+      return `Tool ${spec.id} is unavailable: required dependency ${dependency} is disabled by ${disableVar}.`
     }
+    const envVar = DECLARED_DEPENDENCY_ENV_OVERRIDES[dependency]
+    return (
+      `Tool ${spec.id} is unavailable: required dependency ${dependency} is not installed` +
+      ` (not on PATH${envVar ? `, and ${envVar} is not set to an executable file` : ""}).`
+    )
   }
   return null
 }
@@ -539,6 +607,29 @@ const OPERATIONAL_ENV_VARS: readonly string[] = [
   // coverage ledger and local LLM route.
   "ARGUS_COVERAGE_FILE",
   "ARGUS_COVERAGE_BUDGET",
+  // Operator-declared extra tool directories. The child resolves binaries
+  // through this, so it must reach the child rather than only shape our PATH.
+  "ARGUS_EXTRA_PATH",
+  // The optional Zword backend's operational configuration: where it is
+  // installed, whether it is switched off, and where its store, approved input
+  // directories, evidence records and budgets live. Paths and numbers, never
+  // credentials — and exactly the set the worker forwards to the same shim, so
+  // a native invocation and an MCP invocation analyse the same store and
+  // record evidence in the same place. Without this the native child fell back
+  // to the developer's default data directory and wrote its records somewhere
+  // the engagement never looks.
+  "ARGUS_DATA_DIR",
+  "ARGUS_ZWORD_BIN",
+  "ARGUS_ZWORD_MCP_BIN",
+  "ARGUS_ZWORD_DISABLED",
+  "ARGUS_ZWORD_STORE",
+  "ARGUS_ZWORD_IMPORT_ROOT",
+  "ARGUS_ZWORD_SOURCE_ROOTS",
+  "ARGUS_ZWORD_EVIDENCE_DIR",
+  "ARGUS_ZWORD_MAX_BYTES",
+  "ARGUS_ZWORD_BUDGET_BYTES",
+  "ARGUS_ZWORD_TIMEOUT",
+  "ARGUS_ZWORD_COMMIT",
   "OLLAMA_HOST",
   "ARGUS_LOCAL_MODEL",
   "OLLAMA_MODEL",
@@ -675,6 +766,11 @@ export function buildNativeToolEnv(
 /** Inherited PATH with the repo venv and tool install dirs prepended. */
 function augmentedNativePath(parentPath: string): string {
   const dirs: string[] = []
+  // Operator-declared tool directories first: the worker prepends these to the
+  // PATH its children receive, so the native child must search the same places
+  // or a tool installed there resolves in one execution path and not the other.
+  const extraPath = (process.env["ARGUS_EXTRA_PATH"] ?? "").trim()
+  if (extraPath) dirs.push(...extraPath.split(delimiter).filter(Boolean))
   const root = findProjectRoot()
   if (root) dirs.push(join(root, "argus-workers", "venv", "bin"))
   dirs.push(
@@ -719,9 +815,21 @@ function preflight(
   params: Record<string, unknown>,
   start: number,
 ): (RegistryToolResult & { refused: true }) | null {
-  const scope = checkNativeScope(params["target"])
-  if (!scope.ok) {
-    return { success: false, data: "", error: scope.reason, durationMs: Date.now() - start, refused: true }
+  // A path-only tool takes a local artifact, not a hostname. Running it through
+  // the URL/DNS gate either refuses a legitimate sample or reads a directory
+  // name as a domain, so it gets the local-file decision instead. The tool's
+  // own authorization (which directories it may read) still applies inside the
+  // child, exactly as the worker's tool-level gate does.
+  if (spec.targetKind === "path") {
+    const local = checkLocalPathInput(params["target"])
+    if (!local.ok) {
+      return { success: false, data: "", error: local.reason, durationMs: Date.now() - start, refused: true }
+    }
+  } else {
+    const scope = checkNativeScope(params["target"])
+    if (!scope.ok) {
+      return { success: false, data: "", error: scope.reason, durationMs: Date.now() - start, refused: true }
+    }
   }
   const unavailable = checkNativeAvailability(spec)
   if (unavailable) {
