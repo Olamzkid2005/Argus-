@@ -42,7 +42,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agent.auth_sessions import redact_arguments, redact_text
+from agent.auth_sessions import REDACTED, redact_arguments, redact_text
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +164,7 @@ def _redact_body_keys(value: Any) -> Any:
     if isinstance(value, dict):
         return {
             str(key): (
-                "***REDACTED***"
+                REDACTED
                 if str(key).lower().replace("-", "_") in _BODY_KEYS
                 else _redact_body_keys(item)
             )
@@ -176,8 +176,8 @@ def _redact_body_keys(value: Any) -> Any:
 
 
 def _scrub_tokens(text: str) -> str:
-    text = _URL_CREDENTIALS.sub(r"\1***REDACTED***@", text)
-    return _AUTH_VALUE.sub(r"\1 ***REDACTED***", text)
+    text = _URL_CREDENTIALS.sub(rf"\1{REDACTED}@", text)
+    return _AUTH_VALUE.sub(rf"\1 {REDACTED}", text)
 
 
 def _scrub(value: Any, secrets: list[str] | tuple[str, ...] | None) -> Any:
@@ -197,10 +197,9 @@ def sanitize_payload(
 ) -> dict:
     """Return the payload in the only shape the journal ever stores.
 
-    Secret-looking keys are replaced by ``***REDACTED***`` (the same rule the
-    decision audit log uses), known secret values are scrubbed out of arbitrary
-    text, and oversized strings are truncated. Callers therefore cannot journal
-    a password by accident.
+    Secret-looking keys are replaced by the canonical redaction marker, known
+    secret values are scrubbed out of arbitrary text, and oversized strings are
+    truncated. Callers therefore cannot journal a password by accident.
     """
     if not payload:
         return {}

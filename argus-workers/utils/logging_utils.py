@@ -54,21 +54,30 @@ SENSITIVE_KEYS: frozenset[str] = frozenset(
 #: Substrings that make a key secret even when it is compound. The exclusions
 #: keep telemetry such as ``input_tokens`` and ``token_budget`` readable; they
 #: are counts, not credentials.
+#:
+#: ``session``, ``csrf``, ``auth_header`` and ``access_key`` are here because the
+#: two redactors that used to sit beside this one redacted them, and unifying on
+#: this helper must not silently drop coverage it had. They stay broad on
+#: purpose: a bare ``session`` key almost always carries a session identifier,
+#: which is a bearer credential.
 _SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     "password",
     "passwd",
     "secret",
     "credential",
     "authorization",
+    "auth_header",
     "cookie",
     "api_key",
     "apikey",
     "private_key",
+    "access_key",
     "access_token",
     "refresh_token",
     "auth_token",
     "bearer_token",
-    "session_token",
+    "session",
+    "csrf",
 )
 _NON_SECRET_KEY_SUFFIXES: tuple[str, ...] = (
     "_count",
@@ -77,6 +86,10 @@ _NON_SECRET_KEY_SUFFIXES: tuple[str, ...] = (
     "_limit",
     "_usage",
     "_total",
+    # ``sessions`` is the plural *count* (see the budget ledger), while
+    # ``session`` and ``session_id`` carry a session identifier. Redacting the
+    # count would erase the execution total the record exists to explain.
+    "sessions",
 )
 
 #: CLI flags whose following value (or ``=value``) must never be persisted.
@@ -238,30 +251,32 @@ def redact_value(value: Any, *, _depth: int = 0) -> Any:
                 result[key] = redact_value(item, _depth=_depth + 1)
         return result
     if isinstance(value, (list, tuple)):
-        return [redact_value(item, _depth=_depth + 1) for item in value]
+        return _redact_argument_list(list(value), _depth)
     return redact_string(str(value))
 
 
-def redact_tool_arguments(arguments: Any) -> Any:
-    """Redact credential-bearing CLI arguments for logging/persistence.
+def _redact_argument_list(values: list[Any], depth: int = 0) -> list[Any]:
+    """Redact one argument list, handling both CLI credential forms.
 
-    The returned value is a copy for observation only. Callers must continue to
-    pass the *original* arguments to the subprocess: rewriting a required
-    credential here would break token-authenticated tools.
+    ``--password=value`` and ``--password value`` are one credential in two
+    spellings, so they are resolved together here rather than in the string
+    patterns: the separated form is only recognisable as a *pair*, which a
+    per-string regex cannot see.
 
-    Handles both ``--password=value`` and ``--password value`` forms and leaves
-    non-sensitive arguments untouched apart from ordinary string redaction.
+    Non-string items (a nested mapping, a number) are redacted recursively so a
+    credential cannot survive by being one level deeper than the flags.
     """
-    if not isinstance(arguments, (list, tuple)):
-        return redact_value(arguments)
-
     flags = {flag.lower() for flag in SENSITIVE_ARGUMENT_FLAGS}
     redacted: list[Any] = []
     index = 0
-    values = list(arguments)
     while index < len(values):
         item = values[index]
-        text = str(item)
+        if not isinstance(item, str):
+            redacted.append(redact_value(item, _depth=depth + 1))
+            index += 1
+            continue
+
+        text = item
         lowered = text.lower()
 
         # --flag=value
@@ -287,6 +302,26 @@ def redact_tool_arguments(arguments: Any) -> Any:
         index += 1
 
     return redacted
+
+
+def redact_tool_arguments(arguments: Any) -> Any:
+    """Redact credential-bearing CLI arguments for logging/persistence.
+
+    This is the canonical argument redactor. ``agent.auth_sessions`` and
+    ``runtime.execution_engine`` delegate their public ``redact_arguments``
+    helpers here, so a record reads the same whichever module produced it.
+
+    The returned value is a copy for observation only. Callers must continue to
+    pass the *original* arguments to the subprocess: rewriting a required
+    credential here would break token-authenticated tools.
+
+    Handles both ``--password=value`` and ``--password value`` forms and leaves
+    non-sensitive arguments untouched apart from ordinary string redaction.
+    """
+    if not isinstance(arguments, (list, tuple)):
+        return redact_value(arguments)
+
+    return _redact_argument_list(list(arguments))
 
 
 def redact_dict(data: dict[str, Any]) -> dict[str, Any]:

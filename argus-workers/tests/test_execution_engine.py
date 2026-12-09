@@ -9,7 +9,12 @@ import pytest
 
 from agent.agent_result import AgentResult
 from runtime.engagement_state import EngagementState
-from runtime.execution_engine import ExecutionEngine, redact_arguments, redact_text
+from runtime.execution_engine import (
+    REDACTED,
+    ExecutionEngine,
+    redact_arguments,
+    redact_text,
+)
 from runtime.rate_limiter import acquire_for_execution, extract_host
 from tool_core.result import ToolStatus, UnifiedToolResult
 
@@ -415,8 +420,8 @@ class TestRecording:
         )
 
         recorded = state.tool_history[0].args
-        assert recorded["password"] == "***REDACTED***"
-        assert recorded["headers"]["Authorization"] == "***REDACTED***"
+        assert recorded["password"] == REDACTED
+        assert recorded["headers"]["Authorization"] == REDACTED
         assert recorded["headers"]["X-Trace"] == "keep"
         assert "hunter2" not in str(recorded)
         assert "abcdef" not in str(recorded)
@@ -507,7 +512,7 @@ class TestRecording:
         assert "sk-live-abcdef123" not in recorded
         assert "hunter2" not in recorded
         assert "user:pw" not in recorded
-        assert "***REDACTED***" in recorded
+        assert REDACTED in recorded
 
     def test_secrets_in_tool_error_are_sanitized(self):
         state = self._state()

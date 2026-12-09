@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agent.auth_sessions import REDACTED as AUTH_REDACTED_MARKER
 from mcp_server import MCPServer, ToolDefinition
 
 
@@ -517,7 +518,7 @@ class TestStage5ActionCarryThrough:
         )
         session = server.session_store.get(sid)
         recorded = session.tool_history[0].arguments
-        assert recorded["password"] == "***REDACTED***"
+        assert recorded["password"] == AUTH_REDACTED_MARKER
         assert "hunter2" not in str(session.tool_history[0].__dict__)
         assert "hunter2" not in str(session.structured_observations)
 

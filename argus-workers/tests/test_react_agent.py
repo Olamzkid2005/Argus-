@@ -5,6 +5,7 @@ import os
 import pytest
 
 from agent.agent_action import AgentAction
+from agent.auth_sessions import REDACTED as AUTH_REDACTED_MARKER
 from agent.react_agent import ReActAgent
 from agent.tool_registry import ToolRegistry
 
@@ -631,7 +632,7 @@ class TestStage5ActionPolicyAndStop:
             1,
         )
         assert repo.records
-        assert repo.records[0]["arguments"]["password"] == "***REDACTED***"
+        assert repo.records[0]["arguments"]["password"] == AUTH_REDACTED_MARKER
         assert repo.records[0]["arguments"]["target"] == "https://example.com"
 
 
