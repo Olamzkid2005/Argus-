@@ -71,6 +71,8 @@ def _promoted(goal_node_id: str = ""):
             "verifier_id": "finding_verifier.sqli_differential",
             "verifier_version": "1.0.0",
             "verification_timestamp": "2026-12-03T00:00:00+00:00",
+            # The engine attested a real target interaction.
+            "real_http": True,
             **({"goal_node_id": goal_node_id} if goal_node_id else {}),
         },
         **({"goal_node_id": goal_node_id} if goal_node_id else {}),

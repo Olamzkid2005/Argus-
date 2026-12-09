@@ -275,6 +275,92 @@ def check_maven_dependencies(repo_path: str) -> list[dict]:
     return findings
 
 
+#: Finding types whose weakness lives in source code, so the interaction trace
+#: and Git-history investigation apply. HTTP findings are reproduced instead.
+_SOURCE_FINDING_TYPES = frozenset(
+    {"CODE_VULNERABILITY", "SAST_FINDING", "STATIC_ANALYSIS_FINDING"}
+)
+
+
+def _enrich_source_findings(
+    findings: list[dict], repo_path: str, *, history_mode: str = ""
+) -> None:
+    """Attach the targeted source context to every source-code finding in place.
+
+    Runs while the repository checkout is still available. Each source finding
+    gets ``evidence.source_context``: the located function, its callers and
+    callees with the controls they enforce, and what Git history says about the
+    affected lines. An analysis failure is recorded as an incomplete analysis
+    on that finding instead of being dropped.
+    """
+    source_findings = [
+        finding
+        for finding in findings
+        if str(finding.get("type") or "").upper() in _SOURCE_FINDING_TYPES
+    ]
+    if not source_findings:
+        return
+    try:
+        from tools.source_context import analyze_source_finding
+    except ImportError as exc:
+        for finding in source_findings:
+            evidence = dict(finding.get("evidence") or {})
+            evidence["source_context"] = {
+                "interaction_traceable": False,
+                "analysis_complete": False,
+                "limitations": [f"source-context analysis is unavailable: {exc}"],
+            }
+            finding["evidence"] = evidence
+        return
+
+    for finding in source_findings:
+        try:
+            context = analyze_source_finding(
+                finding, repo_path, history_mode=history_mode
+            )
+        except Exception as exc:  # recorded, never swallowed silently
+            logger.warning(
+                "Source-context analysis failed for %s: %s",
+                finding.get("endpoint", "unknown"),
+                exc,
+            )
+            context = {
+                "interaction_traceable": False,
+                "analysis_complete": False,
+                "limitations": [f"source-context analysis failed: {exc}"],
+            }
+        evidence = dict(finding.get("evidence") or {})
+        evidence["source_context"] = context
+        finding["evidence"] = evidence
+
+
+def _keep_checkout(temp_dir: str, orchestrator) -> str:
+    """Move the checkout under the engagement's artifacts and return its path.
+
+    Returns ``""`` when it cannot be kept (no engagement id, or the move
+    failed), in which case the caller removes the temp directory. The path is
+    per engagement and replaced on each repo scan, so repeated scans do not
+    accumulate checkouts.
+    """
+    engagement_id = str(getattr(orchestrator, "engagement_id", "") or "")
+    if not engagement_id or not os.path.isdir(temp_dir):
+        return ""
+    artifacts_dir = os.environ.get("ARTIFACTS_DIR") or os.path.join(
+        tempfile.gettempdir(), "argus_artifacts"
+    )
+    destination = os.path.join(artifacts_dir, engagement_id, "repo_checkout")
+    try:
+        parent = os.path.dirname(destination)
+        os.makedirs(parent, exist_ok=True)
+        if os.path.exists(destination):
+            shutil.rmtree(destination)
+        shutil.move(temp_dir, destination)
+    except OSError as exc:
+        logger.warning("Could not keep the repository checkout: %s", exc)
+        return ""
+    return destination
+
+
 def execute_repo_scan(
     orchestrator,
     repo_url: str,
@@ -1514,9 +1600,23 @@ def execute_repo_scan(
     except Exception as e:
         logger.warning("Repo scan failed: %s", e)
         _emit("repo_scan", f"Repository scan failed: {str(e)}", "failed")
+    else:
+        # The checkout is the only place the source exists on disk, so the
+        # targeted interaction trace and Git-history investigation run here,
+        # before it is removed. A failure is recorded on the finding, never
+        # swallowed: an untraced finding must not look reviewed.
+        _enrich_source_findings(all_findings, temp_dir, history_mode=agg)
     finally:
-        with contextlib.suppress(Exception):
-            shutil.rmtree(temp_dir)
+        # Verification runs in a later task and can only trace a source finding
+        # while its checkout exists, so the checkout is kept under the
+        # engagement's artifact directory instead of being deleted. A caller
+        # that cannot persist it still gets a clean temp dir.
+        kept = _keep_checkout(temp_dir, orchestrator)
+        if kept and hasattr(orchestrator, "_repo_scan_checkout"):
+            orchestrator._repo_scan_checkout = kept
+        else:
+            with contextlib.suppress(Exception):
+                shutil.rmtree(temp_dir)
 
     slog.info(
         f"Repo scan complete: {len(all_findings)} total findings across all tools"

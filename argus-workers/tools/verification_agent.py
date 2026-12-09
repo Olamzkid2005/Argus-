@@ -77,11 +77,27 @@ class VerificationAgent(AbstractTool):
                 completed=reproduction.get("completed", True),
                 supported=reproduction.get("supported", True),
                 blocked=reproduction.get("blocked", False),
+                inconclusive=reproduction.get("inconclusive", False),
             )
             reproduction["proof_status"] = str(proof_status)
             reproduction["verification_timestamp"] = datetime.now(UTC).isoformat()
 
+            # A response a test injected is not a production reproduction. The
+            # outcome keeps its own proof status for auditing, but it cannot
+            # reach this promoter as a confirmation.
+            if engine.uses_injected_client:
+                reproduction["completed"] = False
+                reproduction["error"] = (
+                    "the verification used an injected HTTP client; "
+                    "not a real target interaction"
+                )
+
+            repo_proof = _source_context(finding, ctx)
+
             evidence = collector.collect(finding, reproduction)
+            # The engine's attestation is persisted with the proof fields, so
+            # the row itself records whether the run contacted the target.
+            evidence["real_http"] = engine.real_http
             confidence = score_confidence(finding, reproduction, evidence)
             # Error and blocked logs are records of a failed attempt, not
             # captured proof. Only real artifacts may back a confirmation.
@@ -98,12 +114,15 @@ class VerificationAgent(AbstractTool):
                 completed=reproduction.get("completed", True),
                 supported=reproduction.get("supported", True),
                 blocked=reproduction.get("blocked", False),
+                inconclusive=reproduction.get("inconclusive", False),
                 evidence_refs=proof_artifacts,
                 control_refs=reproduction.get("control_refs") or (),
                 error=reproduction.get("error"),
                 blocked_reason=reproduction.get("blocked_reason", ""),
                 contract=contract,
                 verifier_version=reproduction.get("verifier_version", ""),
+                repo_proof=repo_proof,
+                real_http=engine.real_http,
             )
 
             # Attribution comes from the finding itself when its producer knew
@@ -251,3 +270,35 @@ class VerificationAgent(AbstractTool):
                 finding.get("id", "unknown"),
                 exc,
             )
+
+
+#: Finding types whose weakness lives in source code rather than in an HTTP
+#: response. Only these get the interaction trace and Git-history investigation:
+#: an HTTP finding's reproduction is the evidence, and running a repository walk
+#: for it would be unrelated work.
+_SOURCE_FINDING_TYPES = frozenset(
+    {"CODE_VULNERABILITY", "SAST_FINDING", "STATIC_ANALYSIS_FINDING"}
+)
+
+
+def _source_context(finding: dict, ctx: ToolContext) -> dict | None:
+    """Trace a source finding's interactions and history, or record why not.
+
+    Returns ``None`` for non-source findings. For source findings it returns the
+    analysis record the promoter consumes: a finding is only confirmed when the
+    weakness is traceable in the real call flow and no interacting function
+    already enforces the control. When the checkout is unavailable the record
+    says the analysis is incomplete instead of claiming a whole-flow review.
+    """
+    finding_type = str(finding.get("type") or "").upper()
+    if finding_type not in _SOURCE_FINDING_TYPES:
+        return None
+
+    from tools.source_context import analyze_source_finding
+
+    repo_path = getattr(ctx, "_repo_path", "") or ""
+    return analyze_source_finding(
+        finding,
+        repo_path,
+        history_mode=getattr(ctx, "_history_mode", "") or "",
+    )

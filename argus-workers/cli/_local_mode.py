@@ -454,13 +454,23 @@ def _auto_verify_findings(
                     if isinstance(ref, str)
                 ]
                 verifier_error = verification.get("error")
+                proof_status = str(verification.get("proof_status") or "").lower()
+                # The verifier's own status decides what was established. A
+                # blocked or unsupported check is not a negative, and an
+                # inconclusive one is not either: passing only `reproduced`
+                # would persist "we could not ask" as "it is not there".
                 promoted = promote_finding(
                     original,
                     confidence=min(new_confidence, 1.0),
-                    reproduced=bool(verified),
-                    completed=not verifier_error,
+                    reproduced=verified,
+                    completed=bool(verification.get("completed", not verifier_error)),
+                    supported=proof_status != "unsupported",
+                    blocked=bool(verification.get("blocked", False)),
+                    inconclusive=bool(verification.get("inconclusive", False)),
                     evidence_refs=proof_refs,
                     error=verifier_error,
+                    blocked_reason=str(verification.get("blocked_reason") or ""),
+                    real_http=verification.get("real_http") is True,
                 )
 
                 if promoted.get("status") == "CONFIRMED":

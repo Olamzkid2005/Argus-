@@ -88,14 +88,19 @@ def captured_artifact_refs(evidence: dict) -> list[str]:
 
 
 def _contract_evidence_error(evidence: dict) -> str | None:
-    """Validate the verifier-identity block when one is present."""
+    """Validate the verifier-identity block when one is present.
+
+    The real-HTTP attestation is checked separately by
+    :func:`verifier_provenance_error`, after the proof shape has been judged, so
+    a row with another problem still reports that most specific reason.
+    """
     present = {
         key: evidence.get(key)
         for key in CONTRACT_EVIDENCE_KEYS
         if evidence.get(key) not in (None, "")
     }
     if not present:
-        return None  # legacy proof shape, accepted for backward compatibility
+        return None  # no block: a legacy shape, judged by the caller
     missing = [key for key in CONTRACT_EVIDENCE_KEYS if key not in present]
     if missing:
         return (
@@ -148,8 +153,12 @@ def _contract_evidence_complete(evidence: Any) -> bool:
     """Whether *evidence* carries the full verifier-identity block."""
     if not isinstance(evidence, dict):
         return False
-    return all(
-        evidence.get(key) not in (None, "") for key in CONTRACT_EVIDENCE_KEYS
+    return (
+        evidence.get("real_http") is True
+        and all(
+            evidence.get(key) not in (None, "")
+            for key in CONTRACT_EVIDENCE_KEYS
+        )
     )
 
 
@@ -194,6 +203,44 @@ def verifier_provenance_error(
     if not isinstance(evidence, dict) or not evidence:
         return "no verification evidence was recorded"
 
+    # An explicit False is a hard refusal: the verification used a client a test
+    # injected, whatever else the row claims.
+    if evidence.get("real_http") is False:
+        return (
+            "real_http is false: the verification used an injected HTTP "
+            "client, not the real target"
+        )
+
+    shape_error = verifier_proof_shape_error(evidence)
+    if shape_error is not None:
+        return shape_error
+
+    # A proof shape is not enough: it must also attest a real interaction, or a
+    # legacy row (which predates the attestation) could create a new confirmed
+    # finding. Historical rows are not rewritten: the guard only runs on writes,
+    # and the CONFIRMED-preserving upsert keeps their evidence.
+    if evidence.get("real_http") is not True:
+        return (
+            "no real-HTTP attestation: the verification did not record that it "
+            "contacted the target"
+        )
+    # ... and it must name its verifier: a pre-P6 row carries a proof_status
+    # with no contract block and may not create a new confirmed finding.
+    if not _contract_evidence_complete(evidence):
+        return (
+            "no verifier-identity block: a legacy proof shape cannot establish "
+            "a new confirmed finding"
+        )
+    return None
+
+
+def verifier_proof_shape_error(evidence: dict) -> str | None:
+    """Whether *evidence* has a verifier proof shape, ignoring real_http.
+
+    Split from :func:`verifier_provenance_error` so the real-HTTP requirement
+    can be applied last: a row with a malformed contract block or a verifier
+    error reports that reason instead of being concealed behind the attestation.
+    """
     contract_error = _contract_evidence_error(evidence)
     if contract_error is not None:
         return contract_error

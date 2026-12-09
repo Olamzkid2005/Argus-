@@ -120,6 +120,10 @@ PROOF_EVIDENCE_KEYS = (
     "verifier_id",
     "verifier_version",
     "verification_timestamp",
+    # Whether the verifier contacted the target (True) or a client a test
+    # injected (False). Persistence and the graph require it to be True before
+    # a row may claim proof.
+    "real_http",
 )
 
 
@@ -144,6 +148,14 @@ def evidence_with_proof(
     for key in PROOF_EVIDENCE_KEYS:
         if key in finding and finding[key] is not None:
             evidence[key] = finding[key]
+    # The promoter also writes the verifier block into the finding's own
+    # evidence dict; carry it when the caller's base does not already have it,
+    # so a persisted row never loses the contract identity beside the proof.
+    own = finding.get("evidence")
+    if isinstance(own, dict):
+        for key in PROOF_EVIDENCE_KEYS:
+            if key not in evidence and own.get(key) is not None:
+                evidence[key] = own[key]
     # The verifier's own result travels too: it is what ``verifier_provenance_error``
     # reads as ``evidence.verification.verified``.
     verification = finding.get("verification")

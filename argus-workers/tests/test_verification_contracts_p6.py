@@ -91,6 +91,9 @@ def _promote(outcome: dict, *, confidence: float = 0.9, contract=None) -> dict:
         blocked_reason=outcome.get("blocked_reason", ""),
         contract=contract,
         verifier_version=outcome.get("verifier_version", ""),
+        # The engine stamps whether the run contacted the target; the promoter
+        # requires it to confirm.
+        real_http=(outcome.get("evidence") or {}).get("real_http"),
     )
 
 
@@ -300,6 +303,7 @@ class TestP609ScannerProofShape:
     def test_scanner_source_tool_is_refused_even_with_verifier_shaped_keys(self):
         evidence = {
             "proof_status": "reproduced",
+            "real_http": True,
             "proof_evidence_refs": ["scanner/output.json"],
             "verification": {"verified": True},
         }
@@ -309,19 +313,23 @@ class TestP609ScannerProofShape:
         assert error is not None
         assert "not a verifier" in error
 
-    def test_verifier_source_tool_with_a_legacy_shape_is_accepted(self):
+    def test_verifier_source_tool_with_a_legacy_shape_is_refused(self):
+        """A legacy shape without the verifier block is no longer proof."""
         evidence = {
             "proof_status": "reproduced",
+            "real_http": True,
             "proof_evidence_refs": ["evidence/request.txt"],
         }
 
-        assert (
-            verifier_provenance_error(evidence, source_tool="finding_verifier") is None
-        )
+        error = verifier_provenance_error(evidence, source_tool="finding_verifier")
+
+        assert error is not None
+        assert "verifier-identity block" in error
 
     def test_a_partial_contract_block_is_refused(self):
         evidence = {
             "proof_status": "reproduced",
+            "real_http": True,
             "proof_evidence_refs": ["evidence/request.txt"],
             "verification_contract_id": "sql-injection-differential-response",
             # version/verifier/timestamp deliberately missing
@@ -335,6 +343,7 @@ class TestP609ScannerProofShape:
     def test_a_complete_but_fabricated_contract_block_is_refused(self):
         evidence = {
             "proof_status": "reproduced",
+            "real_http": True,
             "proof_evidence_refs": ["evidence/request.txt"],
             "verification_contract_id": "made-up-by-a-scanner",
             "verification_contract_version": "1.0.0",
@@ -352,6 +361,7 @@ class TestP609ScannerProofShape:
         """The block names the verifier that ran, so the merged row is auditable."""
         evidence = {
             "proof_status": "reproduced",
+            "real_http": True,
             "proof_evidence_refs": ["evidence/request.txt"],
             "verification_contract_id": SQLI_CONTRACT.contract_id,
             "verification_contract_version": SQLI_CONTRACT.version,
@@ -388,6 +398,8 @@ class TestP610EvidenceAndControls:
             True,
             control_refs=["control:same-request-benign-value"],
             contract=SQLI_CONTRACT,
+            verifier_version=SQLI_CONTRACT.verifier_version,
+            real_http=True,
         )
 
         assert promoted["status"] == "CONFIRMED"

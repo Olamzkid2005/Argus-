@@ -36,6 +36,11 @@ def run_pipeline(engine, collector, finding, reproduction, *, contract=None):
         evidence_refs=proof_artifacts,
         error=reproduction.get("error"),
         contract=contract,
+        verifier_version=(
+            contract.verifier_version if contract is not None else ""
+        ),
+        # Whether the run contacted the target travels with the outcome.
+        real_http=(reproduction.get("evidence") or {}).get("real_http"),
     )
     return promoted, evidence, confidence
 
@@ -93,7 +98,13 @@ class TestRealReproductionStillConfirms:
         reproduction = {
             "reproduced": True,
             "supported": True,
-            "evidence": {"alert_fired": True, "payload": "<img src=x onerror=alert(1)>"},
+            "evidence": {
+                "alert_fired": True,
+                "payload": "<img src=x onerror=alert(1)>",
+                # This stands in for a real target interaction; the engine is
+                # what stamps it in production.
+                "real_http": True,
+            },
         }
 
         promoted, evidence, confidence = run_pipeline(

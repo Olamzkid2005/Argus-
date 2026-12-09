@@ -2330,6 +2330,16 @@ class Orchestrator:
                         for finding in to_verify
                     ]
                 }
+                # A source finding is verified against the checkout it was found
+                # in, so the path travels with the payload when this engagement
+                # has one. Without it the agent records an incomplete analysis
+                # instead of claiming the flow was reviewed.
+                _repo_path = getattr(self, "_repo_checkout_path", "") or ""
+                if _repo_path:
+                    _payload["repo_path"] = _repo_path
+                    _payload["history_mode"] = (
+                        getattr(self, "_repo_history_mode", "") or ""
+                    )
                 _mcp_result = self.mcp_run(
                     "verification_agent",
                     {"target": _target, "extra": _json.dumps(_payload)},
@@ -2666,6 +2676,12 @@ class Orchestrator:
                 }
             raise
 
+        # The checkout lives on for verification: a source finding is only
+        # traceable and its Git history only readable while the repository is
+        # on disk, and verification runs in a later task. execute_repo_scan
+        # records the kept path as _repo_scan_checkout.
+        self._repo_checkout_path = getattr(self, "_repo_scan_checkout", "") or ""
+        self._repo_history_mode = repo_aggressiveness
         findings_count = len(findings)
         failed_saves = self._save_findings(findings)
         if failed_saves > 0:

@@ -30,6 +30,10 @@ def make_finding() -> dict:
     return {"id": "f-1", "status": "PENDING", "confidence": 0.2}
 
 
+#: The real-HTTP attestation a production engine writes beside its proof.
+REAL_HTTP = {"real_http": True}
+
+
 def make_cve_finding(**evidence_overrides) -> dict:
     evidence = {
         "cve_id": "CVE-2021-44228",
@@ -95,6 +99,7 @@ class TestProofConfirms:
             reproduced=True,
             evidence_refs=["evidence/pkg-1/har.har"],
             contract=SQLI_CONTRACT,
+            real_http=True,
         )
 
         assert promoted["status"] == "CONFIRMED"
@@ -107,6 +112,7 @@ class TestProofConfirms:
             reproduced=True,
             control_refs=["control:same-request-without-payload"],
             contract=SQLI_CONTRACT,
+            real_http=True,
         )
 
         assert promoted["status"] == "CONFIRMED"
@@ -164,6 +170,7 @@ class TestCvePromotionNeedsItsOwnAssociation:
             reproduced=True,
             evidence_refs=["evidence/pkg-1/har.har"],
             contract=SQLI_CONTRACT,
+            real_http=True,
         )
 
         assert promoted["status"] == "PENDING"
@@ -187,6 +194,7 @@ class TestCvePromotionNeedsItsOwnAssociation:
             reproduced=True,
             evidence_refs=["request", "response"],
             contract=SQLI_CONTRACT,
+            real_http=True,
         )
 
         assert promoted["status"] == "PENDING"
@@ -233,6 +241,7 @@ class TestCvePromotionNeedsItsOwnAssociation:
             reproduced=True,
             evidence_refs=["request"],
             contract=SQLI_CONTRACT,
+            real_http=True,
         )
 
         assert promoted["status"] == "PENDING"
@@ -258,6 +267,7 @@ class TestCvePromotionNeedsItsOwnAssociation:
             reproduced=True,
             evidence_refs=["evidence/pkg-1/har.har"],
             contract=SQLI_CONTRACT,
+            real_http=True,
         )
 
         assert promoted["status"] == "PENDING"
@@ -316,6 +326,7 @@ class TestCvePromotionNeedsItsOwnAssociation:
             reproduced=True,
             evidence_refs=["artifacts/sqli.html"],
             contract=SQLI_CONTRACT,
+            real_http=True,
         )
 
         assert promoted["status"] == "CONFIRMED"
@@ -334,6 +345,9 @@ class TestProofTravelsWithTheRow:
             confidence=0.9,
             reproduced=True,
             evidence_refs=["artifacts/sqli.html"],
+            contract=SQLI_CONTRACT,
+            verifier_version=SQLI_CONTRACT.verifier_version,
+            real_http=True,
         )
 
         evidence = evidence_with_proof(promoted)
@@ -341,6 +355,7 @@ class TestProofTravelsWithTheRow:
         assert evidence["payload"] == "' OR 1=1--"
         assert evidence["proof_status"] == "reproduced"
         assert evidence["proof_evidence_refs"] == ["artifacts/sqli.html"]
+        assert evidence["real_http"] is True
         # The evidence that will be written now satisfies the graph's rule.
         from database.graph_repository import verifier_provenance_error
 
