@@ -169,11 +169,11 @@ child = subprocess.run(
     [
         sys.executable,
         '-c',
-        'import _socket, sys\n'
-        'try:\n'
-        '    _socket.socket()\n'
-        'except PermissionError:\n'
-        '    sys.exit(42)\n'
+        'import _socket, sys\\n'
+        'try:\\n'
+        '    _socket.socket()\\n'
+        'except PermissionError:\\n'
+        '    sys.exit(42)\\n'
         'sys.exit(0)',
     ],
     capture_output=True,
