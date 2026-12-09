@@ -33,6 +33,9 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any
 
+from utils.logging_utils import REDACTED as _CANONICAL_REDACTED
+from utils.logging_utils import redact_tool_arguments as _canonical_redact_arguments
+
 logger = logging.getLogger(__name__)
 
 #: Argument names that carry a scan target, in the formats tools actually use.
@@ -52,24 +55,15 @@ _TARGET_KEYS: frozenset = frozenset(
     }
 )
 
-#: A credential-shaped argument name is never written to execution history.
-_SECRET_KEY_PARTS: tuple = (
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "cookie",
-    "authorization",
-    "auth_header",
-    "api_key",
-    "apikey",
-    "access_key",
-    "private_key",
-    "session_id",
-    "sessionid",
-)
+# A credential-shaped argument name was previously classified here by
+# _SECRET_KEY_PARTS. Argument classification now lives in the canonical helper
+# (utils.logging_utils), and the entries this module had that were broader than
+# that list -- auth_header, access_key, session_id -- were folded into it rather
+# than dropped.
 
-REDACTED = "***REDACTED***"
+#: The one redaction marker in the codebase, re-exported under this module's
+#: historical name. Execution records and argument records must read alike.
+REDACTED = _CANONICAL_REDACTED
 
 #: Credentials that appear in *output*, not argument names. Tools echo the
 #: headers they were given, curl prints ``user:pass@host`` URLs, and a failure
@@ -102,7 +96,7 @@ def redact_text(value: Any) -> str:
     if not cleaned:
         return ""
     cleaned = _PRIVATE_KEY_RE.sub(
-        "-----BEGIN PRIVATE KEY-----***REDACTED***", cleaned
+        f"-----BEGIN PRIVATE KEY-----{REDACTED}", cleaned
     )
     cleaned = _URL_CREDENTIALS_RE.sub(
         lambda match: f"{match.group(1)}{REDACTED}@", cleaned
@@ -170,45 +164,28 @@ def _result_status(result: Any) -> str:
 DEFAULT_TIMEOUT = 300
 
 
-def _is_secret_key(name: str) -> bool:
-    lowered = str(name).lower()
-    return any(part in lowered for part in _SECRET_KEY_PARTS)
-
-
 def redact_arguments(value: Any, *, _depth: int = 0) -> Any:
     """Return a copy of ``value`` with credential-shaped data removed.
 
-    Applies to mapping keys (``password``, ``Authorization``, …), to
-    ``scheme://user:pass@host`` targets, and to ``Bearer …`` header values.
-    The function is total: anything unfamiliar is returned unchanged rather
-    than raising, because a recording failure must not fail an execution.
+    Delegates to :func:`utils.logging_utils.redact_tool_arguments`, the single
+    implementation the codebase uses, and keeps the two properties callers of
+    this module depend on.
+
+    It stays **total**: a recording failure must never fail an execution, so
+    anything unfamiliar is returned unchanged rather than raising. The local
+    implementation also handled mapping keys, ``scheme://user:pass@host`` and
+    ``Bearer …`` values but *not* CLI arguments (``--password=x`` or
+    ``--password x``), which is why a credential in an execution record could
+    survive it. The canonical helper covers all of those shapes.
+
+    ``_depth`` is retained for signature compatibility; the canonical helper
+    applies its own depth cap.
     """
-    if _depth > 6:
-        return "<truncated>"
-    if isinstance(value, dict):
-        cleaned: dict = {}
-        for key, item in value.items():
-            if _is_secret_key(key):
-                cleaned[key] = REDACTED
-            else:
-                cleaned[key] = redact_arguments(item, _depth=_depth + 1)
-        return cleaned
-    if isinstance(value, (list, tuple)):
-        return type(value)(redact_arguments(v, _depth=_depth + 1) for v in value)
-    if isinstance(value, str):
-        text = value
-        if "://" in text and "@" in text:
-            head, _, tail = text.partition("://")
-            if "@" in tail:
-                credentials, _, rest = tail.partition("@")
-                if ":" in credentials:
-                    text = f"{head}://{REDACTED}@{rest}"
-        lowered = text.lower()
-        for scheme in ("bearer ", "basic "):
-            if lowered.startswith(scheme):
-                text = f"{text[: len(scheme)]}{REDACTED}"
-        return text
-    return value
+    try:
+        return _canonical_redact_arguments(value)
+    except Exception:  # pragma: no cover - defensive, mirrors the old contract
+        logger.warning("argument redaction failed; recording nothing sensitive")
+        return REDACTED
 
 
 class _Blocked(Exception):

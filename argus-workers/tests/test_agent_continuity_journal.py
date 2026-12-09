@@ -39,6 +39,7 @@ from agent.continuity_repository import (
     OBSERVATION_RECORDED,
     PLAN_RECORDED,
     PLAN_STEP_SKIPPED,
+    REDACTED,
     TOOL_COMPLETED,
     TOOL_STARTED,
     ContinuityUnavailable,
@@ -268,7 +269,7 @@ def test_secret_looking_payload_keys_are_redacted(journal):
         assert secret not in flat
     for secret in ("hunter2", "abc123", "sid=xyz"):
         assert secret not in flat
-    assert "***REDACTED***" in flat
+    assert REDACTED in flat
     # Non-secret context stays, or the event would be useless for recovery.
     assert event.payload["arguments"]["target"] == "https://example.test/login"
     assert event.payload["arguments"]["email"] == "analyst@example.test"
@@ -508,7 +509,7 @@ def test_postgres_redaction_happens_before_the_row_is_written(pg_journal):
 
     for secret in ("hunter2", "sid=xyz", token):
         assert secret not in raw
-    assert "***REDACTED***" in raw
+    assert REDACTED in raw
 
 
 def test_postgres_events_filter_by_sequence_type_and_limit(pg_journal):

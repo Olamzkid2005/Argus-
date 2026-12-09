@@ -77,19 +77,42 @@ def _severity_counts(summary: dict | None) -> dict[str, int] | None:
     return counts or None
 
 
+def _load_observations(engagement_id: str) -> list[dict] | None:
+    """Observations recorded for this engagement, or None when there are none.
+
+    The observation index is optional on purpose. A report must still render for
+    an engagement assessed before the index existed, for one where it is empty,
+    and on a host where it cannot be opened -- in all three cases the footprint
+    falls back to findings alone, which is exactly its previous behaviour.
+    """
+    try:
+        from agent.observation_index import get_observation_index
+
+        entries = get_observation_index().entries(engagement_id)
+    except Exception as exc:  # noqa: BLE001 - the report must survive this
+        logger.debug("Observation index unavailable (non-fatal): %s", exc)
+        return None
+    return entries or None
+
+
 def _threat_footprint(
     engagement_id: str, summary: dict | None, findings: list[dict]
 ) -> dict | None:
     """Build the footprint for a report, or None when it cannot be built.
 
-    The footprint is derived from stored findings only, so a failure here must
+    The footprint is a rearrangement of stored evidence, so a failure here must
     not cost the whole report; it is logged and the report renders without it.
+    Observations are included when the index has them for this engagement and
+    omitted otherwise, which keeps a findings-only report byte-identical to the
+    one produced before observations were wired in.
     """
     try:
         from detection.footprint import build_footprint
 
         target = str((summary or {}).get("target_url") or engagement_id)
-        return build_footprint(target, findings)
+        return build_footprint(
+            target, findings, observations=_load_observations(engagement_id)
+        )
     except Exception as exc:
         logger.debug("Threat footprint unavailable (non-fatal): %s", exc)
         return None
@@ -115,6 +138,20 @@ def _mapping_entry(mapping: dict) -> dict:
     }
 
 
+def _observation_mapping_entry(mapping: dict) -> dict:
+    """One observation-derived mapping, with the provenance that supports it.
+
+    ``source_observation_ids`` is what makes the claim checkable: it names the
+    recorded observations the technique was derived from. It is kept out of
+    ``_mapping_entry`` so the finding-derived entry shape is unchanged.
+    """
+    return {
+        **_mapping_entry(mapping),
+        "source_observation_ids": list(mapping.get("source_observation_ids") or []),
+        "contract_id": mapping.get("contract_id", ""),
+    }
+
+
 def _threat_section(footprint: dict | None) -> dict | None:
     """The JSON ``threat`` block, built from the derived footprint only.
 
@@ -122,11 +159,16 @@ def _threat_section(footprint: dict | None) -> dict | None:
     inferred ones, so the distinction survives serialisation. The block
     repeats what the footprint does not claim, so an inferred technique is
     never read as proof.
+
+    ``from_observations`` carries reconnaissance-derived associations in their
+    own key rather than appending them to the two lists above: those lists mean
+    "derived from findings", and a consumer summing them must not silently
+    start counting observations as findings.
     """
     if not isinstance(footprint, dict) or not footprint:
         return None
     attack = footprint.get("attack") or {}
-    return {
+    section = {
         "vocabulary_version": attack.get("vocabulary_version", ""),
         "attack_version": attack.get("attack_version", ""),
         "observations": [
@@ -141,6 +183,16 @@ def _threat_section(footprint: dict | None) -> dict | None:
             footprint.get("unsupported_conclusions") or []
         ),
     }
+    from_observations = attack.get("from_observations")
+    if from_observations is not None:
+        section["from_observations"] = {
+            "mappings": [
+                _observation_mapping_entry(mapping)
+                for mapping in from_observations.get("mappings") or []
+            ],
+            "counts": dict(from_observations.get("counts") or {}),
+        }
+    return section
 
 
 def cmd_report(args: argparse.Namespace) -> int:
