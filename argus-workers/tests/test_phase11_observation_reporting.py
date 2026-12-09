@@ -202,3 +202,101 @@ def test_report_still_builds_with_no_findings_and_no_observations() -> None:
     assert footprint["attack"]["observed"] == []
     markdown = render_markdown(footprint)
     assert "Threat footprint" in markdown
+
+
+# ---------------------------------------------------------------------------
+# The production report path, end to end
+# ---------------------------------------------------------------------------
+
+
+def _seed_index(db_path: str, engagement_id: str) -> None:
+    """Record observations through the real durable index."""
+    from agent.observation_index import get_observation_index, reset_observation_index
+
+    reset_observation_index()
+    index = get_observation_index(db_path, force_backend="sqlite")
+    index.record(
+        engagement_id,
+        kind="endpoint",
+        value="https://app.example/admin",
+        endpoint="https://app.example/admin",
+        source_tool="httpx",
+    )
+    index.record(
+        engagement_id,
+        kind="parameter",
+        value="id",
+        parameter="id",
+        source_tool="ffuf",
+    )
+    index.close()
+    reset_observation_index()
+
+
+def test_report_cli_reports_observations_from_the_real_index(tmp_path, monkeypatch) -> None:
+    """The report command, not just build_footprint, must include them."""
+    from cli.cmd.report import _threat_footprint, _threat_section
+
+    db_path = str(tmp_path / "assessments.db")
+    engagement = "ENG-phase11-pd"
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    monkeypatch.setenv("ARGUS_LOCAL_DB", db_path)
+    monkeypatch.setenv("ARGUS_CONTINUITY_DB", db_path)
+    _seed_index(db_path, engagement)
+
+    summary = {"target_url": TARGET}
+    footprint = _threat_footprint(engagement, summary, FINDINGS)
+    assert footprint is not None, "precondition: the footprint must build"
+
+    block = _observation_block(footprint)
+    assert block["mappings"], (
+        "observations recorded in the durable index must reach the report"
+    )
+    assert {"T1590", "T1592"} <= {
+        m["technique_id"] for m in block["mappings"]
+    }
+
+    # The JSON threat block carries them too, with provenance.
+    section = _threat_section(footprint)
+    assert section["from_observations"]["mappings"]
+    for entry in section["from_observations"]["mappings"]:
+        assert entry["source_observation_ids"], (
+            "a serialised observation mapping must name its source observations"
+        )
+
+
+def test_report_cli_with_an_empty_index_is_unchanged(tmp_path, monkeypatch) -> None:
+    """No stored observations must reproduce the findings-only report exactly."""
+    from cli.cmd.report import _threat_footprint
+
+    db_path = str(tmp_path / "assessments.db")
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    monkeypatch.setenv("ARGUS_LOCAL_DB", db_path)
+    monkeypatch.setenv("ARGUS_CONTINUITY_DB", db_path)
+
+    footprint = _threat_footprint("ENG-empty", {"target_url": TARGET}, FINDINGS)
+    assert footprint is not None
+    assert "from_observations" not in footprint["attack"]
+    assert "observations" not in footprint["derived_from"]
+
+
+def test_unreadable_index_costs_the_block_not_the_report(monkeypatch) -> None:
+    """A broken index must lose the observation block, never the report."""
+    import agent.observation_index as index_module
+    from cli.cmd import report as report_module
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("index exploded")
+
+    # Fail at the real seam: the loader asks the index module for an index.
+    monkeypatch.setattr(index_module, "get_observation_index", _boom)
+
+    assert report_module._load_observations("ENG-broken") is None
+
+    footprint = report_module._threat_footprint(
+        "ENG-broken", {"target_url": TARGET}, FINDINGS
+    )
+    assert footprint is not None, "the report must still build"
+    assert "from_observations" not in footprint["attack"]
+    # And the finding-derived report is intact.
+    assert footprint["derived_from"]["findings"] == len(FINDINGS)
