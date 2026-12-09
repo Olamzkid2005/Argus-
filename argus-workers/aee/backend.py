@@ -480,6 +480,12 @@ class RestrictedSubprocessBackend(ExecutionBackend):
                 )
             except (TypeError, ValueError):
                 revalidate_seconds = 5.0
+            # A live tunnel must not be able to opt out of revalidation through
+            # configuration: zero, negative or non-finite values keep the
+            # default, and the interval has a sane floor.
+            if not revalidate_seconds > 0 or revalidate_seconds > 3600:
+                revalidate_seconds = 5.0
+            revalidate_seconds = max(1.0, revalidate_seconds)
             broker = TargetEgressBroker(
                 egress_authorizer,
                 on_decision=egress_decision_sink,
