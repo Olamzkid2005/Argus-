@@ -271,6 +271,32 @@ def _local_path_input_error(raw: str) -> str | None:
     return None
 
 
+def _artifact_operation(tool: "ToolDefinition") -> str:
+    """The Zword operation an artifact tool runs (``zword_import_artifact`` ->
+    ``import_artifact``).
+
+    The operation decides which approved roots a *relative* path may resolve
+    inside: an import names a source, every other operation names the
+    engagement's imported copy.
+    """
+    return str(getattr(tool, "name", "") or "").removeprefix("zword_")
+
+
+def _artifact_path_input_error(tool: "ToolDefinition", raw: str) -> str | None:
+    """Local-file verdict for a Zword artifact tool's target.
+
+    Delegates to ``tools/zword_backend.py`` so the MCP gate, the native TUI
+    runner and the backend resolve a path the same way — in particular a
+    relative path, which is looked for inside the approved Zword roots and
+    never against this process's working directory.
+    """
+    try:
+        from tools.zword_backend import zword_path_input_error
+    except Exception:  # pragma: no cover - import machinery failure
+        return _local_path_input_error(raw)
+    return zword_path_input_error(_artifact_operation(tool), raw)
+
+
 def _target_kind_violation(tool: "ToolDefinition", arguments: dict | None) -> str | None:
     """Return a refusal message when ``target`` contradicts the definition.
 
@@ -1636,7 +1662,12 @@ class MCPServer:
         # path-only definition shares, and it keeps a mistyped or model-invented
         # path from surfacing as a confusing CLI failure.
         if _path_input:
-            _path_error = _local_path_input_error(str((arguments or {}).get("target") or ""))
+            _raw_target = str((arguments or {}).get("target") or "")
+            _path_error = (
+                _artifact_path_input_error(tool, _raw_target)
+                if _is_artifact_input(tool)
+                else _local_path_input_error(_raw_target)
+            )
             if _path_error:
                 logger.warning("Local input refused for tool '%s': %s", name, _path_error)
                 return MCPToolResult(

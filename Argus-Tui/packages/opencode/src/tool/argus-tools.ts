@@ -13,10 +13,10 @@
  * parameters stay positional). The two must stay in step — a dedicated unit
  * test pins the parity cases.
  */
-import { join, dirname, delimiter } from "path"
+import { join, dirname, delimiter, isAbsolute, relative, sep } from "path"
 import { homedir } from "os"
 import { fileURLToPath } from "url"
-import { accessSync, constants, lstatSync, statSync } from "fs"
+import { accessSync, constants, lstatSync, realpathSync, statSync } from "fs"
 import { execFile, execFileSync } from "child_process"
 import { isIP } from "net"
 import {
@@ -412,6 +412,100 @@ export function checkLocalPathInput(target: unknown): { ok: true } | { ok: false
   return { ok: true }
 }
 
+/**
+ * The approved Zword directories a *relative* path may be resolved inside.
+ *
+ * Mirrors `approval_roots()` in `argus-workers/tools/zword_backend.py`: an
+ * import names a source, so it may resolve in the import root or any approved
+ * source root; every other operation reads the engagement's imported copy and
+ * may only resolve in the import root. Defaults mirror the adapter's layout so
+ * the two paths agree without the operator configuring anything.
+ */
+function zwordApprovalRoots(operation: string): string[] {
+  const dataDir = (process.env["ARGUS_DATA_DIR"] ?? "").trim() || join(homedir(), ".argus")
+  const importRoot =
+    (process.env["ARGUS_ZWORD_IMPORT_ROOT"] ?? "").trim() || join(dataDir, "zword", "imports")
+  const roots = [importRoot]
+  if (operation === "import_artifact") {
+    const configured = (process.env["ARGUS_ZWORD_SOURCE_ROOTS"] ?? "").trim()
+    const sources = configured
+      ? configured.split(delimiter).filter(Boolean)
+      : [join(dataDir, "zword", "sources")]
+    roots.push(...sources)
+  }
+  return roots
+}
+
+/**
+ * Local-file verdict for a Zword artifact tool, mirroring
+ * `zword_path_input_error` in `argus-workers/tools/zword_backend.py`.
+ *
+ * The one thing this gate must not do is resolve a relative path against the
+ * process working directory: the backend looks inside the approved Zword roots,
+ * so doing otherwise accepted nothing the backend accepted and refused paths it
+ * would have taken. Absolute paths keep the shape check above.
+ */
+export function checkZwordPathInput(
+  operation: string,
+  target: unknown,
+): { ok: true } | { ok: false; reason: string } {
+  if (typeof target !== "string" || target.trim() === "") {
+    return { ok: false, reason: "refusing to run: no local input path was supplied" }
+  }
+  const text = target.trim()
+  if (text.includes("\0") || text.includes("\n") || text.includes("\r")) {
+    return { ok: false, reason: "refusing to run: local input path contains control characters" }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text)) {
+    return { ok: false, reason: `refusing to run: local input ${text} is a URL, not a filesystem path` }
+  }
+  if (text.split(/[\\/]+/).includes("..")) {
+    return {
+      ok: false,
+      reason: `refusing to run: local input ${text} contains traversal segments; pass a path inside an approved Zword directory`,
+    }
+  }
+  if (isAbsolute(text)) {
+    return checkLocalPathInput(text)
+  }
+  // Relative: resolved inside the approved roots only, never against cwd.
+  for (const root of zwordApprovalRoots(operation)) {
+    const joined = join(root, text)
+    try {
+      if (lstatSync(joined).isSymbolicLink()) {
+        return { ok: false, reason: `refusing to run: local input ${text} is a symlink; pass the real file` }
+      }
+      if (!statSync(joined).isFile()) {
+        return { ok: false, reason: `refusing to run: local input ${text} is not a regular file` }
+      }
+      // The spelled path is a descendant by construction; the real one must be
+      // too, or a symlinked directory inside the root smuggles the read out.
+      const realRoot = realpathSync(root)
+      const realFile = realpathSync(joined)
+      const rel = relative(realRoot, realFile)
+      if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        return {
+          ok: false,
+          reason: `refusing to run: local input ${text} resolves outside the approved Zword directory ${root}`,
+        }
+      }
+      return { ok: true }
+    } catch {
+      continue
+    }
+  }
+  const approved = zwordApprovalRoots(operation).join(", ")
+  return {
+    ok: false,
+    reason: `refusing to run: local input ${text} does not exist in any approved Zword directory (${approved})`,
+  }
+}
+
+/** The Zword operation an artifact tool runs (`zword_import_artifact` -> `import_artifact`). */
+function zwordOperation(toolName: string): string {
+  return toolName.replace(/^zword_/, "")
+}
+
 // ── Runtime availability ─────────────────────────────────────────────
 //
 // The generated registry exposes a tool as soon as the Python registry
@@ -420,14 +514,29 @@ export function checkLocalPathInput(target: unknown): { ok: true } | { ok: false
 // a tool is runnable right now: available, missing binary, missing script,
 // or missing credentials.
 
+/**
+ * True when `candidate` is a regular file this process may execute.
+ *
+ * `accessSync(X_OK)` alone reports a *directory* named `zword` as executable on
+ * POSIX, which then fails at spawn time with a confusing error. The Python
+ * resolver (`tools/tool_utils._iter_candidates`) requires `isfile() and
+ * access(X_OK)`; this is the same rule, applied to PATH candidates and to an
+ * explicit command path alike.
+ */
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false
+    if (process.platform === "win32") return true
+    accessSync(candidate, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function resolveOnPath(command: string): string | null {
   if (command.includes("/")) {
-    try {
-      accessSync(command, constants.X_OK)
-      return command
-    } catch {
-      return null
-    }
+    return isExecutableFile(command) ? command : null
   }
   // ARGUS_EXTRA_PATH first, then PATH: that is the order the worker resolves
   // with (`tools/tool_utils.get_augmented_path`), so a tool installed in an
@@ -440,12 +549,7 @@ function resolveOnPath(command: string): string | null {
   for (const dir of dirs) {
     if (!dir) continue
     const candidate = join(dir, command)
-    try {
-      accessSync(candidate, constants.X_OK)
-      return candidate
-    } catch {
-      continue
-    }
+    if (isExecutableFile(candidate)) return candidate
   }
   return null
 }
@@ -759,17 +863,28 @@ export function buildNativeToolEnv(
   // augmented dirs, so without this a `python3` shim ran under the system
   // interpreter — which lacks the repo's dependencies (`requests`, `httpx`, …)
   // — and failed with an ImportError the worker path never sees.
-  env["PATH"] = augmentedNativePath(parentEnv["PATH"] ?? env["PATH"] ?? "")
+  env["PATH"] = augmentedNativePath(
+    parentEnv["PATH"] ?? env["PATH"] ?? "",
+    parentEnv["ARGUS_EXTRA_PATH"],
+  )
   return env
 }
 
-/** Inherited PATH with the repo venv and tool install dirs prepended. */
-function augmentedNativePath(parentPath: string): string {
+/**
+ * Inherited PATH with the repo venv and tool install dirs prepended.
+ *
+ * `extraPath` is passed in rather than read from `process.env` here: the
+ * environment builder's contract is that a child receives the supplied
+ * environment, and reading one variable from the global process while copying
+ * the rest from `parentEnv` made the generated PATH disagree with the
+ * `ARGUS_EXTRA_PATH` the child is actually handed.
+ */
+function augmentedNativePath(parentPath: string, extraPathValue: string | undefined): string {
   const dirs: string[] = []
   // Operator-declared tool directories first: the worker prepends these to the
   // PATH its children receive, so the native child must search the same places
   // or a tool installed there resolves in one execution path and not the other.
-  const extraPath = (process.env["ARGUS_EXTRA_PATH"] ?? "").trim()
+  const extraPath = (extraPathValue ?? "").trim()
   if (extraPath) dirs.push(...extraPath.split(delimiter).filter(Boolean))
   const root = findProjectRoot()
   if (root) dirs.push(join(root, "argus-workers", "venv", "bin"))
@@ -821,7 +936,13 @@ function preflight(
   // own authorization (which directories it may read) still applies inside the
   // child, exactly as the worker's tool-level gate does.
   if (spec.targetKind === "path") {
-    const local = checkLocalPathInput(params["target"])
+    // Artifact tools resolve a relative path inside the approved Zword roots,
+    // exactly as the backend does; repository scanners keep the plain shape
+    // check so their directory/glob targets are untouched.
+    const isArtifact = (spec.dependencies ?? []).includes("zword")
+    const local = isArtifact
+      ? checkZwordPathInput(zwordOperation(spec.toolName), params["target"])
+      : checkLocalPathInput(params["target"])
     if (!local.ok) {
       return { success: false, data: "", error: local.reason, durationMs: Date.now() - start, refused: true }
     }

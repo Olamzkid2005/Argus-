@@ -277,3 +277,79 @@ def test_the_adapter_agrees_with_the_registry_when_disabled(env, monkeypatch):
 
     assert zword_backend.detect_install().available is False
     assert zword_backend.disabled_by_operator() is True
+
+
+# ── relative paths resolve inside the approved roots, never the cwd ─────────
+
+
+def test_a_relative_source_import_resolves_inside_the_approved_source_roots(env):
+    """The backend accepts a relative source name; the MCP gate must agree."""
+    server = MCPServer()
+
+    payload = _payload(
+        server.call_tool(
+            "zword_import_artifact", {"target": env["sample"].name}, engagement_id=ENG_ID
+        )
+    )
+
+    assert payload["success"] is True, payload
+    assert ENG_ID in payload["artifact"]["path"]
+
+
+def test_a_relative_imported_artifact_resolves_inside_the_import_root(env):
+    """The engagement's imported copy is named relative to the import root."""
+    server = MCPServer()
+    relative = f"{ENG_ID}/{env['imported'].name}"
+
+    payload = _payload(
+        server.call_tool("zword_inspect_artifact", {"target": relative}, engagement_id=ENG_ID)
+    )
+
+    assert payload["success"] is True, payload
+    assert payload["artifact"]["sha256"] == zword_backend.sha256_file(env["imported"])
+
+
+def test_the_working_directory_is_not_an_authorization(env, tmp_path, monkeypatch):
+    """A cwd-relative file outside the approved roots must not become an input."""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    loose = cwd / "loose.elf"
+    loose.write_bytes(b"\x7fELF not approved")
+    monkeypatch.chdir(cwd)
+    server = MCPServer()
+
+    payload = _payload(
+        server.call_tool(
+            "zword_inspect_artifact", {"target": "loose.elf"}, engagement_id=ENG_ID
+        )
+    )
+
+    assert payload["success"] is False
+    assert "does not exist in any approved Zword directory" in json.dumps(payload)
+
+
+def test_a_relative_escape_is_refused_before_the_backend(env):
+    server = MCPServer()
+
+    payload = _payload(
+        server.call_tool(
+            "zword_import_artifact", {"target": "../../etc/passwd"}, engagement_id=ENG_ID
+        )
+    )
+
+    assert payload["success"] is False
+    assert "traversal" in json.dumps(payload)
+
+
+def test_a_relative_analysis_path_cannot_name_a_source_only_file(env):
+    """Only ``import_artifact`` may resolve outside the import root."""
+    server = MCPServer()
+
+    payload = _payload(
+        server.call_tool(
+            "zword_inspect_artifact", {"target": env["sample"].name}, engagement_id=ENG_ID
+        )
+    )
+
+    assert payload["success"] is False
+    assert "does not exist in any approved Zword directory" in json.dumps(payload)

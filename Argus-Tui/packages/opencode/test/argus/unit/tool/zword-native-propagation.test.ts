@@ -27,6 +27,7 @@ import { REGISTRY_TOOL_SPECS } from "../../../../src/tool/argus-tools.specs.gene
 import {
   buildNativeToolEnv,
   checkLocalPathInput,
+  checkZwordPathInput,
   checkNativeAvailability,
   checkNativeScope,
   declaredDependencyDisabled,
@@ -436,3 +437,150 @@ test("the import spec matches the generated registry", () => {
 
 // runRegistryInvocation stays referenced so the sync path is type-checked too.
 void runRegistryInvocation
+
+describe("a relative path resolves inside the approved Zword roots, never the cwd", () => {
+  test("a relative source name is accepted for an import", () => {
+    useScratchEnv({ ARGUS_ZWORD_SOURCE_ROOTS: join(scratchDir(), "sources") })
+    stagedSample()
+
+    expect(checkZwordPathInput("import_artifact", "sample.bin").ok).toBe(true)
+  })
+
+  test("a relative analysis artifact resolves inside the import root", () => {
+    const data = useScratchEnv()
+    const imports = join(data, "zword", "imports")
+    mkdirSync(imports, { recursive: true })
+    writeFileSync(join(imports, "sample.bin"), "MZ\x01\x02fixture")
+
+    expect(checkZwordPathInput("inspect_artifact", "sample.bin").ok).toBe(true)
+  })
+
+  test("an analysis artifact cannot name a file that is only in a source root", () => {
+    useScratchEnv({ ARGUS_ZWORD_SOURCE_ROOTS: join(scratchDir(), "sources") })
+    stagedSample()
+
+    const verdict = checkZwordPathInput("inspect_artifact", "sample.bin")
+
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) expect(verdict.reason).toContain("does not exist in any approved Zword directory")
+  })
+
+  test("the working directory is not an authorization", () => {
+    useScratchEnv()
+    const cwd = join(scratchDir(), "cwd")
+    mkdirSync(cwd, { recursive: true })
+    writeFileSync(join(cwd, "loose.bin"), "MZ\x01\x02fixture")
+    const previous = process.cwd()
+    process.chdir(cwd)
+    try {
+      const verdict = checkZwordPathInput("inspect_artifact", "loose.bin")
+      expect(verdict.ok).toBe(false)
+    } finally {
+      process.chdir(previous)
+    }
+  })
+
+  test("a traversal segment is refused", () => {
+    useScratchEnv()
+    const verdict = checkZwordPathInput("import_artifact", "../../etc/passwd")
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) expect(verdict.reason).toContain("traversal")
+  })
+
+  test("a symlinked candidate inside a root is refused", () => {
+    const data = useScratchEnv()
+    const sources = join(scratchDir(), "sources")
+    mkdirSync(sources, { recursive: true })
+    process.env["ARGUS_ZWORD_SOURCE_ROOTS"] = sources
+    const real = join(sources, "real.bin")
+    writeFileSync(real, "MZ\x01\x02fixture")
+    symlinkSync(real, join(sources, "link.bin"))
+
+    const verdict = checkZwordPathInput("import_artifact", "link.bin")
+
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) expect(verdict.reason).toContain("symlink")
+    expect(data).toBeTruthy()
+  })
+
+  test("the native execution path imports a relative source", async () => {
+    const data = useScratchEnv({
+      ARGUS_ZWORD_BIN: fakeZword(),
+      ARGUS_EXTRA_PATH: python3Dir(),
+      ARGUS_ZWORD_SOURCE_ROOTS: join(scratchDir(), "sources"),
+    })
+    stagedSample()
+
+    const result = await runRegistryInvocationAsync(IMPORT_SPEC, {
+      target: "sample.bin",
+      engagement_id: "ENG-RELATIVE",
+    })
+
+    expect(result.error ?? "").toBe("")
+    expect(result.success).toBe(true)
+    const payload = JSON.parse(result.data) as { artifact: { path: string } }
+    expect(realpathSync(payload.artifact.path).startsWith(realpathSync(data))).toBe(true)
+  })
+
+  test("the native execution path refuses a cwd-only relative sample", async () => {
+    const data = useScratchEnv({
+      ARGUS_ZWORD_BIN: fakeZword(),
+      ARGUS_EXTRA_PATH: python3Dir(),
+      ARGUS_ZWORD_SOURCE_ROOTS: join(scratchDir(), "sources"),
+    })
+    const cwd = join(scratchDir(), "cwd")
+    mkdirSync(cwd, { recursive: true })
+    writeFileSync(join(cwd, "loose.bin"), "MZ\x01\x02fixture")
+    const previous = process.cwd()
+    process.chdir(cwd)
+    try {
+      const result = await runRegistryInvocationAsync(IMPORT_SPEC, {
+        target: "loose.bin",
+        engagement_id: "ENG-RELATIVE",
+      })
+      expect(result.success).toBe(false)
+      expect(result.error).toContain("does not exist in any approved Zword directory")
+    } finally {
+      process.chdir(previous)
+    }
+    expect(existsSync(join(data, "zword", "imports"))).toBe(false)
+  })
+})
+
+describe("a PATH candidate must be a regular executable file", () => {
+  test("a directory named zword inside ARGUS_EXTRA_PATH is not a binary", () => {
+    const decoy = join(scratchDir(), "decoy")
+    mkdirSync(join(decoy, "zword"), { recursive: true })
+    chmodSync(join(decoy, "zword"), 0o755)
+    useScratchEnv({ ARGUS_ZWORD_BIN: undefined, ARGUS_EXTRA_PATH: decoy })
+    process.env["PATH"] = "/usr/bin:/bin"
+
+    expect(resolveDeclaredDependency("zword")).toBeNull()
+    expect(checkNativeAvailability(IMPORT_SPEC)).toContain("not installed")
+  })
+
+  test("a regular executable in ARGUS_EXTRA_PATH still resolves", () => {
+    const path = fakeZword()
+    useScratchEnv({ ARGUS_ZWORD_BIN: undefined, ARGUS_EXTRA_PATH: join(path, "..") })
+    process.env["PATH"] = "/usr/bin:/bin"
+
+    expect(resolveDeclaredDependency("zword")).toBe(path)
+  })
+})
+
+describe("the PATH builder uses the supplied environment, not process.env", () => {
+  test("a parentEnv ARGUS_EXTRA_PATH that differs from process.env wins", () => {
+    useScratchEnv({ ARGUS_EXTRA_PATH: "/from/global/process/env" })
+
+    const env = buildNativeToolEnv(
+      { ...IMPORT_SPEC, command: "python3" },
+      { PATH: "/usr/bin", ARGUS_EXTRA_PATH: "/from/supplied/parent" },
+    )
+
+    const dirs = env["PATH"]!.split(delimiter)
+    expect(dirs).toContain("/from/supplied/parent")
+    expect(dirs).not.toContain("/from/global/process/env")
+    // The parent environment object itself is never mutated.
+    expect(process.env["PATH"]).not.toBe(env["PATH"])
+  })
+})

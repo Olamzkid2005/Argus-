@@ -264,3 +264,209 @@ def test_the_evidence_record_carries_the_engagement_and_binary_identity(
     assert record["operation"] == "inspect_artifact"
     assert record["zword"]["version"] == "0.2.0"
     assert os.path.isabs(record["binary"]["path"])
+
+
+# ── default managed directories cannot be redirected by an ancestor ─────────
+
+
+def _link(target: Path, link: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:  # pragma: no cover - platform without symlink support
+        pytest.skip("symlinks unavailable")
+
+
+def test_a_symlinked_zword_data_ancestor_is_refused(data_dir, tmp_path):
+    """``<data>/zword -> elsewhere`` must not relocate every managed default.
+
+    Checking only the final ``imports``/``sources`` directory passed this: the
+    ancestor link moved the whole managed area while every recorded path still
+    read as if it were inside the data directory.
+    """
+    outside = tmp_path / "outside-zword"
+    staged = _sample(outside / "sources")
+    data_dir.mkdir(parents=True)
+    _link(outside, data_dir / "zword")
+
+    with pytest.raises(zword_backend.ZwordArtifactError, match="outside the Argus data directory"):
+        zword_backend.import_artifact(staged, engagement_id="ENG-1")
+
+    # Nothing was copied through the redirect.
+    assert not (outside / "imports").exists()
+    assert list(outside.iterdir()) == [outside / "sources"]
+
+
+def test_a_redirected_default_source_directory_is_refused(data_dir, tmp_path):
+    outside = tmp_path / "outside-sources"
+    staged = _sample(outside)
+    (data_dir / "zword").mkdir(parents=True)
+    _link(outside, data_dir / "zword" / "sources")
+
+    with pytest.raises(zword_backend.ZwordArtifactError, match="outside the Argus data directory"):
+        zword_backend.import_artifact(staged, engagement_id="ENG-1")
+
+    assert not (data_dir / "zword" / "imports").exists()
+
+
+def test_a_redirected_default_import_directory_is_refused(data_dir, tmp_path):
+    staged = _sample(data_dir / "zword" / "sources")
+    outside = tmp_path / "outside-imports"
+    outside.mkdir()
+    _link(outside, data_dir / "zword" / "imports")
+
+    with pytest.raises(
+        zword_backend.ZwordArtifactError,
+        match="outside the Argus data directory|symlink",
+    ):
+        zword_backend.import_artifact(staged, engagement_id="ENG-1")
+
+    assert list(outside.iterdir()) == []
+
+
+def test_a_default_directory_linked_inside_the_managed_area_is_still_refused(data_dir):
+    """A link that stays inside ``<data>/zword`` is still a redirect nobody asked for."""
+    real = data_dir / "zword" / "real-imports"
+    real.mkdir(parents=True)
+    staged = _sample(data_dir / "zword" / "sources")
+    _link(real, data_dir / "zword" / "imports")
+
+    with pytest.raises(zword_backend.ZwordArtifactError, match="symlinked component"):
+        zword_backend.import_artifact(staged, engagement_id="ENG-1")
+
+    assert list(real.iterdir()) == []
+
+
+def test_a_redirected_default_store_is_refused(data_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv("ARGUS_ZWORD_BIN", str(_fake_zword(tmp_path)))
+    outside = tmp_path / "outside-store"
+    outside.mkdir()
+    # The managed parent must exist before the store link can be placed in it.
+    staged = _sample(data_dir / "zword" / "sources")
+    _link(outside, data_dir / "zword" / "store")
+    imported = zword_backend.import_artifact(staged, engagement_id="ENG-1")
+
+    result = zword_backend.run(
+        "inspect_artifact",
+        artifact=imported.path,
+        engagement_id="ENG-1",
+    )
+
+    # The store is resolved before Zword runs; a redirected default is a
+    # refusal the caller can see, not a silent fallback.
+    assert result.status == "refused"
+    assert "outside the Argus data directory" in (result.error or "")
+    assert list(outside.iterdir()) == []
+
+
+def test_explicitly_configured_external_directories_still_work(data_dir, tmp_path, monkeypatch):
+    """An operator-chosen location keeps its documented behaviour and warning."""
+    sources = tmp_path / "ext-sources"
+    sample = _sample(sources, name="firmware.bin")
+    imports = tmp_path / "ext-imports"
+    store = tmp_path / "ext-store"
+    evidence = tmp_path / "ext-evidence"
+    monkeypatch.setenv("ARGUS_ZWORD_SOURCE_ROOTS", str(sources))
+    monkeypatch.setenv("ARGUS_ZWORD_IMPORT_ROOT", str(imports))
+    monkeypatch.setenv("ARGUS_ZWORD_STORE", str(store))
+    monkeypatch.setenv("ARGUS_ZWORD_EVIDENCE_DIR", str(evidence))
+    monkeypatch.setenv("ARGUS_ZWORD_BIN", str(_fake_zword(tmp_path)))
+
+    artifact = zword_backend.import_artifact(sample, engagement_id="ENG-1")
+    assert Path(artifact.path).is_relative_to(imports.resolve())
+
+    result = zword_backend.run("inspect_artifact", artifact=artifact.path, engagement_id="ENG-1")
+    assert result.success is True, result.error
+    assert Path(result.provenance["evidence"][0]["path"]).is_relative_to(evidence.resolve())
+    assert any(
+        "outside the Argus data directory" in warning
+        for warning in result.provenance["evidence_privacy"]["warnings"]
+    )
+    assert stat.S_IMODE(evidence.stat().st_mode) == 0o700
+    assert store.exists()
+
+
+def test_an_explicit_import_root_may_be_a_symlink(data_dir, tmp_path, monkeypatch):
+    """An explicit root is the operator's choice — including a link."""
+    sources = tmp_path / "ext-sources"
+    sample = _sample(sources, name="firmware.bin")
+    real = tmp_path / "real-imports"
+    real.mkdir()
+    link = tmp_path / "link-imports"
+    _link(real, link)
+    monkeypatch.setenv("ARGUS_ZWORD_SOURCE_ROOTS", str(sources))
+    monkeypatch.setenv("ARGUS_ZWORD_IMPORT_ROOT", str(link))
+    monkeypatch.setenv("ARGUS_ZWORD_BIN", str(_fake_zword(tmp_path)))
+
+    artifact = zword_backend.import_artifact(sample, engagement_id="ENG-1")
+
+    assert Path(artifact.path).is_relative_to(real)
+
+
+# ── private directories fail closed ─────────────────────────────────────────
+
+
+def test_a_directory_that_cannot_be_made_private_is_refused(data_dir, monkeypatch):
+    exposed = data_dir / "zword" / "evidence"
+    exposed.mkdir(parents=True)
+    exposed.chmod(0o755)
+
+    def _refuse(path, mode):
+        raise PermissionError("chmod is not permitted here")
+
+    monkeypatch.setattr(zword_backend.os, "chmod", _refuse)
+
+    with pytest.raises(zword_backend.ZwordArtifactError, match="not private"):
+        zword_backend._ensure_private_directory(exposed, label="evidence directory")
+
+
+def test_an_already_private_directory_is_used_without_chmod(data_dir, monkeypatch):
+    private = data_dir / "zword" / "evidence"
+    private.mkdir(parents=True)
+    private.chmod(0o700)
+
+    def _refuse(path, mode):  # pragma: no cover - must never run
+        raise PermissionError("chmod must not be needed for a private directory")
+
+    monkeypatch.setattr(zword_backend.os, "chmod", _refuse)
+
+    root, _warnings = zword_backend._evidence_root("ENG-1")
+
+    assert root.is_relative_to(private)
+    assert stat.S_IMODE((private / "ENG-1").stat().st_mode) == 0o700
+
+
+def test_an_unprivate_default_store_is_refused(data_dir, monkeypatch):
+    store = data_dir / "zword" / "store"
+    store.mkdir(parents=True)
+    store.chmod(0o755)
+
+    def _refuse(path, mode):
+        raise PermissionError("chmod is not permitted here")
+
+    monkeypatch.setattr(zword_backend.os, "chmod", _refuse)
+
+    with pytest.raises(zword_backend.ZwordArtifactError, match="not private"):
+        zword_backend._prepare_store()
+
+
+def test_a_store_privacy_failure_is_visible_on_the_result(
+    data_dir, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ARGUS_ZWORD_BIN", str(_fake_zword(tmp_path)))
+    staged = _sample(data_dir / "zword" / "sources")
+    imported = zword_backend.import_artifact(staged, engagement_id="ENG-1")
+    store = data_dir / "zword" / "store"
+    store.mkdir(parents=True)
+    store.chmod(0o755)
+
+    def _refuse(path, mode):
+        raise PermissionError("chmod is not permitted here")
+
+    monkeypatch.setattr(zword_backend.os, "chmod", _refuse)
+
+    result = zword_backend.run(
+        "inspect_artifact", artifact=imported.path, engagement_id="ENG-1"
+    )
+
+    assert result.status == "refused"
+    assert "not private" in (result.error or "")

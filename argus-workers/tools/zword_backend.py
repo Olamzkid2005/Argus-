@@ -52,6 +52,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess  # noqa: S404 - list-form argv, no shell, validated paths
 import tempfile
 import time
@@ -145,8 +146,13 @@ def data_dir() -> Path:
     return Path(configured).expanduser() if configured else Path.home() / ".argus"
 
 
+def _configured(variable: str) -> bool:
+    """True when the operator named this location explicitly."""
+    return bool(os.environ.get(variable, "").strip())
+
+
 def import_root() -> Path:
-    """The only directory samples may be read from."""
+    """The only directory samples may be read from (configured spelling)."""
     configured = os.environ.get(ENV_IMPORT_ROOT, "").strip()
     if configured:
         return Path(configured).expanduser()
@@ -497,6 +503,94 @@ def _real_root(path: Path, *, label: str) -> Path:
         raise ZwordArtifactError(f"{label} {path} is unusable: {exc}") from exc
 
 
+def _data_anchor() -> Path:
+    """The canonical trust anchor for Argus's data directory.
+
+    Only the anchor itself is resolved. A symlinked ``ARGUS_DATA_DIR`` — an
+    operator keeping data on another volume — and a platform alias such as
+    macOS ``/var -> /private/var`` are normal behaviour, not an escape. Every
+    directory *below* the anchor is managed by Argus, so a link there is a
+    redirect nobody asked for.
+    """
+    return _real_root(data_dir(), label="data directory")
+
+
+def _managed_default_path(relative: tuple[str, ...], *, label: str) -> Path:
+    """Resolve a *default* Zword directory and refuse a redirected ancestor.
+
+    ``relative`` is the path below ``ARGUS_DATA_DIR`` (``("zword", "imports")``
+    and friends). Checking only the final directory is not enough: a symlinked
+    ``<data>/zword`` moves the imports, sources, store and evidence somewhere
+    the engagement never audits, while every recorded path still reads as if it
+    were inside the data directory. So the *resolved* location must stay inside
+    the managed ``<data>/zword`` area, and no component below the anchor may be
+    a symlink.
+
+    Applies to defaults only. An operator who sets ``ARGUS_ZWORD_*`` chose a
+    location deliberately; those keep the documented behaviour.
+    """
+    spelled = data_dir().joinpath(*relative)
+    try:
+        resolved = spelled.resolve(strict=False)
+    except OSError as exc:  # pragma: no cover - unreadable parent
+        raise ZwordArtifactError(f"{label} {spelled} is unusable: {exc}") from exc
+
+    anchor_real = _data_anchor()
+    zone = anchor_real / "zword"
+    if resolved != zone and not _is_within(resolved, zone):
+        raise ZwordArtifactError(
+            f"default {label} {spelled} resolves to {resolved}, outside the Argus data "
+            f"directory's managed Zword area ({zone}); refusing to follow a redirected "
+            "managed directory"
+        )
+
+    current = anchor_real
+    for part in relative:
+        current = current / part
+        if current.is_symlink():
+            raise ZwordArtifactError(
+                f"default {label} {spelled} has a symlinked component ({current}); refusing "
+                "to read or write through a redirected managed directory"
+            )
+    return resolved
+
+
+def resolved_import_root() -> Path:
+    """The import directory an operation may actually use.
+
+    A default import root must be a real directory inside the managed Zword
+    area. An explicitly configured ``ARGUS_ZWORD_IMPORT_ROOT`` is an operator
+    decision and keeps its documented behaviour: it may live anywhere, and it
+    may itself be a link.
+    """
+    if _configured(ENV_IMPORT_ROOT):
+        return _real_root(import_root(), label="import root")
+    return _managed_default_path(("zword", "imports"), label="import root")
+
+
+def resolved_source_roots() -> tuple[Path, ...]:
+    """The approved source directories, with a default that cannot be redirected."""
+    if _configured(ENV_SOURCE_ROOTS):
+        return tuple(
+            _real_root(entry.expanduser(), label="source root") for entry in source_roots()
+        )
+    return (_managed_default_path(("zword", "sources"), label="source directory"),)
+
+
+def resolved_store_dir() -> Path:
+    """Zword's store, with a default that cannot be redirected."""
+    if _configured(ENV_STORE):
+        return _real_root(store_dir(), label="store root")
+    return _managed_default_path(("zword", "store"), label="store root")
+
+
+def resolved_evidence_dir() -> Path:
+    """The evidence root, with a default that cannot be redirected."""
+    if _configured(ENV_EVIDENCE_DIR):
+        return _real_root(evidence_dir(), label="evidence directory")
+    return _managed_default_path(("zword", "evidence"), label="evidence directory")
+
+
 def _check_bounded_regular_file(resolved: Path, *, raw: str, label: str) -> int:
     """Shared size/regular-file gate for sources and imports."""
     if not resolved.is_file():
@@ -543,10 +637,12 @@ def authorize_source(source: str | os.PathLike[str], *, root: Path | None = None
         raise ZwordArtifactError("source path is required")
     _reject_unsafe_path_text(raw)
 
-    root_real = _real_root(root or import_root(), label="import root")
+    if root is not None:
+        root_real = _real_root(Path(root).expanduser(), label="import root")
+    else:
+        root_real = resolved_import_root()
     roots = [root_real]
-    for approved in source_roots():
-        resolved = _real_root(approved, label="source root")
+    for resolved in resolved_source_roots():
         if resolved not in roots:
             roots.append(resolved)
 
@@ -584,26 +680,171 @@ def authorize_source(source: str | os.PathLike[str], *, root: Path | None = None
     )
 
 
-def _ensure_private_directory(path: Path, *, label: str) -> Path:
+#: The only mode an import or evidence directory may have.
+PRIVATE_DIRECTORY_MODE = 0o700
+#: True when the platform carries real POSIX permission bits. Windows stores
+#: ACLs, and ``os.chmod`` there can only toggle the read-only flag, so the 0700
+#: promise is neither verifiable nor claimable.
+_POSIX_PERMISSIONS = os.name != "nt"
+
+
+def _directory_mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+#: A URL is never a local input, whatever the tool's argument is called.
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def approval_roots(operation: str) -> tuple[Path, ...]:
+    """Directories a *relative* path for *operation* may resolve inside.
+
+    ``import_artifact`` reads a source, so it may name anything in the approved
+    import directory or in the approved source roots; every other operation
+    reads the engagement's imported copy and may only name the import root.
+    """
+    if operation == "import_artifact":
+        return (resolved_import_root(), *resolved_source_roots())
+    return (resolved_import_root(),)
+
+
+def zword_path_input_error(operation: str, raw: str) -> str | None:
+    """Why *raw* is not a usable local input for *operation*, or ``None``.
+
+    This is the pre-flight half of the contract, shared by the MCP gate and
+    mirrored by the native TUI runner, so the same input is accepted or refused
+    before any process starts on either execution path. Directory
+    authorization stays with :func:`authorize_source` / :func:`resolve_artifact`;
+    these checks only decide that the path is well-formed, that it names a
+    regular file, and — for a **relative** path — which approved root it is
+    resolved inside.
+
+    A relative path is never resolved against the process working directory:
+    cwd is not an authorization. It is looked for in exactly the roots the
+    backend itself will search, which is what makes a relative source accepted
+    by the backend acceptable here instead of being refused on the way in.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None  # a missing value is the tool's own validation
+    if "\x00" in text or "\n" in text or "\r" in text:
+        return "local input path contains control characters"
+    if _URL_SCHEME_RE.match(text):
+        return f"local input {text!r} is a URL, not a filesystem path"
+    try:
+        parts = Path(text).parts
+    except (OSError, ValueError) as exc:  # pragma: no cover - exotic platform
+        return f"local input {text!r} is not a usable path: {exc}"
+    if ".." in parts:
+        return (
+            f"local input {text!r} contains traversal segments; pass a path inside an "
+            "approved Zword directory"
+        )
+
+    try:
+        roots = approval_roots(operation)
+    except ZwordArtifactError as exc:
+        return str(exc)
+
+    candidate = Path(text).expanduser()
+    if candidate.is_absolute():
+        if candidate.is_symlink():
+            return f"local input {text!r} is a symlink; pass the real file"
+        try:
+            resolved = candidate.resolve(strict=True)
+        except FileNotFoundError:
+            return f"local input {text!r} does not exist"
+        except OSError as exc:  # pragma: no cover - unreadable parent
+            return f"local input {text!r} is unreadable: {exc}"
+        if not resolved.is_file():
+            return f"local input {text!r} is not a regular file"
+        return None
+
+    for root in roots:
+        joined = root / candidate
+        if joined.is_symlink():
+            return f"local input {text!r} is a symlink; pass the real file"
+        try:
+            resolved = joined.resolve(strict=True)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:  # pragma: no cover - unreadable parent
+            return f"local input {text!r} is unreadable: {exc}"
+        if not _is_within(resolved, root):
+            return (
+                f"local input {text!r} resolves outside the approved Zword directory {root}; "
+                "refusing to follow it"
+            )
+        if not resolved.is_file():
+            return f"local input {text!r} is not a regular file"
+        return None
+
+    approved = ", ".join(str(root) for root in roots)
+    return (
+        f"local input {text!r} does not exist in any approved Zword directory ({approved}); "
+        "pass a path inside one of them, or an absolute path"
+    )
+
+
+def _ensure_private_directory(
+    path: Path, *, label: str, warnings: list[str] | None = None
+) -> Path:
     """Create (or adopt) *path* as a private directory and return its real path.
 
-    Used for the import root, per-engagement import directories and evidence
-    directories. Refuses to write through a symlink: a link at the engagement
-    directory is exactly the escape that would otherwise place a file outside
-    the import root.
+    Used for the import root, per-engagement import directories, the Zword
+    store and evidence directories. Two refusals are deliberate:
+
+    * writing through a symlink — a link at the engagement directory is exactly
+      the escape that would otherwise place a file outside the import root;
+    * continuing with permissions that are *not* private — a warning logged and
+      swallowed left the documented privacy contract unenforced, so a directory
+      that cannot be made 0700 is now a refusal instead of a claim.
+
+    On a platform without POSIX permission bits the limitation is stated
+    truthfully (in ``warnings`` when the caller collects them) rather than
+    pretending the directory is private.
     """
     if path.is_symlink():
         raise ZwordArtifactError(f"{label} {path} is a symlink; refusing to write through it")
     try:
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIRECTORY_MODE)
     except OSError as exc:
         raise ZwordArtifactError(f"{label} {path} is unusable: {exc}") from exc
     if path.is_symlink():  # re-check after creation (race with a replacing link)
         raise ZwordArtifactError(f"{label} {path} became a symlink; refusing to write through it")
+
+    if not _POSIX_PERMISSIONS:
+        note = (
+            f"{label} {path}: POSIX permission bits are not enforceable on this platform; "
+            "directory privacy is not claimed"
+        )
+        logger.warning("%s", note)
+        if warnings is not None:
+            warnings.append(note)
+        return path.resolve(strict=True)
+
     try:
-        os.chmod(path, 0o700)
-    except OSError as exc:  # pragma: no cover - unusual filesystem
-        logger.warning("could not make %s private: %s", path, exc)
+        mode = _directory_mode(path)
+    except OSError as exc:  # pragma: no cover - defensive
+        raise ZwordArtifactError(f"{label} {path} is unreadable: {exc}") from exc
+
+    if mode & 0o077:
+        try:
+            os.chmod(path, PRIVATE_DIRECTORY_MODE)
+        except OSError as exc:
+            raise ZwordArtifactError(
+                f"{label} {path} is {oct(mode)}, not private, and its permissions could not "
+                f"be set to {oct(PRIVATE_DIRECTORY_MODE)}: {exc}"
+            ) from exc
+        try:
+            mode = _directory_mode(path)
+        except OSError as exc:  # pragma: no cover - defensive
+            raise ZwordArtifactError(f"{label} {path} is unreadable: {exc}") from exc
+        if mode & 0o077:
+            raise ZwordArtifactError(
+                f"{label} {path} could not be made private (it is {oct(mode)} after chmod); "
+                "refusing to write there"
+            )
     return path.resolve(strict=True)
 
 
@@ -645,20 +886,23 @@ def import_artifact(
     place, and the copied bytes are re-hashed and compared with the source
     digest. A truncated-hash name is never trusted to mean "same content".
     """
-    configured_root = (root or import_root()).expanduser()
-    # A default import root that has been replaced by a symlink is an escape,
-    # not a configuration: the samples would land wherever the link points while
-    # every path in the evidence record still read as if they were inside the
-    # data directory. An explicitly configured ARGUS_ZWORD_IMPORT_ROOT may be a
-    # link, because the operator asked for that location.
-    if configured_root.is_symlink() and not os.environ.get(ENV_IMPORT_ROOT, "").strip():
-        raise ZwordArtifactError(
-            f"import root {configured_root} is a symlink; refusing to import through it"
-        )
+    # A default import root that has been replaced by a symlink — or moved by a
+    # symlinked ancestor such as ``<data>/zword`` — is an escape, not a
+    # configuration: the samples would land wherever the link points while every
+    # path in the evidence record still read as if they were inside the data
+    # directory. An explicitly configured ARGUS_ZWORD_IMPORT_ROOT may be a link,
+    # because the operator asked for that location.
+    if root is not None:
+        configured_root = Path(root).expanduser()
+        root_real = _real_root(configured_root, label="import root")
+    elif _configured(ENV_IMPORT_ROOT):
+        configured_root = import_root()
+        root_real = _real_root(configured_root, label="import root")
+    else:
+        root_real = resolved_import_root()
 
     source_artifact = authorize_source(source, root=root)
 
-    root_real = _real_root(configured_root, label="import root")
     root_real = _ensure_private_directory(root_real, label="import root")
     engagement_component = (
         _safe_component(engagement_id, label="engagement_id") if engagement_id else "unassigned"
@@ -719,23 +963,31 @@ def import_artifact(
 # ── execution ────────────────────────────────────────────────────────────────
 
 
-def _prepare_store() -> None:
+def _prepare_store(store: Path | None = None) -> Path:
     """Create Zword's store if needed, private to this user.
 
     Zword refuses a store root other accounts can read ("store root is not
     private to this user") because the store holds copies of evidence. The
-    default location is ours, so it is created ``0700``; an explicitly
-    configured ``ARGUS_ZWORD_STORE`` is left exactly as the operator made it and
-    Zword's own check decides.
+    default location is ours, so it is created ``0700`` and a default that
+    cannot be made private is refused rather than followed: silently continuing
+    meant the store's privacy depended on the operator's umask. An explicitly
+    configured ``ARGUS_ZWORD_STORE`` that already exists is left exactly as the
+    operator made it and Zword's own check decides; one we create is tightened
+    like a default.
     """
-    store = store_dir()
+    store = store if store is not None else resolved_store_dir()
+    if store.is_symlink():
+        raise ZwordArtifactError(
+            f"store root {store} is a symlink; refusing to write through it"
+        )
     existed = store.exists()
-    store.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if not os.environ.get(ENV_STORE, "").strip() or not existed:
-        try:
-            os.chmod(store, 0o700)
-        except OSError as exc:  # pragma: no cover - unusual filesystem
-            logger.warning("could not make the zword store private: %s", exc)
+    try:
+        store.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIRECTORY_MODE)
+    except OSError as exc:
+        raise ZwordArtifactError(f"store root {store} is unusable: {exc}") from exc
+    if not _configured(ENV_STORE) or not existed:
+        return _ensure_private_directory(store, label="store root")
+    return store.resolve(strict=True)
 
 
 def _command_for(
@@ -1270,14 +1522,19 @@ def _evidence_root(engagement: str) -> tuple[Path, list[str]]:
     * an explicitly configured ``ARGUS_ZWORD_EVIDENCE_DIR`` outside the data
       directory is allowed and reported, because an operator asked for it; the
       warning travels with the record,
-    * the directory is created ``0700`` and the attempt to tighten it to
-      ``0700`` is recorded when the filesystem refuses.
+    * the directory is created ``0700`` and a directory that *cannot* be made
+      private is refused: a logged-and-ignored ``chmod`` failure left the
+      privacy claim unenforced.
     """
-    root = _real_root(evidence_dir(), label="evidence directory")
     warnings: list[str] = []
-    configured = bool(os.environ.get(ENV_EVIDENCE_DIR, "").strip())
-    data_real = _real_root(data_dir(), label="data directory")
-    private_zone = _real_root(data_real / "zword", label="zword data directory")
+    configured = _configured(ENV_EVIDENCE_DIR)
+    data_real = _data_anchor()
+    private_zone = data_real / "zword"
+
+    try:
+        root = resolved_evidence_dir()
+    except ZwordArtifactError as exc:
+        raise ZwordArtifactError(f"evidence directory is unsafe: {exc}") from exc
 
     if _is_within(root, data_real):
         pass
@@ -1292,12 +1549,14 @@ def _evidence_root(engagement: str) -> tuple[Path, list[str]]:
         )
 
     try:
-        root = _ensure_private_directory(root, label="evidence directory")
+        root = _ensure_private_directory(root, label="evidence directory", warnings=warnings)
     except ZwordArtifactError as exc:
         raise ZwordArtifactError(f"evidence directory is unsafe: {exc}") from exc
 
     engagement_dir = root / engagement
-    engagement_dir = _ensure_private_directory(engagement_dir, label="evidence engagement directory")
+    engagement_dir = _ensure_private_directory(
+        engagement_dir, label="evidence engagement directory", warnings=warnings
+    )
     if not _is_within(engagement_dir, root):
         raise ZwordArtifactError(
             f"evidence engagement directory {engagement_dir} resolves outside {root}"
@@ -1551,12 +1810,18 @@ def run(
             provenance={"backend_decision": decision, "zword": install.to_dict()},
         )
 
-    # The budget decision is made here, where the sample size is known, and it
-    # is obeyed: an over-budget sample is handed to the existing tools instead
-    # of being run anyway.
-    decision = select_backend(operation, artifact_size=primary.size, install=install)
-    if decision["backend"] != "zword":
-        handoff = _handoff(operation, primary, decision["reason"])
+    binaries = [{"role": "primary", **primary.to_dict()}]
+    if secondary is not None:
+        binaries.append({"role": "secondary", **secondary.to_dict()})
+
+    def _handoff_result(over: dict[str, Any]) -> AnalysisResult:
+        """The explicit handoff, naming the input that broke the budget."""
+        reason = (
+            f"the {over['role']} binary {over['name']!r} is {over['size']} bytes, above the "
+            f"{over['budget_bytes']}-byte Zword analysis budget ({ENV_BUDGET_BYTES})"
+        )
+        exceeded = select_backend(operation, artifact_size=over["size"], install=install)
+        handoff = _handoff(operation, primary, reason, binaries=binaries, exceeded=over)
         return AnalysisResult(
             operation=operation,
             status="handoff",
@@ -1564,27 +1829,59 @@ def run(
             completed=False,
             artifact=primary,
             observations=[],
-            error=decision["reason"],
+            error=reason,
             handoff=handoff,
             provenance={
-                "backend_decision": decision,
+                "backend_decision": exceeded,
                 "zword": install.to_dict(),
                 "handoff": handoff,
                 "engagement_id": engagement_id,
                 "binary_sha256": primary.sha256,
                 "binary_name": primary.name,
                 "binary_size": primary.size,
-                "binaries": [{"role": "primary", **primary.to_dict()}]
-                + ([{"role": "secondary", **secondary.to_dict()}] if secondary else []),
+                "binaries": binaries,
+                "budget_exceeded": over,
                 "timestamp": datetime.now(UTC).isoformat(),
             },
         )
 
+    # The budget decision is made here, where the sample size is known, and it
+    # is obeyed: an over-budget sample is handed to the existing tools instead
+    # of being run anyway.
+    decision = select_backend(operation, artifact_size=primary.size, install=install)
+    if decision["backend"] != "zword":
+        return _handoff_result(
+            {
+                "role": "primary",
+                "name": primary.name,
+                "sha256": primary.sha256,
+                "size": primary.size,
+                "budget_bytes": _budget_bytes(),
+                "variable": ENV_BUDGET_BYTES,
+            }
+        )
+
+    # A diff has two inputs and the budget has to cover both: a small primary
+    # with a huge second build still means a whole-binary sweep that was never
+    # authorized. The refusal names the input that exceeded it.
+    if secondary is not None and secondary.size > _budget_bytes():
+        return _handoff_result(
+            {
+                "role": "secondary",
+                "name": secondary.name,
+                "sha256": secondary.sha256,
+                "size": secondary.size,
+                "budget_bytes": _budget_bytes(),
+                "variable": ENV_BUDGET_BYTES,
+            }
+        )
+
     try:
+        store = resolved_store_dir()
         argv = _command_for(
             operation,
             binary=install.binary or "zword",
-            store=store_dir(),
+            store=store,
             artifact=primary,
             second=secondary,
             function=function,
@@ -1592,7 +1889,7 @@ def run(
             text=text,
             view=view,
         )
-        _prepare_store()
+        _prepare_store(store)
         payload: dict[str, Any] = {}
         status = "ok"
         for attempt in range(PREPARING_ATTEMPTS):
@@ -1617,6 +1914,16 @@ def run(
                 "binary_sha256": primary.sha256,
                 "exit_code": exc.payload.get("_exit_code"),
             },
+        )
+    except ZwordArtifactError as exc:
+        # A redirected default store is a refusal, not a silent fallback.
+        return AnalysisResult(
+            operation=operation,
+            status="refused",
+            success=False,
+            completed=False,
+            error=str(exc),
+            provenance={"backend_decision": decision, "zword": install.to_dict()},
         )
     except OSError as exc:  # pragma: no cover - defensive
         return AnalysisResult(
