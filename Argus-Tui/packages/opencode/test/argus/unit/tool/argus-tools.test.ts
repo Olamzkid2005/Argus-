@@ -12,7 +12,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { delimiter, join } from "path"
 import { REGISTRY_GENERATED_TOOLS } from "../../../../src/tool/argus-tools.generated"
@@ -25,6 +25,7 @@ import {
   formatRegistryResult,
   isSensitiveEnvName,
   findProjectRoot,
+  resolveDeclaredDependency,
   runRegistryInvocation,
   runRegistryInvocationAsync,
   type RegistryToolSpec,
@@ -484,6 +485,94 @@ describe("checkNativeAvailability", () => {
       dependencies: [],
     }
     expect(checkNativeAvailability(spec)).toBeNull()
+  })
+})
+
+describe("declared dependency resolution (Zword contract)", () => {
+  // The registry, the worker and this native runner must agree: an explicitly
+  // configured ARGUS_ZWORD_BIN that the adapter calls healthy must not leave
+  // the nine zword tools reported unavailable here.
+  const ZWORD_SPEC: RegistryToolSpec = {
+    ...KATANA_LIKE,
+    id: "zword-decompile",
+    command: "python3",
+    args: ["argus-workers/tools/scripts/zword_shim.py", "--op", "decompile"],
+    requiredEnv: [],
+    optionalEnv: [],
+    dependencies: ["zword"],
+  }
+
+  function withEnv<T>(vars: Record<string, string | undefined>, fn: () => T): T {
+    const saved = new Map<string, string | undefined>()
+    for (const [key, value] of Object.entries(vars)) {
+      saved.set(key, process.env[key])
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    try {
+      return fn()
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  }
+
+  function fakeZword(): { dir: string; path: string } {
+    const dir = mkdtempSync(join(tmpdir(), "argus-zword-resolve-"))
+    const path = join(dir, "zword")
+    writeFileSync(path, "#!/bin/sh\nexit 0\n")
+    chmodSync(path, 0o755)
+    return { dir, path }
+  }
+
+  const EMPTY_PATH = "/usr/bin:/bin"
+
+  test("resolves on PATH", () => {
+    const { dir } = fakeZword()
+    withEnv({ PATH: `${dir}${delimiter}${EMPTY_PATH}`, ARGUS_EXTRA_PATH: undefined, ARGUS_ZWORD_BIN: undefined }, () => {
+      expect(resolveDeclaredDependency("zword")).toBe(join(dir, "zword"))
+      expect(checkNativeAvailability(ZWORD_SPEC)).toBeNull()
+    })
+  })
+
+  test("resolves through ARGUS_EXTRA_PATH", () => {
+    const { dir } = fakeZword()
+    withEnv({ PATH: EMPTY_PATH, ARGUS_EXTRA_PATH: dir, ARGUS_ZWORD_BIN: undefined }, () => {
+      expect(resolveDeclaredDependency("zword")).toBe(join(dir, "zword"))
+      expect(checkNativeAvailability(ZWORD_SPEC)).toBeNull()
+    })
+  })
+
+  test("resolves through ARGUS_ZWORD_BIN without a PATH entry", () => {
+    const { path } = fakeZword()
+    withEnv({ PATH: EMPTY_PATH, ARGUS_EXTRA_PATH: undefined, ARGUS_ZWORD_BIN: path }, () => {
+      expect(resolveDeclaredDependency("zword")).toBe(path)
+      expect(checkNativeAvailability(ZWORD_SPEC)).toBeNull()
+    })
+  })
+
+  test("a broken ARGUS_ZWORD_BIN does not fall back to PATH", () => {
+    const { dir } = fakeZword()
+    withEnv(
+      { PATH: `${dir}${delimiter}${EMPTY_PATH}`, ARGUS_EXTRA_PATH: undefined, ARGUS_ZWORD_BIN: join(dir, "missing") },
+      () => {
+        expect(resolveDeclaredDependency("zword")).toBeNull()
+        const reason = checkNativeAvailability(ZWORD_SPEC)
+        expect(reason).toContain("required dependency zword")
+        expect(reason).toContain("ARGUS_ZWORD_BIN")
+      },
+    )
+  })
+
+  test("a missing Zword is reported and names the variable that fixes it", () => {
+    withEnv({ PATH: EMPTY_PATH, ARGUS_EXTRA_PATH: undefined, ARGUS_ZWORD_BIN: undefined }, () => {
+      expect(resolveDeclaredDependency("zword")).toBeNull()
+      const reason = checkNativeAvailability(ZWORD_SPEC)
+      expect(reason).toContain("required dependency zword")
+      expect(reason).toContain("ARGUS_ZWORD_BIN")
+    })
   })
 })
 

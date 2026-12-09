@@ -1,0 +1,1207 @@
+"""Zword adapter — an optional static-analysis backend for Argus's REA.
+
+Zword (https://github.com/sai2fast/zword) is a fast whole-binary decompiler:
+function discovery, typed C pseudocode, cross-references and binary diffing,
+with every answer pinned to the original instruction bytes. This module is the
+single adapter between that CLI and Argus. It does not replace anything the
+worker already does — angr/claripy, Capstone/Unicorn, Ghidra headless,
+radare2/r2pipe and Qiling stay the tools of record for symbolic execution,
+emulation, tracing and deep manual reversing. It adds a second, faster
+*static* backend for the questions Zword answers well.
+
+Design rules (see docs/ZWORD_INTEGRATION.md):
+
+- Optional. Nothing here is imported eagerly by the agent loop; every tool
+  definition that uses it declares ``dependencies: [zword]``, so a machine
+  without Zword reports the tools as unavailable through the registry's
+  existing "required dependency ... is not installed on PATH" path and the
+  rest of the assessment runs unchanged.
+- Read-only. Zword never executes the analysed sample and this adapter never
+  passes it a debugger/patch subcommand. Dynamic questions stay with the
+  existing Qiling/angr/emulation tools, behind their own approval gates.
+- Contained. Samples are only read from the operator-owned import directory,
+  after realpath containment checks (``..`` and symlink escapes are refused),
+  a regular-file check and a size cap.
+- Evidence-first. Every call returns provenance (binary SHA-256, zword
+  version, operation, timestamp, engagement) and the adapter writes a durable
+  analysis record plus any recovered pseudocode next to it, so an operator can
+  re-read the exact bytes behind an observation later.
+
+Configuration is environment-only, so there are no developer-machine paths in
+the repository:
+
+===========================  ===============================================
+``ARGUS_ZWORD_BIN``          absolute path to the ``zword`` executable
+``ARGUS_ZWORD_MCP_BIN``      absolute path to ``zword-mcp`` (reported only)
+``ARGUS_ZWORD_DISABLED``     ``1``/``true`` disables the backend entirely
+``ARGUS_ZWORD_STORE``        Zword's on-disk store (default ``<data>/zword/store``)
+``ARGUS_ZWORD_IMPORT_ROOT``  approved input directory (default ``<data>/zword/imports``)
+``ARGUS_ZWORD_EVIDENCE_DIR`` analysis records (default ``<data>/zword/evidence``)
+``ARGUS_ZWORD_MAX_BYTES``    largest accepted sample (default 256 MiB)
+``ARGUS_ZWORD_TIMEOUT``      per-invocation timeout in seconds (default 300)
+``ARGUS_ZWORD_COMMIT``       upstream commit the build came from (recorded)
+``ARGUS_DATA_DIR``           Argus data root (default ``~/.argus``)
+===========================  ===============================================
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess  # noqa: S404 - list-form argv, no shell, validated paths
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+#: Environment variable pointing at an explicit ``zword`` executable.
+ENV_BIN = "ARGUS_ZWORD_BIN"
+#: Environment variable pointing at ``zword-mcp`` (availability reporting only).
+ENV_MCP_BIN = "ARGUS_ZWORD_MCP_BIN"
+#: Set to "1"/"true" to disable the backend without uninstalling Zword.
+ENV_DISABLED = "ARGUS_ZWORD_DISABLED"
+ENV_STORE = "ARGUS_ZWORD_STORE"
+ENV_IMPORT_ROOT = "ARGUS_ZWORD_IMPORT_ROOT"
+ENV_EVIDENCE_DIR = "ARGUS_ZWORD_EVIDENCE_DIR"
+ENV_MAX_BYTES = "ARGUS_ZWORD_MAX_BYTES"
+ENV_TIMEOUT = "ARGUS_ZWORD_TIMEOUT"
+ENV_COMMIT = "ARGUS_ZWORD_COMMIT"
+ENV_DATA_DIR = "ARGUS_DATA_DIR"
+
+#: The operations exposed to REA. Deliberately static-only: patching,
+#: debugging, emulation and annotating stay with the existing Argus tools.
+OPERATIONS: tuple[str, ...] = (
+    "import_artifact",
+    "inspect_artifact",
+    "find_function",
+    "decompile",
+    "callers",
+    "callees",
+    "xrefs",
+    "find_string",
+    "diff_binaries",
+)
+
+#: Default cap on an accepted sample (256 MiB). Large enough for real
+#: firmware images and app bundles, small enough that a copy is cheap.
+DEFAULT_MAX_BYTES = 256 * 1024 * 1024
+#: Default per-invocation wall clock. Whole-binary work is seconds, not minutes.
+DEFAULT_TIMEOUT = 300
+#: How many times one call may be repeated while Zword reports ``preparing``.
+PREPARING_ATTEMPTS = 3
+#: Pause between those attempts, in seconds.
+PREPARING_SLEEP = 1.5
+
+
+class ZwordError(RuntimeError):
+    """Base class for adapter failures (never escapes as a tool crash)."""
+
+
+class ZwordUnavailable(ZwordError):
+    """Zword is not installed, or the operator disabled it."""
+
+
+class ZwordArtifactError(ZwordError):
+    """The requested sample is not an approved, safe input."""
+
+
+class ZwordExecutionError(ZwordError):
+    """Zword ran but failed, timed out or returned an unusable document."""
+
+
+# ── configuration ────────────────────────────────────────────────────────────
+
+
+def data_dir() -> Path:
+    """Argus's data root: ``ARGUS_DATA_DIR`` or ``~/.argus``."""
+    configured = os.environ.get(ENV_DATA_DIR, "").strip()
+    return Path(configured).expanduser() if configured else Path.home() / ".argus"
+
+
+def import_root() -> Path:
+    """The only directory samples may be read from."""
+    configured = os.environ.get(ENV_IMPORT_ROOT, "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return data_dir() / "zword" / "imports"
+
+
+def store_dir() -> Path:
+    """Zword's private analysis store (indexes, sweeps, artifacts)."""
+    configured = os.environ.get(ENV_STORE, "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return data_dir() / "zword" / "store"
+
+
+def evidence_dir() -> Path:
+    """Where this adapter writes durable analysis records."""
+    configured = os.environ.get(ENV_EVIDENCE_DIR, "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return data_dir() / "zword" / "evidence"
+
+
+def max_bytes() -> int:
+    return _positive_int(os.environ.get(ENV_MAX_BYTES), DEFAULT_MAX_BYTES)
+
+
+def timeout_seconds() -> int:
+    return _positive_int(os.environ.get(ENV_TIMEOUT), DEFAULT_TIMEOUT)
+
+
+def _positive_int(raw: str | None, default: int) -> int:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        logger.warning("Ignoring non-numeric setting %r; using %d", raw, default)
+        return default
+    return value if value > 0 else default
+
+
+def disabled_by_operator() -> bool:
+    return os.environ.get(ENV_DISABLED, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# ── availability ─────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class ZwordInstall:
+    """What was found on this machine, and whether it is usable."""
+
+    available: bool
+    reason: str | None = None
+    binary: str | None = None
+    version: str | None = None
+    mcp_binary: str | None = None
+    source_commit: str | None = None
+    store: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "reason": self.reason,
+            "binary": self.binary,
+            "version": self.version,
+            "mcp_binary": self.mcp_binary,
+            "source_commit": self.source_commit,
+            "store": self.store,
+        }
+
+
+_VERSION_RE = re.compile(r"(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?)")
+
+
+def _resolve_binary(env_var: str, name: str) -> str | None:
+    """Resolve an executable: explicit env override, then the worker PATH.
+
+    For ``zword`` this delegates to ``tools.tool_utils.resolve_declared_binary``
+    — the one contract the registry's dependency gate, the MCP launch check and
+    this adapter share. Otherwise an explicit ``ARGUS_ZWORD_BIN`` would produce
+    a healthy adapter behind nine tools the planner had already filtered out as
+    "dependency not installed on PATH".
+    """
+    try:
+        from tools.tool_utils import (
+            DECLARED_BINARY_ENV_OVERRIDES,
+            resolve_declared_binary,
+        )
+
+        if name in DECLARED_BINARY_ENV_OVERRIDES:
+            return resolve_declared_binary(name)
+    except Exception:  # pragma: no cover - import machinery failure
+        pass
+
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        return str(candidate) if candidate.is_file() else None
+    try:
+        from tools.tool_utils import resolve_tool_binary
+
+        resolved = resolve_tool_binary(name)
+    except Exception:  # pragma: no cover - import machinery failure
+        resolved = shutil.which(name)
+    return resolved
+
+
+def detect_install(*, probe_version: bool = True) -> ZwordInstall:
+    """Report whether Zword can be used, and which build it is.
+
+    Never raises: a missing, disabled or broken installation is a normal,
+    reportable state that must not stop an assessment.
+    """
+    if disabled_by_operator():
+        return ZwordInstall(
+            available=False,
+            reason=f"disabled by {ENV_DISABLED}",
+            store=str(store_dir()),
+        )
+
+    binary = _resolve_binary(ENV_BIN, "zword")
+    if not binary:
+        return ZwordInstall(
+            available=False,
+            reason=(
+                "zword executable not found (set "
+                f"{ENV_BIN} to its absolute path, or add its directory to ARGUS_EXTRA_PATH/PATH)"
+            ),
+            store=str(store_dir()),
+        )
+
+    version = _probe_version(binary) if probe_version else None
+    if probe_version and version is None:
+        return ZwordInstall(
+            available=False,
+            reason=f"{binary} did not report a version (zword --version failed)",
+            binary=binary,
+            mcp_binary=_resolve_binary(ENV_MCP_BIN, "zword-mcp"),
+            store=str(store_dir()),
+        )
+
+    return ZwordInstall(
+        available=True,
+        binary=binary,
+        version=version,
+        mcp_binary=_resolve_binary(ENV_MCP_BIN, "zword-mcp"),
+        source_commit=(os.environ.get(ENV_COMMIT, "").strip() or None),
+        store=str(store_dir()),
+    )
+
+
+def _probe_version(binary: str) -> str | None:
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("zword --version failed: %s", exc)
+        return None
+    text = f"{proc.stdout}\n{proc.stderr}".strip()
+    if proc.returncode != 0 and not text:
+        return None
+    match = _VERSION_RE.search(text)
+    return match.group(1) if match else (text.splitlines()[0] if text else None)
+
+
+def is_available() -> bool:
+    return detect_install(probe_version=False).available
+
+
+# ── artifact containment ─────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Artifact:
+    """An approved sample, identified well enough to cite in evidence."""
+
+    name: str
+    path: str
+    sha256: str
+    size: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "path": self.path,
+            "sha256": self.sha256,
+            "size": self.size,
+        }
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_artifact(path: str | os.PathLike[str], *, root: Path | None = None) -> Artifact:
+    """Validate *path* as an approved sample and return its identity.
+
+    Refusals are deliberate and separately worded, because they need different
+    fixes: traversal, a symlink pointing outside the import directory, a
+    symlink inside it, a non-regular file (fifo/device), an oversized input and
+    a plain "not there".
+
+    The order matters: the raw text is rejected for ``..`` before any
+    filesystem access, then the *real* path is contained in the *real* import
+    root, so neither ``a/../../etc/passwd`` nor ``link -> /etc/passwd`` can
+    reach a file the operator never approved.
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        raise ZwordArtifactError("artifact path is required")
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise ZwordArtifactError("artifact path contains control characters")
+    parts = Path(raw).parts
+    if ".." in parts:
+        raise ZwordArtifactError(
+            f"artifact path {raw!r} contains traversal segments; pass a path inside the import directory"
+        )
+
+    root_path = (root or import_root()).expanduser()
+    try:
+        root_real = root_path.resolve(strict=False)
+    except OSError as exc:  # pragma: no cover - unreadable parent
+        raise ZwordArtifactError(f"import root {root_path} is unusable: {exc}") from exc
+
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = root_real / candidate
+
+    # A symlink is refused by name, before it is followed: resolving it first
+    # would make the escape check pass for a link that points anywhere, and an
+    # operator auditing the import directory must see the bytes that were
+    # actually analysed, not whatever the link pointed at later.
+    if candidate.is_symlink():
+        raise ZwordArtifactError(
+            f"artifact {raw!r} is a symlink; import a regular file copy instead"
+        )
+
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise ZwordArtifactError(f"artifact {raw!r} does not exist") from exc
+    except OSError as exc:
+        raise ZwordArtifactError(f"artifact {raw!r} is unreadable: {exc}") from exc
+
+    if not _is_within(resolved, root_real):
+        raise ZwordArtifactError(
+            f"artifact {raw!r} resolves outside the approved import directory {root_real}"
+        )
+    if not resolved.is_file():
+        raise ZwordArtifactError(f"artifact {raw!r} is not a regular file")
+
+    size = resolved.stat().st_size
+    limit = max_bytes()
+    if size == 0:
+        raise ZwordArtifactError(f"artifact {raw!r} is empty")
+    if size > limit:
+        raise ZwordArtifactError(
+            f"artifact {raw!r} is {size} bytes, above the configured limit of {limit} "
+            f"({ENV_MAX_BYTES})"
+        )
+
+    return Artifact(
+        name=resolved.name,
+        path=str(resolved),
+        sha256=sha256_file(resolved),
+        size=size,
+    )
+
+
+def _safe_component(value: str, *, label: str) -> str:
+    """One path component, letters/digits/._- only (no separators, no dots)."""
+    text = str(value or "").strip()
+    if not text or text in (".", ".."):
+        raise ZwordArtifactError(f"{label} is not a valid path component: {value!r}")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", text):
+        raise ZwordArtifactError(
+            f"{label} must be letters, digits, dot, underscore or dash: {value!r}"
+        )
+    return text
+
+
+def import_artifact(
+    source: str | os.PathLike[str],
+    *,
+    engagement_id: str | None = None,
+    root: Path | None = None,
+) -> Artifact:
+    """Copy an approved sample into the restricted import directory.
+
+    The copy is what Zword analyses: the original stays untouched, the sample
+    is content-addressed by SHA-256 so repeated imports of the same build reuse
+    one file, and the copy is created read-only. Nothing is executed.
+    """
+    root_path = (root or import_root()).expanduser()
+    engagement_component = (
+        _safe_component(engagement_id, label="engagement_id") if engagement_id else "unassigned"
+    )
+
+    source_path = Path(str(source)).expanduser()
+    if not source_path.is_absolute():
+        # A relative source must already live in the import root; resolving it
+        # against the caller's cwd would let a "relative" path read anywhere.
+        source_path = root_path / source_path
+    if not source_path.exists():
+        raise ZwordArtifactError(f"source {source!r} does not exist")
+    if source_path.is_symlink():
+        raise ZwordArtifactError(
+            f"source {source!r} is a symlink; pass the real file so the import is auditable"
+        )
+    if not source_path.is_file():
+        raise ZwordArtifactError(f"source {source!r} is not a regular file")
+
+    size = source_path.stat().st_size
+    limit = max_bytes()
+    if size == 0:
+        raise ZwordArtifactError(f"source {source!r} is empty")
+    if size > limit:
+        raise ZwordArtifactError(
+            f"source {source!r} is {size} bytes, above the configured limit of {limit} "
+            f"({ENV_MAX_BYTES})"
+        )
+
+    digest = sha256_file(source_path)
+    destination_dir = root_path.resolve(strict=False) / engagement_component
+    try:
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(destination_dir, 0o700)
+    except OSError as exc:
+        raise ZwordArtifactError(f"import directory {destination_dir} is unusable: {exc}") from exc
+
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", source_path.name)[:80] or "sample"
+    destination = destination_dir / f"{digest[:16]}-{safe_name}"
+    if destination.exists():
+        # Same content, already imported: keep the existing read-only copy.
+        return resolve_artifact(destination, root=root_path)
+
+    fd, tmp_name = tempfile.mkstemp(dir=destination_dir, prefix=".import-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            with open(source_path, "rb") as src:
+                shutil.copyfileobj(src, handle, 1024 * 1024)
+        os.chmod(tmp_name, 0o400)
+        os.replace(tmp_name, destination)
+    except OSError as exc:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise ZwordArtifactError(f"could not copy {source!r} into the import directory: {exc}") from exc
+
+    return resolve_artifact(destination, root=root_path)
+
+
+# ── execution ────────────────────────────────────────────────────────────────
+
+
+def _prepare_store() -> None:
+    """Create Zword's store if needed, private to this user.
+
+    Zword refuses a store root other accounts can read ("store root is not
+    private to this user") because the store holds copies of evidence. The
+    default location is ours, so it is created ``0700``; an explicitly
+    configured ``ARGUS_ZWORD_STORE`` is left exactly as the operator made it and
+    Zword's own check decides.
+    """
+    store = store_dir()
+    existed = store.exists()
+    store.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not os.environ.get(ENV_STORE, "").strip() or not existed:
+        try:
+            os.chmod(store, 0o700)
+        except OSError as exc:  # pragma: no cover - unusual filesystem
+            logger.warning("could not make the zword store private: %s", exc)
+
+
+def _command_for(
+    operation: str,
+    *,
+    binary: str,
+    store: Path,
+    artifact: Artifact,
+    second: Artifact | None = None,
+    function: str | None = None,
+    address: str | None = None,
+    text: str | None = None,
+    view: str | None = None,
+) -> list[str]:
+    """Build the argv for one operation (list form; never a shell string)."""
+    limit = str(max_bytes())
+    base = [binary]
+    target = artifact.path
+
+    if operation == "import_artifact":
+        return [*base, "import", target, "--store", str(store), "--max-input-bytes", limit]
+    if operation == "inspect_artifact":
+        # `inspect` reads the file directly and needs no store.
+        return [*base, "inspect", target]
+    if operation == "find_function":
+        if not function:
+            raise ZwordExecutionError("find_function needs a function name")
+        return [
+            *base, "find-function", target, function,
+            "--detail", "full", "--store", str(store), "--max-input-bytes", limit,
+        ]
+    if operation == "decompile":
+        subject = function or address
+        if not subject:
+            raise ZwordExecutionError("decompile needs a function name or an address")
+        return [
+            *base, "decompile", target, subject, "--evidence", "--detail", "full",
+            "--store", str(store), "--max-input-bytes", limit,
+        ]
+    if operation in ("callers", "callees", "xrefs"):
+        subject = function or address
+        if not subject:
+            raise ZwordExecutionError(f"{operation} needs a function name or an address")
+        return [
+            *base, operation, target, subject,
+            "--detail", "full", "--store", str(store), "--max-input-bytes", limit,
+        ]
+    if operation == "find_string":
+        if not text:
+            raise ZwordExecutionError("find_string needs the text to search for")
+        return [
+            *base, "find-string", target, text,
+            "--detail", "full", "--store", str(store), "--max-input-bytes", limit,
+        ]
+    if operation == "diff_binaries":
+        if second is None:
+            raise ZwordExecutionError("diff_binaries needs a second (new) artifact")
+        return [
+            *base, "diff", target, second.path, "--view", view or "changed",
+            "--detail", "full", "--store", str(store), "--max-input-bytes", limit,
+        ]
+    raise ZwordExecutionError(f"unsupported operation {operation!r}")
+
+
+def _invoke(argv: list[str], *, timeout: int) -> dict[str, Any]:
+    """Run one Zword command and parse its single JSON document.
+
+    Zword prints exactly one JSON document on stdout for every command. A
+    non-JSON answer, a truncated document, a timeout or a crashed process all
+    become :class:`ZwordExecutionError` with a message an operator can act
+    on — never a partially-parsed "success".
+    """
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(  # noqa: S603 - list argv, validated paths, no shell
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ZwordExecutionError(f"zword timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise ZwordExecutionError(f"could not run zword: {exc}") from exc
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    stdout = (proc.stdout or "").strip()
+    if proc.returncode != 0 and not stdout:
+        detail = (proc.stderr or "").strip().splitlines()
+        raise ZwordExecutionError(
+            f"zword exited {proc.returncode}"
+            + (f": {detail[-1]}" if detail else "")
+        )
+    if not stdout:
+        raise ZwordExecutionError("zword produced no output")
+
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise ZwordExecutionError(
+            f"zword returned a malformed JSON document ({exc.msg} at byte {exc.pos})"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise ZwordExecutionError("zword returned an unexpected JSON document (not an object)")
+
+    payload["_duration_ms"] = duration_ms
+    return payload
+
+
+#: Statuses Zword uses for an answer that is usable. Anything else is a
+#: failure and is reported as one; ``partial``/``incomplete`` stay successes
+#: because Zword says exactly which parts it could not prove, which is
+#: information REA needs rather than an error to swallow.
+_SUCCESS_STATUSES = ("ok", "complete", "partial", "incomplete", "preparing", "unsupported", "absent")
+
+
+def _status_of(payload: dict[str, Any]) -> str:
+    status = payload.get("status")
+    if isinstance(status, str) and status:
+        return status
+    if payload.get("error"):
+        return "error"
+    return "ok"
+
+
+def _observations(operation: str, payload: dict[str, Any], artifact: Artifact) -> list[dict[str, Any]]:
+    """Turn a Zword answer into the observation records Argus records.
+
+    These are observations, not findings: each carries ``confidence:
+    "candidate"`` and the parser maps it to the registry's CANDIDATE tier, so
+    nothing here can be promoted to a confirmed vulnerability without passing
+    Argus's existing verification lifecycle.
+    """
+    common = {
+        "operation": operation,
+        "binary_sha256": artifact.sha256,
+        "binary_name": artifact.name,
+        "status": _status_of(payload),
+    }
+    observations: list[dict[str, Any]] = []
+
+    if operation == "import_artifact":
+        observations.append(
+            {
+                **common,
+                "type": "binary_import",
+                "title": f"Imported {artifact.name} into Zword",
+                "binary_id": payload.get("binary_id"),
+                "size": payload.get("size", artifact.size),
+            }
+        )
+        return observations
+
+    if operation == "inspect_artifact":
+        image = payload.get("image") if isinstance(payload.get("image"), dict) else {}
+        observations.append(
+            {
+                **common,
+                "type": "binary_identity",
+                "title": f"{artifact.name}: {payload.get('kind') or image.get('format') or 'unknown format'}",
+                "kind": payload.get("kind"),
+                "architecture": image.get("architecture") or payload.get("architecture"),
+                "entry": image.get("entry") or payload.get("entry"),
+                "size": payload.get("size", artifact.size),
+            }
+        )
+        return observations
+
+    pseudocode = _pseudocode_of(payload)
+    if operation == "decompile":
+        function = payload.get("function") if isinstance(payload.get("function"), dict) else {}
+        byte_evidence = _first_byte_evidence(payload)
+        observations.append(
+            {
+                **common,
+                "type": "function_decompile",
+                "title": (
+                    f"{function.get('name') or payload.get('address') or 'function'} pseudocode"
+                    f" ({payload.get('analysis_status') or _status_of(payload)})"
+                ),
+                "name": function.get("name"),
+                "address": payload.get("address") or function.get("address"),
+                "bytes": byte_evidence,
+                "chars": len(pseudocode) if pseudocode else 0,
+                "confidence": "candidate",
+            }
+        )
+        return observations
+
+    rows = _first_row_list(payload, operation)
+    if operation == "diff_binaries":
+        for row in rows[:50]:
+            if not isinstance(row, dict):
+                continue
+            old_side = row.get("old") if isinstance(row.get("old"), dict) else {}
+            new_side = row.get("new") if isinstance(row.get("new"), dict) else {}
+            name = new_side.get("name") or old_side.get("name")
+            changed = list(row.get("changes") or [])
+            observations.append(
+                {
+                    **common,
+                    "type": f"binary_diff_{row.get('class') or 'changed'}",
+                    "title": (
+                        f"{name or 'function'} {row.get('class') or 'changed'}"
+                        + (f" ({', '.join(changed)})" if changed else "")
+                    )[:200],
+                    "name": name,
+                    "address": new_side.get("address") or old_side.get("address"),
+                    "old_address": old_side.get("address"),
+                    "new_address": new_side.get("address"),
+                    "changes": changed,
+                    "confidence": "candidate",
+                }
+            )
+        if not observations:
+            observations.append(
+                {
+                    **common,
+                    "type": "diff_binaries_empty",
+                    "title": f"diff_binaries on {artifact.name}: no changed rows",
+                    "detail": payload.get("note"),
+                    "confidence": "candidate",
+                }
+            )
+        return observations
+
+    for row in rows[:50]:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("name") or row.get("function") or row.get("symbol")
+        address = row.get("address") or row.get("start") or row.get("target")
+        if operation == "find_string":
+            # Strings carry their referencing functions as a nested list.
+            callers = [
+                f.get("address") for f in (row.get("functions") or []) if isinstance(f, dict)
+            ]
+            observations.append(
+                {
+                    **common,
+                    "type": "string_reference",
+                    "title": _observation_title(operation, row.get("text"), address, row),
+                    "name": row.get("text"),
+                    "address": address,
+                    "callers": callers,
+                    "bytes": row.get("encoding"),
+                    "confidence": "candidate",
+                }
+            )
+            continue
+        observations.append(
+            {
+                **common,
+                "type": (
+                    f"function_{operation}"
+                    if operation in ("find_function", "callers", "callees", "xrefs")
+                    else operation
+                ),
+                "title": _observation_title(operation, name, address, row),
+                "name": name,
+                "address": address,
+                "via": row.get("via"),
+                "call_sites": row.get("call_sites") or row.get("sites"),
+                "bytes": row.get("bytes") or row.get("source_bytes"),
+                "confidence": "candidate",
+            }
+        )
+
+    if not observations:
+        # No rows is a real answer (an unreferenced function, a string nobody
+        # encodes), not an error. Zword's own note explains what it can and
+        # cannot prove, so it is carried instead of being flattened away.
+        observations.append(
+            {
+                **common,
+                "type": f"{operation}_empty",
+                "title": f"{operation} on {artifact.name}: no matching rows",
+                "detail": payload.get("note"),
+                "confidence": "candidate",
+            }
+        )
+    return observations
+
+
+#: Which result key a one-call answer puts its rows under, per operation. The
+#: same document can carry several of these (a decompile answer has both a
+#: function and its lines), so the operation decides instead of key order.
+_ROW_KEYS: dict[str, tuple[str, ...]] = {
+    "find_function": ("matches", "functions", "rows", "results"),
+    "callers": ("callers", "rows", "results"),
+    "callees": ("callees", "rows", "results"),
+    "xrefs": ("references", "xrefs", "rows", "results"),
+    "find_string": ("strings", "rows", "results"),
+    "diff_binaries": (
+        "changed", "added", "removed", "identical", "unmatched", "pairs", "rows", "results",
+    ),
+}
+
+
+def _first_row_list(payload: dict[str, Any], operation: str = "") -> list[Any]:
+    keys = _ROW_KEYS.get(operation, ()) + (
+        "matches", "rows", "results", "functions", "callers", "callees", "references",
+        "strings", "changed", "added", "removed", "identical", "unmatched", "pairs",
+    )
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            for nested in value.values():
+                if isinstance(nested, list):
+                    return nested
+    return []
+
+
+def _pseudocode_of(payload: dict[str, Any]) -> str | None:
+    """The pseudocode text of a decompile answer, if there is any."""
+    text = payload.get("pseudocode")
+    if isinstance(text, str) and text.strip():
+        return text
+    lines = payload.get("lines")
+    if isinstance(lines, list):
+        rendered = [
+            str(line.get("text"))
+            for line in lines
+            if isinstance(line, dict) and line.get("text") is not None
+        ]
+        if rendered:
+            return "\n".join(rendered) + "\n"
+    return None
+
+
+def _first_byte_evidence(payload: dict[str, Any]) -> str | None:
+    """Concatenate the original instruction bytes Zword cites, bounded.
+
+    This is the "original-byte evidence" half of an answer: the pseudocode line
+    and the bytes it came from. It is kept short (``0xADDR:bytes`` pairs) so a
+    whole function fits in an observation.
+    """
+    lines = payload.get("lines")
+    if not isinstance(lines, list):
+        return None
+    pairs: list[str] = []
+    for line in lines:
+        if not isinstance(line, dict):
+            continue
+        source = line.get("source")
+        if isinstance(source, dict) and source.get("address") and source.get("bytes"):
+            pairs.append(f"{source['address']}:{source['bytes']}")
+        if len(pairs) >= 8:
+            break
+    return " ".join(pairs) or None
+
+
+def _observation_title(operation: str, name: Any, address: Any, row: dict[str, Any]) -> str:
+    label = str(name or "").strip() or (f"0x{address:x}" if isinstance(address, int) else str(address or ""))
+    if not label:
+        label = row.get("kind") or "record"
+    verb = {
+        "callers": "callers of",
+        "callees": "callees of",
+        "xrefs": "references to",
+        "find_string": "string reference",
+        "find_function": "function",
+        "diff_binaries": "changed",
+    }.get(operation, operation)
+    return f"{label} ({verb})"[:200]
+
+
+def select_backend(
+    operation: str,
+    *,
+    artifact_size: int = 0,
+    install: ZwordInstall | None = None,
+    budget_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Decide whether Zword or the existing REA tools should answer.
+
+    This is a policy function, not an orchestrator: it never runs a tool, it
+    explains a choice so the decision can be logged and tested. REA remains the
+    orchestrator — it passes the current objective and the sample it holds.
+
+    Zword is preferred for whole-binary *static* questions (import, identity,
+    function discovery, pseudocode, references, version diffing) because it
+    answers them in seconds with byte-level provenance. The existing tools keep
+    everything else — symbolic execution, emulation, tracing, dynamic runs,
+    patch/debug — and remain the fallback when Zword is absent, disabled, or a
+    sample is larger than the configured analysis budget.
+    """
+    install = install or detect_install()
+    budget = budget_bytes if budget_bytes is not None else max_bytes()
+
+    if operation not in OPERATIONS:
+        return {
+            "backend": "existing",
+            "reason": f"{operation!r} is not a Zword operation",
+            "detail": "symbolic execution, emulation, tracing and dynamic analysis stay with the existing REA tools",
+        }
+    if not install.available:
+        return {
+            "backend": "existing",
+            "reason": install.reason or "zword is not available",
+            "detail": "REA continues with its existing reverse-engineering tools",
+        }
+    if artifact_size and artifact_size > budget:
+        return {
+            "backend": "existing",
+            "reason": (
+                f"sample is {artifact_size} bytes, above the {budget}-byte Zword analysis budget "
+                f"({ENV_MAX_BYTES})"
+            ),
+            "detail": "use the existing tools, or raise the budget deliberately for this engagement",
+        }
+    return {
+        "backend": "zword",
+        "reason": "fast static analysis with original-byte evidence",
+        "detail": "hand deep behaviour work (symbolic execution, emulation) back to the existing tools",
+    }
+
+
+# ── evidence ─────────────────────────────────────────────────────────────────
+
+
+def _utc_stamp() -> str:
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+
+
+def _write_evidence(
+    *,
+    operation: str,
+    artifact: Artifact,
+    payload: dict[str, Any],
+    install: ZwordInstall,
+    engagement_id: str | None,
+    decision: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Persist the analysis record (and pseudocode) and return artifact refs.
+
+    The record is written beside the publication point of the run, not inside
+    an evidence package: Argus's existing custody code owns package manifests,
+    so this hands back ``{path, sha256, type, size_bytes}`` refs in the same
+    shape the collector already accepts, and lets that code decide when a
+    package is created.
+    """
+    engagement = "unassigned"
+    if engagement_id:
+        engagement = _safe_component(engagement_id, label="engagement_id")
+
+    record_dir = evidence_dir() / engagement / artifact.sha256[:16]
+    record_dir.mkdir(parents=True, exist_ok=True)
+    stamp = _utc_stamp()
+
+    refs: list[dict[str, Any]] = []
+
+    pseudocode = _pseudocode_of(payload)
+    if isinstance(pseudocode, str) and pseudocode.strip():
+        pseudo_path = record_dir / f"{operation}-{stamp}.c"
+        pseudo_path.write_text(pseudocode, encoding="utf-8")
+        refs.append(
+            {
+                "path": str(pseudo_path),
+                "sha256": hashlib.sha256(pseudocode.encode()).hexdigest(),
+                "type": "decompilation",
+                "size_bytes": pseudo_path.stat().st_size,
+            }
+        )
+
+    record = {
+        "schema": "argus.zword.analysis/v1",
+        "operation": operation,
+        "created_at": datetime.now(UTC).isoformat(),
+        "engagement_id": engagement_id,
+        "source_tool": "zword",
+        "zword": {
+            "version": install.version,
+            "binary": install.binary,
+            "source_commit": install.source_commit,
+            "store": install.store,
+        },
+        "binary": artifact.to_dict(),
+        "status": _status_of(payload),
+        "duration_ms": payload.get("_duration_ms"),
+        "backend_decision": decision,
+        "result_sha256": hashlib.sha256(
+            json.dumps(payload, sort_keys=True, default=str).encode()
+        ).hexdigest(),
+        "artifacts": refs,
+    }
+    record_path = record_dir / f"{operation}-{stamp}.json"
+    record_path.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+    refs.insert(
+        0,
+        {
+            "path": str(record_path),
+            "sha256": hashlib.sha256(record_path.read_bytes()).hexdigest(),
+            "type": "analysis_record",
+            "size_bytes": record_path.stat().st_size,
+        },
+    )
+    return refs
+
+
+# ── public entry point ───────────────────────────────────────────────────────
+
+
+@dataclass
+class AnalysisResult:
+    """One normalised Zword answer for REA."""
+
+    operation: str
+    status: str
+    success: bool
+    artifact: Artifact | None = None
+    result: dict[str, Any] = field(default_factory=dict)
+    observations: list[dict[str, Any]] = field(default_factory=list)
+    provenance: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tool": "zword",
+            "operation": self.operation,
+            "status": self.status,
+            "success": self.success,
+            "artifact": self.artifact.to_dict() if self.artifact else None,
+            "result": self.result,
+            "observations": self.observations,
+            "provenance": self.provenance,
+            "error": self.error,
+        }
+
+
+def run(
+    operation: str,
+    *,
+    artifact: str | os.PathLike[str] | None = None,
+    artifact_b: str | os.PathLike[str] | None = None,
+    function: str | None = None,
+    address: str | None = None,
+    text: str | None = None,
+    view: str | None = None,
+    engagement_id: str | None = None,
+    timeout: int | None = None,
+    write_evidence: bool = True,
+) -> AnalysisResult:
+    """Run one Zword operation against an approved sample.
+
+    Never raises for an operational problem: a missing install, a refused
+    path, a timeout or a malformed answer all come back as a failed result
+    with a reason, so the calling tool cannot be turned into an unhandled
+    exception on the MCP path.
+    """
+    if operation not in OPERATIONS:
+        return AnalysisResult(
+            operation=operation,
+            status="error",
+            success=False,
+            error=f"unsupported operation {operation!r}; expected one of {', '.join(OPERATIONS)}",
+        )
+
+    install = detect_install()
+    decision = select_backend(operation, install=install)
+    if not install.available:
+        return AnalysisResult(
+            operation=operation,
+            status="unavailable",
+            success=False,
+            error=install.reason,
+            provenance={"backend_decision": decision, "zword": install.to_dict()},
+        )
+
+    try:
+        # `import_artifact` is the one operation whose input is NOT yet in the
+        # approved directory: its whole job is to copy an authorised source into
+        # it. Every other operation only reads what was already imported, so the
+        # containment check applies to them unchanged.
+        if operation == "import_artifact":
+            if not artifact:
+                raise ZwordArtifactError("import_artifact needs a source path")
+            primary = import_artifact(artifact, engagement_id=engagement_id)
+        else:
+            primary = resolve_artifact(artifact) if artifact else None
+        if primary is None:
+            raise ZwordArtifactError(f"{operation} needs an artifact path")
+        secondary = resolve_artifact(artifact_b) if artifact_b else None
+        decision = select_backend(
+            operation, artifact_size=primary.size, install=install
+        )
+        argv = _command_for(
+            operation,
+            binary=install.binary or "zword",
+            store=store_dir(),
+            artifact=primary,
+            second=secondary,
+            function=function,
+            address=address,
+            text=text,
+            view=view,
+        )
+        _prepare_store()
+        payload: dict[str, Any] = {}
+        status = "ok"
+        for attempt in range(PREPARING_ATTEMPTS):
+            payload = _invoke(argv, timeout=timeout or timeout_seconds())
+            status = _status_of(payload)
+            if status != "preparing":
+                break
+            if attempt + 1 < PREPARING_ATTEMPTS:
+                time.sleep(PREPARING_SLEEP)
+    except ZwordArtifactError as exc:
+        return AnalysisResult(
+            operation=operation,
+            status="refused",
+            success=False,
+            error=str(exc),
+            provenance={"backend_decision": decision, "zword": install.to_dict()},
+        )
+    except ZwordExecutionError as exc:
+        return AnalysisResult(
+            operation=operation,
+            status="error",
+            success=False,
+            error=str(exc),
+            provenance={"backend_decision": decision, "zword": install.to_dict()},
+        )
+    except OSError as exc:  # pragma: no cover - defensive
+        return AnalysisResult(
+            operation=operation,
+            status="error",
+            success=False,
+            error=f"zword could not run: {exc}",
+            provenance={"backend_decision": decision, "zword": install.to_dict()},
+        )
+
+    error_message = None
+    if status == "error":
+        # Zword reports its own refusals as {"status":"error","message":...}
+        # with exit code 0; carry that sentence instead of calling it a success
+        # with no rows.
+        error_message = str(
+            payload.get("message") or payload.get("error") or "zword reported an error"
+        )
+    observations = [] if error_message else _observations(operation, payload, primary)
+    provenance: dict[str, Any] = {
+        "source_tool": "zword",
+        "operation": operation,
+        "timestamp": datetime.now(UTC).isoformat(),
+        "engagement_id": engagement_id,
+        "binary_sha256": primary.sha256,
+        "binary_name": primary.name,
+        "binary_size": primary.size,
+        "zword": install.to_dict(),
+        "backend_decision": decision,
+        "status": status,
+        "duration_ms": payload.get("_duration_ms"),
+    }
+    if write_evidence:
+        try:
+            provenance["evidence"] = _write_evidence(
+                operation=operation,
+                artifact=primary,
+                payload=payload,
+                install=install,
+                engagement_id=engagement_id,
+                decision=decision,
+            )
+        except OSError as exc:
+            # Losing the record must not discard an answer the operator asked
+            # for, but it must be visible rather than silent.
+            provenance["evidence_error"] = f"could not write the analysis record: {exc}"
+            logger.warning("zword evidence write failed: %s", exc)
+
+    # ``preparing`` after the last attempt is a truthful partial answer: the
+    # index is still building, so the caller gets what Zword had plus status.
+    return AnalysisResult(
+        operation=operation,
+        status=status,
+        success=error_message is None and status.lower() in _SUCCESS_STATUSES,
+        artifact=primary,
+        result=payload,
+        observations=observations,
+        provenance=provenance,
+        error=error_message,
+    )

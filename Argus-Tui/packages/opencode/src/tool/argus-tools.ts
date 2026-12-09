@@ -391,8 +391,15 @@ function resolveOnPath(command: string): string | null {
       return null
     }
   }
-  const pathEnv = process.env["PATH"] ?? ""
-  for (const dir of pathEnv.split(delimiter)) {
+  // ARGUS_EXTRA_PATH first, then PATH: that is the order the worker resolves
+  // with (`tools/tool_utils.get_augmented_path`), so a tool installed in an
+  // operator-declared directory is reported the same way by the native runner
+  // and by the worker that actually executes it.
+  const dirs = [
+    ...(process.env["ARGUS_EXTRA_PATH"] ?? "").split(delimiter),
+    ...(process.env["PATH"] ?? "").split(delimiter),
+  ]
+  for (const dir of dirs) {
     if (!dir) continue
     const candidate = join(dir, command)
     try {
@@ -403,6 +410,38 @@ function resolveOnPath(command: string): string | null {
     }
   }
   return null
+}
+
+/**
+ * Declared dependency -> environment variable that may name its executable.
+ *
+ * Mirrors `DECLARED_BINARY_ENV_OVERRIDES` in
+ * `argus-workers/tools/tool_utils.py`: the registry gate, the worker and this
+ * native runner must reach one verdict, or an explicitly configured binary
+ * yields tools that run but are reported unavailable (or the reverse).
+ */
+const DECLARED_DEPENDENCY_ENV_OVERRIDES: Readonly<Record<string, string>> = {
+  zword: "ARGUS_ZWORD_BIN",
+}
+
+/**
+ * Resolve a declared dependency: explicit override first, then the search PATH.
+ *
+ * Fail-closed on a bad override: a variable that names a missing or
+ * non-executable file does not fall through to a different binary on PATH.
+ */
+export function resolveDeclaredDependency(name: string): string | null {
+  const envVar = DECLARED_DEPENDENCY_ENV_OVERRIDES[name]
+  const override = envVar ? (process.env[envVar] ?? "").trim() : ""
+  if (override) {
+    try {
+      accessSync(override, constants.X_OK)
+      return override
+    } catch {
+      return null
+    }
+  }
+  return resolveOnPath(name)
 }
 
 /** Why a tool cannot run right now, or null when it can. */
@@ -434,12 +473,17 @@ export function checkNativeAvailability(spec: RegistryToolSpec): string | null {
   } else if (spec.command !== "python3" && !resolveOnPath(spec.command)) {
     return `Tool ${spec.id} is unavailable: binary ${spec.command} is not installed on PATH.`
   }
-  // Declared engine dependencies must resolve on the same PATH the child runs
-  // with. A launcher is never available merely because its interpreter exists:
-  // pip-audit without trivy, or bandit without semgrep, can only fail.
+  // Declared engine dependencies must resolve through the same contract the
+  // registry and the worker use. A launcher is never available merely because
+  // its interpreter exists: pip-audit without trivy, or bandit without semgrep,
+  // can only fail — and zword without ARGUS_ZWORD_BIN still resolves on PATH.
   for (const dependency of spec.dependencies ?? []) {
-    if (!resolveOnPath(dependency)) {
-      return `Tool ${spec.id} is unavailable: required dependency ${dependency} is not installed on PATH.`
+    if (!resolveDeclaredDependency(dependency)) {
+      const envVar = DECLARED_DEPENDENCY_ENV_OVERRIDES[dependency]
+      return (
+        `Tool ${spec.id} is unavailable: required dependency ${dependency} is not installed` +
+        ` (not on PATH${envVar ? `, and ${envVar} is not set to an executable` : ""}).`
+      )
     }
   }
   return null

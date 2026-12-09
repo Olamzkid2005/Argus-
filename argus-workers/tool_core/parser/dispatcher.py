@@ -24,6 +24,7 @@ from .parsers import (
     source_map,
     sqlmap,
     whatweb,
+    zword,
 )
 from .types import NormalizedFinding
 
@@ -135,6 +136,19 @@ def _to_normalized(finding: dict, tool_name: str) -> NormalizedFinding:
         subtype=finding.get("subtype") or finding.get("type"),
     )
 
+#: Tool names registered from tools/definitions/zword_*.yaml.
+ZWORD_TOOL_NAMES = (
+    "zword_import_artifact",
+    "zword_inspect_artifact",
+    "zword_find_function",
+    "zword_decompile",
+    "zword_callers",
+    "zword_callees",
+    "zword_xrefs",
+    "zword_find_string",
+    "zword_diff_binaries",
+)
+
 # ── System A: native module-level parsers ──
 _PARSERS = {
     "nuclei": nuclei.parse,
@@ -145,6 +159,10 @@ _PARSERS = {
     "whatweb": whatweb.parse,
     "nikto": nikto.parse,
     "source_map_extractor": source_map.parse,
+    # Zword tools (zword_import_artifact, zword_decompile, ...) emit candidate
+    # reverse-engineering observations; without this routing the generic
+    # fallback turned every line of pseudocode into a "finding".
+    **dict.fromkeys(ZWORD_TOOL_NAMES, zword.parse),
 }
 
 # ── System B: BaseParser class registry (lazy-loaded) ──

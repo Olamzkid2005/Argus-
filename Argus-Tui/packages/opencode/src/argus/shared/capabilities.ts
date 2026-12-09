@@ -33,6 +33,13 @@ export enum Capability {
 
   SECURITY_ANALYSIS = "security_analysis",
   AI_SURFACE_MAPPING = "ai_surface_mapping",
+  /**
+   * Static binary analysis: function discovery, pseudocode, cross-references
+   * and binary diffing. Served by the optional Zword backend when it is
+   * installed (see docs/ZWORD_INTEGRATION.md); REA keeps angr/Ghidra/radare2
+   * for symbolic execution, emulation and deep manual reversing.
+   */
+  BINARY_ANALYSIS = "binary_analysis",
   /** Prompt-injection, AI information disclosure and AI authorization testing. */
   AI_VULNERABILITY_TESTING = "ai_vulnerability_testing",
   SECRET_DETECTION = "secret_detection",
@@ -94,6 +101,9 @@ export function guessCapability(key: string): Capability | undefined {
     "AI_VULNERABILITY_TESTING": Capability.AI_VULNERABILITY_TESTING,
     "AI_PROMPT_INJECTION": Capability.AI_VULNERABILITY_TESTING,
     "PROMPT_INJECTION": Capability.AI_VULNERABILITY_TESTING,
+    "BINARY_ANALYSIS": Capability.BINARY_ANALYSIS,
+    "REVERSE_ENGINEERING": Capability.BINARY_ANALYSIS,
+    "DECOMPILATION": Capability.BINARY_ANALYSIS,
   }
 
   if (known[upper]) return known[upper]
