@@ -57,6 +57,8 @@ CAPABILITY_TO_PHASES: dict[str, list[str]] = {
     "report_generation": ["report"],
     "coverage_analysis": ["analyze", "report"],
     "ai_surface_mapping": ["source_analysis"],
+    # Zword: static binary/reverse-engineering analysis (optional backend).
+    "binary_analysis": ["analyze"],
 }
 
 # ---------------------------------------------------------------------------

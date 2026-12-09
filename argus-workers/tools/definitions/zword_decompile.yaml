@@ -1,0 +1,48 @@
+# Optional static-analysis backend (Zword) — see docs/ZWORD_INTEGRATION.md.
+# The tool is only dispatchable when the `zword` binary resolves on the
+# worker PATH, so a machine without Zword simply reports it unavailable and
+# the rest of the assessment runs unchanged.
+name: zword_decompile
+command: python3
+args:
+  - argus-workers/tools/scripts/zword_shim.py
+  - --op
+  - decompile
+description: "Recover typed C pseudocode for one function with original instruction-byte evidence"
+parameters:
+  - name: target
+    type: string
+    description: "Sample to analyse: an absolute path inside the import directory, or a file name in it"
+    required: true
+    flag: --artifact
+  - name: function
+    type: string
+    description: "Function name, or an address written with 0x (use this or address)"
+    required: false
+    flag: --function
+  - name: address
+    type: string
+    description: "Function start address in hexadecimal, e.g. 0x401136"
+    required: false
+    flag: --address
+  - name: engagement_id
+    type: string
+    description: "Engagement this analysis belongs to (recorded in the evidence provenance)"
+    required: false
+    flag: --engagement-id
+capabilities:
+  - binary_analysis
+target_kind: path
+signal_quality: CANDIDATE
+risk_level: low
+priority: 75
+cost: low
+timeout: 300
+phases:
+  - analyze
+dependencies:
+  - zword
+heads_up:
+  - "static analysis only: zword reads the sample and never executes it"
+  - "reads an approved copy in the Argus import directory, not the original path"
+  - "observations are candidates: verify them with the existing REA tools before reporting a finding"
