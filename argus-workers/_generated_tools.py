@@ -1434,6 +1434,10 @@ _register(ToolDefinition(
     cost="low",
     risk_level="low",
     heads_up=("static analysis only: zword reads the sample and never executes it", "reads an approved copy in the Argus import directory, not the original path", "observations are candidates: verify them with the existing REA tools before reporting a finding",),
+    permissions=("read_local_files", "write_engagement_artifacts",),
+    output_schema=("observations",),
+    side_effects=("writes_files",),
+    prerequisites=("approved_import_directory",),
 ))
 
 # ── zword_callers (from zword_callers.yaml) ──
@@ -1456,6 +1460,10 @@ _register(ToolDefinition(
     cost="low",
     risk_level="low",
     heads_up=("static analysis only: zword reads the sample and never executes it", "reads an approved copy in the Argus import directory, not the original path", "observations are candidates: verify them with the existing REA tools before reporting a finding",),
+    permissions=("read_local_files", "write_engagement_artifacts",),
+    output_schema=("observations",),
+    side_effects=("writes_files",),
+    prerequisites=("approved_import_directory",),
 ))
 
 # ── zword_decompile (from zword_decompile.yaml) ──
@@ -1479,6 +1487,10 @@ _register(ToolDefinition(
     cost="low",
     risk_level="low",
     heads_up=("static analysis only: zword reads the sample and never executes it", "reads an approved copy in the Argus import directory, not the original path", "observations are candidates: verify them with the existing REA tools before reporting a finding",),
+    permissions=("read_local_files", "write_engagement_artifacts",),
+    output_schema=("observations",),
+    side_effects=("writes_files",),
+    prerequisites=("approved_import_directory",),
 ))
 
 # ── zword_diff_binaries (from zword_diff_binaries.yaml) ──
@@ -1502,6 +1514,10 @@ _register(ToolDefinition(
     cost="low",
     risk_level="low",
     heads_up=("static analysis only: zword reads the sample and never executes it", "reads an approved copy in the Argus import directory, not the original path", "observations are candidates: verify them with the existing REA tools before reporting a finding",),
+    permissions=("read_local_files", "write_engagement_artifacts",),
+    output_schema=("observations",),
+    side_effects=("writes_files",),
+    prerequisites=("approved_import_directory",),
 ))
 
 # ── zword_find_function (from zword_find_function.yaml) ──
@@ -1524,6 +1540,10 @@ _register(ToolDefinition(
     cost="low",
     risk_level="low",
     heads_up=("static analysis only: zword reads the sample and never executes it", "reads an approved copy in the Argus import directory, not the original path", "observations are candidates: verify them with the existing REA tools before reporting a finding",),
+    permissions=("read_local_files", "write_engagement_artifacts",),
+    output_schema=("observations",),
+    side_effects=("writes_files",),
+    prerequisites=("approved_import_directory",),
 ))
 
 # ── zword_find_string (from zword_find_string.yaml) ──
@@ -1546,6 +1566,10 @@ _register(ToolDefinition(
     cost="low",
     risk_level="low",
     heads_up=("static analysis only: zword reads the sample and never executes it", "reads an approved copy in the Argus import directory, not the original path", "observations are candidates: verify them with the existing REA tools before reporting a finding",),
+    permissions=("read_local_files", "write_engagement_artifacts",),
+    output_schema=("observations",),
+    side_effects=("writes_files",),
+    prerequisites=("approved_import_directory",),
 ))
 
 # ── zword_import_artifact (from zword_import_artifact.yaml) ──
@@ -1567,6 +1591,10 @@ _register(ToolDefinition(
     cost="low",
     risk_level="low",
     heads_up=("static analysis only: zword reads the sample and never executes it", "reads an approved copy in the Argus import directory, not the original path", "observations are candidates: verify them with the existing REA tools before reporting a finding",),
+    permissions=("read_local_files", "write_engagement_artifacts",),
+    output_schema=("observations",),
+    side_effects=("writes_files",),
+    prerequisites=("approved_import_directory",),
 ))
 
 # ── zword_inspect_artifact (from zword_inspect_artifact.yaml) ──
@@ -1588,6 +1616,10 @@ _register(ToolDefinition(
     cost="low",
     risk_level="low",
     heads_up=("static analysis only: zword reads the sample and never executes it", "reads an approved copy in the Argus import directory, not the original path", "observations are candidates: verify them with the existing REA tools before reporting a finding",),
+    permissions=("read_local_files", "write_engagement_artifacts",),
+    output_schema=("observations",),
+    side_effects=("writes_files",),
+    prerequisites=("approved_import_directory",),
 ))
 
 # ── zword_xrefs (from zword_xrefs.yaml) ──
@@ -1610,4 +1642,8 @@ _register(ToolDefinition(
     cost="low",
     risk_level="low",
     heads_up=("static analysis only: zword reads the sample and never executes it", "reads an approved copy in the Argus import directory, not the original path", "observations are candidates: verify them with the existing REA tools before reporting a finding",),
+    permissions=("read_local_files", "write_engagement_artifacts",),
+    output_schema=("observations",),
+    side_effects=("writes_files",),
+    prerequisites=("approved_import_directory",),
 ))
