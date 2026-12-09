@@ -118,8 +118,8 @@ The restricted subprocess backend now has an enforced target-only boundary on
 hosts that provide a confinement mechanism. On macOS the child runs under
 `sandbox-exec` with all network operations denied; on Linux it runs under a
 seccomp filter that denies `socket(2)`, `io_uring_setup(2)` and the x32 syscall
-bit. The child never gets a usable socket API: it inherits a bounded pool of
-pre-connected channels served by a parent-side broker.
+bit. The child never gets a network-capable socket API: it inherits a bounded
+pool of pre-connected channels served by a parent-side broker.
 
 `BackendCapabilities` reports the mechanism it actually has (`sandbox_exec`,
 `seccomp`, or `unavailable`). The consequences are stated rather than hidden:
@@ -135,11 +135,13 @@ pre-connected channels served by a parent-side broker.
   answer cannot redirect it. Loopback, private, link-local and cloud metadata
   addresses require an explicit grant of that exact address (metadata is never
   granted).
-* Each verdict is appended to the existing continuity journal **before it takes
-  effect**: an allow is durable before the child receives `OK`, a deny before it
-  receives `DENY`. A journal append failure refuses the connection; it is not a
-  silent allow. The event carries the engagement, execution, action, host, port,
-  protocol and verdict, never a credential or body.
+* Each destination verdict is appended to the existing continuity journal
+  **before it takes effect**: an allow is durable before the child receives
+  `OK`, a deny before it receives `DENY`. A journal append failure refuses the
+  connection; it is not a silent allow. The event carries the engagement,
+  execution, action, host, port, protocol and verdict, never a credential or
+  body. A malformed request with no valid destination has no egress row to
+  write; it is refused and counted as an audit failure.
 * `NetworkPolicy.TARGET_ONLY_STATIC` (what the `http-testing` and
   `web-assessment` profiles use) keeps the literal-URL pre-dispatch scan and
   gains the broker boundary when a confinement mechanism exists. On a host with
@@ -154,7 +156,8 @@ pre-connected channels served by a parent-side broker.
 The remaining limits are explicit: the scheme is inferred from the port (a
 CONNECT tunnel cannot inspect TLS content), the static URL scan cannot see a URL
 assembled at runtime (the broker covers the connection, not the intent), and
-filesystem isolation is not claimed.
+filesystem and process isolation are not claimed. The child runs as the same OS
+user; the sandbox is a network boundary, not a separate security principal.
 
 ### Authentication without credentials
 

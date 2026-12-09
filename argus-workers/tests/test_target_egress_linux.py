@@ -166,11 +166,23 @@ else:
     print('IOURING-ESCAPED')
 
 child = subprocess.run(
-    [sys.executable, '-c', 'import _socket; _socket.socket()'],
+    [
+        sys.executable,
+        '-c',
+        'import _socket, sys\n'
+        'try:\n'
+        '    _socket.socket()\n'
+        'except PermissionError:\n'
+        '    sys.exit(42)\n'
+        'sys.exit(0)',
+    ],
     capture_output=True,
     timeout=10,
 )
-print('CHILD-BLOCKED' if child.returncode != 0 else 'CHILD-ESCAPED')
+if child.returncode == 42:
+    print('CHILD-BLOCKED')
+else:
+    print('CHILD-OTHER-', child.returncode)
 
 body = urllib.request.urlopen(
     'http://127.0.0.1:{allowed_port}/ok', timeout=5
@@ -267,14 +279,23 @@ except Exception:
 def test_seccomp_installation_denies_socket_before_exec():
     _require_seccomp()
     probe = subprocess.run(  # noqa: S603 - fixed argv, fixture code
-        [sys.executable, "-c", "import _socket; _socket.socket()"],
+        [
+            sys.executable,
+            "-c",
+            "import _socket, sys\n"
+            "try:\n"
+            "    _socket.socket()\n"
+            "except PermissionError:\n"
+            "    sys.exit(42)\n"
+            "sys.exit(0)",
+        ],
         preexec_fn=install_seccomp_socket_filter,
         capture_output=True,
         timeout=15,
         check=False,
     )
 
-    assert probe.returncode != 0
+    assert probe.returncode == 42, probe.stderr
 
 
 def test_linux_seccomp_denies_io_uring_setup_with_eacces():

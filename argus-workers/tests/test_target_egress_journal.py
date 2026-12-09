@@ -279,6 +279,45 @@ def test_manager_sink_records_correlation_and_idempotency(tmp_path, monkeypatch,
     assert [event.payload["decision"] for event in events] == ["allow", "deny"]
 
 
+def test_manager_sink_falls_back_to_execution_id_without_correlation(
+    tmp_path, monkeypatch, journal
+):
+    import agent.continuity_repository as repository
+
+    monkeypatch.setattr(repository, "get_continuity_journal", lambda: journal)
+    bundle = build_bundle(tmp_path, egress="sandbox_exec")
+    # correlation_id is optional in the agent-facing request; the sink must
+    # still produce a journalable action id rather than failing closed.
+    session = bundle.manager.request_environment(
+        make_request(
+            authorized_targets=("example.com",),
+            requested_capabilities=("http",),
+            correlation_id="",
+        )
+    )
+    sink = bundle.manager._egress_decision_sink(
+        session, "script-no-correlation", lambda: 1, "exec-no-correlation"
+    )
+    assert sink is not None
+
+    sink(
+        {
+            "host": "example.com",
+            "port": 443,
+            "protocol": "https",
+            "decision": "allow",
+            "reason": "authorized",
+            "resolved_ips": ["93.184.216.34"],
+            "connected_ip": "93.184.216.34",
+        }
+    )
+
+    events = journal.events(session.engagement_id)
+    assert len(events) == 1
+    assert events[0].action_id == "exec-no-correlation"
+    assert events[0].payload["execution_id"] == "exec-no-correlation"
+
+
 def test_enforced_execution_is_refused_when_the_journal_is_unavailable(
     tmp_path, monkeypatch
 ):

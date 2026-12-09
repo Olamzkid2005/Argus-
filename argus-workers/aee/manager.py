@@ -1119,7 +1119,10 @@ class AEEManager:
                 f"was not started: {exc}"
             ) from exc
 
-        action_id = (session.correlation_id or "").strip()
+        # The agent-facing request does not require a correlation id. Every
+        # egress event still needs a stable action identity, and the execution
+        # id is the one identity this path always has.
+        action_id = (session.correlation_id or "").strip() or execution_id
         counter = 0
         counter_lock = threading.Lock()
 

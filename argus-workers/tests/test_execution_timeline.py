@@ -360,6 +360,25 @@ def test_pause_resume_and_end_are_part_of_the_history(journal):
     assert len(journal.events(ENGAGEMENT, event_types=["agent_resumed"])) == 1
 
 
+def test_end_events_are_idempotent_per_closeout_record(journal):
+    continuity = _session(journal)
+    _action(continuity)
+
+    first = continuity.record_end(outcome="completed", closeout_id="closeout-1")
+    retry = continuity.record_end(outcome="completed", closeout_id="closeout-1")
+    later = continuity.record_end(
+        outcome="failed", reason="a later run failed", closeout_id="closeout-2"
+    )
+
+    timeline = build_execution_timeline(ENGAGEMENT, journal)
+
+    # Retrying one closeout record dedupes; a different record is a real end.
+    assert retry.sequence == first.sequence
+    assert later.sequence > first.sequence
+    assert len(journal.events(ENGAGEMENT, event_types=["agent_completed"])) == 2
+    assert timeline.engagement_status == "failed"
+
+
 def test_history_survives_a_new_journal_handle(journal, tmp_path):
     continuity = _session(journal)
     action = _action(continuity)

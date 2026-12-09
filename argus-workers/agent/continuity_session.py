@@ -611,6 +611,7 @@ class ContinuitySession:
         reason: str = "",
         phase: str = "",
         evidence_refs: list[dict] | None = None,
+        closeout_id: str = "",
     ) -> ContinuityEvent:
         """Record that this logical execution ended, and how.
 
@@ -618,6 +619,10 @@ class ContinuitySession:
         event turns the run into a finished one. The outcome is recorded as the
         caller stated it (``completed``, ``failed``, ``cancelled``,
         ``interrupted``, ``unknown``) and is never promoted to success.
+
+        ``closeout_id`` scopes idempotency to one closeout record. Retrying that
+        record dedupes, while a later closeout (a new run key) can record its
+        own end instead of being silently collapsed into the earlier one.
         """
         payload: dict[str, Any] = {
             "outcome": str(outcome or "unknown"),
@@ -631,7 +636,7 @@ class ContinuitySession:
             AGENT_COMPLETED,
             phase=phase,
             payload=payload,
-            idempotency_key=f"end:{self.identity.continuity_id}",
+            idempotency_key=f"end:{closeout_id or self.identity.continuity_id}",
         )
 
     def record_paused(
@@ -758,6 +763,7 @@ def record_engagement_end(
     *,
     outcome: str,
     reason: str = "",
+    closeout_id: str = "",
     journal: ContinuityJournal | None = None,
 ) -> ContinuityEvent | None:
     """Append an end event for an engagement that already has history.
@@ -784,7 +790,7 @@ def record_engagement_end(
             engagement_id, continuity_id or default_continuity_id(engagement_id)
         )
         return ContinuitySession(identity, journal).record_end(
-            outcome=outcome, reason=reason
+            outcome=outcome, reason=reason, closeout_id=closeout_id
         )
     finally:
         if owned:

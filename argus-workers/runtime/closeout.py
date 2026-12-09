@@ -697,6 +697,7 @@ class EngagementCloseout:
                 engagement_id,
                 outcome=record.outcome,
                 reason=record.reason,
+                closeout_id=str(getattr(record, "id", "") or ""),
                 journal=self._journal,
             )
         except Exception as exc:  # noqa: BLE001 - cleanup already happened
