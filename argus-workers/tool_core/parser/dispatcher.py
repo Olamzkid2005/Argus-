@@ -14,7 +14,17 @@ import logging
 from typing import Any
 
 from .normalizer import normalize_confidence, normalize_severity
-from .parsers import generic, gitleaks, nikto, nmap, nuclei, semgrep, source_map, sqlmap, whatweb
+from .parsers import (
+    generic,
+    gitleaks,
+    nikto,
+    nmap,
+    nuclei,
+    semgrep,
+    source_map,
+    sqlmap,
+    whatweb,
+)
 from .types import NormalizedFinding
 
 logger = logging.getLogger(__name__)
