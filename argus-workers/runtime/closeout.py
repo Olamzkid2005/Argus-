@@ -686,6 +686,26 @@ class EngagementCloseout:
         for step in steps:
             problems.extend(step.problems)
 
+        # Record the engagement's end in the existing continuity journal. This
+        # is a record of the closeout, not a replay: an interrupted run keeps
+        # its inconclusive actions unresolved. A journal that cannot be written
+        # does not fail the cleanup, but the closeout problem list says so.
+        try:
+            from agent.continuity_session import record_engagement_end
+
+            record_engagement_end(
+                engagement_id,
+                outcome=record.outcome,
+                reason=record.reason,
+                closeout_id=str(getattr(record, "id", "") or ""),
+                journal=self._journal,
+            )
+        except Exception as exc:  # noqa: BLE001 - cleanup already happened
+            logger.warning(
+                "Could not record the continuity end for %s: %s", engagement_id, exc
+            )
+            problems.append(f"continuity end could not be recorded: {exc}")
+
         failed = [step for step in steps if step.status == STEP_FAILED]
         record.steps = [step.to_dict() for step in steps]
         record.problems = problems

@@ -1,0 +1,59 @@
+name: egress-linux-confinement
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - feat/proxy-egress-security-hardening
+    paths:
+      - 'argus-workers/aee/**'
+      - 'argus-workers/agent/execution_timeline.py'
+      - 'argus-workers/tests/test_target_egress*.py'
+      - 'argus-workers/tests/test_egress_crash_recovery.py'
+      - '.github/workflows/egress-linux.yml'
+  pull_request:
+    paths:
+      - 'argus-workers/aee/**'
+      - 'argus-workers/agent/execution_timeline.py'
+      - 'argus-workers/tests/test_target_egress*.py'
+      - 'argus-workers/tests/test_egress_crash_recovery.py'
+      - '.github/workflows/egress-linux.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  seccomp:
+    name: Linux seccomp confinement
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: argus-workers
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Show the actual runner platform
+        run: uname -a && python -c "import platform; print(platform.platform(), platform.machine())"
+
+      - name: Install system dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libpq-dev
+
+      - name: Install test dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt -q
+
+      # This is the gate the macOS-only work could not provide: a real Linux
+      # kernel installs the filter and the confined child really runs.
+      - name: Exercise real seccomp confinement
+        run: |
+          python -m pytest \
+            tests/test_target_egress_linux.py \
+            tests/test_target_egress.py \
+            tests/test_target_egress_revalidation.py \
+            tests/test_target_egress_journal.py \
+            tests/test_egress_crash_recovery.py \
+            -v --tb=short --timeout=180

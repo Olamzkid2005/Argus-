@@ -20,13 +20,12 @@ from .contracts import (
     PolicyViolation,
 )
 
-#: Capability tokens that ask for isolation levels this milestone cannot
-#: guarantee. Accepting them would claim a sandbox that does not exist.
-#: ``target_only_network`` is here for the same reason: the restricted
-#: subprocess backend runs a script as the worker's own OS user with the
-#: worker's own network access, so egress cannot be confined to the authorized
-#: targets. A caller that needs that guarantee is refused rather than told it
-#: was applied.
+#: Capability tokens that ask for isolation this backend cannot provide.
+#: ``target_only_network`` / ``egress_isolation`` are deliberately absent: the
+#: backend now enforces them when the host offers sandbox-exec or seccomp, and
+#: the manager checks the *reported* capability before running. On a host where
+#: enforcement is unavailable the request is refused by that capability check,
+#: not accepted and downgraded.
 UNSUPPORTED_ISOLATION_CAPABILITIES = frozenset(
     {
         "container",
@@ -34,8 +33,6 @@ UNSUPPORTED_ISOLATION_CAPABILITIES = frozenset(
         "filesystem_isolation",
         "vm_isolation",
         "kernel_isolation",
-        "target_only_network",
-        "egress_isolation",
     }
 )
 
@@ -111,7 +108,8 @@ def default_profiles() -> dict[str, ExecutionProfile]:
             runtime="python3",
             approved_executables=("python3",),
             env_allowlist=("LANG", "LC_ALL"),
-            # Static URL validation only; the backend cannot confine egress.
+            # Static URLs are always validated; when the host can confine
+            # egress, every runtime connection is additionally brokered.
             network_policy=NetworkPolicy.TARGET_ONLY_STATIC,
             timeout_limit=300,
             output_limit_bytes=512 * 1024,
@@ -143,7 +141,8 @@ def default_profiles() -> dict[str, ExecutionProfile]:
             runtime="python3",
             approved_executables=("python3",),
             env_allowlist=("LANG", "LC_ALL"),
-            # Static URL validation only; the backend cannot confine egress.
+            # Static URLs are always validated; when the host can confine
+            # egress, every runtime connection is additionally brokered.
             network_policy=NetworkPolicy.TARGET_ONLY_STATIC,
             timeout_limit=600,
             output_limit_bytes=1024 * 1024,

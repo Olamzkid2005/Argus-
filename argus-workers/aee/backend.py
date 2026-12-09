@@ -38,6 +38,13 @@ from .contracts import (
     NetworkPolicy,
     ScriptRequest,
 )
+from .target_egress import (
+    TargetEgressBroker,
+    bootstrap_command,
+    confinement_command,
+    confinement_kind,
+    reset_confinement_cache,
+)
 
 try:  # POSIX only; the backend reports the limitation elsewhere.
     import resource
@@ -83,6 +90,10 @@ class BackendOutcome:
     stdout_truncated: bool = False
     stderr_truncated: bool = False
     isolation: dict[str, Any] = field(default_factory=dict)
+    #: Broker verdicts for this execution, in the order they happened. They are
+    #: attached to the existing continuity journal by the manager; they are not
+    #: a second event store.
+    egress_decisions: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ExecutionBackend(ABC):
@@ -98,6 +109,8 @@ class ExecutionBackend(ABC):
         *,
         timeout_seconds: int,
         output_limit_bytes: int,
+        egress_authorizer: Any | None = None,
+        egress_decision_sink: Any | None = None,
     ) -> BackendOutcome:
         """Run one script for one session."""
 
@@ -124,10 +137,15 @@ class RestrictedSubprocessBackend(ExecutionBackend):
         *,
         process_registry: Any | None = None,
         network_isolation_probe: Any | None = None,
+        egress_confinement_probe: Any | None = None,
     ) -> None:
         self._registry = process_registry
         self._network_probe = network_isolation_probe
         self._network_available: bool | None = None
+        #: Tests inject a probe so they do not depend on the host's sandbox /
+        #: seccomp support. ``None`` asks the real host.
+        self._egress_probe = egress_confinement_probe
+        self._egress_kind: str | None = None
 
     # ----- capabilities -----
 
@@ -159,6 +177,30 @@ class RestrictedSubprocessBackend(ExecutionBackend):
                     self._network_available = False
         return self._network_available
 
+    def _egress_confinement(self) -> str:
+        """Which host mechanism confines child egress, or ``""``.
+
+        The answer is a capability, not a claim: when this is empty no profile
+        may require enforced target-only egress, and profiles that only require
+        static validation run as they did before. It is cached for the process
+        because probing forks a child.
+        """
+        if self._egress_kind is None:
+            if self._egress_probe is not None:
+                try:
+                    self._egress_kind = str(self._egress_probe() or "")
+                except Exception:  # noqa: BLE001 - an unavailable probe is unavailable
+                    self._egress_kind = ""
+            else:
+                self._egress_kind = confinement_kind()
+        return self._egress_kind
+
+    def reset_egress_probe(self) -> None:
+        """Forget the cached confinement probe (tests or a host change)."""
+        self._egress_kind = None
+        if self._egress_probe is None:
+            reset_confinement_cache()
+
     def capabilities(self) -> BackendCapabilities:
         enforced = [
             "process_group",
@@ -171,15 +213,22 @@ class RestrictedSubprocessBackend(ExecutionBackend):
         unavailable = [
             "filesystem_isolation",
             "distinct_user",
-            "syscall_filtering",
-            # The child inherits the worker's network access. Target-only egress
-            # would need a netfilter rule set or a proxy the child cannot
-            # bypass, and neither exists here.
-            "target_only_network",
             # RLIMIT_NPROC counts every process of the OS user, so it cannot
             # cap one task's process tree without breaking unrelated work.
             "process_tree_limit",
         ]
+        egress_kind = self._egress_confinement()
+        if egress_kind:
+            # The child has no usable socket API and every connection goes
+            # through the broker, which asks the existing scope/policy decision.
+            enforced.append("target_only_network")
+            enforced.append("syscall_filtering")
+        else:
+            # Static destination validation is not a network boundary; say so
+            # rather than implying the child is confined.
+            unavailable.append("network_isolation")
+            unavailable.append("target_only_network")
+            unavailable.append("syscall_filtering")
         best_effort = ["posix_rlimits"] if resource is not None else []
         if resource is None:
             unavailable.append("resource_limits")
@@ -187,7 +236,7 @@ class RestrictedSubprocessBackend(ExecutionBackend):
         network = self._network_isolation_available()
         if network:
             enforced.append("network_namespace")
-        else:
+        elif "network_isolation" not in unavailable:
             unavailable.append("network_isolation")
 
         return BackendCapabilities(
@@ -199,11 +248,20 @@ class RestrictedSubprocessBackend(ExecutionBackend):
                 "platform": platform.system(),
                 "python": sys.version.split()[0],
                 "network_isolation": network,
-                "target_only_network_enforced": False,
+                "no_network_enforcement": (
+                    "network_namespace" if network else (egress_kind or "unavailable")
+                ),
+                "target_only_network_enforced": bool(egress_kind),
+                "egress_enforcement": egress_kind or "unavailable",
+                "egress_static_validation": True,
                 "network_note": (
-                    "a network namespace is used only when the host can create "
+                    "static URL validation is always applied; enforced target-only "
+                    "egress additionally requires a host confinement mechanism "
+                    "(sandbox-exec on macOS, seccomp on Linux)"
+                    if egress_kind
+                    else "a network namespace is used only when the host can create "
                     "one; there is no mechanism that confines egress to a set of "
-                    "authorized targets"
+                    "authorized targets, and no target-only enforcement is claimed"
                 ),
                 "filesystem_note": (
                     "the child runs with the worker's OS user; cwd is not "
@@ -299,14 +357,21 @@ class RestrictedSubprocessBackend(ExecutionBackend):
         *,
         timeout_seconds: int,
         output_limit_bytes: int,
+        egress_authorizer: Any | None = None,
+        egress_decision_sink: Any | None = None,
     ) -> BackendOutcome:
         profile = session.profile
         started = time.monotonic()
         network_enforced = self._network_isolation_available()
+        egress_kind = self._egress_confinement()
+        target_network_enforced = bool(
+            egress_kind and profile.network_policy is not NetworkPolicy.NONE
+        )
         isolation = {
             "backend": self.backend_type,
             "network_isolation_enforced": network_enforced,
-            "target_only_network_enforced": False,
+            "target_only_network_enforced": target_network_enforced,
+            "egress_enforcement": egress_kind or "unavailable",
             "filesystem_isolation_enforced": False,
             "same_os_user": True,
             "network_policy": profile.network_policy.value,
@@ -327,7 +392,10 @@ class RestrictedSubprocessBackend(ExecutionBackend):
             ),
         }
 
-        if profile.network_policy is NetworkPolicy.TARGET_ONLY and not network_enforced:
+        if (
+            profile.network_policy is NetworkPolicy.TARGET_ONLY
+            and not target_network_enforced
+        ):
             # A profile that declares enforced target-only egress must not run
             # where that cannot be enforced. The manager refuses this earlier;
             # this keeps a hand-built profile from slipping through.
@@ -387,6 +455,93 @@ class RestrictedSubprocessBackend(ExecutionBackend):
         # Only names are recorded; values never enter the execution metadata.
         isolation["environment_keys"] = sorted(env)
 
+        broker: TargetEgressBroker | None = None
+        confinement_preexec = None
+        pass_fds: tuple[int, ...] = ()
+        if profile.network_policy in (
+            NetworkPolicy.TARGET_ONLY_STATIC,
+            NetworkPolicy.TARGET_ONLY,
+        ) and egress_kind:
+            if egress_authorizer is None:
+                # The mechanism exists but this caller did not supply the
+                # engagement decision. Running without it would be an
+                # unauthorized network path, so refuse instead.
+                return BackendOutcome(
+                    refused=True,
+                    errors=[
+                        "target-only egress enforcement is available but no "
+                        "authorization decision was supplied; refusing to run"
+                    ],
+                    isolation=isolation,
+                )
+            try:
+                revalidate_seconds = float(
+                    os.environ.get("AEE_EGRESS_REVALIDATE_SECONDS", "5")
+                )
+            except (TypeError, ValueError):
+                revalidate_seconds = 5.0
+            # A live tunnel must not be able to opt out of revalidation through
+            # configuration: zero, negative or non-finite values keep the
+            # default, and the interval has a sane floor.
+            if not revalidate_seconds > 0 or revalidate_seconds > 3600:
+                revalidate_seconds = 5.0
+            revalidate_seconds = max(1.0, revalidate_seconds)
+            broker = TargetEgressBroker(
+                egress_authorizer,
+                on_decision=egress_decision_sink,
+                # A live tunnel is rechecked against current authorization, not
+                # the decision that was current when it opened.
+                revalidate=egress_authorizer,
+                revalidate_interval=revalidate_seconds,
+            )
+            try:
+                pass_fds = tuple(broker.start()) + (broker.control_fd(),)
+                command = bootstrap_command(
+                    interpreter, script_path, pass_fds[:-1], broker.control_fd()
+                )
+                command, confinement_preexec = confinement_command(
+                    command, workspace, kind=egress_kind
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                broker.close()
+                return BackendOutcome(
+                    refused=True,
+                    errors=[
+                        "target-only egress enforcement could not start, refusing "
+                        f"to run the script: {exc}"
+                    ],
+                    isolation=isolation,
+                )
+            isolation["egress_channel_count"] = len(pass_fds) - 1
+            isolation["egress_broker"] = "inherited_channels"
+            isolation["egress_child_sockets"] = False
+        elif profile.network_policy is NetworkPolicy.NONE and egress_kind:
+            # ``NONE`` is a promise too. Confine it with the same host mechanism
+            # instead of relying on a namespace that macOS cannot create.
+            try:
+                command, confinement_preexec = confinement_command(
+                    command, workspace, kind=egress_kind
+                )
+                isolation["no_network_enforced"] = True
+            except (OSError, ValueError) as exc:
+                return BackendOutcome(
+                    refused=True,
+                    errors=[
+                        "no-network enforcement could not start, refusing to run "
+                        f"the script: {exc}"
+                    ],
+                    isolation=isolation,
+                )
+
+        rlimit_preexec = self._rlimit_setter(profile)
+        if confinement_preexec is not None:
+            def preexec() -> None:
+                if rlimit_preexec is not None:
+                    rlimit_preexec()
+                confinement_preexec()
+        else:
+            preexec = rlimit_preexec
+
         timeout = max(1, min(int(timeout_seconds), profile.timeout_limit))
         try:
             proc = subprocess.Popen(  # noqa: S603 - argv list, fixed interpreter
@@ -399,14 +554,19 @@ class RestrictedSubprocessBackend(ExecutionBackend):
                 text=True,
                 start_new_session=True,
                 close_fds=True,
-                preexec_fn=self._rlimit_setter(profile),
+                pass_fds=pass_fds,
+                preexec_fn=preexec,
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if broker is not None:
+                broker.close()
             return BackendOutcome(
                 refused=True,
                 errors=[f"could not start execution: {exc}"],
                 isolation=isolation,
             )
+        if broker is not None:
+            broker.release_child_ends()
 
         registry = self._registry_or_default()
         owner = (session.engagement_id, session.task_id, session.session_id)
@@ -459,6 +619,26 @@ class RestrictedSubprocessBackend(ExecutionBackend):
             except Exception:  # noqa: BLE001 - teardown must not mask the result
                 pass
 
+        egress_decisions: list[dict[str, Any]] = []
+        if broker is not None:
+            egress_decisions = [item.to_dict() for item in broker.decisions]
+            isolation["egress_decisions"] = len(egress_decisions)
+            isolation["egress_allowed"] = sum(
+                1 for item in egress_decisions if item.get("decision") == "allow"
+            )
+            isolation["egress_denied"] = sum(
+                1 for item in egress_decisions if item.get("decision") == "deny"
+            )
+            isolation["egress_decisions_recorded"] = (
+                egress_decision_sink is not None and broker.audit_failures == 0
+            )
+            isolation["egress_decision_sink"] = egress_decision_sink is not None
+            if broker.audit_failures:
+                # The broker refused the affected connection; say so rather
+                # than reporting a clean run whose audit trail has holes.
+                isolation["egress_audit_failures"] = broker.audit_failures
+            broker.close()
+
         duration_ms = int((time.monotonic() - started) * 1000)
         session.process_group_id = proc.pid
         stdout = "".join(buffers["stdout"])
@@ -482,6 +662,7 @@ class RestrictedSubprocessBackend(ExecutionBackend):
             stdout_truncated=truncated["stdout"],
             stderr_truncated=truncated["stderr"],
             isolation=isolation,
+            egress_decisions=egress_decisions,
         )
 
     # ----- ownership / inspection -----

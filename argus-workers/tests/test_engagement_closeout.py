@@ -33,6 +33,8 @@ from aee.contracts import (
     SessionState,
 )
 from agent.auth_sessions import AuthContext, EngagementAuthSessions
+from agent.continuity_repository import SQLiteContinuityJournal
+from agent.continuity_session import ContinuitySession, resolve_identity
 from runtime.closeout import (
     DEFAULT_STALE_AFTER_SECONDS,
     STEP_COMPLETED,
@@ -419,6 +421,27 @@ def test_separate_run_keys_are_separate_attempts(store):
     closeout.run(ENGAGEMENT, outcome="completed", run_key="sweep")
     assert aee.calls == ["sess-a", "sess-a"]
     assert len(store.history(ENGAGEMENT)) == 2
+
+
+def test_separate_run_keys_record_separate_end_events(store, tmp_path):
+    journal = SQLiteContinuityJournal(str(tmp_path / "continuity.db"))
+    continuity = ContinuitySession(
+        resolve_identity(ENGAGEMENT, "RUN-closeout"), journal
+    )
+    continuity.record_start(
+        objective="assess",
+        phase="recon",
+        target="https://api.test",
+        session_id="worker-1",
+    )
+    closeout = build_closeout(store, journal=journal)
+
+    closeout.run(ENGAGEMENT, outcome="completed", run_key="final")
+    closeout.run(ENGAGEMENT, outcome="failed", run_key="sweep")
+
+    ends = journal.events(ENGAGEMENT, event_types=["agent_completed"])
+    assert [event.payload["outcome"] for event in ends] == ["completed", "failed"]
+    journal.close()
 
 
 def test_unpersistable_record_still_runs_teardown_and_says_so():

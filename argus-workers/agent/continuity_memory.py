@@ -41,6 +41,7 @@ from typing import Any
 
 from agent.continuity_repository import (
     ACTION_AMBIGUOUS,
+    AGENT_COMPLETED,
     AGENT_PAUSED,
     AGENT_RESUMED,
     AGENT_STARTED,
@@ -48,6 +49,7 @@ from agent.continuity_repository import (
     CONTEXT_COMPACTED,
     CONTEXT_RECORDED,
     CONTEXT_SUBMITTED,
+    EGRESS_DECISION,
     HYPOTHESIS_RECORDED,
     LLM_DECISION,
     OBSERVATION_RECORDED,
@@ -587,6 +589,20 @@ def _reduce_agent_resumed(memory: EngagementMemory, event: ContinuityEvent) -> N
     memory.current_phase = event.phase or memory.current_phase
 
 
+def _reduce_agent_completed(memory: EngagementMemory, event: ContinuityEvent) -> None:
+    # The end is journal state, not working memory: a finished run has no pause
+    # to restore. The outcome stays in the event so recovery never has to guess
+    # success from the absence of later events.
+    memory.paused = None
+
+
+def _reduce_egress_decision(memory: EngagementMemory, event: ContinuityEvent) -> None:
+    # Broker verdicts are execution evidence, read from the journal by the
+    # timeline. They do not change what the agent knows about the target, and
+    # replaying this reducer must not make a denied attempt look like a fact.
+    return None
+
+
 def _reduce_context_compacted(memory: EngagementMemory, event: ContinuityEvent) -> None:
     summary = {
         "summary": str(event.payload.get("summary", "")),
@@ -612,6 +628,8 @@ _REDUCERS = {
     OBSERVATION_RECORDED: _reduce_observation_recorded,
     AGENT_PAUSED: _reduce_agent_paused,
     AGENT_RESUMED: _reduce_agent_resumed,
+    AGENT_COMPLETED: _reduce_agent_completed,
+    EGRESS_DECISION: _reduce_egress_decision,
     CONTEXT_COMPACTED: _reduce_context_compacted,
     HYPOTHESIS_RECORDED: _reduce_hypothesis_recorded,
     BUDGET_RECORDED: _reduce_budget_recorded,

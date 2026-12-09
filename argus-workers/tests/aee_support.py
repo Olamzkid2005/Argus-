@@ -25,12 +25,16 @@ def build_bundle(
     *,
     budget: ExecutionBudget | None = None,
     network: bool = False,
+    egress: str = "",
     scope_validator_factory=None,
 ) -> SimpleNamespace:
     workspace = WorkspaceManager(base / "workspaces")
     store = TaskArtifactStore(str(base / "artifacts"))
     backend = RestrictedSubprocessBackend(
-        network_isolation_probe=lambda: network
+        network_isolation_probe=lambda: network,
+        # Tests state the enforcement they are exercising. The production
+        # backend probes the host when no probe is injected.
+        egress_confinement_probe=lambda: egress,
     )
     manager = AEEManager(
         workspace_manager=workspace,
