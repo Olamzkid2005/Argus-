@@ -218,6 +218,11 @@ export class ReportGenerator {
     } : undefined
     return {
       ...finding,
+      // Coerce once at this choke point so every format (JSON rows included)
+      // agrees on out-of-range or legacy string severities/confidences
+      // instead of each emitter deriving a different value.
+      severity: enumValue(Severity, finding.severity, Severity.INFO),
+      confidence: enumValue(Confidence, finding.confidence, Confidence.INFORMATIONAL),
       title: redactSecrets(finding.title),
       description: redactSecrets(finding.description),
       subtype: this.redactText(finding.subtype),
@@ -649,6 +654,7 @@ export class ReportGenerator {
       }
       lines.push(`- **Tool:** ${escapeMarkdown(f.tool)}`)
       lines.push(`- **Phase:** ${escapeMarkdown(f.phase)}`)
+      if (f.url) lines.push(`- **URL:** ${escapeMarkdown(f.url)}`)
       if (f.description) lines.push(`- **Description:** ${escapeMarkdown(f.description)}`)
       if (f.cve) lines.push(`- **CVE:** ${escapeMarkdown(f.cve)}`)
       if (f.cwe) lines.push(`- **CWE:** ${escapeMarkdown(f.cwe)}`)
