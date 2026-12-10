@@ -176,6 +176,7 @@ def test_forced_worker_termination_keeps_egress_verdicts_and_is_inconclusive(
     try:
         deadline = time.monotonic() + 45
         verdicts = []
+        seen: dict[str, str] = {}
         while time.monotonic() < deadline and worker.poll() is None:
             try:
                 if journal is None:
@@ -183,11 +184,22 @@ def test_forced_worker_termination_keeps_egress_verdicts_and_is_inconclusive(
                 verdicts = _egress_events(journal)
             except Exception:  # noqa: BLE001 - the harness may still be writing
                 verdicts = []
-            if len(verdicts) >= 2:
+            # Wait for both *logical* verdicts, not merely two journal rows:
+            # the authorized connection writes a pre-connect decision and an
+            # observed result, so a row count of two can be reached while the
+            # denied attempt has not run yet. Breaking there made the outcome
+            # depend on scheduling (a collection-order-dependent failure).
+            seen = {}
+            for event in verdicts:
+                seen.setdefault(
+                    str(event.payload.get("network_request_id") or event.event_id),
+                    event.payload["decision"],
+                )
+            if {"allow", "deny"} <= set(seen.values()):
                 break
             time.sleep(0.05)
 
-        if len(verdicts) < 2:
+        if not {"allow", "deny"} <= set(seen.values()):
             worker.kill()
             stdout, stderr = worker.communicate(timeout=10)
             pytest.fail(
