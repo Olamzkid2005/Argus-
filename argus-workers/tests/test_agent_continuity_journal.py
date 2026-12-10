@@ -628,6 +628,10 @@ def test_factory_falls_back_to_sqlite_without_a_database(monkeypatch, tmp_path):
     monkeypatch.delenv("ARGUS_LOCAL_MODE", raising=False)
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "fallback.db"))
+    # The journal is process-wide and the session fixture may already have
+    # built one, so the factory must start from a clean cache here; otherwise
+    # this asserts the cached path and depends on collection order.
+    reset_continuity_journal()
     journal = get_continuity_journal()
     try:
         assert journal.backend == "sqlite"
