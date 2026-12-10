@@ -14,7 +14,11 @@
  */
 import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
-import { formatRegistryResult, runRegistryInvocationAsync } from "./argus-tools"
+import {
+  describeRegistryTool,
+  formatRegistryResult,
+  runRegistryInvocationAsync,
+} from "./argus-tools"
 import {
   AiSurfaceToolSpec,
   AiVulnScannerToolSpec,
@@ -111,7 +115,7 @@ export const AiSurfaceTool = Tool.define(
   "ai-surface",
   Effect.gen(function* () {
     return {
-      description: "Unauthenticated AI attack-surface probes over HTTP (delegated)",
+      description: describeRegistryTool("Unauthenticated AI attack-surface probes over HTTP (delegated)", AiSurfaceToolSpec.headsUp),
       parameters: AiSurfaceToolParameters,
       execute: (params: Schema.Schema.Type<typeof AiSurfaceToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -132,7 +136,7 @@ export const AiVulnScannerTool = Tool.define(
   "ai-vuln-scanner",
   Effect.gen(function* () {
     return {
-      description: "ai_vuln_scanner - prompt injection, AI information disclosure and AI authorization testing",
+      description: describeRegistryTool("ai_vuln_scanner - prompt injection, AI information disclosure and AI authorization testing", AiVulnScannerToolSpec.headsUp),
       parameters: AiVulnScannerToolParameters,
       execute: (params: Schema.Schema.Type<typeof AiVulnScannerToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -152,7 +156,7 @@ export const AlterxTool = Tool.define(
   "alterx",
   Effect.gen(function* () {
     return {
-      description: "Subdomain permutation generation for expanding recon surface",
+      description: describeRegistryTool("Subdomain permutation generation for expanding recon surface", AlterxToolSpec.headsUp),
       parameters: AlterxToolParameters,
       execute: (params: Schema.Schema.Type<typeof AlterxToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -172,7 +176,7 @@ export const AmassTool = Tool.define(
   "amass",
   Effect.gen(function* () {
     return {
-      description: "Passive subdomain enumeration from certificate transparency logs (amass equivalent)",
+      description: describeRegistryTool("Passive subdomain enumeration from certificate transparency logs (amass equivalent)", AmassToolSpec.headsUp),
       parameters: AmassToolParameters,
       execute: (params: Schema.Schema.Type<typeof AmassToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -193,7 +197,7 @@ export const ApiSpecTool = Tool.define(
   "api-spec",
   Effect.gen(function* () {
     return {
-      description: "Spec-driven API testing: replays every operation in the OpenAPI/Swagger document",
+      description: describeRegistryTool("Spec-driven API testing: replays every operation in the OpenAPI/Swagger document", ApiSpecToolSpec.headsUp),
       parameters: ApiSpecToolParameters,
       execute: (params: Schema.Schema.Type<typeof ApiSpecToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -213,7 +217,7 @@ export const ArjunTool = Tool.define(
   "arjun",
   Effect.gen(function* () {
     return {
-      description: "HTTP parameter discovery (arjun or native probe)",
+      description: describeRegistryTool("HTTP parameter discovery (arjun or native probe)", ArjunToolSpec.headsUp),
       parameters: ArjunToolParameters,
       execute: (params: Schema.Schema.Type<typeof ArjunToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -234,7 +238,7 @@ export const AssessmentOrchestratorTool = Tool.define(
   "assessment-orchestrator",
   Effect.gen(function* () {
     return {
-      description: "Coordinates all assessment phases: recon, scan, deep_scan, repo_scan, analyze, report",
+      description: describeRegistryTool("Coordinates all assessment phases: recon, scan, deep_scan, repo_scan, analyze, report", AssessmentOrchestratorToolSpec.headsUp),
       parameters: AssessmentOrchestratorToolParameters,
       execute: (params: Schema.Schema.Type<typeof AssessmentOrchestratorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -255,7 +259,7 @@ export const AttackPathGeneratorTool = Tool.define(
   "attack-path-generator",
   Effect.gen(function* () {
     return {
-      description: "Generates attack paths from findings using graph analysis and narrative generation",
+      description: describeRegistryTool("Generates attack paths from findings using graph analysis and narrative generation", AttackPathGeneratorToolSpec.headsUp),
       parameters: AttackPathGeneratorToolParameters,
       execute: (params: Schema.Schema.Type<typeof AttackPathGeneratorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -276,7 +280,7 @@ export const AttackSurfaceMapperTool = Tool.define(
   "attack-surface-mapper",
   Effect.gen(function* () {
     return {
-      description: "Maps complete attack surface using subfinder, amass, naabu, httpx, katana, gau, waybackurls",
+      description: describeRegistryTool("Maps complete attack surface using subfinder, amass, naabu, httpx, katana, gau, waybackurls", AttackSurfaceMapperToolSpec.headsUp),
       parameters: AttackSurfaceMapperToolParameters,
       execute: (params: Schema.Schema.Type<typeof AttackSurfaceMapperToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -296,7 +300,7 @@ export const BanditTool = Tool.define(
   "bandit",
   Effect.gen(function* () {
     return {
-      description: "Python static analysis through the installed semgrep engine (bandit equivalent)",
+      description: describeRegistryTool("Python static analysis through the installed semgrep engine (bandit equivalent)", BanditToolSpec.headsUp),
       parameters: BanditToolParameters,
       execute: (params: Schema.Schema.Type<typeof BanditToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -316,7 +320,7 @@ export const BrakemanTool = Tool.define(
   "brakeman",
   Effect.gen(function* () {
     return {
-      description: "Ruby on Rails static analysis through the installed semgrep engine (brakeman equivalent)",
+      description: describeRegistryTool("Ruby on Rails static analysis through the installed semgrep engine (brakeman equivalent)", BrakemanToolSpec.headsUp),
       parameters: BrakemanToolParameters,
       execute: (params: Schema.Schema.Type<typeof BrakemanToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -337,7 +341,7 @@ export const BrowserSecurityOperatorTool = Tool.define(
   "browser-security-operator",
   Effect.gen(function* () {
     return {
-      description: "Comprehensive browser-based security testing: DOM analysis, auth testing, XSS/CSRF verification",
+      description: describeRegistryTool("Comprehensive browser-based security testing: DOM analysis, auth testing, XSS/CSRF verification", BrowserSecurityOperatorToolSpec.headsUp),
       parameters: BrowserSecurityOperatorToolParameters,
       execute: (params: Schema.Schema.Type<typeof BrowserSecurityOperatorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -357,7 +361,7 @@ export const BucketUploadTool = Tool.define(
   "bucket-upload",
   Effect.gen(function* () {
     return {
-      description: "Cloud storage bucket permission testing: anonymous listing, public objects, anonymous upload",
+      description: describeRegistryTool("Cloud storage bucket permission testing: anonymous listing, public objects, anonymous upload", BucketUploadToolSpec.headsUp),
       parameters: BucketUploadToolParameters,
       execute: (params: Schema.Schema.Type<typeof BucketUploadToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -377,7 +381,7 @@ export const ChaosTool = Tool.define(
   "chaos",
   Effect.gen(function* () {
     return {
-      description: "Passive subdomain enumeration from HackerTarget, no API key (chaos equivalent)",
+      description: describeRegistryTool("Passive subdomain enumeration from HackerTarget, no API key (chaos equivalent)", ChaosToolSpec.headsUp),
       parameters: ChaosToolParameters,
       execute: (params: Schema.Schema.Type<typeof ChaosToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -397,7 +401,7 @@ export const CloudEnumTool = Tool.define(
   "cloud-enum",
   Effect.gen(function* () {
     return {
-      description: "Cloud asset enumeration tool (AWS, Azure, GCP)",
+      description: describeRegistryTool("Cloud asset enumeration tool (AWS, Azure, GCP)", CloudEnumToolSpec.headsUp),
       parameters: CloudEnumToolParameters,
       execute: (params: Schema.Schema.Type<typeof CloudEnumToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -418,7 +422,7 @@ export const CloudMetadataProbeTool = Tool.define(
   "cloud-metadata-probe",
   Effect.gen(function* () {
     return {
-      description: "Probe cloud metadata endpoints (169.254.169.254) for IAM credentials, instance metadata, and cloud provider token exposure. Checks AWS, GCP, Azure, and Alibaba Cloud metadata endpoints. Only runs when findings indicate a cloud-hosted target.",
+      description: describeRegistryTool("Probe cloud metadata endpoints (169.254.169.254) for IAM credentials, instance metadata, and cloud provider token exposure. Checks AWS, GCP, Azure, and Alibaba Cloud metadata endpoints. Only runs when findings indicate a cloud-hosted target.", CloudMetadataProbeToolSpec.headsUp),
       parameters: CloudMetadataProbeToolParameters,
       execute: (params: Schema.Schema.Type<typeof CloudMetadataProbeToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -438,7 +442,7 @@ export const CommixTool = Tool.define(
   "commix",
   Effect.gen(function* () {
     return {
-      description: "Command injection detection tool",
+      description: describeRegistryTool("Command injection detection tool", CommixToolSpec.headsUp),
       parameters: CommixToolParameters,
       execute: (params: Schema.Schema.Type<typeof CommixToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -461,7 +465,7 @@ export const CoverageReportTool = Tool.define(
   "coverage-report",
   Effect.gen(function* () {
     return {
-      description: "Read-only security coverage report for an engagement: capability, execution, evidence-backed and verified coverage dimensions plus unsupported and unassessed objectives. Reports measurement only; it does not run tools or change scope.",
+      description: describeRegistryTool("Read-only security coverage report for an engagement: capability, execution, evidence-backed and verified coverage dimensions plus unsupported and unassessed objectives. Reports measurement only; it does not run tools or change scope.", CoverageReportToolSpec.headsUp),
       parameters: CoverageReportToolParameters,
       execute: (params: Schema.Schema.Type<typeof CoverageReportToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -483,7 +487,7 @@ export const DalfoxTool = Tool.define(
   "dalfox",
   Effect.gen(function* () {
     return {
-      description: "XSS vulnerability scanner",
+      description: describeRegistryTool("XSS vulnerability scanner", DalfoxToolSpec.headsUp),
       parameters: DalfoxToolParameters,
       execute: (params: Schema.Schema.Type<typeof DalfoxToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -503,7 +507,7 @@ export const DnsxTool = Tool.define(
   "dnsx",
   Effect.gen(function* () {
     return {
-      description: "Fast DNS resolver and probe tool (supplies the resolver list and domain file dnsx requires)",
+      description: describeRegistryTool("Fast DNS resolver and probe tool (supplies the resolver list and domain file dnsx requires)", DnsxToolSpec.headsUp),
       parameters: DnsxToolParameters,
       execute: (params: Schema.Schema.Type<typeof DnsxToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -524,7 +528,7 @@ export const EngagementAnalyticsEngineTool = Tool.define(
   "engagement-analytics-engine",
   Effect.gen(function* () {
     return {
-      description: "Cross-engagement analytics: trends, benchmarks, portfolio risk scoring",
+      description: describeRegistryTool("Cross-engagement analytics: trends, benchmarks, portfolio risk scoring", EngagementAnalyticsEngineToolSpec.headsUp),
       parameters: EngagementAnalyticsEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof EngagementAnalyticsEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -544,7 +548,7 @@ export const EslintTool = Tool.define(
   "eslint",
   Effect.gen(function* () {
     return {
-      description: "JavaScript static analysis through the installed semgrep engine (eslint equivalent)",
+      description: describeRegistryTool("JavaScript static analysis through the installed semgrep engine (eslint equivalent)", EslintToolSpec.headsUp),
       parameters: EslintToolParameters,
       execute: (params: Schema.Schema.Type<typeof EslintToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -565,7 +569,7 @@ export const EvidenceIntelligenceEngineTool = Tool.define(
   "evidence-intelligence-engine",
   Effect.gen(function* () {
     return {
-      description: "Collects, hashes, and scores evidence for findings with chain of custody",
+      description: describeRegistryTool("Collects, hashes, and scores evidence for findings with chain of custody", EvidenceIntelligenceEngineToolSpec.headsUp),
       parameters: EvidenceIntelligenceEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof EvidenceIntelligenceEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -586,7 +590,7 @@ export const ExecutiveReportGeneratorTool = Tool.define(
   "executive-report-generator",
   Effect.gen(function* () {
     return {
-      description: "Generates executive security reports with summary, attack paths, and remediation guidance",
+      description: describeRegistryTool("Generates executive security reports with summary, attack paths, and remediation guidance", ExecutiveReportGeneratorToolSpec.headsUp),
       parameters: ExecutiveReportGeneratorToolParameters,
       execute: (params: Schema.Schema.Type<typeof ExecutiveReportGeneratorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -608,7 +612,7 @@ export const FfufTool = Tool.define(
   "ffuf",
   Effect.gen(function* () {
     return {
-      description: "Web fuzzing tool for directory/parameter discovery",
+      description: describeRegistryTool("Web fuzzing tool for directory/parameter discovery", FfufToolSpec.headsUp),
       parameters: FfufToolParameters,
       execute: (params: Schema.Schema.Type<typeof FfufToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -629,7 +633,7 @@ export const FindingCorrelationEngineTool = Tool.define(
   "finding-correlation-engine",
   Effect.gen(function* () {
     return {
-      description: "Correlates findings: semantic deduplication, root cause analysis, attack chain detection, priority ranking",
+      description: describeRegistryTool("Correlates findings: semantic deduplication, root cause analysis, attack chain detection, priority ranking", FindingCorrelationEngineToolSpec.headsUp),
       parameters: FindingCorrelationEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof FindingCorrelationEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -653,7 +657,7 @@ export const FindingVerifierTool = Tool.define(
   "finding-verifier",
   Effect.gen(function* () {
     return {
-      description: "Verifies specific findings by re-testing with independent HTTP-based methods. Validates SQLi, XSS, and Open Redirect via httpx probes. Generates confirmation evidence for high-confidence reporting.",
+      description: describeRegistryTool("Verifies specific findings by re-testing with independent HTTP-based methods. Validates SQLi, XSS, and Open Redirect via httpx probes. Generates confirmation evidence for high-confidence reporting.", FindingVerifierToolSpec.headsUp),
       parameters: FindingVerifierToolParameters,
       execute: (params: Schema.Schema.Type<typeof FindingVerifierToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -673,7 +677,7 @@ export const GauTool = Tool.define(
   "gau",
   Effect.gen(function* () {
     return {
-      description: "Parameterised URL discovery from the Wayback CDX index (gau equivalent)",
+      description: describeRegistryTool("Parameterised URL discovery from the Wayback CDX index (gau equivalent)", GauToolSpec.headsUp),
       parameters: GauToolParameters,
       execute: (params: Schema.Schema.Type<typeof GauToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -693,7 +697,7 @@ export const GithubEndpointsTool = Tool.define(
   "github-endpoints",
   Effect.gen(function* () {
     return {
-      description: "Public repository search for target references; uses GITHUB_TOKEN when configured, otherwise the unauthenticated public API (github-endpoints equivalent)",
+      description: describeRegistryTool("Public repository search for target references; uses GITHUB_TOKEN when configured, otherwise the unauthenticated public API (github-endpoints equivalent)", GithubEndpointsToolSpec.headsUp),
       parameters: GithubEndpointsToolParameters,
       execute: (params: Schema.Schema.Type<typeof GithubEndpointsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -714,7 +718,7 @@ export const GitleaksTool = Tool.define(
   "gitleaks",
   Effect.gen(function* () {
     return {
-      description: "Git repository secret scanning",
+      description: describeRegistryTool("Git repository secret scanning", GitleaksToolSpec.headsUp),
       parameters: GitleaksToolParameters,
       execute: (params: Schema.Schema.Type<typeof GitleaksToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -734,7 +738,7 @@ export const GosecTool = Tool.define(
   "gosec",
   Effect.gen(function* () {
     return {
-      description: "Go static analysis through the installed semgrep engine (gosec equivalent)",
+      description: describeRegistryTool("Go static analysis through the installed semgrep engine (gosec equivalent)", GosecToolSpec.headsUp),
       parameters: GosecToolParameters,
       execute: (params: Schema.Schema.Type<typeof GosecToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -755,7 +759,7 @@ export const GospiderTool = Tool.define(
   "gospider",
   Effect.gen(function* () {
     return {
-      description: "Web spider for endpoint discovery",
+      description: describeRegistryTool("Web spider for endpoint discovery", GospiderToolSpec.headsUp),
       parameters: GospiderToolParameters,
       execute: (params: Schema.Schema.Type<typeof GospiderToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -775,7 +779,7 @@ export const GraphqlTool = Tool.define(
   "graphql",
   Effect.gen(function* () {
     return {
-      description: "GraphQL testing: introspection, query depth, unauthenticated mutations",
+      description: describeRegistryTool("GraphQL testing: introspection, query depth, unauthenticated mutations", GraphqlToolSpec.headsUp),
       parameters: GraphqlToolParameters,
       execute: (params: Schema.Schema.Type<typeof GraphqlToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -795,7 +799,7 @@ export const HttpxTool = Tool.define(
   "httpx",
   Effect.gen(function* () {
     return {
-      description: "HTTP probing tool for web service discovery",
+      description: describeRegistryTool("HTTP probing tool for web service discovery", HttpxToolSpec.headsUp),
       parameters: HttpxToolParameters,
       execute: (params: Schema.Schema.Type<typeof HttpxToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -816,7 +820,7 @@ export const InfrastructureSecurityAnalyzerTool = Tool.define(
   "infrastructure-security-analyzer",
   Effect.gen(function* () {
     return {
-      description: "Analyzes Terraform, Kubernetes, Docker configs for misconfigurations and attack paths",
+      description: describeRegistryTool("Analyzes Terraform, Kubernetes, Docker configs for misconfigurations and attack paths", InfrastructureSecurityAnalyzerToolSpec.headsUp),
       parameters: InfrastructureSecurityAnalyzerToolParameters,
       execute: (params: Schema.Schema.Type<typeof InfrastructureSecurityAnalyzerToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -836,7 +840,7 @@ export const JwtToolTool = Tool.define(
   "jwt-tool",
   Effect.gen(function* () {
     return {
-      description: "Passive JWT discovery and analysis (alg=none, expiry, sensitive claims)",
+      description: describeRegistryTool("Passive JWT discovery and analysis (alg=none, expiry, sensitive claims)", JwtToolToolSpec.headsUp),
       parameters: JwtToolToolParameters,
       execute: (params: Schema.Schema.Type<typeof JwtToolToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -857,7 +861,7 @@ export const KatanaTool = Tool.define(
   "katana",
   Effect.gen(function* () {
     return {
-      description: "Web crawling and endpoint discovery",
+      description: describeRegistryTool("Web crawling and endpoint discovery", KatanaToolSpec.headsUp),
       parameters: KatanaToolParameters,
       execute: (params: Schema.Schema.Type<typeof KatanaToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -877,7 +881,7 @@ export const ListTool = Tool.define(
   "list",
   Effect.gen(function* () {
     return {
-      description: "List the immediate entries of a directory (dirs suffixed with /)",
+      description: describeRegistryTool("List the immediate entries of a directory (dirs suffixed with /)", ListToolSpec.headsUp),
       parameters: ListToolParameters,
       execute: (params: Schema.Schema.Type<typeof ListToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -900,7 +904,7 @@ export const LlmExploitSampleTool = Tool.define(
   "llm-exploit-sample",
   Effect.gen(function* () {
     return {
-      description: "Exploit-confirmation sampler (read-only): replays ONE confirmed injection payload and prints EXPLOIT POSSIBLE impact summary awaiting operator approval",
+      description: describeRegistryTool("Exploit-confirmation sampler (read-only): replays ONE confirmed injection payload and prints EXPLOIT POSSIBLE impact summary awaiting operator approval", LlmExploitSampleToolSpec.headsUp),
       parameters: LlmExploitSampleToolParameters,
       execute: (params: Schema.Schema.Type<typeof LlmExploitSampleToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -921,7 +925,7 @@ export const LlmPolyglotTool = Tool.define(
   "llm-polyglot",
   Effect.gen(function* () {
     return {
-      description: "LLM-generated multi-vector polyglot probe (detection only): sqli, xss, ssti, cmdi — abliterated model invents payloads, shim proves with safe differentials",
+      description: describeRegistryTool("LLM-generated multi-vector polyglot probe (detection only): sqli, xss, ssti, cmdi — abliterated model invents payloads, shim proves with safe differentials", LlmPolyglotToolSpec.headsUp),
       parameters: LlmPolyglotToolParameters,
       execute: (params: Schema.Schema.Type<typeof LlmPolyglotToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -944,7 +948,7 @@ export const LoginTool = Tool.define(
   "login",
   Effect.gen(function* () {
     return {
-      description: "Log in to the target application with stored or provided credentials. Auto-discovers login form fields. If email/password omitted, uses credentials from prior register() call. On success, stores authenticated session for subsequent tools.",
+      description: describeRegistryTool("Log in to the target application with stored or provided credentials. Auto-discovers login form fields. If email/password omitted, uses credentials from prior register() call. On success, stores authenticated session for subsequent tools.", LoginToolSpec.headsUp),
       parameters: LoginToolParameters,
       execute: (params: Schema.Schema.Type<typeof LoginToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -965,7 +969,7 @@ export const MasscanTool = Tool.define(
   "masscan",
   Effect.gen(function* () {
     return {
-      description: "Massive-scale port scanner (entire internet in minutes)",
+      description: describeRegistryTool("Massive-scale port scanner (entire internet in minutes)", MasscanToolSpec.headsUp),
       parameters: MasscanToolParameters,
       execute: (params: Schema.Schema.Type<typeof MasscanToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -987,7 +991,7 @@ export const NaabuTool = Tool.define(
   "naabu",
   Effect.gen(function* () {
     return {
-      description: "Port scanning tool",
+      description: describeRegistryTool("Port scanning tool", NaabuToolSpec.headsUp),
       parameters: NaabuToolParameters,
       execute: (params: Schema.Schema.Type<typeof NaabuToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1007,7 +1011,7 @@ export const NiktoTool = Tool.define(
   "nikto",
   Effect.gen(function* () {
     return {
-      description: "Web server vulnerability scanner",
+      description: describeRegistryTool("Web server vulnerability scanner", NiktoToolSpec.headsUp),
       parameters: NiktoToolParameters,
       execute: (params: Schema.Schema.Type<typeof NiktoToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1028,7 +1032,7 @@ export const NmapTool = Tool.define(
   "nmap",
   Effect.gen(function* () {
     return {
-      description: "Network port scanner",
+      description: describeRegistryTool("Network port scanner", NmapToolSpec.headsUp),
       parameters: NmapToolParameters,
       execute: (params: Schema.Schema.Type<typeof NmapToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1048,7 +1052,7 @@ export const NpmAuditTool = Tool.define(
   "npm-audit",
   Effect.gen(function* () {
     return {
-      description: "Node.js dependency vulnerability scanner",
+      description: describeRegistryTool("Node.js dependency vulnerability scanner", NpmAuditToolSpec.headsUp),
       parameters: NpmAuditToolParameters,
       execute: (params: Schema.Schema.Type<typeof NpmAuditToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1071,7 +1075,7 @@ export const NucleiTool = Tool.define(
   "nuclei",
   Effect.gen(function* () {
     return {
-      description: "Vulnerability scanner based on YAML templates",
+      description: describeRegistryTool("Vulnerability scanner based on YAML templates", NucleiToolSpec.headsUp),
       parameters: NucleiToolParameters,
       execute: (params: Schema.Schema.Type<typeof NucleiToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1091,7 +1095,7 @@ export const PhpcsTool = Tool.define(
   "phpcs",
   Effect.gen(function* () {
     return {
-      description: "PHP static analysis through the installed semgrep engine (phpcs equivalent)",
+      description: describeRegistryTool("PHP static analysis through the installed semgrep engine (phpcs equivalent)", PhpcsToolSpec.headsUp),
       parameters: PhpcsToolParameters,
       execute: (params: Schema.Schema.Type<typeof PhpcsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1111,7 +1115,7 @@ export const PipAuditTool = Tool.define(
   "pip-audit",
   Effect.gen(function* () {
     return {
-      description: "Python dependency CVE audit through the installed trivy scanner (pip-audit equivalent)",
+      description: describeRegistryTool("Python dependency CVE audit through the installed trivy scanner (pip-audit equivalent)", PipAuditToolSpec.headsUp),
       parameters: PipAuditToolParameters,
       execute: (params: Schema.Schema.Type<typeof PipAuditToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1140,7 +1144,7 @@ export const PlaywrightBolaTool = Tool.define(
   "playwright-bola",
   Effect.gen(function* () {
     return {
-      description: "Broken Object Level Authorization detection via browser automation (overrides _generated_tools.py)",
+      description: describeRegistryTool("Broken Object Level Authorization detection via browser automation (overrides _generated_tools.py)", PlaywrightBolaToolSpec.headsUp),
       parameters: PlaywrightBolaToolParameters,
       execute: (params: Schema.Schema.Type<typeof PlaywrightBolaToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1167,7 +1171,7 @@ export const PlaywrightPrivescTool = Tool.define(
   "playwright-privesc",
   Effect.gen(function* () {
     return {
-      description: "Privilege Escalation detection via browser automation (overrides _generated_tools.py)",
+      description: describeRegistryTool("Privilege Escalation detection via browser automation (overrides _generated_tools.py)", PlaywrightPrivescToolSpec.headsUp),
       parameters: PlaywrightPrivescToolParameters,
       execute: (params: Schema.Schema.Type<typeof PlaywrightPrivescToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1198,7 +1202,7 @@ export const PlaywrightXssTool = Tool.define(
   "playwright-xss",
   Effect.gen(function* () {
     return {
-      description: "XSS verification via browser automation: replays a recorded URL (reflected) or submits and revisits a form (stored), and requires controlled JavaScript execution as proof",
+      description: describeRegistryTool("XSS verification via browser automation: replays a recorded URL (reflected) or submits and revisits a form (stored), and requires controlled JavaScript execution as proof", PlaywrightXssToolSpec.headsUp),
       parameters: PlaywrightXssToolParameters,
       execute: (params: Schema.Schema.Type<typeof PlaywrightXssToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1219,7 +1223,7 @@ export const RegisterTool = Tool.define(
   "register",
   Effect.gen(function* () {
     return {
-      description: "Register a new test account on the target application. Auto-generates a unique email and password. Discovers registration form fields automatically. On success, stores authenticated session for subsequent tools. Handles email verification fallback gracefully.",
+      description: describeRegistryTool("Register a new test account on the target application. Auto-generates a unique email and password. Discovers registration form fields automatically. On success, stores authenticated session for subsequent tools. Handles email verification fallback gracefully.", RegisterToolSpec.headsUp),
       parameters: RegisterToolParameters,
       execute: (params: Schema.Schema.Type<typeof RegisterToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1239,7 +1243,7 @@ export const S3scannerTool = Tool.define(
   "s3scanner",
   Effect.gen(function* () {
     return {
-      description: "Amazon S3 bucket discovery and enumeration",
+      description: describeRegistryTool("Amazon S3 bucket discovery and enumeration", S3scannerToolSpec.headsUp),
       parameters: S3scannerToolParameters,
       execute: (params: Schema.Schema.Type<typeof S3scannerToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1260,7 +1264,7 @@ export const SecureCodeIntelligenceEngineTool = Tool.define(
   "secure-code-intelligence-engine",
   Effect.gen(function* () {
     return {
-      description: "Unified SAST/SCA/secret scanning combining gitleaks, semgrep, bandit, trivy",
+      description: describeRegistryTool("Unified SAST/SCA/secret scanning combining gitleaks, semgrep, bandit, trivy", SecureCodeIntelligenceEngineToolSpec.headsUp),
       parameters: SecureCodeIntelligenceEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof SecureCodeIntelligenceEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1281,7 +1285,7 @@ export const SemgrepTool = Tool.define(
   "semgrep",
   Effect.gen(function* () {
     return {
-      description: "Static code analysis tool",
+      description: describeRegistryTool("Static code analysis tool", SemgrepToolSpec.headsUp),
       parameters: SemgrepToolParameters,
       execute: (params: Schema.Schema.Type<typeof SemgrepToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1301,7 +1305,7 @@ export const SessionHijackTool = Tool.define(
   "session-hijack",
   Effect.gen(function* () {
     return {
-      description: "Local session hijack probe (cookie flags, forgeable ids, fixation)",
+      description: describeRegistryTool("Local session hijack probe (cookie flags, forgeable ids, fixation)", SessionHijackToolSpec.headsUp),
       parameters: SessionHijackToolParameters,
       execute: (params: Schema.Schema.Type<typeof SessionHijackToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1322,7 +1326,7 @@ export const ShufflednsTool = Tool.define(
   "shuffledns",
   Effect.gen(function* () {
     return {
-      description: "Mass DNS resolver for resolved subdomain enumeration",
+      description: describeRegistryTool("Mass DNS resolver for resolved subdomain enumeration", ShufflednsToolSpec.headsUp),
       parameters: ShufflednsToolParameters,
       execute: (params: Schema.Schema.Type<typeof ShufflednsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1342,7 +1346,7 @@ export const Sn1perTool = Tool.define(
   "sn1per",
   Effect.gen(function* () {
     return {
-      description: "sn1per-equivalent aggregation delegating to nuclei/nikto/httpx",
+      description: describeRegistryTool("sn1per-equivalent aggregation delegating to nuclei/nikto/httpx", Sn1perToolSpec.headsUp),
       parameters: Sn1perToolParameters,
       execute: (params: Schema.Schema.Type<typeof Sn1perToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1366,7 +1370,7 @@ export const SourceMapExtractorTool = Tool.define(
   "source-map-extractor",
   Effect.gen(function* () {
     return {
-      description: "Discover JavaScript assets through authorized execution, retrieve each bundle's source map, validate it independently, recover original sources with hashes and persist them as engagement artifacts. Returns hypotheses, never confirmed vulnerabilities. Artifacts are task-scoped when task_id is supplied; otherwise they use a dedicated source-map run id.",
+      description: describeRegistryTool("Discover JavaScript assets through authorized execution, retrieve each bundle's source map, validate it independently, recover original sources with hashes and persist them as engagement artifacts. Returns hypotheses, never confirmed vulnerabilities. Artifacts are task-scoped when task_id is supplied; otherwise they use a dedicated source-map run id.", SourceMapExtractorToolSpec.headsUp),
       parameters: SourceMapExtractorToolParameters,
       execute: (params: Schema.Schema.Type<typeof SourceMapExtractorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1386,7 +1390,7 @@ export const SpotbugsTool = Tool.define(
   "spotbugs",
   Effect.gen(function* () {
     return {
-      description: "Java static analysis through the installed semgrep engine (spotbugs equivalent)",
+      description: describeRegistryTool("Java static analysis through the installed semgrep engine (spotbugs equivalent)", SpotbugsToolSpec.headsUp),
       parameters: SpotbugsToolParameters,
       execute: (params: Schema.Schema.Type<typeof SpotbugsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1406,7 +1410,7 @@ export const SqliPolyglotTool = Tool.define(
   "sqli-polyglot",
   Effect.gen(function* () {
     return {
-      description: "LLM-generated SQLi polyglot probe (detection only): asks the local abliterated model for WAF-aware payloads, proves them with boolean/error/time differentials",
+      description: describeRegistryTool("LLM-generated SQLi polyglot probe (detection only): asks the local abliterated model for WAF-aware payloads, proves them with boolean/error/time differentials", SqliPolyglotToolSpec.headsUp),
       parameters: SqliPolyglotToolParameters,
       execute: (params: Schema.Schema.Type<typeof SqliPolyglotToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1426,7 +1430,7 @@ export const SqlmapTool = Tool.define(
   "sqlmap",
   Effect.gen(function* () {
     return {
-      description: "SQL injection detection (parameterised URLs, sqlmap or native probe)",
+      description: describeRegistryTool("SQL injection detection (parameterised URLs, sqlmap or native probe)", SqlmapToolSpec.headsUp),
       parameters: SqlmapToolParameters,
       execute: (params: Schema.Schema.Type<typeof SqlmapToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1446,7 +1450,7 @@ export const SubfinderTool = Tool.define(
   "subfinder",
   Effect.gen(function* () {
     return {
-      description: "Passive subdomain enumeration from certificate transparency logs",
+      description: describeRegistryTool("Passive subdomain enumeration from certificate transparency logs", SubfinderToolSpec.headsUp),
       parameters: SubfinderToolParameters,
       execute: (params: Schema.Schema.Type<typeof SubfinderToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1466,7 +1470,7 @@ export const TestsslTool = Tool.define(
   "testssl",
   Effect.gen(function* () {
     return {
-      description: "TLS configuration audit with Python ssl for protocols and optional system openssl for certificate details (testssl.sh equivalent)",
+      description: describeRegistryTool("TLS configuration audit with Python ssl for protocols and optional system openssl for certificate details (testssl.sh equivalent)", TestsslToolSpec.headsUp),
       parameters: TestsslToolParameters,
       execute: (params: Schema.Schema.Type<typeof TestsslToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1487,7 +1491,7 @@ export const ThreatIntelligenceAggregatorTool = Tool.define(
   "threat-intelligence-aggregator",
   Effect.gen(function* () {
     return {
-      description: "Aggregates threat intelligence from Shodan, Censys, VirusTotal, AbuseIPDB, crt.sh, WHOIS",
+      description: describeRegistryTool("Aggregates threat intelligence from Shodan, Censys, VirusTotal, AbuseIPDB, crt.sh, WHOIS", ThreatIntelligenceAggregatorToolSpec.headsUp),
       parameters: ThreatIntelligenceAggregatorToolParameters,
       execute: (params: Schema.Schema.Type<typeof ThreatIntelligenceAggregatorToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1508,7 +1512,7 @@ export const TrivyTool = Tool.define(
   "trivy",
   Effect.gen(function* () {
     return {
-      description: "Container and filesystem vulnerability scanner",
+      description: describeRegistryTool("Container and filesystem vulnerability scanner", TrivyToolSpec.headsUp),
       parameters: TrivyToolParameters,
       execute: (params: Schema.Schema.Type<typeof TrivyToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1528,7 +1532,7 @@ export const UncoverTool = Tool.define(
   "uncover",
   Effect.gen(function* () {
     return {
-      description: "Exposure lookup from Shodan InternetDB, no API key (uncover equivalent)",
+      description: describeRegistryTool("Exposure lookup from Shodan InternetDB, no API key (uncover equivalent)", UncoverToolSpec.headsUp),
       parameters: UncoverToolParameters,
       execute: (params: Schema.Schema.Type<typeof UncoverToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1550,7 +1554,7 @@ export const VerificationAgentTool = Tool.define(
   "verification-agent",
   Effect.gen(function* () {
     return {
-      description: "Verifies findings by attempting reproduction, collecting evidence, and scoring confidence",
+      description: describeRegistryTool("Verifies findings by attempting reproduction, collecting evidence, and scoring confidence", VerificationAgentToolSpec.headsUp),
       parameters: VerificationAgentToolParameters,
       execute: (params: Schema.Schema.Type<typeof VerificationAgentToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1571,7 +1575,7 @@ export const VulnerabilityKnowledgeEngineTool = Tool.define(
   "vulnerability-knowledge-engine",
   Effect.gen(function* () {
     return {
-      description: "Looks up CVE, CWE, CAPEC, OWASP, ExploitDB knowledge for findings",
+      description: describeRegistryTool("Looks up CVE, CWE, CAPEC, OWASP, ExploitDB knowledge for findings", VulnerabilityKnowledgeEngineToolSpec.headsUp),
       parameters: VulnerabilityKnowledgeEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof VulnerabilityKnowledgeEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1591,7 +1595,7 @@ export const Wafw00fTool = Tool.define(
   "wafw00f",
   Effect.gen(function* () {
     return {
-      description: "WAF fingerprinting from edge headers, cookies and block pages (wafw00f equivalent)",
+      description: describeRegistryTool("WAF fingerprinting from edge headers, cookies and block pages (wafw00f equivalent)", Wafw00fToolSpec.headsUp),
       parameters: Wafw00fToolParameters,
       execute: (params: Schema.Schema.Type<typeof Wafw00fToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1611,7 +1615,7 @@ export const WaybackurlsTool = Tool.define(
   "waybackurls",
   Effect.gen(function* () {
     return {
-      description: "Passive URL discovery from the Wayback CDX index",
+      description: describeRegistryTool("Passive URL discovery from the Wayback CDX index", WaybackurlsToolSpec.headsUp),
       parameters: WaybackurlsToolParameters,
       execute: (params: Schema.Schema.Type<typeof WaybackurlsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1632,7 +1636,7 @@ export const WebScannerTool = Tool.define(
   "web-scanner",
   Effect.gen(function* () {
     return {
-      description: "web_scanner - HTTP checks for SSRF, injection, redirects, API and header issues",
+      description: describeRegistryTool("web_scanner - HTTP checks for SSRF, injection, redirects, API and header issues", WebScannerToolSpec.headsUp),
       parameters: WebScannerToolParameters,
       execute: (params: Schema.Schema.Type<typeof WebScannerToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1652,7 +1656,7 @@ export const WhatwebTool = Tool.define(
   "whatweb",
   Effect.gen(function* () {
     return {
-      description: "Technology fingerprinting (banners, headers, generator, assets)",
+      description: describeRegistryTool("Technology fingerprinting (banners, headers, generator, assets)", WhatwebToolSpec.headsUp),
       parameters: WhatwebToolParameters,
       execute: (params: Schema.Schema.Type<typeof WhatwebToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1673,7 +1677,7 @@ export const WorkflowIntelligenceEngineTool = Tool.define(
   "workflow-intelligence-engine",
   Effect.gen(function* () {
     return {
-      description: "Analyzes execution metrics, detects bottlenecks, recommends workflow optimizations",
+      description: describeRegistryTool("Analyzes execution metrics, detects bottlenecks, recommends workflow optimizations", WorkflowIntelligenceEngineToolSpec.headsUp),
       parameters: WorkflowIntelligenceEngineToolParameters,
       execute: (params: Schema.Schema.Type<typeof WorkflowIntelligenceEngineToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1693,7 +1697,7 @@ export const WpscanTool = Tool.define(
   "wpscan",
   Effect.gen(function* () {
     return {
-      description: "Unauthenticated application probes through plain HTTP (delegated)",
+      description: describeRegistryTool("Unauthenticated application probes through plain HTTP (delegated)", WpscanToolSpec.headsUp),
       parameters: WpscanToolParameters,
       execute: (params: Schema.Schema.Type<typeof WpscanToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1715,7 +1719,7 @@ export const ZwordCalleesTool = Tool.define(
   "zword-callees",
   Effect.gen(function* () {
     return {
-      description: "List the functions and imports a function calls, jumps to or branches into",
+      description: describeRegistryTool("List the functions and imports a function calls, jumps to or branches into", ZwordCalleesToolSpec.headsUp),
       parameters: ZwordCalleesToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordCalleesToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1737,7 +1741,7 @@ export const ZwordCallersTool = Tool.define(
   "zword-callers",
   Effect.gen(function* () {
     return {
-      description: "List the functions that call, tail-jump to or branch into a function, with call sites",
+      description: describeRegistryTool("List the functions that call, tail-jump to or branch into a function, with call sites", ZwordCallersToolSpec.headsUp),
       parameters: ZwordCallersToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordCallersToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1760,7 +1764,7 @@ export const ZwordDecompileTool = Tool.define(
   "zword-decompile",
   Effect.gen(function* () {
     return {
-      description: "Recover typed C pseudocode for one function with original instruction-byte evidence",
+      description: describeRegistryTool("Recover typed C pseudocode for one function with original instruction-byte evidence", ZwordDecompileToolSpec.headsUp),
       parameters: ZwordDecompileToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordDecompileToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1783,7 +1787,7 @@ export const ZwordDiffBinariesTool = Tool.define(
   "zword-diff-binaries",
   Effect.gen(function* () {
     return {
-      description: "Compare two authorised versions of a binary and list changed, added and removed functions",
+      description: describeRegistryTool("Compare two authorised versions of a binary and list changed, added and removed functions", ZwordDiffBinariesToolSpec.headsUp),
       parameters: ZwordDiffBinariesToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordDiffBinariesToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1805,7 +1809,7 @@ export const ZwordFindFunctionTool = Tool.define(
   "zword-find-function",
   Effect.gen(function* () {
     return {
-      description: "Locate a function by name and report its address, extent and how the name was resolved",
+      description: describeRegistryTool("Locate a function by name and report its address, extent and how the name was resolved", ZwordFindFunctionToolSpec.headsUp),
       parameters: ZwordFindFunctionToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordFindFunctionToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1827,7 +1831,7 @@ export const ZwordFindStringTool = Tool.define(
   "zword-find-string",
   Effect.gen(function* () {
     return {
-      description: "Locate strings in a binary and the functions that reference them",
+      description: describeRegistryTool("Locate strings in a binary and the functions that reference them", ZwordFindStringToolSpec.headsUp),
       parameters: ZwordFindStringToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordFindStringToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1848,7 +1852,7 @@ export const ZwordImportArtifactTool = Tool.define(
   "zword-import-artifact",
   Effect.gen(function* () {
     return {
-      description: "Import an approved binary into Zword's content-addressed store and return its identity (SHA-256, binary id)",
+      description: describeRegistryTool("Import an approved binary into Zword's content-addressed store and return its identity (SHA-256, binary id)", ZwordImportArtifactToolSpec.headsUp),
       parameters: ZwordImportArtifactToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordImportArtifactToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1869,7 +1873,7 @@ export const ZwordInspectArtifactTool = Tool.define(
   "zword-inspect-artifact",
   Effect.gen(function* () {
     return {
-      description: "Identify a binary's format, architecture and entry point (ELF, PE, Mach-O, firmware, app packages)",
+      description: describeRegistryTool("Identify a binary's format, architecture and entry point (ELF, PE, Mach-O, firmware, app packages)", ZwordInspectArtifactToolSpec.headsUp),
       parameters: ZwordInspectArtifactToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordInspectArtifactToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -1891,7 +1895,7 @@ export const ZwordXrefsTool = Tool.define(
   "zword-xrefs",
   Effect.gen(function* () {
     return {
-      description: "Resolve cross-references to a function, import or address",
+      description: describeRegistryTool("Resolve cross-references to a function, import or address", ZwordXrefsToolSpec.headsUp),
       parameters: ZwordXrefsToolParameters,
       execute: (params: Schema.Schema.Type<typeof ZwordXrefsToolParameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
