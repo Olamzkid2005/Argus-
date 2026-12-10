@@ -87,6 +87,8 @@ const ArgusConfigSchema = z.object({
 })
 
 export type ArgusConfig = z.infer<typeof ArgusConfigSchema>
+/** The parsed YAML shape, before defaults are applied. */
+export type Parsed = z.input<typeof ArgusConfigSchema>
 
 export class ConfigLoader {
   static readonly PROJECT_CONFIG_PATH = join(process.cwd(), "argus.config.yaml")
@@ -108,6 +110,35 @@ export class ConfigLoader {
    */
   static loadUserConfig(): ArgusConfig {
     return ConfigLoader.loadFrom(ConfigLoader.USER_CONFIG_PATH)
+  }
+
+  /**
+   * Validate an already-parsed config object with the same schema loadFrom
+   * uses. The /config overlay checks an edited YAML tree with this before it
+   * writes it, so an invalid value can never reach disk.
+   */
+  static parse(value: unknown): ArgusConfig {
+    return ArgusConfigSchema.parse(value ?? {})
+  }
+
+  /**
+   * Read and parse a config file without applying schema defaults.
+   *
+   * The /config overlay resolves precedence per key, so it must see only the
+   * entries a file actually sets: a defaulted value from the project file
+   * would otherwise mask a real user value below it.
+   * Returns an empty object if the file is missing or unparseable.
+   */
+  static readRaw(path: string): Parsed {
+    if (!existsSync(path)) return {}
+    let parsed: unknown
+    try {
+      parsed = YAML(readFileSync(path, "utf-8"))
+    } catch {
+      return {}
+    }
+    if (typeof parsed !== "object" || parsed === null) return {}
+    return parsed as Parsed
   }
 
   /**

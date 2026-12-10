@@ -1327,6 +1327,12 @@ export function Prompt(props: PromptProps) {
                   })
                 }
               })()
+            } else if (cmdName === "config" && !arg.startsWith("--cli")) {
+              // Bare /config opens the interactive settings overlay instead of
+              // posting a text answer. `/config <query>` opens it with the
+              // search prefilled; `/config --cli` keeps the text listing.
+              const { showConfigDialog } = await import("@/argus/tui/config-dialog")
+              showConfigDialog(dialog, arg || undefined)
             } else {
               // Unlike assessments, these commands answer by posting their
               // output into the session. On the home route nothing else

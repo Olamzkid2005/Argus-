@@ -17,7 +17,7 @@
  *   /engagements — List saved engagements
  *   /tools     — Show registered MCP tools and capabilities
  *   /workflows — Show loaded workflow definitions
- *   /config    — Show effective configuration
+ *   /config    — Open the interactive configuration editor
  *   /scan      — Alias for /assess
  *   /status    — Show system status
  */
@@ -278,13 +278,13 @@ const commands: ArgusTuiCommand[] = [
   },
   {
     name: "config",
-    title: "Show configuration",
-    description: "Show effective Argus configuration",
+    title: "Open configuration",
+    description: "Open the interactive configuration editor (/config [query], --cli for the text listing)",
     slashes: ["config"],
     needsTarget: false,
-    handler: async () => {
+    handler: async (args = "") => {
       const { configCommand } = await import("./commands/config")
-      return await configCommand()
+      return await configCommand(args.trim() || undefined)
     },
   },
   {
