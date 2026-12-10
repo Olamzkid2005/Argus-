@@ -149,6 +149,10 @@ def test_forced_worker_termination_keeps_egress_verdicts_and_is_inconclusive(
     env = dict(os.environ)
     env["ARGUS_LOCAL_MODE"] = "1"
     env["ARGUS_CONTINUITY_DB"] = str(db_path)
+    # The scenario dials a loopback target on purpose. Internal destinations
+    # require both an explicit scope grant (the session's authorized target)
+    # and the operator opt-in, exactly like every other tool path.
+    env["ARGUS_ALLOW_INTERNAL_TARGETS"] = "1"
     env.pop("DATABASE_URL", None)
     env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     env["PYTHONUNBUFFERED"] = "1"
@@ -211,7 +215,15 @@ def test_forced_worker_termination_keeps_egress_verdicts_and_is_inconclusive(
         journal.close()
 
     egress = [event for event in events if event.event_type == "egress_decision"]
-    assert [event.payload["decision"] for event in egress] == ["allow", "deny"]
+    # Each connection is one logical verdict: a pre-connect decision and, for
+    # the authorized one, an observed result sharing its identity.
+    first_seen: dict[str, str] = {}
+    for event in egress:
+        first_seen.setdefault(
+            str(event.payload.get("network_request_id") or event.event_id),
+            event.payload["decision"],
+        )
+    assert list(first_seen.values()) == ["allow", "deny"]
     assert all(event.action_id == ACTION for event in egress)
     assert len({event.payload["execution_id"] for event in egress}) == 1
     assert not any(event.event_type == "tool_completed" for event in events)
@@ -221,10 +233,13 @@ def test_forced_worker_termination_keeps_egress_verdicts_and_is_inconclusive(
     assert action.action_id == ACTION
     assert action.status == INCONCLUSIVE
     assert action.completion is None
-    assert [item["payload"]["decision"] for item in action.egress] == [
-        "allow",
-        "deny",
-    ]
+    verdicts: dict[str, str] = {}
+    for item in action.egress:
+        verdicts.setdefault(
+            str(item["payload"].get("network_request_id") or item["event_id"]),
+            item["payload"]["decision"],
+        )
+    assert list(verdicts.values()) == ["allow", "deny"]
     assert len(action.execution_ids) == 1
     assert timeline.summary["succeeded"] == 0
     assert timeline.summary["inconclusive"] == 1

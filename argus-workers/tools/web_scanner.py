@@ -27,7 +27,6 @@ import logging
 import os
 import queue
 import re
-import socket
 import threading
 import time
 import uuid
@@ -50,12 +49,17 @@ from config.constants import (
     SSL_TIMEOUT,
     WEB_SCANNER_CHECK_TIMEOUT,
 )
+from runtime.egress_authority import strict_egress_enabled
 from tool_core.base import AbstractTool, ToolContext
 from tool_core.finding_builder import FindingBuilder
 from tool_core.result import ToolStatus, UnifiedToolResult
 from tools.scope_validator import (  # M-25: scope validation
     ScopeValidator,
     authorize_target,
+)
+from tools.verification.pinned_transport import (
+    pinned_adapter,
+    pinned_connection_scope,
 )
 from tools.web_scanner_checks._helpers import test_jwt_alg_none
 from utils.logging_utils import ScanLogger
@@ -685,6 +689,9 @@ class WebScanner(AbstractTool):
         # impossible no matter how many checks were implemented.
         self._credentials: dict[str, str] = {}
         self._authenticated = False
+        # Set when a strict-mode audit write fails: no further network work
+        # proceeds until the audit boundary is healthy again.
+        self._audit_blocked = False
         # Authenticated surface harvested before the checks run: links served
         # to a logged-in user plus paths advertised by API documentation.
         self.discovered_urls: list[str] = []
@@ -811,6 +818,12 @@ class WebScanner(AbstractTool):
                             prefix,
                         )
                         s.mount(prefix, adapter)
+                # Every pooled session gets the same origin-agnostic pinned
+                # adapter: the destination is chosen per request by the
+                # thread-local pin, so sessions never disagree about where to
+                # connect and two origins never overwrite one another.
+                for scheme in ("http", "https"):
+                    s.mount(f"{scheme}://", pinned_adapter())
                 pool.put(s)
             self._session_pool = pool
             logger.debug(
@@ -1095,8 +1108,13 @@ class WebScanner(AbstractTool):
         # Redirects are followed manually with scope validation to prevent SSRF
         # via open redirect chains (H-v3-24).
         try:
-            resp = self.session.get(
-                self.target_url, timeout=self.timeout, allow_redirects=False
+            # The preflight is an outbound request like any other: it goes
+            # through the pinned, audited path instead of a raw session.get.
+            resp = self._safe_request(
+                "GET",
+                self.target_url,
+                allow_redirects=False,
+                _propagate_ssl_error=True,
             )
             resp = self._follow_redirects_safe(resp)
             self._base_response = resp
@@ -1112,8 +1130,14 @@ class WebScanner(AbstractTool):
             unverified_session = requests.Session()
             unverified_session.verify = False
             try:
-                resp = unverified_session.get(
-                    self.target_url, timeout=self.timeout, allow_redirects=False
+                # An unverified session is not an unpinned one: it uses the
+                # same audited path and pinned adapter as every other request.
+                resp = self._safe_request(
+                    "GET",
+                    self.target_url,
+                    session=unverified_session,
+                    verify=False,
+                    allow_redirects=False,
                 )
                 resp = self._follow_redirects_safe(resp, session=unverified_session)
                 self._base_response = resp
@@ -1314,17 +1338,206 @@ class WebScanner(AbstractTool):
                 break
 
             try:
-                current = session.get(
+                # Every hop goes through the pinned, audited request path with
+                # its own identity; a redirect is a fresh destination.
+                current = self._safe_request(
+                    "GET",
                     redirect_url,
-                    timeout=self.timeout,
+                    session=session,
                     allow_redirects=False,  # We handle each hop manually
                 )
+                if current is None:
+                    break
                 redirect_count += 1
             except Exception as e:
                 logger.debug("Redirect follow failed for %s: %s", redirect_url, e)
                 break
 
         return current
+
+    def _network_recorder(self):
+        """The journal-backed recorder for this scanner, or None without a target.
+
+        A scanner that has no engagement has no authoritative journal to write
+        to; the existing scope checks still apply, and the capability report
+        says the path is not fully audited.
+        """
+        if not self.engagement_id:
+            return None
+        try:
+            from runtime.egress_audit import NetworkAuditRecorder
+
+            return NetworkAuditRecorder(
+                self.engagement_id,
+                action_id=getattr(self, "_audit_action_id", "") or "",
+                tool="web_scanner",
+            )
+        except Exception as exc:  # noqa: BLE001 - recorded as a limitation
+            logger.warning("Network audit is unavailable for web_scanner: %s", exc)
+            return None
+
+    def _audit_denied(self, method: str, url: str, verdict) -> None:
+        """Persist a refused request: the denial is evidence, not noise."""
+        from runtime.egress_audit import new_network_request_id
+
+        recorder = self._network_recorder()
+        if recorder is None:
+            return
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        request_id = new_network_request_id()
+        try:
+            recorder.attempted(
+                request_id, host=host, port=int(port), scheme=parsed.scheme,
+                enforcement_source="web_scanner", required=strict_egress_enabled(),
+            )
+            recorder.decision(
+                request_id,
+                allowed=False,
+                reason=getattr(verdict, "reason", "") or "not authorized",
+                host=host,
+                port=int(port),
+                scheme=parsed.scheme,
+                enforcement_source="web_scanner",
+                scope_rule=getattr(verdict, "scope_rule", ""),
+                required=strict_egress_enabled(),
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort outside strict mode
+            logger.warning("Network denial could not be recorded for %s: %s", method, exc)
+
+    def _audit_attempt(self, method: str, url: str, verdict) -> str | None:
+        """Persist the attempt and its decision; return the request identity.
+
+        Returns ``None`` when the audit could not be written. Strict callers
+        treat that as a refusal; compatibility callers proceed and are reported
+        as unaudited.
+        """
+        from runtime.egress_audit import new_network_request_id
+
+        request_id = new_network_request_id()
+        recorder = self._network_recorder()
+        if recorder is None:
+            return None if strict_egress_enabled() else request_id
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        addresses = tuple(getattr(verdict, "addresses", ()) or ()) if verdict else ()
+        candidate = getattr(verdict, "candidate_address", "") if verdict else ""
+        visibility = "connection" if addresses else "invocation"
+        try:
+            recorder.attempted(
+                request_id,
+                host=host,
+                port=int(port),
+                addresses=addresses,
+                candidate_address=candidate,
+                scheme=parsed.scheme,
+                enforcement_source="web_scanner",
+                visibility=visibility,
+                required=strict_egress_enabled(),
+            )
+            recorder.decision(
+                request_id,
+                allowed=True,
+                reason=getattr(verdict, "reason", "") or "target scope check passed",
+                host=host,
+                port=int(port),
+                addresses=addresses,
+                candidate_address=candidate,
+                scheme=parsed.scheme,
+                enforcement_source="web_scanner",
+                visibility=visibility,
+                scope_rule=getattr(verdict, "scope_rule", "") if verdict else "",
+                required=strict_egress_enabled(),
+            )
+        except Exception as exc:  # noqa: BLE001 - a strict caller must refuse
+            logger.warning("Network audit could not record %s %s: %s", method, url, exc)
+            return None
+        return request_id
+
+    def _audit_result(
+        self,
+        request_id: str | None,
+        method: str,
+        url: str,
+        *,
+        outcome: str,
+        status_code: int | None = None,
+        bytes_count: int | None = None,
+        duration_ms: int | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        """Persist the observed outcome; never a body, header or credential.
+
+        In strict mode a failed write sets ``_audit_blocked`` so no further
+        network work proceeds: the lifecycle stays incomplete rather than
+        being treated as successful.
+        """
+        if request_id is None:
+            return
+        recorder = self._network_recorder()
+        if recorder is None:
+            return
+        parsed = urlparse(url)
+        try:
+            recorder.result(
+                request_id,
+                outcome=outcome,
+                status_code=status_code,
+                bytes_count=bytes_count,
+                duration_ms=duration_ms,
+                host=parsed.hostname or "",
+                port=parsed.port or (443 if parsed.scheme == "https" else 80),
+                enforcement_source="web_scanner",
+                error=error,
+            )
+        except Exception as exc:  # noqa: BLE001 - strict mode must stop here
+            logger.warning("Network result could not be recorded for %s: %s", method, exc)
+            if strict_egress_enabled():
+                self._audit_blocked = True
+
+    def _pin_destination(self, method: str, url: str):
+        """Authorize *url* and return the verdict for its pinned candidate.
+
+        One resolution snapshot is taken by the authority and every address in
+        it is validated; the request connects only to the returned candidate.
+        A verdict is always returned: an unparseable URL, a missing authority
+        or an authorization failure is a denial, never an absence of one.
+        """
+        from runtime.egress_authority import (
+            EgressAuthority,
+            EgressRequest,
+            EgressVerdict,
+        )
+
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        scheme = parsed.scheme or "http"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        if not host:
+            return EgressVerdict(False, "the destination has no host", "parse")
+        if not self.engagement_id:
+            if strict_egress_enabled():
+                return EgressVerdict(
+                    False,
+                    "strict egress: no engagement authority is available for this request",
+                    "authority",
+                )
+            logger.warning(
+                "No engagement scope for %s; request is not authorized", url
+            )
+            return EgressVerdict(False, "no engagement scope", "authority")
+        try:
+            verdict = EgressAuthority(self.engagement_id).evaluate(
+                EgressRequest(host, int(port), scheme, "tcp", source="web_scanner")
+            )
+        except Exception as exc:  # noqa: BLE001 - failed authorization is a refusal
+            logger.warning("Egress authority failed for %s: %s", url, exc)
+            return EgressVerdict(False, f"authorization failed: {exc}", "authority")
+        if not verdict.allowed:
+            logger.warning("Egress authority denied %s: %s", url, verdict.reason)
+        return verdict
 
     def _safe_request(
         self, method: str, url: str, session: requests.Session | None = None, **kwargs
@@ -1346,12 +1559,51 @@ class WebScanner(AbstractTool):
         """
         pooled_session = None
         try:
+            if self._audit_blocked and strict_egress_enabled():
+                logger.warning(
+                    "Strict egress: refusing %s %s after an audit write failure",
+                    method,
+                    url,
+                )
+                return None
+            from runtime.egress_report import strict_refuses_path
+
+            _path_refusal = strict_refuses_path("first_party_http")
+            if _path_refusal:
+                # Strict mode refuses a path the capability report does not
+                # mark ENFORCED; it never silently downgrades to static checks.
+                logger.warning("Strict egress refused %s %s: %s", method, url, _path_refusal)
+                return None
             kwargs.setdefault("timeout", self.timeout)
             kwargs.setdefault("verify", self.verify)  # Verify SSL certs by default
 
             # Extract redirect intent — always pass allow_redirects=False to
             # requests so we can manually follow each hop with scope validation.
             follow_redirects = kwargs.pop("allow_redirects", True)
+            # The preflight needs the SSL error itself to report it and retry
+            # without verification; every other caller keeps the plain None.
+            propagate_ssl_error = kwargs.pop("_propagate_ssl_error", False)
+
+            # Authorize the destination and pin this request's socket to the
+            # validated candidate. The hostname still drives Host and TLS SNI.
+            pinned = self._pin_destination(method, url)
+            if not pinned.allowed:
+                self._audit_denied(method, url, pinned)
+                if strict_egress_enabled():
+                    logger.warning(
+                        "Strict egress refused %s %s: %s", method, url, pinned.reason
+                    )
+                return None
+            # One identity per outbound request; the attempt, its decision and
+            # its outcome are durable under it. Only safe metadata is recorded.
+            request_id = self._audit_attempt(method, url, pinned)
+            if request_id is None and strict_egress_enabled():
+                logger.warning(
+                    "Strict egress refused %s %s: the request audit is unavailable",
+                    method,
+                    url,
+                )
+                return None
 
             if session is not None:
                 # Caller supplied a specific session; use it directly.
@@ -1383,6 +1635,13 @@ class WebScanner(AbstractTool):
                     req_session.cookies = self._shared_cookie_jar
                     pooled_session = None
                     session_id = "adhoc"
+
+            # Pooled, explicit and unverified sessions alike must honor the
+            # pin: mount the adapter on whichever session this request uses.
+            if not getattr(req_session, "_argus_pinned", False):
+                for scheme in ("http", "https"):
+                    req_session.mount(f"{scheme}://", pinned_adapter())
+                req_session._argus_pinned = True  # type: ignore[attr-defined]
 
             # If the template session was refreshed while this pooled session
             # was idle, update its headers and re-attach the shared cookie jar.
@@ -1432,7 +1691,40 @@ class WebScanner(AbstractTool):
             # Always disable automatic redirects — we follow them manually
             # with scope validation (H-v3-24 SSRF prevention).
             logger.debug("WebScanner session=%s %s %s", session_id, method, url)
-            resp = req_session.request(method, url, allow_redirects=False, **kwargs)
+            _started = time.monotonic()
+            _parsed_url = urlparse(url)
+            _pin_scope = pinned_connection_scope(
+                _parsed_url.hostname or "",
+                _parsed_url.port or (443 if _parsed_url.scheme == "https" else 80),
+                pinned.candidate_address,
+            )
+            try:
+                with _pin_scope:
+                    resp = req_session.request(
+                        method, url, allow_redirects=False, **kwargs
+                    )
+            except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
+                self._audit_result(
+                    request_id,
+                    method,
+                    url,
+                    outcome="request_failed",
+                    duration_ms=int((time.monotonic() - _started) * 1000),
+                    error=exc,
+                )
+                raise
+            _content = getattr(resp, "content", None)
+            self._audit_result(
+                request_id,
+                method,
+                url,
+                outcome="response_received",
+                status_code=getattr(resp, "status_code", None),
+                bytes_count=(
+                    len(_content) if isinstance(_content, (bytes, bytearray, str)) else None
+                ),
+                duration_ms=int((time.monotonic() - _started) * 1000),
+            )
 
             # Manually follow redirects with scope + private-IP validation
             if resp is not None and follow_redirects:
@@ -1454,6 +1746,12 @@ class WebScanner(AbstractTool):
             urllib3.exceptions.SSLError,
         ) as e:
             logger.debug("Request failed (session=%s): %s", session_id, e)
+            # requests' SSLError is a RequestException, so the SSL case is
+            # decided here rather than in a narrower handler above it.
+            if propagate_ssl_error and isinstance(
+                e, (requests.exceptions.SSLError, urllib3.exceptions.SSLError)
+            ):
+                raise requests.exceptions.SSLError(str(e)) from e
             return None
         finally:
             if pooled_session is not None and self._session_pool is not None:
@@ -4084,9 +4382,16 @@ class WebScanner(AbstractTool):
                     self.target_url, template.format(id=other_id).lstrip("/")
                 )
                 try:
-                    resp = merchant_session.get(
-                        url, timeout=self.timeout, verify=self.verify
+                    # Explicit authenticated session, same pinned/audited path:
+                    # a session with its own headers is not a bypass.
+                    resp = self._safe_request(
+                        "GET",
+                        url,
+                        session=merchant_session,
+                        verify=self.verify,
                     )
+                    if resp is None:
+                        continue
                 except requests.RequestException:
                     continue
                 if resp.status_code != 200:
@@ -5116,7 +5421,26 @@ class WebScanner(AbstractTool):
         ssock = None
 
         try:
-            sock = socket.create_connection((hostname, port), timeout=self.timeout)
+            # The raw TLS probe is an outbound connection like any other: it is
+            # authorized against the same authority and pinned to a validated
+            # address, not resolved independently by the socket layer.
+            from runtime.egress_authority import (
+                EgressAuthority,
+                EgressRequest,
+                connect_pinned,
+            )
+
+            verdict = EgressAuthority(self.engagement_id or None).evaluate(
+                EgressRequest(hostname, int(port), "https", "tcp", source="web_scanner.ssl_probe")
+            )
+            if not verdict.allowed:
+                logger.warning("SSL probe refused for %s:%s: %s", hostname, port, verdict.reason)
+                return
+            pinned = connect_pinned(verdict.addresses, int(port), timeout=self.timeout)
+            if pinned is None:
+                logger.warning("SSL probe could not connect to a validated address for %s", hostname)
+                return
+            sock, _peer = pinned
             ssock = context.wrap_socket(sock, server_hostname=hostname)
 
             try:

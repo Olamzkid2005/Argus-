@@ -232,11 +232,27 @@ except Exception:
 
     assert outcome.isolation["target_only_network_enforced"] is True
     assert outcome.isolation["egress_enforcement"] == "seccomp"
+    # The authorized connection contributes a pre-connect decision and an
+    # observed result; the two refused attempts contribute denials only.
     assert [item["decision"] for item in outcome.egress_decisions] == [
+        "allow",
         "allow",
         "deny",
         "deny",
     ]
+    assert [item["kind"] for item in outcome.egress_decisions] == [
+        "decision",
+        "result",
+        "decision",
+        "decision",
+    ]
+    assert outcome.egress_decisions[0]["connected_ip"] == ""
+    assert outcome.egress_decisions[1]["connected_ip"] == "127.0.0.1"
+    assert all(
+        item["connected_ip"] == ""
+        for item in outcome.egress_decisions
+        if item["kind"] == "decision"
+    )
 
 
 def test_linux_broker_denies_a_resolved_address_even_when_the_host_is_allowed(

@@ -523,3 +523,119 @@ def test_cli_timeline_is_read_only(journal, monkeypatch, capsys, tmp_path):
     assert "Inspection only" in captured.out
     assert "agent_started" in captured.out
     assert "does not replay" in captured.out
+
+
+# --- network request lifecycle ----------------------------------------------
+
+
+def _network(journal, request_id: str, phase: str, **payload):
+    return journal.append(
+        ENGAGEMENT,
+        "network_request",
+        phase=phase,
+        action_id="action-net",
+        tool="web_scanner",
+        payload={"network_request_id": request_id, **payload},
+    )
+
+
+class TestNetworkRequestLifecycle:
+    """A request is only complete when a terminal step says so."""
+
+    def test_attempted_without_terminal_result_is_inconclusive(self, journal):
+        _network(journal, "req-1", "attempted", host="api.test", port=443)
+
+        timeline = build_execution_timeline(ENGAGEMENT, journal)
+
+        assert timeline.network_requests[0]["status"] == INCONCLUSIVE
+        assert timeline.summary["network_incomplete"] == 1
+
+    def test_allowed_without_terminal_result_is_inconclusive(self, journal):
+        _network(journal, "req-1", "attempted", host="api.test", port=443)
+        _network(
+            journal, "req-1", "allowed", host="api.test", port=443, decision="allow"
+        )
+
+        timeline = build_execution_timeline(ENGAGEMENT, journal)
+
+        assert timeline.network_requests[0]["status"] == INCONCLUSIVE
+        assert timeline.network_requests[0]["decision"] == "allow"
+
+    def test_completed_lifecycle_is_completed(self, journal):
+        _network(journal, "req-1", "attempted", host="api.test", port=443)
+        _network(
+            journal, "req-1", "allowed", host="api.test", port=443, decision="allow"
+        )
+        _network(
+            journal,
+            "req-1",
+            "completed",
+            host="api.test",
+            port=443,
+            outcome="response_received",
+            status_code=200,
+        )
+
+        timeline = build_execution_timeline(ENGAGEMENT, journal)
+
+        item = timeline.network_requests[0]
+        assert item["status"] == "completed"
+        assert item["status_code"] == 200
+        assert timeline.summary["network_incomplete"] == 0
+
+    def test_denied_request_is_denied(self, journal):
+        _network(journal, "req-1", "attempted", host="api.test", port=443)
+        _network(
+            journal, "req-1", "denied", host="api.test", port=443, decision="deny"
+        )
+
+        timeline = build_execution_timeline(ENGAGEMENT, journal)
+
+        assert timeline.network_requests[0]["status"] == "denied"
+        assert timeline.summary["network_denied"] == 1
+
+    def test_legacy_egress_with_the_same_identity_is_deduplicated(self, journal):
+        continuity = _session(journal)
+        action = _action(continuity)
+        # The legacy AEE verdict and its network_request counterpart are one
+        # logical connection and must not be counted twice.
+        journal.append(
+            ENGAGEMENT,
+            EGRESS_DECISION,
+            phase="recon",
+            action_id=action.action_id,
+            tool="aee_execute_script",
+            payload={
+                "host": "api.test",
+                "port": 443,
+                "protocol": "https",
+                "decision": "allow",
+                "reason": "authorized",
+                "network_request_id": "shared-id",
+            },
+        )
+        _network(
+            journal, "shared-id", "allowed", host="api.test", port=443, decision="allow"
+        )
+        _network(
+            journal,
+            "shared-id",
+            "completed",
+            host="api.test",
+            port=443,
+            outcome="connected",
+        )
+
+        timeline = build_execution_timeline(ENGAGEMENT, journal)
+
+        assert len(timeline.actions[0].egress) == 0
+        assert len(timeline.network_requests) == 1
+        assert timeline.summary["egress_decisions"] == 0
+
+    def test_building_the_timeline_does_not_mutate_the_journal(self, journal):
+        _network(journal, "req-1", "attempted", host="api.test", port=443)
+        before = len(journal.events(ENGAGEMENT))
+
+        build_execution_timeline(ENGAGEMENT, journal)
+
+        assert len(journal.events(ENGAGEMENT)) == before

@@ -36,11 +36,13 @@ from agent.continuity_repository import (
     EVENT_TYPES,
     HYPOTHESIS_RECORDED,
     LLM_DECISION,
+    NETWORK_REQUEST,
     OBSERVATION_RECORDED,
     PLAN_RECORDED,
     PLAN_STEP_SKIPPED,
     REDACTED,
     TOOL_COMPLETED,
+    TOOL_INVOCATION,
     TOOL_STARTED,
     ContinuityUnavailable,
     PostgresContinuityJournal,
@@ -213,6 +215,16 @@ def test_all_declared_event_types_are_recordable(journal):
             "port": 443,
             "protocol": "https",
         },
+        NETWORK_REQUEST: {
+            "network_request_id": "req-1",
+            "decision": "allow",
+            "host": "api.test",
+            "port": 443,
+        },
+        TOOL_INVOCATION: {
+            "invocation_id": "inv-1",
+            "decision": "allow",
+        },
         CONTEXT_SUBMITTED: {"context_chars": 1200},
         CONTEXT_COMPACTED: {"summary": "recon done", "covered_through_sequence": 1},
         AGENT_PAUSED: {"reason": "worker lost"},
@@ -231,8 +243,10 @@ def test_all_declared_event_types_are_recordable(journal):
         journal.append(
             "ENG-1",
             event_type,
+            phase="allowed" if event_type == NETWORK_REQUEST else "",
             tool="nuclei"
-            if event_type in (LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED, ACTION_AMBIGUOUS)
+            if event_type
+            in (LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED, ACTION_AMBIGUOUS, TOOL_INVOCATION)
             else "",
             action_id="a-1"
             if event_type in (TOOL_STARTED, TOOL_COMPLETED, OBSERVATION_RECORDED)
@@ -614,6 +628,10 @@ def test_factory_falls_back_to_sqlite_without_a_database(monkeypatch, tmp_path):
     monkeypatch.delenv("ARGUS_LOCAL_MODE", raising=False)
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "fallback.db"))
+    # The journal is process-wide and the session fixture may already have
+    # built one, so the factory must start from a clean cache here; otherwise
+    # this asserts the cached path and depends on collection order.
+    reset_continuity_journal()
     journal = get_continuity_journal()
     try:
         assert journal.backend == "sqlite"

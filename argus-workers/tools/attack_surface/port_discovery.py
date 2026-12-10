@@ -49,7 +49,17 @@ class PortDiscovery:
         return sorted(ports.values(), key=lambda p: p.get("port", 0))
 
     def _run_naabu_direct(self, host: str, timeout: int) -> list[dict]:
-        """Fallback: run naabu via direct subprocess when no tool_runner."""
+        """Fallback: run naabu via direct subprocess when no tool_runner.
+
+        This path has no pre-spawn policy, scope or audit boundary. Strict
+        egress refuses it; compatibility mode records that it ran unconfined.
+        """
+        from runtime.egress_transports import direct_execution_block
+
+        block = direct_execution_block("naabu")
+        if block:
+            logger.warning("Direct naabu execution refused: %s", block)
+            return []
         try:
             result = subprocess.run(
                 ["naabu", "-host", host, "-json", "-silent"],

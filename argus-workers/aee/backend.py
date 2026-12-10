@@ -55,6 +55,16 @@ _READ_CHUNK = 16384
 _DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 
+def _egress_report_summary() -> dict[str, Any]:
+    """Path-to-status map from the capability report, or a safe empty map."""
+    try:
+        from runtime.egress_report import build_egress_report
+
+        return build_egress_report().summary()
+    except Exception:  # noqa: BLE001 - reporting must never break execution
+        return {}
+
+
 @dataclass
 class BackendCapabilities:
     """What a backend actually enforces on this host."""
@@ -271,6 +281,10 @@ class RestrictedSubprocessBackend(ExecutionBackend):
                     "POSIX limits are applied before exec where the platform "
                     "supports them; the child cannot report a refused limit"
                 ),
+                # Every network path's honest status (ENFORCED / PARTIAL /
+                # STATIC_ONLY / UNSUPPORTED / FAILED), so a caller can never
+                # confuse argument validation with a network boundary.
+                "egress_report": _egress_report_summary(),
             },
         )
 

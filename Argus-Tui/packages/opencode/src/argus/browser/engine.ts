@@ -10,6 +10,26 @@ import { existsSync, mkdirSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 
+/**
+ * Whether the operator requires strict egress for this run.
+ *
+ * Read from the environment only: an agent or a page cannot turn it off.
+ */
+export function strictEgressEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = (env.ARGUS_STRICT_EGRESS ?? "").trim().toLowerCase()
+  return ["1", "true", "yes", "on"].includes(value)
+}
+
+/**
+ * Whether Chromium's real network traffic is confined by an OS-level boundary
+ * with a durable journal bridge. Playwright route interception is not one, so
+ * this is false until such a boundary exists; the capability report says the
+ * browser path is PARTIAL for the same reason.
+ */
+export function browserBoundaryEnforced(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.ARGUS_BROWSER_EGRESS_ENFORCED ?? "").trim().toLowerCase() === "1"
+}
+
 // ── Stealth: Realistic viewport size pool ──
 // Common desktop viewport sizes collected from real user analytics.
 // Randomly selected per context to avoid a fixed viewport fingerprint.
@@ -195,6 +215,9 @@ export class PlaywrightEngine implements BrowserEngine {
       permissions: ["geolocation"],
       // Disable proxy auto-config to prevent PAC-related leaks
       bypassCSP: false,
+      // A service worker runs outside the page's request interception: its
+      // fetches would bypass the context route guard entirely.
+      serviceWorkers: "block" as const,
       // Reduce automation fingerprints
       colorScheme: "light",
       reducedMotion: "no-preference",
@@ -242,6 +265,31 @@ export class PlaywrightEngine implements BrowserEngine {
     // keeps session cookies and `Authorization` headers off an out-of-scope
     // host — the request is stopped before the browser reads them.
     await this.context.route("**/*", (route) => this.guardRequest(route))
+
+    // WebSocket handshakes are not HTTP requests and do not pass through the
+    // route guard; without this a page could open an unauthorized socket.
+    // Older Playwright builds do not implement it, and then the capability
+    // report must not claim WebSocket coverage.
+    if (typeof this.context.routeWebSocket === "function") {
+      await this.context.routeWebSocket("**/*", (ws) => {
+        const url = ws.url()
+        // A socket is authorized as the origin it connects to: ws is the plain
+        // form of http and wss the secure form of https.
+        const asOrigin = url.replace(/^ws(s?):\/\//i, "http$1://")
+        const decision = isScopeableUrl(asOrigin)
+          ? this.scope.authorize(asOrigin)
+          : { authorized: false, reason: `unsupported scheme ${url.split(":", 1)[0]}` }
+        if (decision.authorized) {
+          ws.connectToServer()
+          return
+        }
+        this.scope.recordViolation(url, decision.reason, false)
+        // Closing without connecting is the only refusal a WebSocket route has.
+        ws.close({ code: 1008, reason: "blocked by scope" }).catch((error: unknown) => {
+          console.error(`[browser-scope] could not close websocket ${url}: ${String(error)}`)
+        })
+      })
+    }
 
     // ── Stealth: Apply comprehensive patches to remove automation fingerprints ──
     // Removes navigator.webdriver property, overrides navigator.plugins length,
@@ -533,10 +581,18 @@ export class PlaywrightEngine implements BrowserEngine {
     const request = route.request()
     const url = request.url()
 
-    // data:/blob:/about: subresources are local to the page and carry no
-    // session to another host; only network URLs are scope decisions.
+    // Only http(s) is a network request the scope can decide. Everything else
+    // is refused: `file:` reaches the local filesystem, and data:/blob: are
+    // harmless only because nothing else can load them, which is not a reason
+    // to let an unsupported scheme through the guard.
     if (!isScopeableUrl(url)) {
-      await route.continue().catch(() => {})
+      const scheme = (url.split(":", 1)[0] || "").toLowerCase()
+      if (scheme === "data" || scheme === "blob" || scheme === "about") {
+        await route.continue().catch(() => {})
+        return
+      }
+      this.scope.recordViolation(url, `unsupported scheme ${scheme || "?"}`, false)
+      await this._abort(route)
       return
     }
 
@@ -558,21 +614,44 @@ export class PlaywrightEngine implements BrowserEngine {
       await route.continue().catch(() => {})
       return
     }
-    await route.abort("blockedbyclient").catch(() => {})
+    await this._abort(route)
+  }
+
+  /** Abort a request, recording the failure instead of swallowing it.
+   *
+   * A silent `.catch(() => {})` on an abort is how a request the guard meant
+   * to stop can proceed unnoticed. The failure is logged and kept as a
+   * violation so it is visible in the run's report.
+   */
+  private async _abort(route: Route): Promise<void> {
+    try {
+      await route.abort("blockedbyclient")
+    } catch (error) {
+      const url = route.request().url()
+      this.scope.recordViolation(url, `abort failed: ${String(error)}`, false)
+      console.error(`[browser-scope] could not abort ${url}: ${String(error)}`)
+    }
   }
 
   async navigate(url: string): Promise<Page> {
     if (!this.context) throw new Error("No browser context")
 
-    // A run with no explicit entries is authorized for its own target: the
-    // first navigation names that origin, and every later request must stay on
-    // it. With entries, the decision is theirs (plus a pinned engagement
-    // target), so an out-of-scope URL is refused before a page is created and
-    // before any request — or any session header — leaves the process.
-    if (this.scope.entries.length === 0 && !this.scope.pinnedOrigin) {
-      this.scope.pinOrigin(url)
+    // Strict mode refuses a path whose boundary is not ENFORCED. Browser
+    // routing is not an OS-level network boundary, so strict refuses it here
+    // rather than letting it proceed as if it were.
+    if (strictEgressEnabled() && !browserBoundaryEnforced()) {
+      const reason =
+        "strict egress: browser network confinement is unavailable " +
+        "(route interception is not an OS-level boundary and no durable journal bridge exists)"
+      this.scope.recordViolation(url, reason, true)
+      throw new BrowserScopeError(url, reason)
     }
 
+    // A run with no explicit entries has no authorized origin at all, and the
+    // first navigation does not get to name one: whatever URL a finding or a
+    // redirect chain mentions would then authorize itself. It is refused
+    // before a page is created and before any request (or session header)
+    // leaves the process. With entries, the decision is theirs.
     const decision = this.scope.authorize(url)
     if (!decision.authorized && this.scope.mode === "enforce") {
       this.scope.recordViolation(url, decision.reason, true)
