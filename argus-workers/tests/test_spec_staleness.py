@@ -307,3 +307,63 @@ def test_live_hook_ignores_an_unrelated_failure(engaged_service, contract):
     stored = service.store.get(TENANT, seeded.experience_id)
     assert stored.state == "verified"
     assert stored.failure_count == 0
+
+
+def test_live_hook_ignores_a_different_tool_after_recall(engaged_service, contract):
+    """A failure after recall is not proof it belonged to the procedure."""
+    service, engagement_id = engaged_service
+    seeded = service.learn_now(tenant_id=TENANT, submission=_verified(contract)).record
+    agent = _agent(service, engagement_id)
+    agent._spec_recall(seeded.objective)
+    assert agent._spec_recalled_experience_id == seeded.experience_id
+    # sqlmap is not a step of the recalled nmap/enum4linux procedure.
+    agent._spec_learn(_action("sqlmap"), _failed_result("sqlmap", "the payload was rejected"))
+    assert service.drain(timeout=5)
+    stored = service.store.get(TENANT, seeded.experience_id)
+    assert stored.state == "verified"
+    assert stored.failure_count == 0
+
+
+def test_live_hook_ignores_a_blocked_replay(engaged_service, contract):
+    service, engagement_id = engaged_service
+    seeded = service.learn_now(tenant_id=TENANT, submission=_verified(contract)).record
+    agent = _agent(service, engagement_id)
+    agent._spec_recall(seeded.objective)
+    agent._spec_learn(
+        _action("nmap"), _failed_result("nmap", "blocked by scope: target is out of scope")
+    )
+    assert service.drain(timeout=5)
+    stored = service.store.get(TENANT, seeded.experience_id)
+    assert stored.state == "verified"
+
+
+def test_live_hook_ignores_an_infrastructure_failure(engaged_service, contract):
+    service, engagement_id = engaged_service
+    seeded = service.learn_now(tenant_id=TENANT, submission=_verified(contract)).record
+    agent = _agent(service, engagement_id)
+    agent._spec_recall(seeded.objective)
+    agent._spec_learn(
+        _action("nmap"), _failed_result("nmap", "temporarily unavailable: network unreachable")
+    )
+    assert service.drain(timeout=5)
+    stored = service.store.get(TENANT, seeded.experience_id)
+    assert stored.state == "verified"
+
+
+def test_failure_attributed_to_one_procedure_does_not_stale_a_sibling(
+    engaged_service, contract
+):
+    service, engagement_id = engaged_service
+    first = service.learn_now(tenant_id=TENANT, submission=_verified(contract)).record
+    second = service.learn_now(
+        tenant_id=TENANT,
+        submission=_verified(contract, action="a-2", objective="escalate privileges"),
+    ).record
+    agent = _agent(service, engagement_id)
+    agent._spec_recall(first.objective)
+    agent._spec_learn(_action("nmap"), _failed_result("nmap", "the rule was patched"))
+    assert service.drain(timeout=5)
+    # Both share the objective; only the recalled procedure is stale.
+    assert service.store.get(TENANT, first.experience_id).state == "stale"
+    sibling = service.store.get(TENANT, second.experience_id)
+    assert sibling is None or sibling.state in ("verified", "revalidated")

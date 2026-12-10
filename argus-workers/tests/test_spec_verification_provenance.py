@@ -257,6 +257,23 @@ def test_verifier_sourced_proof_is_accepted(store, contract):
     assert decision.record.is_reusable
 
 
+def test_fabricated_verification_result_id_is_rejected(store, contract):
+    """A cited persisted row that does not exist is metadata, not experience."""
+    submission = _submission_from_finding(_promoted(contract))
+    submission.verification_result_id = "00000000-0000-0000-0000-000000000000"
+    decision = SpecLearner(store).submit(submission, tenant_id=TENANT)
+    assert not (decision.record and decision.record.is_reusable)
+    assert "authoritative verification" in decision.reason
+
+
+def test_missing_local_verification_store_fails_closed(store, contract):
+    """Local mode has no authoritative verification table: never reusable."""
+    submission = _submission_from_finding(_promoted(contract))
+    submission.verification_result_id = "any-id"
+    decision = SpecLearner(store).submit(submission, tenant_id=TENANT)
+    assert not (decision.record and decision.record.is_reusable)
+
+
 def test_unverified_finding_never_becomes_reusable(store, contract):
     """A promoter result that stopped at PENDING is diagnostic history."""
     finding = {

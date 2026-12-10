@@ -590,6 +590,74 @@ def test_orderly_shutdown_learns_accepted_work(store, contract):
     assert len(store.list_all(TENANT, limit=10)) == 3
 
 
+def test_concurrent_variants_never_overwrite_the_winning_lineage_pointer(tmp_path):
+    """Two variants racing against one parent keep one deterministic winner."""
+    store = _SQLiteSpecStore(str(tmp_path / "lineage.db"))
+    parent = ExperienceRecord(
+        tenant_id=TENANT,
+        objective="same objective",
+        category="privilege-escalation",
+        source_engagement_id="",
+        state="verified",
+        independently_verified=True,
+    )
+    store.save(parent)
+    variants = [
+        ExperienceRecord(
+            tenant_id=TENANT,
+            objective="same objective",
+            category="privilege-escalation",
+            source_engagement_id="",
+            variant_of=parent.experience_id,
+            state="verified",
+            independently_verified=True,
+        )
+        for _ in range(6)
+    ]
+    for variant in variants:
+        store.save(variant)
+    results: list[bool] = []
+    lock = threading.Lock()
+
+    def claim(variant):
+        won = store.set_superseded_by_if_empty(
+            TENANT, parent.experience_id, variant.experience_id
+        )
+        with lock:
+            results.append(won)
+
+    threads = [threading.Thread(target=claim, args=(v,)) for v in variants]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sum(1 for won in results if won) == 1
+    loaded = store.get(TENANT, parent.experience_id)
+    winners = [v for v in variants if v.experience_id == loaded.superseded_by]
+    assert len(winners) == 1
+    # All variant rows survive; the loser did not overwrite lineage.
+    assert all(store.get(TENANT, v.experience_id) is not None for v in variants)
+
+
+def test_redaction_strips_url_queries_fragments_and_dynamic_ids():
+    from spec.redaction import sanitize_text
+
+    text = sanitize_text(
+        "https://customer.example.com/users/12345/reset-link?token=abc#frag "
+        "and https://user:pass@host.example.com/admin/"
+        "550e8400-e29b-41d4-a716-446655440000"
+    )
+    assert "token=abc" not in text
+    assert "frag" not in text
+    assert "12345" not in text
+    assert "user:pass" not in text
+    assert "550e8400-e29b-41d4-a716-446655440000" not in text
+    # The safe route shape survives.
+    assert "/users/<id>/reset-link" in text
+    assert "/admin/<uuid>" in text
+
+
 def test_shutdown_counts_undrained_work_instead_of_losing_it_silently(
     store, contract, monkeypatch
 ):

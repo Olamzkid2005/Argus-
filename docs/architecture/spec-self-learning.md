@@ -256,3 +256,99 @@ cannot be drained is counted as dropped rather than lost silently. The queue is
 bounded and drops rather than blocking an assessment. Submission-key
 idempotency and counter updates are atomic in the database, so concurrent
 workers neither duplicate a submission nor lose an increment.
+
+## Authoritative persisted verification (remediation)
+
+The verification path now carries the authoritative `verification_results.id`
+onto the promoted finding (`tools/verification_agent.py`) and through the
+canonical proof block into `OutcomeSubmission.verification_result_id`. When a
+submission cites that id, `spec/verification_authority.py` loads the row and
+checks, against the *persisted* record rather than the caller's copy:
+
+- it exists in the authoritative verification store;
+- its `engagement_id` is the submitting/evidence engagement;
+- its `proof_status` is `reproduced` and matches the submission;
+- its contract id/version and verifier id/version match the shared catalogue;
+- its verification timestamp is a real instant;
+- every cited evidence reference belongs to that row.
+
+A cited id that is missing, unreadable or disagrees fails closed: the
+submission is recorded as diagnostic history at most and never becomes
+reusable. The canonical verifier-provenance checks described above remain in
+force on top of this record check; they are complementary, not replacements.
+
+**Local-mode limitation.** The supported SQLite local schema does not contain
+`verification_results`; the PostgreSQL engagement store is the authority. A
+local submission that cites a verification id therefore fails closed
+(`VerificationRecordUnavailable`) rather than inventing a local trust
+mechanism. Local mode can still record diagnostic history. It cannot promote
+an experience to reusable from local data alone. Deployments that require
+local reusable experience must run SPEC against PostgreSQL.
+
+## Tenant derivation and fail-closed behaviour (remediation)
+
+`SpecLearner.submit()` independently resolves the tenant of
+`submission.engagement_id` through `resolve_engagement_tenant()` and compares
+it with the tenant supplied by the service. A resolved disagreement refuses the
+entire write (no reusable *and* no diagnostic row under the wrong tenant). An
+empty tenant is refused, not treated as "all tenants".
+
+`_tenant_owns_evidence()` no longer treats an unresolved owner as acceptable:
+an evidence engagement that cannot be resolved authoritatively is a refusal,
+and its owner must equal the submitting engagement's tenant. Evidence from a
+different engagement is never accepted on the submitting engagement's word.
+
+**Enforcement in both backends.** Migration 055's PostgreSQL trigger now
+requires both `source_engagement_id` and `evidence_engagement_id` to name an
+engagement owned by the row's `org_id`; a NULL `org_id` no longer satisfies the
+check, and a row that names an engagement without a tenant is refused. The
+SQLite store installs an equivalent trigger whenever the local `engagements`
+table exists, so local mode is not protected only by Python checks. A trigger
+violation is surfaced as a refusal, never mistaken for an idempotent duplicate.
+
+## Procedure-step failure attribution (remediation)
+
+A recalled experience is no longer staled merely because a tool call failed
+after recall. `_spec_failure_attributable()` requires the failed action to be a
+step of the recalled procedure (tool and stage), the same objective/replay
+context, and a genuinely evidential failure. Blocked/scope-refused dispatches,
+missing binaries, invalid arguments, timeouts and network/dependency failures
+are classified as inconclusive or infrastructure and never stale a procedure.
+`_note_failure_for_matching_success()` re-checks the same rule in the learner,
+so a direct caller cannot bypass attribution. Stale transitions remain
+tenant-scoped.
+
+## Environment facts and unknown applicability (remediation)
+
+The ReAct hooks build an `EnvironmentProfile` from facts Argus actually knows
+(recon tech stack for service/version and OS hints, authentication state for
+initial access, the available tool set). Platform, privilege level and service
+version are left empty when unknown; they are never inferred from a stored
+procedure. The matcher treats an empty current value as *unknown* (a reported
+difference, not a match) and caps confidence when compatibility rests only on
+unknowns.
+
+Stored `configuration_assumptions` are only hard constraints when explicitly
+prefixed `required:`, `essential:` or `must:`. Descriptive notes are reported
+as differences and never become authorization or exclusion rules.
+
+## Concurrent variant lineage (remediation)
+
+`SpecStore.set_superseded_by_if_empty(tenant_id, parent_id, variant_id)` writes
+the forward pointer only when it is still unset. SQLite serializes the
+read-modify-write in one `BEGIN IMMEDIATE` transaction; PostgreSQL locks the
+parent row with `SELECT ... FOR UPDATE`. Both update the indexed column and the
+JSON document in the same transaction. Competing variants may all keep their
+rows, but only one wins the pointer and a stale in-memory parent can never
+overwrite a newer lineage update.
+
+## Target-specific URL sanitization (remediation)
+
+`sanitize_text()` keeps the reusable route shape but removes the
+customer-specific part: URL userinfo (embedded credentials) is dropped, query
+strings and fragments are removed entirely, numeric ids and UUIDs become
+`<id>`/`<uuid>`, opaque token-like segments become `<opaque>`, and emails,
+phone numbers and long identifiers are generalized. Static route words such as
+`/users/` and `/reset-link` survive. Inline `token=`, `api_key:` and bearer
+values are redacted as well. Sanitization still runs before the in-memory
+action history is written, at persistence and again at recall.
