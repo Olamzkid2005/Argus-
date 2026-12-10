@@ -6,7 +6,7 @@ import { packageProvenance, resolveTargetUrl } from "../../evidence/custody"
 import { randomUUID, createHash } from "crypto"
 import { tmpdir } from "os"
 import { join } from "path"
-import { existsSync, mkdirSync, rmSync } from "fs"
+import { existsSync, mkdirSync, rmSync, readdirSync } from "fs"
 
 /**
  * SSRF Verifier — probes SSRF-vulnerable endpoints against an attacker-controlled
@@ -29,6 +29,7 @@ export class SSRFVerifier implements VerificationScenario {
   private capturedResponses: string[] = []
   private capturedRequests: string[] = []
   private harDir: string | null = null
+  private videoDir: string | null = null
   private probeEndpoint = ""
   private probeResults: { url: string; status: number; bodyPreview: string }[] = []
   private probesAttempted = 0
@@ -100,18 +101,23 @@ export class SSRFVerifier implements VerificationScenario {
     await this.engine.launch()
     this.harDir = join(tmpdir(), `argus-har-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
     mkdirSync(this.harDir, { recursive: true })
+    this.videoDir = join(tmpdir(), `argus-video-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+    mkdirSync(this.videoDir, { recursive: true })
     this.logs.push(`SSRF verifier setup complete — probing endpoint: ${this.probeEndpoint}`)
   }
 
   async cleanup(): Promise<void> {
     await this.engine.close()
+    if (this.videoDir && existsSync(this.videoDir)) {
+      try { rmSync(this.videoDir, { recursive: true, force: true }) } catch { /* best-effort cleanup */ }
+    }
     if (this.harDir && existsSync(this.harDir)) {
       try { rmSync(this.harDir, { recursive: true, force: true }) } catch { /* best-effort */ }
     }
   }
 
   async execute(): Promise<void> {
-    await this.engine.createContext({ harDir: this.harDir ?? undefined } as any)
+    await this.engine.createContext({ harDir: this.harDir ?? undefined, captureHar: this.collector?.capturesHar ?? false, videoDir: this.videoDir ?? undefined, captureVideo: this.collector?.capturesVideo ?? false })
 
     // Probe: Send each SSRF payload THROUGH the vulnerable endpoint
     // so the TARGET SERVER makes the internal request, not the browser.
@@ -251,7 +257,7 @@ export class SSRFVerifier implements VerificationScenario {
     return 0.65  // Internal endpoint responded but no sensitive data confirmed
   }
 
-  async collectEvidence(): Promise<EvidencePackage> {
+  async collectEvidence(confidence: Confidence = Confidence.INFORMATIONAL): Promise<EvidencePackage> {
     const collectedArtifacts: import("../../evidence/types").ArtifactEntry[] = []
     let computedHash = ""
     let manifest: import("../../evidence/types").EvidenceManifest | null = null
@@ -263,7 +269,7 @@ export class SSRFVerifier implements VerificationScenario {
       target_url: resolveTargetUrl(this.targetUrl, this.ssrfEndpoint),
       parent_finding_id: this.findingId,
     }
-    if (this.collector && this.engagementId && this.findingId) {
+    if (this.collector && this.engagementId && this.findingId && (typeof this.collector.shouldCapture !== "function" || this.collector.shouldCapture(confidence))) {
       for (const shot of this.capturedScreenshots) {
         const entry = await this.collector.captureScreenshot(this.engagementId, this.findingId, shot.data).catch(() => null)
         if (entry) collectedArtifacts.push(entry)
@@ -280,6 +286,14 @@ export class SSRFVerifier implements VerificationScenario {
         const harArtifacts = await this.collector.ingestHarFiles(this.engagementId, this.findingId, this.harDir).catch(() => [])
         collectedArtifacts.push(...harArtifacts)
       }
+      if (this.videoDir && existsSync(this.videoDir)) {
+        const videoFiles = readdirSync(this.videoDir).filter((file) => file.endsWith(".webm")).sort()
+        for (const videoFile of videoFiles) {
+          const entry = await this.collector.saveVideo(this.engagementId, this.findingId, join(this.videoDir, videoFile)).catch(() => null)
+          if (entry) collectedArtifacts.push(entry)
+        }
+      }
+
       manifest = await this.collector.createPackage(this.engagementId, this.findingId, collectedArtifacts, custody).catch(() => null)
       if (manifest) computedHash = manifest.package_hash
     }

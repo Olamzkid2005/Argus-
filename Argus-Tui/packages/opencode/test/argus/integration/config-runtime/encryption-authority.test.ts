@@ -6,7 +6,7 @@
  * overlay now exposes only the latter, and a save refreshes the in-memory flag.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "fs"
+import { mkdtempSync, realpathSync, rmSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { setConfigPaths } from "../../../../src/argus/config/paths"
@@ -17,7 +17,7 @@ let dir: string
 let saved: boolean
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "encryption-authority-"))
+  dir = realpathSync(mkdtempSync(join(tmpdir(), "encryption-authority-")))
   saved = EngagementStore.encryptionEnabled
   setConfigPaths({ user: join(dir, "user", "config.yaml"), project: join(dir, "project", "argus.config.yaml") })
 })

@@ -92,8 +92,14 @@ export interface BrowserEngineOptions {
   locale?: string
   /** Timezone override. Default: America/New_York */
   timezoneId?: string
-  /** Directory to store HAR files. When set, HAR capture is enabled. */
+  /** Directory to store HAR files. Recording also requires captureHar=true. */
   harDir?: string
+  /** Evidence-policy gate for HAR recording. Defaults to false (no recording). */
+  captureHar?: boolean
+  /** Directory for Playwright videos. Recording also requires captureVideo=true. */
+  videoDir?: string
+  /** Evidence-policy gate for video recording. Defaults to false. */
+  captureVideo?: boolean
   /** Disable random viewport jitter. Default: false */
   disableViewportJitter?: boolean
   /** Disable mouse movement simulation. Default: false */
@@ -208,8 +214,9 @@ export class PlaywrightEngine implements BrowserEngine {
       },
     }
 
-    // Enable HAR capture when harDir is provided
-    if (options?.harDir) {
+    // HAR is a privacy-sensitive capture mode: a caller-supplied directory is
+    // not sufficient authorization. Production evidence config must opt in.
+    if (options?.harDir && options.captureHar === true) {
       if (!existsSync(options.harDir)) {
         mkdirSync(options.harDir, { recursive: true })
       }
@@ -220,6 +227,16 @@ export class PlaywrightEngine implements BrowserEngine {
       ctxOptions.recordHar = {
         path: this.harPath,
         content: "embed" as const,  // Embed request/response bodies directly
+      }
+    }
+
+    if (options?.videoDir && options.captureVideo === true) {
+      if (!existsSync(options.videoDir)) {
+        mkdirSync(options.videoDir, { recursive: true })
+      }
+      ctxOptions.recordVideo = {
+        dir: options.videoDir,
+        size: viewport,
       }
     }
 

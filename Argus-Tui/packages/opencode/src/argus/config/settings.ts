@@ -33,7 +33,7 @@ import {
   writeFileSync,
 } from "fs"
 import { randomBytes } from "crypto"
-import { dirname, join } from "path"
+import { dirname, join, resolve } from "path"
 import { parseDocument, type Document } from "yaml"
 import { Feature } from "./feature-flags"
 import { projectConfigPath, userConfigPath } from "./paths"
@@ -474,24 +474,21 @@ export function writeSetting(
   value: string,
   configPath?: string,
 ): WriteResult {
-  const path = configPath ?? scopePath(scope)
+  const path = resolve(configPath ?? scopePath(scope))
   if (/\.env$|(^|[\\/])\.env|credentials/i.test(path)) {
     throw new ConfigWriteError(`Refusing to write configuration to ${path} (credentials/environment file)`)
   }
-  // A symlinked config would redirect the write outside the intended
-  // directory (e.g. into a dotenv or credentials file elsewhere).
-  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
-    throw new ConfigWriteError(`Refusing to write through the symlink at ${path}`)
-  }
+  assertNoSymlinkedPath(path)
 
-  // Read-modify-write with a compare-before-replace retry. Two saves of
-  // different settings can race (the overlay is async around the write, and a
-  // CLI process may write too); without the re-check, the later save would
-  // write a document built from stale contents and silently drop the other's
-  // change. Each retry re-reads and re-applies the edit on top of the winner.
-  // The window between the final read and the atomic rename remains, which is
-  // why the rename (not a partial write) is the last step.
-  for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+  // Serialize the whole read-modify-write across processes. The former
+  // compare-before-rename retry still had a window between its final read
+  // and rename where another process could publish a different document and
+  // then be overwritten. The lock removes that window for cooperating Argus
+  // writers; the atomic rename still prevents a partial destination file if
+  // a non-cooperating writer or crash intervenes.
+  const release = acquireConfigWriteLock(path)
+  try {
+    assertNoSymlinkedPath(path)
     const previous = existsSync(path) ? readFileSync(path, "utf-8") : undefined
     const document = previous === undefined ? parseDocument("") : parseDocumentChecked(previous, path)
     document.setIn(setting.id.split("."), parseSettingValue(setting, value))
@@ -500,18 +497,98 @@ export function writeSetting(
     const contents = document.toString()
     if (previous === contents) return { path, changed: false }
 
-    const current = existsSync(path) ? readFileSync(path, "utf-8") : undefined
-    if (current !== previous) continue
-
     atomicWrite(path, contents, scope === "user")
     return { path, changed: true }
+  } finally {
+    release()
   }
-  throw new ConfigWriteError(
-    `Could not save configuration to ${path}: it kept changing while being written (concurrent writers)`,
-  )
 }
 
-const MAX_WRITE_ATTEMPTS = 5
+const CONFIG_WRITE_LOCK_STALE_MS = 30_000
+const CONFIG_WRITE_LOCK_TIMEOUT_MS = 10_000
+
+function assertNoSymlinkedPath(path: string): void {
+  const absolute = resolve(path)
+  const segments = absolute.split(/[\\/]+/).filter(Boolean)
+  let current = absolute.startsWith("\\") ? "\\\\" : "/"
+  for (const segment of segments) {
+    current = join(current, segment)
+    const stat = lstatSync(current, { throwIfNoEntry: false })
+    if (!stat) return
+    if (stat.isSymbolicLink()) {
+      throw new ConfigWriteError(`Refusing to write through the symlink at ${current}`)
+    }
+  }
+}
+
+function acquireConfigWriteLock(path: string): () => void {
+  const directory = dirname(path)
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  assertNoSymlinkedPath(directory)
+  // One deterministic lock per destination. Random per-process lock names
+  // cannot serialize writers: a contender could create and "acquire" its own
+  // differently named lock while another process held its own. mkdir is the
+  // compare-and-create primitive; an existing directory means a live/stale
+  // owner must be handled.
+  const lockPath = join(directory, ".argus-config-write.lock")
+  const deadline = Date.now() + CONFIG_WRITE_LOCK_TIMEOUT_MS
+
+  while (true) {
+    try {
+      mkdirSync(lockPath, { mode: 0o700 })
+      const ownerPath = join(lockPath, "owner")
+      const fd = openSync(ownerPath, "wx", 0o600)
+      try {
+        writeFileSync(fd, `${process.pid}\n${new Date().toISOString()}\n`)
+      } finally {
+        closeSync(fd)
+      }
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        try {
+          rmSync(lockPath, { recursive: true, force: true })
+        } catch {
+          // Lock cleanup is best-effort; stale-lock recovery handles leftovers.
+        }
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw new ConfigWriteError(`Could not lock configuration at ${path}: ${(err as Error).message}`)
+      }
+    }
+
+    removeStaleConfigLock(lockPath)
+    if (Date.now() >= deadline) {
+      throw new ConfigWriteError(
+        `Could not save configuration to ${path}: another Argus process is still writing it after ${CONFIG_WRITE_LOCK_TIMEOUT_MS}ms`,
+      )
+    }
+    Bun.sleepSync(10)
+  }
+}
+
+function removeStaleConfigLock(lockPath: string): void {
+  try {
+    const stat = lstatSync(lockPath, { throwIfNoEntry: false })
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return
+    if (Date.now() - stat.mtimeMs <= CONFIG_WRITE_LOCK_STALE_MS) return
+
+    // Atomically claim abandonment by renaming the stale directory aside.
+    // Only the process that wins the rename removes it; contenders that lose
+    // simply retry acquisition against whatever lock follows.
+    const stalePath = `${lockPath}.stale-${process.pid}-${randomBytes(4).toString("hex")}`
+    try {
+      renameSync(lockPath, stalePath)
+    } catch {
+      return
+    }
+    rmSync(stalePath, { recursive: true, force: true })
+  } catch {
+    // Another writer may have released or reclaimed it first.
+  }
+}
 
 /** Parse the stored token for a setting into the YAML shape (boolean, number, list, string). */
 function parseSettingValue(setting: SettingDefinition, value: string): unknown {

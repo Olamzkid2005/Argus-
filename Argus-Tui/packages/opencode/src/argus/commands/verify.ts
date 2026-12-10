@@ -20,6 +20,7 @@ import type { IEngagementStore } from "../engagement/types"
 import { CredentialStore } from "../engagement/credentials"
 import { EvidenceCollector } from "../evidence/collector"
 import { ConfidenceEngine } from "../engagement/confidence"
+import { Confidence } from "../shared/types"
 import { homedir } from "os"
 import { join } from "path"
 import { StoragePaths } from "../storage/paths"
@@ -178,28 +179,37 @@ export async function verifyCommand(
     lines.push(`[Argus] Verification failed: ${(error as Error).message}`)
   }
 
-  // Capture evidence screenshot
-  try {
-    const ctx = await engine.createContext()
-    const page = await ctx.newPage()
-    await page.goto(targetUrl, { waitUntil: "networkidle", timeout: 30000 })
-    const shot = await engine.captureScreenshot(page)
-    const screenshotArtifact = await evidenceCollector.captureScreenshot(engagementId, findingId, shot)
-    await evidenceCollector.createPackage(
-      engagementId,
-      findingId,
-      screenshotArtifact ? [screenshotArtifact] : [],
-      {
-        source_tool: "argus-verify",
-        phase: "verify",
-        target_url: targetUrl,
-        parent_finding_id: findingId,
-      },
+  // Capture evidence only when the finding meets the configured threshold.
+  // The direct verify path does not rerun the verifier result here, so the
+  // persisted finding confidence is the gate; below-threshold evidence is not
+  // written merely because a screenshot was convenient to take.
+  if (typeof evidenceCollector.shouldCapture === "function" && !evidenceCollector.shouldCapture(finding.confidence)) {
+    lines.push(
+      `[Argus] Evidence not captured for ${findingId}: confidence ${Confidence[finding.confidence] ?? finding.confidence} is below the configured evidence.capture_threshold`,
     )
-    await page.close()
-    await ctx.close()
-    lines.push(`[Argus] Evidence captured for ${findingId}`)
-  } catch { console.warn("[verify] evidence screenshot failed") }
+  } else {
+    try {
+      const ctx = await engine.createContext()
+      const page = await ctx.newPage()
+      await page.goto(targetUrl, { waitUntil: "networkidle", timeout: 30000 })
+      const shot = await engine.captureScreenshot(page)
+      const screenshotArtifact = await evidenceCollector.captureScreenshot(engagementId, findingId, shot)
+      await evidenceCollector.createPackage(
+        engagementId,
+        findingId,
+        screenshotArtifact ? [screenshotArtifact] : [],
+        {
+          source_tool: "argus-verify",
+          phase: "verify",
+          target_url: targetUrl,
+          parent_finding_id: findingId,
+        },
+      )
+      await page.close()
+      await ctx.close()
+      lines.push(`[Argus] Evidence captured for ${findingId}`)
+    } catch { console.warn("[verify] evidence screenshot failed") }
+  }
 
   await engine.close()
   return lines.join("\n")

@@ -52,7 +52,7 @@ export class VerificationRunner {
       const result = await withTimeout(scenario.verify(), STEP_TIMEOUT_MS, `Verifier ${scenario.name} verify`)
       step = "collectEvidence"
       const evidence = await withTimeout(
-        scenario.collectEvidence(),
+        scenario.collectEvidence(result.confidence),
         STEP_TIMEOUT_MS,
         `Verifier ${scenario.name} collectEvidence`,
       )

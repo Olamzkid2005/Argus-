@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, mkdirSync, existsSync } from "fs"
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, mkdirSync, existsSync, realpathSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { parse } from "yaml"
@@ -20,7 +20,7 @@ import { ConfigLoader } from "../../../../src/argus/config/loader"
 let dir: string
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "argus-settings-test-"))
+  dir = realpathSync(mkdtempSync(join(tmpdir(), "argus-settings-test-")))
 })
 
 afterEach(() => {
@@ -247,4 +247,49 @@ describe("writeSetting", () => {
     expect(parsed.features.approval_gates).toBe(true)
     expect(parsed.features.llm_finding_analysis).toBe(false)
   })
+
+  it("refuses to write through a symlinked parent directory", () => {
+    const realDir = join(dir, "real-config-dir")
+    const linkDir = join(dir, "linked-config-dir")
+    mkdirSync(realDir, { recursive: true })
+    symlinkSync(realDir, linkDir, "dir")
+    const linkedConfig = join(linkDir, "config.yaml")
+    expect(() => writeSetting(setting("features.approval_gates"), "project", "false", linkedConfig)).toThrow(ConfigWriteError)
+    expect(existsSync(join(realDir, "config.yaml"))).toBe(false)
+  })
+
+  it("serializes concurrent processes without losing unrelated settings", async () => {
+    writeProject("# keep\nfeatures:\n  approval_gates: true\n  llm_finding_analysis: true\ncustom:\n  untouched: yes\n")
+    const script = join(dir, "concurrent-writer.ts")
+    const modulePath = join(process.cwd(), "src/argus/config/settings.ts")
+    writeFileSync(script, `
+      const { writeSetting, SETTINGS } = await import(${JSON.stringify(modulePath)})
+      const setting = SETTINGS.find((entry) => entry.id === process.argv[2])!
+      const value = process.argv[3]
+      const path = process.argv[4]
+      for (let i = 0; i < 25; i++) {
+        writeSetting(setting, "project", value, path)
+        Bun.sleepSync(1)
+      }
+    `)
+    const jobs = [
+      ["features.approval_gates", "false"],
+      ["features.llm_finding_analysis", "false"],
+    ].map(([id, value]) => Bun.spawn(["bun", script, id, value, paths().project], {
+      stdout: "pipe",
+      stderr: "pipe",
+    }))
+    const exits = await Promise.all(jobs.map(async (job) => {
+      const [exit, stdout, stderr] = await Promise.all([job.exited, new Response(job.stdout).text(), new Response(job.stderr).text()])
+      return { exit, stdout, stderr }
+    }))
+    expect(exits.map((result) => result.exit)).toEqual([0, 0])
+    const contents = readFileSync(paths().project, "utf-8")
+    expect(contents).toContain("# keep")
+    const parsed = parse(contents)
+    expect(parsed.features.approval_gates).toBe(false)
+    expect(parsed.features.llm_finding_analysis).toBe(false)
+    expect(parsed.custom.untouched).toBe("yes")
+    expect(Array.from(new Bun.Glob(".argus-config-write.lock/**").scanSync(dir))).toEqual([])
+  }, 30000)
 })

@@ -120,12 +120,12 @@ export class ChainedScenario implements VerificationScenario {
     }
   }
 
-  async collectEvidence(): Promise<EvidencePackage> {
+  async collectEvidence(confidence: Confidence = Confidence.INFORMATIONAL): Promise<EvidencePackage> {
     this.stageEvidence = []
 
     for (let i = 0; i < this.stages.length; i++) {
       try {
-        const pkg = await this.stages[i].scenario.collectEvidence()
+        const pkg = await this.stages[i].scenario.collectEvidence(confidence)
         // Tag artifacts with scenario_index and scenario_name
         const taggedArtifacts = (pkg.artifacts ?? []).map((a) => ({
           ...a,

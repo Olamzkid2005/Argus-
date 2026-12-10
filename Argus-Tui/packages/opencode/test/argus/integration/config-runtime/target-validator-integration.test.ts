@@ -6,7 +6,7 @@
  * instance an assessment uses, with User → Project → Environment precedence.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs"
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { setConfigPaths } from "../../../../src/argus/config/paths"
@@ -32,7 +32,7 @@ function write(path: string, contents: string) {
 }
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "target-validator-integration-"))
+  dir = realpathSync(mkdtempSync(join(tmpdir(), "target-validator-integration-")))
   savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]))
   for (const key of ENV_KEYS) delete process.env[key]
   setConfigPaths({ user: userConfig(), project: projectConfig() })
@@ -109,16 +109,16 @@ describe("TargetValidator reads the real configuration files", () => {
     expect(env["ARGUS_ALLOWED_TARGETS"]).toBe("a.example.com,b.example.com")
   })
 
-  test("a malformed config file fails closed instead of opening scope", () => {
+  test("a malformed project config makes validateTarget deny the target", async () => {
     // An unterminated flow collection is a real YAML parse error.
     write(projectConfig(), "security:\n  scope: {mode: allowlist\n")
     const validator = getTargetValidator()
-    // Unreadable config resolves to allowlist mode with no allowlist, so the
-    // worker receives the fail-closed sentinel rather than an allow-all scope.
-    expect(validator.load().scope?.mode).toBe("allowlist")
-    const env = scopeEnvironment()
-    expect(env["ARGUS_SCOPE_MODE"]).toBe("allowlist")
-    expect(env["ARGUS_ALLOWED_TARGETS"]).toBe(" ")
+    expect(validator.scopeConfigurationState).toBe("fail_closed")
+    const result = await validator.validateTarget("http://127.0.0.1:8899")
+    expect(result.valid).toBe(false)
+    expect(result.reason).toBe("configuration_fail_closed")
+    // It remains deny-all for an ordinary hostname, not only IP literals.
+    expect((await validator.validateTarget("https://example.com")).valid).toBe(false)
   })
 
   test("blocked targets from user config are enforced", async () => {
@@ -154,14 +154,39 @@ describe("TargetValidator reads the real configuration files", () => {
     expect(blocked.reason).toBe("blocked_target")
   })
 
-  test("a malformed user file stays fail-closed even with a valid project file", () => {
+  test("a malformed user file stays fail-closed even with a valid project file", async () => {
     write(userConfig(), "security:\n  scope: {mode: allowlist\n")
     write(projectConfig(), "security:\n  scope:\n    mode: open\n    allowed_targets:\n      - *\n")
     const validator = getTargetValidator()
     // The later valid file must not silently reopen scope after the error.
+    expect(validator.scopeConfigurationState).toBe("fail_closed")
     expect(validator.load().scope?.mode).toBe("allowlist")
     expect(validator.load().scope?.allowed_targets).toEqual([])
+    expect((await validator.validateTarget("https://example.com")).valid).toBe(false)
     expect(scopeEnvironment()["ARGUS_ALLOWED_TARGETS"]).toBe(" ")
+  })
+
+  test("environment overrides do not reopen a malformed configuration", async () => {
+    write(projectConfig(), "security:\n  scope: {mode: allowlist\n")
+    process.env["ARGUS_SCOPE_MODE"] = "open"
+    process.env["ARGUS_ALLOWED_TARGETS"] = "*"
+    const result = await getTargetValidator().validateTarget("https://example.com")
+    expect(result.valid).toBe(false)
+    expect(result.reason).toBe("configuration_fail_closed")
+  })
+
+  test("an intentionally empty allowlist in allowlist mode rejects targets", async () => {
+    write(projectConfig(), "security:\n  scope:\n    mode: allowlist\n    allowed_targets: []\n")
+    expect(getTargetValidator().scopeConfigurationState).toBe("configured")
+    const result = await getTargetValidator().validateTarget("https://example.com")
+    expect(result.valid).toBe(false)
+    expect(result.reason).toBe("not_in_allowed_targets")
+  })
+
+  test("an unconfigured installation retains warn-mode compatibility", async () => {
+    const result = await getTargetValidator().validateTarget("https://example.com")
+    expect(getTargetValidator().scopeConfigurationState).toBe("unconfigured")
+    expect(result.valid).toBe(true)
   })
 
   // The Python worker reads its own argus_config.yaml, so the policy must travel
@@ -171,6 +196,14 @@ describe("TargetValidator reads the real configuration files", () => {
     const env = scopeEnvironment()
     expect(env["ARGUS_GIT_HOST_POLICY"]).toBe("allow_all")
     expect(env["ARGUS_ALLOWED_GIT_HOSTS"]).toBe("extra.example.com")
+  })
+
+  test("an explicitly empty forwarded git-host list remains present", () => {
+    write(projectConfig(), "security:\n  scope:\n    mode: allowlist\n    git_host_policy: allowlist\n    allowed_git_hosts: []\n")
+    const env = scopeEnvironment()
+    expect(env["ARGUS_GIT_HOST_POLICY"]).toBe("allowlist")
+    expect("ARGUS_ALLOWED_GIT_HOSTS" in env).toBe(true)
+    expect(env["ARGUS_ALLOWED_GIT_HOSTS"]).toBe("")
   })
 
   test("environment still wins over the merged files", () => {

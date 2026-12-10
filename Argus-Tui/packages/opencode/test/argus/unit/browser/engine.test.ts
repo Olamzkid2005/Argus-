@@ -179,7 +179,7 @@ describe("PlaywrightEngine", () => {
     const engine = new PlaywrightEngine()
     await engine.launch()
     
-    await engine.createContext({ harDir: tempHarDir })
+    await engine.createContext({ harDir: tempHarDir, captureHar: true })
     
     // HAR should be enabled with embed content
     expect(lastCreateContextOptions!.recordHar).toBeDefined()
@@ -200,11 +200,47 @@ describe("PlaywrightEngine", () => {
     // harDir doesn't exist yet
     expect(existsSync(tempHarDir)).toBe(false)
     
-    await engine.createContext({ harDir: tempHarDir })
+    await engine.createContext({ harDir: tempHarDir, captureHar: true })
     
     // Directory should be created
     expect(existsSync(tempHarDir)).toBe(true)
     
+    await engine.close()
+  })
+
+  test("createContext() does not record HAR when captureHar is not enabled", async () => {
+    const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
+    const engine = new PlaywrightEngine()
+    await engine.launch()
+
+    await engine.createContext({ harDir: tempHarDir })
+
+    expect(lastCreateContextOptions!.recordHar).toBeUndefined()
+    expect(engine.getHarPath()).toBeNull()
+    await engine.close()
+  })
+
+  test("createContext() does not record video when captureVideo is not enabled", async () => {
+    const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
+    const engine = new PlaywrightEngine()
+    await engine.launch()
+
+    await engine.createContext({ videoDir: tempHarDir })
+
+    expect(lastCreateContextOptions!.recordVideo).toBeUndefined()
+    await engine.close()
+  })
+
+  test("createContext() records video only when captureVideo is enabled", async () => {
+    const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
+    const engine = new PlaywrightEngine()
+    await engine.launch()
+
+    await engine.createContext({ videoDir: tempHarDir, captureVideo: true })
+
+    expect(lastCreateContextOptions!.recordVideo).toBeDefined()
+    const videoConfig = lastCreateContextOptions!.recordVideo as any
+    expect(videoConfig.dir).toBe(tempHarDir)
     await engine.close()
   })
 
@@ -223,7 +259,7 @@ describe("PlaywrightEngine", () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
     const engine = new PlaywrightEngine()
     await engine.launch()
-    await engine.createContext({ harDir: tempHarDir })
+    await engine.createContext({ harDir: tempHarDir, captureHar: true })
     
     const harPath = engine.getHarPath()
     expect(harPath).not.toBeNull()
@@ -296,7 +332,7 @@ describe("PlaywrightEngine", () => {
     const engine = new PlaywrightEngine()
     
     await engine.launch()
-    await engine.createContext({ harDir: tempHarDir })
+    await engine.createContext({ harDir: tempHarDir, captureHar: true })
 
     // HAR path should be set
     expect(engine.getHarPath()).toContain(tempHarDir)

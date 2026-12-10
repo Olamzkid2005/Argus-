@@ -49,6 +49,8 @@ export interface GitHostPolicy {
   allowedHosts?: string[]
 }
 
+export type ScopeConfigurationState = "unconfigured" | "configured" | "fail_closed"
+
 export interface ScopeConfig {
   /**
    * Enforcement mode.
@@ -66,6 +68,12 @@ export interface ScopeConfig {
   blocked_targets?: string[]
   /** If true, requires user confirmation before running assessment on a new target */
   require_confirmation?: boolean
+  /**
+   * Resolver provenance. An empty allowlist is safe only when this lifecycle is
+   * understood: unconfigured retains legacy compatibility, configured follows
+   * mode (including an intentionally empty allowlist), fail_closed denies all.
+   */
+  configuration_state?: ScopeConfigurationState
 }
 
 export interface SecurityConfig {
@@ -161,6 +169,7 @@ function envBlockedTargets(): string[] | undefined {
 export class TargetValidator {
   private config: SecurityConfig
   private loaded = false
+  private configurationState: ScopeConfigurationState = "unconfigured"
   /** True when the caller injected a config: it is not re-read from disk. */
   private explicit = false
 
@@ -169,7 +178,16 @@ export class TargetValidator {
     if (config) {
       this.loaded = true
       this.explicit = true
+      this.configurationState = config.scope?.configuration_state ?? "configured"
+      if (this.configurationState === "unconfigured") this.configurationState = "configured"
+      this.config.scope = { ...DEFAULT_CONFIG.scope, ...config.scope, configuration_state: this.configurationState }
     }
+  }
+
+  /** Current resolution lifecycle, exposed for enforcement and diagnostics. */
+  get scopeConfigurationState(): ScopeConfigurationState {
+    this.load()
+    return this.configurationState
   }
 
   /**
@@ -179,6 +197,7 @@ export class TargetValidator {
   invalidate(): void {
     if (this.explicit) return
     this.loaded = false
+    this.configurationState = "unconfigured"
   }
 
   /**
@@ -213,6 +232,7 @@ export class TargetValidator {
     // Once a file fails to load, the decision is fail-closed and stays that
     // way: a later valid file must not silently re-open scope.
     let failClosed = false
+    let configured = false
 
     for (const configPath of [userConfigPath(), projectConfigPath()]) {
       if (!existsSync(configPath)) continue
@@ -232,6 +252,7 @@ export class TargetValidator {
 
         const sec = parsed?.security
         if (!sec) continue
+        configured = true
         // Scope-level policy wins over the top-level spelling within a file.
         const gitPolicy = sec.scope?.git_host_policy ?? ((sec as Record<string, unknown>).git_host_policy as string | undefined)
         const gitHosts = sec.scope?.allowed_git_hosts ?? sec.allowed_git_hosts
@@ -253,10 +274,17 @@ export class TargetValidator {
       }
     }
 
+    this.configurationState = failClosed ? "fail_closed" : configured ? "configured" : "unconfigured"
     if (failClosed) {
       this.config = {
         allowed_git_hosts: [],
-        scope: { mode: "allowlist", allowed_targets: [], blocked_targets: [], require_confirmation: true },
+        scope: {
+          mode: "allowlist",
+          allowed_targets: [],
+          blocked_targets: [],
+          require_confirmation: true,
+          configuration_state: "fail_closed",
+        },
         git_host_policy: { policy: "allowlist", allowedHosts: [] },
       }
     } else {
@@ -267,6 +295,7 @@ export class TargetValidator {
           allowed_targets: merged.allowed_targets ?? [],
           blocked_targets: merged.blocked_targets ?? [],
           require_confirmation: merged.require_confirmation ?? false,
+          configuration_state: this.configurationState,
         },
         git_host_policy: {
           policy: merged.git_policy === "allow_all" ? "allow_all" : "allowlist",
@@ -275,12 +304,16 @@ export class TargetValidator {
       }
     }
 
-    // Environment overrides win over the file, and apply even when no config
-    // file exists at all.
+    // Environment overrides win over valid files and apply even when no config
+    // file exists. They deliberately do not reopen a malformed-file decision:
+    // a broken on-disk security config is an operator-visible failure, not a
+    // signal that process environment should silently replace it.
     const envMode = process.env[SCOPE_MODE_ENV_VAR]?.trim()
     const envTargets = envAllowedTargets()
     const envBlocked = envBlockedTargets()
-    if (envMode || envTargets !== undefined || envBlocked !== undefined) {
+    if (!failClosed && (envMode || envTargets !== undefined || envBlocked !== undefined)) {
+      if (envMode || envTargets !== undefined || envBlocked !== undefined) this.configurationState = "configured"
+      if (this.config.scope) this.config.scope.configuration_state = this.configurationState
       this.config = {
         ...this.config,
         scope: {
@@ -325,6 +358,20 @@ export class TargetValidator {
     }
 
     const { scope } = this.config
+    const state = scope?.configuration_state ?? this.configurationState
+
+    // A malformed on-disk security configuration is a hard deny, independent
+    // of the (empty) allowlist shape. Environment overrides are not applied
+    // to this state in load(), so they cannot reopen it here either.
+    if (state === "fail_closed") {
+      return {
+        valid: false,
+        reason: "configuration_fail_closed",
+        message:
+          `Target validation denied for "${target}" because an Argus security configuration file could not be read or parsed. ` +
+          `Fix the YAML/configuration error and rerun; environment scope overrides do not reopen a malformed configuration.`,
+      }
+    }
 
     // 1. Blocked targets check (always enforced)
     if (scope?.blocked_targets && scope.blocked_targets.length > 0) {
@@ -339,8 +386,29 @@ export class TargetValidator {
       }
     }
 
-    // 2. Allowed targets check (only enforced when configured)
-    if (scope?.allowed_targets && scope.allowed_targets.length > 0) {
+    // 2. Allowed targets check. Empty means different things by lifecycle:
+    // - unconfigured: legacy fail-open compatibility
+    // - configured + allowlist: intentionally empty, deny all
+    // - configured + warn/open: no allowlist restriction
+    if (scope?.mode === "allowlist" && state === "configured") {
+      const allowed = scope.allowed_targets ?? []
+      const isAllowed = allowed.some((pattern) => this.matchesTargetOrHost(target, pattern))
+      if (!isAllowed) {
+        return {
+          valid: false,
+          reason: "not_in_allowed_targets",
+          message:
+            allowed.length > 0
+              ? `Target "${target}" is not in the allowed targets list. Add a matching pattern to security.scope.allowed_targets in argus.config.yaml or remove it to allow all targets.`
+              : `Target "${target}" was denied because scope.mode is allowlist with an intentionally empty allowed_targets list. Add an authorized target pattern or change the mode explicitly.`,
+        }
+      }
+    } else if (scope?.allowed_targets && scope.allowed_targets.length > 0) {
+      // Preserve the existing non-empty-list denial in warn/open modes; this
+      // remains an enforcement mismatch between modes, but changing it is
+      // outside this fix and existing behavior documents it as configured.
+      // In practice allowlist mode is handled above; warn/open with a list
+      // historically still rejects non-matches in validateTarget.
       const isAllowed = scope.allowed_targets.some((pattern) =>
         this.matchesTargetOrHost(target, pattern),
       )
@@ -405,6 +473,8 @@ export class TargetValidator {
     this.load()
     const { scope } = this.config
     return (
+      this.configurationState === "fail_closed" ||
+      (this.configurationState === "configured" && scope?.mode === "allowlist") ||
       (!!scope?.allowed_targets && scope.allowed_targets.length > 0) ||
       (!!scope?.blocked_targets && scope.blocked_targets.length > 0)
     )
@@ -419,6 +489,7 @@ export class TargetValidator {
    */
   requiresConfirmation(target: string): boolean {
     this.load()
+    if (this.configurationState === "fail_closed") return false
     const { scope } = this.config
     if (!scope?.require_confirmation) return false
     if (!this.hasScopeEnforcement()) return false
@@ -562,11 +633,14 @@ export function refreshTargetValidator(): void {
  * worker's fail-closed default for an unconfigured environment.
  */
 export function scopeEnvironment(target?: string): Record<string, string> {
-  const { scope } = getTargetValidator().load()
+  const validator = getTargetValidator()
+  const loaded = validator.load()
+  const { scope } = loaded
   if (!scope?.mode) return {}
-  const mode = scope.mode
-  const allowed = scope.allowed_targets ?? []
-  const blocked = scope.blocked_targets ?? []
+  const failClosed = validator.scopeConfigurationState === "fail_closed"
+  const mode = failClosed ? "allowlist" : scope.mode
+  const allowed = failClosed ? [] : (scope.allowed_targets ?? [])
+  const blocked = failClosed ? [] : (scope.blocked_targets ?? [])
   // Forward the configured mode in every mode, not just allowlist: the
   // worker's tool-level guards run in a subprocess with no access to this
   // config, and default to fail-closed allowlist. Forwarding only allowlist
@@ -582,13 +656,13 @@ export function scopeEnvironment(target?: string): Record<string, string> {
   if (blocked.length > 0) env[BLOCKED_TARGETS_ENV_VAR] = blocked.join(",")
   // Carry the git-host policy to the worker's own SSRF guard so both
   // enforcement layers decide from the same values (it cannot read this file).
-  const gitPolicy = getTargetValidator().load().git_host_policy
+  const gitPolicy = loaded.git_host_policy
   if (gitPolicy) {
-    env[GIT_HOST_POLICY_ENV_VAR] = gitPolicy.policy
-    const hosts = gitPolicy.allowedHosts ?? []
-    // Always set, even when empty: an allowlist policy with no extra hosts is
-    // "curated defaults only", which differs from "no policy forwarded".
-    if (hosts.length > 0) env[ALLOWED_GIT_HOSTS_ENV_VAR] = hosts.join(",")
+    env[GIT_HOST_POLICY_ENV_VAR] = failClosed ? "allowlist" : gitPolicy.policy
+    const hosts = failClosed ? [] : (gitPolicy.allowedHosts ?? [])
+    // Always present, including empty, so Python treats this as an explicit
+    // TypeScript policy and cannot fall back to its separate YAML hosts.
+    env[ALLOWED_GIT_HOSTS_ENV_VAR] = hosts.join(",")
   }
   // The SSRF guard is default-deny and cannot read the scope decision: for
   // an internal target the operator explicitly allowlisted, carry that intent

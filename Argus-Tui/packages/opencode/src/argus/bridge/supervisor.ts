@@ -23,7 +23,10 @@ export class WorkerSupervisor {
       const raw = process.env.ARGUS_DEGRADED_RECOVERY_COOLDOWN_MS
       if (raw === undefined || raw === "") return 60_000
       const n = Number(raw)
-      return Number.isFinite(n) && n >= 1000 ? n : 60_000
+      // A sub-second configured value is a test/debug override, not an invalid
+      // production cooldown. Clamp it to a real timer-safe minimum instead of
+      // discarding it and surprising callers with a 60s recovery delay.
+      return Number.isFinite(n) && n >= 0 ? Math.max(1, n) : 60_000
     })()
   }
 
@@ -48,6 +51,9 @@ export class WorkerSupervisor {
     try {
       await this.callbacks.connect()
       this.attempts = 0
+      // A successful reconnect supersedes any already-scheduled degraded
+      // recovery from an earlier failure sequence.
+      this.cancelRecovery()
     } catch (err) {
       // If connect fails, allow subsequent restart attempts
       // to retry — attempts already incremented, so the next

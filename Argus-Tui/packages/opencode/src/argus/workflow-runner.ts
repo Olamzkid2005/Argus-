@@ -21,6 +21,9 @@ import { selectVerificationCandidates } from "./engagement/verification-candidat
 import { goalConclusionForFinding, verificationAccounting } from "./engagement/goal-conclusion"
 import { mergeFinding } from "./engagement/finding-identity"
 import { resolveFeatureFlags, Feature } from "./config/feature-flags"
+import { ConfigLoader } from "./config/loader"
+import { EvidenceCollector } from "./evidence/collector"
+import { StoragePaths } from "./storage/paths"
 import { detectTargetType, detectAuthState } from "./planner/strategy"
 import { synthesizeHypotheses } from "./planner/replan-rules"
 import { collectSkillIds } from "./skills/planner-bridge"
@@ -583,6 +586,7 @@ export class WorkflowRunner {
     emit({ type: "verification_start", phaseId: "", total: toVerify.length })
 
     const runner = new VerificationRunner()
+    const evidenceCollector = new EvidenceCollector(StoragePaths.evidenceDir, ConfigLoader.loadEvidenceConfig())
     // Verification reuses the run's authenticated browser, so the engine is
     // authorized for the engagement target's origin only (Stage 3.2 item 2).
     const engine = new PlaywrightEngine({ allowedTargets: scopeEntriesFor(target) })
@@ -616,7 +620,7 @@ export class WorkflowRunner {
             scenario = new StoredXSSVerifier(
               engine,
               plan,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
               { payloadTemplate: options?.xssDefaultPayload },
@@ -637,7 +641,7 @@ export class WorkflowRunner {
               engine,
               target,
               plan,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )
@@ -651,7 +655,7 @@ export class WorkflowRunner {
               target,
               endpoints.slice(0, 5),
               creds!,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )
@@ -664,7 +668,7 @@ export class WorkflowRunner {
               engine,
               target,
               ssrfEndpoint,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )
@@ -678,7 +682,7 @@ export class WorkflowRunner {
               engine,
               target,
               lfiParam.startsWith("/") ? lfiParam : `?${lfiParam}=`,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )
@@ -695,7 +699,7 @@ export class WorkflowRunner {
               target,
               protectedEndpoint,
               jwtMatch?.[0],
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )
@@ -709,7 +713,7 @@ export class WorkflowRunner {
               engine,
               target,
               scanEndpoint,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )

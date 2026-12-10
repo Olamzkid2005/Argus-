@@ -8,7 +8,7 @@ import { packageProvenance, resolveTargetUrl } from "../../evidence/custody"
 import type { CredentialEntry } from "../../engagement/credentials"
 import { tmpdir } from "os"
 import { join } from "path"
-import { existsSync, mkdirSync, rmSync } from "fs"
+import { existsSync, mkdirSync, rmSync, readdirSync } from "fs"
 
 export class PrivilegeEscalationVerifier implements VerificationScenario {
   name = "privilege-escalation"
@@ -20,6 +20,7 @@ export class PrivilegeEscalationVerifier implements VerificationScenario {
   private capturedResponses: string[] = []
   private capturedRequests: string[] = []
   private harDir: string | null = null
+  private videoDir: string | null = null
   private loginFailed = false
 
   constructor(
@@ -40,12 +41,17 @@ export class PrivilegeEscalationVerifier implements VerificationScenario {
     // Create a temp directory for HAR capture
     this.harDir = join(tmpdir(), `argus-har-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
     mkdirSync(this.harDir, { recursive: true })
-    await this.engine.createContext({ harDir: this.harDir } as any)
+    this.videoDir = join(tmpdir(), `argus-video-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+    mkdirSync(this.videoDir, { recursive: true })
+    await this.engine.createContext({ harDir: this.harDir ?? undefined, captureHar: this.collector?.capturesHar ?? false, videoDir: this.videoDir ?? undefined, captureVideo: this.collector?.capturesVideo ?? false })
     this.logs.push("Privilege escalation verifier setup complete")
   }
 
   async cleanup(): Promise<void> {
     await this.engine.close()
+    if (this.videoDir && existsSync(this.videoDir)) {
+      try { rmSync(this.videoDir, { recursive: true, force: true }) } catch { /* best-effort cleanup */ }
+    }
     // Clean up temp HAR directory
     if (this.harDir && existsSync(this.harDir)) {
       try {
@@ -56,7 +62,7 @@ export class PrivilegeEscalationVerifier implements VerificationScenario {
 
   /** Check endpoint access without auth as a baseline */
   private async checkBaseline(endpointUrl: string): Promise<boolean> {
-    const context = await this.engine.createContext({ harDir: this.harDir ?? undefined } as any)
+    const context = await this.engine.createContext({ harDir: this.harDir ?? undefined, captureHar: this.collector?.capturesHar ?? false, videoDir: this.videoDir ?? undefined, captureVideo: this.collector?.capturesVideo ?? false })
     const page = await context.newPage()
     try {
       const response = await page.goto(endpointUrl, { waitUntil: "networkidle", timeout: 30000 })
@@ -188,7 +194,7 @@ export class PrivilegeEscalationVerifier implements VerificationScenario {
     return 0.5
   }
 
-  async collectEvidence(): Promise<EvidencePackage> {
+  async collectEvidence(confidence: Confidence = Confidence.INFORMATIONAL): Promise<EvidencePackage> {
     // Persist screenshots and requests/responses through the EvidenceCollector if available
     const collectedArtifacts: import("../../evidence/types").ArtifactEntry[] = []
     let computedHash = ""
@@ -201,7 +207,7 @@ export class PrivilegeEscalationVerifier implements VerificationScenario {
       target_url: resolveTargetUrl(this.targetUrl, this.highPrivEndpoints[0]),
       parent_finding_id: this.findingId,
     }
-    if (this.collector && this.engagementId && this.findingId) {
+    if (this.collector && this.engagementId && this.findingId && (typeof this.collector.shouldCapture !== "function" || this.collector.shouldCapture(confidence))) {
       for (const shot of this.capturedScreenshots) {
         const entry = await this.collector.captureScreenshot(this.engagementId, this.findingId, shot.data).catch(() => null)
         if (entry) collectedArtifacts.push(entry)
@@ -221,6 +227,14 @@ export class PrivilegeEscalationVerifier implements VerificationScenario {
         collectedArtifacts.push(...harArtifacts)
       }
       // Capture the real package_hash from the persisted manifest
+      if (this.videoDir && existsSync(this.videoDir)) {
+        const videoFiles = readdirSync(this.videoDir).filter((file) => file.endsWith(".webm")).sort()
+        for (const videoFile of videoFiles) {
+          const entry = await this.collector.saveVideo(this.engagementId, this.findingId, join(this.videoDir, videoFile)).catch(() => null)
+          if (entry) collectedArtifacts.push(entry)
+        }
+      }
+
       manifest = await this.collector.createPackage(this.engagementId, this.findingId, collectedArtifacts, custody).catch(() => null)
       if (manifest) computedHash = manifest.package_hash
     }

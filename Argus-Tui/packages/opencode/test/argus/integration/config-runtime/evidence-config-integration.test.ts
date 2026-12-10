@@ -6,7 +6,7 @@
  * not a hand-passed object literal.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "fs"
 import { SETTINGS, writeSetting } from "../../../../src/argus/config/settings"
 import { join } from "path"
 import { tmpdir } from "os"
@@ -48,7 +48,7 @@ function harFile() {
 }
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "evidence-config-"))
+  dir = realpathSync(mkdtempSync(join(tmpdir(), "evidence-config-")))
   setConfigPaths({ user: userConfig(), project: projectConfig() })
 })
 
@@ -131,6 +131,35 @@ describe("EvidenceCollector reads the real evidence configuration", () => {
   test("a malformed evidence value is rejected instead of silently defaulted", () => {
     write(projectConfig(), "evidence:\n  retention_days: -5\n")
     expect(() => ConfigLoader.loadEvidenceConfig()).toThrow()
+  })
+
+  test("syntactically malformed YAML is rejected instead of treated as empty config", () => {
+    write(projectConfig(), "evidence:\n  capture_threshold: [HIGH\n")
+    expect(() => ConfigLoader.loadEvidenceConfig()).toThrow(/Could not parse/)
+    expect(() => ConfigLoader.readRaw(projectConfig())).toThrow(/Could not parse/)
+  })
+
+  test("saveVideo persists a captured browser video as a hashed artifact", async () => {
+    const sourceVideo = join(dir, "captured.webm")
+    writeFileSync(sourceVideo, Buffer.from("webm-fixture"))
+    write(projectConfig(), "evidence:\n  capture_video: true\n")
+    const collector = new EvidenceCollector(evidenceDir(), ConfigLoader.loadEvidenceConfig())
+    const artifact = await collector.saveVideo("ENG-VIDEO", "FIND-VIDEO", sourceVideo)
+    expect(artifact.type).toBe("video")
+    expect(artifact.path).toContain("videos/")
+    expect(artifact.path).toEndWith(".webm")
+    expect(artifact.size_bytes).toBe(Buffer.byteLength("webm-fixture"))
+    const manifest = await collector.createPackage("ENG-VIDEO", "FIND-VIDEO", [artifact], {
+      source_tool: "test",
+      phase: "verify",
+      target_url: "https://example.com",
+    })
+    expect(manifest.artifacts).toContainEqual(artifact)
+    expect(manifest.package_hash).toHaveLength(64)
+
+    write(projectConfig(), "evidence:\n  capture_video: false\n")
+    const disabled = new EvidenceCollector(evidenceDir(), ConfigLoader.loadEvidenceConfig())
+    await expect(disabled.saveVideo("ENG-VIDEO", "FIND-VIDEO", sourceVideo)).rejects.toThrow(/capture_video/)
   })
 
   // Regression: the files were parsed (filling every field with a default)

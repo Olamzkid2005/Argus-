@@ -150,15 +150,19 @@ export class ConfigLoader {
    * The /config overlay resolves precedence per key, so it must see only the
    * entries a file actually sets: a defaulted value from the project file
    * would otherwise mask a real user value below it.
-   * Returns an empty object if the file is missing or unparseable.
+   *
+   * Missing files return {}. Existing files with YAML syntax errors throw:
+   * silently treating a broken security/evidence file as empty would mask
+   * the same failure loadEvidenceConfig documents as an error and could let
+   * defaults replace an operator's intended stricter values.
    */
   static readRaw(path: string): Parsed {
     if (!existsSync(path)) return {}
     let parsed: unknown
     try {
       parsed = YAML(readFileSync(path, "utf-8"))
-    } catch {
-      return {}
+    } catch (err) {
+      throw new Error(`Could not parse ${path}: ${(err as Error).message}`)
     }
     if (typeof parsed !== "object" || parsed === null) return {}
     return parsed as Parsed

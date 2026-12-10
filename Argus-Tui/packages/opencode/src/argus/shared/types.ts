@@ -159,7 +159,7 @@ export interface EvidencePackage {
   signingKeyId?: string
 }
 
-export type ArtifactType = "screenshot" | "request" | "response" | "har" | "log"
+export type ArtifactType = "screenshot" | "request" | "response" | "har" | "log" | "video"
 
 export enum Severity {
   INFO = 0,
