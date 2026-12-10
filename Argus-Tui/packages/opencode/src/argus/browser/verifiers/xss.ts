@@ -468,7 +468,10 @@ export class StoredXSSVerifier implements VerificationScenario {
       target_url: this.plan.url,
       parent_finding_id: this.findingId,
     }
-    if (this.collector && this.engagementId && this.findingId && (typeof this.collector.shouldCapture !== "function" || this.collector.shouldCapture(confidence))) {
+    // The threshold governs how much is *stored*, never whether the package is
+    // authenticated: signing and provenance are unconditional.
+    const capture = typeof this.collector?.shouldCapture !== "function" || this.collector.shouldCapture(confidence)
+    if (this.collector && this.engagementId && this.findingId && capture) {
       for (const shot of this.capturedScreenshots) {
         const entry = await this.collector.captureScreenshot(this.engagementId, this.findingId, shot.data).catch(() => null)
         if (entry) collectedArtifacts.push(entry)
@@ -506,6 +509,9 @@ export class StoredXSSVerifier implements VerificationScenario {
         }
       }
 
+    }
+
+    if (this.collector && this.engagementId && this.findingId) {
       manifest = await this.collector.createPackage(this.engagementId, this.findingId, collectedArtifacts, custody).catch(() => null)
       if (manifest) computedHash = manifest.package_hash
     }
