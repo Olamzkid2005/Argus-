@@ -25,13 +25,13 @@ except ImportError:  # no compatible wheel (e.g. Python 3.13); the explicit
 TENANT = "00000000-0000-0000-0000-00000000f001"
 
 
-def _external_test_dsn() -> str | None:
+def _validated_test_server() -> str | None:
     """An explicitly supplied, clearly test-only database URL, or None.
 
     Only ``ARGUS_TEST_DATABASE_URL`` is honoured — never a developer's
     ``DATABASE_URL`` — and the database name must be an accepted test name
     (same allowlist rule as ``tests.continuity_support.assert_isolated``), so
-    a staging or production database can never be reached by accident.
+    a staging or production server can never be reached by accident.
     """
     from tests.continuity_support import ALLOWED_TEST_DATABASES, connected_database
 
@@ -49,18 +49,72 @@ def _external_test_dsn() -> str | None:
     return dsn
 
 
+def _provision_unique_database(server_dsn: str) -> tuple[str, bool]:
+    """Create a fresh, disposable ``*_test`` database on the supplied server.
+
+    A named database reused across runs leaks a previous run's rows into the
+    tenant-scoped lineage assertions (the fixed test tenant is the same every
+    run), so each run gets its own uniquely named database, dropped again in
+    teardown. Falls back to the supplied database when the server does not
+    permit ``CREATE DATABASE``.
+    """
+    import uuid
+
+    import psycopg2
+
+    from tests.continuity_support import with_database
+
+    name = f"argus_spec_test_{uuid.uuid4().hex[:8]}"
+    try:
+        admin = psycopg2.connect(server_dsn, connect_timeout=5)
+    except Exception:
+        return server_dsn, False
+    try:
+        admin.autocommit = True
+        with admin.cursor() as cursor:
+            cursor.execute(f'CREATE DATABASE "{name}"')
+    except Exception:
+        return server_dsn, False
+    finally:
+        admin.close()
+    return with_database(server_dsn, name), True
+
+
+def _drop_database(server_dsn: str, name: str) -> None:
+    import psycopg2
+
+    try:
+        admin = psycopg2.connect(server_dsn, connect_timeout=5)
+    except Exception:  # pragma: no cover - teardown must not fail a test
+        return
+    try:
+        admin.autocommit = True
+        with admin.cursor() as cursor:
+            # WITH (FORCE) terminates backends this process's repositories may
+            # still hold; plain DROP fails while any connection is open.
+            cursor.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+    except Exception:  # pragma: no cover - teardown must not fail a test
+        pass
+    finally:
+        admin.close()
+
+
 @pytest.fixture(scope="module")
 def postgres_url(tmp_path_factory):
     # One server for the whole module: the process-wide connection pool is
     # shared too, so churning servers per test left the pool pointing at a
     # socket that had already been cleaned up.
-    external = _external_test_dsn()
-    if external is not None:
-        # A CI/service-container database: migrate and use it, but never tear
-        # the server down — it is managed by the caller (e.g. the workflow).
+    server_dsn = _validated_test_server()
+    if server_dsn is not None:
+        # A CI/service-container server: provision this run's own disposable
+        # database on it and drop it afterwards. The server itself is managed
+        # by the caller (e.g. the workflow).
+        dsn, created = _provision_unique_database(server_dsn)
         _reset_connection_manager()
-        yield external
+        yield dsn
         _reset_connection_manager()
+        if created:
+            _drop_database(server_dsn, dsn.split("?", 1)[0].rsplit("/", 1)[1])
         return
     if pgserver is None:
         pytest.skip(
