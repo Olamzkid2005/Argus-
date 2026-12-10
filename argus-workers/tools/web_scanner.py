@@ -1566,6 +1566,14 @@ class WebScanner(AbstractTool):
                     url,
                 )
                 return None
+            from runtime.egress_report import strict_refuses_path
+
+            _path_refusal = strict_refuses_path("first_party_http")
+            if _path_refusal:
+                # Strict mode refuses a path the capability report does not
+                # mark ENFORCED; it never silently downgrades to static checks.
+                logger.warning("Strict egress refused %s %s: %s", method, url, _path_refusal)
+                return None
             kwargs.setdefault("timeout", self.timeout)
             kwargs.setdefault("verify", self.verify)  # Verify SSL certs by default
 

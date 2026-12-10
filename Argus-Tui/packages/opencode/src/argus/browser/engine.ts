@@ -10,6 +10,26 @@ import { existsSync, mkdirSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 
+/**
+ * Whether the operator requires strict egress for this run.
+ *
+ * Read from the environment only: an agent or a page cannot turn it off.
+ */
+export function strictEgressEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = (env.ARGUS_STRICT_EGRESS ?? "").trim().toLowerCase()
+  return ["1", "true", "yes", "on"].includes(value)
+}
+
+/**
+ * Whether Chromium's real network traffic is confined by an OS-level boundary
+ * with a durable journal bridge. Playwright route interception is not one, so
+ * this is false until such a boundary exists; the capability report says the
+ * browser path is PARTIAL for the same reason.
+ */
+export function browserBoundaryEnforced(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.ARGUS_BROWSER_EGRESS_ENFORCED ?? "").trim().toLowerCase() === "1"
+}
+
 // ── Stealth: Realistic viewport size pool ──
 // Common desktop viewport sizes collected from real user analytics.
 // Randomly selected per context to avoid a fixed viewport fingerprint.
@@ -615,6 +635,17 @@ export class PlaywrightEngine implements BrowserEngine {
 
   async navigate(url: string): Promise<Page> {
     if (!this.context) throw new Error("No browser context")
+
+    // Strict mode refuses a path whose boundary is not ENFORCED. Browser
+    // routing is not an OS-level network boundary, so strict refuses it here
+    // rather than letting it proceed as if it were.
+    if (strictEgressEnabled() && !browserBoundaryEnforced()) {
+      const reason =
+        "strict egress: browser network confinement is unavailable " +
+        "(route interception is not an OS-level boundary and no durable journal bridge exists)"
+      this.scope.recordViolation(url, reason, true)
+      throw new BrowserScopeError(url, reason)
+    }
 
     // A run with no explicit entries has no authorized origin at all, and the
     // first navigation does not get to name one: whatever URL a finding or a

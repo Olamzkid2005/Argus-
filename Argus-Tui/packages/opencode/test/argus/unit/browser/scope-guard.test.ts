@@ -365,3 +365,25 @@ describe("PlaywrightEngine transport coverage", () => {
     await engine.close()
   })
 })
+
+describe("strict egress", () => {
+  test("strict mode refuses browser navigation without an OS-level boundary", async () => {
+    const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    await engine.launch()
+    await engine.createContext()
+
+    const previous = process.env.ARGUS_STRICT_EGRESS
+    process.env.ARGUS_STRICT_EGRESS = "1"
+    try {
+      await expect(engine.navigate("https://example.com/login")).rejects.toThrow(
+        /strict egress/,
+      )
+      expect(state.goto).toEqual([])
+    } finally {
+      if (previous === undefined) delete process.env.ARGUS_STRICT_EGRESS
+      else process.env.ARGUS_STRICT_EGRESS = previous
+      await engine.close()
+    }
+  })
+})

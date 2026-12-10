@@ -113,6 +113,9 @@ def _aee_capability() -> PathCapability:
             ENFORCED,
             mechanism=f"AEE broker + {kind}",
             visibility="connection",
+            # Executed in this suite: test_target_egress.py and
+            # test_egress_adversarial.py run a real confined child that tries
+            # direct sockets, DNS and a redirect to an unauthorized port.
             tested=True,
             transports=("tcp",),
             limitations=(
@@ -125,10 +128,25 @@ def _aee_capability() -> PathCapability:
         STATIC_ONLY,
         mechanism="static URL validation before dispatch",
         visibility="invocation",
+        # The fail-closed contract is exercised on hosts without confinement.
         tested=True,
         reason="no host egress confinement mechanism (sandbox-exec or seccomp)",
         transports=("tcp",),
     )
+
+
+def strict_refuses_path(path: str) -> str | None:
+    """Why strict mode must refuse *path* right now, or None when it may run.
+
+    This is the single gate every enforcing path calls before doing network
+    work. It reads the same report the operator sees, so a path can never be
+    advertised as refused while it actually runs, or vice versa.
+    """
+    from runtime.egress_authority import strict_egress_enabled
+
+    if not strict_egress_enabled():
+        return None
+    return build_egress_report().strict_refusal(path)
 
 
 def _scanner_capability() -> PathCapability:
