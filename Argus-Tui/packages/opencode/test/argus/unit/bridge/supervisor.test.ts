@@ -82,6 +82,12 @@ describe("WorkerSupervisor", () => {
       // 4th call: attempts(3) >= maxRestarts(3) → sets degraded, returns without error
       await failingSupervisor.restartWorker()
       expect(failingSupervisor.degraded).toBe(true)
+
+      // Degraded mode schedules a real recovery timer. Left running, it fires
+      // later in the suite, sleeps 2s, fails and re-schedules — a background
+      // chain that made unrelated files time out. Clean it up here.
+      failingSupervisor.cancelRecovery()
+      failingSupervisor.resetAttempts()
     })
   })
 
