@@ -158,11 +158,20 @@ class GitSSRFConfig:
         else:
             cm = config_manager
 
-        policy = cm.get("security.git_host_policy", "allowlist")
+        # The TS runtime forwards its resolved policy in the worker environment
+        # (ARGUS_GIT_HOST_POLICY / ARGUS_ALLOWED_GIT_HOSTS). This worker reads a
+        # different YAML file, so env must win when present: otherwise a policy
+        # set in the project config would only ever reach the TS validator.
+        env_policy = os.getenv("ARGUS_GIT_HOST_POLICY", "").strip()
+        policy = env_policy or cm.get("security.git_host_policy", "allowlist")
         if policy == "allow_all":
             return cls(host_allowlist=())  # Empty tuple = allow all
 
-        extra_hosts = cm.get("security.allowed_git_hosts", [])
+        env_hosts = os.getenv("ARGUS_ALLOWED_GIT_HOSTS", "")
+        if env_hosts.strip():
+            extra_hosts = [h.strip() for h in env_hosts.split(",") if h.strip()]
+        else:
+            extra_hosts = cm.get("security.allowed_git_hosts", [])
         base = cls()  # Get defaults
         merged = tuple(sorted(set(base.host_allowlist) | set(extra_hosts)))
         return cls(host_allowlist=merged)

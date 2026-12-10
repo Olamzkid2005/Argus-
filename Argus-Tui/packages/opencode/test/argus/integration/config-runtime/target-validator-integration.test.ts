@@ -127,4 +127,59 @@ describe("TargetValidator reads the real configuration files", () => {
     expect(result.valid).toBe(false)
     expect(result.reason).toBe("blocked_target")
   })
+
+  // The project file is merged field by field: previously the whole config was
+  // replaced per file, so a project file with only `mode` reset the user
+  // file's allowed_targets to [] and silently disabled the allowlist.
+  test("a project file only overrides the fields it sets", () => {
+    write(userConfig(), "security:\n  scope:\n    mode: allowlist\n    allowed_targets:\n      - user.example.com\n    blocked_targets:\n      - evil.example.com\n")
+    write(projectConfig(), "security:\n  scope:\n    mode: warn\n")
+    const scope = getTargetValidator().load().scope
+    expect(scope?.mode).toBe("warn")
+    expect(scope?.allowed_targets).toEqual(["user.example.com"])
+    expect(scope?.blocked_targets).toEqual(["evil.example.com"])
+  })
+
+  test("mixed-field user/project configuration keeps both sources", async () => {
+    write(userConfig(), "security:\n  scope:\n    allowed_targets:\n      - user.example.com\n")
+    write(projectConfig(), "security:\n  scope:\n    blocked_targets:\n      - project-blocked.example.com\n")
+    const validator = getTargetValidator()
+    const scope = validator.load().scope
+    expect(scope?.allowed_targets).toEqual(["user.example.com"])
+    expect(scope?.blocked_targets).toEqual(["project-blocked.example.com"])
+    // Both lists are live: the user allowlist still authorizes, the project
+    // denylist still rejects.
+    expect(validator.isScopeAuthorized("http://user.example.com")).toBe(true)
+    const blocked = await validator.validateTarget("http://project-blocked.example.com")
+    expect(blocked.reason).toBe("blocked_target")
+  })
+
+  test("a malformed user file stays fail-closed even with a valid project file", () => {
+    write(userConfig(), "security:\n  scope: {mode: allowlist\n")
+    write(projectConfig(), "security:\n  scope:\n    mode: open\n    allowed_targets:\n      - *\n")
+    const validator = getTargetValidator()
+    // The later valid file must not silently reopen scope after the error.
+    expect(validator.load().scope?.mode).toBe("allowlist")
+    expect(validator.load().scope?.allowed_targets).toEqual([])
+    expect(scopeEnvironment()["ARGUS_ALLOWED_TARGETS"]).toBe(" ")
+  })
+
+  // The Python worker reads its own argus_config.yaml, so the policy must travel
+  // in the worker environment or it only ever reaches the TS validator.
+  test("the git-host policy is forwarded to the worker environment", () => {
+    write(projectConfig(), "security:\n  scope:\n    git_host_policy: allow_all\n    allowed_git_hosts:\n      - extra.example.com\n")
+    const env = scopeEnvironment()
+    expect(env["ARGUS_GIT_HOST_POLICY"]).toBe("allow_all")
+    expect(env["ARGUS_ALLOWED_GIT_HOSTS"]).toBe("extra.example.com")
+  })
+
+  test("environment still wins over the merged files", () => {
+    write(userConfig(), "security:\n  scope:\n    mode: warn\n    allowed_targets:\n      - user.example.com\n")
+    write(projectConfig(), "security:\n  scope:\n    allowed_targets:\n      - project.example.com\n")
+    process.env["ARGUS_SCOPE_MODE"] = "allowlist"
+    process.env["ARGUS_ALLOWED_TARGETS"] = "env.example.com"
+    const scope = getTargetValidator().load().scope
+    expect(scope?.mode).toBe("allowlist")
+    expect(scope?.allowed_targets).toEqual(["env.example.com"])
+  })
 })

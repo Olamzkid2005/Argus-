@@ -129,6 +129,14 @@ const DEFAULT_CONFIG: SecurityConfig = {
 export const SCOPE_MODE_ENV_VAR = "ARGUS_SCOPE_MODE"
 export const ALLOWED_TARGETS_ENV_VAR = "ARGUS_ALLOWED_TARGETS"
 export const BLOCKED_TARGETS_ENV_VAR = "ARGUS_BLOCKED_TARGETS"
+/**
+ * Git-host policy forwarded to the Python worker. The worker reads its own
+ * argus_config.yaml, which the TS config never writes, so without this
+ * contract a policy set here would only ever reach the TS validator.
+ * GitSSRFConfig.from_config() reads these with precedence over its YAML.
+ */
+export const GIT_HOST_POLICY_ENV_VAR = "ARGUS_GIT_HOST_POLICY"
+export const ALLOWED_GIT_HOSTS_ENV_VAR = "ARGUS_ALLOWED_GIT_HOSTS"
 
 function envAllowedTargets(): string[] | undefined {
   const raw = process.env[ALLOWED_TARGETS_ENV_VAR]?.trim()
@@ -192,6 +200,20 @@ export class TargetValidator {
   load(): SecurityConfig {
     if (this.loaded) return this.config
 
+    // Merge per field, lowest precedence first: a project file that sets only
+    // `mode` must not reset the user file's allowed_targets to [].
+    let merged: {
+      mode?: string
+      allowed_targets?: string[]
+      blocked_targets?: string[]
+      require_confirmation?: boolean
+      git_policy?: string
+      git_hosts?: string[]
+    } = {}
+    // Once a file fails to load, the decision is fail-closed and stays that
+    // way: a later valid file must not silently re-open scope.
+    let failClosed = false
+
     for (const configPath of [userConfigPath(), projectConfigPath()]) {
       if (!existsSync(configPath)) continue
       try {
@@ -210,33 +232,46 @@ export class TargetValidator {
 
         const sec = parsed?.security
         if (!sec) continue
-        // Read git_host_policy from scope level first, fall back to top level
-        const scopeGitPolicy = sec.scope?.git_host_policy
-        const topGitPolicy = (sec as Record<string, unknown>).git_host_policy as string | undefined
-        const gitPolicy = scopeGitPolicy ?? topGitPolicy ?? "allowlist"
-        const gitHosts = sec.scope?.allowed_git_hosts ?? sec.allowed_git_hosts ?? []
-
-        // Project config is read after user config, so it overrides it entry by entry.
-        this.config = {
-          allowed_git_hosts: gitHosts,
-          scope: {
-            mode: sec.scope?.mode ?? "warn",
-            allowed_targets: sec.scope?.allowed_targets ?? [],
-            blocked_targets: sec.scope?.blocked_targets ?? [],
-            require_confirmation: sec.scope?.require_confirmation ?? false,
-          },
-          git_host_policy: {
-            policy: gitPolicy === "allow_all" ? "allow_all" : "allowlist",
-            allowedHosts: gitHosts,
-          },
+        // Scope-level policy wins over the top-level spelling within a file.
+        const gitPolicy = sec.scope?.git_host_policy ?? ((sec as Record<string, unknown>).git_host_policy as string | undefined)
+        const gitHosts = sec.scope?.allowed_git_hosts ?? sec.allowed_git_hosts
+        // Only explicitly configured fields override what an earlier file set.
+        merged = {
+          ...merged,
+          ...(sec.scope?.mode !== undefined ? { mode: sec.scope.mode } : {}),
+          ...(sec.scope?.allowed_targets !== undefined ? { allowed_targets: sec.scope.allowed_targets } : {}),
+          ...(sec.scope?.blocked_targets !== undefined ? { blocked_targets: sec.scope.blocked_targets } : {}),
+          ...(sec.scope?.require_confirmation !== undefined
+            ? { require_confirmation: sec.scope.require_confirmation }
+            : {}),
+          ...(gitPolicy !== undefined ? { git_policy: gitPolicy } : {}),
+          ...(gitHosts !== undefined ? { git_hosts: gitHosts } : {}),
         }
       } catch (err) {
         console.warn(`[TargetValidator] ${configPath} is unreadable or invalid — failing closed: ${(err as Error).message}`)
-        this.config = {
-          allowed_git_hosts: [],
-          scope: { mode: "allowlist", allowed_targets: [], blocked_targets: [], require_confirmation: true },
-          git_host_policy: { policy: "allowlist", allowedHosts: [] },
-        }
+        failClosed = true
+      }
+    }
+
+    if (failClosed) {
+      this.config = {
+        allowed_git_hosts: [],
+        scope: { mode: "allowlist", allowed_targets: [], blocked_targets: [], require_confirmation: true },
+        git_host_policy: { policy: "allowlist", allowedHosts: [] },
+      }
+    } else {
+      this.config = {
+        allowed_git_hosts: merged.git_hosts ?? [],
+        scope: {
+          mode: merged.mode ?? "warn",
+          allowed_targets: merged.allowed_targets ?? [],
+          blocked_targets: merged.blocked_targets ?? [],
+          require_confirmation: merged.require_confirmation ?? false,
+        },
+        git_host_policy: {
+          policy: merged.git_policy === "allow_all" ? "allow_all" : "allowlist",
+          allowedHosts: merged.git_hosts ?? [],
+        },
       }
     }
 
@@ -545,6 +580,16 @@ export function scopeEnvironment(target?: string): Record<string, string> {
     env[ALLOWED_TARGETS_ENV_VAR] = " "
   }
   if (blocked.length > 0) env[BLOCKED_TARGETS_ENV_VAR] = blocked.join(",")
+  // Carry the git-host policy to the worker's own SSRF guard so both
+  // enforcement layers decide from the same values (it cannot read this file).
+  const gitPolicy = getTargetValidator().load().git_host_policy
+  if (gitPolicy) {
+    env[GIT_HOST_POLICY_ENV_VAR] = gitPolicy.policy
+    const hosts = gitPolicy.allowedHosts ?? []
+    // Always set, even when empty: an allowlist policy with no extra hosts is
+    // "curated defaults only", which differs from "no policy forwarded".
+    if (hosts.length > 0) env[ALLOWED_GIT_HOSTS_ENV_VAR] = hosts.join(",")
+  }
   // The SSRF guard is default-deny and cannot read the scope decision: for
   // an internal target the operator explicitly allowlisted, carry that intent
   // so a correctly scoped run is not refused tool-by-tool. External targets

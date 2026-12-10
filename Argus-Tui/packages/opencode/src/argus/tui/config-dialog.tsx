@@ -243,21 +243,6 @@ export function ConfigDialog(props: ConfigDialogProps) {
     }
   }
 
-  /** True when the new value removes a guardrail the old value provided. */
-  function weakensGuardrail(setting: SettingDefinition, next: string, previous: string): boolean {
-    if (setting.id === "features.approval_gates") return previous === "true" && next === "false"
-    if (setting.id === "security.scope.mode") {
-      const strength: Record<string, number> = { open: 0, warn: 1, allowlist: 2 }
-      return (strength[next] ?? 0) < (strength[previous] ?? 0)
-    }
-    if (setting.id === "security.scope.git_host_policy") return previous === "allowlist" && next === "allow_all"
-    const count = (value: string) => value.split(",").filter((entry) => entry.trim()).length
-    // Shrinking the allowlist or the denylist loosens a guardrail.
-    if (setting.id === "security.scope.allowed_targets") return count(next) < count(previous)
-    if (setting.id === "security.scope.blocked_targets") return count(next) < count(previous)
-    return setting.id === "storage.encryption.enabled" && previous === "true" && next === "false"
-  }
-
   useBindings(() => ({
     // Above the managed textarea layer: the focused search input would
     // otherwise consume Return (submit), Tab and the arrow keys before the
@@ -509,6 +494,38 @@ function sourceColor(source: ConfigSource, theme: ReturnType<typeof useTheme>["t
   if (source === "project") return theme.info
   if (source === "user") return theme.success
   return theme.textMuted
+}
+
+/**
+ * True when the new value removes a guardrail the old value provided.
+ *
+ * Errs toward confirmation: only a change that provably cannot broaden
+ * authorization or shrink a denylist skips it.
+ */
+export function weakensGuardrail(setting: SettingDefinition, next: string, previous: string): boolean {
+  if (setting.id === "features.approval_gates") return previous === "true" && next === "false"
+  if (setting.id === "security.scope.mode") {
+    const strength: Record<string, number> = { open: 0, warn: 1, allowlist: 2 }
+    return (strength[next] ?? 0) < (strength[previous] ?? 0)
+  }
+  if (setting.id === "security.scope.git_host_policy") return previous === "allowlist" && next === "allow_all"
+
+  const entries = (value: string) => value.split(",").map((entry) => entry.trim()).filter(Boolean)
+  if (setting.id === "security.scope.allowed_targets") {
+    const before = entries(previous)
+    const after = entries(next)
+    // Any entry that was not already allowed broadens authorization (a
+    // same-count swap included), and an empty allowlist disables it entirely.
+    return after.some((entry) => !before.includes(entry)) || (after.length === 0 && before.length > 0)
+  }
+  if (setting.id === "security.scope.blocked_targets") {
+    const before = entries(previous)
+    const after = entries(next)
+    // Losing any blocked entry (removal or same-count replacement) weakens the
+    // denylist; adding entries only strengthens it.
+    return before.some((entry) => !after.includes(entry))
+  }
+  return setting.id === "storage.encryption.enabled" && previous === "true" && next === "false"
 }
 
 /** Open the overlay from a slash command or another dialog. */

@@ -133,6 +133,29 @@ describe("EvidenceCollector reads the real evidence configuration", () => {
     expect(() => ConfigLoader.loadEvidenceConfig()).toThrow()
   })
 
+  // Regression: the files were parsed (filling every field with a default)
+  // before being merged, so a project file with one evidence key reset the
+  // user file's other explicit values back to defaults.
+  test("a partial project evidence section keeps explicit user values", () => {
+    write(userConfig(), "evidence:\n  capture_har: true\n  retention_days: 7\n")
+    write(projectConfig(), "evidence:\n  capture_threshold: HIGH\n")
+    const config = ConfigLoader.loadEvidenceConfig()
+    expect(config.capture_har).toBe(true)
+    expect(config.retention_days).toBe(7)
+    expect(config.capture_threshold).toBe(Confidence.HIGH)
+    // Fields neither file sets still get their schema defaults.
+    expect(config.capture_video).toBe(false)
+    expect(config.max_engagement_size_mb).toBe(500)
+  })
+
+  test("project evidence values still override user values", () => {
+    write(userConfig(), "evidence:\n  capture_har: true\n  retention_days: 7\n")
+    write(projectConfig(), "evidence:\n  capture_har: false\n")
+    const config = ConfigLoader.loadEvidenceConfig()
+    expect(config.capture_har).toBe(false)
+    expect(config.retention_days).toBe(7)
+  })
+
   test("project capture_threshold overrides user, and comments survive the save", () => {
     write(userConfig(), "# user settings\n  # keep this note\nevidence:\n  capture_threshold: LOW # trailing note\n")
     const setting = SETTINGS.find((entry) => entry.id === "evidence.capture_threshold")!
