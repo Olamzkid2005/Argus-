@@ -30,6 +30,11 @@
 
 CREATE TABLE IF NOT EXISTS spec_experiences (
     experience_id UUID PRIMARY KEY,
+    -- Owning tenant. Always the org_id of the authoritative engagement, never
+    -- a caller-supplied value. NULL means "no tenant could be attributed":
+    -- such a row is never returned to another tenant, and cross-engagement
+    -- recall fails closed rather than reading it globally.
+    org_id UUID,
     record_kind TEXT NOT NULL DEFAULT 'experience'
         CHECK (record_kind IN ('experience', 'diagnostic')),
     category TEXT NOT NULL DEFAULT '',
@@ -86,3 +91,52 @@ CREATE INDEX IF NOT EXISTS idx_spec_experiences_digest
 CREATE INDEX IF NOT EXISTS idx_spec_experiences_variant
     ON spec_experiences(variant_of)
     WHERE variant_of IS NOT NULL;
+
+-- Tenant isolation -----------------------------------------------------------
+--
+-- Every read is scoped by org_id, so it is indexed with the two most common
+-- filters. A legacy row with no attributable tenant keeps org_id NULL and is
+-- simply never visible cross-engagement; it is not deleted.
+CREATE INDEX IF NOT EXISTS idx_spec_experiences_org
+    ON spec_experiences(org_id);
+CREATE INDEX IF NOT EXISTS idx_spec_experiences_org_state
+    ON spec_experiences(org_id, record_kind, state);
+
+-- Backfill: the engagement that produced the experience is authoritative for
+-- its ownership. Only rows with no tenant are touched, so re-running is safe
+-- and a resolved row is never re-owned.
+UPDATE spec_experiences AS s
+SET org_id = e.org_id
+FROM engagements AS e
+WHERE s.org_id IS NULL
+  AND e.org_id IS NOT NULL
+  AND e.id::text IN (s.source_engagement_id, s.evidence_engagement_id);
+
+-- A tenant may not be changed once written, and a row may not claim an
+-- engagement of another tenant. Enforced by the writer via db_cursor(org_id=
+-- ...) row-level security plus this consistency check on read-back:
+CREATE OR REPLACE FUNCTION spec_experience_tenant_consistent()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.org_id IS NOT NULL AND NEW.source_engagement_id <> '' THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM engagements
+            WHERE id::text = NEW.source_engagement_id
+              AND (org_id IS NULL OR org_id = NEW.org_id)
+        ) THEN
+            RAISE EXCEPTION
+                'SPEC experience % claims engagement % of another tenant',
+                NEW.experience_id, NEW.source_engagement_id;
+        END IF;
+    END IF;
+    IF TG_OP = 'UPDATE' AND OLD.org_id IS DISTINCT FROM NEW.org_id THEN
+        RAISE EXCEPTION 'SPEC experience % cannot change tenant', NEW.experience_id;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS spec_experience_tenant_guard ON spec_experiences;
+CREATE TRIGGER spec_experience_tenant_guard
+    BEFORE INSERT OR UPDATE ON spec_experiences
+    FOR EACH ROW EXECUTE FUNCTION spec_experience_tenant_consistent();

@@ -65,15 +65,23 @@ class OutcomeSubmission:
     expected_result: str = ""
     environment: EnvironmentProfile = field(default_factory=EnvironmentProfile)
 
-    # The verifier's record, copied from the verification path unchanged.
+    # The verifier's record, copied from the canonical verification path
+    # unchanged (never from a tool's own nested metadata).
     proof_status: str = ""
     verification_contract_id: str = ""
     verification_contract_version: str = ""
     verifier_id: str = ""
     verifier_version: str = ""
+    verification_timestamp: str = ""
+    #: The engine's attestation that it contacted the real target. A None or
+    #: False value is refused by the canonical provenance rule.
+    real_http: bool | None = None
     evidence_refs: list[str] = field(default_factory=list)
     tool_execution_refs: list[str] = field(default_factory=list)
     verification_result: str = ""
+    #: The engagement the persisted verification belongs to. Used to refuse
+    #: evidence that was recorded under another tenant.
+    evidence_engagement_id: str = ""
     independently_verified: bool = False
 
     # What happened, in the caller's words (sanitized before storage).
@@ -122,27 +130,63 @@ def submission_key(submission: OutcomeSubmission, procedure_digest: str) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
-def _proof_is_verified(submission: OutcomeSubmission) -> tuple[bool, str]:
+def _proof_is_verified(
+    submission: OutcomeSubmission, *, tenant_id: str = ""
+) -> tuple[bool, str]:
     """Whether the verifier record is a real, attributable reproduction.
 
-    Every condition is required; the caller's ``independently_verified`` flag
-    alone is not enough.
+    This is the one canonical rule for SPEC. It does not invent a second
+    verification format: it judges the *same* evidence shape Argus's
+    persistence gate judges (``database.verification_provenance``) and adds
+    only the checks that a cross-engagement experience needs on top:
+
+    1. the proof status is ``reproduced``;
+    2. the evidence carries the complete verifier-identity block and passes
+       :func:`verifier_provenance_error` (contract exists, version matches,
+       verifier identity and version match the contract, a reproduction
+       oracle and captured evidence are recorded, and real HTTP is attested);
+    3. the named contract is the one the verifier says it ran
+       (:func:`check_contract_passed`);
+    4. the evidence references are non-empty;
+    5. the verification result the caller persisted belongs to this tenant's
+       engagement (when a tenant is supplied).
+
+    A nested ``verification`` dictionary from a tool result is *not* proof: it
+    never contributes the contract block, so it fails at step 2 exactly like a
+    scanner's self-reported "verified" flag.
     """
     if str(submission.proof_status or "").strip().lower() != REPRODUCED:
         return False, (
             "no reproduced proof status: "
             f"{submission.proof_status or 'none'!r} is not verification"
         )
-    if not submission.verification_contract_id or not submission.verification_contract_version:
-        return False, "the verification names no catalogued contract and version"
-    if not submission.verifier_id or not submission.verifier_version:
-        return False, "the verification names no verifier identity and version"
     if not submission.evidence_refs:
         return False, "the verification captured no evidence reference"
-    if not submission.independently_verified:
-        return False, "the verifier did not mark the result independently verified"
+
+    evidence = {
+        "proof_status": submission.proof_status,
+        "proof_evidence_refs": list(submission.evidence_refs),
+        "real_http": submission.real_http,
+        "verification_contract_id": submission.verification_contract_id,
+        "verification_contract_version": submission.verification_contract_version,
+        "verifier_id": submission.verifier_id,
+        "verifier_version": submission.verifier_version,
+        "verification_timestamp": submission.verification_timestamp,
+    }
+
+    from database.verification_provenance import verifier_provenance_error
+
+    provenance_error = verifier_provenance_error(
+        evidence, source_tool=submission.verifier_id or None
+    )
+    if provenance_error is not None:
+        return False, f"verifier provenance is not canonical: {provenance_error}"
+
     try:
-        from tools.verification.contracts import contract_by_id
+        from tools.verification.contracts import (
+            check_contract_passed,
+            contract_by_id,
+        )
 
         contract = contract_by_id(submission.verification_contract_id)
     except Exception as exc:  # noqa: BLE001 - an unreadable catalogue is not a pass
@@ -152,12 +196,43 @@ def _proof_is_verified(submission: OutcomeSubmission) -> tuple[bool, str]:
             f"contract {submission.verification_contract_id!r} is not in the "
             "verification catalogue"
         )
-    if contract.version != submission.verification_contract_version:
-        return False, (
-            f"contract version {submission.verification_contract_version!r} is not "
-            f"{contract.version!r}"
+    contract_error = check_contract_passed(
+        contract,
+        verifier_id=submission.verifier_id,
+        verifier_version=submission.verifier_version,
+        contract_version=submission.verification_contract_version,
+    )
+    if contract_error is not None:
+        return False, contract_error
+
+    if tenant_id:
+        tenant_error = _tenant_owns_evidence(submission, tenant_id=tenant_id)
+        if tenant_error is not None:
+            return False, tenant_error
+    return True, "independent reproduction with canonical contract provenance"
+
+
+def _tenant_owns_evidence(submission: OutcomeSubmission, *, tenant_id: str) -> str | None:
+    """Refuse a verification whose persisted result belongs to another tenant.
+
+    The evidence engagement is the engagement the verification was recorded
+    against. Its owning tenant must be the submitting engagement's tenant.
+    """
+    evidence_engagement = (
+        submission.evidence_engagement_id or submission.engagement_id
+    )
+    try:
+        from spec.tenancy import resolve_engagement_tenant
+
+        owner = resolve_engagement_tenant(evidence_engagement, require=False)
+    except Exception as exc:  # noqa: BLE001 - unverifiable ownership is a refusal
+        return f"the verification's tenant could not be resolved: {exc}"
+    if owner and owner != tenant_id:
+        return (
+            "the verification evidence belongs to a different tenant than "
+            "the submitting engagement"
         )
-    return True, "independent reproduction with contract provenance"
+    return None
 
 
 def _record_from_submission(
@@ -220,7 +295,26 @@ class SpecLearner:
     def __init__(self, store: Any) -> None:
         self.store = store
 
-    def submit(self, submission: OutcomeSubmission) -> LearningDecision:
+    def submit(
+        self,
+        submission: OutcomeSubmission,
+        *,
+        tenant_id: str = "",
+        recalled_experience_id: str = "",
+    ) -> LearningDecision:
+        """Learn from one outcome, always inside one authoritative tenant.
+
+        ``tenant_id`` is resolved by the caller from the engagement record
+        (:func:`spec.tenancy.resolve_engagement_tenant`); an empty tenant is
+        refused rather than treated as "all tenants". ``recalled_experience_id``
+        names the experience the agent had recalled for this execution, so a
+        failure can be attributed to *that* procedure instead of an unrelated
+        one.
+        """
+        if not tenant_id:
+            return LearningDecision(
+                False, "no authoritative tenant context; refusing to learn"
+            )
         if not (submission.objective or submission.category or submission.tool):
             return LearningDecision(False, "nothing technical to learn from")
         if str(submission.proof_status or "").strip().lower() in _TRIVIAL_OUTCOMES:
@@ -231,15 +325,16 @@ class SpecLearner:
                 f"the verification was {submission.proof_status!r}: nothing was established",
             )
 
-        verified, reason = _proof_is_verified(submission)
+        verified, reason = _proof_is_verified(submission, tenant_id=tenant_id)
         candidate = _record_from_submission(
             submission, verified=verified, reason=reason
         )
+        candidate.tenant_id = tenant_id
         digest = candidate.procedure_digest()
         key = submission_key(submission, digest)
         candidate.submission_key = key
 
-        existing = self.store.find_by_submission(key)
+        existing = self.store.find_by_submission(tenant_id, key)
         if existing is not None:
             return LearningDecision(
                 True,
@@ -250,7 +345,12 @@ class SpecLearner:
 
         if not verified:
             saved = self.store.save(candidate)
-            self._note_failure_for_matching_success(submission, digest)
+            self._note_failure_for_matching_success(
+                submission,
+                digest,
+                tenant_id=tenant_id,
+                recalled_experience_id=recalled_experience_id,
+            )
             return LearningDecision(
                 True,
                 f"recorded as diagnostic history: {reason}",
@@ -279,6 +379,7 @@ class SpecLearner:
         procedure digest then says whether it is the same *solution*.
         """
         rows = self.store.query(
+            candidate.tenant_id,
             category=candidate.category,
             objective=candidate.objective,
             record_kind=RECORD_KIND_EXPERIENCE,
@@ -368,39 +469,65 @@ class SpecLearner:
         )
 
     def _note_failure_for_matching_success(
-        self, submission: OutcomeSubmission, digest: str
+        self,
+        submission: OutcomeSubmission,
+        digest: str,
+        *,
+        tenant_id: str,
+        recalled_experience_id: str = "",
     ) -> None:
-        """A failure in the *same* environment can make a success stale.
+        """Attribute a failure to the procedure it actually contradicts.
 
-        It never invalidates a procedure verified in another environment: the
-        row's own environment identity must match the failing one.
+        The evidence that counts is either:
+
+        * an explicit recalled experience (:attr:`FailureSignal.recalled_experience_id`)
+          that this execution was following, or
+        * the exact same procedure digest ("same solution") *and* the same
+          verified environment.
+
+        An unrelated tool call failing shares neither, so it increments no
+        counter and never marks anything stale. A matching failure marks the
+        row stale rather than invalidated: the procedure may still work
+          elsewhere, and a fresh verification can restore it.
         """
         try:
-            rows = self.store.query(
-                procedure_digest=digest,
-                record_kind=RECORD_KIND_EXPERIENCE,
-                states=("verified", "revalidated"),
-                limit=5,
-            )
+            if recalled_experience_id:
+                row = self.store.get(tenant_id, recalled_experience_id)
+                rows = [row] if row is not None else []
+            else:
+                rows = self.store.query(
+                    tenant_id,
+                    procedure_digest=digest,
+                    record_kind=RECORD_KIND_EXPERIENCE,
+                    states=("verified", "revalidated"),
+                    limit=5,
+                )
         except Exception as exc:  # noqa: BLE001 - learning must not break the run
             logger.debug("SPEC could not look up matching successes: %s", exc)
             return
+
         failing_environment = submission.environment.identity()
         for row in rows:
+            contradicts = recalled_experience_id or (
+                row.procedure_digest() == digest
+                and failing_environment in (row.verified_environments or [])
+            )
+            if not contradicts:
+                # A failure that the procedure does not explain: no evidence.
+                continue
             row.failure_count = int(row.failure_count) + 1
-            if failing_environment in (row.verified_environments or []):
-                row.state = "stale"
-                row.reusability.known_failure_conditions = list(
-                    dict.fromkeys(
-                        [
-                            *row.reusability.known_failure_conditions,
-                            submission.error or "a matching environment failed",
-                        ]
-                    )
-                )[:10]
-                row.reusability.applicability_confidence = max(
-                    0.1, float(row.reusability.applicability_confidence) - 0.2
+            row.state = "stale"
+            row.reusability.known_failure_conditions = list(
+                dict.fromkeys(
+                    [
+                        *row.reusability.known_failure_conditions,
+                        submission.error or "a recalled procedure failed",
+                    ]
                 )
+            )[:10]
+            row.reusability.applicability_confidence = max(
+                0.1, float(row.reusability.applicability_confidence) - 0.2
+            )
             self.store.update(row)
 
 

@@ -43,6 +43,15 @@ DEFAULT_QUEUE_SIZE = 32
 
 
 @dataclass
+class LearningJob:
+    """One queued learning submission with the boundary it belongs to."""
+
+    submission: OutcomeSubmission
+    tenant_id: str
+    recalled_experience_id: str = ""
+
+
+@dataclass
 class RecallResult:
     """The outcome of one recall, for the agent and for the operator."""
 
@@ -105,15 +114,35 @@ class SpecService:
     ) -> RecallResult:
         """Recall and rank verified experience for one objective.
 
-        ``engagement_id`` is used only to read the current engagement's
-        already-resolved policy (prohibited method categories) so a procedure
-        the engagement forbids is not even recommended. It is never used to
-        authorize anything.
-        """
-        prohibited: tuple[str, ...] = ()
-        if engagement_id:
-            prohibited = _prohibited_methods(engagement_id)
+        ``engagement_id`` establishes the tenant boundary and reads the
+        engagement's already-resolved policy (prohibited method categories).
+        It is never used to authorize anything: the execution gate stays
+        authoritative.
 
+        An engagement whose tenant cannot be resolved gets no recall at all
+        (fail closed) rather than a global read.
+        """
+        result = RecallResult(
+            query=RecallQuery(
+                objective=str(objective or ""),
+                category=str(category or ""),
+                environment=environment,
+                available_tools=list(available_tools or ()),
+                limit=limit,
+            )
+        )
+        if not engagement_id:
+            result.reason = "no engagement context; cross-engagement recall is refused"
+            return result
+        try:
+            from spec.tenancy import resolve_engagement_tenant
+
+            tenant_id = resolve_engagement_tenant(engagement_id)
+        except Exception as exc:  # noqa: BLE001 - unresolved tenant fails closed
+            result.reason = f"the engagement's tenant could not be resolved: {exc}"
+            return result
+
+        prohibited = _prohibited_methods(engagement_id)
         query = RecallQuery(
             objective=str(objective or ""),
             category=str(category or ""),
@@ -122,9 +151,10 @@ class SpecService:
             prohibited_methods=prohibited,
             limit=limit,
         )
-        result = RecallResult(query=query)
+        result.query = query
         try:
             candidates = self.store.query(
+                tenant_id,
                 category=query.category,
                 record_kind=RECORD_KIND_EXPERIENCE,
                 states=("verified", "revalidated", "stale"),
@@ -152,13 +182,31 @@ class SpecService:
 
     # ── learning (background, bounded, cancellable) ────────────────────
 
-    def submit_outcome(self, submission: OutcomeSubmission) -> bool:
-        """Queue one outcome for learning. Returns whether it was accepted."""
+    def submit_outcome(
+        self,
+        submission: OutcomeSubmission,
+        *,
+        tenant_id: str,
+        recalled_experience_id: str = "",
+    ) -> bool:
+        """Queue one outcome for learning. Returns whether it was accepted.
+
+        ``tenant_id`` is required: a submission without an authoritative tenant
+        is refused, exactly like a synchronous one.
+        """
+        if not tenant_id:
+            logger.debug("SPEC refused a submission with no tenant context")
+            return False
         if self._stopping.is_set():
             return False
         self._ensure_worker()
+        job = LearningJob(
+            submission=submission,
+            tenant_id=tenant_id,
+            recalled_experience_id=recalled_experience_id,
+        )
         try:
-            self._queue.put_nowait(submission)
+            self._queue.put_nowait(job)
         except queue.Full:
             self.dropped += 1
             logger.info(
@@ -168,10 +216,20 @@ class SpecService:
             return False
         return True
 
-    def learn_now(self, submission: OutcomeSubmission) -> LearningDecision:
+    def learn_now(
+        self,
+        submission: OutcomeSubmission,
+        *,
+        tenant_id: str,
+        recalled_experience_id: str = "",
+    ) -> LearningDecision:
         """Learn synchronously (CLI and tests). Never raises."""
         try:
-            decision = self.learner.submit(submission)
+            decision = self.learner.submit(
+                submission,
+                tenant_id=tenant_id,
+                recalled_experience_id=recalled_experience_id,
+            )
         except Exception as exc:  # noqa: BLE001 - failure isolation
             logger.warning("SPEC learning failed: %s", exc)
             return LearningDecision(False, f"SPEC learning failed: {exc}")
@@ -192,15 +250,22 @@ class SpecService:
             self._worker.start()
 
     def _drain(self) -> None:
-        while not self._stopping.is_set():
+        while True:
+            stopping = self._stopping.is_set()
             try:
-                submission = self._queue.get(timeout=0.5)
+                job = self._queue.get(timeout=0.5)
             except queue.Empty:
+                if stopping:
+                    return
                 continue
             with self._activity:
                 self._in_flight += 1
             try:
-                self.learn_now(submission)
+                self.learn_now(
+                    job.submission,
+                    tenant_id=job.tenant_id,
+                    recalled_experience_id=job.recalled_experience_id,
+                )
             finally:
                 self._queue.task_done()
                 with self._activity:
@@ -223,12 +288,27 @@ class SpecService:
                 self._activity.wait(timeout=min(remaining, 0.1))
         return self._queue.empty()
 
-    def stop(self) -> None:
-        """Ask the worker to stop; queued but unprocessed work is dropped."""
+    def stop(self, timeout: float = 5.0) -> None:
+        """Orderly shutdown: drain what was accepted, then stop the worker.
+
+        Accepted work is not discarded. The worker keeps consuming until the
+        queue is empty (bounded by ``timeout``); only work that could not be
+        learned within that bound is left, and it is counted as dropped rather
+        than silently lost.
+        """
+        self._ensure_worker()
+        drained = self.drain(timeout=timeout)
+        if not drained:
+            self.dropped += self._queue.qsize()
+            logger.warning(
+                "SPEC shutdown could not drain %d queued outcome(s) within %.0fs",
+                self._queue.qsize(),
+                timeout,
+            )
         self._stopping.set()
         worker = self._worker
         if worker is not None:
-            worker.join(timeout=2.0)
+            worker.join(timeout=timeout)
         self._worker = None
 
     def pending(self) -> int:
@@ -238,24 +318,25 @@ class SpecService:
 
     def list_experiences(
         self,
+        tenant_id: str,
         *,
         limit: int = 50,
         offset: int = 0,
         kind: str = "",
         state: str = "",
     ) -> list[Any]:
-        records = self.store.list_all(limit=limit, offset=offset)
+        records = self.store.list_all(tenant_id, limit=limit, offset=offset)
         if kind:
             records = [r for r in records if r.record_kind == kind]
         if state:
             records = [r for r in records if r.state == state]
         return records
 
-    def get_experience(self, experience_id: str) -> Any:
-        return self.store.get(experience_id)
+    def get_experience(self, tenant_id: str, experience_id: str) -> Any:
+        return self.store.get(tenant_id, experience_id)
 
-    def stats(self) -> dict:
-        """Aggregate view of the catalogue."""
+    def stats(self, tenant_id: str) -> dict:
+        """Aggregate view of one tenant's catalogue."""
         stats: dict[str, Any] = {
             "backend": getattr(self.store, "backend", "unknown"),
             "total": 0,
@@ -270,7 +351,7 @@ class SpecService:
             "learned_this_process": self.learned,
         }
         try:
-            records = self.store.list_all(limit=10000)
+            records = self.store.list_all(tenant_id, limit=10000)
         except Exception as exc:  # noqa: BLE001 - reported, not raised
             stats["error"] = str(exc)
             return stats

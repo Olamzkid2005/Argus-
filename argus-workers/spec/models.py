@@ -191,6 +191,11 @@ class ExperienceRecord:
     source_engagement_id: str = ""
     #: Engagement that produced the verification evidence this record cites.
     evidence_engagement_id: str = ""
+    #: Owning tenant. Always derived from ``engagements.org_id`` of the
+    #: authoritative engagement, never from a caller, model or tool result.
+    #: An empty value is "unresolved" and fails closed for cross-engagement
+    #: recall.
+    tenant_id: str = ""
 
     # ── B. environment and prerequisites ────────────────────────────────
     environment: EnvironmentProfile = field(default_factory=EnvironmentProfile)
@@ -287,6 +292,7 @@ class ExperienceRecord:
             "created_at": self.created_at,
             "source_engagement_id": self.source_engagement_id,
             "evidence_engagement_id": self.evidence_engagement_id,
+            "tenant_id": self.tenant_id,
             "environment": self.environment.to_dict(),
             "rationale": self.rationale,
             "steps": [step.to_dict() for step in self.steps],

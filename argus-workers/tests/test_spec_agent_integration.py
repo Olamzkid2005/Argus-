@@ -1,12 +1,12 @@
 """SPEC inside the agent lifecycle.
 
-Covers the three integration claims:
+Covers the integration claims:
 
 * recall happens at the planning point and reaches the tool-selection prompt;
 * the recalled procedure is advisory: the agent still chooses its own action,
   and a recall does not bypass scope validation;
-* a meaningful outcome is submitted for learning and a verified one becomes
-  available to a later session.
+* a concluded outcome is submitted for learning under the engagement's tenant,
+  and a verified one becomes available to a later session.
 """
 
 from __future__ import annotations
@@ -20,13 +20,36 @@ from agent.tool_registry import ToolRegistry
 from spec.learner import OutcomeSubmission
 from spec.models import EnvironmentProfile
 from spec.service import SpecService
-from spec.store import _SQLiteSpecStore
+from spec.store import _SQLiteSpecStore, reset_spec_store
 from tools.verification.contracts import contracts
+
+TENANT = "00000000-0000-0000-0000-00000000e001"
 
 
 @pytest.fixture()
-def store(tmp_path):
-    return _SQLiteSpecStore(str(tmp_path / "spec-agent.db"))
+def db_path(tmp_path, monkeypatch):
+    path = str(tmp_path / "spec-agent.db")
+    monkeypatch.setenv("ARGUS_SPEC_DB", path)
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    reset_spec_store()
+    yield path
+    reset_spec_store()
+
+
+@pytest.fixture()
+def engagement(db_path) -> str:
+    from database.sqlite_backend import SQLiteEngagementRepo
+
+    return str(
+        SQLiteEngagementRepo(db_path).create(
+            {"org_id": TENANT, "target": "https://agent.example.com", "status": "running"}
+        )["id"]
+    )
+
+
+@pytest.fixture()
+def store(db_path):
+    return _SQLiteSpecStore(db_path)
 
 
 @pytest.fixture()
@@ -39,48 +62,57 @@ def contract():
     return contracts()[0]
 
 
+def _verified_fields(contract) -> dict:
+    return {
+        "proof_status": "reproduced",
+        "verification_contract_id": contract.contract_id,
+        "verification_contract_version": contract.version,
+        "verifier_id": contract.verifier_id,
+        "verifier_version": contract.verifier_version,
+        "verification_timestamp": "2026-12-01T00:00:00+00:00",
+        "real_http": True,
+    }
+
+
 def _seed_verified(
     service,
     contract,
     *,
     objective: str,
+    engagement: str,
     category: str = "privilege-escalation",
     tools: list[str] | None = None,
 ):
     decision = service.learn_now(
-        OutcomeSubmission(
-            engagement_id="ENG-past",
+        tenant_id=TENANT,
+        submission=OutcomeSubmission(
+            engagement_id=engagement,
             action_id="past-1",
             category=category,
             objective=objective,
             tool="nmap",
             tool_sequence=tools or ["nmap"],
             environment=EnvironmentProfile(platform="linux"),
-            proof_status="reproduced",
-            verification_contract_id=contract.contract_id,
-            verification_contract_version=contract.version,
-            verifier_id=contract.verifier_id,
-            verifier_version=contract.verifier_version,
             evidence_refs=["evidence/past/proof.json"],
             verification_result="CONFIRMED",
             independently_verified=True,
-        )
+            **_verified_fields(contract),
+        ),
     )
     return decision.record
 
 
-def test_recall_reaches_the_selection_prompt(service, contract):
+def test_recall_reaches_the_selection_prompt(service, contract, engagement):
     # A tool the agent's registry actually has: a procedure using an
     # unavailable tool is (correctly) excluded from recommendation.
     _seed_verified(
         service,
         contract,
         objective="privilege escalation via sudoers",
+        engagement=engagement,
         tools=["aee_execute_script"],
     )
-    agent = ReActAgent(
-        ToolRegistry(), engagement_id="ENG-now", spec_service=service
-    )
+    agent = ReActAgent(ToolRegistry(), engagement_id=engagement, spec_service=service)
     agent._spec_recall("privilege escalation via sudoers", "http://target")
     assert agent.spec_recall_text
     prompt = build_tool_selection_prompt(
@@ -94,8 +126,10 @@ def test_recall_reaches_the_selection_prompt(service, contract):
     assert "evidence/past/proof.json" in prompt
 
 
-def test_recall_is_queried_once_per_objective(service, contract):
-    _seed_verified(service, contract, objective="escalate privileges")
+def test_recall_is_queried_once_per_objective(service, contract, engagement):
+    _seed_verified(
+        service, contract, objective="escalate privileges", engagement=engagement
+    )
     calls = []
 
     original = service.recall_for_objective
@@ -105,7 +139,7 @@ def test_recall_is_queried_once_per_objective(service, contract):
         return original(*args, **kwargs)
 
     service.recall_for_objective = counting  # type: ignore[method-assign]
-    agent = ReActAgent(ToolRegistry(), engagement_id="ENG-now", spec_service=service)
+    agent = ReActAgent(ToolRegistry(), engagement_id=engagement, spec_service=service)
     agent._spec_recall("escalate privileges")
     agent._spec_recall("escalate privileges")
     assert len(calls) == 1
@@ -131,8 +165,8 @@ def test_recall_failure_is_isolated():
     assert agent.spec_recall_text == ""
 
 
-def test_meaningful_outcome_is_submitted_for_learning(service):
-    agent = ReActAgent(ToolRegistry(), engagement_id="ENG-now", spec_service=service)
+def test_meaningful_outcome_is_submitted_for_learning(service, engagement):
+    agent = ReActAgent(ToolRegistry(), engagement_id=engagement, spec_service=service)
     action = type(
         "Action",
         (),
@@ -148,18 +182,19 @@ def test_meaningful_outcome_is_submitted_for_learning(service):
     result = AgentResult(
         tool="nuclei", success=True, output="no vulnerabilities found"
     )
+    agent._spec_recall("scan for exposed panels")
     agent._spec_learn(action, result)
     assert service.drain(timeout=10)
-    records = service.list_experiences()
+    records = service.list_experiences(TENANT)
     assert len(records) == 1
     # No verifier proof was carried, so it is diagnostic history, not a
     # reusable success.
     assert records[0].record_kind == "diagnostic"
 
 
-def test_inconclusive_outcome_is_not_learned(service):
+def test_inconclusive_outcome_is_not_learned(service, engagement):
     """A run that established no outcome is noise, not experience."""
-    agent = ReActAgent(ToolRegistry(), engagement_id="ENG-now", spec_service=service)
+    agent = ReActAgent(ToolRegistry(), engagement_id=engagement, spec_service=service)
     action = type(
         "Action",
         (),
@@ -170,8 +205,8 @@ def test_inconclusive_outcome_is_not_learned(service):
     assert service.pending() == 0
 
 
-def test_trivial_outcome_is_not_submitted(service):
-    agent = ReActAgent(ToolRegistry(), engagement_id="ENG-now", spec_service=service)
+def test_trivial_outcome_is_not_submitted(service, engagement):
+    agent = ReActAgent(ToolRegistry(), engagement_id=engagement, spec_service=service)
     action = type(
         "Action",
         (),
@@ -182,35 +217,34 @@ def test_trivial_outcome_is_not_submitted(service):
     assert service.pending() == 0
 
 
-def test_verified_agent_outcome_becomes_available_to_a_later_session(store, contract):
+def test_verified_agent_outcome_becomes_available_to_a_later_session(
+    store, contract, engagement
+):
     """The loop's submission path, with real verifier proof, is recalled later."""
-    from spec.learner import OutcomeSubmission
-
     service_a = SpecService(store)
-    submission = OutcomeSubmission(
-        engagement_id="ENG-A",
-        action_id="act-verified",
-        category="sqli",
-        objective="confirm a SQL injection in a search parameter",
-        tool="sqlmap",
-        tool_sequence=["sqlmap"],
-        environment=EnvironmentProfile(platform="linux"),
-        proof_status="reproduced",
-        verification_contract_id=contract.contract_id,
-        verification_contract_version=contract.version,
-        verifier_id=contract.verifier_id,
-        verifier_version=contract.verifier_version,
-        evidence_refs=["evidence/a/sqli.json"],
-        verification_result="CONFIRMED",
-        independently_verified=True,
+    service_a.learn_now(
+        tenant_id=TENANT,
+        submission=OutcomeSubmission(
+            engagement_id=engagement,
+            action_id="act-verified",
+            category="sqli",
+            objective="confirm a SQL injection in a search parameter",
+            tool="sqlmap",
+            tool_sequence=["sqlmap"],
+            environment=EnvironmentProfile(platform="linux"),
+            evidence_refs=["evidence/a/sqli.json"],
+            verification_result="CONFIRMED",
+            independently_verified=True,
+            **_verified_fields(contract),
+        ),
     )
-    service_a.learn_now(submission)
 
     service_b = SpecService(store)
     recall = service_b.recall_for_objective(
         "confirm a SQL injection in a search parameter",
         category="sqli",
         environment=EnvironmentProfile(platform="linux"),
+        engagement_id=engagement,
     )
     assert recall.applicable
     assert "evidence/a/sqli.json" in recall.packet

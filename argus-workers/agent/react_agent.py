@@ -471,6 +471,14 @@ class ReActAgent:
         # The objective SPEC was last consulted for, so one iteration does not
         # re-query the store for the same objective.
         self._spec_recalled_for: str = ""
+        # The top recalled experience for this objective: a later failure of
+        # this procedure is attributed to it, not to an unrelated call.
+        self._spec_recalled_experience_id: str = ""
+        # Bounded, redacted action history for the current objective, from
+        # which a multi-step procedure is built.
+        self._spec_history: list[dict] = []
+        # Resolved once: None = not resolved yet, "" = unresolved (fail closed).
+        self._spec_tenant_cache: str | None = None
         self.engagement_state = engagement_state
         # Fallback history list when EngagementState is not provided
         self.history: list[dict] = []
@@ -1910,12 +1918,43 @@ Based on these findings, what capabilities should the next phase use?
             "stop": stop,
         }
 
+    # ── SPEC integration ───────────────────────────────────────────────
+    #
+    # Recall happens before planning; learning happens after a concluded
+    # execution. Both are advisory: neither authorizes a tool, widens scope nor
+    # bypasses the execution gate, and both are failure-isolated so a broken
+    # experience store can never stop an assessment.
+
+    #: Maximum steps retained for one learned procedure.
+    SPEC_MAX_PROCEDURE_STEPS = 8
+    #: Maximum tool invocations kept in the objective's action history.
+    SPEC_MAX_HISTORY = 16
+
+    def _spec_tenant(self) -> str:
+        """The authoritative tenant of this engagement, resolved once.
+
+        An unresolved tenant is the empty string: recall and learning then fail
+        closed instead of reading or writing across tenants.
+        """
+        if self._spec_tenant_cache is None:
+            tenant = ""
+            if self.engagement_id:
+                try:
+                    from spec.tenancy import resolve_engagement_tenant
+
+                    tenant = resolve_engagement_tenant(
+                        str(self.engagement_id), require=False
+                    )
+                except Exception as exc:  # noqa: BLE001 - unresolved is fail-closed
+                    logger.debug("SPEC tenant unresolved: %s", exc)
+            self._spec_tenant_cache = tenant
+        return self._spec_tenant_cache
+
     def _spec_recall(self, task: str, target: str = "") -> None:
         """Consult SPEC once for the current objective, before planning.
 
-        The recall is advisory: its packet is injected as historical
-        intelligence and the agent remains free to ignore it. Failures are
-        isolated because experience is an optimisation, not a requirement.
+        The recalled experience id is kept so a later failure of *this*
+        procedure can be attributed to it, rather than to an unrelated call.
         """
         if self.spec_service is None:
             return
@@ -1923,6 +1962,9 @@ Based on these findings, what capabilities should the next phase use?
         if not objective or objective == self._spec_recalled_for:
             return
         self._spec_recalled_for = objective
+        # A new objective starts a new action history.
+        self._spec_history = []
+        self._spec_recalled_experience_id = ""
         try:
             from spec.models import EnvironmentProfile
 
@@ -1932,10 +1974,18 @@ Based on these findings, what capabilities should the next phase use?
             result = self.spec_service.recall_for_objective(
                 objective,
                 environment=environment,
-                available_tools=[t.get("name", "") for t in self.registry.list_tools() if t.get("name")],
+                available_tools=[
+                    t.get("name", "")
+                    for t in self.registry.list_tools()
+                    if t.get("name")
+                ],
                 engagement_id=str(self.engagement_id or ""),
             )
             self.spec_recall_text = result.packet
+            if result.applicable:
+                self._spec_recalled_experience_id = (
+                    result.applicable[0].record.experience_id
+                )
             if result.packet:
                 logger.info(
                     "SPEC recalled %d applicable experience(s) for %r",
@@ -1946,81 +1996,239 @@ Based on these findings, what capabilities should the next phase use?
             logger.debug("SPEC recall failed: %s", exc)
             self.spec_recall_text = ""
 
-    def _spec_learn(self, action: AgentAction, result: AgentResult) -> None:
-        """Report a meaningful execution outcome to SPEC's background learner.
+    def _spec_record_step(
+        self, action: AgentAction, result: AgentResult
+    ) -> None:
+        """Append one executed action to the objective's bounded history.
 
-        Only technically meaningful outcomes are submitted: a tool that found
-        something, or a verification result. Trivial empty runs are not. The
-        learner independently decides whether the outcome is verified; this
-        method never marks anything successful.
+        Only actions that actually ran to a conclusion are kept, and their
+        arguments are redacted before they are held in memory, so no credential
+        can later reach a stored procedure. Tool failures that never tested
+        anything are excluded: they are not steps of a procedure.
+        """
+        outcome = classify_experiment(result)
+        if outcome == "FAILED":
+            return
+        try:
+            from agent.auth_sessions import redact_arguments
+
+            safe_arguments = redact_arguments(action.arguments or {})
+        except Exception:  # noqa: BLE001 - redaction failure means no parameters
+            safe_arguments = {}
+        self._spec_history.append(
+            {
+                "tool": str(action.tool or ""),
+                "source": str(getattr(action, "source", "") or "execution"),
+                "parameters": {
+                    key: value
+                    for key, value in (safe_arguments or {}).items()
+                    if key not in ("target", "url", "engagement_id")
+                },
+                "outcome": outcome,
+                "summary": str(getattr(result, "output", "") or "")[:300],
+            }
+        )
+        del self._spec_history[: -self.SPEC_MAX_HISTORY]
+
+    @staticmethod
+    def _canonical_proof_from_finding(finding: dict) -> dict:
+        """The canonical verifier provenance a promoted finding carries.
+
+        Read from the fields ``finding_promoter`` / ``verification_agent``
+        actually write (top-level proof fields and ``evidence``). A nested
+        ``verification`` dictionary is deliberately *not* consulted: a tool can
+        put anything there.
+        """
+        if not isinstance(finding, dict):
+            return {}
+        evidence = finding.get("evidence")
+        if not isinstance(evidence, dict):
+            evidence = {}
+
+        def pick(*keys: str) -> str:
+            for key in keys:
+                for source in (finding, evidence):
+                    value = source.get(key)
+                    if value not in (None, ""):
+                        return str(value)
+            return ""
+
+        refs = finding.get("proof_evidence_refs") or evidence.get(
+            "proof_evidence_refs"
+        ) or []
+        if not isinstance(refs, list):
+            refs = [refs]
+        if not refs:
+            try:
+                from database.verification_provenance import captured_artifact_refs
+
+                refs = captured_artifact_refs(evidence)
+            except Exception:  # noqa: BLE001 - no refs means no proof
+                refs = []
+        real_http = evidence.get("real_http")
+        if real_http is None:
+            real_http = finding.get("real_http")
+        return {
+            "proof_status": pick("proof_status"),
+            "contract_id": pick("verification_contract_id", "contract_id"),
+            "contract_version": pick(
+                "verification_contract_version", "contract_version"
+            ),
+            "verifier_id": pick("verifier_id"),
+            "verifier_version": pick("verifier_version"),
+            "timestamp": pick("verification_timestamp"),
+            "real_http": real_http,
+            "evidence_refs": [str(ref) for ref in refs if ref],
+            "verification_result": pick("verification_status", "status"),
+        }
+
+    def _spec_learn(self, action: AgentAction, result: AgentResult) -> None:
+        """Report an execution outcome to SPEC's learner.
+
+        Two kinds of signal:
+
+        * a **concluded** execution (HIT or explicit CLEAN) builds the
+          objective's action history; a verified finding on it is submitted
+          with that bounded, multi-step procedure;
+        * a **failed replay of a recalled procedure** is submitted as an
+          attributed failure, so the stale path can act on it. An unrelated
+          tool failure is not submitted at all.
+
+        The learner decides whether the outcome is verified; this method never
+        marks anything successful.
         """
         if self.spec_service is None:
             return
         try:
+            tenant_id = self._spec_tenant()
+            if not tenant_id:
+                return
             outcome = classify_experiment(result)
-            # Only a ran-to-conclusion execution is learned from. FAILED means
-            # the tool never tested anything (missing binary, rejected
-            # arguments) and INCONCLUSIVE established no outcome: neither is
-            # technical experience, and recording them would poison recall with
-            # noise. A HIT (findings) or an explicit CLEAN is meaningful.
+
+            if outcome == "FAILED":
+                # Only a failure of the procedure the agent was following is a
+                # contradiction; an unrelated failed tool proves nothing.
+                if self._spec_recalled_experience_id and not result.success:
+                    self._spec_submit_failure(action, result, tenant_id)
+                return
             if outcome not in ("HIT", "CLEAN"):
                 return
-            from agent.auth_sessions import redact_arguments
+
+            self._spec_record_step(action, result)
+
+            proof: dict = {}
+            for finding in getattr(result, "findings", None) or []:
+                candidate = self._canonical_proof_from_finding(finding)
+                if candidate.get("proof_status"):
+                    proof = candidate
+                    break
+            if not proof:
+                # A clean or unverified hit is diagnostic history, not a
+                # reusable procedure.
+                self._spec_submit_diagnostic(action, result, tenant_id)
+                return
+
             from spec.learner import OutcomeSubmission
             from spec.models import EnvironmentProfile, ProcedureStep
 
-            verification: dict = {}
-            for finding in getattr(result, "findings", None) or []:
-                if isinstance(finding, dict) and isinstance(finding.get("verification"), dict):
-                    verification = finding["verification"]
-                    break
-            evidence = verification.get("evidence") or []
-            if not isinstance(evidence, list):
-                evidence = [evidence]
+            steps = [
+                ProcedureStep(
+                    stage=entry["source"],
+                    tool=entry["tool"],
+                    parameters=entry["parameters"],
+                    expected_observation=entry["summary"][:200],
+                )
+                for entry in self._spec_history[-self.SPEC_MAX_PROCEDURE_STEPS :]
+            ]
+            from agent.auth_sessions import redact_arguments
 
             submission = OutcomeSubmission(
                 engagement_id=str(self.engagement_id or ""),
                 action_id=str(getattr(action, "action_id", "") or ""),
-                category=str(getattr(action, "tool", "") or ""),
-                objective=str(getattr(action, "reasoning", "") or action.tool or "")[:200],
+                category=str(action.tool or ""),
+                objective=self._spec_objective(),
                 tool=action.tool,
-                tool_sequence=[action.tool],
-                steps=[
-                    ProcedureStep(
-                        stage=str(getattr(action, "source", "") or "execution"),
-                        tool=action.tool,
-                        parameters=redact_arguments(action.arguments),
-                    )
+                tool_sequence=[entry["tool"] for entry in self._spec_history][
+                    -self.SPEC_MAX_PROCEDURE_STEPS :
                 ],
-                environment=EnvironmentProfile(
-                    available_tools=[action.tool],
-                ),
-                proof_status=str(verification.get("proof_status") or ""),
-                verification_contract_id=str(
-                    verification.get("contract_id")
-                    or verification.get("verification_contract_id")
-                    or ""
-                ),
-                verification_contract_version=str(
-                    verification.get("contract_version")
-                    or verification.get("verification_contract_version")
-                    or ""
-                ),
-                verifier_id=str(verification.get("verifier_id") or ""),
-                verifier_version=str(verification.get("verifier_version") or ""),
-                evidence_refs=[str(ref) for ref in evidence if ref],
+                steps=steps,
+                rationale=f"the agent executed {len(steps)} step(s) for this objective",
+                environment=EnvironmentProfile(available_tools=[action.tool]),
+                proof_status=proof["proof_status"],
+                verification_contract_id=proof["contract_id"],
+                verification_contract_version=proof["contract_version"],
+                verifier_id=proof["verifier_id"],
+                verifier_version=proof["verifier_version"],
+                verification_timestamp=proof["timestamp"],
+                real_http=proof["real_http"],
+                evidence_refs=proof["evidence_refs"],
                 tool_execution_refs=[str(getattr(action, "action_id", "") or "")],
-                verification_result=str(verification.get("status") or ""),
-                independently_verified=bool(
-                    verification.get("reproduced") is True
-                    and verification.get("status") == "CONFIRMED"
-                ),
+                verification_result=proof["verification_result"],
+                evidence_engagement_id=str(self.engagement_id or ""),
+                independently_verified=bool(proof["proof_status"]),
                 actual_result=str(getattr(result, "output", "") or "")[:1000],
-                failed=not getattr(result, "success", False),
             )
-            self.spec_service.submit_outcome(submission)
+            self.spec_service.submit_outcome(
+                submission,
+                tenant_id=tenant_id,
+                recalled_experience_id=self._spec_recalled_experience_id,
+            )
         except Exception as exc:  # noqa: BLE001 - learning is off the critical path
             logger.debug("SPEC learning submission failed: %s", exc)
+
+    def _spec_objective(self) -> str:
+        return str(self._spec_recalled_for or self._phase or "assessment")[:200]
+
+    def _spec_submit_failure(
+        self, action: AgentAction, result: AgentResult, tenant_id: str
+    ) -> None:
+        """Submit a failure that genuinely contradicts the recalled procedure."""
+        from spec.learner import OutcomeSubmission
+        from spec.models import EnvironmentProfile, ProcedureStep
+
+        submission = OutcomeSubmission(
+            engagement_id=str(self.engagement_id or ""),
+            action_id=str(getattr(action, "action_id", "") or ""),
+            category=str(action.tool or ""),
+            objective=self._spec_objective(),
+            tool=str(action.tool or ""),
+            tool_sequence=[entry["tool"] for entry in self._spec_history]
+            + [str(action.tool or "")],
+            steps=[
+                ProcedureStep(stage="replay", tool=str(action.tool or ""))
+                for _ in [0]
+            ],
+            environment=EnvironmentProfile(available_tools=[action.tool]),
+            evidence_engagement_id=str(self.engagement_id or ""),
+            error=str(getattr(result, "error", "") or "")[:300],
+            actual_result=str(getattr(result, "output", "") or "")[:500],
+            failed=True,
+        )
+        self.spec_service.submit_outcome(
+            submission,
+            tenant_id=tenant_id,
+            recalled_experience_id=self._spec_recalled_experience_id,
+        )
+
+    def _spec_submit_diagnostic(
+        self, action: AgentAction, result: AgentResult, tenant_id: str
+    ) -> None:
+        """Record a concluded but unverified execution as diagnostic history."""
+        from spec.learner import OutcomeSubmission
+        from spec.models import EnvironmentProfile
+
+        submission = OutcomeSubmission(
+            engagement_id=str(self.engagement_id or ""),
+            action_id=str(getattr(action, "action_id", "") or ""),
+            category=str(action.tool or ""),
+            objective=self._spec_objective(),
+            tool=str(action.tool or ""),
+            tool_sequence=[entry["tool"] for entry in self._spec_history],
+            environment=EnvironmentProfile(available_tools=[action.tool]),
+            evidence_engagement_id=str(self.engagement_id or ""),
+            actual_result=str(getattr(result, "output", "") or "")[:500],
+        )
+        self.spec_service.submit_outcome(submission, tenant_id=tenant_id)
 
     def plan_next_action(
         self,

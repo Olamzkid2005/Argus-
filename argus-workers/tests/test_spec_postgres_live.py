@@ -17,12 +17,21 @@ from tools.verification.contracts import contracts
 
 pgserver = pytest.importorskip("pgserver")
 
+TENANT = "00000000-0000-0000-0000-00000000f001"
 
-@pytest.fixture()
-def postgres_url(tmp_path):
-    server = pgserver.get_server(str(tmp_path / "pgdata"))
+
+@pytest.fixture(scope="module")
+def postgres_url(tmp_path_factory):
+    # One server for the whole module: the process-wide connection pool is
+    # shared too, so churning servers per test left the pool pointing at a
+    # socket that had already been cleaned up.
+    server = pgserver.get_server(
+        str(tmp_path_factory.mktemp("pgdata"))
+    )
     url = server.get_uri()
+    _reset_connection_manager()
     yield url
+    _reset_connection_manager()
     server.cleanup()
 
 
@@ -32,8 +41,12 @@ def migrated(postgres_url, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", postgres_url)
     from database.migrations.runner import run_migrations
 
-    applied = run_migrations(postgres_url)
-    assert "055_spec_experiences.sql" in applied
+    run_migrations(postgres_url)
+    # The table is what matters, not whether this call was the one that
+    # applied the migration (a shared database may already have it).
+    with _connection_manager_cursor() as cursor:
+        cursor.execute("SELECT to_regclass('public.spec_experiences')")
+        assert cursor.fetchone()[0] is not None
     yield postgres_url
 
 
@@ -46,13 +59,40 @@ def _reset_connection_manager() -> None:
     connection._db = None
 
 
+def _connection_manager_cursor():
+    from database.connection import db_cursor
+
+    return db_cursor()
+
+
 @pytest.fixture()
-def store(migrated, monkeypatch):
+def store(migrated, engagement, monkeypatch):
+    # Depends on ``engagement`` so the pool is reset once, after the engagement
+    # exists, and every read in the test targets the same live server.
     monkeypatch.setenv("DATABASE_URL", migrated)
     _reset_connection_manager()
     store = _PostgresSpecStore()
     yield store
     _reset_connection_manager()
+
+
+@pytest.fixture()
+def engagement(migrated, monkeypatch):
+    """A real PostgreSQL engagement owned by TENANT; returns its id."""
+    from database.repositories.engagement_repository import EngagementRepository
+
+    monkeypatch.setenv("DATABASE_URL", migrated)
+    _reset_connection_manager()
+    repo = EngagementRepository()
+    created = repo.create(
+        {
+            "org_id": TENANT,
+            "target": "https://spec-pg.example.com",
+            "target_url": "https://spec-pg.example.com",
+            "status": "running",
+        }
+    )
+    return str(created["id"])
 
 
 def test_migration_is_idempotent(migrated):
@@ -62,12 +102,13 @@ def test_migration_is_idempotent(migrated):
     assert run_migrations(migrated) == []
 
 
-def test_verified_experience_round_trips(store):
+def test_verified_experience_round_trips(store, engagement):
     contract = contracts()[0]
     service = SpecService(store)
     decision = service.learn_now(
-        OutcomeSubmission(
-            engagement_id="ENG-pg",
+        tenant_id=TENANT,
+        submission=OutcomeSubmission(
+            engagement_id=engagement,
             action_id="pg-1",
             category="privilege-escalation",
             objective="writable sudoers entry",
@@ -79,24 +120,26 @@ def test_verified_experience_round_trips(store):
             verification_contract_version=contract.version,
             verifier_id=contract.verifier_id,
             verifier_version=contract.verifier_version,
+            verification_timestamp="2026-12-01T00:00:00+00:00",
+            real_http=True,
             evidence_refs=["evidence/pg/proof.json"],
             verification_result="CONFIRMED",
             independently_verified=True,
         )
     )
     assert decision.record.is_reusable
-    loaded = store.get(decision.record.experience_id)
+    loaded = store.get(TENANT, decision.record.experience_id)
     assert loaded is not None
     assert loaded.objective == "writable sudoers entry"
     assert loaded.evidence_refs == ["evidence/pg/proof.json"]
     assert loaded.is_reusable
 
 
-def test_submission_is_idempotent_in_postgres(store):
+def test_submission_is_idempotent_in_postgres(store, engagement):
     contract = contracts()[0]
     service = SpecService(store)
     submission = OutcomeSubmission(
-        engagement_id="ENG-pg",
+        engagement_id=engagement,
         action_id="pg-dup",
         category="sqli",
         objective="boolean blind injection",
@@ -112,21 +155,29 @@ def test_submission_is_idempotent_in_postgres(store):
         verification_result="CONFIRMED",
         independently_verified=True,
     )
-    first = service.learn_now(submission)
-    second = service.learn_now(submission)
+    first = service.learn_now(tenant_id=TENANT, submission=submission)
+    second = service.learn_now(tenant_id=TENANT, submission=submission)
     assert second.relation == "duplicate"
     assert second.record.experience_id == first.record.experience_id
-    assert len(store.query(limit=50)) == 1
+    # Exactly one row for this logical submission, whatever else the
+    # module-scoped database holds.
+    matching = [
+        row
+        for row in store.query(TENANT, limit=500)
+        if row.submission_key == first.record.submission_key
+    ]
+    assert len(matching) == 1
 
 
-def test_variant_lineage_persists_in_postgres(store):
+def test_variant_lineage_persists_in_postgres(store, engagement):
     contract = contracts()[0]
     service = SpecService(store)
 
     def submit(action: str, tools: list[str]) -> str:
         return service.learn_now(
-            OutcomeSubmission(
-                engagement_id="ENG-pg",
+            tenant_id=TENANT,
+            submission=OutcomeSubmission(
+                engagement_id=engagement,
                 action_id=action,
                 category="access-control",
                 objective="bypass an object-level authorization check",
@@ -138,6 +189,8 @@ def test_variant_lineage_persists_in_postgres(store):
                 verification_contract_version=contract.version,
                 verifier_id=contract.verifier_id,
                 verifier_version=contract.verifier_version,
+                verification_timestamp="2026-12-01T00:00:00+00:00",
+                real_http=True,
                 evidence_refs=["evidence/pg/idor.json"],
                 verification_result="CONFIRMED",
                 independently_verified=True,
@@ -147,13 +200,13 @@ def test_variant_lineage_persists_in_postgres(store):
     parent_id = submit("base", ["ffuf", "burp"])
     variant_id = submit("variant", ["ffuf"])
 
-    parent = store.get(parent_id)
-    variant = store.get(variant_id)
+    parent = store.get(TENANT, parent_id)
+    variant = store.get(TENANT, variant_id)
     assert parent is not None and variant is not None
     assert variant.variant_of == parent_id
     assert parent.superseded_by == variant_id
     # The UUID lineage columns round-trip, not just the JSON document.
-    rows = store.query(procedure_digest=variant.procedure_digest(), limit=5)
+    rows = store.query(TENANT, procedure_digest=variant.procedure_digest(), limit=5)
     assert rows and rows[0].variant_of == parent_id
 
 

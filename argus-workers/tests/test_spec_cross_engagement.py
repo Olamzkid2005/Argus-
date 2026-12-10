@@ -13,8 +13,10 @@ Engagement A establishes and verifies a procedure. Engagement B then:
 7. records a new verified instance, preserving the original,
 8. leaves the improved experience retrievable by a subsequent engagement.
 
-Two sessions are simulated by two separate ``SpecService`` callers with the
-same durable store, so nothing in memory carries over between engagements.
+Both engagements belong to the *same* tenant: cross-engagement reuse within a
+tenant is the legitimate case (the cross-tenant refusals live in
+``test_spec_tenant_isolation.py``). Each engagement is a real local record, so
+the tenant the service uses is the one it derives from the database.
 """
 
 from __future__ import annotations
@@ -24,18 +26,52 @@ import pytest
 from spec.learner import OutcomeSubmission
 from spec.models import EnvironmentProfile, ProcedureStep
 from spec.service import SpecService
-from spec.store import _SQLiteSpecStore
+from spec.store import _SQLiteSpecStore, reset_spec_store
 from tools.verification.contracts import contracts
+
+TENANT = "00000000-0000-0000-0000-00000000b001"
 
 
 @pytest.fixture()
-def store(tmp_path):
-    return _SQLiteSpecStore(str(tmp_path / "spec-e2e.db"))
+def db_path(tmp_path, monkeypatch):
+    path = str(tmp_path / "spec-e2e.db")
+    monkeypatch.setenv("ARGUS_SPEC_DB", path)
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    reset_spec_store()
+    yield path
+    reset_spec_store()
+
+
+@pytest.fixture()
+def store(db_path):
+    return _SQLiteSpecStore(db_path)
 
 
 @pytest.fixture()
 def contract():
     return contracts()[0]
+
+
+@pytest.fixture()
+def engagements(db_path):
+    """Create real engagements for this tenant and return their ids."""
+    from database.sqlite_backend import SQLiteEngagementRepo
+
+    repo = SQLiteEngagementRepo(db_path)
+
+    def _create() -> str:
+        return str(
+            repo.create(
+                {
+                    "org_id": TENANT,
+                    "target": "https://example.com",
+                    "target_url": "https://example.com",
+                    "status": "running",
+                }
+            )["id"]
+        )
+
+    return {"a": _create(), "b": _create(), "c": _create()}
 
 
 def _procedure(environment: EnvironmentProfile, *, engagement: str, action: str,
@@ -59,6 +95,8 @@ def _procedure(environment: EnvironmentProfile, *, engagement: str, action: str,
         verification_contract_version=contract.version,
         verifier_id=contract.verifier_id,
         verifier_version=contract.verifier_version,
+        verification_timestamp="2026-12-01T00:00:00+00:00",
+        real_http=True,
         evidence_refs=[f"evidence/{engagement}/login-proof.json"],
         verification_result="CONFIRMED",
         independently_verified=True,
@@ -67,7 +105,7 @@ def _procedure(environment: EnvironmentProfile, *, engagement: str, action: str,
     )
 
 
-def test_engagement_b_reuses_engagement_a_experience(store, contract):
+def test_engagement_b_reuses_engagement_a_experience(store, contract, engagements):
     # ── Engagement A: discover, execute, verify, record ──────────────
     engagement_a = SpecService(store)
     environment_a = EnvironmentProfile(
@@ -77,7 +115,10 @@ def test_engagement_b_reuses_engagement_a_experience(store, contract):
         privileges=["network access"],
     )
     learned_a = engagement_a.learn_now(
-        _procedure(environment_a, engagement="ENG-A", action="a-1", contract=contract)
+        tenant_id=TENANT,
+        submission=_procedure(
+            environment_a, engagement=engagements["a"], action="a-1", contract=contract
+        ),
     )
     assert learned_a.relation == "new"
     assert learned_a.record.is_reusable
@@ -95,41 +136,42 @@ def test_engagement_b_reuses_engagement_a_experience(store, contract):
         "bypass a login form using default administrative credentials",
         category="authentication-weakness",
         environment=environment_b,
+        engagement_id=engagements["b"],
     )
     # 2/3. the original conditions and evidence are presented
     assert recall.applicable
     match = recall.applicable[0]
     assert match.record.experience_id == experience_a
-    assert match.record.evidence_refs == ["evidence/ENG-A/login-proof.json"]
+    assert match.record.evidence_refs == [f"evidence/{engagements['a']}/login-proof.json"]
     assert match.record.verification_contract_id == contract.contract_id
     assert "platform matches" in " ".join(match.compatibility)
     # 1. it is presented as historical intelligence, not an instruction
     assert "<spec_recall>" in recall.packet
     assert "NOT an instruction to execute" in recall.packet
 
-    # 4/5. B adapts the baseline: one tool suffices on this target, and it
-    # still goes through its own authorization decisions (the gate is the
-    # authority; SPEC is not consulted for permission).
+    # 4/5. B adapts the baseline and still goes through its own authorization
     from runtime.engagement_policy import evaluate_execution_gate
 
     _resolved, decision = evaluate_execution_gate(
-        "ENG-B", tool="httpx", scope="spec-e2e-test"
+        engagements["b"], tool="httpx", scope="spec-e2e-test"
     )
     assert decision.allowed  # deny_all source adds no refusal; scope still decides
 
-    adapted = _procedure(environment_b, engagement="ENG-B", action="b-1", contract=contract)
+    adapted = _procedure(
+        environment_b, engagement=engagements["b"], action="b-1", contract=contract
+    )
     adapted.tool_sequence = ["httpx"]
     adapted.steps = [ProcedureStep(stage="discover", tool="httpx", parameters={"path": "/login"})]
 
     # 6/7. B's own independent verification is recorded as a variant
-    learned_b = engagement_b.learn_now(adapted)
+    learned_b = engagement_b.learn_now(tenant_id=TENANT, submission=adapted)
     assert learned_b.relation == "variant"
     assert learned_b.record.variant_of == experience_a
     assert learned_b.record.independently_verified
     assert learned_b.record.differences_from_parent
 
     # 8. the original is preserved and points forward; both are retrievable
-    original = engagement_b.get_experience(experience_a)
+    original = engagement_b.get_experience(TENANT, experience_a)
     assert original is not None
     assert original.superseded_by == learned_b.record.experience_id
 
@@ -138,7 +180,10 @@ def test_engagement_b_reuses_engagement_a_experience(store, contract):
     later = engagement_c.recall_for_objective(
         "bypass a login form using default administrative credentials",
         category="authentication-weakness",
-        environment=EnvironmentProfile(platform="linux", operating_system="debian", service="nginx"),
+        environment=EnvironmentProfile(
+            platform="linux", operating_system="debian", service="nginx"
+        ),
+        engagement_id=engagements["c"],
     )
     recalled_ids = {m.record.experience_id for m in later.applicable}
     assert learned_b.record.experience_id in recalled_ids
@@ -147,21 +192,23 @@ def test_engagement_b_reuses_engagement_a_experience(store, contract):
         engagement.stop()
 
 
-def test_engagement_b_incompatible_environment_does_not_auto_recommend(store, contract):
+def test_incompatible_environment_does_not_auto_recommend(store, contract, engagements):
     engagement_a = SpecService(store)
     engagement_a.learn_now(
-        _procedure(
+        tenant_id=TENANT,
+        submission=_procedure(
             EnvironmentProfile(platform="linux", operating_system="debian"),
-            engagement="ENG-A",
+            engagement=engagements["a"],
             action="a-2",
             contract=contract,
-        )
+        ),
     )
     engagement_b = SpecService(store)
     recall = engagement_b.recall_for_objective(
         "bypass a login form using default administrative credentials",
         category="authentication-weakness",
         environment=EnvironmentProfile(platform="windows"),
+        engagement_id=engagements["b"],
     )
     assert recall.matches  # it was found...
     assert not recall.applicable  # ...but not recommended
@@ -171,23 +218,20 @@ def test_engagement_b_incompatible_environment_does_not_auto_recommend(store, co
     engagement_b.stop()
 
 
-def test_recall_is_scoped_by_policy_prohibited_methods(store, contract):
-    """A procedure whose method the current engagement forbids is not offered."""
-    engagement_a = SpecService(store)
-    engagement_a.learn_now(
-        _procedure(EnvironmentProfile(platform="linux"), engagement="ENG-A", action="a-3", contract=contract)
+def test_recall_without_resolvable_engagement_is_refused(store, contract):
+    """No tenant context means no recall, never a global read."""
+    service = SpecService(store)
+    service.learn_now(
+        tenant_id=TENANT,
+        submission=_procedure(
+            EnvironmentProfile(platform="linux"), engagement="ENG-any", action="a-3",
+            contract=contract,
+        ),
     )
-
-    from runtime.engagement_policy import _POLICY_CACHE
-
-    # The recall applies a prohibited method category when the store is asked
-    # with one; the policy read is best-effort and empty when no policy exists.
-    recall = engagement_a.recall_for_objective(
-        "bypass a login form",
-        category="authentication-weakness",
-        environment=EnvironmentProfile(platform="linux"),
-        engagement_id="ENG-no-policy",
+    result = service.recall_for_objective(
+        "bypass a login form", environment=EnvironmentProfile(platform="linux")
     )
-    assert recall.applicable  # no policy recorded → no extra restriction
-    _POLICY_CACHE.clear()
-    engagement_a.stop()
+    assert not result.applicable
+    assert result.packet == ""
+    assert "no engagement context" in result.reason
+    service.stop()

@@ -35,6 +35,7 @@ TABLE = "spec_experiences"
 _SQLITE_SCHEMA = f"""
     CREATE TABLE IF NOT EXISTS {TABLE} (
         experience_id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL DEFAULT '',
         record_kind TEXT NOT NULL DEFAULT 'experience',
         category TEXT NOT NULL DEFAULT '',
         objective TEXT NOT NULL DEFAULT '',
@@ -63,7 +64,27 @@ _SQLITE_SCHEMA = f"""
         ON {TABLE}(record_kind, state);
     CREATE INDEX IF NOT EXISTS idx_{TABLE}_digest
         ON {TABLE}(procedure_digest);
+    CREATE INDEX IF NOT EXISTS idx_{TABLE}_org
+        ON {TABLE}(org_id);
 """
+
+
+def _ensure_sqlite_tenant_column(conn: sqlite3.Connection) -> None:
+    """Add ``org_id`` to a pre-existing local table (idempotent).
+
+    Local SQLite files created before tenant isolation have no ``org_id``. The
+    column is added in place rather than recreating the table, so existing
+    experience is preserved; rows keep an empty tenant until an engagement
+    relationship can attribute them.
+    """
+    columns = {
+        row[1] for row in conn.execute(f"PRAGMA table_info({TABLE})").fetchall()
+    }
+    if "org_id" not in columns:
+        conn.execute(
+            f"ALTER TABLE {TABLE} ADD COLUMN org_id TEXT NOT NULL DEFAULT ''"
+        )
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_org ON {TABLE}(org_id)")
 
 
 class SpecStoreUnavailable(RuntimeError):
@@ -102,21 +123,29 @@ def _now() -> str:
 
 
 class SpecStore:
-    """Abstract experience store."""
+    """Abstract experience store.
+
+    Every read is tenant-scoped by construction: ``tenant_id`` is a required
+    argument, so no caller can perform a global read by forgetting it. An empty
+    tenant is not "all tenants" — the backends return nothing for it (fail
+    closed). Writes carry the tenant on the record itself, which the learner
+    resolves from the authoritative engagement before saving.
+    """
 
     backend = "abstract"
 
     def save(self, record: Any) -> Any:
         raise NotImplementedError
 
-    def get(self, experience_id: str) -> Any:
+    def get(self, tenant_id: str, experience_id: str) -> Any:
         raise NotImplementedError
 
-    def find_by_submission(self, submission_key: str) -> Any:
+    def find_by_submission(self, tenant_id: str, submission_key: str) -> Any:
         raise NotImplementedError
 
     def query(
         self,
+        tenant_id: str,
         *,
         category: str = "",
         objective: str = "",
@@ -127,7 +156,18 @@ class SpecStore:
     ) -> list[Any]:
         raise NotImplementedError
 
-    def list_all(self, *, limit: int = 100, offset: int = 0) -> list[Any]:
+    def list_all(
+        self, tenant_id: str, *, limit: int = 100, offset: int = 0
+    ) -> list[Any]:
+        raise NotImplementedError
+
+    def known_tenants(self) -> set[str]:
+        """Distinct tenants present in this store.
+
+        Only used to let an operator command resolve an unambiguous tenant when
+        they did not name an engagement. It returns identifiers, never records,
+        and is not a read of any tenant's experience.
+        """
         raise NotImplementedError
 
     def update(self, record: Any) -> Any:
@@ -142,6 +182,7 @@ def _row_values(record: Any) -> tuple:
 
     return (
         record.experience_id,
+        record.tenant_id,
         record.record_kind or RECORD_KIND_EXPERIENCE,
         record.category,
         record.objective,
@@ -167,12 +208,16 @@ def _row_values(record: Any) -> tuple:
 
 
 _COLUMNS = (
-    "experience_id, record_kind, category, objective, state, outcome, "
+    "experience_id, org_id, record_kind, category, objective, state, outcome, "
     "source_engagement_id, evidence_engagement_id, procedure_digest, "
     "environment_identity, submission_key, variant_of, superseded_by, "
     "independently_verified, verified_environment_count, success_count, "
     "failure_count, record, created_at, updated_at"
 )
+
+#: Position (1-based) of the JSON document in ``_COLUMNS``, the one parameter
+#: the Postgres backend casts to jsonb.
+_RECORD_POSITION = _COLUMNS.split(",").index(" record") + 1
 
 
 def _record_from_row(row: Any) -> Any:
@@ -200,6 +245,7 @@ class _SQLiteSpecStore(SpecStore):
             )
             self._conn.row_factory = sqlite3.Row
             self._conn.executescript(_SQLITE_SCHEMA)
+            _ensure_sqlite_tenant_column(self._conn)
         except sqlite3.Error as exc:
             raise SpecStoreUnavailable(
                 f"could not open the SPEC store at {self.db_path}: {exc}"
@@ -240,7 +286,9 @@ class _SQLiteSpecStore(SpecStore):
                     pass
                 # A submission key collision is a concurrent duplicate of the
                 # same logical experience: return the stored one, idempotent.
-                existing = self.find_by_submission(record.submission_key)
+                existing = self.find_by_submission(
+                    record.tenant_id, record.submission_key
+                )
                 if existing is not None:
                     return existing
                 raise SpecStoreUnavailable(
@@ -260,24 +308,29 @@ class _SQLiteSpecStore(SpecStore):
     def update(self, record: Any) -> Any:
         return self.save(record)
 
-    def get(self, experience_id: str) -> Any:
+    def get(self, tenant_id: str, experience_id: str) -> Any:
+        if not tenant_id:
+            return None
         rows = self._execute(
-            f"SELECT experience_id, record FROM {TABLE} WHERE experience_id = ?",
-            (experience_id,),
+            f"SELECT experience_id, record FROM {TABLE} "
+            "WHERE org_id = ? AND experience_id = ?",
+            (tenant_id, experience_id),
         )
         return _record_from_row(rows[0]) if rows else None
 
-    def find_by_submission(self, submission_key: str) -> Any:
-        if not submission_key:
+    def find_by_submission(self, tenant_id: str, submission_key: str) -> Any:
+        if not submission_key or not tenant_id:
             return None
         rows = self._execute(
-            f"SELECT experience_id, record FROM {TABLE} WHERE submission_key = ?",
-            (submission_key,),
+            f"SELECT experience_id, record FROM {TABLE} "
+            "WHERE org_id = ? AND submission_key = ?",
+            (tenant_id, submission_key),
         )
         return _record_from_row(rows[0]) if rows else None
 
     def query(
         self,
+        tenant_id: str,
         *,
         category: str = "",
         objective: str = "",
@@ -286,8 +339,10 @@ class _SQLiteSpecStore(SpecStore):
         procedure_digest: str = "",
         limit: int = 50,
     ) -> list[Any]:
-        clauses: list[str] = []
-        params: list[Any] = []
+        if not tenant_id:
+            return []
+        clauses: list[str] = ["org_id = ?"]
+        params: list[Any] = [tenant_id]
         if category:
             clauses.append("category = ?")
             params.append(category)
@@ -312,13 +367,23 @@ class _SQLiteSpecStore(SpecStore):
         )
         return [_record_from_row(row) for row in rows]
 
-    def list_all(self, *, limit: int = 100, offset: int = 0) -> list[Any]:
+    def list_all(
+        self, tenant_id: str, *, limit: int = 100, offset: int = 0
+    ) -> list[Any]:
+        if not tenant_id:
+            return []
         rows = self._execute(
-            f"SELECT experience_id, record FROM {TABLE} "
+            f"SELECT experience_id, record FROM {TABLE} WHERE org_id = ? "
             "ORDER BY updated_at DESC LIMIT ? OFFSET ?",
-            (max(1, int(limit)), max(0, int(offset))),
+            (tenant_id, max(1, int(limit)), max(0, int(offset))),
         )
         return [_record_from_row(row) for row in rows]
+
+    def known_tenants(self) -> set[str]:
+        rows = self._execute(
+            f"SELECT DISTINCT org_id FROM {TABLE} WHERE org_id <> ''"
+        )
+        return {str(row[0]) for row in rows}
 
     def close(self) -> None:
         with self._lock:
@@ -335,15 +400,19 @@ class _PostgresSpecStore(SpecStore):
 
     def save(self, record: Any) -> Any:
         values = list(_row_values(record))
+        columns = [column.strip() for column in _COLUMNS.split(",")]
         # variant_of and superseded_by are nullable UUID columns: an unset
         # lineage is NULL, not an empty string (which PostgreSQL would reject).
-        for index in (11, 12):
+        for name in ("variant_of", "superseded_by"):
+            index = columns.index(name)
             if not values[index]:
                 values[index] = None
         # Positional columns: the JSON document is passed as a string and cast.
         placeholders = []
         for index, _ in enumerate(values, start=1):
-            placeholders.append("%s::jsonb" if index == 18 else "%s")
+            placeholders.append(
+                "%s::jsonb" if index == _RECORD_POSITION else "%s"
+            )
         with self._cursor() as cursor:
             cursor.execute(
                 f"INSERT INTO {TABLE} ({_COLUMNS}) VALUES ({', '.join(placeholders)}) "
@@ -362,28 +431,33 @@ class _PostgresSpecStore(SpecStore):
     def update(self, record: Any) -> Any:
         return self.save(record)
 
-    def get(self, experience_id: str) -> Any:
+    def get(self, tenant_id: str, experience_id: str) -> Any:
+        if not tenant_id:
+            return None
         with self._cursor() as cursor:
             cursor.execute(
-                f"SELECT experience_id, record FROM {TABLE} WHERE experience_id = %s",
-                (experience_id,),
+                f"SELECT experience_id, record FROM {TABLE} "
+                "WHERE org_id = %s AND experience_id = %s",
+                (tenant_id, experience_id),
             )
             row = cursor.fetchone()
         return _record_from_row(row) if row else None
 
-    def find_by_submission(self, submission_key: str) -> Any:
-        if not submission_key:
+    def find_by_submission(self, tenant_id: str, submission_key: str) -> Any:
+        if not submission_key or not tenant_id:
             return None
         with self._cursor() as cursor:
             cursor.execute(
-                f"SELECT experience_id, record FROM {TABLE} WHERE submission_key = %s",
-                (submission_key,),
+                f"SELECT experience_id, record FROM {TABLE} "
+                "WHERE org_id = %s AND submission_key = %s",
+                (tenant_id, submission_key),
             )
             row = cursor.fetchone()
         return _record_from_row(row) if row else None
 
     def query(
         self,
+        tenant_id: str,
         *,
         category: str = "",
         objective: str = "",
@@ -392,8 +466,10 @@ class _PostgresSpecStore(SpecStore):
         procedure_digest: str = "",
         limit: int = 50,
     ) -> list[Any]:
-        clauses: list[str] = []
-        params: list[Any] = []
+        if not tenant_id:
+            return []
+        clauses: list[str] = ["org_id = %s"]
+        params: list[Any] = [tenant_id]
         if category:
             clauses.append("category = %s")
             params.append(category)
@@ -420,15 +496,26 @@ class _PostgresSpecStore(SpecStore):
             rows = cursor.fetchall()
         return [_record_from_row(row) for row in rows]
 
-    def list_all(self, *, limit: int = 100, offset: int = 0) -> list[Any]:
+    def list_all(
+        self, tenant_id: str, *, limit: int = 100, offset: int = 0
+    ) -> list[Any]:
+        if not tenant_id:
+            return []
         with self._cursor() as cursor:
             cursor.execute(
-                f"SELECT experience_id, record FROM {TABLE} "
+                f"SELECT experience_id, record FROM {TABLE} WHERE org_id = %s "
                 "ORDER BY updated_at DESC LIMIT %s OFFSET %s",
-                (max(1, int(limit)), max(0, int(offset))),
+                (tenant_id, max(1, int(limit)), max(0, int(offset))),
             )
             rows = cursor.fetchall()
         return [_record_from_row(row) for row in rows]
+
+    def known_tenants(self) -> set[str]:
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"SELECT DISTINCT org_id FROM {TABLE} WHERE org_id IS NOT NULL"
+            )
+            return {str(row[0]) for row in cursor.fetchall() if row[0]}
 
 
 _store: SpecStore | None = None

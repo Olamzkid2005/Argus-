@@ -695,6 +695,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     for _spec_sub in (spec_list, spec_show, spec_stats, spec_recall):
         _spec_sub.add_argument("--db", "-d", default=None, help="SQLite database path")
+    for _spec_sub in (spec_list, spec_show, spec_stats):
+        _spec_sub.add_argument(
+            "--engagement-id", default="",
+            help=(
+                "Engagement whose tenant owns the records to read. Reads are "
+                "never global; when omitted, the catalogue is read only if "
+                "exactly one tenant owns records locally"
+            ),
+        )
 
     return parser
 

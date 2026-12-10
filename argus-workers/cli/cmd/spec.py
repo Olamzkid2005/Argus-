@@ -78,6 +78,38 @@ def _print_experience(record) -> None:
         print(f"Error      : {record.error}")
 
 
+def _resolve_cli_tenant(args: argparse.Namespace) -> str:
+    """The tenant this command reads, or "" (which every read treats as none).
+
+    It comes from an explicit ``--engagement-id`` (resolved through the
+    engagement record, never trusted as given) or, when the local catalogue
+    holds exactly one tenant, from that stored owner. Anything ambiguous fails
+    closed: the operator must name the engagement.
+    """
+    engagement_id = str(getattr(args, "engagement_id", "") or "")
+    if engagement_id:
+        from spec.tenancy import resolve_engagement_tenant
+
+        return resolve_engagement_tenant(engagement_id, require=False)
+
+    try:
+        tenants = _service(args).store.known_tenants()
+    except Exception:  # noqa: BLE001 - an unreadable catalogue has no tenant
+        return ""
+    # Unambiguous only when exactly one tenant owns records here.
+    return next(iter(tenants)) if len(tenants) == 1 else ""
+
+
+def _require_tenant(args: argparse.Namespace) -> str:
+    tenant = _resolve_cli_tenant(args)
+    if not tenant:
+        raise SystemExit(
+            "error: a tenant context is required; pass --engagement-id <id> "
+            "(the catalogue is never read globally)"
+        )
+    return tenant
+
+
 def cmd_spec(args: argparse.Namespace) -> int:
     action = str(getattr(args, "spec_command", "") or "")
     try:
@@ -89,6 +121,7 @@ def cmd_spec(args: argparse.Namespace) -> int:
     try:
         if action == "list":
             records = service.list_experiences(
+                _require_tenant(args),
                 limit=int(getattr(args, "limit", 50) or 50),
                 kind=str(getattr(args, "kind", "") or ""),
                 state=str(getattr(args, "state", "") or ""),
@@ -108,7 +141,9 @@ def cmd_spec(args: argparse.Namespace) -> int:
             return 0
 
         if action == "show":
-            record = service.get_experience(getattr(args, "experience_id", ""))
+            record = service.get_experience(
+                _require_tenant(args), getattr(args, "experience_id", "")
+            )
             if record is None:
                 print(f"error: no experience {getattr(args, 'experience_id', '')!r}")
                 return 1
@@ -119,7 +154,7 @@ def cmd_spec(args: argparse.Namespace) -> int:
             return 0
 
         if action == "stats":
-            stats = service.stats()
+            stats = service.stats(_require_tenant(args))
             if getattr(args, "json", False):
                 print(json.dumps(stats, indent=2, default=str))
                 return 0

@@ -13,7 +13,7 @@ from contextlib import contextmanager
 import pytest
 
 from spec.models import ExperienceRecord, ReusabilityProfile
-from spec.store import _COLUMNS, _PostgresSpecStore
+from spec.store import _COLUMNS, _RECORD_POSITION, _PostgresSpecStore
 
 
 class _RecordingCursor:
@@ -74,7 +74,7 @@ def test_save_aligns_columns_placeholders_and_json_cast(store_with_cursor):
     # Exactly the record column is cast to jsonb.
     assert sql.count("%s::jsonb") == 1
     columns = [c.strip() for c in _COLUMNS.split(",")]
-    assert columns[17] == "record"
+    assert columns[_RECORD_POSITION - 1] == "record"
     # Idempotent on the experience id, never a blind insert.
     assert "ON CONFLICT (experience_id) DO UPDATE" in sql
 
@@ -101,7 +101,15 @@ def test_save_preserves_real_lineage(store_with_cursor):
 
 def test_get_returns_none_when_no_row(store_with_cursor):
     store, _cursor = store_with_cursor
-    assert store.get("missing") is None
+    assert store.get("00000000-0000-0000-0000-000000000001", "missing") is None
+
+
+def test_get_without_tenant_never_queries(store_with_cursor):
+    store, cursor = store_with_cursor
+    assert store.get("", "any-id") is None
+    assert store.query("") == []
+    assert store.list_all("") == []
+    assert cursor.executions == []
 
 
 def test_update_upserts_the_same_row(store_with_cursor):
