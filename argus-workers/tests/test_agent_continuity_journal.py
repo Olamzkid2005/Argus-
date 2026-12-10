@@ -36,6 +36,7 @@ from agent.continuity_repository import (
     EVENT_TYPES,
     HYPOTHESIS_RECORDED,
     LLM_DECISION,
+    NETWORK_REQUEST,
     OBSERVATION_RECORDED,
     PLAN_RECORDED,
     PLAN_STEP_SKIPPED,
@@ -213,6 +214,12 @@ def test_all_declared_event_types_are_recordable(journal):
             "port": 443,
             "protocol": "https",
         },
+        NETWORK_REQUEST: {
+            "network_request_id": "req-1",
+            "decision": "allow",
+            "host": "api.test",
+            "port": 443,
+        },
         CONTEXT_SUBMITTED: {"context_chars": 1200},
         CONTEXT_COMPACTED: {"summary": "recon done", "covered_through_sequence": 1},
         AGENT_PAUSED: {"reason": "worker lost"},
@@ -231,6 +238,7 @@ def test_all_declared_event_types_are_recordable(journal):
         journal.append(
             "ENG-1",
             event_type,
+            phase="allowed" if event_type == NETWORK_REQUEST else "",
             tool="nuclei"
             if event_type in (LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED, ACTION_AMBIGUOUS)
             else "",

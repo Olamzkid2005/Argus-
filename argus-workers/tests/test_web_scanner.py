@@ -12,6 +12,7 @@ Note on session mocking:
 """
 
 import threading
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -616,6 +617,15 @@ class TestSessionPoolConcurrency:
         scanner.target_url = "https://example.com"
         scanner._ensure_pool()
 
+        # The pool tests exercise session bookkeeping against a faked
+        # transport; the host is admitted here so the egress authority does
+        # not short-circuit the request before the pool is used.
+        _verdict = SimpleNamespace(
+            allowed=True, reason="test", addresses=("127.0.0.1",), candidate_address="127.0.0.1"
+        )
+        _pin = scanner._pin_destination
+        scanner._pin_destination = lambda method, url: _verdict
+
         used_session_ids = []
         lock = threading.Lock()
 
@@ -687,6 +697,9 @@ class TestSessionPoolConcurrency:
         scanner = WebScanner()
         scanner.target_url = "https://example.com"
         scanner._ensure_pool()
+        scanner._pin_destination = lambda method, url: SimpleNamespace(
+            allowed=True, reason="test", addresses=("127.0.0.1",), candidate_address="127.0.0.1"
+        )
 
         # Simulate a re-auth that changed template headers
         scanner.session.headers["Authorization"] = "Bearer refreshed"
@@ -715,6 +728,9 @@ class TestSessionPoolConcurrency:
         scanner = WebScanner(pool_size=1)
         scanner.target_url = "https://example.com"
         scanner._ensure_pool()
+        scanner._pin_destination = lambda method, url: SimpleNamespace(
+            allowed=True, reason="test", addresses=("127.0.0.1",), candidate_address="127.0.0.1"
+        )
 
         # Hold the only pooled session
         held = scanner._session_pool.get()
