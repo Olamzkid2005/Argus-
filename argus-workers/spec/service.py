@@ -1,0 +1,459 @@
+"""The SPEC facade the agent and the CLI use.
+
+Responsibilities:
+
+* **Recall** for an objective, with the current environment and the current
+  engagement's policy constraints as read-only inputs. Recall never authorizes:
+  it returns procedure knowledge plus a compatibility verdict, and the packet
+  it renders says so.
+* **Learning** off the primary path. Outcomes are submitted to a bounded queue
+  drained by one background worker, so a slow database can never stall an
+  assessment. The queue drops (and counts) instead of blocking, the worker
+  stops on request, and a submission replayed after a restart is idempotent.
+* **Visibility** for the operator: list, show, stats and an explicit recall.
+
+Failure isolation: a SPEC failure (unreadable store, malformed row) is logged
+and yields an empty recall or a refused submission. It never raises into the
+agent loop, which is why every entry point catches its own errors.
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from spec.learner import LearningDecision, OutcomeSubmission, SpecLearner
+from spec.matcher import RecallMatch, RecallQuery, rank_experiences
+from spec.models import (
+    RECORD_KIND_DIAGNOSTIC,
+    RECORD_KIND_EXPERIENCE,
+    EnvironmentProfile,
+)
+from spec.recall import render_recall
+
+logger = logging.getLogger(__name__)
+
+#: Bounded queue size. An assessment that outruns the learner loses some
+#: experience, never time.
+DEFAULT_QUEUE_SIZE = 32
+
+
+@dataclass
+class LearningJob:
+    """One queued learning submission with the boundary it belongs to."""
+
+    submission: OutcomeSubmission
+    tenant_id: str
+    recalled_experience_id: str = ""
+
+
+@dataclass
+class RecallResult:
+    """The outcome of one recall, for the agent and for the operator."""
+
+    query: RecallQuery
+    matches: list[RecallMatch] = field(default_factory=list)
+    packet: str = ""
+    reason: str = ""
+
+    @property
+    def applicable(self) -> list[RecallMatch]:
+        return [match for match in self.matches if match.applicable]
+
+    def to_dict(self) -> dict:
+        return {
+            "objective": self.query.objective,
+            "category": self.query.category,
+            "reason": self.reason,
+            "applicable": len(self.applicable),
+            "candidates": [match.to_dict() for match in self.matches],
+            "packet": self.packet,
+        }
+
+
+class SpecService:
+    """The one entry point for recall, learning and reporting."""
+
+    def __init__(self, store: Any = None, *, queue_size: int = DEFAULT_QUEUE_SIZE) -> None:
+        if store is None:
+            from spec.store import get_spec_store
+
+            store = get_spec_store()
+        self.store = store
+        self.learner = SpecLearner(store)
+        self._queue: queue.Queue = queue.Queue(maxsize=queue_size)
+        self._worker: threading.Thread | None = None
+        self._stopping = threading.Event()
+        self._lock = threading.Lock()
+        # Work-completion signal for drain(): the number of outcomes taken off
+        # the queue and not yet learned. Waiting on this (not on the worker
+        # thread, which is an endless loop) is what makes drain return as soon
+        # as the work is done.
+        self._in_flight = 0
+        self._activity = threading.Condition()
+        self.dropped = 0
+        self.learned = 0
+        self.last_decisions: list[dict] = []
+
+    # ── recall ─────────────────────────────────────────────────────────
+
+    def recall_for_objective(
+        self,
+        objective: str,
+        *,
+        category: str = "",
+        environment: EnvironmentProfile | None = None,
+        available_tools: list[str] | None = None,
+        engagement_id: str = "",
+        limit: int = 3,
+        max_chars: int | None = None,
+    ) -> RecallResult:
+        """Recall and rank verified experience for one objective.
+
+        ``engagement_id`` establishes the tenant boundary and reads the
+        engagement's already-resolved policy (prohibited method categories).
+        It is never used to authorize anything: the execution gate stays
+        authoritative.
+
+        An engagement whose tenant cannot be resolved gets no recall at all
+        (fail closed) rather than a global read.
+        """
+        result = RecallResult(
+            query=RecallQuery(
+                objective=str(objective or ""),
+                category=str(category or ""),
+                environment=environment,
+                available_tools=list(available_tools or ()),
+                limit=limit,
+            )
+        )
+        if not engagement_id:
+            result.reason = "no engagement context; cross-engagement recall is refused"
+            return result
+        try:
+            from spec.tenancy import resolve_engagement_tenant
+
+            tenant_id = resolve_engagement_tenant(engagement_id)
+        except Exception as exc:  # noqa: BLE001 - unresolved tenant fails closed
+            result.reason = f"the engagement's tenant could not be resolved: {exc}"
+            return result
+
+        prohibited = _prohibited_methods(engagement_id)
+        query = RecallQuery(
+            objective=str(objective or ""),
+            category=str(category or ""),
+            environment=environment,
+            available_tools=list(available_tools or ()),
+            prohibited_methods=prohibited,
+            limit=limit,
+        )
+        result.query = query
+        try:
+            candidates = self.store.query(
+                tenant_id,
+                category=query.category,
+                record_kind=RECORD_KIND_EXPERIENCE,
+                states=("verified", "revalidated", "stale"),
+                limit=100,
+            )
+        except Exception as exc:  # noqa: BLE001 - recall must never break a run
+            result.reason = f"SPEC is unavailable: {exc}"
+            logger.warning("SPEC recall unavailable: %s", exc)
+            return result
+
+        matches = rank_experiences(candidates, query)
+        result.matches = matches
+        result.packet = render_recall(
+            matches,
+            limit=limit,
+            max_chars=max_chars or 6000,
+        )
+        if not matches:
+            result.reason = "no stored experience matches this objective"
+        elif not result.applicable:
+            result.reason = "matching experience exists but none is applicable here"
+        else:
+            result.reason = f"{len(result.applicable)} applicable experience(s)"
+        return result
+
+    # ── learning (background, bounded, cancellable) ────────────────────
+
+    def submit_outcome(
+        self,
+        submission: OutcomeSubmission,
+        *,
+        tenant_id: str,
+        recalled_experience_id: str = "",
+    ) -> bool:
+        """Queue one outcome for learning. Returns whether it was accepted.
+
+        ``tenant_id`` is required: a submission without an authoritative tenant
+        is refused, exactly like a synchronous one.
+        """
+        if not tenant_id:
+            logger.debug("SPEC refused a submission with no tenant context")
+            return False
+        if self._stopping.is_set():
+            return False
+        self._ensure_worker()
+        job = LearningJob(
+            submission=submission,
+            tenant_id=tenant_id,
+            recalled_experience_id=recalled_experience_id,
+        )
+        try:
+            self._queue.put_nowait(job)
+        except queue.Full:
+            self.dropped += 1
+            logger.info(
+                "SPEC learning queue is full; dropped one outcome (%d dropped so far)",
+                self.dropped,
+            )
+            return False
+        return True
+
+    def learn_now(
+        self,
+        submission: OutcomeSubmission,
+        *,
+        tenant_id: str,
+        recalled_experience_id: str = "",
+    ) -> LearningDecision:
+        """Learn synchronously (CLI and tests). Never raises."""
+        try:
+            decision = self.learner.submit(
+                submission,
+                tenant_id=tenant_id,
+                recalled_experience_id=recalled_experience_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - failure isolation
+            logger.warning("SPEC learning failed: %s", exc)
+            return LearningDecision(False, f"SPEC learning failed: {exc}")
+        self.learned += 1
+        self.last_decisions.append(decision.to_dict())
+        del self.last_decisions[:-20]
+        return decision
+
+    def _ensure_worker(self) -> None:
+        with self._lock:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._worker = threading.Thread(
+                target=self._drain,
+                name="spec-learner",
+                daemon=True,
+            )
+            self._worker.start()
+
+    def _drain(self) -> None:
+        while True:
+            stopping = self._stopping.is_set()
+            try:
+                job = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                if stopping:
+                    return
+                continue
+            with self._activity:
+                self._in_flight += 1
+            try:
+                self.learn_now(
+                    job.submission,
+                    tenant_id=job.tenant_id,
+                    recalled_experience_id=job.recalled_experience_id,
+                )
+            finally:
+                self._queue.task_done()
+                with self._activity:
+                    self._in_flight -= 1
+                    self._activity.notify_all()
+
+    def drain(self, timeout: float = 10.0) -> bool:
+        """Wait until every queued outcome has been learned.
+
+        Returns whether the queue and the in-flight work are empty. It does not
+        stop the worker: the worker is a long-lived loop, so waiting for it to
+        exit would always burn the full timeout.
+        """
+        deadline = datetime.now(UTC).timestamp() + timeout
+        with self._activity:
+            while self._in_flight or not self._queue.empty():
+                remaining = deadline - datetime.now(UTC).timestamp()
+                if remaining <= 0:
+                    return False
+                self._activity.wait(timeout=min(remaining, 0.1))
+        return self._queue.empty()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Orderly shutdown: drain what was accepted, then stop the worker.
+
+        Accepted work is not discarded. The worker keeps consuming until the
+        queue is empty (bounded by ``timeout``); only work that could not be
+        learned within that bound is left, and it is counted as dropped rather
+        than silently lost.
+        """
+        self._ensure_worker()
+        drained = self.drain(timeout=timeout)
+        if not drained:
+            self.dropped += self._queue.qsize()
+            logger.warning(
+                "SPEC shutdown could not drain %d queued outcome(s) within %.0fs",
+                self._queue.qsize(),
+                timeout,
+            )
+        self._stopping.set()
+        worker = self._worker
+        if worker is not None:
+            worker.join(timeout=timeout)
+        self._worker = None
+
+    def pending(self) -> int:
+        return self._queue.qsize()
+
+    # ── operator visibility ───────────────────────────────────────────
+
+    def list_experiences(
+        self,
+        tenant_id: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        kind: str = "",
+        state: str = "",
+    ) -> list[Any]:
+        records = self.store.list_all(tenant_id, limit=limit, offset=offset)
+        if kind:
+            records = [r for r in records if r.record_kind == kind]
+        if state:
+            records = [r for r in records if r.state == state]
+        return records
+
+    def get_experience(self, tenant_id: str, experience_id: str) -> Any:
+        return self.store.get(tenant_id, experience_id)
+
+    def stats(self, tenant_id: str) -> dict:
+        """Aggregate view of one tenant's catalogue."""
+        stats: dict[str, Any] = {
+            "backend": getattr(self.store, "backend", "unknown"),
+            "total": 0,
+            "experiences": 0,
+            "diagnostics": 0,
+            "reusable": 0,
+            "by_state": {},
+            "by_category": {},
+            "verified_environments": 0,
+            "queue_pending": self.pending(),
+            "queue_dropped": self.dropped,
+            "learned_this_process": self.learned,
+        }
+        try:
+            records = self.store.list_all(tenant_id, limit=10000)
+        except Exception as exc:  # noqa: BLE001 - reported, not raised
+            stats["error"] = str(exc)
+            return stats
+        stats["total"] = len(records)
+        for record in records:
+            if record.record_kind == RECORD_KIND_DIAGNOSTIC:
+                stats["diagnostics"] += 1
+            else:
+                stats["experiences"] += 1
+            if record.is_reusable:
+                stats["reusable"] += 1
+            stats["by_state"][record.state] = stats["by_state"].get(record.state, 0) + 1
+            if record.category:
+                stats["by_category"][record.category] = (
+                    stats["by_category"].get(record.category, 0) + 1
+                )
+            stats["verified_environments"] = max(
+                stats["verified_environments"], int(record.verified_environment_count)
+            )
+        return stats
+
+
+def _prohibited_methods(engagement_id: str) -> tuple[str, ...]:
+    """The current engagement's prohibited method categories, read-only.
+
+    An unreadable policy yields an empty tuple here on purpose: recall is not an
+    enforcement point, so it must not become one by denying everything when the
+    authority is unavailable. Execution is still gated by the real policy check.
+    """
+    try:
+        from runtime.engagement_policy import resolve_engagement_policy
+
+        resolved = resolve_engagement_policy(engagement_id)
+        if resolved.invalid or resolved.unavailable:
+            return ()
+        return tuple(resolved.policy.prohibited_methods)
+    except Exception:  # noqa: BLE001 - best-effort constraint
+        return ()
+
+
+#: The feature flag that turns SPEC on. Off is the code default; a deployment
+#: enables it. It is read in exactly one place (``attach_spec``) so every
+#: production construction path honours the same switch.
+SPEC_FEATURE_FLAG = "SPEC_SELF_LEARNING"
+
+
+def spec_enabled() -> bool:
+    """Whether SPEC is enabled in this process (never raises)."""
+    try:
+        from feature_flags import is_enabled
+
+        return bool(is_enabled(SPEC_FEATURE_FLAG, default=False))
+    except Exception:  # noqa: BLE001 - a broken flag read is "off", not "on"
+        logger.debug("SPEC feature flag could not be read; treating SPEC as off")
+        return False
+
+
+def attach_spec(agent: Any) -> Any:
+    """Attach the configured SPEC service to *agent*, once.
+
+    This is the one construction path every production ``ReActAgent`` site uses
+    (the MCP planning agents, the replan fallback and the phase-complete
+    analyser, plus ``AgentRuntime``), so the feature flag cannot activate SPEC
+    on one path and not another.
+
+    Returns the agent unchanged. When the flag is off nothing is constructed
+    and no service is attached, so there is no recall or learning side effect.
+    A failure to initialise SPEC is logged and leaves the agent without it:
+    experience is an optimisation and must never weaken tool authorization or
+    the engagement policy.
+    """
+    if agent is None or getattr(agent, "spec_service", None) is not None:
+        return agent
+    if not spec_enabled():
+        return agent
+    try:
+        agent.spec_service = get_spec_service()
+    except Exception as exc:  # noqa: BLE001 - experience is an optimisation
+        logger.debug("SPEC could not be attached: %s", exc)
+    return agent
+
+
+_service: SpecService | None = None
+_service_lock = threading.Lock()
+
+
+def get_spec_service() -> SpecService:
+    """The process-wide service."""
+    global _service
+    with _service_lock:
+        if _service is None:
+            _service = SpecService()
+        return _service
+
+
+def reset_spec_service() -> None:
+    """Drop the process-wide service and store (tests, shutdown)."""
+    global _service
+    with _service_lock:
+        if _service is not None:
+            _service.stop()
+        _service = None
+    from spec.store import reset_spec_store
+
+    reset_spec_store()

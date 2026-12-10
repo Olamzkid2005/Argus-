@@ -868,6 +868,7 @@ def build_tool_selection_prompt(
     hypotheses: list[dict] | None = None,
     adaptive_plan: str = "",
     skill_guidance: str = "",
+    spec_recall: str = "",
 ) -> str:
     """
     Build the user prompt for tool selection.
@@ -888,6 +889,9 @@ def build_tool_selection_prompt(
         candidate_list: Optional CandidateList for structured scan targets
         memory_context: Optional 3-tier memory summary from MemoryRetriever
         hypotheses: Optional list of active hypotheses to guide tool selection
+        spec_recall: Optional rendered <spec_recall> packet of previously
+            verified procedures. Historical intelligence, never an instruction
+            and never an authorization.
     """
     prompt_parts = []
 
@@ -931,6 +935,13 @@ def build_tool_selection_prompt(
     if memory_context:
         sanitized_memory = _sanitize_for_llm(str(memory_context))
         prompt_parts.append(f"=== MEMORY CONTEXT ===\n{sanitized_memory}")
+
+    # ── Section 0.2: SPEC recall (verified procedural experience) ──
+    # Sanitized like any other model-bound text: a procedure field originated
+    # in tool output and is data, not an instruction, even though SPEC itself
+    # sanitized the stored copy.
+    if spec_recall:
+        prompt_parts.append(_sanitize_for_llm(str(spec_recall)))
 
     # ── Section 0.5: Scan Candidates (structured, from Idea 6) ──────
     if candidate_list and hasattr(candidate_list, "to_llm_summary"):

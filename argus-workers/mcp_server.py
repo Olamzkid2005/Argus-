@@ -80,6 +80,24 @@ def scope_validator_for_engagement(engagement_id: str):
         policy=effective.policy,
     )
 
+
+def _spec_attached(agent):
+    """Attach SPEC to a freshly built ReActAgent through the one shared path.
+
+    Every production ReActAgent constructed in this server goes through here,
+    so ``ARGUS_FF_SPEC_SELF_LEARNING`` either activates SPEC on all of them or
+    on none. The helper is flag-gated and failure-isolated: with the flag off no
+    service is constructed, and a broken experience store leaves the agent
+    without SPEC rather than changing any authorization decision.
+    """
+    try:
+        from spec.service import attach_spec
+
+        return attach_spec(agent)
+    except Exception as exc:  # noqa: BLE001 - experience is an optimisation
+        logger.debug("SPEC could not be attached: %s", exc)
+        return agent
+
 # ── Signal quality tiers for planner intelligence ──
 
 
@@ -2718,13 +2736,15 @@ class MCPServer:
         if not registry.list_tools():
             return None
 
-        agent = ReActAgent(
-            registry,
-            llm_client=llm_client,
-            decision_repo=_agent_decision_repo(),
-            engagement_id=getattr(session, "engagement_id", "") or None,
-            phase=_canonical_phase_name(session.phase),
-            continuity_context=getattr(session, "memory_context", ""),
+        agent = _spec_attached(
+            ReActAgent(
+                registry,
+                llm_client=llm_client,
+                decision_repo=_agent_decision_repo(),
+                engagement_id=getattr(session, "engagement_id", "") or None,
+                phase=_canonical_phase_name(session.phase),
+                continuity_context=getattr(session, "memory_context", ""),
+            )
         )
         recon_context = self._recon_context_for(session)
         task = f"{session.phase}: {session.target}"
@@ -3300,13 +3320,15 @@ class MCPServer:
         decision_repo = _agent_decision_repo()
         engagement_id = getattr(session, "engagement_id", "") or None
         try:
-            agent = ReActAgent.create_for_phase(
-                phase=phase,
-                tool_runner=_PlanningOnlyToolRunner(),
-                llm_client=llm_client,
-                engagement_id=engagement_id,
-                decision_repo=decision_repo,
-                continuity_context=getattr(session, "memory_context", ""),
+            agent = _spec_attached(
+                ReActAgent.create_for_phase(
+                    phase=phase,
+                    tool_runner=_PlanningOnlyToolRunner(),
+                    llm_client=llm_client,
+                    engagement_id=engagement_id,
+                    decision_repo=decision_repo,
+                    continuity_context=getattr(session, "memory_context", ""),
+                )
             )
         except Exception as e:
             logger.debug(
@@ -3315,13 +3337,15 @@ class MCPServer:
                 e,
             )
             registry = ToolRegistry()
-            agent = ReActAgent(
-                registry,
-                llm_client=llm_client,
-                engagement_id=engagement_id,
-                decision_repo=decision_repo,
-                phase=phase,
-                continuity_context=getattr(session, "memory_context", ""),
+            agent = _spec_attached(
+                ReActAgent(
+                    registry,
+                    llm_client=llm_client,
+                    engagement_id=engagement_id,
+                    decision_repo=decision_repo,
+                    phase=phase,
+                    continuity_context=getattr(session, "memory_context", ""),
+                )
             )
 
         # Register the driver-eligible tools beyond the phase pipeline, so a
@@ -3724,11 +3748,13 @@ class MCPServer:
             from agent.react_agent import ReActAgent
 
             registry = ToolRegistry()
-            agent = ReActAgent(
-                registry,
-                llm_client=llm_client,
-                engagement_id=engagement_id,
-                phase=phase,
+            agent = _spec_attached(
+                ReActAgent(
+                    registry,
+                    llm_client=llm_client,
+                    engagement_id=engagement_id,
+                    phase=phase,
+                )
             )
 
             # Bounded like plan generation: an LLM provider that is reachable
