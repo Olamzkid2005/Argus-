@@ -182,7 +182,12 @@ def _emit_tool(tool) -> str:
     lines.append(f"  {_ts_string(tool_id)},")
     lines.append("  Effect.gen(function* () {")
     lines.append("    return {")
-    lines.append(f"      description: {_ts_string(tool.description)},")
+    # The model receives this description before it chooses a tool. Appending
+    # the registry's `headsUp` warnings here keeps them attached to the tool
+    # they belong to, with the generated spec as the single source of truth.
+    lines.append(
+        f"      description: describeRegistryTool({_ts_string(tool.description)}, {var}Spec.headsUp),"
+    )
     lines.append(f"      parameters: {var}Parameters,")
     lines.append(
         f"      execute: (params: Schema.Schema.Type<typeof {var}Parameters>, ctx: Tool.Context) =>"
@@ -259,7 +264,11 @@ def generate(output_path: str) -> str:
         " */",
         'import { Effect, Schema } from "effect"',
         'import * as Tool from "./tool"',
-        'import { formatRegistryResult, runRegistryInvocationAsync } from "./argus-tools"',
+        "import {",
+        "  describeRegistryTool,",
+        "  formatRegistryResult,",
+        "  runRegistryInvocationAsync,",
+        '} from "./argus-tools"',
         'import {',
         *[
             f"  {_var_name(t.name.replace('_', '-'))}Spec,"
