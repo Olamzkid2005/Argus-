@@ -15,6 +15,7 @@ import { JWTVerifier } from "../browser/verifiers/jwt"
 import { SecretsExposureVerifier } from "../browser/verifiers/secrets"
 import { VerificationRunner } from "../browser/verifiers/runner"
 import { EngagementStore } from "../engagement/store"
+import { ConfigLoader } from "../config/loader"
 import type { IEngagementStore } from "../engagement/types"
 import { CredentialStore } from "../engagement/credentials"
 import { EvidenceCollector } from "../evidence/collector"
@@ -62,7 +63,9 @@ export async function verifyCommand(
   const engine =
     options?.engineOverride ?? new PlaywrightEngine({ allowedTargets: scopeEntriesFor(targetUrl) })
   const evidenceBaseDir = StoragePaths.engagementsDir
-  const evidenceCollector = options?.collectorOverride ?? new EvidenceCollector(evidenceBaseDir)
+  // The collector reads the operator's validated evidence settings, so
+  // capture_har / capture_threshold / retention apply to verification too.
+  const evidenceCollector = options?.collectorOverride ?? new EvidenceCollector(evidenceBaseDir, ConfigLoader.loadEvidenceConfig())
   const confidenceEngine = options?.confidenceOverride ?? new ConfidenceEngine()
   const runner = options?.runnerOverride ?? new VerificationRunner()
 

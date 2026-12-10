@@ -16,11 +16,11 @@
  * (workflow-runner.ts, assess command, TUI /assess).
  */
 
-import { join } from "path"
-import { readFileSync } from "fs"
+import { existsSync, readFileSync } from "fs"
 import { parse as YAML } from "yaml"
 import { resolve } from "dns/promises"
 import { isIP } from "net"
+import { projectConfigPath, userConfigPath } from "../config/paths"
 
 /* ── Types ─────────────────────────────────────────────────────────── */
 
@@ -153,19 +153,38 @@ function envBlockedTargets(): string[] | undefined {
 export class TargetValidator {
   private config: SecurityConfig
   private loaded = false
+  /** True when the caller injected a config: it is not re-read from disk. */
+  private explicit = false
 
   constructor(config?: Partial<SecurityConfig>) {
     this.config = { ...DEFAULT_CONFIG, ...config }
-    if (config) this.loaded = true
+    if (config) {
+      this.loaded = true
+      this.explicit = true
+    }
   }
 
   /**
-   * Load scope/security configuration from argus.config.yaml.
-   * Falls back to defaults if the file is missing or malformed.
+   * Forget the loaded configuration so the next load() re-reads it.
+   * An explicitly constructed validator keeps its injected config.
+   */
+  invalidate(): void {
+    if (this.explicit) return
+    this.loaded = false
+  }
+
+  /**
+   * Load scope/security configuration with the documented precedence:
+   * user config (~/.argus/config.yaml) → project config (argus.config.yaml)
+   * → environment variables, highest last.
    *
    * Reads both the top-level `security.git_host_policy` and the
    * scope-level `security.scope.git_host_policy`. The scope-level
    * field takes precedence when present.
+   *
+   * A file that exists but is malformed resolves to fail-closed defaults:
+   * allowing targets on a config we could not read would be the one failure
+   * mode an enforcement layer must never have.
    *
    * NOTE: Dual enforcement — Python side enforces the same policy
    * via GitSSRFConfig.from_config() in config/constants.py.
@@ -173,30 +192,31 @@ export class TargetValidator {
   load(): SecurityConfig {
     if (this.loaded) return this.config
 
-    try {
-      const configPath = join(process.cwd(), "argus.config.yaml")
-      const raw = readFileSync(configPath, "utf-8")
-      const parsed = YAML(raw) as {
-        security?: Partial<SecurityConfig> & {
-          scope?: {
-            mode?: string
-            allowed_targets?: string[]
-            blocked_targets?: string[]
-            require_confirmation?: boolean
-            git_host_policy?: string
-            allowed_git_hosts?: string[]
+    for (const configPath of [userConfigPath(), projectConfigPath()]) {
+      if (!existsSync(configPath)) continue
+      try {
+        const parsed = YAML(readFileSync(configPath, "utf-8")) as {
+          security?: Partial<SecurityConfig> & {
+            scope?: {
+              mode?: string
+              allowed_targets?: string[]
+              blocked_targets?: string[]
+              require_confirmation?: boolean
+              git_host_policy?: string
+              allowed_git_hosts?: string[]
+            }
           }
-        }
-      } | undefined
+        } | undefined
 
-      if (parsed?.security) {
-        const sec = parsed.security
+        const sec = parsed?.security
+        if (!sec) continue
         // Read git_host_policy from scope level first, fall back to top level
         const scopeGitPolicy = sec.scope?.git_host_policy
         const topGitPolicy = (sec as Record<string, unknown>).git_host_policy as string | undefined
         const gitPolicy = scopeGitPolicy ?? topGitPolicy ?? "allowlist"
         const gitHosts = sec.scope?.allowed_git_hosts ?? sec.allowed_git_hosts ?? []
 
+        // Project config is read after user config, so it overrides it entry by entry.
         this.config = {
           allowed_git_hosts: gitHosts,
           scope: {
@@ -210,10 +230,14 @@ export class TargetValidator {
             allowedHosts: gitHosts,
           },
         }
+      } catch (err) {
+        console.warn(`[TargetValidator] ${configPath} is unreadable or invalid — failing closed: ${(err as Error).message}`)
+        this.config = {
+          allowed_git_hosts: [],
+          scope: { mode: "allowlist", allowed_targets: [], blocked_targets: [], require_confirmation: true },
+          git_host_policy: { policy: "allowlist", allowedHosts: [] },
+        }
       }
-    } catch {
-      // Config file missing or invalid — use defaults silently
-      // This is expected for fresh installs and CI environments
     }
 
     // Environment overrides win over the file, and apply even when no config
@@ -477,6 +501,16 @@ export function getTargetValidator(): TargetValidator {
 
 export function resetTargetValidator(): void {
   _instance = null
+}
+
+/**
+ * Drop the cached security configuration so the next load() re-reads the
+ * files and environment. Called after the /config overlay saves a setting:
+ * without it, an assessment started later in the same process keeps using
+ * the scope it loaded at startup.
+ */
+export function refreshTargetValidator(): void {
+  _instance?.invalidate()
 }
 
 /**

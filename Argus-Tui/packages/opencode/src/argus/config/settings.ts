@@ -19,11 +19,24 @@
  * `storage.encryption.enabled` is the one documented exception: EngagementStore
  * resolves project over user for it, so the overlay reports the same order.
  */
-import { existsSync, chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs"
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "fs"
+import { randomBytes } from "crypto"
 import { dirname, join } from "path"
 import { parseDocument, type Document } from "yaml"
-import { StoragePaths } from "../storage/paths"
 import { Feature } from "./feature-flags"
+import { projectConfigPath, userConfigPath } from "./paths"
 import { Confidence } from "../shared/types"
 import { SCOPE_MODE_ENV_VAR, ALLOWED_TARGETS_ENV_VAR, BLOCKED_TARGETS_ENV_VAR } from "../shared/target-validator"
 import { ConfigLoader, type Parsed as ParsedConfig } from "./loader"
@@ -71,14 +84,6 @@ export interface SettingDefinition {
    * CLI). Returns undefined when no override is present.
    */
   env?: () => { value: string; source: ConfigSource } | undefined
-  /**
-   * Order of the two config files when both set this key. Undefined or true
-   * means project wins over user, the documented order; false reverses it for
-   * a consumer that resolves user first. `storage.encryption.enabled` is the
-   * one entry that sets it explicitly, because EngagementStore reads project
-   * over user for it.
-   */
-  projectWins?: boolean
   /** A change to this value can weaken target-scope enforcement. */
   securitySensitive?: boolean
   /** When the change takes effect in the running process. */
@@ -167,30 +172,16 @@ function targetListEnv(name: string): { value: string; source: ConfigSource } | 
 /**
  * Every editable setting, in display order within each category.
  *
- * Feature flags come from the Feature enum so a removed flag disappears from
- * the overlay; the remaining entries mirror the fields of ArgusConfigSchema.
+ * Only entries with a real runtime consumer belong here. `workflow_registry`,
+ * `engagement_store` and `encryption_at_rest` are deliberately absent: their
+ * Feature enum members are accepted in YAML and on the CLI for compatibility,
+ * but nothing in the runtime branches on them, so an editable control would
+ * promise a change that never happens. Encryption is controlled by
+ * `storage.encryption.enabled` below, which EngagementStore reads.
+ *
+ * The remaining entries mirror the fields of ArgusConfigSchema.
  */
 export const SETTINGS: SettingDefinition[] = [
-  {
-    id: `features.${Feature.WORKFLOW_REGISTRY}`,
-    category: "FEATURES",
-    label: "Workflow registry",
-    description: "Capability-based workflow planning",
-    choices: ON_OFF,
-    defaultValue: "true",
-    env: featureEnv(Feature.WORKFLOW_REGISTRY),
-    effect: "next-engagement",
-  },
-  {
-    id: `features.${Feature.ENGAGEMENT_STORE}`,
-    category: "FEATURES",
-    label: "Engagement persistence",
-    description: "Save engagements and findings to the store",
-    choices: ON_OFF,
-    defaultValue: "true",
-    env: featureEnv(Feature.ENGAGEMENT_STORE),
-    effect: "next-engagement",
-  },
   {
     id: `features.${Feature.LLM_FINDING_ANALYSIS}`,
     category: "FEATURES",
@@ -222,17 +213,6 @@ export const SETTINGS: SettingDefinition[] = [
     securitySensitive: true,
     effect: "next-engagement",
   },
-  {
-    id: `features.${Feature.ENCRYPTION_AT_REST}`,
-    category: "FEATURES",
-    label: "Encryption feature flag",
-    description: "Feature-flag switch for encryption at rest",
-    choices: ON_OFF,
-    defaultValue: "false",
-    env: featureEnv(Feature.ENCRYPTION_AT_REST),
-    effect: "next-process",
-  },
-
   {
     id: "evidence.capture_har",
     category: "EVIDENCE",
@@ -330,7 +310,6 @@ export const SETTINGS: SettingDefinition[] = [
     description: "Encrypt engagement databases and evidence files",
     choices: ENABLED_DISABLED,
     defaultValue: "true",
-    projectWins: true,
     securitySensitive: true,
     effect: "next-process",
   },
@@ -342,6 +321,36 @@ export const SETTING_CATEGORIES = ["FEATURES", "EVIDENCE", "SECURITY", "STORAGE"
 /** Settings that hold a free-form comma-separated list rather than fixed choices. */
 export function isListSetting(setting: SettingDefinition): boolean {
   return setting.id.endsWith("_targets")
+}
+
+/**
+ * Split a typed list into entries. Comma, whitespace and newline all separate,
+ * matching how TargetValidator reads the environment variables.
+ */
+export function parseListInput(input: string): string[] {
+  return input
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+}
+
+/**
+ * Validate list entries as hostnames or the glob patterns the scope matcher
+ * supports (`*`, `*.example.com`, `example.*`). Returns an error message for
+ * the first invalid entry, so the editor can refuse it instead of writing a
+ * pattern the matcher would never satisfy.
+ */
+export function validateListEntries(entries: string[]): string | undefined {
+  for (const entry of entries) {
+    const globbed = entry.replace(/\*/g, "wildcard")
+    if (!/^[a-zA-Z0-9._:-]+$/.test(globbed)) {
+      return `"${entry}" is not a hostname or supported glob (*, *.example.com, example.*)`
+    }
+    if ((entry.match(/\*/g) ?? []).length > 1) {
+      return `"${entry}" has more than one wildcard`
+    }
+  }
+  return undefined
 }
 
 /**
@@ -375,45 +384,36 @@ function readFromConfig(setting: SettingDefinition, config: ParsedConfig): strin
   return String(node)
 }
 
-/** Absolute path of a scope's configuration file. */
+/** Absolute path of a scope's configuration file (resolved by config/paths). */
 export function scopePath(scope: ConfigScope): string {
-  if (scope === "user") return _userConfigPath ?? StoragePaths.config
-  return _projectConfigPath ?? ConfigLoader.PROJECT_CONFIG_PATH
+  return scope === "user" ? userConfigPath() : projectConfigPath()
 }
-
-/**
- * Test seam: point the overlay at different files. Production never calls it;
- * `undefined` restores the real StoragePaths / project config paths.
- */
-export function setConfigPaths(paths: { user?: string; project?: string }): void {
-  _userConfigPath = paths.user
-  _projectConfigPath = paths.project
-}
-
-let _userConfigPath: string | undefined
-let _projectConfigPath: string | undefined
 
 /**
  * Resolve a setting's effective value and where it came from:
- * env override > project config > user config > default
- * (project/user swapped for settings whose consumer prefers project, and for
- * the project scope itself, which is what a project file edit targets).
+ * env override > project config > user config > default.
+ *
+ * That is the order TargetValidator and FeatureFlags actually read the files
+ * in. `scope` is only the file the overlay would edit; the effective value is
+ * global, so a value saved in the project scope still reports PROJECT even
+ * while the user scope is selected.
  */
-export function resolveSetting(setting: SettingDefinition, configPaths?: { user?: string; project?: string }): SettingResolution {
+export function resolveSetting(
+  setting: SettingDefinition,
+  configPaths?: { user?: string; project?: string },
+): SettingResolution {
   const userConfig = ConfigLoader.readRaw(configPaths?.user ?? scopePath("user"))
   const projectConfig = ConfigLoader.readRaw(configPaths?.project ?? scopePath("project"))
   const userValue = readFromConfig(setting, userConfig)
   const projectValue = readFromConfig(setting, projectConfig)
 
-  const [first, firstSource, second, secondSource] = setting.projectWins === false
-    ? ([userValue, "user", projectValue, "project"] as const)
-    : ([projectValue, "project", userValue, "user"] as const)
-
-  const fromFiles: SettingResolution = first !== undefined
-    ? { value: first, source: firstSource, inheritedSource: second !== undefined ? secondSource : "default" }
-    : second !== undefined
-      ? { value: second, source: secondSource, inheritedSource: "default" }
-      : { value: setting.defaultValue, source: "default", inheritedSource: "default" }
+  const fromFiles: SettingResolution = (() => {
+    if (projectValue !== undefined) {
+      return { value: projectValue, source: "project", inheritedSource: userValue !== undefined ? "user" : "default" }
+    }
+    if (userValue !== undefined) return { value: userValue, source: "user", inheritedSource: "default" }
+    return { value: setting.defaultValue, source: "default", inheritedSource: "default" }
+  })()
 
   const override = setting.env?.()
   if (!override) return fromFiles
@@ -477,19 +477,40 @@ export function writeSetting(
   if (/\.env$|(^|[\\/])\.env|credentials/i.test(path)) {
     throw new ConfigWriteError(`Refusing to write configuration to ${path} (credentials/environment file)`)
   }
+  // A symlinked config would redirect the write outside the intended
+  // directory (e.g. into a dotenv or credentials file elsewhere).
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new ConfigWriteError(`Refusing to write through the symlink at ${path}`)
+  }
 
-  const document = readDocument(path)
-  const rawValue = parseSettingValue(setting, value)
-  document.setIn(setting.id.split("."), rawValue)
-  assertDocumentValid(document, path)
+  // Read-modify-write with a compare-before-replace retry. Two saves of
+  // different settings can race (the overlay is async around the write, and a
+  // CLI process may write too); without the re-check, the later save would
+  // write a document built from stale contents and silently drop the other's
+  // change. Each retry re-reads and re-applies the edit on top of the winner.
+  // The window between the final read and the atomic rename remains, which is
+  // why the rename (not a partial write) is the last step.
+  for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+    const previous = existsSync(path) ? readFileSync(path, "utf-8") : undefined
+    const document = previous === undefined ? parseDocument("") : parseDocumentChecked(previous, path)
+    document.setIn(setting.id.split("."), parseSettingValue(setting, value))
+    assertDocumentValid(document, path)
 
-  const contents = document.toString()
-  const previous = existsSync(path) ? readFileSync(path, "utf-8") : undefined
-  if (previous === contents) return { path, changed: false }
+    const contents = document.toString()
+    if (previous === contents) return { path, changed: false }
 
-  atomicWrite(path, contents, scope === "user")
-  return { path, changed: true }
+    const current = existsSync(path) ? readFileSync(path, "utf-8") : undefined
+    if (current !== previous) continue
+
+    atomicWrite(path, contents, scope === "user")
+    return { path, changed: true }
+  }
+  throw new ConfigWriteError(
+    `Could not save configuration to ${path}: it kept changing while being written (concurrent writers)`,
+  )
 }
+
+const MAX_WRITE_ATTEMPTS = 5
 
 /** Parse the stored token for a setting into the YAML shape (boolean, number, list, string). */
 function parseSettingValue(setting: SettingDefinition, value: string): unknown {
@@ -508,14 +529,7 @@ function parseSettingValue(setting: SettingDefinition, value: string): unknown {
   return value
 }
 
-function readDocument(path: string): Document {
-  if (!existsSync(path)) return parseDocument("")
-  let contents: string
-  try {
-    contents = readFileSync(path, "utf-8")
-  } catch (err) {
-    throw new ConfigWriteError(`Could not read ${path}: ${(err as Error).message}`)
-  }
+function parseDocumentChecked(contents: string, path: string): Document {
   const document = parseDocument(contents)
   if (document.errors.length > 0) {
     throw new ConfigWriteError(`Could not parse ${path}: ${document.errors[0]?.message ?? "invalid YAML"}`)
@@ -538,15 +552,43 @@ function assertDocumentValid(document: Document, path: string): void {
 /** Write via a sibling temp file + rename; the destination is never partial. */
 function atomicWrite(path: string, contents: string, privateFile: boolean): void {
   const directory = dirname(path)
+  const mode = privateFile ? 0o600 : 0o644
   try {
-    if (!existsSync(directory)) mkdirSync(directory, { recursive: true, mode: privateFile ? 0o700 : 0o755 })
-    // Unique per process and moment: two saves must never share a temp file.
-    const tmpPath = join(directory, `.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.config.yaml.tmp`)
+    if (!existsSync(directory)) {
+      mkdirSync(directory, { recursive: true, mode: privateFile ? 0o700 : 0o755 })
+    } else if (privateFile) {
+      // An existing user config directory may predate the private default;
+      // tighten it, never loosen it.
+      const current = statSync(directory).mode & 0o777
+      if ((current & 0o077) !== 0) chmodSync(directory, 0o700)
+    }
+
+    // O_EXCL creation: a temp name that already exists (e.g. a planted file)
+    // is never followed or truncated.
+    let fd: number | undefined
+    let tmpPath: string | undefined
     try {
-      writeFileSync(tmpPath, contents, { mode: privateFile ? 0o600 : 0o644 })
-      renameSync(tmpPath, path)
+      for (let attempt = 0; fd === undefined; attempt++) {
+        if (attempt >= 10) throw new Error("could not create a unique temporary file")
+        const candidate = join(
+          directory,
+          `.${process.pid}.${Date.now()}.${randomBytes(6).toString("hex")}.config.yaml.tmp`,
+        )
+        try {
+          fd = openSync(candidate, "wx", mode)
+          tmpPath = candidate
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err
+        }
+      }
+      writeFileSync(fd, contents)
+      closeSync(fd)
+      fd = undefined
+      // tmpPath is set whenever fd was opened; the loop only exits with one.
+      renameSync(tmpPath!, path)
     } catch (err) {
-      rmSync(tmpPath, { force: true })
+      if (fd !== undefined) closeSync(fd)
+      if (tmpPath) rmSync(tmpPath, { force: true })
       throw err
     }
     if (privateFile) chmodSync(path, 0o600)
@@ -568,10 +610,15 @@ export function verifyWritten(setting: SettingDefinition, scope: ConfigScope, va
   return stored === expected
 }
 
-/** Refresh in-process caches after a save so hot settings are reflected immediately. */
+/**
+ * Refresh in-process caches after a save so settings that are read lazily are
+ * reflected immediately. Settings frozen at run start still need a new run.
+ */
 export async function refreshRuntimeConfig(): Promise<void> {
   const { resetFeatureFlags } = await import("./feature-flags")
   resetFeatureFlags()
+  const { refreshTargetValidator } = await import("../shared/target-validator")
+  refreshTargetValidator()
   const { EngagementStore } = await import("../engagement/store")
   EngagementStore.syncEncryptionFromConfig()
 }

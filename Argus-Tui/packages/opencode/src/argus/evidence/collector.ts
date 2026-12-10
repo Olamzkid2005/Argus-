@@ -282,6 +282,23 @@ export class EvidenceCollector {
     }
   }
 
+  /**
+   * Whether an artifact at `confidence` should be captured.
+   *
+   * evidence.capture_threshold is the minimum confidence worth storing: a
+   * LOW-threshold engagement keeps everything, a CONFIRMED one keeps only
+   * confirmed findings. Callers that know a finding's confidence gate on this
+   * so the setting changes real capture behavior.
+   */
+  shouldCapture(confidence: Confidence): boolean {
+    return confidence >= this.config.capture_threshold
+  }
+
+  /** Whether browser video capture is enabled (evidence.capture_video). */
+  get capturesVideo(): boolean {
+    return this.config.capture_video
+  }
+
   async captureScreenshot(engagementId: string, findingId: string, screenshotBuffer: Buffer): Promise<ArtifactEntry> {
     this.validateId(engagementId, "engagementId")
     this.validateId(findingId, "findingId")
@@ -325,6 +342,10 @@ export class EvidenceCollector {
   async ingestHarFiles(engagementId: string, findingId: string, harDir: string): Promise<ArtifactEntry[]> {
     this.validateId(engagementId, "engagementId")
     this.validateId(findingId, "findingId")
+
+    // evidence.capture_har: HAR ingestion is opt-in, so the documented
+    // setting actually decides whether archives are stored.
+    if (!this.config.capture_har) return []
 
     if (!existsSync(harDir)) {
       return []
