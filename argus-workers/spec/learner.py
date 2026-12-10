@@ -155,20 +155,26 @@ def _proof_is_verified(
     persistence gate judges (``database.verification_provenance``) and adds
     only the checks that a cross-engagement experience needs on top:
 
-    1. the proof status is ``reproduced``;
-    2. the evidence carries the complete verifier-identity block and passes
+    1. the proof status is ``reproduced`` and the evidence references are
+       non-empty;
+    2. the submission cites an authoritative ``verification_results.id`` --
+       there is no metadata-only path to reusable experience;
+    3. that persisted row is loaded and validated by
+       :func:`spec.verification_authority.validate_record`: it belongs to the
+       evidence engagement, records reproduced/supported/completed, attests a
+       real target interaction, was authorized, and owns every cited artifact
+       reference;
+    4. the evidence carries the complete verifier-identity block and passes
        :func:`verifier_provenance_error` (contract exists, version matches,
        verifier identity and version match the contract, a reproduction
        oracle and captured evidence are recorded, and real HTTP is attested);
-    3. the named contract is the one the verifier says it ran
+    5. the named contract is the one the verifier says it ran
        (:func:`check_contract_passed`);
-    4. the evidence references are non-empty;
-    5. the verification result the caller persisted belongs to this tenant's
-       engagement (when a tenant is supplied).
+    6. the verification belongs to this tenant's engagement.
 
     A nested ``verification`` dictionary from a tool result is *not* proof: it
-    never contributes the contract block, so it fails at step 2 exactly like a
-    scanner's self-reported "verified" flag.
+    never contributes the contract block or the persisted id, so it fails
+    before any of the checks above can accept it.
     """
     if str(submission.proof_status or "").strip().lower() != REPRODUCED:
         return False, (
@@ -178,41 +184,49 @@ def _proof_is_verified(
     if not submission.evidence_refs:
         return False, "the verification captured no evidence reference"
 
-    # When the submission cites a persisted verification result, that row is
-    # authoritative: a complete metadata bundle is only a claim until the row
-    # it names exists in Argus's verification store and still says the same
-    # thing. The id is what the production verification path now carries onto
-    # the promoted finding. A submission that cites no id is still judged by
-    # the canonical provenance rules below; it cannot *fabricate* a record, and
-    # a cited record that is missing or disagrees is refused outright.
-    if str(submission.verification_result_id or "").strip():
-        evidence_engagement = str(
-            submission.evidence_engagement_id or submission.engagement_id or ""
-        ).strip()
-        try:
-            from spec.verification_authority import (
-                load_verification_record,
-                validate_record,
-            )
-
-            verification_record = load_verification_record(
-                submission.verification_result_id
-            )
-        except Exception as exc:  # noqa: BLE001 - unresolved authority fails closed
-            return False, f"no authoritative verification record: {exc}"
-        record_error = validate_record(
-            verification_record,
-            engagement_id=evidence_engagement,
-            tenant_id=tenant_id,
-            proof_status=submission.proof_status,
-            contract_id=submission.verification_contract_id,
-            contract_version=submission.verification_contract_version,
-            verifier_id=submission.verifier_id,
-            verifier_version=submission.verifier_version,
-            evidence_refs=list(submission.evidence_refs),
+    # No persisted verification id, no reusable experience. A complete-looking
+    # metadata bundle is a claim; only the row it names can make it experience.
+    # The production verification path carries that id onto the promoted
+    # finding, so a missing id means persistence did not happen (or the caller
+    # assembled the bundle itself) and the submission fails closed.
+    if not str(submission.verification_result_id or "").strip():
+        return False, (
+            "the submission cites no persisted verification result; "
+            "metadata alone is not experience"
         )
-        if record_error is not None:
-            return False, record_error
+
+    evidence_engagement = str(
+        submission.evidence_engagement_id or submission.engagement_id or ""
+    ).strip()
+    try:
+        from spec.verification_authority import (
+            load_verification_record,
+            validate_record,
+        )
+
+        verification_record = load_verification_record(
+            submission.verification_result_id
+        )
+    except Exception as exc:  # noqa: BLE001 - unresolved authority fails closed
+        return False, f"no authoritative verification record: {exc}"
+
+    # The persisted row is the authority: it must itself say the run was
+    # reproduced, completed, supported, really contacted the target and was
+    # authorized to do so. The submitted bundle cannot override any of that.
+    record_error = validate_record(
+        verification_record,
+        engagement_id=evidence_engagement,
+        tenant_id=tenant_id,
+        proof_status=submission.proof_status,
+        contract_id=submission.verification_contract_id,
+        contract_version=submission.verification_contract_version,
+        verifier_id=submission.verifier_id,
+        verifier_version=submission.verifier_version,
+        evidence_refs=list(submission.evidence_refs),
+        verification_timestamp=submission.verification_timestamp,
+    )
+    if record_error is not None:
+        return False, record_error
 
     evidence = {
         "proof_status": submission.proof_status,
@@ -284,13 +298,11 @@ def _tenant_owns_evidence(submission: OutcomeSubmission, *, tenant_id: str) -> s
         from spec.tenancy import resolve_engagement_tenant
 
         owner = resolve_engagement_tenant(evidence_engagement, require=True)
-    except Exception as exc:  # noqa: BLE001 - check same-engagement fallback
-        if str(evidence_engagement) != str(submission.engagement_id or ""):
-            return f"the verification's tenant could not be resolved: {exc}"
-        # Evidence from the submission's own engagement: the learner already
-        # resolved (or, for a synthetic unit-test id, accepted) that engagement's
-        # tenant above. A *different* engagement must resolve authoritatively.
-        return None
+    except Exception as exc:  # noqa: BLE001 - unresolved ownership is a refusal
+        # An unknown owner is not permission. Substituting the supplied tenant
+        # (or the submitting engagement's tenant) would turn an unreadable
+        # store into an authorization bypass at the learning boundary.
+        return f"the verification's tenant could not be resolved: {exc}"
     if not owner:
         return "the verification evidence has no authoritative owning tenant"
     if owner != tenant_id:
@@ -395,19 +407,20 @@ class SpecLearner:
             from spec.tenancy import resolve_engagement_tenant
 
             authoritative_tenant = resolve_engagement_tenant(submission.engagement_id)
-        except Exception as exc:  # noqa: BLE001 - best-effort authority resolution
-            # The authority can be unavailable (no DATABASE_URL in a unit test)
-            # or the engagement may not exist in this store. Cross-tenant
-            # writes are still refused when ownership *is* resolvable and
-            # disagrees; when it is not, the caller's tenant is the only
-            # context available and the submission is recorded under it.
-            logger.debug(
-                "SPEC tenant authority unavailable for %s; using the supplied "
-                "tenant: %s",
+        except Exception as exc:  # noqa: BLE001 - unresolved authority fails closed
+            # The caller's tenant is not a substitute for the engagement's
+            # owner. If the authority cannot be read, this submission has no
+            # established tenant boundary and must not be written.
+            logger.warning(
+                "SPEC tenant authority unavailable for %s; refusing to learn: %s",
                 submission.engagement_id,
                 exc,
             )
-            authoritative_tenant = tenant_id
+            return LearningDecision(
+                False,
+                "the tenant of the submission engagement could not be resolved; "
+                "refusing to learn",
+            )
         if not authoritative_tenant:
             return LearningDecision(
                 False,

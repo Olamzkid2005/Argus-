@@ -121,26 +121,79 @@ def _timestamp(value: Any) -> str:
     return str(value)
 
 
+def _mapping(value: Any) -> dict[str, Any]:
+    """Read a JSONB column as a mapping, whatever the driver returned."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        import json
+
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            return {}
+        return decoded if isinstance(decoded, dict) else {}
+    return {}
+
+
+def _sequence(value: Any) -> list[Any]:
+    """Read a JSONB array column as a list, whatever the driver returned."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, str) and value.strip():
+        import json
+
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            return []
+        return list(decoded) if isinstance(decoded, (list, tuple)) else []
+    return []
+
+
+def _iso_instant(value: Any) -> datetime | None:
+    text = _timestamp(value)
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
 def validate_record(
     record: dict[str, Any],
     *,
     engagement_id: str,
-    tenant_id: str,
+    tenant_id: str = "",
     proof_status: str,
     contract_id: str,
     contract_version: str,
     verifier_id: str,
     verifier_version: str,
     evidence_refs: list[str],
+    verification_timestamp: str = "",
 ) -> str | None:
     """Explain why a persisted row cannot back this submission (None when it can).
 
     The checks are deliberately about the *record*, not the caller's copy of
-    it: the engagement must be the submitting/evidence engagement, the status
-    must be the canonical reproduction, and the provenance must agree with the
-    shared catalogue. Evidence references may be a subset of the row's captured
-    references, but every one the submission cites must belong to that row.
+    it: the engagement must be the submitting/evidence engagement, the row must
+    itself record a completed, supported, real-target reproduction that was
+    authorized, and its provenance must agree with the shared catalogue. A
+    submitted metadata bundle cannot override a missing or contradictory value
+    in the authoritative row.
+
+    Evidence references may be a subset of the row's captured references, but
+    every one the submission cites must belong to that row. The row's captured
+    references are its ``evidence_refs``, its ``control_refs`` and the paths of
+    its persisted ``artifacts`` records, because the production promoter cites
+    the artifacts it collected.
+
+    ``tenant_id`` is accepted for call-site clarity; the row carries no tenant
+    column. Ownership is established from the engagement by the caller.
     """
+    del tenant_id  # ownership is resolved from the engagement, not the row
+
     record_engagement = _value(record, "engagement_id")
     if not record_engagement:
         return "the verification record names no engagement"
@@ -159,6 +212,30 @@ def validate_record(
     if record_status != "reproduced":
         return f"the persisted proof status {record_status!r} is not 'reproduced'"
 
+    # The row must say the reproduction actually happened. A submitted bundle
+    # cannot supply this: reproduced/supported/completed are the verifier's own
+    # outcome, recorded by the writer.
+    if record.get("reproduced") is not True:
+        return (
+            "the persisted verification did not record a reproduction "
+            f"(reproduced={record.get('reproduced')!r})"
+        )
+    if record.get("supported") is not True:
+        return (
+            "the persisted verification was not supported "
+            f"(supported={record.get('supported')!r})"
+        )
+    if record.get("completed") is not True:
+        return (
+            "the persisted verification did not complete "
+            f"(completed={record.get('completed')!r})"
+        )
+    if _value(record, "blocked_reason"):
+        return (
+            "the persisted verification was blocked: "
+            f"{_value(record, 'blocked_reason')}"
+        )
+
     for field, submitted in (
         ("contract_id", contract_id),
         ("contract_version", contract_version),
@@ -174,24 +251,65 @@ def validate_record(
         if not persisted:
             return f"the verification record has no {field}"
 
-    timestamp = _timestamp(record.get("created_at"))
-    if not timestamp:
-        return "the verification record has no verification timestamp"
-    try:
-        datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return f"the verification timestamp {timestamp!r} is not an ISO-8601 instant"
+    # The persisted evidence package records the same facts the row does. When
+    # it carries them, they must agree: a caller cannot point at a reproduced
+    # row while submitting the proof fields of a different attempt.
+    package = _mapping(record.get("evidence"))
+    if not package:
+        return "the verification record has no captured evidence package"
+    if package.get("real_http") is not True:
+        return (
+            "the persisted verification did not attest a real target "
+            f"interaction (real_http={package.get('real_http')!r})"
+        )
+    for field in ("proof_status", "contract_id", "contract_version"):
+        packaged = str(package.get(field) or "").strip()
+        mismatch = (
+            packaged.lower() != _value(record, field).lower()
+            if field == "proof_status"
+            else packaged != _value(record, field)
+        )
+        if packaged and mismatch:
+            return (
+                f"the persisted evidence package says {field}={packaged!r} "
+                f"but the row says {_value(record, field)!r}"
+            )
+    if package.get("reproduced") is not None and package.get("reproduced") is not True:
+        return "the persisted evidence package did not record a reproduction"
 
-    persisted_refs = {
-        str(ref)
-        for ref in (record.get("evidence_refs") or [])
-        if ref
-    }
-    persisted_refs |= {
-        str(ref)
-        for ref in (record.get("control_refs") or [])
-        if ref
-    }
+    # Authorization is part of the proof: a blocked or unauthorized attempt is
+    # never reusable experience, even when it somehow reproduced a weakness.
+    authorization = _mapping(record.get("authorization_context"))
+    if not authorization:
+        return "the verification record has no authorization context"
+    if authorization.get("authorized") is not True:
+        return (
+            "the persisted verification was not authorized "
+            f"(authorized={authorization.get('authorized')!r})"
+        )
+
+    created = _iso_instant(record.get("created_at"))
+    if created is None:
+        return (
+            "the verification record has no valid verification timestamp "
+            f"({_timestamp(record.get('created_at'))!r})"
+        )
+    # The submitted timestamp records when the verifier reported the result and
+    # the row records when it was persisted; they are not required to be equal,
+    # but a submission that carries an unparseable instant is not provenance.
+    if str(verification_timestamp or "").strip() and _iso_instant(
+        verification_timestamp
+    ) is None:
+        return (
+            f"the submitted verification timestamp {verification_timestamp!r} "
+            "is not an ISO-8601 instant"
+        )
+
+    persisted_refs = {str(ref) for ref in _sequence(record.get("evidence_refs")) if ref}
+    persisted_refs |= {str(ref) for ref in _sequence(record.get("control_refs")) if ref}
+    for artifact in _sequence(record.get("artifacts")):
+        if isinstance(artifact, dict) and artifact.get("path"):
+            persisted_refs.add(str(artifact["path"]))
     for ref in evidence_refs or []:
         if str(ref) not in persisted_refs:
             return (

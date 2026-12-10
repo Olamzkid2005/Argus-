@@ -148,6 +148,11 @@ class VerificationAgent(AbstractTool):
                 reproduction=reproduction,
                 proof_status=proof_status,
                 evidence=evidence,
+                # The same canonical references the promoter gives SPEC:
+                # persisting a different set (the reproduction engine's
+                # internal refs) left the authoritative row unable to own the
+                # artifacts the submission cites.
+                evidence_refs=proof_artifacts,
             )
 
             promoted_status = canonical_finding_status(promoted.get("status"))
@@ -228,8 +233,13 @@ class VerificationAgent(AbstractTool):
         reproduction: dict,
         proof_status,
         evidence: dict,
+        evidence_refs: list[str] | tuple[str, ...] = (),
     ) -> str:
         """Persist one verification result, tolerating an unavailable database.
+
+        ``evidence_refs`` must be the same canonical artifact references the
+        promoter passes on to SPEC. The authoritative row has to own them,
+        otherwise a genuine production submission reads as foreign evidence.
 
         Returns the authoritative ``verification_results.id`` so the finding can
         carry it to SPEC, or ``""`` when persistence was unavailable. A SPEC
@@ -255,7 +265,9 @@ class VerificationAgent(AbstractTool):
                 contract=contract,
                 proof_status=str(proof_status),
                 reproduced=reproduction.get("reproduced"),
-                evidence_refs=reproduction.get("evidence_refs") or (),
+                supported=reproduction.get("supported", True),
+                completed=reproduction.get("completed", True),
+                evidence_refs=evidence_refs,
                 control_refs=reproduction.get("control_refs") or (),
                 evidence=evidence,
                 error=reproduction.get("error"),
