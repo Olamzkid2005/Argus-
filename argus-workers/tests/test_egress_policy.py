@@ -267,3 +267,69 @@ class TestToolRunnerEnforcement:
             )
 
         assert result.status in {ToolStatus.SUCCESS, ToolStatus.SUCCESS_EMPTY}
+
+
+class TestMalformedDestinationsAreDenied:
+    """An unparsable destination is a refusal, never silence."""
+
+    def test_credential_bearing_url_is_denied(self):
+        decision = authorize_tool_egress(
+            "nuclei", ["-u", "https://user:pass@example.com/x"]
+        )
+
+        assert decision.allowed is False
+        assert decision.tool_class == "malformed"
+        assert "cannot be parsed" in decision.reason
+        assert decision.malformed
+        # The raw credential is not carried in the structured field that the
+        # audit and the planner consume.
+        assert "user:pass" not in " ".join(decision.malformed)
+
+    def test_clean_invocation_is_unaffected(self):
+        decision = authorize_tool_egress(
+            "echo", ["hello"], target_check=lambda _t: None
+        )
+
+        assert decision.allowed is True
+        assert decision.malformed == ()
+
+
+class TestStrictTransportRefusal:
+    """Strict egress refuses tools whose transports have no boundary."""
+
+    def test_strict_mode_refuses_raw_tcp_scanner(self, monkeypatch):
+        monkeypatch.setenv("ARGUS_STRICT_EGRESS", "1")
+        # Scope is checked first and is fine for this target; the transport
+        # matrix is what refuses the tool.
+        runner = ToolRunner(engagement_id=None)
+        monkeypatch.setattr(runner, "_scope_block_reason", lambda _target: None)
+
+        decision = runner._egress_block("nmap", ["-p", "80", "127.0.0.1"])
+
+        assert decision.allowed is False
+        assert decision.tool_class == "strict_transport"
+        assert "tcp" in decision.reason
+
+    def test_compatibility_mode_does_not_refuse_for_transport(self, monkeypatch):
+        monkeypatch.delenv("ARGUS_STRICT_EGRESS", raising=False)
+        runner = ToolRunner(engagement_id=None)
+
+        decision = runner._egress_block("echo", ["hello"])
+
+        assert decision.allowed is True
+
+    def test_direct_scanner_execution_is_refused_in_strict_mode(self, monkeypatch):
+        from tools.attack_surface.port_discovery import PortDiscovery
+
+        monkeypatch.setenv("ARGUS_STRICT_EGRESS", "1")
+
+        assert PortDiscovery()._run_naabu_direct("127.0.0.1", 5) == []
+
+    def test_direct_scanner_execution_is_permitted_in_compatibility_mode(
+        self, monkeypatch
+    ):
+        from runtime.egress_transports import direct_execution_block
+
+        monkeypatch.delenv("ARGUS_STRICT_EGRESS", raising=False)
+
+        assert direct_execution_block("naabu") is None
