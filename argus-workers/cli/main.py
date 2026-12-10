@@ -606,19 +606,11 @@ def build_parser() -> argparse.ArgumentParser:
     memory_gc_parser.add_argument(
         "engagement_id", nargs="+", help="Engagement UUID (repeatable)"
     )
-    memory_gc_mode = memory_gc_parser.add_mutually_exclusive_group()
-    memory_gc_mode.add_argument(
+    memory_gc_parser.add_argument(
         "--apply", action="store_true",
         help=(
             "Prune verified superseded compaction snapshots (requires --confirm; "
             "journal events and memory entries are never deleted)"
-        ),
-    )
-    memory_gc_mode.add_argument(
-        "--verify", action="store_true",
-        help=(
-            "Independently re-read the engagement's memory with the cold reader "
-            "and report disagreements (read-only; never promotes or deletes)"
         ),
     )
     memory_gc_parser.add_argument(

@@ -5,19 +5,12 @@ does not own deletion semantics: the default invocation is a read-only plan;
 ``--apply`` requires ``--confirm`` and prunes only superseded compaction
 snapshots after the service has proved the journal can rebuild them. Journal
 events, invalidation decisions and memory entries are never deleted.
-
-``--verify`` adds the cold reader's first production caller. The report above
-reconstructs memory through the stored snapshot; the cold read re-derives it
-from the journal with fresh handles and compares the two, so a journal-level
-disagreement is visible instead of being trusted. It is read-only: no memory is
-promoted, no decision is persisted, and no record is deleted.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-from datetime import UTC, datetime
 
 #: List fields the reducer maintains. Kept in sync with ``EngagementMemory``
 #: by ``tests/test_phase4_cli_scope_memory_commands.py``.
@@ -77,7 +70,6 @@ def inspect_engagement(
         "covered_through_sequence": 0,
         "uncompacted_events": 0,
         "snapshot_sequence": None,
-        "snapshot_readable": True,
         "reconstruction_incomplete": None,
         "empty": False,
         "problems": [],
@@ -101,7 +93,6 @@ def inspect_engagement(
         if snapshot is not None:
             report["snapshot_sequence"] = int(snapshot.covered_through_sequence)
     except Exception as exc:  # noqa: BLE001 — reported, not hidden
-        report["snapshot_readable"] = False
         report["problems"].append(f"compaction snapshots unreadable: {exc}")
 
     try:
@@ -161,162 +152,6 @@ def inspect_engagement(
     return report
 
 
-def _cold_reader(args: argparse.Namespace):
-    """Build an independent reader over the database this command inspects.
-
-    Fresh handles are the point: the reader must not reuse the process-wide
-    journal or snapshot store that produced the record. Local mode binds the
-    path explicitly so the check cannot silently read a different SQLite file
-    than the report above.
-    """
-    from agent.continuity_compactor import open_snapshot_store
-    from agent.continuity_repository import get_continuity_journal
-    from agent.memory_cold_reader import ColdReader
-
-    if getattr(args, "local", False):
-        db_path = getattr(args, "db", None)
-        return ColdReader(
-            journal_factory=lambda: get_continuity_journal(
-                db_path, force_backend="sqlite"
-            ),
-            snapshot_factory=lambda: open_snapshot_store(
-                db_path, force_backend="sqlite"
-            ),
-        )
-    return ColdReader()
-
-
-def verify_engagement(
-    engagement_id: str,
-    *,
-    inspection: dict | None = None,
-    reader=None,
-) -> dict:
-    """Independently re-read one engagement and report what disagrees.
-
-    The result is a verdict on the durable record, never the memory itself.
-    ``persist`` is explicitly false: verification does not promote memory or
-    record an invalidation decision. A read failure is reported as a failure,
-    never as an empty or valid result.
-    """
-    from agent.memory_cold_reader import ColdReader
-
-    reader = reader if reader is not None else ColdReader()
-    try:
-        report = reader.read(engagement_id, persist=False)
-    except Exception as exc:  # noqa: BLE001 — reported, never hidden
-        return {
-            "status": "failed",
-            "verified": False,
-            "empty": False,
-            "backend": "unknown",
-            "read_at": datetime.now(UTC).isoformat(),
-            "journal_events": 0,
-            "last_sequence": 0,
-            "snapshot_sequence": None,
-            "notes": [],
-            "problems": [f"cold read failed: {exc}"],
-            "mismatches": [],
-            "invalidations": {
-                "counts": {},
-                "problems": [],
-                "authority_source": "",
-                "authority_fingerprint": "",
-            },
-        }
-
-    inspection = inspection or {}
-    empty = bool(
-        inspection.get("empty")
-        and inspection.get("snapshot_sequence") is None
-        and inspection.get("snapshot_readable") is not False
-    )
-    if report.inspection_complete:
-        status = "verified"
-    elif empty:
-        status = "empty"
-    else:
-        status = "failed"
-
-    problems = [str(problem) for problem in report.problems]
-    notes: list[str] = []
-    if status == "empty":
-        # Nothing was recorded, so there is nothing to have missed. The cold
-        # reader's "no events" message is an explanation, not a defect.
-        notes, problems = problems, []
-    elif status == "verified" and report.snapshot_sequence is None:
-        notes.append("no compaction snapshot exists; the journal alone was verified")
-
-    invalidations = report.invalidations
-    invalidation_summary = invalidations.summary() if invalidations is not None else {}
-
-    return {
-        "status": status,
-        "verified": bool(report.inspection_complete),
-        "empty": status == "empty",
-        "backend": report.backend,
-        "read_at": report.read_at,
-        "journal_events": report.journal_events,
-        "last_sequence": report.last_sequence,
-        "snapshot_sequence": report.snapshot_sequence,
-        "notes": notes,
-        "problems": problems,
-        "mismatches": [item.to_dict() for item in report.mismatches],
-        "invalidations": {
-            "counts": dict(invalidation_summary.get("counts") or {}),
-            "problems": list(invalidation_summary.get("problems") or []),
-            "authority_source": str(
-                invalidation_summary.get("authority_source") or ""
-            ),
-            "authority_fingerprint": str(
-                invalidation_summary.get("authority_fingerprint") or ""
-            ),
-        },
-    }
-
-
-def _print_verification(verification: dict) -> None:
-    snapshot = verification.get("snapshot_sequence")
-    snapshot_text = f"snapshot sequence {snapshot}" if snapshot else "no snapshot"
-    status = verification["status"]
-    if status == "verified":
-        print(
-            "Verification: VERIFIED — the journal and stored projection agree "
-            f"({verification['journal_events']} event(s), {snapshot_text})"
-        )
-    elif status == "empty":
-        print(
-            "Verification: EMPTY — no journal events and no snapshot; "
-            "nothing to verify"
-        )
-    else:
-        print(
-            "Verification: FAILED — the independent cold read did not confirm "
-            "this memory"
-        )
-        print(
-            f"  · read: {verification['journal_events']} journal event(s), "
-            f"last sequence {verification['last_sequence']}, {snapshot_text}"
-        )
-    for note in verification.get("notes") or []:
-        print(f"  · note: {note}")
-    for problem in verification.get("problems") or []:
-        print(f"  ! {problem}")
-    for mismatch in verification.get("mismatches") or []:
-        print(
-            f"  ! {mismatch['kind']} '{mismatch['key']}': {mismatch['detail']}"
-        )
-    counts = (verification.get("invalidations") or {}).get("counts") or {}
-    if counts:
-        print(
-            "  · memory states: "
-            f"valid={counts.get('valid', 0)} "
-            f"invalidated={counts.get('invalidated', 0)} "
-            f"superseded={counts.get('superseded', 0)} "
-            f"unverifiable={counts.get('unverifiable', 0)}"
-        )
-
-
 def _print_report(report: dict) -> None:
     print(f"Engagement : {report['engagement_id']}")
     print(f"Backend    : {report['backend']}")
@@ -369,55 +204,44 @@ def cmd_memory_gc(args: argparse.Namespace) -> int:
         )
         return 2
 
-    if getattr(args, "verify", False) and getattr(args, "apply", False):
-        print(
-            "error: --verify is read-only and cannot be combined with --apply. "
-            "Run --verify first, then --apply in a separate invocation."
-        )
-        return 2
-
     try:
         journal, store, snapshot_store = _stores(args)
     except Exception as exc:  # noqa: BLE001 — reported, not hidden
         print(f"error: could not open the continuity stores: {exc}")
         return 2
 
-    cold_reader = _cold_reader(args) if getattr(args, "verify", False) else None
-
     reports = []
     for engagement_id in engagement_ids:
         try:
-            report = inspect_engagement(
-                engagement_id,
-                journal,
-                store,
-                snapshot_store,
-                db_path=getattr(args, "db", None) if getattr(args, "local", False) else None,
+            reports.append(
+                inspect_engagement(
+                    engagement_id,
+                    journal,
+                    store,
+                    snapshot_store,
+                    db_path=getattr(args, "db", None) if getattr(args, "local", False) else None,
+                )
             )
         except Exception as exc:  # noqa: BLE001 — reported, not hidden
-            report = {
-                "engagement_id": engagement_id,
-                "backend": getattr(journal, "backend", "unknown"),
-                "journal_readable": False,
-                "events": 0,
-                "last_sequence": 0,
-                "covered_through_sequence": 0,
-                "uncompacted_events": 0,
-                "snapshot_sequence": None,
-                "snapshot_readable": False,
-                "reconstruction_incomplete": True,
-                "empty": False,
-                "problems": [f"inspection failed: {exc}"],
-                "notes": [],
-                "lists": {},
-                "candidates": [],
-                "candidate_reason": "inspection failed",
-            }
-        if cold_reader is not None:
-            report["verification"] = verify_engagement(
-                engagement_id, inspection=report, reader=cold_reader
+            reports.append(
+                {
+                    "engagement_id": engagement_id,
+                    "backend": getattr(journal, "backend", "unknown"),
+                    "journal_readable": False,
+                    "events": 0,
+                    "last_sequence": 0,
+                    "covered_through_sequence": 0,
+                    "uncompacted_events": 0,
+                    "snapshot_sequence": None,
+                    "reconstruction_incomplete": True,
+                    "empty": False,
+                    "problems": [f"inspection failed: {exc}"],
+                    "notes": [],
+                    "lists": {},
+                    "candidates": [],
+                    "candidate_reason": "inspection failed",
+                }
             )
-        reports.append(report)
 
     applied_results = []
     if getattr(args, "apply", False) and getattr(args, "confirm", False):
@@ -445,11 +269,6 @@ def cmd_memory_gc(args: argparse.Namespace) -> int:
                     {"engagement_id": engagement_id, "problems": [str(exc)]}
                 )
 
-    verification_requested = bool(getattr(args, "verify", False))
-    verification_failed = verification_requested and any(
-        report.get("verification", {}).get("status") == "failed"
-        for report in reports
-    )
     payload = {
         "engagements": reports,
         "apply": bool(applied_results),
@@ -464,9 +283,6 @@ def cmd_memory_gc(args: argparse.Namespace) -> int:
             for report in reports
         ),
     }
-    if verification_requested:
-        payload["verify"] = True
-        payload["verification_incomplete"] = verification_failed
     if getattr(args, "json", False):
         print(json.dumps(payload, indent=2, default=str))
     else:
@@ -474,8 +290,6 @@ def cmd_memory_gc(args: argparse.Namespace) -> int:
             if index:
                 print("")
             _print_report(report)
-            if report.get("verification") is not None:
-                _print_verification(report["verification"])
         for result in applied_results:
             print("")
             print(f"Applied    : {result.get('engagement_id', '')}")
@@ -485,4 +299,4 @@ def cmd_memory_gc(args: argparse.Namespace) -> int:
             for problem in result.get("problems") or []:
                 print(f"  ! {problem}")
     applied_failed = any(result.get("problems") for result in applied_results)
-    return 1 if payload["incomplete"] or applied_failed or verification_failed else 0
+    return 1 if payload["incomplete"] or applied_failed else 0
