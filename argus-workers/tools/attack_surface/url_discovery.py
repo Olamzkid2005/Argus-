@@ -37,7 +37,17 @@ class URLDiscovery:
         return sorted(urls)
 
     def _run_katana_direct(self, target: str, timeout: int) -> list[str]:
-        """Fallback: run katana via direct subprocess when no tool_runner."""
+        """Fallback: run katana via direct subprocess when no tool_runner.
+
+        This path has no pre-spawn policy, scope or audit boundary. Strict
+        egress refuses it; compatibility mode permits it as before.
+        """
+        from runtime.egress_transports import direct_execution_block
+
+        block = direct_execution_block("katana")
+        if block:
+            logger.warning("Direct katana execution refused: %s", block)
+            return []
         try:
             result = subprocess.run(
                 ["katana", "-u", target, "-jsonl", "-silent", "-d", "3"],

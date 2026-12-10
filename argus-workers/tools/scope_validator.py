@@ -7,6 +7,7 @@ import ipaddress
 import json
 import logging
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -319,6 +320,7 @@ class ScopeValidator:
         hostname: str,
         resolved_ip: str | None = None,
         authorized: bool = False,
+        resolved_addresses: Iterable[str] | None = None,
     ) -> bool:
         """Decide whether an internal address must block a scan target.
 
@@ -340,14 +342,20 @@ class ScopeValidator:
         Returns:
             True if the target must be blocked.
         """
-        if not ScopeValidator.is_internal_address(hostname, resolved_ip):
+        if not ScopeValidator.is_internal_address(
+            hostname, resolved_ip, resolved_addresses
+        ):
             return False
         if ScopeValidator.is_always_blocked_target(hostname, resolved_ip):
             return True
         return not (authorized and ScopeValidator.internal_targets_opt_in())
 
     @staticmethod
-    def is_internal_address(hostname: str, resolved_ip: str | None = None) -> bool:
+    def is_internal_address(
+        hostname: str,
+        resolved_ip: str | None = None,
+        resolved_addresses: Iterable[str] | None = None,
+    ) -> bool:
         """Check if a hostname resolves to a private/internal/SSRF target.
 
         Consolidated from react_agent.py _validate_arguments() and
@@ -411,7 +419,16 @@ class ScopeValidator:
         except ValueError:
             pass  # Not a bare IP -- resolve or use provided IP below
 
-        # 3. DNS resolution or use provided resolved_ip (avoids double DNS lookup
+        # 3a. A caller that already took a DNS snapshot passes the whole set, so
+        #     this check validates exactly those addresses instead of resolving
+        #     again (a second answer could differ from the one that is pinned).
+        if resolved_addresses is not None:
+            for address in resolved_addresses:
+                if ScopeValidator.is_internal_address(hostname, str(address)):
+                    return True
+            return False
+
+        # 3b. DNS resolution or use provided resolved_ip (avoids double DNS lookup
         #    when the caller already resolved, e.g. _browser_scan_worker)
         if resolved_ip:
             # Caller provided a pre-resolved IP -- check it directly
@@ -1233,6 +1250,7 @@ def authorize_target(
     base_url: str | None = None,
     allow_origin: str | None = None,
     reject_internal: bool = True,
+    resolved_addresses: Iterable[str] | None = None,
 ) -> TargetAuthorization:
     """Parse a target and decide whether it is authorized — the one entry point.
 
@@ -1259,6 +1277,10 @@ def authorize_target(
             scheme or another port is refused. Ignored once an engagement (and
             therefore a real scope) is in play, so this can only narrow.
         reject_internal: Apply the internal/cloud-metadata policy.
+        resolved_addresses: A DNS snapshot the caller already took. When
+            supplied, the internal-address check validates exactly these
+            addresses instead of resolving the hostname again, so the decision
+            and the connection that follows it cannot disagree.
 
     Returns:
         TargetAuthorization with the decision, the parsed target (None when it
@@ -1327,7 +1349,9 @@ def authorize_target(
             )
 
     if reject_internal and ScopeValidator.is_blocked_internal_target(
-        parsed.hostname, authorized=authorized
+        parsed.hostname,
+        authorized=authorized,
+        resolved_addresses=resolved_addresses,
     ):
         return TargetAuthorization(
             False,

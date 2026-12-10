@@ -36,7 +36,17 @@ class SubdomainDiscovery:
         return sorted(subdomains)
 
     def _run_subfinder_direct(self, domain: str, timeout: int) -> list[str]:
-        """Fallback: run subfinder via direct subprocess when no tool_runner."""
+        """Fallback: run subfinder via direct subprocess when no tool_runner.
+
+        This path has no pre-spawn policy, scope or audit boundary. Strict
+        egress refuses it; compatibility mode permits it as before.
+        """
+        from runtime.egress_transports import direct_execution_block
+
+        block = direct_execution_block("subfinder")
+        if block:
+            logger.warning("Direct subfinder execution refused: %s", block)
+            return []
         try:
             result = subprocess.run(
                 ["subfinder", "-d", domain, "-silent", "-json"],

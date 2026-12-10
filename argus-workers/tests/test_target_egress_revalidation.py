@@ -293,7 +293,10 @@ def test_long_running_worker_cannot_connect_after_expiry():
 
     assert denied.startswith("DENY")
     assert "expired" in denied
-    assert [item.decision for item in broker.decisions] == ["allow", "deny"]
+    # The allowed connection records its pre-connect decision and its observed
+    # result; the refused one has only the denial.
+    assert [item.decision for item in broker.decisions] == ["allow", "allow", "deny"]
+    assert [item.kind for item in broker.decisions] == ["decision", "result", "decision"]
 
 
 def test_established_tunnel_is_closed_when_authorization_is_revoked():
@@ -350,6 +353,7 @@ def test_established_tunnel_is_closed_when_authorization_is_revoked():
         broker.close()
         listener.close()
 
-    assert [item.decision for item in broker.decisions] == ["allow", "deny"]
-    assert "tunnel closed" in broker.decisions[1].reason
-    assert "revoked" in broker.decisions[1].reason
+    assert [item.decision for item in broker.decisions] == ["allow", "allow", "deny"]
+    assert [item.kind for item in broker.decisions] == ["decision", "result", "revoked"]
+    assert "tunnel closed" in broker.decisions[2].reason
+    assert "revoked" in broker.decisions[2].reason

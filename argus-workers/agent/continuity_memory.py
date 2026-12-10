@@ -251,15 +251,15 @@ def _record_finding(memory: EngagementMemory, finding: dict) -> None:
             # A later report may carry the verification the first one lacked;
             # never let it clear a confirmation that is already established.
             if finding.get("confirmed") and not existing.get("confirmed"):
-                for field in (
+                for field_name in (
                     "confirmed",
                     "verification_status",
                     "proof_status",
                     "verifier",
                     "evidence_refs",
                 ):
-                    if finding.get(field):
-                        existing[field] = finding[field]
+                    if finding.get(field_name):
+                        existing[field_name] = finding[field_name]
             return
     _append_capped(memory.findings, finding, MAX_FINDINGS)
 

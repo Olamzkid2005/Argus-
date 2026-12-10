@@ -119,6 +119,9 @@ class EgressDecision:
     tool_class: str
     targets: tuple[str, ...] = ()
     infrastructure: tuple[str, ...] = ()
+    #: Arguments that looked like destinations but could not be parsed. They
+    #: are never silently ignored: an unparsable destination is a refusal.
+    malformed: tuple[str, ...] = ()
 
 
 def _normalize_tool(tool: str) -> str:
@@ -184,12 +187,22 @@ def _consider_destination(
     targets: list[str],
     infrastructure: list[str],
     infra_endpoints: dict[tuple[str, int | None], str],
+    malformed: list[str],
 ) -> None:
     if not value or value.startswith("-"):
         return
     try:
         parsed = parse_target(value, require_http_scheme=False)
-    except TargetParseError:
+    except TargetParseError as exc:
+        # A destination that cannot be parsed cannot be authorized. Dropping it
+        # would let a crafted argument (e.g. a credential-bearing URL the
+        # parser rejects) pass as "no destination named". The value is
+        # redacted first: a rejected URL may still carry credentials.
+        from runtime.egress_audit import redact_url
+
+        marker = f"{redact_url(value)[:80]} ({exc})"
+        if marker not in malformed:
+            malformed.append(marker)
         return
     if (parsed.hostname, parsed.port) in infra_endpoints:
         if value not in infrastructure:
@@ -208,16 +221,28 @@ def _consider_destination(
 def extract_destinations(args: list[str], tool: str = "") -> tuple[list[str], list[str]]:
     """Every destination named by a tool's arguments, split target vs infra.
 
-    Covers the forms a crafted argument can take: absolute URLs anywhere in the
-    argv, ``--url=<value>``, the value after a known target flag, and — for
+    Covers the forms a crafted argument can take: absolute URLs anywhere in
+    the argv, ``--url=<value>``, the value after a known target flag, and — for
     host-taking tools — a bare positional host. Values of known non-target flags
     (output paths, proxies, wordlists) are skipped so they are not mistaken for
     scan targets.
+
+    An argument that looks like a destination but cannot be parsed is neither
+    a target nor ignored: :func:`authorize_tool_egress` refuses the invocation
+    (see :func:`_malformed_destinations`).
     """
+    targets, infrastructure, _ = _extract_all(args, tool)
+    return targets, infrastructure
+
+
+def _extract_all(
+    args: list[str], tool: str = ""
+) -> tuple[list[str], list[str], list[str]]:
     name = _normalize_tool(tool)
     infra_endpoints = infrastructure_endpoints()
     targets: list[str] = []
     infrastructure: list[str] = []
+    malformed: list[str] = []
     skip_next = False
 
     for index, arg in enumerate(args):
@@ -232,31 +257,41 @@ def extract_destinations(args: list[str], tool: str = "") -> tuple[list[str], li
 
         if "=" in arg and lowered.split("=", 1)[0] in TARGET_FLAGS:
             _consider_destination(
-                arg.split("=", 1)[1], targets, infrastructure, infra_endpoints
+                arg.split("=", 1)[1], targets, infrastructure, infra_endpoints, malformed
             )
             continue
 
         if lowered in TARGET_FLAGS:
             if index + 1 < len(args):
                 _consider_destination(
-                    args[index + 1], targets, infrastructure, infra_endpoints
+                    args[index + 1],
+                    targets,
+                    infrastructure,
+                    infra_endpoints,
+                    malformed,
                 )
             skip_next = True
             continue
 
         if "://" in arg:
-            _consider_destination(arg, targets, infrastructure, infra_endpoints)
+            _consider_destination(
+                arg, targets, infrastructure, infra_endpoints, malformed
+            )
             continue
 
         if name in HOST_POSITIONAL_TOOLS and not arg.startswith("-"):
-            # A port scanner's positional host is its destination.
-            candidate = arg.split("/", 1)[0]
-            if _looks_like_host(candidate):
-                _consider_destination(
-                    candidate, targets, infrastructure, infra_endpoints
-                )
+            # A port scanner's positional host is its destination. Whether it
+            # parses or not, it is considered: an unparsable host is recorded
+            # as malformed instead of being skipped as "not a host".
+            _consider_destination(
+                arg.split("/", 1)[0],
+                targets,
+                infrastructure,
+                infra_endpoints,
+                malformed,
+            )
 
-    return targets, infrastructure
+    return targets, infrastructure, malformed
 
 
 def _looks_like_host(value: str) -> bool:
@@ -319,7 +354,21 @@ def authorize_tool_egress(
         )
 
     logged = log_infrastructure_destinations()
-    targets, infrastructure = extract_destinations(args, tool)
+    targets, infrastructure, malformed = _extract_all(args, tool)
+
+    if malformed:
+        # Refuse rather than ignore: a destination the parser rejects cannot be
+        # authorized, and dropping it would let the invocation look clean.
+        return EgressDecision(
+            allowed=False,
+            reason=(
+                f"Tool '{name}' was given destination arguments that cannot be "
+                f"parsed and therefore cannot be authorized: {'; '.join(malformed)}"
+            ),
+            tool_class="malformed",
+            targets=tuple(targets),
+            malformed=tuple(malformed),
+        )
 
     if infrastructure:
         return EgressDecision(

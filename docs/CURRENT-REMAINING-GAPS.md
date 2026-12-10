@@ -887,11 +887,14 @@ The highest-value sequence is (dependency order, current as of 2026-12-06):
 
 1. **Phase 6 — engagement policy envelope** (merged as PR #56, `04da9ca7`, 2026-12-06): structured, enforced engagement rules — testing
    windows, authentication conditions, data handling, evidence retention — on top of the existing
-   scope, AEE and egress controls. Its stated limits are: AEE egress is validated statically, not
-   confined (`NetworkPolicy.TARGET_ONLY_STATIC`); AEE rate limiting is one slot per script
+   scope, AEE and egress controls. Its stated limits are: AEE script egress is confined by the
+   parent-side broker when the host offers a confinement mechanism (macOS `sandbox-exec`,
+   Linux seccomp), while external scanners remain argument-validated only
+   (`STATIC_ONLY`) and the browser path is `PARTIAL`; AEE rate limiting is one slot per script
    execution, not per outbound request; redirect and external-transmission restrictions are
    `partial`; windows/expiry/authentication are re-checked before every dispatch but do not
-   interrupt a running process.
+   interrupt a running process. Strict mode (`ARGUS_STRICT_EGRESS=1`) refuses any network-capable
+   execution that has neither an enforceable boundary nor a durable audit sink.
 2. **Phase 7 — context isolation, read-only pre-gate and engagement closeout.**
 3. **Phase 9 — security coverage taxonomy**, extracted from the source and consuming Phase 2's
    versioned threat mappings.

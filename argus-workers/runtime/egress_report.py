@@ -1,0 +1,226 @@
+"""What each network path in Argus actually enforces, stated honestly.
+
+The vocabulary is fixed:
+
+* ``ENFORCED``  - the destination boundary exists, the connection decision is
+  durable, and a bypass test exercises the boundary.
+* ``PARTIAL``   - some boundary or some auditing exists, but a required
+  property is missing (e.g. interception without an OS-level boundary).
+* ``STATIC_ONLY`` - only the invocation arguments were validated; the process's
+  own connections are neither constrained nor observed.
+* ``UNSUPPORTED`` - this host offers no mechanism for the path's required
+  transports.
+* ``FAILED``    - the boundary was expected to work and could not (audit sink
+  unavailable, confinement failed to start).
+
+A path is never reported ``ENFORCED`` because its arguments parsed. The report
+is built from the same facts the enforcement code uses, so it cannot drift into
+marketing.
+"""
+
+from __future__ import annotations
+
+import platform
+import sys
+from dataclasses import dataclass, field
+
+ENFORCED = "ENFORCED"
+PARTIAL = "PARTIAL"
+STATIC_ONLY = "STATIC_ONLY"
+UNSUPPORTED = "UNSUPPORTED"
+FAILED = "FAILED"
+
+STATUSES: tuple[str, ...] = (ENFORCED, PARTIAL, STATIC_ONLY, UNSUPPORTED, FAILED)
+
+
+@dataclass(frozen=True)
+class PathCapability:
+    """One path's enforcement facts."""
+
+    path: str
+    status: str
+    mechanism: str = ""
+    visibility: str = "invocation"
+    tested: bool = False
+    limitations: tuple[str, ...] = ()
+    reason: str = ""
+    transports: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        return {
+            "path": self.path,
+            "status": self.status,
+            "mechanism": self.mechanism,
+            "visibility": self.visibility,
+            "tested": self.tested,
+            "limitations": list(self.limitations),
+            "reason": self.reason,
+            "transports": list(self.transports),
+        }
+
+
+@dataclass
+class EgressCapabilityReport:
+    """The whole picture, plus whether strict mode can run each path."""
+
+    paths: list[PathCapability] = field(default_factory=list)
+    platform: str = field(default_factory=lambda: platform.system())
+
+    def add(self, capability: PathCapability) -> None:
+        self.paths.append(capability)
+
+    def for_path(self, path: str) -> PathCapability | None:
+        for capability in self.paths:
+            if capability.path == path:
+                return capability
+        return None
+
+    def strict_refusal(self, path: str) -> str | None:
+        """Why strict mode must refuse *path*, or None when it is ENFORCED."""
+        capability = self.for_path(path)
+        if capability is None:
+            return f"no enforcement capability is known for {path}"
+        if capability.status != ENFORCED:
+            return (
+                f"{path} is {capability.status}"
+                + (f" ({capability.reason})" if capability.reason else "")
+                + "; strict egress requires ENFORCED"
+            )
+        return None
+
+    def summary(self) -> dict[str, str]:
+        return {capability.path: capability.status for capability in self.paths}
+
+    def to_dict(self) -> dict:
+        return {
+            "platform": self.platform,
+            "python": sys.version.split()[0],
+            "statuses": list(STATUSES),
+            "paths": [capability.to_dict() for capability in self.paths],
+        }
+
+
+def _aee_capability() -> PathCapability:
+    try:
+        from aee.target_egress import confinement_kind
+
+        kind = confinement_kind()
+    except Exception:  # noqa: BLE001 - probe failure is "unavailable"
+        kind = ""
+    if kind:
+        return PathCapability(
+            "aee_script",
+            ENFORCED,
+            mechanism=f"AEE broker + {kind}",
+            visibility="connection",
+            # Executed in this suite: test_target_egress.py and
+            # test_egress_adversarial.py run a real confined child that tries
+            # direct sockets, DNS and a redirect to an unauthorized port.
+            tested=True,
+            transports=("tcp",),
+            limitations=(
+                "HTTPS tunnels are opaque: method, path and status are not visible",
+                "seccomp on Linux blocks socket creation but cannot filter connect addresses for non-AEE children",
+            ),
+        )
+    return PathCapability(
+        "aee_script",
+        STATIC_ONLY,
+        mechanism="static URL validation before dispatch",
+        visibility="invocation",
+        # The fail-closed contract is exercised on hosts without confinement.
+        tested=True,
+        reason="no host egress confinement mechanism (sandbox-exec or seccomp)",
+        transports=("tcp",),
+    )
+
+
+def strict_refuses_path(path: str) -> str | None:
+    """Why strict mode must refuse *path* right now, or None when it may run.
+
+    This is the single gate every enforcing path calls before doing network
+    work. It reads the same report the operator sees, so a path can never be
+    advertised as refused while it actually runs, or vice versa.
+    """
+    from runtime.egress_authority import strict_egress_enabled
+
+    if not strict_egress_enabled():
+        return None
+    return build_egress_report().strict_refusal(path)
+
+
+def _scanner_capability() -> PathCapability:
+    """External scanners: only HTTP-proxy traffic has a boundary, and not yet wired here."""
+    try:
+        from aee.target_egress import confinement_kind
+
+        kind = confinement_kind()
+    except Exception:  # noqa: BLE001
+        kind = ""
+    if not kind:
+        return PathCapability(
+            "external_scanners",
+            STATIC_ONLY,
+            mechanism="tools.egress_policy argument inspection",
+            visibility="invocation",
+            tested=True,
+            reason="no host egress confinement mechanism",
+            transports=("http_proxy", "tcp", "udp", "dns"),
+        )
+    return PathCapability(
+        "external_scanners",
+        PARTIAL,
+        mechanism="argument inspection + per-host rate limiting; no per-connection boundary for the scanner process",
+        visibility="invocation",
+        tested=True,
+        limitations=(
+            "the scanner process runs unconfined: raw TCP, UDP and DNS are not constrained",
+            "HTTP proxy confinement exists only for tools that use the broker proxy",
+        ),
+        transports=("http_proxy", "tcp", "udp", "dns"),
+    )
+
+
+def _http_capability() -> PathCapability:
+    return PathCapability(
+        "first_party_http",
+        PARTIAL,
+        mechanism="hostname scope authorization per hop; pinned transport where the client supports it",
+        visibility="http_metadata",
+        tested=True,
+        limitations=(
+            "DNS pinning depends on the injected client honoring the pinned adapter",
+            "opaque HTTPS tunnels expose only connection-level information",
+        ),
+        transports=("http_proxy", "tcp"),
+    )
+
+
+def _browser_capability() -> PathCapability:
+    return PathCapability(
+        "browser",
+        PARTIAL,
+        mechanism="Playwright context routing + scope guard",
+        visibility="http_metadata",
+        tested=True,
+        limitations=(
+            "route interception is not an OS-level network boundary: a resolution race can still reach another address",
+            "durable journal bridge is required before browser execution can be ENFORCED",
+        ),
+        transports=("http_proxy", "tcp", "dns", "udp"),
+    )
+
+
+def build_egress_report() -> EgressCapabilityReport:
+    """The current, honest capability report for every network path."""
+    report = EgressCapabilityReport()
+    report.add(_aee_capability())
+    report.add(_scanner_capability())
+    report.add(_http_capability())
+    report.add(_browser_capability())
+    return report
+
+
+def egress_report_dict() -> dict:
+    """Serializable report, safe to embed in capability details."""
+    return build_egress_report().to_dict()
