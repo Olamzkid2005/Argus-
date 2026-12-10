@@ -138,6 +138,18 @@ class VerificationAgent(AbstractTool):
                 if ctx_goal:
                     attribution["goal_node_id"] = ctx_goal
 
+            # Persist first so the authoritative row id can travel with the
+            # finding to SPEC. Persistence is best-effort: an unavailable
+            # database leaves the id empty, which SPEC treats as no proof.
+            verification_result_id = self._persist_result(
+                ctx=ctx,
+                finding=finding,
+                contract=contract,
+                reproduction=reproduction,
+                proof_status=proof_status,
+                evidence=evidence,
+            )
+
             promoted_status = canonical_finding_status(promoted.get("status"))
             normalized = {
                 "id": promoted.get("id") or finding.get("id"),
@@ -163,8 +175,10 @@ class VerificationAgent(AbstractTool):
                         "verification_authorization": (
                             "authorized" if not reproduction.get("blocked") else "blocked"
                         ),
+                        "verification_result_id": verification_result_id,
                     },
                 ),
+                "verification_result_id": verification_result_id,
                 "confidence": promoted.get("confidence", confidence),
                 "source_tool": self.tool_name,
                 "status": promoted_status,
@@ -174,19 +188,6 @@ class VerificationAgent(AbstractTool):
                 "proves_goal_ids": attribution.get("proves_goal_ids", []),
             }
             verified_findings.append(normalized)
-
-            # P6-13: the result must survive the process. Persistence is
-            # best-effort here (the orchestrator also saves the finding row), so
-            # an unavailable database cannot turn a completed verification into
-            # a failed scan.
-            self._persist_result(
-                ctx=ctx,
-                finding=finding,
-                contract=contract,
-                reproduction=reproduction,
-                proof_status=proof_status,
-                evidence=evidence,
-            )
 
             status = promoted_status
             if status == "CONFIRMED":
@@ -227,8 +228,13 @@ class VerificationAgent(AbstractTool):
         reproduction: dict,
         proof_status,
         evidence: dict,
-    ) -> None:
-        """Persist one verification result, tolerating an unavailable database."""
+    ) -> str:
+        """Persist one verification result, tolerating an unavailable database.
+
+        Returns the authoritative ``verification_results.id`` so the finding can
+        carry it to SPEC, or ``""`` when persistence was unavailable. A SPEC
+        proof that does not name this id can never become reusable.
+        """
         repo = getattr(ctx, "_verification_repo", None)
         if repo is None:
             try:
@@ -239,9 +245,9 @@ class VerificationAgent(AbstractTool):
                 repo = VerificationRepository()
             except Exception as exc:  # pragma: no cover - import/config failure
                 logger.debug("Verification persistence unavailable: %s", exc)
-                return
+                return ""
         try:
-            repo.record(
+            result_id = repo.record(
                 engagement_id=ctx.engagement_id,
                 finding_id=str(finding.get("id") or ""),
                 target=ctx.target,
@@ -264,12 +270,14 @@ class VerificationAgent(AbstractTool):
                     "reason": reproduction.get("blocked_reason", ""),
                 },
             )
+            return str(result_id or "")
         except Exception as exc:  # never fail a verification over persistence
             logger.warning(
                 "Verification result was not persisted for finding %s: %s",
                 finding.get("id", "unknown"),
                 exc,
             )
+            return ""
 
 
 #: Finding types whose weakness lives in source code rather than in an HTTP

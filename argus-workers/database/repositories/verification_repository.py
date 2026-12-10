@@ -208,6 +208,26 @@ class VerificationRepository(BaseRepository):
             )
             return None
 
+    def load_by_id(self, verification_result_id: str) -> dict[str, Any] | None:
+        """Load one persisted verification attempt by its authoritative id."""
+        if not verification_result_id:
+            return None
+        try:
+            with self.db_operation(cursor_factory=RealDictCursor) as (_conn, cursor):
+                cursor.execute(
+                    "SELECT * FROM verification_results WHERE id = %s",
+                    (verification_result_id,),
+                )
+                row = cursor.fetchone()
+                return dict(row) if row else None
+        except Exception as exc:
+            logger.warning(
+                "verification result %s could not be loaded: %s",
+                verification_result_id,
+                exc,
+            )
+            return None
+
     def load_for_finding(
         self, engagement_id: str, finding_id: str
     ) -> list[dict[str, Any]]:

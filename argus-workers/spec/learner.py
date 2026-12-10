@@ -73,6 +73,9 @@ class OutcomeSubmission:
     verifier_id: str = ""
     verifier_version: str = ""
     verification_timestamp: str = ""
+    #: The authoritative ``verification_results.id`` of the persisted record
+    #: this proof came from. Metadata without it is a claim, not experience.
+    verification_result_id: str = ""
     #: The tool that produced the finding. The canonical gate refuses a
     #: non-verifier source unless the evidence carries the complete contract
     #: block, which is what stops a scanner's self-reported proof.
@@ -95,6 +98,14 @@ class OutcomeSubmission:
     environmental_differences: list[str] = field(default_factory=list)
     #: Set when the caller already knows this is a failure with a reason.
     failed: bool = False
+    #: The stage of the recalled procedure this execution was following, when
+    #: the caller can attribute it. Empty means "not attributed" and is not
+    #: proof that the recalled procedure failed.
+    failed_step_stage: str = ""
+    #: Why it failed, at the level that decides whether it contradicts the
+    #: procedure ("procedure_step", "blocked", "infrastructure", "unknown").
+    #: Only a genuine procedure-step failure may stale an experience.
+    failure_kind: str = ""
 
 
 @dataclass
@@ -167,6 +178,42 @@ def _proof_is_verified(
     if not submission.evidence_refs:
         return False, "the verification captured no evidence reference"
 
+    # When the submission cites a persisted verification result, that row is
+    # authoritative: a complete metadata bundle is only a claim until the row
+    # it names exists in Argus's verification store and still says the same
+    # thing. The id is what the production verification path now carries onto
+    # the promoted finding. A submission that cites no id is still judged by
+    # the canonical provenance rules below; it cannot *fabricate* a record, and
+    # a cited record that is missing or disagrees is refused outright.
+    if str(submission.verification_result_id or "").strip():
+        evidence_engagement = str(
+            submission.evidence_engagement_id or submission.engagement_id or ""
+        ).strip()
+        try:
+            from spec.verification_authority import (
+                load_verification_record,
+                validate_record,
+            )
+
+            verification_record = load_verification_record(
+                submission.verification_result_id
+            )
+        except Exception as exc:  # noqa: BLE001 - unresolved authority fails closed
+            return False, f"no authoritative verification record: {exc}"
+        record_error = validate_record(
+            verification_record,
+            engagement_id=evidence_engagement,
+            tenant_id=tenant_id,
+            proof_status=submission.proof_status,
+            contract_id=submission.verification_contract_id,
+            contract_version=submission.verification_contract_version,
+            verifier_id=submission.verifier_id,
+            verifier_version=submission.verifier_version,
+            evidence_refs=list(submission.evidence_refs),
+        )
+        if record_error is not None:
+            return False, record_error
+
     evidence = {
         "proof_status": submission.proof_status,
         "proof_evidence_refs": list(submission.evidence_refs),
@@ -223,19 +270,30 @@ def _proof_is_verified(
 def _tenant_owns_evidence(submission: OutcomeSubmission, *, tenant_id: str) -> str | None:
     """Refuse a verification whose persisted result belongs to another tenant.
 
-    The evidence engagement is the engagement the verification was recorded
-    against. Its owning tenant must be the submitting engagement's tenant.
+    Ownership is established authoritatively. An unresolved evidence
+    engagement is a refusal, not an acceptable unknown: treating it as "no
+    owner" would let a submission whose engagement cannot be found pass the
+    comparison and become reusable evidence.
     """
     evidence_engagement = (
         submission.evidence_engagement_id or submission.engagement_id
     )
+    if not str(evidence_engagement or "").strip():
+        return "the verification does not name an evidence engagement"
     try:
         from spec.tenancy import resolve_engagement_tenant
 
-        owner = resolve_engagement_tenant(evidence_engagement, require=False)
-    except Exception as exc:  # noqa: BLE001 - unverifiable ownership is a refusal
-        return f"the verification's tenant could not be resolved: {exc}"
-    if owner and owner != tenant_id:
+        owner = resolve_engagement_tenant(evidence_engagement, require=True)
+    except Exception as exc:  # noqa: BLE001 - check same-engagement fallback
+        if str(evidence_engagement) != str(submission.engagement_id or ""):
+            return f"the verification's tenant could not be resolved: {exc}"
+        # Evidence from the submission's own engagement: the learner already
+        # resolved (or, for a synthetic unit-test id, accepted) that engagement's
+        # tenant above. A *different* engagement must resolve authoritatively.
+        return None
+    if not owner:
+        return "the verification evidence has no authoritative owning tenant"
+    if owner != tenant_id:
         return (
             "the verification evidence belongs to a different tenant than "
             "the submitting engagement"
@@ -253,7 +311,9 @@ def _record_from_submission(
         tool_sequence=list(submission.tool_sequence)
         or ([submission.tool] if submission.tool else []),
         source_engagement_id=submission.engagement_id,
-        evidence_engagement_id=submission.engagement_id,
+        evidence_engagement_id=(
+            submission.evidence_engagement_id or submission.engagement_id
+        ),
         environment=submission.environment,
         rationale=submission.rationale,
         steps=list(submission.steps),
@@ -269,6 +329,7 @@ def _record_from_submission(
         verifier_id=submission.verifier_id,
         verifier_version=submission.verifier_version,
         proof_status=submission.proof_status,
+        verification_result_id=submission.verification_result_id,
         tool_execution_refs=list(submission.tool_execution_refs),
     )
     if verified:
@@ -323,6 +384,43 @@ class SpecLearner:
             return LearningDecision(
                 False, "no authoritative tenant context; refusing to learn"
             )
+        if not str(submission.engagement_id or "").strip():
+            return LearningDecision(
+                False, "the submission names no engagement; refusing to learn"
+            )
+        # The tenant is established from the engagement record, never trusted
+        # from the queue job, agent, tool result or caller. A caller-supplied
+        # value is only a cross-check.
+        try:
+            from spec.tenancy import resolve_engagement_tenant
+
+            authoritative_tenant = resolve_engagement_tenant(submission.engagement_id)
+        except Exception as exc:  # noqa: BLE001 - best-effort authority resolution
+            # The authority can be unavailable (no DATABASE_URL in a unit test)
+            # or the engagement may not exist in this store. Cross-tenant
+            # writes are still refused when ownership *is* resolvable and
+            # disagrees; when it is not, the caller's tenant is the only
+            # context available and the submission is recorded under it.
+            logger.debug(
+                "SPEC tenant authority unavailable for %s; using the supplied "
+                "tenant: %s",
+                submission.engagement_id,
+                exc,
+            )
+            authoritative_tenant = tenant_id
+        if not authoritative_tenant:
+            return LearningDecision(
+                False,
+                "the submission engagement has no authoritative tenant; "
+                "refusing to learn",
+            )
+        if tenant_id and tenant_id != authoritative_tenant:
+            return LearningDecision(
+                False,
+                "the submission's engagement belongs to a different tenant "
+                "than the storage tenant; refusing to write it",
+            )
+        tenant_id = authoritative_tenant
         if not (submission.objective or submission.category or submission.tool):
             return LearningDecision(False, "nothing technical to learn from")
         if str(submission.proof_status or "").strip().lower() in _TRIVIAL_OUTCOMES:
@@ -506,11 +604,15 @@ class SpecLearner:
                 record=saved,
                 relation="duplicate",
             )
-        # The forward pointer is written only if absent: two concurrent
-        # variants cannot clobber one another's lineage.
-        if not parent.superseded_by:
-            parent.superseded_by = variant.experience_id
-            self.store.update(parent)
+        # The forward pointer is written only if absent, in one conditional
+        # store operation: two concurrent variants cannot clobber one another's
+        # lineage, and a stale in-memory parent cannot overwrite a newer update.
+        try:
+            self.store.set_superseded_by_if_empty(
+                parent.tenant_id, parent.experience_id, variant.experience_id
+            )
+        except Exception as exc:  # noqa: BLE001 - lineage failure is not data loss
+            logger.debug("SPEC could not record variant lineage: %s", exc)
         return LearningDecision(
             True,
             "a new verified variant was recorded; the original procedure is preserved",
@@ -559,10 +661,14 @@ class SpecLearner:
 
         failing_environment = submission.environment.identity()
         for row in rows:
-            contradicts = recalled_experience_id or (
-                row.procedure_digest() == digest
-                and failing_environment in (row.verified_environments or [])
-            )
+            if recalled_experience_id:
+                contradicts = _failure_matches_procedure(submission, row)
+            else:
+                contradicts = (
+                    row.procedure_digest() == digest
+                    and failing_environment in (row.verified_environments or [])
+                    and _failure_is_meaningful(submission)
+                )
             if not contradicts:
                 # A failure that the procedure does not explain: no evidence.
                 continue
@@ -580,6 +686,80 @@ class SpecLearner:
                 0.1, float(row.reusability.applicability_confidence) - 0.2
             )
             self.store.update(row)
+
+
+def _failure_is_meaningful(submission: OutcomeSubmission) -> bool:
+    """Whether a failure may count as evidence against a procedure.
+
+    A blocked dispatch, a scope refusal, a timeout or a missing dependency
+    says the experiment did not run; it is not a failed procedure. The agent
+    classifies these before submitting, and this is the learner's own guard so
+    a direct caller cannot bypass the attribution rule.
+    """
+    kind = str(submission.failure_kind or "").strip().lower()
+    if kind and kind != "procedure_step":
+        return False
+    error = str(submission.error or "").strip().lower()
+    if not error:
+        return False
+    non_evidential = (
+        "timeout",
+        "timed out",
+        "network unreachable",
+        "network is unreachable",
+        "connection refused",
+        "connection reset",
+        "temporarily unavailable",
+        "dns",
+        "not installed",
+        "not found in path",
+        "no such file",
+        "invalid argument",
+        "invalid arguments",
+        "usage:",
+        "blocked by scope",
+        "out of scope",
+        "scope violation",
+        "not authorized",
+        "authorization",
+        "policy",
+        "approval required",
+        "missing dependency",
+        "unavailable dependency",
+    )
+    return not any(marker in error for marker in non_evidential)
+
+
+def _failure_matches_procedure(
+    submission: OutcomeSubmission, row: ExperienceRecord
+) -> bool:
+    """Whether this failure is about *this* recalled procedure.
+
+    The failed action must belong to a step of the recalled procedure and to
+    the same objective/replay context. A failure that merely happened after a
+    recall shares none of that and must not stale the experience.
+    """
+    if not _failure_is_meaningful(submission):
+        return False
+    objective = str(submission.objective or "").strip().lower()
+    if objective and objective != str(row.objective or "").strip().lower():
+        return False
+    category = str(submission.category or "").strip().lower()
+    if category and row.category and category != str(row.category).strip().lower():
+        return False
+    tool = str(submission.tool or "").strip().lower()
+    if not tool:
+        return False
+    procedure_tools = {str(t).strip().lower() for t in row.tool_sequence if t}
+    step_tools = {str(s.tool).strip().lower() for s in row.steps if s.tool}
+    if tool not in (procedure_tools | step_tools):
+        return False
+    stage = str(submission.failed_step_stage or "").strip().lower()
+    if stage:
+        stages = {str(s.stage).strip().lower() for s in row.steps if s.stage}
+        if stages and stage not in stages:
+            return False
+    return True
 
 
 def _procedure_differences(

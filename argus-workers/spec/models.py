@@ -244,6 +244,9 @@ class ExperienceRecord:
     verifier_id: str = ""
     verifier_version: str = ""
     proof_status: str = ""
+    #: The authoritative ``verification_results.id`` this experience cites.
+    #: Without it a submission is metadata only and can never become reusable.
+    verification_result_id: str = ""
     tool_execution_refs: list[str] = field(default_factory=list)
     verified_at: str = ""
 
@@ -427,6 +430,7 @@ class ExperienceRecord:
             "verifier_id": self.verifier_id,
             "verifier_version": self.verifier_version,
             "proof_status": self.proof_status,
+            "verification_result_id": self.verification_result_id,
             "tool_execution_refs": list(self.tool_execution_refs),
             "verified_at": self.verified_at,
             "reusability": self.reusability.to_dict(),

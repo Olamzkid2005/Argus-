@@ -474,6 +474,9 @@ class ReActAgent:
         # The top recalled experience for this objective: a later failure of
         # this procedure is attributed to it, not to an unrelated call.
         self._spec_recalled_experience_id: str = ""
+        # The recalled record itself, so a failure can be matched against its
+        # actual procedure steps instead of merely "something was recalled".
+        self._spec_recalled_record: Any = None
         # Bounded, redacted action history for the current objective, from
         # which a multi-step procedure is built.
         self._spec_history: list[dict] = []
@@ -1950,6 +1953,46 @@ Based on these findings, what capabilities should the next phase use?
             self._spec_tenant_cache = tenant
         return self._spec_tenant_cache
 
+    def _spec_environment(self, target: str = ""):
+        """Build an environment profile from facts Argus actually knows.
+
+        Platform, OS and service version are only filled when the recon
+        context states them. Unknown is left empty and reported as unknown by
+        the matcher; it is never inferred from a stored procedure.
+        """
+        from spec.models import EnvironmentProfile
+
+        tools = [
+            t.get("name", "")
+            for t in self.registry.list_tools()
+            if t.get("name")
+        ]
+        environment = EnvironmentProfile(available_tools=tools)
+        recon = self._recon_context
+        if recon is not None:
+            for item in (getattr(recon, "tech_stack", None) or []):
+                text = str(item or "").strip()
+                if not text:
+                    continue
+                lowered = text.lower()
+                if "windows" in lowered:
+                    environment.operating_system = "windows"
+                elif "linux" in lowered or "ubuntu" in lowered or "debian" in lowered:
+                    environment.operating_system = "linux"
+                match = re.match(r"^([A-Za-z][\w.+-]*)[\s/]+v?([\d][\w.\-]*)?", text)
+                if match and not environment.service:
+                    environment.service = match.group(1)
+                    if match.group(2):
+                        environment.service_version = match.group(2)
+            if getattr(recon, "languages_detected", None):
+                environment.platform = "source repository"
+        if getattr(self, "_auth_context", None) is not None:
+            environment.initial_access = "authenticated session"
+            environment.privileges = ["authenticated"]
+        elif target:
+            environment.initial_access = "unauthenticated assessment"
+        return environment
+
     def _spec_recall(self, task: str, target: str = "") -> None:
         """Consult SPEC once for the current objective, before planning.
 
@@ -1965,21 +2008,9 @@ Based on these findings, what capabilities should the next phase use?
         # A new objective starts a new action history.
         self._spec_history = []
         self._spec_recalled_experience_id = ""
+        self._spec_recalled_record = None
         try:
-            from spec.models import EnvironmentProfile
-
-            environment = EnvironmentProfile(
-                available_tools=[
-                    t.get("name", "")
-                    for t in self.registry.list_tools()
-                    if t.get("name")
-                ],
-            )
-            if target:
-                # The target's shape is known; its platform and version are not.
-                # Leaving them empty is the honest answer, and the matcher
-                # reports them as unknown rather than as a match.
-                environment.initial_access = "unauthenticated assessment"
+            environment = self._spec_environment(target)
             result = self.spec_service.recall_for_objective(
                 objective,
                 environment=environment,
@@ -1992,6 +2023,7 @@ Based on these findings, what capabilities should the next phase use?
             )
             self.spec_recall_text = result.packet
             if result.applicable:
+                self._spec_recalled_record = result.applicable[0].record
                 self._spec_recalled_experience_id = (
                     result.applicable[0].record.experience_id
                 )
@@ -2111,6 +2143,7 @@ Based on these findings, what capabilities should the next phase use?
             "verifier_id": pick("verifier_id"),
             "verifier_version": pick("verifier_version"),
             "timestamp": pick("verification_timestamp"),
+            "verification_result_id": pick("verification_result_id"),
             "real_http": real_http,
             "evidence_refs": [str(ref) for ref in refs if ref],
             "verification_result": pick("verification_status", "status"),
@@ -2165,9 +2198,14 @@ Based on these findings, what capabilities should the next phase use?
             outcome = classify_experiment(result)
 
             if outcome == "FAILED":
-                # Only a failure of the procedure the agent was following is a
-                # contradiction; an unrelated failed tool proves nothing.
-                if self._spec_recalled_experience_id and not result.success:
+                # Only a failure of a step in the procedure the agent was
+                # following is a contradiction; an unrelated failed tool, a
+                # blocked dispatch or an infrastructure error proves nothing.
+                if (
+                    self._spec_recalled_record is not None
+                    and not result.success
+                    and self._spec_failure_attributable(action, result)
+                ):
                     self._spec_submit_failure(action, result, tenant_id)
                 return
 
@@ -2187,7 +2225,7 @@ Based on these findings, what capabilities should the next phase use?
                 return
 
             from spec.learner import OutcomeSubmission
-            from spec.models import EnvironmentProfile, ProcedureStep
+            from spec.models import ProcedureStep
 
             window = self._spec_history[-self.SPEC_MAX_PROCEDURE_STEPS :]
             steps = [
@@ -2213,13 +2251,14 @@ Based on these findings, what capabilities should the next phase use?
                     f"{len(steps)} step(s) ran for this objective; step "
                     f"{proving_step['tool']} produced the verified finding"
                 ),
-                environment=EnvironmentProfile(available_tools=[action.tool]),
+                environment=self._spec_environment(),
                 proof_status=proof["proof_status"],
                 verification_contract_id=proof["contract_id"],
                 verification_contract_version=proof["contract_version"],
                 verifier_id=proof["verifier_id"],
                 verifier_version=proof["verifier_version"],
                 verification_timestamp=proof["timestamp"],
+                verification_result_id=proof.get("verification_result_id", ""),
                 source_tool=proof.get("source_tool", ""),
                 real_http=proof["real_http"],
                 evidence_refs=proof["evidence_refs"],
@@ -2263,30 +2302,62 @@ Based on these findings, what capabilities should the next phase use?
             pass
         return str(action.tool or "")
 
+    def _spec_failure_attributable(
+        self, action: AgentAction, result: AgentResult
+    ) -> bool:
+        """Whether this failure is about a step of the recalled procedure."""
+        record = self._spec_recalled_record
+        if record is None:
+            return False
+        if str(record.objective or "").strip().lower() != self._spec_objective().strip().lower():
+            return False
+        tool = str(action.tool or "").strip().lower()
+        if not tool:
+            return False
+        procedure_tools = {str(t).strip().lower() for t in record.tool_sequence if t}
+        procedure_tools |= {str(s.tool).strip().lower() for s in record.steps if s.tool}
+        if tool not in procedure_tools:
+            return False
+        error = str(getattr(result, "error", "") or "").strip().lower()
+        if not error:
+            return False
+        # A blocked/refused/infrastructure failure says the step did not run.
+        from spec.learner import _failure_is_meaningful
+
+        return _failure_is_meaningful(
+            type("Failure", (), {"failure_kind": "procedure_step", "error": error})()
+        )
+
     def _spec_submit_failure(
         self, action: AgentAction, result: AgentResult, tenant_id: str
     ) -> None:
         """Submit a failure that genuinely contradicts the recalled procedure."""
         from spec.learner import OutcomeSubmission
-        from spec.models import EnvironmentProfile, ProcedureStep
+        from spec.models import ProcedureStep
 
+        record = self._spec_recalled_record
+        tool = str(action.tool or "")
+        stage = ""
+        if record is not None:
+            for step in record.steps or []:
+                if str(step.tool or "").strip().lower() == tool.strip().lower():
+                    stage = str(step.stage or "")
+                    break
         submission = OutcomeSubmission(
             engagement_id=str(self.engagement_id or ""),
             action_id=str(getattr(action, "action_id", "") or ""),
-            category=str(action.tool or ""),
+            category=str(getattr(record, "category", "") or action.tool or ""),
             objective=self._spec_objective(),
-            tool=str(action.tool or ""),
-            tool_sequence=[entry["tool"] for entry in self._spec_history]
-            + [str(action.tool or "")],
-            steps=[
-                ProcedureStep(stage="replay", tool=str(action.tool or ""))
-                for _ in [0]
-            ],
-            environment=EnvironmentProfile(available_tools=[action.tool]),
+            tool=tool,
+            tool_sequence=list(getattr(record, "tool_sequence", None) or [tool]),
+            steps=list(getattr(record, "steps", None) or [ProcedureStep(stage="replay", tool=tool)]),
+            environment=self._spec_environment(),
             evidence_engagement_id=str(self.engagement_id or ""),
             error=str(getattr(result, "error", "") or "")[:300],
             actual_result=str(getattr(result, "output", "") or "")[:500],
             failed=True,
+            failed_step_stage=stage,
+            failure_kind="procedure_step",
         )
         self.spec_service.submit_outcome(
             submission,
@@ -2299,7 +2370,6 @@ Based on these findings, what capabilities should the next phase use?
     ) -> None:
         """Record a concluded but unverified execution as diagnostic history."""
         from spec.learner import OutcomeSubmission
-        from spec.models import EnvironmentProfile
 
         submission = OutcomeSubmission(
             engagement_id=str(self.engagement_id or ""),
@@ -2308,7 +2378,7 @@ Based on these findings, what capabilities should the next phase use?
             objective=self._spec_objective(),
             tool=str(action.tool or ""),
             tool_sequence=[entry["tool"] for entry in self._spec_history],
-            environment=EnvironmentProfile(available_tools=[action.tool]),
+            environment=self._spec_environment(),
             evidence_engagement_id=str(self.engagement_id or ""),
             actual_result=str(getattr(result, "output", "") or "")[:500],
         )

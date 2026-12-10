@@ -87,6 +87,58 @@ def _ensure_sqlite_tenant_column(conn: sqlite3.Connection) -> None:
         conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_org ON {TABLE}(org_id)")
 
 
+_SQLITE_TENANT_TRIGGER = f"""
+CREATE TRIGGER IF NOT EXISTS {TABLE}_tenant_guard_insert
+BEFORE INSERT ON {TABLE}
+FOR EACH ROW
+BEGIN
+    SELECT RAISE(ABORT, 'SPEC experience names an engagement but has no owning tenant')
+    WHERE COALESCE(NEW.org_id, '') = ''
+      AND (COALESCE(NEW.source_engagement_id, '') <> ''
+           OR COALESCE(NEW.evidence_engagement_id, '') <> '');
+    SELECT RAISE(ABORT, 'SPEC source engagement is not owned by the row tenant')
+    WHERE COALESCE(NEW.source_engagement_id, '') <> ''
+      AND EXISTS (
+          SELECT 1 FROM engagements
+          WHERE CAST(id AS TEXT) = NEW.source_engagement_id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM engagements
+          WHERE CAST(id AS TEXT) = NEW.source_engagement_id
+            AND org_id = NEW.org_id
+      );
+    SELECT RAISE(ABORT, 'SPEC evidence engagement is not owned by the row tenant')
+    WHERE COALESCE(NEW.evidence_engagement_id, '') <> ''
+      AND EXISTS (
+          SELECT 1 FROM engagements
+          WHERE CAST(id AS TEXT) = NEW.evidence_engagement_id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM engagements
+          WHERE CAST(id AS TEXT) = NEW.evidence_engagement_id
+            AND org_id = NEW.org_id
+      );
+END;
+"""
+
+
+def _ensure_sqlite_tenant_triggers(conn: sqlite3.Connection) -> None:
+    """Install the tenant guard when the engagements table is present.
+
+    The discipline mirrors the PostgreSQL trigger: every engagement reference
+    on an experience must be owned by the row's tenant, and a row that names
+    an engagement without a tenant is refused. The trigger is skipped until the
+    local engagement store exists, so a SPEC-only database (or a unit test that
+    seeds records directly) is not forced to create an unrelated schema.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='engagements'"
+    ).fetchone()
+    if row is None:
+        return
+    conn.executescript(_SQLITE_TENANT_TRIGGER)
+
+
 class SpecStoreUnavailable(RuntimeError):
     """The experience store cannot be read or written."""
 
@@ -181,6 +233,17 @@ class SpecStore:
         ``created=False``. The decision is made by the database's unique index,
         not by a lookup the caller did earlier, so a race cannot produce two
         rows or an uncaught constraint error.
+        """
+        raise NotImplementedError
+
+    def set_superseded_by_if_empty(
+        self, tenant_id: str, parent_id: str, variant_id: str
+    ) -> bool:
+        """Set the forward lineage pointer only when it is still unset.
+
+        Returns whether *this* caller won the write. A competing variant that
+        lost must keep the winner's pointer: lineage is append-only knowledge,
+        and a stale in-memory parent record must never clobber it.
         """
         raise NotImplementedError
 
@@ -311,6 +374,7 @@ class _SQLiteSpecStore(SpecStore):
     def __init__(self, db_path: str | None = None) -> None:
         self.db_path = db_path or _local_db_path()
         self._lock = threading.Lock()
+        self._trigger_checked = False
         try:
             self._conn = sqlite3.connect(
                 self.db_path, check_same_thread=False, isolation_level=None
@@ -318,6 +382,7 @@ class _SQLiteSpecStore(SpecStore):
             self._conn.row_factory = sqlite3.Row
             self._conn.executescript(_SQLITE_SCHEMA)
             _ensure_sqlite_tenant_column(self._conn)
+            _ensure_sqlite_tenant_triggers(self._conn)
         except sqlite3.Error as exc:
             raise SpecStoreUnavailable(
                 f"could not open the SPEC store at {self.db_path}: {exc}"
@@ -337,6 +402,9 @@ class _SQLiteSpecStore(SpecStore):
         placeholders = ", ".join("?" for _ in values)
         with self._lock:
             try:
+                # executescript commits any open transaction, so install the
+                # guard before BEGIN, never inside one.
+                _ensure_sqlite_tenant_triggers(self._conn)
                 self._conn.execute("BEGIN IMMEDIATE")
                 self._conn.execute(
                     f"INSERT INTO {TABLE} ({_COLUMNS}) VALUES ({placeholders}) "
@@ -351,13 +419,19 @@ class _SQLiteSpecStore(SpecStore):
                     values,
                 )
                 self._conn.execute("COMMIT")
-            except sqlite3.IntegrityError:
+            except sqlite3.IntegrityError as exc:
                 try:
                     self._conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
-                # A submission key collision is a concurrent duplicate of the
-                # same logical experience: return the stored one, idempotent.
+                # A *submission key* collision is a concurrent duplicate of
+                # the same logical experience: return the stored one. A tenant
+                # guard violation is a real refusal and must not be reported as
+                # (or swallowed as) an idempotent duplicate.
+                if "UNIQUE" not in str(exc).upper():
+                    raise SpecStoreUnavailable(
+                        f"the SPEC store refused this record: {exc}"
+                    ) from exc
                 existing = self.find_by_submission(
                     record.tenant_id, record.submission_key
                 )
@@ -385,6 +459,7 @@ class _SQLiteSpecStore(SpecStore):
         placeholders = ", ".join("?" for _ in values)
         with self._lock:
             try:
+                _ensure_sqlite_tenant_triggers(self._conn)
                 self._conn.execute("BEGIN IMMEDIATE")
                 self._conn.execute(
                     f"INSERT INTO {TABLE} ({_COLUMNS}) VALUES ({placeholders}) "
@@ -407,6 +482,50 @@ class _SQLiteSpecStore(SpecStore):
         )
         created = stored is not None and stored.experience_id == record.experience_id
         return (stored or record), created
+
+    def set_superseded_by_if_empty(
+        self, tenant_id: str, parent_id: str, variant_id: str
+    ) -> bool:
+        if not tenant_id or not parent_id or not variant_id:
+            return False
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                rows = self._conn.execute(
+                    f"SELECT experience_id, record FROM {TABLE} "
+                    "WHERE org_id = ? AND experience_id = ?",
+                    (tenant_id, parent_id),
+                ).fetchall()
+                if not rows:
+                    self._conn.execute("ROLLBACK")
+                    return False
+                record = _record_from_row(rows[0])
+                if record.superseded_by:
+                    # Another variant already won; do not overwrite lineage.
+                    self._conn.execute("ROLLBACK")
+                    return False
+                record.superseded_by = variant_id
+                self._conn.execute(
+                    f"UPDATE {TABLE} SET superseded_by = ?, record = ?, "
+                    "updated_at = ? WHERE org_id = ? AND experience_id = ?",
+                    (
+                        variant_id,
+                        json.dumps(record.to_dict(), sort_keys=True),
+                        _now(),
+                        tenant_id,
+                        parent_id,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+                return True
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise SpecStoreUnavailable(
+                    f"could not update lineage in {self.db_path}: {exc}"
+                ) from exc
 
     def bump_counters(
         self,
@@ -645,6 +764,40 @@ class _PostgresSpecStore(SpecStore):
             return record, True
         stored = self.find_by_submission(record.tenant_id, record.submission_key)
         return (stored or record), False
+
+    def set_superseded_by_if_empty(
+        self, tenant_id: str, parent_id: str, variant_id: str
+    ) -> bool:
+        if not tenant_id or not parent_id or not variant_id:
+            return False
+        # Lock the parent row, then write both representations in the same
+        # transaction. The conditional check runs against the locked row, so a
+        # competing variant serializes behind us and then observes our pointer.
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"SELECT experience_id, record, superseded_by FROM {TABLE} "
+                "WHERE org_id = %s AND experience_id = %s FOR UPDATE",
+                (tenant_id, parent_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                return False
+            existing = row[2] if len(row) > 2 else None
+            if existing:
+                return False
+            record = _record_from_row(row)
+            record.superseded_by = variant_id
+            cursor.execute(
+                f"UPDATE {TABLE} SET superseded_by = %s, record = %s::jsonb, "
+                "updated_at = NOW() WHERE org_id = %s AND experience_id = %s",
+                (
+                    variant_id,
+                    json.dumps(record.to_dict(), sort_keys=True),
+                    tenant_id,
+                    parent_id,
+                ),
+            )
+        return True
 
     def bump_counters(
         self,

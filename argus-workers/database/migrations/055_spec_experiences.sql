@@ -118,15 +118,39 @@ WHERE s.org_id IS NULL
 CREATE OR REPLACE FUNCTION spec_experience_tenant_consistent()
 RETURNS TRIGGER AS $$
 BEGIN
-    IF NEW.org_id IS NOT NULL AND NEW.source_engagement_id <> '' THEN
-        IF NOT EXISTS (
-            SELECT 1 FROM engagements
-            WHERE id::text = NEW.source_engagement_id
-              AND (org_id IS NULL OR org_id = NEW.org_id)
-        ) THEN
+    -- Every engagement reference associated with an experience must be owned by
+    -- the row's tenant. A NULL org_id no longer satisfies the comparison: an
+    -- engagement with no owning tenant cannot authorize a cross-engagement
+    -- experience. The source and evidence engagements are both checked, and a
+    -- row that names an engagement but has no tenant is refused outright
+    -- rather than guessed at.
+    IF NEW.org_id IS NULL THEN
+        IF COALESCE(NEW.source_engagement_id, '') <> ''
+           OR COALESCE(NEW.evidence_engagement_id, '') <> '' THEN
             RAISE EXCEPTION
-                'SPEC experience % claims engagement % of another tenant',
+                'SPEC experience % names an engagement but has no owning tenant',
+                NEW.experience_id;
+        END IF;
+    ELSE
+        IF COALESCE(NEW.source_engagement_id, '') <> ''
+           AND NOT EXISTS (
+                SELECT 1 FROM engagements
+                WHERE id::text = NEW.source_engagement_id
+                  AND org_id = NEW.org_id
+           ) THEN
+            RAISE EXCEPTION
+                'SPEC experience % claims source engagement % of another tenant',
                 NEW.experience_id, NEW.source_engagement_id;
+        END IF;
+        IF COALESCE(NEW.evidence_engagement_id, '') <> ''
+           AND NOT EXISTS (
+                SELECT 1 FROM engagements
+                WHERE id::text = NEW.evidence_engagement_id
+                  AND org_id = NEW.org_id
+           ) THEN
+            RAISE EXCEPTION
+                'SPEC experience % claims evidence engagement % of another tenant',
+                NEW.experience_id, NEW.evidence_engagement_id;
         END IF;
     END IF;
     IF TG_OP = 'UPDATE' AND OLD.org_id IS DISTINCT FROM NEW.org_id THEN

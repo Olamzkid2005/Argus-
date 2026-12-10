@@ -199,6 +199,37 @@ def _environment_verdicts(
         else:
             exclusions.append(f"essential prerequisite {wanted!r} is not satisfied")
 
+    # Stored configuration assumptions are only constraints when they are
+    # explicitly essential. A descriptive note ("the app used an ORM") must not
+    # become an authorization or exclusion rule; it is reported as a difference
+    # for the operator. An essential one ("required:debug mode enabled") is a
+    # hard requirement, exactly like a prerequisite.
+    for assumption in stored.configuration_assumptions:
+        raw = str(assumption or "").strip()
+        if not raw:
+            continue
+        lowered = raw.lower()
+        essential = lowered.startswith(("required:", "essential:", "must:"))
+        wanted = lowered.split(":", 1)[1].strip() if essential else lowered
+        if not wanted:
+            continue
+        if not essential:
+            differences.append(
+                f"the experience recorded a configuration note: {raw!r}"
+            )
+            continue
+        if wanted in current_facts:
+            compatibility.append(f"configuration assumption satisfied ({wanted})")
+        elif current_facts:
+            exclusions.append(
+                f"essential configuration assumption {wanted!r} is not satisfied"
+            )
+        else:
+            differences.append(
+                f"essential configuration assumption {wanted!r} is unknown in "
+                "the current environment"
+            )
+
     return exclusions, compatibility, differences
 
 
