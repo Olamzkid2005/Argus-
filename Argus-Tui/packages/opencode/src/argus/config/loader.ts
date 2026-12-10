@@ -112,12 +112,16 @@ export class ConfigLoader {
    * The effective evidence settings: user config under project config, each
    * validated by EvidenceConfigSchema. Project wins entry by entry, matching
    * the documented precedence (evidence has no env/CLI override).
+   *
+   * The files are read raw and merged before the schema is applied: parsing
+   * each file first fills every missing field with a default, and those
+   * defaults would then overwrite values the user file explicitly set.
    * A malformed file throws rather than silently falling back.
    */
   static loadEvidenceConfig(): NonNullable<ArgusConfig["evidence"]> {
     const merged = {
-      ...ConfigLoader.loadUserConfig().evidence,
-      ...ConfigLoader.loadProjectConfig().evidence,
+      ...ConfigLoader.readRaw(ConfigLoader.USER_CONFIG_PATH).evidence,
+      ...ConfigLoader.readRaw(ConfigLoader.PROJECT_CONFIG_PATH).evidence,
     }
     return EvidenceConfigSchema.parse(merged)
   }

@@ -39,7 +39,8 @@ import { Feature } from "./feature-flags"
 import { projectConfigPath, userConfigPath } from "./paths"
 import { Confidence } from "../shared/types"
 import { SCOPE_MODE_ENV_VAR, ALLOWED_TARGETS_ENV_VAR, BLOCKED_TARGETS_ENV_VAR } from "../shared/target-validator"
-import { ConfigLoader, type Parsed as ParsedConfig } from "./loader"
+import { ConfigLoader } from "./loader"
+import type { Parsed } from "./loader"
 
 export type ConfigScope = "user" | "project"
 
@@ -362,7 +363,7 @@ export function readScopeValue(setting: SettingDefinition, scope: ConfigScope, c
   return readFromConfig(setting, config)
 }
 
-function readFromConfig(setting: SettingDefinition, config: ParsedConfig): string | undefined {
+function readFromConfig(setting: SettingDefinition, config: Parsed): string | undefined {
   if (setting.id.startsWith("features.")) {
     const key = setting.id.slice("features.".length)
     const value = config.features?.[key]
