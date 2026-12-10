@@ -7,6 +7,8 @@ the migration is applied by the real migration runner and the store is the real
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from spec.learner import OutcomeSubmission, SpecLearner
@@ -15,9 +17,36 @@ from spec.service import SpecService
 from spec.store import _PostgresSpecStore
 from tools.verification.contracts import contracts
 
-pgserver = pytest.importorskip("pgserver")
+try:
+    import pgserver  # type: ignore[import-untyped]
+except ImportError:  # no compatible wheel (e.g. Python 3.13); the explicit
+    pgserver = None  # ARGUS_TEST_DATABASE_URL path does not need it
 
 TENANT = "00000000-0000-0000-0000-00000000f001"
+
+
+def _external_test_dsn() -> str | None:
+    """An explicitly supplied, clearly test-only database URL, or None.
+
+    Only ``ARGUS_TEST_DATABASE_URL`` is honoured — never a developer's
+    ``DATABASE_URL`` — and the database name must be an accepted test name
+    (same allowlist rule as ``tests.continuity_support.assert_isolated``), so
+    a staging or production database can never be reached by accident.
+    """
+    from tests.continuity_support import ALLOWED_TEST_DATABASES, connected_database
+
+    dsn = os.getenv("ARGUS_TEST_DATABASE_URL")
+    if not dsn:
+        return None
+    database = connected_database(dsn)
+    assert database is not None, "ARGUS_TEST_DATABASE_URL is not reachable"
+    allowed = database in ALLOWED_TEST_DATABASES or database.endswith(("_test", "_audit"))
+    assert allowed, (
+        f"refusing to run live SPEC tests against database '{database}': it is "
+        "not an explicit test database. Set ARGUS_TEST_DATABASE_URL to a "
+        "disposable test database."
+    )
+    return dsn
 
 
 @pytest.fixture(scope="module")
@@ -25,6 +54,19 @@ def postgres_url(tmp_path_factory):
     # One server for the whole module: the process-wide connection pool is
     # shared too, so churning servers per test left the pool pointing at a
     # socket that had already been cleaned up.
+    external = _external_test_dsn()
+    if external is not None:
+        # A CI/service-container database: migrate and use it, but never tear
+        # the server down — it is managed by the caller (e.g. the workflow).
+        _reset_connection_manager()
+        yield external
+        _reset_connection_manager()
+        return
+    if pgserver is None:
+        pytest.skip(
+            "no compatible pgserver wheel for this Python and no "
+            "ARGUS_TEST_DATABASE_URL; set the latter to run the live tests"
+        )
     server = pgserver.get_server(
         str(tmp_path_factory.mktemp("pgdata"))
     )
@@ -356,7 +398,8 @@ def test_contradictory_persisted_row_refuses_the_same_submission(store, engageme
         ),
     )
     assert not decision.record.is_reusable
-    assert "reproduction" in decision.reason
+    assert "not_reproduced" in decision.reason
+    assert "does not match" in decision.reason
 
     unauthorized, refs = _record_verification(
         engagement,
