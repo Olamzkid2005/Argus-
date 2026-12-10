@@ -64,6 +64,7 @@ make test-v5
 | `argus workflows` | List loaded workflow definitions (`--json`) |
 | `argus tools` | List registered MCP tools and capabilities |
 | `argus config` | Show configuration |
+| `argus spec <action>` | Inspect the SPEC experience catalogue (`list`, `show <id>`, `stats`, `recall <objective>`; `--json`). Reads are tenant-scoped: pass `--engagement-id` unless exactly one tenant owns local records |
 
 ### TUI Slash Commands
 
@@ -86,6 +87,7 @@ Inside the interactive TUI (launched with `argus` or `bun dev`):
 | `/tools` | Show registered MCP tools |
 | `/workflows` | Show workflow definitions |
 | `/config` | Edit configuration in place (`/config <query>` filters, `/config --cli` prints) |
+| `/spec [list\|stats]` | Inspect the SPEC experience catalogue (read-only; delegates to the Python SPEC CLI) |
 | `/encryption` (alias `/encrypt`) | Show or change encryption at rest |
 | `/help` (alias `/?`) | Show all commands |
 

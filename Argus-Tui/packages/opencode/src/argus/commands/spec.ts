@@ -1,0 +1,98 @@
+/**
+ * /spec — inspect the SPEC experience catalogue.
+ *
+ * The TUI holds no SPEC persistence of its own: it delegates to the Python
+ * SPEC CLI (`argus spec ...`), which is the single source of truth and knows
+ * which backend this deployment uses (PostgreSQL or local SQLite). A second
+ * TypeScript reader of the SQLite file would silently show a different
+ * database than the one the worker writes to.
+ *
+ * Read-only: learning happens during assessments, never from the dashboard.
+ */
+
+import { spawn } from "child_process"
+import { join } from "path"
+
+import { resolveDefaultPython } from "../bridge/mcp-client"
+import { PROJECT_ROOT } from "../shared/path"
+
+const WORKERS_DIR = join(PROJECT_ROOT, "argus-workers")
+
+const USAGE =
+  "Usage: /spec [list|stats] [--json] [--engagement-id <id>]  " +
+  "(read-only; learning happens during assessments)"
+
+type Exec = (python: string, args: string[]) => Promise<string>
+
+/** Run the Python CLI and capture stdout. */
+const runPython: Exec = (python, args) =>
+  new Promise((resolve, reject) => {
+    const child = spawn(python, args, {
+      cwd: WORKERS_DIR,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    let stdout = ""
+    let stderr = ""
+    child.stdout.on("data", (d: Buffer) => {
+      stdout += d.toString()
+    })
+    child.stderr.on("data", (d: Buffer) => {
+      stderr += d.toString()
+    })
+    child.on("error", reject)
+    child.on("close", (code) => {
+      // The spec CLI exits 0 for a successful read (including an empty
+      // catalogue) and non-zero only for a real failure, which it prints.
+      if (code === 0) resolve(stdout)
+      else reject(new Error(stderr.trim() || stdout.trim() || `exit code ${code}`))
+    })
+  })
+
+/** Test seam: never spawn a real Python process in a unit test. */
+let execPython: Exec = runPython
+
+export function setSpecExecutor(executor: Exec | undefined): void {
+  execPython = executor ?? runPython
+}
+
+export async function specCommand(
+  args: string,
+  python: string = resolveDefaultPython()
+): Promise<string> {
+  const tokens = args.trim().split(/\s+/).filter(Boolean)
+  const action = tokens[0] || "list"
+  if (!["list", "stats"].includes(action)) {
+    return USAGE
+  }
+
+  const argv = ["-m", "cli.main", "spec", action, "--json", ...tokens.slice(1)]
+  try {
+    const output = await execPython(python, argv)
+    const rows = JSON.parse(output)
+    if (action === "stats") {
+      const byState = rows.byState ?? rows.by_state ?? {}
+      const lines = ["SPEC experience catalogue", "========================"]
+      for (const [state, count] of Object.entries(byState)) {
+        lines.push(`  ${state}: ${count}`)
+      }
+      lines.push(`  reusable verified procedures: ${rows.reusable ?? 0}`)
+      return lines.join("\n")
+    }
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return "No experiences recorded yet."
+    }
+    const lines = ["Recent SPEC experiences (most recent first):", ""]
+    for (const row of rows.slice(0, 20)) {
+      const status = row.independently_verified ? row.state : "not verified"
+      const kind = row.record_kind === "diagnostic" ? "diagnostic" : "experience"
+      lines.push(
+        `  ${kind}  ${status}  [${row.category || "-"}]  ${String(row.objective).slice(0, 60)}`
+      )
+    }
+    return lines.join("\n")
+  } catch (error) {
+    // The CLI reports the useful reason (missing tenant, unavailable store)
+    // on its own; surface it instead of pretending the catalogue is empty.
+    return `SPEC unavailable: ${error instanceof Error ? error.message : String(error)}`
+  }
+}

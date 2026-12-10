@@ -38,6 +38,8 @@ class TestBuildParser:
             "memory-gc",
             # Execution timeline
             "timeline",
+            # SPEC experience catalogue
+            "spec",
         }
 
     def test_main_no_command_prints_help(self):

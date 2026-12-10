@@ -81,6 +81,11 @@ class AgentRuntime:
             governance=self.governance,
             engagement_state=self.engagement_state,
         )
+        # The one shared attachment path: flag-gated, failure-isolated, and the
+        # same one the MCP production agents use.
+        from spec.service import attach_spec
+
+        attach_spec(agent)
         agent.set_tool_runner(self.tool_runner)
 
         # AEE owns the execution lifecycle: authorization, dispatch, timeout,
