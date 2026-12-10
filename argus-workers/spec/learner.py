@@ -334,17 +334,19 @@ class SpecLearner:
         key = submission_key(submission, digest)
         candidate.submission_key = key
 
-        existing = self.store.find_by_submission(tenant_id, key)
-        if existing is not None:
-            return LearningDecision(
-                True,
-                "this submission was already learned",
-                record=existing,
-                relation="duplicate",
-            )
-
         if not verified:
-            saved = self.store.save(candidate)
+            # The diagnostic row is itself a submission, so its insert is the
+            # same atomic claim: a concurrent replay gets the winner's row.
+            saved, created = self.store.claim_submission(candidate)
+            if not created:
+                # A replay of the same diagnostic: the idempotency contract is
+                # the same as for a verified submission.
+                return LearningDecision(
+                    True,
+                    "this submission was already learned",
+                    record=saved,
+                    relation="duplicate",
+                )
             self._note_failure_for_matching_success(
                 submission,
                 digest,
@@ -358,9 +360,29 @@ class SpecLearner:
                 relation="diagnostic",
             )
 
+        # A sequential replay is a duplicate before any lineage is considered.
+        existing = self.store.find_by_submission(tenant_id, key)
+        if existing is not None:
+            return LearningDecision(
+                True,
+                "this submission was already learned",
+                record=existing,
+                relation="duplicate",
+            )
+
+        # Lineage is decided against the catalogue as it was before this
+        # submission; the row itself is then claimed atomically by key, so a
+        # concurrent replay loses the claim and is reported as duplicate.
         parent = self._closest_verified(candidate)
         if parent is None:
-            saved = self.store.save(candidate)
+            saved, created = self.store.claim_submission(candidate)
+            if not created:
+                return LearningDecision(
+                    True,
+                    "this submission was already learned",
+                    record=saved,
+                    relation="duplicate",
+                )
             return LearningDecision(
                 True, "recorded as a new verified experience", record=saved, relation="new"
             )
@@ -413,23 +435,33 @@ class SpecLearner:
             # a second independent environment.
             instance.state = "revalidated"
 
-        # The parent's aggregate grows from evidence, and its history is kept.
-        parent.verified_environment_count = len(known)
-        parent.verified_environments = known
-        parent.success_count = int(parent.success_count) + 1
-        parent.reusability.last_verified_at = _now_iso()
-        # Applicability can only rise with independent environments, and each
-        # one adds a bounded amount rather than jumping to certain.
-        if first_time_here:
-            parent.reusability.applicability_confidence = min(
-                0.95,
-                max(0.5, float(parent.reusability.applicability_confidence))
-                + 0.15,
+        # Claim first: a concurrent replay of this submission loses the claim
+        # and must not bump the parent. Only the winner records the instance.
+        saved, created = self.store.claim_submission(instance)
+        if not created:
+            return LearningDecision(
+                True,
+                "this submission was already learned",
+                record=saved,
+                relation="duplicate",
             )
-        if parent.state == "stale" and first_time_here:
-            parent.state = "revalidated"
-        self.store.update(parent)
-        saved = self.store.save(instance)
+
+        # The parent's aggregate grows from evidence in one atomic UPDATE, so
+        # two workers recording instances of the same parent cannot lose each
+        # other's increments. Its history is kept.
+        self.store.bump_counters(
+            parent.tenant_id,
+            parent.experience_id,
+            success=1,
+            # Appended to the *locked* row, so a concurrent instance in another
+            # environment is counted too instead of being overwritten.
+            add_environment=environment,
+            last_verified_at=_now_iso(),
+            # Applicability can only rise with independent environments, and
+            # each one adds a bounded amount rather than jumping to certain.
+            applicability_delta=0.15 if first_time_here else 0.0,
+            state="revalidated" if (parent.state == "stale" and first_time_here) else "",
+        )
         return LearningDecision(
             True,
             (
@@ -457,9 +489,20 @@ class SpecLearner:
             0.8, max(0.4, float(parent.reusability.applicability_confidence))
         )
 
-        parent.superseded_by = parent.superseded_by or variant.experience_id
-        self.store.update(parent)
-        saved = self.store.save(variant)
+        # Claim first: a concurrent replay must not re-point the parent.
+        saved, created = self.store.claim_submission(variant)
+        if not created:
+            return LearningDecision(
+                True,
+                "this submission was already learned",
+                record=saved,
+                relation="duplicate",
+            )
+        # The forward pointer is written only if absent: two concurrent
+        # variants cannot clobber one another's lineage.
+        if not parent.superseded_by:
+            parent.superseded_by = variant.experience_id
+            self.store.update(parent)
         return LearningDecision(
             True,
             "a new verified variant was recorded; the original procedure is preserved",

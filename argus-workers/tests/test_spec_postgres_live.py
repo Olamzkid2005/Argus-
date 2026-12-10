@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import pytest
 
-from spec.learner import OutcomeSubmission
-from spec.models import EnvironmentProfile
+from spec.learner import OutcomeSubmission, SpecLearner
+from spec.models import EnvironmentProfile, ProcedureStep
 from spec.service import SpecService
 from spec.store import _PostgresSpecStore
 from tools.verification.contracts import contracts
@@ -220,3 +220,142 @@ def test_prohibited_method_never_authorizes(store):
     # With no recorded policy the legacy default adds no refusal; scope is still
     # the authority, which this test does not claim to exercise.
     assert decision.allowed
+
+
+# ── Concurrency ──────────────────────────────────────────────────────────
+
+
+def _verified_submission(
+    engagement: str, contract, *, action: str = "conc-1", objective: str = ""
+) -> OutcomeSubmission:
+    return OutcomeSubmission(
+        engagement_id=engagement,
+        action_id=action,
+        category="privilege-escalation",
+        # Unique per test: the module-scoped database is shared, and a shared
+        # objective would mix one test's lineage into another's assertions.
+        objective=objective or f"concurrent submission of one procedure ({action})",
+        tool="nmap",
+        tool_sequence=["nmap"],
+        steps=[ProcedureStep(stage="enumerate", tool="nmap", parameters={"flags": "-sV"})],
+        environment=EnvironmentProfile(platform="linux"),
+        proof_status="reproduced",
+        verification_contract_id=contract.contract_id,
+        verification_contract_version=contract.version,
+        verifier_id=contract.verifier_id,
+        verifier_version=contract.verifier_version,
+        verification_timestamp="2026-12-01T00:00:00+00:00",
+        real_http=True,
+        evidence_refs=["evidence/pg/conc.json"],
+        verification_result="CONFIRMED",
+        independently_verified=True,
+    )
+
+
+def test_concurrent_identical_submissions_create_one_row(store, engagement):
+    """The unique submission key decides the winner; no caller raises."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    contract = contracts()[0]
+    submission = _verified_submission(engagement, contract, action="race")
+    learner = SpecLearner(store)
+    barrier = threading.Barrier(8)
+
+    def submit():
+        barrier.wait(timeout=10)
+        return learner.submit(submission, tenant_id=TENANT)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        decisions = [future.result() for future in [pool.submit(submit) for _ in range(8)]]
+
+    # Every caller got an answer, none raised a unique-constraint error.
+    assert all(decision.record is not None for decision in decisions)
+    # Exactly one row for the key.
+    rows = [
+        row
+        for row in store.query(TENANT, limit=200)
+        if row.submission_key == decisions[0].record.submission_key
+    ]
+    assert len(rows) == 1
+    # Exactly one caller created it; the rest replayed it.
+    assert sum(1 for d in decisions if d.relation in ("new", "instance", "variant")) == 1
+
+
+def test_concurrent_instances_do_not_lose_parent_counters(store, engagement):
+    """Two environments verified at once both count on the parent."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    contract = contracts()[0]
+    learner = SpecLearner(store)
+    # One objective for the whole lineage so instances attach to each other.
+    objective = "no-lost-updates lineage"
+    base = learner.submit(
+        _verified_submission(
+            engagement, contract, action="base", objective=objective
+        ),
+        tenant_id=TENANT,
+    )
+    parent_id = base.record.experience_id
+
+    barrier = threading.Barrier(4)
+
+    def verify(index: int):
+        submission = _verified_submission(
+            engagement, contract, action=f"env-{index}", objective=objective
+        )
+        submission.environment = EnvironmentProfile(
+            platform="linux", operating_system=f"distro-{index}"
+        )
+        barrier.wait(timeout=10)
+        return learner.submit(submission, tenant_id=TENANT)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        [future.result() for future in [pool.submit(verify, i) for i in range(4)]]
+
+    parent = store.get(TENANT, parent_id)
+    assert parent is not None  # never deleted
+    # Which row each concurrent instance attaches to is inherently racy, but no
+    # verification may be lost: the totals across the lineage account for all
+    # five successes and all five verified environments.
+    # The parent aggregates one success per verification (its own + four
+    # instances); each instance row separately records its own success, so the
+    # parent -- not the sum over the lineage -- is what must equal five.
+    assert parent.success_count == 5
+    assert parent.verified_environment_count == 5
+    assert len(set(parent.verified_environments)) == 5
+
+
+def test_variant_creation_keeps_parent(store, engagement):
+    contract = contracts()[0]
+    learner = SpecLearner(store)
+    # A variant is a different procedure for the *same* objective, so the
+    # objective must be shared for lineage to apply at all.
+    objective = "variant lineage"
+    base = learner.submit(
+        _verified_submission(
+            engagement, contract, action="v-base", objective=objective
+        ),
+        tenant_id=TENANT,
+    )
+    changed = _verified_submission(
+        engagement, contract, action="v-next", objective=objective
+    )
+    changed.steps = [ProcedureStep(stage="enumerate", tool="nmap", parameters={"flags": "-A"})]
+    variant = learner.submit(changed, tenant_id=TENANT)
+    assert variant.relation == "variant"
+    assert variant.parent_id == base.record.experience_id
+    parent = store.get(TENANT, base.record.experience_id)
+    assert parent is not None
+    assert parent.superseded_by == variant.record.experience_id
+
+
+def test_repeated_submission_is_idempotent(store, engagement):
+    contract = contracts()[0]
+    learner = SpecLearner(store)
+    submission = _verified_submission(engagement, contract, action="repeat")
+    first = learner.submit(submission, tenant_id=TENANT)
+    second = learner.submit(submission, tenant_id=TENANT)
+    assert second.relation == "duplicate"
+    assert second.record.experience_id == first.record.experience_id

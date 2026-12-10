@@ -173,6 +173,38 @@ class SpecStore:
     def update(self, record: Any) -> Any:
         raise NotImplementedError
 
+    def claim_submission(self, record: Any) -> tuple[Any, bool]:
+        """Atomically claim ``record.submission_key``.
+
+        Returns ``(stored_record, created)``. Exactly one concurrent caller for
+        a given key creates the row; every other caller receives that row with
+        ``created=False``. The decision is made by the database's unique index,
+        not by a lookup the caller did earlier, so a race cannot produce two
+        rows or an uncaught constraint error.
+        """
+        raise NotImplementedError
+
+    def bump_counters(
+        self,
+        tenant_id: str,
+        experience_id: str,
+        *,
+        success: int = 0,
+        failure: int = 0,
+        add_environment: str = "",
+        last_verified_at: str = "",
+        applicability_delta: float = 0.0,
+        state: str = "",
+        failure_condition: str = "",
+    ) -> Any:
+        """Atomically update an experience's aggregate counters.
+
+        A read-modify-write in the caller loses updates when two workers update
+        the same parent, so the increments are applied in one UPDATE. Returns
+        the updated record, or None when it does not exist for this tenant.
+        """
+        raise NotImplementedError
+
     def close(self) -> None:  # pragma: no cover - only the SQLite backend holds a handle
         return None
 
@@ -205,6 +237,46 @@ def _row_values(record: Any) -> tuple:
         record.created_at or _now(),
         _now(),
     )
+
+
+def _apply_counter_changes(
+    record: Any,
+    *,
+    success: int = 0,
+    failure: int = 0,
+    add_environment: str = "",
+    last_verified_at: str = "",
+    applicability_delta: float = 0.0,
+    state: str = "",
+    failure_condition: str = "",
+) -> Any:
+    """Mirror an atomic counter UPDATE onto the in-memory record document.
+
+    The SQL statement is the authority for the counters; this only keeps the
+    JSON document consistent with it inside the same transaction.
+    """
+    record.success_count = int(record.success_count) + int(success)
+    record.failure_count = int(record.failure_count) + int(failure)
+    if add_environment:
+        environments = list(record.verified_environments)
+        if add_environment not in environments:
+            environments.append(add_environment)
+        record.verified_environments = environments
+        record.verified_environment_count = len(environments)
+    if last_verified_at:
+        record.reusability.last_verified_at = last_verified_at
+    if applicability_delta:
+        record.reusability.applicability_confidence = max(
+            0.1,
+            min(0.99, float(record.reusability.applicability_confidence) + applicability_delta),
+        )
+    if state:
+        record.state = state
+    if failure_condition:
+        record.reusability.known_failure_conditions = list(
+            dict.fromkeys([*record.reusability.known_failure_conditions, failure_condition])
+        )[:10]
+    return record
 
 
 _COLUMNS = (
@@ -307,6 +379,122 @@ class _SQLiteSpecStore(SpecStore):
 
     def update(self, record: Any) -> Any:
         return self.save(record)
+
+    def claim_submission(self, record: Any) -> tuple[Any, bool]:
+        values = _row_values(record)
+        placeholders = ", ".join("?" for _ in values)
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute(
+                    f"INSERT INTO {TABLE} ({_COLUMNS}) VALUES ({placeholders}) "
+                    "ON CONFLICT DO NOTHING",
+                    values,
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise SpecStoreUnavailable(
+                    f"could not claim a submission in {self.db_path}: {exc}"
+                ) from exc
+        stored = (
+            self.find_by_submission(record.tenant_id, record.submission_key)
+            if record.submission_key
+            else self.get(record.tenant_id, record.experience_id)
+        )
+        created = stored is not None and stored.experience_id == record.experience_id
+        return (stored or record), created
+
+    def bump_counters(
+        self,
+        tenant_id: str,
+        experience_id: str,
+        *,
+        success: int = 0,
+        failure: int = 0,
+        add_environment: str = "",
+        last_verified_at: str = "",
+        applicability_delta: float = 0.0,
+        state: str = "",
+        failure_condition: str = "",
+    ) -> Any:
+        if not tenant_id:
+            return None
+        # The increments and the document rewrite happen inside one immediate
+        # transaction: no other writer can interleave a read-modify-write, so
+        # no increment is lost.
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                rows = self._conn.execute(
+                    f"SELECT experience_id, record FROM {TABLE} "
+                    "WHERE org_id = ? AND experience_id = ?",
+                    (tenant_id, experience_id),
+                ).fetchall()
+                if not rows:
+                    self._conn.execute("ROLLBACK")
+                    return None
+                record = _record_from_row(rows[0])
+                # The append happens on the locked row, never on the caller's
+                # possibly-stale copy.
+                environments = list(record.verified_environments)
+                if add_environment and add_environment not in environments:
+                    environments.append(add_environment)
+                if add_environment:
+                    self._conn.execute(
+                        f"UPDATE {TABLE} SET "
+                        "success_count = success_count + ?, "
+                        "verified_environment_count = ?, updated_at = ? "
+                        "WHERE org_id = ? AND experience_id = ?",
+                        (
+                            success,
+                            len(environments),
+                            _now(),
+                            tenant_id,
+                            experience_id,
+                        ),
+                    )
+                else:
+                    self._conn.execute(
+                        f"UPDATE {TABLE} SET "
+                        "success_count = success_count + ?, "
+                        "failure_count = failure_count + ?, updated_at = ? "
+                        "WHERE org_id = ? AND experience_id = ?",
+                        (success, failure, _now(), tenant_id, experience_id),
+                    )
+                updated = _apply_counter_changes(
+                    record,
+                    success=success,
+                    failure=failure,
+                    add_environment=add_environment,
+                    last_verified_at=last_verified_at,
+                    applicability_delta=applicability_delta,
+                    state=state,
+                    failure_condition=failure_condition,
+                )
+                self._conn.execute(
+                    f"UPDATE {TABLE} SET record = ?, updated_at = ? "
+                    "WHERE org_id = ? AND experience_id = ?",
+                    (
+                        json.dumps(updated.to_dict(), sort_keys=True),
+                        _now(),
+                        tenant_id,
+                        experience_id,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise SpecStoreUnavailable(
+                    f"could not update counters in {self.db_path}: {exc}"
+                ) from exc
+        return updated
 
     def get(self, tenant_id: str, experience_id: str) -> Any:
         if not tenant_id:
@@ -430,6 +618,95 @@ class _PostgresSpecStore(SpecStore):
 
     def update(self, record: Any) -> Any:
         return self.save(record)
+
+    def claim_submission(self, record: Any) -> tuple[Any, bool]:
+        values = list(_row_values(record))
+        columns = [column.strip() for column in _COLUMNS.split(",")]
+        for name in ("variant_of", "superseded_by"):
+            index = columns.index(name)
+            if not values[index]:
+                values[index] = None
+        placeholders = [
+            "%s::jsonb" if index == _RECORD_POSITION else "%s"
+            for index in range(1, len(values) + 1)
+        ]
+        # The unique partial index on submission_key decides the winner. The
+        # returning clause is empty for a loser, which is then handed the row
+        # the winner wrote -- one statement, no lookup-then-insert race.
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"INSERT INTO {TABLE} ({_COLUMNS}) VALUES ({', '.join(placeholders)}) "
+                "ON CONFLICT (submission_key) WHERE submission_key <> '' DO NOTHING "
+                "RETURNING experience_id",
+                tuple(values),
+            )
+            inserted = cursor.fetchone()
+        if inserted is not None:
+            return record, True
+        stored = self.find_by_submission(record.tenant_id, record.submission_key)
+        return (stored or record), False
+
+    def bump_counters(
+        self,
+        tenant_id: str,
+        experience_id: str,
+        *,
+        success: int = 0,
+        failure: int = 0,
+        add_environment: str = "",
+        last_verified_at: str = "",
+        applicability_delta: float = 0.0,
+        state: str = "",
+        failure_condition: str = "",
+    ) -> Any:
+        if not tenant_id:
+            return None
+        # Lock the row, apply the increments in SQL, then rewrite the document
+        # from the locked row: concurrent workers serialize instead of lost
+        # updating.
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"SELECT experience_id, record FROM {TABLE} "
+                "WHERE org_id = %s AND experience_id = %s FOR UPDATE",
+                (tenant_id, experience_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            record = _record_from_row(row)
+            environments = list(record.verified_environments)
+            if add_environment and add_environment not in environments:
+                environments.append(add_environment)
+            if add_environment:
+                cursor.execute(
+                    f"UPDATE {TABLE} SET success_count = success_count + %s, "
+                    "verified_environment_count = %s, updated_at = NOW() "
+                    "WHERE org_id = %s AND experience_id = %s",
+                    (success, len(environments), tenant_id, experience_id),
+                )
+            else:
+                cursor.execute(
+                    f"UPDATE {TABLE} SET success_count = success_count + %s, "
+                    "failure_count = failure_count + %s, updated_at = NOW() "
+                    "WHERE org_id = %s AND experience_id = %s",
+                    (success, failure, tenant_id, experience_id),
+                )
+            updated = _apply_counter_changes(
+                record,
+                success=success,
+                failure=failure,
+                add_environment=add_environment,
+                last_verified_at=last_verified_at,
+                applicability_delta=applicability_delta,
+                state=state,
+                failure_condition=failure_condition,
+            )
+            cursor.execute(
+                f"UPDATE {TABLE} SET record = %s::jsonb, updated_at = NOW() "
+                "WHERE org_id = %s AND experience_id = %s",
+                (json.dumps(updated.to_dict(), sort_keys=True), tenant_id, experience_id),
+            )
+        return updated
 
     def get(self, tenant_id: str, experience_id: str) -> Any:
         if not tenant_id:
