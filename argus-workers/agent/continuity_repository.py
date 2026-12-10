@@ -68,6 +68,11 @@ AGENT_COMPLETED = "agent_completed"
 #: One broker verdict from the AEE target-only egress boundary. It carries the
 #: destination and decision, never a request body or credential.
 EGRESS_DECISION = "egress_decision"
+#: One step of an outbound network request's lifecycle. The lifecycle phase is
+#: the event's first-class ``phase`` field (attempted/allowed/denied/completed/
+#: failed), not a payload duplicate. Payloads carry the network request identity
+#: and the destination, never a header, body or credential.
+NETWORK_REQUEST = "network_request"
 CONTEXT_SUBMITTED = "context_submitted"
 LLM_DECISION = "llm_decision"
 TOOL_STARTED = "tool_started"
@@ -93,6 +98,7 @@ EVENT_TYPES: tuple[str, ...] = (
     AGENT_STARTED,
     AGENT_COMPLETED,
     EGRESS_DECISION,
+    NETWORK_REQUEST,
     CONTEXT_SUBMITTED,
     LLM_DECISION,
     TOOL_STARTED,
@@ -267,12 +273,87 @@ class ContinuityEvent:
 _ACTION_EVENTS = frozenset({TOOL_STARTED, TOOL_COMPLETED, OBSERVATION_RECORDED})
 
 
+#: Lifecycle phases a ``network_request`` event may carry in its ``phase`` field.
+NETWORK_REQUEST_PHASES: tuple[str, ...] = (
+    "attempted",
+    "allowed",
+    "denied",
+    "completed",
+    "failed",
+)
+
+
+def _validate_network_request(payload: dict, phase: str) -> None:
+    """Phase-specific requirements for a network-request lifecycle event.
+
+    ``attempted`` states only that a request was about to happen, so it needs no
+    decision. A decision phase must carry the verdict it claims, and a terminal
+    phase must carry an outcome: a ``completed`` without one would let a
+    connection that was merely authorized be read back as a success.
+    """
+    if phase not in NETWORK_REQUEST_PHASES:
+        raise ValueError(
+            f"'network_request' events need a lifecycle phase in "
+            f"{', '.join(NETWORK_REQUEST_PHASES)}; got {phase!r}"
+        )
+    request_id = payload.get("network_request_id")
+    if not isinstance(request_id, str) or not request_id:
+        raise ValueError(
+            "'network_request' events must carry a 'network_request_id'"
+        )
+    if phase in ("allowed", "denied"):
+        expected = "allow" if phase == "allowed" else "deny"
+        if payload.get("decision") != expected:
+            raise ValueError(
+                f"a '{phase}' network_request must record decision "
+                f"{expected!r}, not {payload.get('decision')!r}"
+            )
+    elif phase == "attempted":
+        if payload.get("decision") not in (None, ""):
+            raise ValueError(
+                "an 'attempted' network_request precedes the decision; it must "
+                "not carry one"
+            )
+    else:
+        outcome = payload.get("outcome")
+        if not isinstance(outcome, str) or not outcome:
+            raise ValueError(
+                f"a '{phase}' network_request must carry a terminal 'outcome'"
+            )
+    # A destination is either known (host and port) or explicitly unknown; a
+    # fabricated host or port zero is never acceptable.
+    if payload.get("destination_known") is False:
+        for key in ("host", "port"):
+            if payload.get(key) is not None:
+                raise ValueError(
+                    f"an unknown destination must not carry a '{key}'"
+                )
+    else:
+        host = payload.get("host")
+        port = payload.get("port")
+        if not isinstance(host, str) or not host:
+            raise ValueError(
+                "'network_request' events must carry a host string, or "
+                "destination_known=False"
+            )
+        if (
+            not isinstance(port, int)
+            or isinstance(port, bool)
+            or not 1 <= port <= 65535
+        ):
+            raise ValueError(
+                "'network_request' events must carry an integer port in "
+                "1-65535, or destination_known=False"
+            )
+
+
 def _validate(
     engagement_id: str,
     event_type: str,
     tool: str,
     payload: dict,
     action_id: str = "",
+    phase: str = "",
 ) -> None:
     """Reject events that could not be used to recover the interaction."""
     if not engagement_id:
@@ -282,6 +363,8 @@ def _validate(
             f"unknown continuity event type '{event_type}'; expected one of "
             f"{', '.join(EVENT_TYPES)}"
         )
+    if event_type == NETWORK_REQUEST:
+        _validate_network_request(payload, phase)
     if event_type in _TOOL_EVENTS and not tool:
         raise ValueError(f"'{event_type}' events must name the tool they concern")
     if event_type in _ACTION_EVENTS and not action_id:
@@ -353,7 +436,7 @@ class ContinuityJournal:
         already exists instead of journaling the same event twice.
         """
         clean_payload = sanitize_payload(payload, secrets)
-        _validate(engagement_id, event_type, tool, clean_payload, action_id)
+        _validate(engagement_id, event_type, tool, clean_payload, action_id, phase)
         event = ContinuityEvent(
             engagement_id=engagement_id,
             sequence=0,
