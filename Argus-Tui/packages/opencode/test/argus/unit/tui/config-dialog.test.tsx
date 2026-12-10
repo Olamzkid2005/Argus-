@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { testRender, useRenderer } from "@opentui/solid"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, existsSync } from "fs"
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, mkdirSync, existsSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { parse } from "yaml"
@@ -23,7 +23,9 @@ const USER_CONFIG = () => join(dir, "argus-data", "config.yaml")
 const PROJECT_CONFIG = () => join(dir, "project", "argus.config.yaml")
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "argus-config-dialog-"))
+  // realpath: on macOS the temp dir is reached through the /var → /private/var
+  // symlink, and the config writer (correctly) refuses symlinked paths.
+  dir = realpathSync(mkdtempSync(join(tmpdir(), "argus-config-dialog-")))
   mkdirSync(join(dir, "project"), { recursive: true })
   previous = { data: process.env.ARGUS_DATA_DIR, home: process.env.HOME, scope: process.env.ARGUS_SCOPE_MODE }
   process.env.ARGUS_DATA_DIR = join(dir, "argus-data")
@@ -281,6 +283,9 @@ describe("ConfigDialog", () => {
       // A valid multi-entry list is accepted and persisted as an array.
       await typeIntoFocusedInput(app, "*.example.com, api.example.com")
       await press(app, "RETURN")
+      // Expanding the allowlist broadens authorization, so it asks first.
+      await settle(app, "Confirm security-sensitive change")
+      app.mockInput.pressEnter()
       await settle(app, "Saved ✓")
       expect(parse(readFileSync(USER_CONFIG(), "utf-8")).security.scope.allowed_targets).toEqual([
         "*.example.com",

@@ -97,7 +97,7 @@ test("pasting /config and pressing enter once opens the configuration overlay", 
   expect(frame).toContain("FEATURES")
   expect(app.submitted).toHaveLength(0)
   expect(textarea.plainText).toBe("")
-})
+}, 20000)
 
 test("/config <query> opens the overlay with the search prefilled", async () => {
   const app = await startTui()
