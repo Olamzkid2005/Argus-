@@ -154,5 +154,105 @@ blocking the assessment.
 
 `argus spec list | show <id> | stats | recall <objective>` renders the catalogue,
 one experience with its evidence and applicability, and the aggregate state.
-`--json` everywhere. Dashboard: a compact `/spec` TUI command that shells the same
-Python CLI, matching how existing commands delegate.
+`--json` everywhere.
+
+Reads are tenant-scoped. The tenant comes from `--engagement-id` (resolved
+through the engagement record, never trusted as given) or, when the local
+catalogue holds exactly one tenant, from that owner. Anything ambiguous is an
+error, never a global read.
+
+The TUI `/spec [list|stats]` command delegates to the same Python CLI
+(`python -m cli.main spec ... --json`) instead of reading SQLite itself, so the
+dashboard always shows the database the worker uses, whichever backend that is.
+
+## Production integration
+
+`spec.service.attach_spec(agent)` is the one construction path. It reads
+`ARGUS_FF_SPEC_SELF_LEARNING` once, builds the process-wide service, and is
+failure-isolated. Every production `ReActAgent` site uses it: the MCP phase
+planner (`_agentic_plan`), the replan path and its fallback (`_replan`), the
+phase-complete analyser, and `AgentRuntime`. With the flag off nothing is
+constructed, so there is no recall or learning side effect. The flag is off in
+code and on in the example environment (a deployment enables it).
+
+In the agent loop, recall runs before `plan_next_action` (once per objective)
+and learning runs after a concluded execution. Neither is on the authorization
+path: every action still passes scope validation and
+`runtime.engagement_policy.evaluate_execution_gate`.
+
+## Tenant isolation
+
+Every SPEC row carries `org_id`, always derived from `engagements.org_id`
+(`spec/tenancy.py`, reusing `control_plane.intelligence.resolve_authority` in
+PostgreSQL mode and the local engagement store in SQLite mode). The value is
+never taken from a caller, model, tool result or submission field.
+
+- Every store read requires a tenant; an empty tenant returns nothing instead
+  of reading globally.
+- Migration 055 adds the column, tenant indexes, a backfill through the
+  engagement relationship, and a trigger that refuses a row claiming another
+  tenant's engagement or changing tenant after write.
+- Recall, lookup, listing, stats, updates, stale marking and variant
+  operations are all tenant-scoped; lineage never crosses tenants.
+- An unresolved tenant fails closed for cross-engagement recall.
+
+## Canonical verification
+
+A procedure becomes reusable experience only when the evidence the
+*persistence gate* would accept is present: a `reproduced` proof status, the
+complete verifier-identity block (contract id and version, verifier id and
+version, timestamp, real-HTTP attestation) that passes
+`database.verification_provenance.verifier_provenance_error`, a contract that
+exists in the shared catalogue at that version and names that verifier
+(`tools.verification.contracts.check_contract_passed`), and at least one
+captured evidence reference.
+
+A nested `finding["verification"]` dictionary from a tool result contributes
+nothing: the agent reads only the canonical top-level fields the real
+`finding_promoter` writes. SPEC has its own record states, but it never
+weakens the promoter's or the contract's requirements.
+
+## Multi-step procedures
+
+The agent keeps a bounded, redacted action history per objective (every action
+that actually ran, in order, capped at `SPEC_MAX_PROCEDURE_STEPS`). A verified
+finding is associated with the step that produced it (same action id or a
+finding type that step reported); without that association the history stays
+diagnostic. The stored procedure is the ordered window of steps, with the
+proving step named in its rationale. It is informational: it never grants
+scope, permission or a bypass of the execution gate.
+
+## Environment matching limits
+
+- A stored platform/OS/service/version that contradicts a declared current
+  value excludes the entry; equal values are confirmed compatibility.
+- A stored property the current environment does not declare is a
+  *difference*, never a match; an entry that rests only on unknowns is capped
+  in confidence.
+- Essential prerequisites are hard constraints: unconfirmed is not satisfied.
+- Policy filtering maps the procedure's tools to method categories through the
+  registry metadata the engagement policy itself uses, then drops procedures
+  the current policy prohibits. This is supplementary; the execution gate
+  remains authoritative.
+
+## Freshness and stale behaviour
+
+- A verified experience is *fresh* for `reusability.revalidation_days`
+  (default 180) from its authoritative verification timestamp (the latest of
+  the verification instant and the reusability marker; historical dates are
+  never rewritten).
+- Freshness is a hard recall filter: an expired experience is still stored,
+  listed and auditable, but is never presented as currently verified and
+  reusable. A fresh independent verification restores eligibility.
+- A failure of the procedure the agent actually recalled (or of the exact same
+  procedure in the same verified environment) marks it `stale` and lowers its
+  applicability. A failure in another environment, or an unrelated tool
+  failure, does neither.
+
+## Learning reliability
+
+Accepted learning work is drained on orderly shutdown (bounded); work that
+cannot be drained is counted as dropped rather than lost silently. The queue is
+bounded and drops rather than blocking an assessment. Submission-key
+idempotency and counter updates are atomic in the database, so concurrent
+workers neither duplicate a submission nor lose an increment.

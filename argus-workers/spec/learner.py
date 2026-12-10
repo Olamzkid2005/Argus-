@@ -176,9 +176,11 @@ def _proof_is_verified(
 
     from database.verification_provenance import verifier_provenance_error
 
-    provenance_error = verifier_provenance_error(
-        evidence, source_tool=submission.verifier_id or None
-    )
+    # No source_tool is passed: SPEC is not a scanner claiming proof, and the
+    # verifier id is not the finding's source tool. The contract block below is
+    # what identifies the verifier, so the canonical gate judges it on its own
+    # terms (as persistence does for a verifier-produced row).
+    provenance_error = verifier_provenance_error(evidence)
     if provenance_error is not None:
         return False, f"verifier provenance is not canonical: {provenance_error}"
 

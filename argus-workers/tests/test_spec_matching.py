@@ -8,8 +8,6 @@ corrected behaviour.
 
 from __future__ import annotations
 
-import pytest
-
 from spec.matcher import (
     RecallQuery,
     match_experience,

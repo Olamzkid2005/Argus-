@@ -213,12 +213,11 @@ def method_categories_for_tools(tools: list[str]) -> set[str]:
     filter is supplementary to the execution gate, which stays authoritative.
     """
     try:
-        from tool_definitions import TOOLS
-
         from runtime.engagement_policy import (
             _CATEGORY_EXPLOIT_SIGNALS,
             _CATEGORY_PHASES,
         )
+        from tool_definitions import TOOLS
     except Exception:  # noqa: BLE001 - no registry means no extra filtering
         return set()
 
