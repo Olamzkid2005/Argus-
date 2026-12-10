@@ -1,0 +1,467 @@
+"""Durable SPEC storage with the same dual backend as the continuity journal.
+
+* **PostgreSQL** when the process is attached to a database engagement. Rows
+  live in ``spec_experiences`` (migration 055).
+* **SQLite** in local mode, so a standalone run keeps its experience too. The
+  schema is created on first open, mirroring ``agent/continuity_memory.py``.
+
+The stored row is one record: identity and counters are columns (they are
+queried), and the whole sanitized record is a JSON document. That keeps the
+schema additive and lets the record evolve without a migration per field.
+
+Concurrency:
+
+* one logical submission is identified by ``submission_key`` and enforced by a
+  unique index, so a replay is an update of the same row, never a duplicate;
+* a variant insert is a plain insert of a *new* id, so it can never overwrite
+  its parent;
+* the SQLite backend serialises writes with one connection lock and immediate
+  transactions, the Postgres backend relies on row uniqueness.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+import threading
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+TABLE = "spec_experiences"
+
+_SQLITE_SCHEMA = f"""
+    CREATE TABLE IF NOT EXISTS {TABLE} (
+        experience_id TEXT PRIMARY KEY,
+        record_kind TEXT NOT NULL DEFAULT 'experience',
+        category TEXT NOT NULL DEFAULT '',
+        objective TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT 'observed',
+        outcome TEXT NOT NULL DEFAULT 'attempted',
+        source_engagement_id TEXT NOT NULL DEFAULT '',
+        evidence_engagement_id TEXT NOT NULL DEFAULT '',
+        procedure_digest TEXT NOT NULL DEFAULT '',
+        environment_identity TEXT NOT NULL DEFAULT '',
+        submission_key TEXT NOT NULL DEFAULT '',
+        variant_of TEXT NOT NULL DEFAULT '',
+        superseded_by TEXT NOT NULL DEFAULT '',
+        independently_verified INTEGER NOT NULL DEFAULT 0,
+        verified_environment_count INTEGER NOT NULL DEFAULT 0,
+        success_count INTEGER NOT NULL DEFAULT 0,
+        failure_count INTEGER NOT NULL DEFAULT 0,
+        record TEXT NOT NULL DEFAULT '{{}}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_{TABLE}_submission
+        ON {TABLE}(submission_key) WHERE submission_key <> '';
+    CREATE INDEX IF NOT EXISTS idx_{TABLE}_objective
+        ON {TABLE}(objective);
+    CREATE INDEX IF NOT EXISTS idx_{TABLE}_kind_state
+        ON {TABLE}(record_kind, state);
+    CREATE INDEX IF NOT EXISTS idx_{TABLE}_digest
+        ON {TABLE}(procedure_digest);
+"""
+
+
+class SpecStoreUnavailable(RuntimeError):
+    """The experience store cannot be read or written."""
+
+
+def _local_db_path() -> str:
+    explicit = os.getenv("ARGUS_SPEC_DB") or os.getenv("ARGUS_CONTINUITY_DB") or os.getenv(
+        "ARGUS_LOCAL_DB"
+    )
+    if explicit:
+        return explicit
+    try:
+        from pathlib import Path
+
+        directory = Path.home() / ".argus" / "assessments"
+        directory.mkdir(parents=True, exist_ok=True)
+        return str(directory / "assessments.db")
+    except OSError:
+        return ":memory:"
+
+
+def postgres_available() -> bool:
+    """Whether this process should use the PostgreSQL backend."""
+    from database.connection import local_mode_active
+
+    if local_mode_active():
+        return False
+    return bool(os.getenv("DATABASE_URL"))
+
+
+def _now() -> str:
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC).isoformat()
+
+
+class SpecStore:
+    """Abstract experience store."""
+
+    backend = "abstract"
+
+    def save(self, record: Any) -> Any:
+        raise NotImplementedError
+
+    def get(self, experience_id: str) -> Any:
+        raise NotImplementedError
+
+    def find_by_submission(self, submission_key: str) -> Any:
+        raise NotImplementedError
+
+    def query(
+        self,
+        *,
+        category: str = "",
+        objective: str = "",
+        record_kind: str = "",
+        states: tuple[str, ...] = (),
+        procedure_digest: str = "",
+        limit: int = 50,
+    ) -> list[Any]:
+        raise NotImplementedError
+
+    def list_all(self, *, limit: int = 100, offset: int = 0) -> list[Any]:
+        raise NotImplementedError
+
+    def update(self, record: Any) -> Any:
+        raise NotImplementedError
+
+    def close(self) -> None:  # pragma: no cover - only the SQLite backend holds a handle
+        return None
+
+
+def _row_values(record: Any) -> tuple:
+    from spec.models import RECORD_KIND_EXPERIENCE
+
+    return (
+        record.experience_id,
+        record.record_kind or RECORD_KIND_EXPERIENCE,
+        record.category,
+        record.objective,
+        record.state,
+        record.outcome,
+        record.source_engagement_id,
+        record.evidence_engagement_id,
+        record.procedure_digest(),
+        record.environment_identity(),
+        record.submission_key,
+        record.variant_of,
+        record.superseded_by,
+        # A real bool, not 1/0: SQLite stores it as an integer, PostgreSQL
+        # rejects an integer for a BOOLEAN column.
+        bool(record.independently_verified),
+        int(record.verified_environment_count),
+        int(record.success_count),
+        int(record.failure_count),
+        json.dumps(record.to_dict(), sort_keys=True),
+        record.created_at or _now(),
+        _now(),
+    )
+
+
+_COLUMNS = (
+    "experience_id, record_kind, category, objective, state, outcome, "
+    "source_engagement_id, evidence_engagement_id, procedure_digest, "
+    "environment_identity, submission_key, variant_of, superseded_by, "
+    "independently_verified, verified_environment_count, success_count, "
+    "failure_count, record, created_at, updated_at"
+)
+
+
+def _record_from_row(row: Any) -> Any:
+    from spec.models import ExperienceRecord
+
+    payload = row[1]
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    record = ExperienceRecord.from_dict(payload or {})
+    # The columns are authoritative for identity and counters: a record body
+    # written by an older version must not be able to claim a different id.
+    record.experience_id = str(row[0]) or record.experience_id
+    return record
+
+
+class _SQLiteSpecStore(SpecStore):
+    backend = "sqlite"
+
+    def __init__(self, db_path: str | None = None) -> None:
+        self.db_path = db_path or _local_db_path()
+        self._lock = threading.Lock()
+        try:
+            self._conn = sqlite3.connect(
+                self.db_path, check_same_thread=False, isolation_level=None
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._conn.executescript(_SQLITE_SCHEMA)
+        except sqlite3.Error as exc:
+            raise SpecStoreUnavailable(
+                f"could not open the SPEC store at {self.db_path}: {exc}"
+            ) from exc
+
+    def _execute(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            try:
+                return self._conn.execute(sql, params).fetchall()
+            except sqlite3.Error as exc:
+                raise SpecStoreUnavailable(
+                    f"could not access the SPEC store at {self.db_path}: {exc}"
+                ) from exc
+
+    def save(self, record: Any) -> Any:
+        values = _row_values(record)
+        placeholders = ", ".join("?" for _ in values)
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute(
+                    f"INSERT INTO {TABLE} ({_COLUMNS}) VALUES ({placeholders}) "
+                    "ON CONFLICT(experience_id) DO UPDATE SET "
+                    "record=excluded.record, updated_at=excluded.updated_at, "
+                    "state=excluded.state, outcome=excluded.outcome, "
+                    "independently_verified=excluded.independently_verified, "
+                    "verified_environment_count=excluded.verified_environment_count, "
+                    "success_count=excluded.success_count, "
+                    "failure_count=excluded.failure_count, "
+                    "superseded_by=excluded.superseded_by",
+                    values,
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.IntegrityError:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                # A submission key collision is a concurrent duplicate of the
+                # same logical experience: return the stored one, idempotent.
+                existing = self.find_by_submission(record.submission_key)
+                if existing is not None:
+                    return existing
+                raise SpecStoreUnavailable(
+                    f"the SPEC store rejected a duplicate submission for "
+                    f"{record.submission_key!r}"
+                )
+            except sqlite3.Error as exc:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise SpecStoreUnavailable(
+                    f"could not write the SPEC store at {self.db_path}: {exc}"
+                ) from exc
+        return record
+
+    def update(self, record: Any) -> Any:
+        return self.save(record)
+
+    def get(self, experience_id: str) -> Any:
+        rows = self._execute(
+            f"SELECT experience_id, record FROM {TABLE} WHERE experience_id = ?",
+            (experience_id,),
+        )
+        return _record_from_row(rows[0]) if rows else None
+
+    def find_by_submission(self, submission_key: str) -> Any:
+        if not submission_key:
+            return None
+        rows = self._execute(
+            f"SELECT experience_id, record FROM {TABLE} WHERE submission_key = ?",
+            (submission_key,),
+        )
+        return _record_from_row(rows[0]) if rows else None
+
+    def query(
+        self,
+        *,
+        category: str = "",
+        objective: str = "",
+        record_kind: str = "",
+        states: tuple[str, ...] = (),
+        procedure_digest: str = "",
+        limit: int = 50,
+    ) -> list[Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if category:
+            clauses.append("category = ?")
+            params.append(category)
+        if objective:
+            clauses.append("objective = ?")
+            params.append(objective)
+        if record_kind:
+            clauses.append("record_kind = ?")
+            params.append(record_kind)
+        if states:
+            clauses.append(f"state IN ({', '.join('?' for _ in states)})")
+            params.extend(states)
+        if procedure_digest:
+            clauses.append("procedure_digest = ?")
+            params.append(procedure_digest)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        rows = self._execute(
+            f"SELECT experience_id, record FROM {TABLE}{where} "
+            "ORDER BY updated_at DESC LIMIT ?",
+            tuple(params),
+        )
+        return [_record_from_row(row) for row in rows]
+
+    def list_all(self, *, limit: int = 100, offset: int = 0) -> list[Any]:
+        rows = self._execute(
+            f"SELECT experience_id, record FROM {TABLE} "
+            "ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+            (max(1, int(limit)), max(0, int(offset))),
+        )
+        return [_record_from_row(row) for row in rows]
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
+class _PostgresSpecStore(SpecStore):
+    backend = "postgres"
+
+    def _cursor(self):
+        from database.connection import db_cursor
+
+        return db_cursor()
+
+    def save(self, record: Any) -> Any:
+        values = list(_row_values(record))
+        # variant_of and superseded_by are nullable UUID columns: an unset
+        # lineage is NULL, not an empty string (which PostgreSQL would reject).
+        for index in (11, 12):
+            if not values[index]:
+                values[index] = None
+        # Positional columns: the JSON document is passed as a string and cast.
+        placeholders = []
+        for index, _ in enumerate(values, start=1):
+            placeholders.append("%s::jsonb" if index == 18 else "%s")
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"INSERT INTO {TABLE} ({_COLUMNS}) VALUES ({', '.join(placeholders)}) "
+                "ON CONFLICT (experience_id) DO UPDATE SET "
+                "record=EXCLUDED.record, updated_at=EXCLUDED.updated_at, "
+                "state=EXCLUDED.state, outcome=EXCLUDED.outcome, "
+                "independently_verified=EXCLUDED.independently_verified, "
+                "verified_environment_count=EXCLUDED.verified_environment_count, "
+                "success_count=EXCLUDED.success_count, "
+                "failure_count=EXCLUDED.failure_count, "
+                "superseded_by=EXCLUDED.superseded_by",
+                tuple(values),
+            )
+        return record
+
+    def update(self, record: Any) -> Any:
+        return self.save(record)
+
+    def get(self, experience_id: str) -> Any:
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"SELECT experience_id, record FROM {TABLE} WHERE experience_id = %s",
+                (experience_id,),
+            )
+            row = cursor.fetchone()
+        return _record_from_row(row) if row else None
+
+    def find_by_submission(self, submission_key: str) -> Any:
+        if not submission_key:
+            return None
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"SELECT experience_id, record FROM {TABLE} WHERE submission_key = %s",
+                (submission_key,),
+            )
+            row = cursor.fetchone()
+        return _record_from_row(row) if row else None
+
+    def query(
+        self,
+        *,
+        category: str = "",
+        objective: str = "",
+        record_kind: str = "",
+        states: tuple[str, ...] = (),
+        procedure_digest: str = "",
+        limit: int = 50,
+    ) -> list[Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if category:
+            clauses.append("category = %s")
+            params.append(category)
+        if objective:
+            clauses.append("objective = %s")
+            params.append(objective)
+        if record_kind:
+            clauses.append("record_kind = %s")
+            params.append(record_kind)
+        if states:
+            clauses.append(f"state IN ({', '.join('%s' for _ in states)})")
+            params.extend(states)
+        if procedure_digest:
+            clauses.append("procedure_digest = %s")
+            params.append(procedure_digest)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"SELECT experience_id, record FROM {TABLE}{where} "
+                "ORDER BY updated_at DESC LIMIT %s",
+                tuple(params),
+            )
+            rows = cursor.fetchall()
+        return [_record_from_row(row) for row in rows]
+
+    def list_all(self, *, limit: int = 100, offset: int = 0) -> list[Any]:
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"SELECT experience_id, record FROM {TABLE} "
+                "ORDER BY updated_at DESC LIMIT %s OFFSET %s",
+                (max(1, int(limit)), max(0, int(offset))),
+            )
+            rows = cursor.fetchall()
+        return [_record_from_row(row) for row in rows]
+
+
+_store: SpecStore | None = None
+_store_lock = threading.Lock()
+
+
+def get_spec_store(
+    db_path: str | None = None, *, force_backend: str | None = None
+) -> SpecStore:
+    """Return the process-wide store, choosing this process's backend."""
+    backend = force_backend or ("postgres" if postgres_available() else "sqlite")
+    if db_path is not None or force_backend is not None:
+        if backend == "postgres":
+            return _PostgresSpecStore()
+        return _SQLiteSpecStore(db_path)
+    global _store
+    with _store_lock:
+        if _store is None:
+            _store = (
+                _PostgresSpecStore()
+                if backend == "postgres"
+                else _SQLiteSpecStore()
+            )
+        return _store
+
+
+def reset_spec_store() -> None:
+    """Drop the process-wide store (tests, or switching backend)."""
+    global _store
+    with _store_lock:
+        if _store is not None and _store.backend == "sqlite":
+            try:
+                _store.close()
+            except Exception:  # pragma: no cover - best-effort cleanup
+                pass
+        _store = None

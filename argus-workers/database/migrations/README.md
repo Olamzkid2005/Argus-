@@ -6,6 +6,9 @@
 - `002_audit_logging.sql` — Audit logging: audit_log, performance_log
 - `003_webhooks_loop_budgets.sql` — Webhook dispatch: webhooks, loop_budgets
 - `004_*`+ — Higher-numbered migrations (these exist as separate files in this directory)
+- `055_spec_experiences.sql` — SPEC cross-engagement procedure experience and
+  diagnostic history (`spec_experiences`); never an authorization source, and
+  separate from the per-engagement continuity memory in `045`
 
 ## How to Apply
 
