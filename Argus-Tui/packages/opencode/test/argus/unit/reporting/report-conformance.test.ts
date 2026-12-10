@@ -31,8 +31,9 @@ import Ajv from "ajv"
 import addFormats from "ajv-formats"
 
 import { ReportGenerator } from "../../../../src/argus/reporting/generator"
+import type { ReportContentOptions } from "../../../../src/argus/reporting/types"
 import { Confidence, ProofStatus, Severity } from "../../../../src/argus/shared/types"
-import type { NormalizedFinding, ReportContentOptions, VerificationResult } from "../../../../src/argus/shared/types"
+import type { NormalizedFinding, VerificationResult } from "../../../../src/argus/shared/types"
 
 const ENGAGEMENT_ID = "eng-ph-conformance"
 const TARGET = "https://example.com"
@@ -50,8 +51,19 @@ const ajv = new Ajv({ strict: false, allErrors: true, unicodeRegExp: false, logg
 addFormats(ajv)
 const validateSarif = ajv.compile(sarifSchema)
 
-function expectValidSarif(sarifText: string) {
-  const doc = JSON.parse(sarifText)
+interface SarifDocument {
+  $schema: string
+  version: string
+  runs: Array<{
+    automationDetails: { id: string }
+    tool: { driver: { name: string; version: string; rules: Array<{ id: string; shortDescription: { text: string }; fullDescription: { text: string }; helpUri?: string }> } }
+    properties: Record<string, any>
+    results: Array<Record<string, any>>
+  }>
+}
+
+function expectValidSarif(sarifText: string): SarifDocument {
+  const doc = JSON.parse(sarifText) as SarifDocument
   const valid = validateSarif(doc)
   if (!valid) {
     throw new Error(
@@ -279,7 +291,7 @@ describe("P-H cross-format report consistency", () => {
   const findings = canonicalFindings()
   const options = canonicalOptions()
   const { markdown, json, html, sarifText } = allFormats(findings, options)
-  const sarif = JSON.parse(sarifText)
+  const sarif = JSON.parse(sarifText) as SarifDocument
   const sarifResults: any[] = sarif.runs[0].results
   const sarifById = new Map(sarifResults.map((r: any) => [r.properties.findingId, r]))
 
@@ -352,8 +364,11 @@ describe("P-H cross-format report consistency", () => {
     }
     for (const f of findings) {
       const byId = json.findings.find((x: any) => x.id === f.id)
-      // JSON carries the coerced enum value, not the raw malformed value.
-      expect(byId.confidence).toBe(Number(f.confidence))
+      // JSON carries the coerced enum value, not the raw malformed value
+      // (the malformed 99 coerces to INFORMATIONAL = 0, like every format).
+      const raw = Number(f.confidence)
+      const coerced = raw >= 0 && raw <= 5 && Number.isInteger(raw) ? raw : Confidence.INFORMATIONAL
+      expect(byId.confidence).toBe(coerced)
       expect(markdownSection(markdown, f.tool)).toContain(`- **Confidence:** ${confidenceOf(f.id)}`)
     }
   })
@@ -521,12 +536,14 @@ describe("P-H SARIF 2.1.0 conformance", () => {
       expect(ruleIds).toContain(result.ruleId)
       expect(result.message.text).toBeTruthy()
       const rule = doc.runs[0].tool.driver.rules.find((r: any) => r.id === result.ruleId)
-      expect(rule.shortDescription.text).toBeTruthy()
-      expect(rule.fullDescription.text).toBeTruthy()
+      expect(rule).toBeDefined()
+      expect(rule!.shortDescription.text).toBeTruthy()
+      expect(rule!.fullDescription.text).toBeTruthy()
     }
     // CWE-keyed findings (no subtype) get a CWE helpUri; subtype-keyed keep subtype text.
     const cweRule = doc.runs[0].tool.driver.rules.find((r: any) => r.id === "CWE-89")
-    expect(cweRule.helpUri).toBe("https://cwe.mitre.org/data/definitions/89.html")
+    expect(cweRule).toBeDefined()
+    expect(cweRule!.helpUri).toBe("https://cwe.mitre.org/data/definitions/89.html")
     const subtypeRule = doc.runs[0].tool.driver.rules.find((r: any) => r.id === "xss-reflected")
     expect(subtypeRule).toBeTruthy()
   })
