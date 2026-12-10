@@ -158,15 +158,22 @@ class PinnedAsyncTransport:
         #: client can be made to connect to a specific address.
         self.pinned_request = pinned_request
 
+    #: This transport records the observed result of each attempt itself.
+    records_lifecycle = True
+    #: It accepts an explicit address to dial, so it can honor a pin.
+    supports_pinned_connect = True
+
     def supports_pinning(self) -> bool:
         return self.pinned_request is not None
 
     async def request(self, method: str, url: str, **kwargs: Any) -> Any:
+        from runtime.egress_audit import new_network_request_id
         from runtime.egress_authority import (
             EgressAuthority,
             EgressRequest,
             strict_egress_enabled,
         )
+        from tools.verification.http_guard import VerificationBlocked
 
         parsed = self.guard.authorize(url)
         authority = EgressAuthority(getattr(self.guard, "engagement_id", None))
@@ -175,22 +182,65 @@ class PinnedAsyncTransport:
             "https" if url.startswith("https") else "http"
         )
         port = getattr(parsed, "port", None) or (443 if scheme == "https" else 80)
+        # One identity per actual connection attempt. The guard passes the
+        # identity it already recorded lifecycle events under for this hop, so
+        # both sides describe the same attempt instead of inventing two.
+        request_id = str(kwargs.pop("_network_request_id", "") or "") or (
+            new_network_request_id()
+        )
+        # The caller authorized this hop already; its chosen candidate is the
+        # address this attempt must dial.
+        required_address = str(kwargs.pop("_pinned_address", "") or "")
+        strict = strict_egress_enabled()
+        recorder = self.recorder
         verdict = authority.evaluate(
             EgressRequest(host, int(port), scheme, "tcp", source="verification")
         )
         if not verdict.allowed:
-            from tools.verification.http_guard import VerificationBlocked
-
             raise VerificationBlocked(verdict.reason)
-        if not self.supports_pinning() and strict_egress_enabled():
-            from tools.verification.http_guard import VerificationBlocked
-
+        if required_address and required_address not in verdict.addresses:
+            raise VerificationBlocked(
+                f"the pinned address {required_address} is not in the validated "
+                "address set for this destination"
+            )
+        connect_address = required_address or verdict.candidate_address
+        if not self.supports_pinning() and strict:
             raise VerificationBlocked(
                 "strict egress: the injected HTTP client cannot connect to the "
                 "validated pinned address and no enforced broker is available"
             )
-        if self.pinned_request is not None:
-            return await self.pinned_request(
-                self.client, method, url, verdict.candidate_address, **kwargs
+        try:
+            if self.pinned_request is not None:
+                response = await self.pinned_request(
+                    self.client, method, url, connect_address, **kwargs
+                )
+            else:
+                response = await self.client.request(method, url, **kwargs)
+        except Exception as exc:
+            if recorder is not None:
+                recorder.result(
+                    request_id,
+                    outcome="request_failed",
+                    host=host,
+                    port=int(port),
+                    enforcement_source="verification_pinned_transport",
+                    error=exc,
+                    required=False,
+                )
+            raise
+        if recorder is not None:
+            content = getattr(response, "content", None)
+            recorder.result(
+                request_id,
+                outcome="response_received",
+                status_code=getattr(response, "status_code", None),
+                bytes_count=(
+                    len(content) if isinstance(content, (bytes, bytearray, str)) else None
+                ),
+                host=host,
+                port=int(port),
+                peer_address=verdict.candidate_address if self.supports_pinning() else "",
+                enforcement_source="verification_pinned_transport",
+                required=False,
             )
-        return await self.client.request(method, url, **kwargs)
+        return response

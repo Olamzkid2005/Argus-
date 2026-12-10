@@ -314,17 +314,25 @@ async def guarded_request(
     for _hop in range(max_redirects + 1):
         request_id = _request_identity()
         host, port = _host_and_port(current)
+        scheme = urlsplit(current).scheme
         if audit is not None:
             audit.attempted(
                 request_id,
                 host=host,
                 port=port,
-                scheme=urlsplit(current).scheme,
+                scheme=scheme,
                 enforcement_source="verification_http_guard",
                 visibility="http_metadata",
             )
         try:
             guard.authorize(current)
+            from runtime.egress_authority import EgressAuthority, EgressRequest
+
+            hop_verdict = EgressAuthority(
+                getattr(guard, "engagement_id", None)
+            ).evaluate(EgressRequest(host, port, scheme, "tcp", source="verification"))
+            if not hop_verdict.allowed:
+                raise VerificationBlocked(hop_verdict.reason)
         except VerificationBlocked as exc:
             if audit is not None:
                 audit.decision(
@@ -333,7 +341,7 @@ async def guarded_request(
                     reason=exc.reason,
                     host=host,
                     port=port,
-                    scheme=urlsplit(current).scheme,
+                    scheme=scheme,
                     enforcement_source="verification_http_guard",
                     visibility="http_metadata",
                 )
@@ -345,10 +353,28 @@ async def guarded_request(
                 reason="destination authorized by the engagement scope",
                 host=host,
                 port=port,
-                scheme=urlsplit(current).scheme,
+                scheme=scheme,
                 enforcement_source="verification_http_guard",
                 visibility="http_metadata",
             )
+        # The client that actually connects gets the hop identity and the exact
+        # validated candidate, so it dials that address and its records describe
+        # this attempt rather than a second, fabricated one.
+        client_records_lifecycle = bool(
+            getattr(client, "records_lifecycle", False)
+        )
+        if not getattr(client, "supports_pinned_connect", False):
+            from runtime.egress_authority import strict_egress_enabled
+
+            if strict_egress_enabled():
+                # A generic client resolves the destination itself, so the
+                # authorized address and the connected one could differ. Only
+                # a client that can be told which address to dial qualifies.
+                raise VerificationBlocked(
+                    "strict egress: the HTTP client does not support connecting "
+                    "to the validated pinned address and no enforced broker is "
+                    "available"
+                )
         try:
             response = await client.request(
                 request_method,
@@ -358,6 +384,8 @@ async def guarded_request(
                 data=request_data,
                 follow_redirects=False,
                 timeout=timeout,
+                _network_request_id=request_id,
+                _pinned_address=hop_verdict.candidate_address,
             )
         except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
             if audit is not None:
@@ -371,7 +399,10 @@ async def guarded_request(
                     error=exc,
                 )
             raise
-        if audit is not None:
+        if audit is not None and not client_records_lifecycle:
+            # A client that cannot pin also cannot tell us what it connected
+            # to; the guard records only what it authorized, and the
+            # capability report says the path is not connection-enforced.
             content = getattr(response, "content", None)
             audit.result(
                 request_id,
