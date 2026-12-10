@@ -270,8 +270,9 @@ canonical proof block into `OutcomeSubmission.verification_result_id`.
 - its `proof_status` is `reproduced` and matches the submission;
 - the row itself records `reproduced = true`, `supported = true` and
   `completed = true`, and carries no `blocked_reason`;
-- its captured evidence package attests `real_http = true` and agrees with the
-  row's own proof/contract fields;
+- its captured evidence package attests `real_http = true`, carries every
+  proof/contract/verifier identity field, and agrees with the row's own
+  `proof_status`, contract ids/versions, verifier id and verifier version;
 - its `authorization_context.authorized` is `true`;
 - its contract id/version and verifier id/version match the shared catalogue;
 - its `created_at` is a real ISO-8601 instant, and a submitted timestamp that

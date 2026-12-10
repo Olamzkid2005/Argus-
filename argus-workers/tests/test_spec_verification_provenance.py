@@ -404,7 +404,15 @@ def test_production_writer_refs_satisfy_spec(store, contract, monkeypatch):
 
     class Collector:
         def collect(self, finding, reproduction):
+            # The real collector records the proof identity beside the
+            # artifacts; the package must carry it for the validator.
             return {
+                "proof_status": "reproduced",
+                "reproduced": True,
+                "contract_id": contract.contract_id,
+                "contract_version": contract.version,
+                "verifier_id": contract.verifier_id,
+                "verifier_version": contract.verifier_version,
                 "artifacts": [
                     {"path": artifact, "type": "response", "hash": "abc"},
                     {"path": control, "type": "control", "hash": "def"},
@@ -524,3 +532,25 @@ def test_production_writer_refs_satisfy_spec(store, contract, monkeypatch):
     )
     assert not refused.record.is_reusable
     assert "real target" in refused.reason
+
+    # The package's verifier identity must be present and agree with the row.
+    support.RECORDS["vr-prod-1"] = {
+        **row,
+        "evidence": {**row["evidence"], "verifier_version": "9.9.9"},
+    }
+    refused = SpecLearner(store).submit(
+        _submission_from_finding(normalized, action="act-6", persist_row=False),
+        tenant_id=TENANT,
+    )
+    assert not refused.record.is_reusable
+    assert "verifier_version" in refused.reason
+
+    incomplete = dict(row["evidence"])
+    incomplete.pop("verifier_id")
+    support.RECORDS["vr-prod-1"] = {**row, "evidence": incomplete}
+    refused = SpecLearner(store).submit(
+        _submission_from_finding(normalized, action="act-7", persist_row=False),
+        tenant_id=TENANT,
+    )
+    assert not refused.record.is_reusable
+    assert "no verifier_id" in refused.reason

@@ -253,7 +253,9 @@ def validate_record(
 
     # The persisted evidence package records the same facts the row does. When
     # it carries them, they must agree: a caller cannot point at a reproduced
-    # row while submitting the proof fields of a different attempt.
+    # row while submitting the proof fields of a different attempt. Every
+    # identity field must be present, not merely non-contradictory when
+    # supplied, so an incomplete package cannot be mistaken for agreement.
     package = _mapping(record.get("evidence"))
     if not package:
         return "the verification record has no captured evidence package"
@@ -262,14 +264,22 @@ def validate_record(
             "the persisted verification did not attest a real target "
             f"interaction (real_http={package.get('real_http')!r})"
         )
-    for field in ("proof_status", "contract_id", "contract_version"):
+    for field in (
+        "proof_status",
+        "contract_id",
+        "contract_version",
+        "verifier_id",
+        "verifier_version",
+    ):
         packaged = str(package.get(field) or "").strip()
+        if not packaged:
+            return f"the persisted evidence package has no {field}"
         mismatch = (
             packaged.lower() != _value(record, field).lower()
             if field == "proof_status"
             else packaged != _value(record, field)
         )
-        if packaged and mismatch:
+        if mismatch:
             return (
                 f"the persisted evidence package says {field}={packaged!r} "
                 f"but the row says {_value(record, field)!r}"
