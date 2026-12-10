@@ -244,6 +244,14 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # The index is a continuity projection, the consumer is the pre-gate, and
     # the observations it exposes are recorded by the scanning path.
     "test_phase11_observation_reader.py": ("continuity", "orchestrator", "scanning"),
+    # Phase 11 / P-A: the cold reader's first production consumer. The read is a
+    # continuity/memory-validity claim surfaced by the CLI; the hand-off is agent
+    # behaviour and the engagement-isolation assurance is a security claim.
+    "test_phase11_pa_cold_reader_integration.py": (
+        "continuity",
+        "agent",
+        "security",
+    ),
     # Phase 11 / P-C G2: the emission gate's durability. The claim lives in the
     # continuity index, the gate is the orchestrator/scanning hot path, and the
     # suppression decision is a finding-identity (scanning) concern.
