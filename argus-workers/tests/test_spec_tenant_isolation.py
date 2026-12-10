@@ -18,6 +18,7 @@ from spec.learner import OutcomeSubmission
 from spec.models import EnvironmentProfile, ProcedureStep
 from spec.service import SpecService
 from spec.store import _SQLiteSpecStore, reset_spec_store
+from tests import spec_authority_support as support
 from tools.verification.contracts import contracts
 
 TENANT_A = "00000000-0000-0000-0000-00000000c00a"
@@ -65,13 +66,21 @@ def store(db_path):
     return _SQLiteSpecStore(db_path)
 
 
+@pytest.fixture(autouse=True)
+def _authority(monkeypatch):
+    """Serve test-registered verification rows; unknown ids fail closed."""
+    support.install(monkeypatch)
+    yield
+    support.clear()
+
+
 @pytest.fixture()
 def contract():
     return contracts()[0]
 
 
 def _verified(engagement: str, contract, *, action: str = "a-1") -> OutcomeSubmission:
-    return OutcomeSubmission(
+    submission = OutcomeSubmission(
         engagement_id=engagement,
         action_id=action,
         category="privilege-escalation",
@@ -95,6 +104,7 @@ def _verified(engagement: str, contract, *, action: str = "a-1") -> OutcomeSubmi
         independently_verified=True,
         actual_result="obtained root",
     )
+    return support.persist(submission)
 
 
 @pytest.fixture()
@@ -224,6 +234,36 @@ def test_submission_without_tenant_is_refused(store, engagements, contract):
     assert not service.submit_outcome(
         _verified(engagements["a1"], contract), tenant_id=""
     )
+    service.stop()
+
+
+def test_submission_for_an_unresolvable_engagement_is_refused(store, contract):
+    """The caller's tenant never substitutes for an unreadable owner."""
+    service = SpecService(store)
+    decision = service.learn_now(
+        tenant_id=TENANT_A,
+        submission=_verified("ENG-not-in-this-store", contract, action="ghost"),
+    )
+    assert not decision.recorded
+    assert decision.record is None
+    assert "could not be resolved" in decision.reason
+    assert store.list_all(TENANT_A) == []
+    service.stop()
+
+
+def test_unresolvable_evidence_owner_is_refused(store, engagements, contract):
+    """A different evidence engagement must resolve; unknown is not permission."""
+    submission = _verified(engagements["a1"], contract, action="ghost-evidence")
+    # The row and the submission agree on a ghost engagement: the only thing
+    # that can decide ownership is the resolver, and it cannot.
+    submission.evidence_engagement_id = "ENG-ghost-evidence"
+    support.RECORDS[submission.verification_result_id]["engagement_id"] = (
+        submission.evidence_engagement_id
+    )
+    service = SpecService(store)
+    decision = service.learn_now(tenant_id=TENANT_A, submission=submission)
+    assert not (decision.record and decision.record.is_reusable)
+    assert "could not be resolved" in decision.reason
     service.stop()
 
 

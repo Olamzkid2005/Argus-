@@ -259,28 +259,47 @@ workers neither duplicate a submission nor lose an increment.
 
 ## Authoritative persisted verification (remediation)
 
-The verification path now carries the authoritative `verification_results.id`
+The verification path carries the authoritative `verification_results.id`
 onto the promoted finding (`tools/verification_agent.py`) and through the
-canonical proof block into `OutcomeSubmission.verification_result_id`. When a
-submission cites that id, `spec/verification_authority.py` loads the row and
-checks, against the *persisted* record rather than the caller's copy:
+canonical proof block into `OutcomeSubmission.verification_result_id`.
+`spec/verification_authority.py` loads that row and checks, against the
+*persisted* record rather than the caller's copy:
 
 - it exists in the authoritative verification store;
 - its `engagement_id` is the submitting/evidence engagement;
 - its `proof_status` is `reproduced` and matches the submission;
+- the row itself records `reproduced = true`, `supported = true` and
+  `completed = true`, and carries no `blocked_reason`;
+- its captured evidence package attests `real_http = true` and agrees with the
+  row's own proof/contract fields;
+- its `authorization_context.authorized` is `true`;
 - its contract id/version and verifier id/version match the shared catalogue;
-- its verification timestamp is a real instant;
-- every cited evidence reference belongs to that row.
+- its `created_at` is a real ISO-8601 instant, and a submitted timestamp that
+  is present is itself a real instant (the two record different events --
+  reproduction versus persistence -- so they are not required to be equal);
+- every cited evidence reference belongs to that row. The row's captured
+  references are its `evidence_refs`, its `control_refs` and the paths of its
+  persisted `artifacts` records.
 
-A cited id that is missing, unreadable or disagrees fails closed: the
-submission is recorded as diagnostic history at most and never becomes
-reusable. The canonical verifier-provenance checks described above remain in
-force on top of this record check; they are complementary, not replacements.
+**A verification id is required.** `VerificationAgent._persist_result()`
+returns an empty id when persistence fails and the verification flow
+continues; a proof that cites no id is therefore a claim, not experience. An
+id-less submission is refused for reuse (diagnostic history at most) instead
+of falling back to the submitted metadata bundle. The same applies to a cited
+id that is missing, unreadable or disagrees. The canonical verifier-provenance
+checks described above remain in force on top of the record check; they are
+complementary, not replacements.
+
+**The row owns the refs the promoter emits.** `VerificationAgent` persists the
+same canonical artifact paths it passes to `promote_finding()`, so the
+authoritative row can own the references a production submission cites. The
+validator also resolves references against the persisted `artifacts` paths,
+covering rows written before that alignment.
 
 **Local-mode limitation.** The supported SQLite local schema does not contain
-`verification_results`; the PostgreSQL engagement store is the authority. A
-local submission that cites a verification id therefore fails closed
-(`VerificationRecordUnavailable`) rather than inventing a local trust
+`verification_results`; the PostgreSQL engagement store is the authority. Every
+local submission therefore fails closed (`VerificationRecordUnavailable`) at
+the reusable-experience boundary rather than inventing a local trust
 mechanism. Local mode can still record diagnostic history. It cannot promote
 an experience to reusable from local data alone. Deployments that require
 local reusable experience must run SPEC against PostgreSQL.
@@ -293,10 +312,14 @@ it with the tenant supplied by the service. A resolved disagreement refuses the
 entire write (no reusable *and* no diagnostic row under the wrong tenant). An
 empty tenant is refused, not treated as "all tenants".
 
-`_tenant_owns_evidence()` no longer treats an unresolved owner as acceptable:
-an evidence engagement that cannot be resolved authoritatively is a refusal,
-and its owner must equal the submitting engagement's tenant. Evidence from a
-different engagement is never accepted on the submitting engagement's word.
+**An unresolved owner is a refusal.** If the authority cannot be read, the
+learner does not substitute the caller-supplied tenant; the submission is
+refused (`the tenant of the submission engagement could not be resolved`).
+`_tenant_owns_evidence()` applies the same rule to the evidence engagement,
+including when it is the same engagement as the submission: an unresolved
+owner is never treated as permission, and its owner must equal the submitting
+engagement's tenant. Evidence from a different engagement is never accepted on
+the submitting engagement's word.
 
 **Enforcement in both backends.** Migration 055's PostgreSQL trigger now
 requires both `source_engagement_id` and `evidence_engagement_id` to name an

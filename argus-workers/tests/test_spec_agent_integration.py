@@ -21,6 +21,7 @@ from spec.learner import OutcomeSubmission
 from spec.models import EnvironmentProfile
 from spec.service import SpecService
 from spec.store import _SQLiteSpecStore, reset_spec_store
+from tests import spec_authority_support as support
 from tools.verification.contracts import contracts
 
 TENANT = "00000000-0000-0000-0000-00000000e001"
@@ -34,6 +35,14 @@ def db_path(tmp_path, monkeypatch):
     reset_spec_store()
     yield path
     reset_spec_store()
+
+
+@pytest.fixture(autouse=True)
+def _authority(monkeypatch):
+    """Serve test-registered verification rows; unknown ids fail closed."""
+    support.install(monkeypatch)
+    yield
+    support.clear()
 
 
 @pytest.fixture()
@@ -83,9 +92,9 @@ def _seed_verified(
     category: str = "privilege-escalation",
     tools: list[str] | None = None,
 ):
-    decision = service.learn_now(
-        tenant_id=TENANT,
-        submission=OutcomeSubmission(
+    decision = support.learn(
+        service,
+        OutcomeSubmission(
             engagement_id=engagement,
             action_id="past-1",
             category=category,
@@ -98,6 +107,7 @@ def _seed_verified(
             independently_verified=True,
             **_verified_fields(contract),
         ),
+        tenant_id=TENANT,
     )
     return decision.record
 
@@ -222,9 +232,9 @@ def test_verified_agent_outcome_becomes_available_to_a_later_session(
 ):
     """The loop's submission path, with real verifier proof, is recalled later."""
     service_a = SpecService(store)
-    service_a.learn_now(
-        tenant_id=TENANT,
-        submission=OutcomeSubmission(
+    support.learn(
+        service_a,
+        OutcomeSubmission(
             engagement_id=engagement,
             action_id="act-verified",
             category="sqli",
@@ -237,6 +247,7 @@ def test_verified_agent_outcome_becomes_available_to_a_later_session(
             independently_verified=True,
             **_verified_fields(contract),
         ),
+        tenant_id=TENANT,
     )
 
     service_b = SpecService(store)

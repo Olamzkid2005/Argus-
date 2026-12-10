@@ -27,6 +27,7 @@ from spec.learner import OutcomeSubmission
 from spec.models import EnvironmentProfile, ProcedureStep
 from spec.service import SpecService
 from spec.store import _SQLiteSpecStore, reset_spec_store
+from tests import spec_authority_support as support
 from tools.verification.contracts import contracts
 
 TENANT = "00000000-0000-0000-0000-00000000b001"
@@ -45,6 +46,14 @@ def db_path(tmp_path, monkeypatch):
 @pytest.fixture()
 def store(db_path):
     return _SQLiteSpecStore(db_path)
+
+
+@pytest.fixture(autouse=True)
+def _authority(monkeypatch):
+    """Serve test-registered verification rows; unknown ids fail closed."""
+    support.install(monkeypatch)
+    yield
+    support.clear()
 
 
 @pytest.fixture()
@@ -76,7 +85,7 @@ def engagements(db_path):
 
 def _procedure(environment: EnvironmentProfile, *, engagement: str, action: str,
                contract) -> OutcomeSubmission:
-    return OutcomeSubmission(
+    submission = OutcomeSubmission(
         engagement_id=engagement,
         action_id=action,
         category="authentication-weakness",
@@ -103,6 +112,9 @@ def _procedure(environment: EnvironmentProfile, *, engagement: str, action: str,
         actual_result="authenticated as admin",
         state_change="session cookie obtained",
     )
+    # Reusable experience requires the persisted verification row the production
+    # path writes; register the row this submission cites.
+    return support.persist(submission)
 
 
 def test_engagement_b_reuses_engagement_a_experience(store, contract, engagements):

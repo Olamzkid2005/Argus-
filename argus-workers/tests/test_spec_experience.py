@@ -24,6 +24,7 @@ from spec.models import (
 )
 from spec.service import SpecService
 from spec.store import SpecStore, _SQLiteSpecStore
+from tests import spec_authority_support as support
 from tools.verification.contracts import contracts
 
 #: The tenant every test engagement belongs to.
@@ -31,8 +32,27 @@ TENANT = "00000000-0000-0000-0000-00000000a001"
 
 
 @pytest.fixture()
-def store(tmp_path) -> SpecStore:
-    return _SQLiteSpecStore(str(tmp_path / "spec.db"))
+def db_path(tmp_path, monkeypatch) -> str:
+    """Local store path with real engagements the tenant resolver can read."""
+    path = str(tmp_path / "spec.db")
+    monkeypatch.setenv("ARGUS_SPEC_DB", path)
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    support.seed_engagement(path, "ENG-a", TENANT)
+    support.seed_engagement(path, "ENG-b", TENANT)
+    return path
+
+
+@pytest.fixture()
+def store(db_path) -> SpecStore:
+    return _SQLiteSpecStore(db_path)
+
+
+@pytest.fixture(autouse=True)
+def _authority(monkeypatch):
+    """Serve test-registered verification rows; unknown ids fail closed."""
+    support.install(monkeypatch)
+    yield
+    support.clear()
 
 
 @pytest.fixture()
@@ -41,19 +61,15 @@ def service(store) -> SpecService:
 
 
 @pytest.fixture()
-def engagement(tmp_path, monkeypatch) -> str:
-    """A real local engagement owned by TENANT, and its id.
+def engagement(db_path) -> str:
+    """A second real local engagement owned by TENANT, and its id.
 
     Recall resolves the tenant from the engagement record (never from the
     caller), so the tests provide a real record rather than passing a tenant in.
     """
     from database.sqlite_backend import SQLiteEngagementRepo
 
-    db_path = str(tmp_path / "spec.db")
-    monkeypatch.setenv("ARGUS_SPEC_DB", db_path)
-    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
-    repo = SQLiteEngagementRepo(db_path)
-    created = repo.create(
+    created = SQLiteEngagementRepo(db_path).create(
         {
             "org_id": TENANT,
             "target": "https://example.com",
@@ -79,7 +95,7 @@ def verified_submission(
     environment: EnvironmentProfile | None = None,
     tools: list[str] | None = None,
 ) -> OutcomeSubmission:
-    return OutcomeSubmission(
+    submission = OutcomeSubmission(
         engagement_id=engagement,
         action_id=action,
         category=category,
@@ -108,6 +124,9 @@ def verified_submission(
         actual_result="obtained a shell as www-data",
         state_change="uid changed from 1000 to 33",
     )
+    # Reusable experience requires the verification row the production path
+    # persisted; local mode has no table, so the test registers that row.
+    return support.persist(submission)
 
 
 # ── Recording ─────────────────────────────────────────────────────────────
@@ -663,6 +682,10 @@ def test_shutdown_counts_undrained_work_instead_of_losing_it_silently(
 ):
     service = SpecService(store, queue_size=8)
     monkeypatch.setattr(service, "learn_now", lambda *a, **k: None)
+    # No worker: the jobs stay queued, so a zero drain bound genuinely cannot
+    # consume them. Letting a worker race the zero timeout made the assertion
+    # depend on scheduling (one job could finish before stop() looked).
+    monkeypatch.setattr(service, "_ensure_worker", lambda: None)
     for index in range(2):
         assert service.submit_outcome(
             tenant_id=TENANT,

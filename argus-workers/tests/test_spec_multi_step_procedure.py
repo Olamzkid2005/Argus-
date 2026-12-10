@@ -26,6 +26,7 @@ from agent.react_agent import ReActAgent
 from agent.tool_registry import ToolRegistry
 from spec.service import SpecService
 from spec.store import _SQLiteSpecStore, reset_spec_store
+from tests import spec_authority_support as support
 from tools.verification.contracts import contracts
 
 TENANT = "00000000-0000-0000-0000-0000000000a7"
@@ -64,6 +65,14 @@ def engagement(db_path, monkeypatch) -> str:
 @pytest.fixture()
 def service(db_path):
     return SpecService(_SQLiteSpecStore(db_path), queue_size=32)
+
+
+@pytest.fixture(autouse=True)
+def _authority(monkeypatch):
+    """Serve test-registered verification rows; unknown ids fail closed."""
+    support.install(monkeypatch)
+    yield
+    support.clear()
 
 
 @pytest.fixture()
@@ -117,7 +126,15 @@ def _agent(service, engagement, contract, *, verified_step: str | None, finding_
         calls.append("sqlmap")
         findings = []
         if verified_step == "sqlmap":
-            findings = [_verified_finding(contract, finding_type=finding_type)]
+            # The production verification path persists a result first and the
+            # promoted finding carries its id; local mode cannot, so register
+            # the row the real verifier would have written.
+            findings = [
+                support.register_finding(
+                    _verified_finding(contract, finding_type=finding_type),
+                    engagement_id=engagement,
+                )
+            ]
         return AgentResult(
             tool="sqlmap",
             success=True,

@@ -25,14 +25,35 @@ from spec.models import (
 )
 from spec.service import SpecService
 from spec.store import _SQLiteSpecStore
+from tests import spec_authority_support as support
 from tools.verification.contracts import contracts
 
 TENANT = "00000000-0000-0000-0000-0000000000fa"
+OTHER_TENANT = "00000000-0000-0000-0000-0000000000fb"
 
 
 @pytest.fixture()
-def store(tmp_path):
-    return _SQLiteSpecStore(str(tmp_path / "spec-stale.db"))
+def db_path(tmp_path, monkeypatch):
+    path = str(tmp_path / "spec-stale.db")
+    monkeypatch.setenv("ARGUS_SPEC_DB", path)
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    support.seed_engagement(path, "ENG-a", TENANT)
+    support.seed_engagement(path, "ENG-b", TENANT)
+    support.seed_engagement(path, "ENG-other", OTHER_TENANT)
+    return path
+
+
+@pytest.fixture()
+def store(db_path):
+    return _SQLiteSpecStore(db_path)
+
+
+@pytest.fixture(autouse=True)
+def _authority(monkeypatch):
+    """Serve test-registered verification rows; unknown ids fail closed."""
+    support.install(monkeypatch)
+    yield
+    support.clear()
 
 
 @pytest.fixture()
@@ -41,7 +62,7 @@ def contract():
 
 
 def _verified(contract, *, engagement="ENG-a", action="a-1", objective="escalate privileges"):
-    return OutcomeSubmission(
+    submission = OutcomeSubmission(
         engagement_id=engagement,
         action_id=action,
         category="privilege-escalation",
@@ -64,6 +85,7 @@ def _verified(contract, *, engagement="ENG-a", action="a-1", objective="escalate
         verification_result="CONFIRMED",
         independently_verified=True,
     )
+    return support.persist(submission)
 
 
 # ── #9 failure-driven ────────────────────────────────────────────────

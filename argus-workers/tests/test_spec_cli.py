@@ -18,6 +18,7 @@ from spec.learner import OutcomeSubmission
 from spec.models import EnvironmentProfile
 from spec.service import SpecService
 from spec.store import _SQLiteSpecStore, reset_spec_store
+from tests import spec_authority_support as support
 from tools.verification.contracts import contracts
 
 TENANT = "00000000-0000-0000-0000-00000000d001"
@@ -33,6 +34,14 @@ def db_path(tmp_path, monkeypatch):
     reset_spec_store()
     yield path
     reset_spec_store()
+
+
+@pytest.fixture(autouse=True)
+def _authority(monkeypatch):
+    """Serve test-registered verification rows; unknown ids fail closed."""
+    support.install(monkeypatch)
+    yield
+    support.clear()
 
 
 @pytest.fixture()
@@ -51,9 +60,9 @@ def seeded(db_path, engagement):
     store = _SQLiteSpecStore(db_path)
     service = SpecService(store)
     contract = contracts()[0]
-    decision = service.learn_now(
-        tenant_id=TENANT,
-        submission=OutcomeSubmission(
+    decision = support.learn(
+        service,
+        OutcomeSubmission(
             engagement_id=engagement,
             action_id="cli-1",
             category="misconfiguration",
@@ -72,6 +81,7 @@ def seeded(db_path, engagement):
             verification_result="CONFIRMED",
             independently_verified=True,
         ),
+        tenant_id=TENANT,
     )
     service.stop()
     return decision.record.experience_id

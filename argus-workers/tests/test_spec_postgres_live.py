@@ -104,6 +104,10 @@ def test_migration_is_idempotent(migrated):
 
 def test_verified_experience_round_trips(store, engagement):
     contract = contracts()[0]
+    artifact = "evidence/pg/proof.json"
+    result_id, refs = _record_verification(
+        engagement, contract, finding_id="FIND-round-trip", artifact=artifact
+    )
     service = SpecService(store)
     decision = service.learn_now(
         tenant_id=TENANT,
@@ -122,7 +126,9 @@ def test_verified_experience_round_trips(store, engagement):
             verifier_version=contract.verifier_version,
             verification_timestamp="2026-12-01T00:00:00+00:00",
             real_http=True,
-            evidence_refs=["evidence/pg/proof.json"],
+            evidence_refs=refs,
+            verification_result_id=result_id,
+            evidence_engagement_id=engagement,
             verification_result="CONFIRMED",
             independently_verified=True,
         )
@@ -131,12 +137,15 @@ def test_verified_experience_round_trips(store, engagement):
     loaded = store.get(TENANT, decision.record.experience_id)
     assert loaded is not None
     assert loaded.objective == "writable sudoers entry"
-    assert loaded.evidence_refs == ["evidence/pg/proof.json"]
+    assert loaded.evidence_refs == refs
     assert loaded.is_reusable
 
 
 def test_submission_is_idempotent_in_postgres(store, engagement):
     contract = contracts()[0]
+    result_id, refs = _record_verification(
+        engagement, contract, finding_id="FIND-dup", artifact="evidence/pg/sqli.json"
+    )
     service = SpecService(store)
     submission = OutcomeSubmission(
         engagement_id=engagement,
@@ -151,7 +160,9 @@ def test_submission_is_idempotent_in_postgres(store, engagement):
         verification_contract_version=contract.version,
         verifier_id=contract.verifier_id,
         verifier_version=contract.verifier_version,
-        evidence_refs=["evidence/pg/sqli.json"],
+        evidence_refs=refs,
+        verification_result_id=result_id,
+        evidence_engagement_id=engagement,
         verification_result="CONFIRMED",
         independently_verified=True,
     )
@@ -174,6 +185,12 @@ def test_variant_lineage_persists_in_postgres(store, engagement):
     service = SpecService(store)
 
     def submit(action: str, tools: list[str]) -> str:
+        result_id, refs = _record_verification(
+            engagement,
+            contract,
+            finding_id=f"FIND-{action}",
+            artifact=f"evidence/pg/{action}-idor.json",
+        )
         return service.learn_now(
             tenant_id=TENANT,
             submission=OutcomeSubmission(
@@ -191,7 +208,9 @@ def test_variant_lineage_persists_in_postgres(store, engagement):
                 verifier_version=contract.verifier_version,
                 verification_timestamp="2026-12-01T00:00:00+00:00",
                 real_http=True,
-                evidence_refs=["evidence/pg/idor.json"],
+                evidence_refs=refs,
+                verification_result_id=result_id,
+                evidence_engagement_id=engagement,
                 verification_result="CONFIRMED",
                 independently_verified=True,
             )
@@ -208,6 +227,199 @@ def test_variant_lineage_persists_in_postgres(store, engagement):
     # The UUID lineage columns round-trip, not just the JSON document.
     rows = store.query(TENANT, procedure_digest=variant.procedure_digest(), limit=5)
     assert rows and rows[0].variant_of == parent_id
+
+
+def _record_verification(
+    engagement: str,
+    contract,
+    *,
+    finding_id: str,
+    artifact: str,
+    reproduced: bool = True,
+    real_http: bool = True,
+    authorized: bool = True,
+) -> tuple[str, list[str]]:
+    """Write a real ``verification_results`` row through the production writer."""
+    from database.repositories.verification_repository import VerificationRepository
+
+    control = f"{artifact}.control"
+    result_id = VerificationRepository().record(
+        engagement_id=engagement,
+        finding_id=finding_id,
+        target="https://spec-pg.example.com",
+        contract=contract,
+        proof_status="reproduced" if reproduced else "not_reproduced",
+        reproduced=reproduced,
+        supported=True,
+        completed=True,
+        evidence_refs=[artifact],
+        control_refs=[control],
+        evidence={
+            "proof_status": "reproduced" if reproduced else "not_reproduced",
+            "reproduced": reproduced,
+            "real_http": real_http,
+            "contract_id": contract.contract_id,
+            "contract_version": contract.version,
+            "verifier_id": contract.verifier_id,
+            "verifier_version": contract.verifier_version,
+            "artifacts": [
+                {"path": artifact, "type": "response", "hash": "0000000000000000"}
+            ],
+        },
+        authorization_context={
+            "authorized": authorized,
+            "reason": "" if authorized else "out of scope",
+        },
+    )
+    assert result_id, "the production writer did not persist the verification"
+    return str(result_id), [artifact, control]
+
+
+def _verified_from_row(
+    engagement: str,
+    contract,
+    *,
+    action: str,
+    result_id: str,
+    refs: list[str],
+) -> OutcomeSubmission:
+    return OutcomeSubmission(
+        engagement_id=engagement,
+        action_id=action,
+        category=contract.category,
+        objective="a persisted verification backs reusable experience",
+        tool="verification_agent",
+        tool_sequence=["verification_agent"],
+        environment=EnvironmentProfile(platform="linux"),
+        proof_status="reproduced",
+        verification_contract_id=contract.contract_id,
+        verification_contract_version=contract.version,
+        verifier_id=contract.verifier_id,
+        verifier_version=contract.verifier_version,
+        verification_timestamp="2026-12-01T00:00:00+00:00",
+        real_http=True,
+        evidence_refs=list(refs),
+        verification_result_id=result_id,
+        source_tool="verification_agent",
+        evidence_engagement_id=engagement,
+        verification_result="CONFIRMED",
+        independently_verified=True,
+    )
+
+
+def test_real_persisted_verification_backs_reusable_experience(store, engagement):
+    """End to end: real writer row → real loader → SPEC reusable experience.
+
+    The artifact refs the row owns are exactly the refs the submission cites;
+    the row itself records reproduced/supported/completed, a real-HTTP
+    attestation and an authorized context.
+    """
+    contract = contracts()[0]
+    artifact = f"evidence/pg/{engagement}/response.json"
+    result_id, refs = _record_verification(
+        engagement, contract, finding_id="FIND-e2e", artifact=artifact
+    )
+    service = SpecService(store)
+    decision = service.learn_now(
+        tenant_id=TENANT,
+        submission=_verified_from_row(
+            engagement, contract, action="e2e-accept", result_id=result_id, refs=refs
+        ),
+    )
+    assert decision.record is not None
+    assert decision.record.is_reusable
+    assert decision.record.verification_result_id == result_id
+    service.stop()
+
+
+def test_contradictory_persisted_row_refuses_the_same_submission(store, engagement):
+    """The authoritative row decides; the submitted bundle cannot override it."""
+    contract = contracts()[0]
+    service = SpecService(store)
+    artifact = f"evidence/pg/{engagement}/refused.json"
+
+    not_reproduced, refs = _record_verification(
+        engagement,
+        contract,
+        finding_id="FIND-not-reproduced",
+        artifact=artifact,
+        reproduced=False,
+    )
+    decision = service.learn_now(
+        tenant_id=TENANT,
+        submission=_verified_from_row(
+            engagement,
+            contract,
+            action="e2e-not-reproduced",
+            result_id=not_reproduced,
+            refs=refs,
+        ),
+    )
+    assert not decision.record.is_reusable
+    assert "reproduction" in decision.reason
+
+    unauthorized, refs = _record_verification(
+        engagement,
+        contract,
+        finding_id="FIND-unauthorized",
+        artifact=artifact,
+        authorized=False,
+    )
+    decision = service.learn_now(
+        tenant_id=TENANT,
+        submission=_verified_from_row(
+            engagement,
+            contract,
+            action="e2e-unauthorized",
+            result_id=unauthorized,
+            refs=refs,
+        ),
+    )
+    assert not decision.record.is_reusable
+    assert "authorized" in decision.reason
+
+    injected, refs = _record_verification(
+        engagement,
+        contract,
+        finding_id="FIND-injected",
+        artifact=artifact,
+        real_http=False,
+    )
+    decision = service.learn_now(
+        tenant_id=TENANT,
+        submission=_verified_from_row(
+            engagement,
+            contract,
+            action="e2e-injected",
+            result_id=injected,
+            refs=refs,
+        ),
+    )
+    assert not decision.record.is_reusable
+    assert "real target" in decision.reason or "real-HTTP" in decision.reason
+    service.stop()
+
+
+def test_a_foreign_evidence_reference_is_refused(store, engagement):
+    """Citing a path the row does not own is not provenance."""
+    contract = contracts()[0]
+    result_id, refs = _record_verification(
+        engagement, contract, finding_id="FIND-foreign", artifact="evidence/owned.json"
+    )
+    service = SpecService(store)
+    decision = service.learn_now(
+        tenant_id=TENANT,
+        submission=_verified_from_row(
+            engagement,
+            contract,
+            action="e2e-foreign",
+            result_id=result_id,
+            refs=[*refs, "evidence/someone-elses.json"],
+        ),
+    )
+    assert not decision.record.is_reusable
+    assert "does not belong" in decision.reason
+    service.stop()
 
 
 def test_prohibited_method_never_authorizes(store):
@@ -228,6 +440,12 @@ def test_prohibited_method_never_authorizes(store):
 def _verified_submission(
     engagement: str, contract, *, action: str = "conc-1", objective: str = ""
 ) -> OutcomeSubmission:
+    result_id, refs = _record_verification(
+        engagement,
+        contract,
+        finding_id=f"FIND-{action}",
+        artifact=f"evidence/pg/{action}.json",
+    )
     return OutcomeSubmission(
         engagement_id=engagement,
         action_id=action,
@@ -246,7 +464,9 @@ def _verified_submission(
         verifier_version=contract.verifier_version,
         verification_timestamp="2026-12-01T00:00:00+00:00",
         real_http=True,
-        evidence_refs=["evidence/pg/conc.json"],
+        evidence_refs=refs,
+        verification_result_id=result_id,
+        evidence_engagement_id=engagement,
         verification_result="CONFIRMED",
         independently_verified=True,
     )
@@ -300,19 +520,22 @@ def test_concurrent_instances_do_not_lose_parent_counters(store, engagement):
     parent_id = base.record.experience_id
 
     barrier = threading.Barrier(4)
-
-    def verify(index: int):
+    submissions = []
+    for index in range(4):
         submission = _verified_submission(
             engagement, contract, action=f"env-{index}", objective=objective
         )
         submission.environment = EnvironmentProfile(
             platform="linux", operating_system=f"distro-{index}"
         )
+        submissions.append(submission)
+
+    def verify(submission):
         barrier.wait(timeout=10)
         return learner.submit(submission, tenant_id=TENANT)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        [future.result() for future in [pool.submit(verify, i) for i in range(4)]]
+        [future.result() for future in [pool.submit(verify, s) for s in submissions]]
 
     parent = store.get(TENANT, parent_id)
     assert parent is not None  # never deleted
