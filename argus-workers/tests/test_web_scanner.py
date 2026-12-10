@@ -12,6 +12,7 @@ Note on session mocking:
 """
 
 import threading
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -151,13 +152,22 @@ class TestConnectionErrors:
     def test_ssl_error_retries(self):
         """On SSLError, scanner reports finding and retries without SSL."""
         scanner = WebScanner()
+        # The request is authorized for this test host; the transport below is
+        # what fails, which is the behavior under test.
+        scanner._pin_destination = lambda method, url: SimpleNamespace(
+            allowed=True,
+            reason="test",
+            addresses=("127.0.0.1",),
+            candidate_address="127.0.0.1",
+            scope_rule="hostname",
+        )
         import requests
 
         ssl_err = Mock(
             side_effect=requests.exceptions.SSLError("SSL: CERTIFICATE_VERIFY_FAILED")
         )
 
-        with patch.object(scanner.session, "get", ssl_err):
+        with patch("requests.Session.request", ssl_err):
             # scan() internally calls _add_finding which routes to builder
             scanner.scan("https://example.com")
 
@@ -616,6 +626,15 @@ class TestSessionPoolConcurrency:
         scanner.target_url = "https://example.com"
         scanner._ensure_pool()
 
+        # The pool tests exercise session bookkeeping against a faked
+        # transport; the host is admitted here so the egress authority does
+        # not short-circuit the request before the pool is used.
+        _verdict = SimpleNamespace(
+            allowed=True, reason="test", addresses=("127.0.0.1",), candidate_address="127.0.0.1"
+        )
+        _pin = scanner._pin_destination
+        scanner._pin_destination = lambda method, url: _verdict
+
         used_session_ids = []
         lock = threading.Lock()
 
@@ -687,6 +706,9 @@ class TestSessionPoolConcurrency:
         scanner = WebScanner()
         scanner.target_url = "https://example.com"
         scanner._ensure_pool()
+        scanner._pin_destination = lambda method, url: SimpleNamespace(
+            allowed=True, reason="test", addresses=("127.0.0.1",), candidate_address="127.0.0.1"
+        )
 
         # Simulate a re-auth that changed template headers
         scanner.session.headers["Authorization"] = "Bearer refreshed"
@@ -715,6 +737,9 @@ class TestSessionPoolConcurrency:
         scanner = WebScanner(pool_size=1)
         scanner.target_url = "https://example.com"
         scanner._ensure_pool()
+        scanner._pin_destination = lambda method, url: SimpleNamespace(
+            allowed=True, reason="test", addresses=("127.0.0.1",), candidate_address="127.0.0.1"
+        )
 
         # Hold the only pooled session
         held = scanner._session_pool.get()

@@ -51,6 +51,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -104,11 +105,19 @@ class _Tunnel:
     connected_ip: str
     last_checked: float
     revoked: bool = False
+    network_request_id: str = ""
 
 
 @dataclass(frozen=True)
 class EgressDecisionRecord:
-    """One broker verdict, safe to journal (no credentials or bodies)."""
+    """One broker verdict, safe to journal (no credentials or bodies).
+
+    ``kind`` separates the lifecycle steps that share one
+    ``network_request_id``: ``decision`` (persisted before the connection is
+    made, so it never carries a connected peer), ``result`` (the observed
+    outcome, with the actual peer address) and ``revoked`` (a live tunnel
+    closed by revalidation).
+    """
 
     host: str
     port: int
@@ -118,9 +127,17 @@ class EgressDecisionRecord:
     resolved_ips: tuple[str, ...] = ()
     connected_ip: str = ""
     at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    kind: str = "decision"
+    network_request_id: str = ""
+    candidate_ip: str = ""
+    scheme: str = ""
+    visibility: str = "connection_only"
+    enforcement_source: str = "aee_broker"
+    scope_rule: str = ""
+    outcome: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "host": self.host,
             "port": int(self.port),
             "protocol": self.protocol,
@@ -129,7 +146,17 @@ class EgressDecisionRecord:
             "resolved_ips": list(self.resolved_ips),
             "connected_ip": self.connected_ip,
             "at": self.at,
+            "kind": self.kind,
+            "network_request_id": self.network_request_id,
+            "candidate_ip": self.candidate_ip,
+            "scheme": self.scheme or self.protocol,
+            "visibility": self.visibility,
+            "enforcement_source": self.enforcement_source,
+            "scope_rule": self.scope_rule,
         }
+        if self.outcome:
+            data["outcome"] = self.outcome
+        return data
 
 
 def _protocol_for_port(port: int) -> str:
@@ -443,6 +470,9 @@ class TargetEgressBroker:
                             reason=f"tunnel closed: {reason or 'not authorized'}",
                             resolved_ips=(tunnel.connected_ip,),
                             connected_ip=tunnel.connected_ip,
+                            network_request_id=tunnel.network_request_id,
+                            kind="revoked",
+                            outcome="revoked",
                         )
                     )
                 except EgressAuditError:
@@ -526,6 +556,9 @@ class TargetEgressBroker:
         upstream: socket.socket | None = None
         host = ""
         port = 0
+        # One identity per connection attempt: the decision and its result
+        # share it, and a retry or another channel gets a different one.
+        network_request_id = str(uuid.uuid4())
         try:
             line = _read_line(conn)
             if not line:
@@ -585,23 +618,73 @@ class TargetEgressBroker:
                     deny_reason or "destination is not authorized",
                     protocol=protocol,
                     resolved=addresses,
+                    network_request_id=network_request_id,
                 )
                 return
 
-            upstream = self._connect_pinned(allowed, port)
-            if upstream is None:
-                self._deny(
-                    conn,
-                    host,
-                    port,
-                    "no authorized address accepted the connection",
-                    protocol=protocol,
-                    resolved=addresses,
-                )
-                return
-
-            connected_ip = str(upstream.getpeername()[0])
-            try:
+            # Each validated address is a separate connection attempt with its
+            # own identity and lifecycle. A fallback from a failed candidate to
+            # the next one is two attempts, not one.
+            upstream = None
+            connected_ip = ""
+            connected_request_id = ""
+            last_reason = ""
+            for candidate in allowed:
+                candidate_id = str(uuid.uuid4())
+                # Persist this candidate's decision BEFORE dialing it. The
+                # decision names the candidate, never a connected peer.
+                try:
+                    self._record(
+                        EgressDecisionRecord(
+                            host=host,
+                            port=port,
+                            protocol=protocol,
+                            decision="allow",
+                            reason="destination authorized by the engagement scope",
+                            resolved_ips=tuple(allowed),
+                            candidate_ip=candidate,
+                            network_request_id=candidate_id,
+                        ),
+                        required=True,
+                    )
+                except EgressAuditError as exc:
+                    last_reason = (
+                        "the egress decision could not be journaled, so the "
+                        f"connection is refused: {exc}"
+                    )
+                    self._deny(
+                        conn,
+                        host,
+                        port,
+                        last_reason,
+                        protocol=protocol,
+                        resolved=addresses,
+                        network_request_id=candidate_id,
+                        required=False,
+                    )
+                    return
+                upstream = self._connect_one(candidate, port)
+                if upstream is None:
+                    last_reason = "no authorized address accepted the connection"
+                    self._record(
+                        EgressDecisionRecord(
+                            host=host,
+                            port=port,
+                            protocol=protocol,
+                            decision="allow",
+                            reason=f"{candidate} did not accept the connection",
+                            resolved_ips=tuple(allowed),
+                            candidate_ip=candidate,
+                            network_request_id=candidate_id,
+                            kind="result",
+                            outcome="connect_failed",
+                        )
+                    )
+                    continue
+                connected_ip = str(upstream.getpeername()[0])
+                connected_request_id = candidate_id
+                # The observed outcome is a separate record under the same
+                # identity: the peer address is only known after connecting.
                 self._record(
                     EgressDecisionRecord(
                         host=host,
@@ -609,24 +692,26 @@ class TargetEgressBroker:
                         protocol=protocol,
                         decision="allow",
                         reason="destination authorized by the engagement scope",
-                        resolved_ips=tuple(addresses),
+                        resolved_ips=tuple(allowed),
                         connected_ip=connected_ip,
-                    ),
-                    required=True,
+                        candidate_ip=candidate,
+                        network_request_id=candidate_id,
+                        kind="result",
+                        outcome="connected",
+                    )
                 )
-            except EgressAuditError as exc:
-                upstream.close()
-                upstream = None
+                break
+            if upstream is None:
                 self._deny(
                     conn,
                     host,
                     port,
-                    "the egress decision could not be journaled, so the "
-                    f"connection is refused: {exc}",
+                    last_reason or "no authorized address accepted the connection",
                     protocol=protocol,
                     resolved=addresses,
                 )
                 return
+
             tunnel = _Tunnel(
                 conn=conn,
                 upstream=upstream,
@@ -635,6 +720,7 @@ class TargetEgressBroker:
                 protocol=protocol,
                 connected_ip=connected_ip,
                 last_checked=time.monotonic(),
+                network_request_id=connected_request_id,
             )
             with self._lock:
                 self._tunnels[id(conn)] = tunnel
@@ -664,20 +750,38 @@ class TargetEgressBroker:
         *,
         protocol: str | None = None,
         resolved: list[str] | None = None,
+        network_request_id: str = "",
+        required: bool = True,
     ) -> None:
+        """Persist a denial, then send it. Never turns a denial into an allow.
+
+        The denial is written before the child is told, so the record exists
+        first. When that write fails, the child is still refused: the failure
+        is counted and appended to the reason the child receives, rather than
+        the connection proceeding unaudited.
+        """
         safe_reason = " ".join(str(reason).split())[:300]
-        self._record(
-            EgressDecisionRecord(
-                host=host or "",
-                port=int(port or 0),
-                protocol=protocol or _protocol_for_port(int(port or 0)),
-                decision="deny",
-                reason=safe_reason,
-                resolved_ips=tuple(resolved or ()),
-            )
-        )
+        audit_failed = False
         try:
-            conn.sendall(f"DENY {safe_reason}\n".encode())
+            self._record(
+                EgressDecisionRecord(
+                    host=host or "",
+                    port=int(port or 0),
+                    protocol=protocol or _protocol_for_port(int(port or 0)),
+                    decision="deny",
+                    reason=safe_reason,
+                    resolved_ips=tuple(resolved or ()),
+                    network_request_id=network_request_id,
+                ),
+                required=required,
+            )
+        except EgressAuditError:
+            audit_failed = True
+        reply = safe_reason
+        if audit_failed:
+            reply = f"{safe_reason} (the denial could not be journaled)"
+        try:
+            conn.sendall(f"DENY {reply}\n".encode())
         except OSError:
             pass
 
@@ -703,19 +807,17 @@ class TargetEgressBroker:
                 addresses.append(address)
         return addresses
 
-    def _connect_pinned(self, addresses: list[str], port: int) -> socket.socket | None:
-        """Connect only to addresses already authorized, never re-resolving."""
-        for address in addresses:
-            try:
-                upstream = self._connector((address, port), self._timeout)
-            except OSError:
-                continue
-            try:
-                upstream.settimeout(self._timeout)
-            except OSError:
-                pass
-            return upstream
-        return None
+    def _connect_one(self, address: str, port: int) -> socket.socket | None:
+        """Connect to one already-authorized address, never re-resolving."""
+        try:
+            upstream = self._connector((address, port), self._timeout)
+        except OSError:
+            return None
+        try:
+            upstream.settimeout(self._timeout)
+        except OSError:
+            pass
+        return upstream
 
     def _relay(self, conn: socket.socket, upstream: socket.socket) -> None:
         sockets = [conn, upstream]

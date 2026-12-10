@@ -130,18 +130,29 @@ pool of pre-connected channels served by a parent-side broker.
   decision captured at dispatch. A live tunnel is rechecked on an interval
   (`AEE_EGRESS_REVALIDATE_SECONDS`, default 5) and closed when authorization is
   no longer valid.
-* The broker validates the requested host, port and scheme, and every resolved
-  address, then pins the connection to an address it authorized. A later DNS
-  answer cannot redirect it. Loopback, private, link-local and cloud metadata
-  addresses require an explicit grant of that exact address (metadata is never
-  granted).
+* The broker authorizes the **hostname** against the engagement scope and
+  policy first, using the existing authority (`runtime.egress_authority`, which
+  delegates to `tools.scope_validator` and the Phase 6 policy). The hostname
+  grant authorizes the destination; the public addresses it resolves to do not
+  need their own allowlist entries.
+* The address set is then validated for safety: one DNS snapshot is taken per
+  attempt, and **every** IPv4/IPv6 address in it is checked. Loopback, private
+  and link-local addresses additionally require an explicit scope grant of
+  that exact address **and** the `ARGUS_ALLOW_INTERNAL_TARGETS` opt-in; cloud
+  metadata addresses are never granted. If any address in the set violates the
+  policy, the whole set is rejected. The connection is pinned to an address
+  from that exact snapshot, so a later DNS answer cannot redirect it.
 * Each destination verdict is appended to the existing continuity journal
-  **before it takes effect**: an allow is durable before the child receives
-  `OK`, a deny before it receives `DENY`. A journal append failure refuses the
-  connection; it is not a silent allow. The event carries the engagement,
-  execution, action, host, port, protocol and verdict, never a credential or
-  body. A malformed request with no valid destination has no egress row to
-  write; it is refused and counted as an audit failure.
+  **before it takes effect**: the allow decision is durable before the
+  connection is dialed, and the observed result (with the actual peer address)
+  is a separate record afterwards. The pre-connection decision never carries a
+  connected peer. A deny is durable before the child receives `DENY`; when that
+  write fails the connection is still refused, the failure is counted and the
+  child's reason says the denial could not be journaled. A journal append
+  failure on the allow path refuses the connection; it is not a silent allow.
+  The event carries the engagement, execution, action, host, port, protocol,
+  candidate address, verdict and a per-connection identity, never a credential
+  or body.
 * `NetworkPolicy.TARGET_ONLY_STATIC` (what the `http-testing` and
   `web-assessment` profiles use) keeps the literal-URL pre-dispatch scan and
   gains the broker boundary when a confinement mechanism exists. On a host with
@@ -158,6 +169,50 @@ CONNECT tunnel cannot inspect TLS content), the static URL scan cannot see a URL
 assembled at runtime (the broker covers the connection, not the intent), and
 filesystem and process isolation are not claimed. The child runs as the same OS
 user; the sandbox is a network boundary, not a separate security principal.
+
+### Strict egress and the per-path capability report
+
+`ARGUS_STRICT_EGRESS=1` makes enforcement a requirement rather than an
+aspiration: a network-capable execution needs both an enforceable boundary and
+a durable audit sink, and is refused otherwise. There is no silent fallback to
+static validation in strict mode.
+
+`runtime/egress_report.py` states each path's real status with exactly one of
+`ENFORCED`, `PARTIAL`, `STATIC_ONLY`, `UNSUPPORTED` or `FAILED`, and
+`BackendCapabilities.details["egress_report"]` carries the summary. A path is
+`ENFORCED` only when its boundary exists, its decision is durable, and a
+bypass test exercises it. Today, on a host with a confinement mechanism:
+
+* **AEE scripts** (`aee_script`): `ENFORCED` for connection-level policy. HTTPS
+  tunnels are opaque, so the visibility is `connection_only`, not HTTP metadata.
+  Each resolved candidate address is its own connection attempt with its own
+  identity: a failed candidate records its failure and the next one starts a
+  fresh lifecycle.
+* **External scanners** (`external_scanners`): `PARTIAL`. The scanner process is
+  not confined; only its arguments are inspected before launch. The invocation
+  is recorded as a `tool_invocation` event (not a network request), and its
+  visibility is `STATIC_ONLY`. In strict mode a tool whose required transports
+  (from `runtime/egress_transports.py`) include raw TCP, UDP or DNS is refused,
+  because an HTTP proxy cannot cover them.
+* **First-party HTTP** (`first_party_http`): `PARTIAL`. Every hop is authorized
+  by the same authority; the socket is pinned per request to the validated
+  candidate through a thread-local pin (never a scheme-wide adapter), so
+  concurrent origins cannot share a destination. The injected verification
+  client is pinned only when it declares that capability, and is refused in
+  strict mode otherwise.
+* **Browser** (`browser`): `PARTIAL`. Playwright route interception plus a
+  scope guard is not an OS-level network boundary, so a resolution race is
+  possible; service workers are blocked and WebSocket handshakes are guarded,
+  but strict mode refuses browser execution rather than accepting this as
+  enforced egress.
+
+Strict mode consults this same report through one gate (`strict_refuses_path`)
+before a path does network work, so a path that is not `ENFORCED` is refused
+rather than downgraded to static checks.
+
+Direct `subprocess.run` launches in `tools/attack_surface/` are refused under
+strict mode and otherwise remain unconfined; they are never represented as
+enforced.
 
 ### Authentication without credentials
 

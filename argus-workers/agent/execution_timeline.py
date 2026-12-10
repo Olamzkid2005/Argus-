@@ -34,6 +34,7 @@ from agent.continuity_repository import (
     AGENT_STARTED,
     EGRESS_DECISION,
     LLM_DECISION,
+    NETWORK_REQUEST,
     OBSERVATION_RECORDED,
     TOOL_COMPLETED,
     TOOL_STARTED,
@@ -185,6 +186,9 @@ class ExecutionTimeline:
     problems: list[str] = field(default_factory=list)
     findings: list[dict[str, Any]] = field(default_factory=list)
     verification: list[dict[str, Any]] = field(default_factory=list)
+    #: One entry per network request identity, in first-seen order. A lifecycle
+    #: without a terminal phase is ``INCONCLUSIVE``, never successful.
+    network_requests: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def engagement_status(self) -> str:
@@ -199,6 +203,18 @@ class ExecutionTimeline:
         statuses = [action.status for action in self.actions]
         egress = [item for action in self.actions for item in action.egress]
         egress.extend(self.unattributed_egress)
+        # One logical connection can record several lifecycle steps (decision,
+        # result, revocation) under one network identity. Count connections by
+        # their first verdict, not records, so an allowed connection is never
+        # reported twice. Legacy records without an identity count once each.
+        verdicts: dict[str, str] = {}
+        for item in egress:
+            payload = item.get("payload") or {}
+            identity = str(
+                payload.get("network_request_id") or item.get("event_id") or ""
+            )
+            verdicts.setdefault(identity, str(payload.get("decision") or ""))
+        network_statuses = [item["status"] for item in self.network_requests]
         return {
             "events": len(self.events),
             "actions": len(self.actions),
@@ -207,9 +223,12 @@ class ExecutionTimeline:
             "timed_out": statuses.count(TIMED_OUT),
             "inconclusive": statuses.count(INCONCLUSIVE),
             "not_dispatched": statuses.count(NOT_DISPATCHED),
-            "egress_decisions": len(egress),
-            "egress_allowed": sum(1 for item in egress if (item.get("payload") or {}).get("decision") == "allow"),
-            "egress_denied": sum(1 for item in egress if (item.get("payload") or {}).get("decision") == "deny"),
+            "egress_decisions": len(verdicts),
+            "egress_allowed": sum(1 for verdict in verdicts.values() if verdict == "allow"),
+            "egress_denied": sum(1 for verdict in verdicts.values() if verdict == "deny"),
+            "network_requests": len(self.network_requests),
+            "network_denied": network_statuses.count("denied"),
+            "network_incomplete": network_statuses.count(INCONCLUSIVE),
             "findings": len(self.findings),
             "verification_records": len(self.verification),
             "history_complete": self.history_complete,
@@ -243,6 +262,7 @@ class ExecutionTimeline:
             "pauses": list(self.pauses),
             "resumes": list(self.resumes),
             "unattributed_egress": list(self.unattributed_egress),
+            "network_requests": list(self.network_requests),
             "findings": list(self.findings),
             "verification": list(self.verification),
             "events": list(self.events),
@@ -389,6 +409,74 @@ def _event_detail(event: dict[str, Any]) -> str:
     return ""
 
 
+def _deduplicate_legacy_egress(
+    actions: dict[str, ActionTimeline],
+    unattributed: list[dict[str, Any]],
+    identities: set[str],
+) -> None:
+    """Drop legacy egress verdicts that are already in the network view.
+
+    Legacy events without an identity are untouched: they are the only record
+    of that connection and must stay visible.
+    """
+    for action in actions.values():
+        action.egress = [
+            record
+            for record in action.egress
+            if str((record.get("payload") or {}).get("network_request_id") or "")
+            not in identities
+        ]
+    unattributed[:] = [
+        record
+        for record in unattributed
+        if str((record.get("payload") or {}).get("network_request_id") or "")
+        not in identities
+    ]
+
+
+def _network_request_view(
+    identity: str, steps: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Collapse one request's lifecycle into what is actually known.
+
+    Only a recorded terminal step is an outcome. An attempt or an allow without
+    one is ``inconclusive``: the connection may have happened and its result
+    was never written, which must never read as success.
+    """
+    phases = [str(step.get("phase") or "") for step in steps]
+    decision = ""
+    for step in steps:
+        value = (step.get("payload") or {}).get("decision")
+        if value in ("allow", "deny"):
+            decision = str(value)
+            break
+    if "denied" in phases:
+        status = "denied"
+    elif "completed" in phases:
+        status = "completed"
+    elif "failed" in phases:
+        status = "failed"
+    else:
+        status = INCONCLUSIVE
+    last = steps[-1] if steps else {}
+    payload = last.get("payload") or {}
+    first_payload = (steps[0].get("payload") or {}) if steps else {}
+    return {
+        "network_request_id": identity,
+        "status": status,
+        "phases": phases,
+        "decision": decision,
+        "host": first_payload.get("host", ""),
+        "port": first_payload.get("port"),
+        "visibility": first_payload.get("visibility", ""),
+        "enforcement_source": first_payload.get("enforcement_source", ""),
+        "outcome": payload.get("outcome", ""),
+        "status_code": payload.get("status_code"),
+        "peer_address": payload.get("peer_address", ""),
+        "last_sequence": max((int(step.get("sequence") or 0) for step in steps), default=0),
+    }
+
+
 def _ensure_action(actions: dict[str, ActionTimeline], action_id: str) -> ActionTimeline:
     action = actions.get(action_id)
     if action is None:
@@ -445,6 +533,7 @@ def build_execution_timeline(
     verification: list[dict[str, Any]] = []
     start: dict[str, Any] | None = None
     end: dict[str, Any] | None = None
+    network_steps: dict[str, list[dict[str, Any]]] = {}
 
     for event in events:
         record = _event_dict(event)
@@ -464,7 +553,17 @@ def build_execution_timeline(
             resumes.append(record)
             continue
 
+        if event_type == NETWORK_REQUEST:
+            identity = str((event.payload or {}).get("network_request_id") or "")
+            if identity:
+                network_steps.setdefault(identity, []).append(record)
+            continue
+
         if event_type == EGRESS_DECISION:
+            # A legacy verdict that shares an identity with a network_request
+            # record is the same logical connection. The counterpart may
+            # appear later in the journal, so the decision is deferred to
+            # _deduplicate_legacy_egress after the loop.
             execution_id = str((event.payload or {}).get("execution_id", "") or "")
             if event.action_id:
                 action = _ensure_action(actions, event.action_id)
@@ -572,11 +671,19 @@ def build_execution_timeline(
                 matched.sequences.append(int(record["sequence"]))
         unattributed_egress = remaining
 
+    if network_steps:
+        _deduplicate_legacy_egress(actions, unattributed_egress, set(network_steps))
+
     ordered_actions = sorted(
         actions.values(), key=lambda action: min(action.sequences or [0])
     )
     for action in ordered_actions:
         action.sequences.sort()
+
+    network_requests = [
+        _network_request_view(identity, steps)
+        for identity, steps in network_steps.items()
+    ]
 
     return ExecutionTimeline(
         engagement_id=engagement_id,
@@ -592,4 +699,5 @@ def build_execution_timeline(
         problems=problems,
         findings=findings,
         verification=verification,
+        network_requests=network_requests,
     )

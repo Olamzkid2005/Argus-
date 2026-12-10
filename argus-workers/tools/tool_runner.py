@@ -236,10 +236,79 @@ class ToolRunner:
         argv and delegates the scope decision to ``_scope_block_reason`` — one
         authorization source — while excluding tools whose traffic cannot stay
         on the target and refusing vendor-update flags.
+
+        In strict mode the tool's required transports must also all have an
+        enforceable boundary on this host; otherwise the tool is refused rather
+        than run unconfined.
         """
         from tools.egress_policy import authorize_tool_egress
 
-        return authorize_tool_egress(tool, args, target_check=self._scope_block_reason)
+        decision = authorize_tool_egress(
+            tool, args, target_check=self._scope_block_reason
+        )
+        if not decision.allowed:
+            return decision
+        from runtime.egress_authority import strict_egress_enabled
+
+        if strict_egress_enabled():
+            from runtime.egress_transports import strict_transport_block
+
+            reason = strict_transport_block(tool)
+            if reason:
+                from tools.egress_policy import EgressDecision
+
+                return EgressDecision(
+                    allowed=False,
+                    reason=reason,
+                    tool_class="strict_transport",
+                    targets=decision.targets,
+                )
+        return decision
+
+    def _audit_invocation(
+        self, tool: str, args: list[str], allowed: bool, reason: str
+    ) -> str:
+        """Durably record invocation-level authorization for this launch.
+
+        This is not a connection record: an unconfined scanner's own
+        connections are not observed, and the record says so through its
+        transport status. Returns the invocation id; raises when the record
+        cannot be persisted in strict mode.
+        """
+        from runtime.egress_audit import NetworkAuditRecorder, new_invocation_id
+        from runtime.egress_authority import strict_egress_enabled
+        from runtime.egress_transports import transport_profile
+
+        invocation_id = new_invocation_id()
+        if not self.engagement_id:
+            # No engagement means no authoritative journal to write to; the
+            # strict mode refusal happens elsewhere (scope), never a silent run.
+            return invocation_id
+        try:
+            recorder = NetworkAuditRecorder(
+                self.engagement_id, tool="tool_runner", action_id=invocation_id
+            )
+            profile = transport_profile(tool)
+            recorder.invocation(
+                invocation_id,
+                tool=tool,
+                target=self._extract_target(args) or " ".join(args)[:200],
+                allowed=allowed,
+                reason=reason,
+                transport_status=(
+                    "ENFORCED" if profile.confinable() else "STATIC_ONLY"
+                ),
+                required=strict_egress_enabled(),
+            )
+        except Exception as exc:  # noqa: BLE001 - strict mode must not run unaudited
+            from runtime.egress_audit import AuditUnavailable
+
+            if strict_egress_enabled():
+                raise AuditUnavailable(
+                    f"the invocation audit could not be persisted: {exc}"
+                ) from exc
+            logger.warning("invocation audit could not be persisted: %s", exc)
+        return invocation_id
 
     def _policy_block(self, tool: str) -> str | None:
         """Engagement-policy verdict for this tool (Phase 6).
@@ -859,7 +928,13 @@ class ToolRunner:
                 error_detail=egress.reason,
             )
             result.mark_finished()
+            self._audit_invocation(tool, args, False, egress.reason)
             return result
+
+        # Invocation-level authorization is durable before the process exists.
+        # It is not a connection record: an unconfined scanner's own sockets are
+        # not observable from here, and the record's transport status says so.
+        self._audit_invocation(tool, args, True, egress.reason)
 
         # Scope validation — keep LLM-selected tools within authorized boundaries
         # MUST run before cache check to prevent stale-cached results from
@@ -1344,6 +1419,7 @@ class ToolRunner:
                 else ToolStatus.SCOPE_ERROR
             )
             logger.warning("Egress policy blocked %s: %s", tool, egress.reason)
+            self._audit_invocation(tool, args, False, egress.reason)
             return UnifiedToolResult(
                 tool_name=tool,
                 stdout="",
@@ -1351,6 +1427,8 @@ class ToolRunner:
                 exit_code=1,
                 status=status,
             )
+
+        self._audit_invocation(tool, args, True, egress.reason)
 
         # Scope validation — mirror run()'s scope guard
         target = self._extract_target(args)

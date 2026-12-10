@@ -238,18 +238,17 @@ class TestMerchantApi:
     def test_merchant_token_reading_other_payments_is_bola(self):
         scanner = _scanner()
 
+        payments = {"payments": [{"id": 1, "amount": 10, "merchant_id": 1}]}
+
         def fake_request(method, url, **kwargs):
             if url.endswith("/register"):
                 return _response(payload={"status": "success", "merchant_id": 5}, url=url)
             if url.endswith("/login"):
                 return _response(payload={"token": "merchant-token"}, url=url)
-            return None
+            # The merchant payment probes now use the same audited path.
+            return _response(payload=payments, url=url)
 
-        payments = {"payments": [{"id": 1, "amount": 10, "merchant_id": 1}]}
-        with (
-            patch.object(scanner, "_safe_request", side_effect=fake_request),
-            patch("requests.Session.get", return_value=_response(payload=payments)),
-        ):
+        with patch.object(scanner, "_safe_request", side_effect=fake_request):
             scanner.check_merchant_api()
 
         assert "BOLA" in _types(scanner)

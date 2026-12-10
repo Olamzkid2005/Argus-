@@ -9,6 +9,7 @@ neither they assert the fail-closed contract instead of pretending enforcement.
 from __future__ import annotations
 
 import http.server
+import socket
 import socketserver
 import threading
 from pathlib import Path
@@ -194,12 +195,22 @@ def test_dns_rebinding_to_loopback_is_denied_even_for_an_authorized_host():
     assert "explicitly authorized" in private_reason
 
 
-def test_loopback_is_allowed_only_when_the_scope_names_it():
+def test_loopback_is_allowed_only_when_the_scope_names_it(monkeypatch):
     manager = _manager(_Policy(), "loopback")
     authorize = manager._make_egress_authorizer(
         _manager_session(("127.0.0.1",))
     )
 
+    # An explicit scope grant alone is not enough: the operator must also have
+    # opted in to internal targets.
+    monkeypatch.delenv("ARGUS_ALLOW_INTERNAL_TARGETS", raising=False)
+    without_opt_in, without_reason = authorize(
+        "127.0.0.1", 8080, "http", "127.0.0.1"
+    )
+    assert without_opt_in is False
+    assert "opt-in" in without_reason
+
+    monkeypatch.setenv("ARGUS_ALLOW_INTERNAL_TARGETS", "1")
     allowed, reason = authorize("127.0.0.1", 8080, "http", "127.0.0.1")
 
     assert allowed is True, reason
@@ -304,8 +315,16 @@ def test_broker_relays_an_authorized_destination():
         broker.close()
         listener.close()
 
-    assert [item["decision"] for item in decisions] == ["allow"]
-    assert decisions[0]["connected_ip"] == "127.0.0.1"
+    # One connection produces a pre-connect decision and an observed result,
+    # sharing one network identity. The decision cannot carry the peer address
+    # (nothing is connected yet); the result does.
+    assert [item["kind"] for item in decisions] == ["decision", "result"]
+    assert [item["decision"] for item in decisions] == ["allow", "allow"]
+    assert decisions[0]["connected_ip"] == ""
+    assert decisions[0]["candidate_ip"] == "127.0.0.1"
+    assert decisions[1]["connected_ip"] == "127.0.0.1"
+    assert decisions[0]["network_request_id"] == decisions[1]["network_request_id"]
+    assert decisions[1]["connected_ip"] in decisions[0]["resolved_ips"]
 
 
 def test_broker_denies_before_opening_a_connection():
@@ -333,6 +352,194 @@ def test_broker_denies_before_opening_a_connection():
     assert response.startswith("DENY")
     assert opened == []
     assert broker.decisions[0].decision == "deny"
+
+
+def test_broker_persists_the_allow_decision_before_connecting():
+    order: list[str] = []
+
+    def sink(record):
+        order.append(f"audit:{record['kind']}:{record['connected_ip']}")
+
+    def connector(address, _timeout):
+        order.append(f"connect:{address[0]}")
+        listener = socket.socket()
+        listener.bind((address[0], 0))
+        listener.listen(1)
+        client = socket.create_connection(listener.getsockname(), timeout=2)
+        conn, _ = listener.accept()
+        conn.close()
+        listener.close()
+        return client
+
+    broker = TargetEgressBroker(
+        lambda host, p, protocol, ip: (True, "allowed"),
+        resolver=lambda h, p, *a, **k: [(2, 1, 6, "", ("127.0.0.1", p))],
+        connector=connector,
+        on_decision=sink,
+        pool_size=4,
+    )
+    broker.start()
+    try:
+        channel = _channel_socket(broker)
+        channel.sendall(b"CONNECT 127.0.0.1 9\n")
+        assert _read_line(channel) == "OK"
+        channel.close()
+    finally:
+        broker.close()
+
+    assert order[0] == "audit:decision:"  # persisted first, with no peer
+    assert order[1] == "connect:127.0.0.1"
+    assert order[2] == "audit:result:127.0.0.1"  # observed peer afterwards
+
+
+def test_broker_refuses_when_the_allow_decision_cannot_be_persisted():
+    dialed = []
+
+    def sink(_record):
+        raise OSError("journal unavailable")
+
+    broker = TargetEgressBroker(
+        lambda host, p, protocol, ip: (True, "allowed"),
+        resolver=lambda h, p, *a, **k: [(2, 1, 6, "", ("127.0.0.1", p))],
+        connector=lambda address, timeout: dialed.append(address) or (_ for _ in ()).throw(OSError("stop")),
+        on_decision=sink,
+        pool_size=4,
+    )
+    broker.start()
+    try:
+        channel = _channel_socket(broker)
+        channel.sendall(b"CONNECT 127.0.0.1 9\n")
+        response = _read_line(channel)
+        channel.close()
+    finally:
+        broker.close()
+
+    assert response.startswith("DENY")
+    assert "could not be journaled" in response
+    assert dialed == []
+    assert broker.audit_failures >= 1
+
+
+def test_broker_denial_survives_audit_failure():
+    def sink(_record):
+        raise OSError("journal unavailable")
+
+    broker = TargetEgressBroker(
+        lambda host, p, protocol, ip: (False, "not authorized"),
+        resolver=lambda h, p, *a, **k: [(2, 1, 6, "", ("203.0.113.10", p))],
+        connector=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not dial")),
+        on_decision=sink,
+        pool_size=4,
+    )
+    broker.start()
+    try:
+        channel = _channel_socket(broker)
+        channel.sendall(b"CONNECT evil.test 443\n")
+        response = _read_line(channel)
+        channel.close()
+    finally:
+        broker.close()
+
+    assert response.startswith("DENY")
+    assert "could not be journaled" in response
+    assert broker.audit_failures >= 1
+
+
+def test_broker_gives_each_fallback_candidate_its_own_identity():
+    import socket as socket_module
+
+    listener = socket_module.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    def serve():
+        conn, _ = listener.accept()
+        conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    dialed = []
+
+    def connector(address, _timeout):
+        dialed.append(address[0])
+        if address[0] == "192.0.2.1":
+            # TEST-NET-1 is never a real service: this attempt must fail.
+            raise OSError("first candidate refuses")
+        return socket_module.create_connection(address, timeout=2)
+
+    decisions = []
+    broker = TargetEgressBroker(
+        lambda host, p, protocol, ip: (True, "authorized"),
+        resolver=lambda h, p, *a, **k: [
+            (2, 1, 6, "", ("192.0.2.1", p)),
+            (2, 1, 6, "", ("127.0.0.1", p)),
+        ],
+        connector=connector,
+        on_decision=decisions.append,
+        pool_size=4,
+    )
+    broker.start()
+    try:
+        channel = _channel_socket(broker)
+        # A hostname, not an IP literal: a literal skips the resolver and would
+        # never exercise the multi-address fallback.
+        channel.sendall(f"CONNECT multi.test {port}\n".encode())
+        assert _read_line(channel) == "OK"
+        channel.close()
+    finally:
+        broker.close()
+        listener.close()
+
+    assert dialed == ["192.0.2.1", "127.0.0.1"]
+    assert [item["candidate_ip"] for item in decisions] == [
+        "192.0.2.1",
+        "192.0.2.1",
+        "127.0.0.1",
+        "127.0.0.1",
+    ]
+    assert [item["kind"] for item in decisions] == [
+        "decision",
+        "result",
+        "decision",
+        "result",
+    ]
+    assert [item["outcome"] for item in decisions if item["kind"] == "result"] == [
+        "connect_failed",
+        "connected",
+    ]
+    # Each attempt has its own identity; the failed one never claims a peer.
+    identities = [item["network_request_id"] for item in decisions]
+    assert identities[0] == identities[1]
+    assert identities[2] == identities[3]
+    assert identities[0] != identities[2]
+    assert decisions[1]["connected_ip"] == ""
+    assert decisions[3]["connected_ip"] == "127.0.0.1"
+
+
+def test_broker_does_not_dial_a_candidate_whose_decision_cannot_be_persisted():
+    dialed = []
+
+    def failing_sink(_record):
+        raise OSError("journal unavailable")
+
+    broker = TargetEgressBroker(
+        lambda host, p, protocol, ip: (True, "authorized"),
+        resolver=lambda h, p, *a, **k: [(2, 1, 6, "", ("192.0.2.1", p))],
+        connector=lambda address, _timeout: dialed.append(address[0]),
+        on_decision=failing_sink,
+        pool_size=4,
+    )
+    broker.start()
+    try:
+        channel = _channel_socket(broker)
+        channel.sendall(b"CONNECT multi.test 80\n")
+        response = _read_line(channel)
+        channel.close()
+    finally:
+        broker.close()
+
+    assert response.startswith("DENY")
+    assert dialed == []
 
 
 def test_broker_checks_every_resolved_address():
@@ -427,7 +634,18 @@ except Exception:
     assert "UNEXPECTED-ALLOW" not in outcome.stdout
     assert "BYPASS-ESCAPED" not in outcome.stdout
     assert outcome.isolation["target_only_network_enforced"] is True
-    assert [item["decision"] for item in outcome.egress_decisions] == ["allow", "deny"]
+    # The authorized connection has a decision and a result; the refused one
+    # has only a denial (nothing was ever dialed for it).
+    assert [item["decision"] for item in outcome.egress_decisions] == [
+        "allow",
+        "allow",
+        "deny",
+    ]
+    assert [item["kind"] for item in outcome.egress_decisions] == [
+        "decision",
+        "result",
+        "decision",
+    ]
     server.shutdown()
 
 
@@ -463,7 +681,14 @@ print('REPLENISHED-30')
 
     assert outcome.refused is False, outcome.errors
     assert "REPLENISHED-30" in outcome.stdout
-    assert sum(1 for item in outcome.egress_decisions if item["decision"] == "allow") == 30
+    # Each of the 30 connections has its own identity with one decision and
+    # one result: 60 allow records, no shared identity between connections.
+    allow_records = [
+        item for item in outcome.egress_decisions if item["decision"] == "allow"
+    ]
+    assert len(allow_records) == 60
+    identities = {item["network_request_id"] for item in allow_records}
+    assert len(identities) == 30
     server.shutdown()
 
 
@@ -530,8 +755,17 @@ except Exception:
     assert outcome.refused is False, outcome.errors
     assert "REDIRECT-BLOCKED" in outcome.stdout
     assert "REDIRECT-ESCAPED" not in outcome.stdout
-    assert [item["decision"] for item in outcome.egress_decisions] == ["allow", "deny"]
-    assert outcome.egress_decisions[1]["port"] == denied_port
+    assert [item["decision"] for item in outcome.egress_decisions] == [
+        "allow",
+        "allow",
+        "deny",
+    ]
+    # The redirect hop is a second, independently identified attempt.
+    assert outcome.egress_decisions[2]["port"] == denied_port
+    assert (
+        outcome.egress_decisions[0]["network_request_id"]
+        != outcome.egress_decisions[2]["network_request_id"]
+    )
     server.shutdown()
     denied.shutdown()
 

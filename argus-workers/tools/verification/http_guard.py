@@ -95,18 +95,27 @@ def _is_secret_param(name: str) -> bool:
 
 
 def redact_url(url: str) -> str:
-    """Return *url* with secret-bearing query values replaced."""
+    """Return *url* with userinfo and secret-bearing values replaced.
+
+    Credentials in userinfo and tokens in the query or the fragment are removed
+    before the URL can reach a log or an audit record.
+    """
     try:
         parts = urlsplit(url)
     except ValueError:
         return REDACTED
-    if not parts.query:
-        return url
-    pairs = [
-        (key, REDACTED if _is_secret_param(key) else value)
-        for key, value in parse_qsl(parts.query, keep_blank_values=True)
-    ]
-    return urlunsplit(parts._replace(query=urlencode(pairs, doseq=True)))
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    query = parts.query
+    if query:
+        pairs = [
+            (key, REDACTED if _is_secret_param(key) else value)
+            for key, value in parse_qsl(query, keep_blank_values=True)
+        ]
+        query = urlencode(pairs, doseq=True)
+    fragment = REDACTED if parts.fragment else ""
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
 
 
 def redact_headers(headers: Any) -> dict[str, str]:
@@ -263,6 +272,13 @@ def is_blocked(url: str, *, authorizer: Any | None = None) -> str | None:
     return None
 
 
+def _request_identity() -> str:
+    """One identity per outbound attempt, independent of the action id."""
+    import uuid
+
+    return str(uuid.uuid4())
+
+
 async def guarded_request(
     client: Any,
     guard: VerificationTargetGuard,
@@ -274,6 +290,7 @@ async def guarded_request(
     params: dict[str, Any] | None = None,
     data: Any | None = None,
     timeout: float = 10.0,
+    audit: Any | None = None,
 ) -> GuardedResponse:
     """Send one request, authorizing the destination and every redirect hop.
 
@@ -281,6 +298,11 @@ async def guarded_request(
     follows are the ones it has authorized itself. A blocked hop raises
     :class:`VerificationBlocked`, which the caller reports as ``BLOCKED`` — never
     as a negative.
+
+    ``audit`` is an optional :class:`runtime.egress_audit.NetworkAuditRecorder`.
+    When given, each hop's attempt, decision and outcome is written to the
+    continuity journal under its own request identity; a hop that cannot be
+    recorded is refused in strict mode rather than proceeding unaudited.
     """
     current = url
     history: list[str] = []
@@ -289,17 +311,132 @@ async def guarded_request(
     request_params = params
     request_data = data
 
-    for hop in range(max_redirects + 1):
-        guard.authorize(current)
-        response = await client.request(
-            request_method,
-            current,
-            headers=request_headers,
-            params=request_params,
-            data=request_data,
-            follow_redirects=False,
-            timeout=timeout,
+    for _hop in range(max_redirects + 1):
+        request_id = _request_identity()
+        host, port = _host_and_port(current)
+        scheme = urlsplit(current).scheme
+        if audit is not None:
+            audit.attempted(
+                request_id,
+                host=host,
+                port=port,
+                scheme=scheme,
+                enforcement_source="verification_http_guard",
+                visibility="http_metadata",
+            )
+        try:
+            guard.authorize(current)
+            hop_verdict = None
+            engagement_id = getattr(guard, "engagement_id", None)
+            if engagement_id:
+                # With an engagement, the same authority that decides every
+                # other path also decides this hop, and names the address to
+                # pin. Without one, the guard's own scope is the authority
+                # (it already applied the target-origin rule).
+                from runtime.egress_authority import EgressAuthority, EgressRequest
+
+                hop_verdict = EgressAuthority(
+                    engagement_id,
+                    mode=getattr(guard, "mode", "allowlist"),
+                    allowed_targets=getattr(guard, "allowed_targets", None),
+                    blocked_targets=getattr(guard, "blocked_targets", None),
+                    # The guard's own allow_internal decision is the opt-in;
+                    # the authority still validates every address and refuses
+                    # metadata, but does not require a second opt-in.
+                    allow_internal=bool(getattr(guard, "allow_internal", False)),
+                ).evaluate(
+                    EgressRequest(host, port, scheme, "tcp", source="verification")
+                )
+                if not hop_verdict.allowed:
+                    raise VerificationBlocked(hop_verdict.reason)
+        except VerificationBlocked as exc:
+            if audit is not None:
+                audit.decision(
+                    request_id,
+                    allowed=False,
+                    reason=exc.reason,
+                    host=host,
+                    port=port,
+                    scheme=scheme,
+                    enforcement_source="verification_http_guard",
+                    visibility="http_metadata",
+                )
+            raise
+        if audit is not None:
+            audit.decision(
+                request_id,
+                allowed=True,
+                reason="destination authorized by the engagement scope",
+                host=host,
+                port=port,
+                scheme=scheme,
+                enforcement_source="verification_http_guard",
+                visibility="http_metadata",
+            )
+        # The client that actually connects gets the hop identity and the exact
+        # validated candidate, so it dials that address and its records describe
+        # this attempt rather than a second, fabricated one.
+        client_records_lifecycle = bool(
+            getattr(client, "records_lifecycle", False)
         )
+        supports_pin = bool(getattr(client, "supports_pinned_connect", False))
+        if not supports_pin:
+            from runtime.egress_authority import strict_egress_enabled
+
+            if strict_egress_enabled():
+                # A generic client resolves the destination itself, so the
+                # authorized address and the connected one could differ. Only
+                # a client that can be told which address to dial qualifies.
+                raise VerificationBlocked(
+                    "strict egress: the HTTP client does not support connecting "
+                    "to the validated pinned address and no enforced broker is "
+                    "available"
+                )
+        request_kwargs: dict[str, Any] = {
+            "headers": request_headers,
+            "params": request_params,
+            "data": request_data,
+            "follow_redirects": False,
+            "timeout": timeout,
+        }
+        if supports_pin:
+            # Only a pinning client understands these; a generic client would
+            # reject them, so they are never sent to one.
+            request_kwargs["_network_request_id"] = request_id
+            request_kwargs["_pinned_address"] = (
+                hop_verdict.candidate_address if hop_verdict is not None else ""
+            )
+        try:
+            response = await client.request(request_method, current, **request_kwargs)
+        except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
+            if audit is not None:
+                audit.result(
+                    request_id,
+                    outcome="request_failed",
+                    host=host,
+                    port=port,
+                    enforcement_source="verification_http_guard",
+                    visibility="http_metadata",
+                    error=exc,
+                )
+            raise
+        if audit is not None and not client_records_lifecycle:
+            # A client that cannot pin also cannot tell us what it connected
+            # to; the guard records only what it authorized, and the
+            # capability report says the path is not connection-enforced.
+            content = getattr(response, "content", None)
+            audit.result(
+                request_id,
+                outcome="response_received",
+                status_code=int(response.status_code),
+                bytes_count=(
+                    len(content) if isinstance(content, (bytes, bytearray, str)) else None
+                ),
+                host=host,
+                port=port,
+                enforcement_source="verification_http_guard",
+                visibility="http_response_completed",
+            )
         # A redirect is followed only after the next hop is authorized. The
         # request body is dropped on 301/302/303 exactly as a browser does.
         location = response.headers.get("location")
@@ -329,3 +466,9 @@ async def guarded_request(
     raise VerificationBlocked(
         f"redirect chain exceeded {max_redirects} hops"
     )
+
+
+def _host_and_port(url: str) -> tuple[str, int]:
+    parts = urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return parts.hostname or "", int(port)
