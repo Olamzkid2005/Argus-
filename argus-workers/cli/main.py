@@ -24,6 +24,7 @@ from cli.cmd import (
     resume,
     scan,
     scope,
+    spec,
     surface,
     timeline,
     trends,
@@ -650,6 +651,51 @@ def build_parser() -> argparse.ArgumentParser:
         "--db", "-d", default=None, help="SQLite continuity journal path"
     )
 
+    # argus spec
+    spec_parser = subparsers.add_parser(
+        "spec",
+        help="Inspect the SPEC experience catalogue and run explicit recalls",
+    )
+    spec_sub = spec_parser.add_subparsers(dest="spec_command")
+
+    spec_list = spec_sub.add_parser("list", help="List recorded experiences")
+    spec_list.add_argument("--limit", type=_positive_int, default=50)
+    spec_list.add_argument(
+        "--kind", choices=["experience", "diagnostic"], default="",
+        help="Only records of this kind",
+    )
+    spec_list.add_argument(
+        "--state", default="",
+        help="Only records in this state (verified, stale, attempted, ...)",
+    )
+    spec_list.add_argument("--json", action="store_true")
+    spec_list.add_argument("--local", action="store_true")
+
+    spec_show = spec_sub.add_parser("show", help="Show one experience")
+    spec_show.add_argument("experience_id")
+    spec_show.add_argument("--json", action="store_true")
+    spec_show.add_argument("--local", action="store_true")
+
+    spec_stats = spec_sub.add_parser("stats", help="Aggregate catalogue state")
+    spec_stats.add_argument("--json", action="store_true")
+    spec_stats.add_argument("--local", action="store_true")
+
+    spec_recall = spec_sub.add_parser(
+        "recall", help="Run a recall for an objective and print the packet"
+    )
+    spec_recall.add_argument("objective")
+    spec_recall.add_argument("--category", default="")
+    spec_recall.add_argument(
+        "--engagement-id", default="",
+        help="Current engagement, read only to apply its policy constraints",
+    )
+    spec_recall.add_argument("--limit", type=_positive_int, default=3)
+    spec_recall.add_argument("--json", action="store_true")
+    spec_recall.add_argument("--local", action="store_true")
+
+    for _spec_sub in (spec_list, spec_show, spec_stats, spec_recall):
+        _spec_sub.add_argument("--db", "-d", default=None, help="SQLite database path")
+
     return parser
 
 
@@ -691,6 +737,7 @@ def main() -> int:
         "remember": remember.cmd_remember,
         "memory-gc": memory_gc.cmd_memory_gc,
         "timeline": timeline.cmd_timeline,
+        "spec": spec.cmd_spec,
     }
 
     cmd_fn = commands.get(args.command)

@@ -288,6 +288,17 @@ const commands: ArgusTuiCommand[] = [
     },
   },
   {
+    name: "spec",
+    title: "Show SPEC experiences",
+    description: "Inspect the SPEC experience catalogue (read-only)",
+    slashes: ["spec"],
+    needsTarget: false,
+    handler: async (args = "") => {
+      const { specCommand } = await import("./commands/spec")
+      return await specCommand(args)
+    },
+  },
+  {
     name: "report",
     title: "Generate report",
     description: "Generate a report for an engagement or the most recent one",
@@ -412,6 +423,7 @@ const commands: ArgusTuiCommand[] = [
         "**Tools**",
         `  /tools             ${all.find((c) => c.name === "tools")?.description ?? "Show MCP tools"}`,
         `  /workflows         ${all.find((c) => c.name === "workflows")?.description ?? "Show workflows"}`,
+        `  /spec              ${all.find((c) => c.name === "spec")?.description ?? "Show SPEC experiences"}`,
         `  /verify <finding>  ${all.find((c) => c.name === "verify")?.description ?? "Browser verification"}`,
         `  /evidence          ${all.find((c) => c.name === "evidence")?.description ?? "Browse evidence"}`,
         "",

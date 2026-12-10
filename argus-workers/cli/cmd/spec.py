@@ -1,0 +1,167 @@
+"""``argus spec`` — inspect and query the SPEC experience catalogue.
+
+Subcommands:
+
+* ``list``   — the catalogue, newest first (``--kind``, ``--state``, ``--limit``)
+* ``show``   — one experience with its evidence, lineage and applicability
+* ``stats``  — aggregate state of the catalogue and the learning queue
+* ``recall`` — run an explicit recall for an objective and print the packet
+
+Everything is read-only except recall, which only reads too. Learning happens
+in the assessment loop; the operator does not manage the knowledge base by hand.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+
+
+def _service(args: argparse.Namespace):
+    """Build the service for this invocation's backend."""
+    if getattr(args, "local", False):
+        import cli._local_mode as local_mode
+
+        local_mode._apply_local_mode(True, getattr(args, "db", None))
+    from spec.service import SpecService
+    from spec.store import get_spec_store
+
+    db_path = getattr(args, "db", None)
+    store = get_spec_store(db_path) if db_path else get_spec_store()
+    return SpecService(store)
+
+
+def _print_experience(record) -> None:
+    print(f"Experience  : {record.experience_id}")
+    print(f"Kind       : {record.record_kind}   State: {record.state}   Outcome: {record.outcome}")
+    print(f"Category   : {record.category or '(none)'}")
+    print(f"Objective  : {record.objective or '(none)'}")
+    if record.tool_sequence:
+        print(f"Tools      : {', '.join(record.tool_sequence)}")
+    print(f"Source     : engagement {record.source_engagement_id or '(unknown)'}")
+    if record.environment.platform or record.environment.operating_system:
+        print(
+            "Environment: "
+            + " / ".join(
+                part
+                for part in (
+                    record.environment.platform,
+                    record.environment.operating_system,
+                    record.environment.service,
+                    record.environment.service_version,
+                )
+                if part
+            )
+        )
+    if record.verification_contract_id:
+        print(
+            f"Verification: {record.verification_contract_id} "
+            f"v{record.verification_contract_version} "
+            f"({record.verifier_id} {record.verifier_version}, "
+            f"proof {record.proof_status or 'unknown'})"
+        )
+    print(f"Independently verified: {'yes' if record.independently_verified else 'no'}")
+    if record.evidence_refs:
+        print(f"Evidence   : {', '.join(record.evidence_refs[:6])}")
+    print(
+        f"Reuse      : {record.verified_environment_count} verified environment(s), "
+        f"applicability {record.reusability.applicability_confidence:.2f}, "
+        f"last verified {record.reusability.last_verified_at or 'never'}"
+    )
+    if record.variant_of:
+        print(f"Variant of : {record.variant_of}")
+    if record.superseded_by:
+        print(f"Superseded : {record.superseded_by}")
+    if record.differences_from_parent:
+        print("Differences: " + "; ".join(record.differences_from_parent))
+    if record.error:
+        print(f"Error      : {record.error}")
+
+
+def cmd_spec(args: argparse.Namespace) -> int:
+    action = str(getattr(args, "spec_command", "") or "")
+    try:
+        service = _service(args)
+    except Exception as exc:  # noqa: BLE001 - reported, not hidden
+        print(f"error: could not open the SPEC store: {exc}")
+        return 2
+
+    try:
+        if action == "list":
+            records = service.list_experiences(
+                limit=int(getattr(args, "limit", 50) or 50),
+                kind=str(getattr(args, "kind", "") or ""),
+                state=str(getattr(args, "state", "") or ""),
+            )
+            if getattr(args, "json", False):
+                print(json.dumps([r.to_dict() for r in records], indent=2, default=str))
+                return 0
+            if not records:
+                print("No experiences recorded yet.")
+                return 0
+            for record in records:
+                verified = "verified" if record.is_reusable else record.state
+                print(
+                    f"{record.experience_id}  {record.record_kind:10} {verified:12} "
+                    f"{record.category or '-':24} {record.objective[:60]}"
+                )
+            return 0
+
+        if action == "show":
+            record = service.get_experience(getattr(args, "experience_id", ""))
+            if record is None:
+                print(f"error: no experience {getattr(args, 'experience_id', '')!r}")
+                return 1
+            if getattr(args, "json", False):
+                print(json.dumps(record.to_dict(), indent=2, default=str))
+            else:
+                _print_experience(record)
+            return 0
+
+        if action == "stats":
+            stats = service.stats()
+            if getattr(args, "json", False):
+                print(json.dumps(stats, indent=2, default=str))
+                return 0
+            print(f"Backend     : {stats.get('backend')}")
+            print(f"Total       : {stats.get('total', 0)}")
+            print(f"Experiences : {stats.get('experiences', 0)}  (reusable: {stats.get('reusable', 0)})")
+            print(f"Diagnostics : {stats.get('diagnostics', 0)}")
+            if stats.get("by_state"):
+                print(
+                    "States      : "
+                    + ", ".join(f"{k}={v}" for k, v in sorted(stats["by_state"].items()))
+                )
+            if stats.get("by_category"):
+                print(
+                    "Categories  : "
+                    + ", ".join(
+                        f"{k}={v}" for k, v in sorted(stats["by_category"].items())
+                    )
+                )
+            print(
+                f"Queue       : {stats.get('queue_pending', 0)} pending, "
+                f"{stats.get('queue_dropped', 0)} dropped"
+            )
+            if stats.get("error"):
+                print(f"Error       : {stats['error']}")
+            return 0
+
+        if action == "recall":
+            result = service.recall_for_objective(
+                getattr(args, "objective", ""),
+                category=str(getattr(args, "category", "") or ""),
+                engagement_id=str(getattr(args, "engagement_id", "") or ""),
+                limit=int(getattr(args, "limit", 3) or 3),
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(result.to_dict(), indent=2, default=str))
+                return 0
+            print(f"Reason: {result.reason}")
+            print(result.packet or "(no applicable experience)")
+            return 0
+    finally:
+        service.stop()
+
+    print("error: unknown spec action")
+    return 2
