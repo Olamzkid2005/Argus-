@@ -935,13 +935,15 @@ class AEEManager:
         snapshot. The building blocks are the existing ones: ``_covered_by``
         over the targets the session was provisioned with, a freshly created
         ``ScopeValidator`` when one is wired, and the current engagement
-        policy's ``check_execution``/``check_target``. The only additional rule
-        is the rebinding guard: loopback/private/link-local/metadata addresses
-        are refused unless the authorized scope names that address explicitly.
+        policy's ``check_execution``/``check_target``. The hostname and the
+        address are then decided by the shared
+        :class:`runtime.egress_authority.EgressAuthority`, so this broker and
+        every other enforcing path agree on what "in scope" means.
 
         Any failure to resolve or evaluate current authorization denies. There
         is deliberately no fallback to the policy object captured at dispatch.
         """
+        from runtime.egress_authority import EgressAuthority, EgressRequest
         from runtime.engagement_policy import load_authentication_state
 
         from .target_egress import (
@@ -1077,6 +1079,29 @@ class AEEManager:
                 except Exception:  # noqa: BLE001 - audit failure must not allow
                     pass
                 return False, decision.reason
+
+            # The shared authority makes the hostname-first decision and
+            # validates the already-resolved address against the same policy,
+            # so this broker, first-party HTTP and confined scanners cannot
+            # disagree about a destination.
+            authority = EgressAuthority(
+                session.engagement_id,
+                allowed_targets=list(allowed),
+            )
+            verdict = authority.evaluate(
+                EgressRequest(
+                    normalized_host,
+                    int(port),
+                    scheme,
+                    protocol,
+                    addresses=(normalized_ip,),
+                    source="aee.broker",
+                    tool="aee_execute_script",
+                    engagement_id=session.engagement_id,
+                )
+            )
+            if not verdict.allowed:
+                return False, verdict.reason
             return True, "authorized"
 
         return authorize
@@ -1123,14 +1148,23 @@ class AEEManager:
         # egress event still needs a stable action identity, and the execution
         # id is the one identity this path always has.
         action_id = (session.correlation_id or "").strip() or execution_id
-        counter = 0
+        counters: dict[str, int] = {}
         counter_lock = threading.Lock()
 
         def sink(decision: dict[str, Any]) -> None:
-            nonlocal counter
+            # The lifecycle steps of one connection (decision, result,
+            # revocation) share a network_request_id but are distinct records:
+            # each gets its own idempotency key so a retry cannot duplicate it,
+            # while the pre-connect decision and the observed result both
+            # survive. A record without an identity keeps the legacy index.
+            identity = str(decision.get("network_request_id") or "")
+            kind = str(decision.get("kind") or "decision")
             with counter_lock:
-                index = counter
-                counter += 1
+                if identity:
+                    key = f"net:{identity}:{kind}"
+                else:
+                    key = f"egress:{execution_id}:{len(counters)}"
+                counters.setdefault(key, len(counters))
             payload: dict[str, Any] = {
                 **decision,
                 "execution_id": execution_id,
@@ -1148,7 +1182,7 @@ class AEEManager:
                 action_id=action_id,
                 tool="aee_execute_script",
                 payload=payload,
-                idempotency_key=f"egress:{execution_id}:{index}",
+                idempotency_key=key,
             )
 
         return sink

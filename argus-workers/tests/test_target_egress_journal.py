@@ -139,8 +139,13 @@ def test_allow_is_durable_before_the_child_can_read_ok(journal):
 
     assert response.get("line") == "OK"
     events = journal.events(ENGAGEMENT)
-    assert [event.event_type for event in events] == [EGRESS_DECISION]
-    assert events[0].payload["decision"] == "allow"
+    # The pre-connect decision and the observed result are two records of one
+    # connection, in that order.
+    assert [event.event_type for event in events] == [EGRESS_DECISION, EGRESS_DECISION]
+    assert [event.payload["kind"] for event in events] == ["decision", "result"]
+    assert [event.payload["decision"] for event in events] == ["allow", "allow"]
+    assert events[0].payload["connected_ip"] == ""
+    assert events[1].payload["connected_ip"] == "127.0.0.1"
 
 
 def test_deny_is_journaled_immediately(journal):
