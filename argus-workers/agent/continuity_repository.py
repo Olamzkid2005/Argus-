@@ -73,6 +73,10 @@ EGRESS_DECISION = "egress_decision"
 #: failed), not a payload duplicate. Payloads carry the network request identity
 #: and the destination, never a header, body or credential.
 NETWORK_REQUEST = "network_request"
+#: Authorization for one tool launch, before any process exists. It is not a
+#: connection: an invocation may make no network request at all, or many the
+#: static check cannot see, so it never enters the network-request lifecycle.
+TOOL_INVOCATION = "tool_invocation"
 CONTEXT_SUBMITTED = "context_submitted"
 LLM_DECISION = "llm_decision"
 TOOL_STARTED = "tool_started"
@@ -99,6 +103,7 @@ EVENT_TYPES: tuple[str, ...] = (
     AGENT_COMPLETED,
     EGRESS_DECISION,
     NETWORK_REQUEST,
+    TOOL_INVOCATION,
     CONTEXT_SUBMITTED,
     LLM_DECISION,
     TOOL_STARTED,
@@ -116,13 +121,16 @@ EVENT_TYPES: tuple[str, ...] = (
 )
 
 #: Event types that must name the tool they concern.
-_TOOL_EVENTS = frozenset({LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED, ACTION_AMBIGUOUS})
+_TOOL_EVENTS = frozenset(
+    {LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED, ACTION_AMBIGUOUS, TOOL_INVOCATION}
+)
 
 #: Payload keys every event of a type must carry to be useful for recovery.
 _REQUIRED_PAYLOAD_KEYS: dict[str, tuple[str, ...]] = {
     AGENT_STARTED: ("objective",),
     AGENT_COMPLETED: ("outcome",),
     EGRESS_DECISION: ("decision", "host", "port"),
+    TOOL_INVOCATION: ("invocation_id", "decision"),
     OBSERVATION_RECORDED: ("kind", "value"),
     AGENT_PAUSED: ("reason",),
     CONTEXT_COMPACTED: ("covered_through_sequence", "summary"),
@@ -365,6 +373,18 @@ def _validate(
         )
     if event_type == NETWORK_REQUEST:
         _validate_network_request(payload, phase)
+    if event_type == TOOL_INVOCATION:
+        if payload.get("decision") not in ("allow", "deny"):
+            raise ValueError(
+                "'tool_invocation' events must record 'allow' or 'deny'; an "
+                "unknown verdict cannot be replayed"
+            )
+        if payload.get("network_request_id"):
+            # An invocation is a launch decision, not a connection. Carrying a
+            # network identity would make the timeline count it as one.
+            raise ValueError(
+                "'tool_invocation' events must not carry a network_request_id"
+            )
     if event_type in _TOOL_EVENTS and not tool:
         raise ValueError(f"'{event_type}' events must name the tool they concern")
     if event_type in _ACTION_EVENTS and not action_id:

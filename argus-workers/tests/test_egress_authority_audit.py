@@ -385,6 +385,8 @@ def test_duplicate_idempotency_keys_do_not_duplicate_events(tmp_path):
 
 
 def test_invocation_record_is_not_a_connection_record(tmp_path):
+    from agent.continuity_repository import TOOL_INVOCATION
+
     journal = _journal(tmp_path)
     recorder = NetworkAuditRecorder(ENGAGEMENT, tool="nmap", journal=journal)
     invocation = new_invocation_id()
@@ -397,13 +399,52 @@ def test_invocation_record_is_not_a_connection_record(tmp_path):
         reason="target-directed invocation within the run's scope",
         transport_status="STATIC_ONLY",
     )
+    # A retry with the same identity is one logical record.
+    recorder.invocation(
+        invocation,
+        tool="nmap",
+        target="https://example.com:443",
+        allowed=True,
+        reason="target-directed invocation within the run's scope",
+        transport_status="STATIC_ONLY",
+    )
 
-    events = [
-        event
-        for event in journal.events(ENGAGEMENT)
-        if event.event_type == NETWORK_REQUEST
+    all_events = journal.events(ENGAGEMENT)
+    assert [event.event_type for event in all_events] == [TOOL_INVOCATION]
+    event = all_events[0]
+    assert event.payload["invocation_id"] == invocation
+    assert event.payload["transport_status"] == "STATIC_ONLY"
+    # No fabricated network identity: an invocation is a launch decision.
+    assert "network_request_id" not in event.payload
+    journal.close()
+
+
+def test_invocation_is_not_counted_as_a_network_request(tmp_path):
+    from agent.execution_timeline import build_execution_timeline
+
+    journal = _journal(tmp_path)
+    recorder = NetworkAuditRecorder(ENGAGEMENT, tool="nmap", journal=journal)
+    recorder.invocation(
+        new_invocation_id(),
+        tool="nmap",
+        target="https://example.com:443",
+        allowed=True,
+        reason="authorized",
+        transport_status="STATIC_ONLY",
+    )
+    # One real connection next to the invocation.
+    request_id = new_network_request_id()
+    recorder.attempted(request_id, host="example.com", port=443)
+
+    timeline = build_execution_timeline(ENGAGEMENT, journal)
+
+    assert timeline.summary["network_requests"] == 1
+    assert timeline.summary["network_incomplete"] == 1
+    assert [item["network_request_id"] for item in timeline.network_requests] == [
+        request_id
     ]
-    assert events[0].payload["invocation_id"] == invocation
-    assert events[0].payload["network_request_id"] == f"inv-{invocation}"
-    assert events[0].payload["transport_status"] == "STATIC_ONLY"
+    # The invocation event is still visible in the raw event stream.
+    assert any(
+        event["event_type"] == "tool_invocation" for event in timeline.events
+    )
     journal.close()

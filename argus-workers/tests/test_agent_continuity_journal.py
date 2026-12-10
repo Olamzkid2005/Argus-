@@ -42,6 +42,7 @@ from agent.continuity_repository import (
     PLAN_STEP_SKIPPED,
     REDACTED,
     TOOL_COMPLETED,
+    TOOL_INVOCATION,
     TOOL_STARTED,
     ContinuityUnavailable,
     PostgresContinuityJournal,
@@ -220,6 +221,10 @@ def test_all_declared_event_types_are_recordable(journal):
             "host": "api.test",
             "port": 443,
         },
+        TOOL_INVOCATION: {
+            "invocation_id": "inv-1",
+            "decision": "allow",
+        },
         CONTEXT_SUBMITTED: {"context_chars": 1200},
         CONTEXT_COMPACTED: {"summary": "recon done", "covered_through_sequence": 1},
         AGENT_PAUSED: {"reason": "worker lost"},
@@ -240,7 +245,8 @@ def test_all_declared_event_types_are_recordable(journal):
             event_type,
             phase="allowed" if event_type == NETWORK_REQUEST else "",
             tool="nuclei"
-            if event_type in (LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED, ACTION_AMBIGUOUS)
+            if event_type
+            in (LLM_DECISION, TOOL_STARTED, TOOL_COMPLETED, ACTION_AMBIGUOUS, TOOL_INVOCATION)
             else "",
             action_id="a-1"
             if event_type in (TOOL_STARTED, TOOL_COMPLETED, OBSERVATION_RECORDED)

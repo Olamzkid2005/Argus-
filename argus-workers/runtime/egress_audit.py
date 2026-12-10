@@ -33,6 +33,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from agent.continuity_repository import (
     NETWORK_REQUEST,
+    TOOL_INVOCATION,
     ContinuityJournal,
     get_continuity_journal,
 )
@@ -388,13 +389,16 @@ class NetworkAuditRecorder:
     ) -> None:
         """Record invocation-level authorization for one tool launch.
 
-        This is not a connection record: an unconfined scanner's actual
-        connections are unknown, so the status says only what was validated.
+        This is not a connection record and never enters the network-request
+        lifecycle: an unconfined scanner's actual connections are unknown, so
+        the record says only what was validated, under its own invocation
+        identity. No network_request_id is fabricated for it.
         """
+        safe_target = redact_url(target)
         payload = {
             "invocation_id": invocation_id,
             "tool_name": tool,
-            "target": redact_url(target),
+            "target": safe_target,
             "decision": "allow" if allowed else "deny",
             "reason": reason,
             "transport_status": transport_status,
@@ -402,18 +406,11 @@ class NetworkAuditRecorder:
         try:
             self.journal.append(
                 self.engagement_id,
-                NETWORK_REQUEST,
-                phase="allowed" if allowed else "denied",
+                TOOL_INVOCATION,
                 session_id=self.session_id,
                 action_id=self.action_id,
                 tool=self.tool or tool,
-                payload={
-                    "network_request_id": f"inv-{invocation_id}",
-                    "host": urlsplit(redact_url(target)).hostname or "",
-                    "port": urlsplit(redact_url(target)).port or 0,
-                    "destination_known": True,
-                    **payload,
-                },
+                payload=payload,
                 idempotency_key=f"inv:{invocation_id}:decision",
             )
         except Exception as exc:  # noqa: BLE001 - persistence failure is the point
