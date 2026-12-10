@@ -140,7 +140,18 @@ class EnvironmentProfile:
         """Stable digest of the properties that decide compatibility.
 
         Used to count independent verified environments: the same procedure
-        verified twice on the same platform/version is one environment, not two.
+        verified twice on the same platform/version/access context is one
+        environment, not two.
+
+        Included beyond platform and version: the initial-access and privilege
+        context and the safe configuration assumptions. A procedure that needs
+        root in one engagement and runs as an unprivileged user in another is
+        not the same environment, and counting them as one would inflate the
+        independent-environment evidence.
+
+        Lists are sorted and lower-cased, so equivalent inputs produce the same
+        digest regardless of order or case. Every field is already sanitized
+        before it is stored (``spec.redaction``), so no credential participates.
         """
         return hashlib.sha256(
             _canonical(
@@ -149,6 +160,15 @@ class EnvironmentProfile:
                     "operating_system": self.operating_system.strip().lower(),
                     "service": self.service.strip().lower(),
                     "service_version": self.service_version.strip().lower(),
+                    "initial_access": self.initial_access.strip().lower(),
+                    "privileges": sorted(
+                        p.strip().lower() for p in self.privileges if p
+                    ),
+                    "configuration_assumptions": sorted(
+                        c.strip().lower()
+                        for c in self.configuration_assumptions
+                        if c
+                    ),
                 }
             ).encode("utf-8")
         ).hexdigest()[:16]
@@ -261,17 +281,41 @@ class ExperienceRecord:
         )
 
     def procedure_digest(self) -> str:
-        """Stable identity of the *procedure*, independent of target specifics."""
+        """Stable identity of the *procedure*, independent of target specifics.
+
+        Two procedures that share an objective and tool names are not the same
+        procedure: the same tool with different parameters, or the same stages
+        expecting a different observation, is a materially different approach.
+        The digest therefore includes:
+
+        * the ordered stage/tool sequence,
+        * each step's **redacted** parameter template (the stored values are
+          already sanitized; sanitizing again here makes the digest safe even
+          for a record built in memory and not yet stored),
+        * each step's expected observation.
+
+        It excludes target-specific values by construction: the parameters were
+        redacted and target keys dropped before they reached the record, so an
+        equivalent procedure in another engagement hashes the same.
+        """
+        from spec.redaction import sanitize_text, sanitize_value
+
         return hashlib.sha256(
             _canonical(
                 {
-                    "category": self.category.strip().lower(),
-                    "objective": self.objective.strip().lower(),
-                    "tools": [t.strip().lower() for t in self.tool_sequence],
+                    "category": sanitize_text(self.category).strip().lower(),
+                    "objective": sanitize_text(self.objective).strip().lower(),
+                    "tools": [
+                        sanitize_text(t).strip().lower() for t in self.tool_sequence
+                    ],
                     "stages": [
                         {
-                            "stage": step.stage.strip().lower(),
-                            "tool": step.tool.strip().lower(),
+                            "stage": sanitize_text(step.stage).strip().lower(),
+                            "tool": sanitize_text(step.tool).strip().lower(),
+                            "parameters": sanitize_value(step.parameters or {}),
+                            "expected_observation": sanitize_text(
+                                step.expected_observation
+                            ).strip().lower(),
                         }
                         for step in self.steps
                     ],

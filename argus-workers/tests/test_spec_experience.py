@@ -504,16 +504,18 @@ def test_failure_in_the_same_environment_marks_stale_without_deleting(service):
         verified_submission(contract, action="act-verified", environment=environment)
     )
     experience_id = verified.record.experience_id
+    # The failure must be of the *same procedure* (same steps and parameter
+    # template), otherwise the digest differs and it is correctly unrelated.
+    parent = service.get_experience(TENANT, experience_id)
     service.learn_now(tenant_id=TENANT, submission=
         OutcomeSubmission(
             engagement_id="ENG-b",
             action_id="act-fail",
-            category="privilege-escalation",
-            objective=verified.record.objective,
+            category=parent.category,
+            objective=parent.objective,
             tool="nmap",
-            tool_sequence=["nmap", "enum4linux"],
-            steps=[ProcedureStep(stage="enumerate", tool="nmap"),
-                   ProcedureStep(stage="exploit", tool="enum4linux")],
+            tool_sequence=list(parent.tool_sequence),
+            steps=list(parent.steps),
             environment=environment,
             failed=True,
             error="the sudo rule was patched",
