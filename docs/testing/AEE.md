@@ -136,10 +136,33 @@ unavailable:
 
 - Filesystem isolation (chroot/jail/separate mount namespace) is not applied.
 - A distinct, least-privileged OS user per task is not created.
-- Syscall filtering (seccomp/landlock) is not applied.
 - Network isolation beyond a namespace probe (`unshare -rn`) is not enforced;
   when the host cannot create a network namespace the capability report marks
   network isolation unavailable and rejects tasks that require it.
+- A limit on the child's process tree is not enforced through rlimits because
+  `RLIMIT_NPROC` is per-user, not per process tree, and breaks forking work that
+  legitimately spawns subprocesses.
+
+What the backend does enforce for network egress, when the host offers a
+confinement mechanism (see `docs/architecture/phase-6-engagement-policy.md`):
+
+- The child has no usable socket API. On macOS it runs under `sandbox-exec`
+  with all network operations denied; on Linux a seccomp filter denies
+  `socket(2)`, `io_uring_setup(2)` and the x32 bit. Every connection goes
+  through a parent-side broker that re-authorizes the destination against the
+  engagement scope and policy.
+- The broker takes one DNS snapshot per attempt, validates every resolved
+  address, pins the connection to an address from that snapshot, and journals
+  the allow decision before dialing (and the observed peer afterwards).
+- A live tunnel is revalidated on an interval and shut down when it is no
+  longer authorized.
+
+The caps are still real: an HTTPS tunnel is opaque to the broker (connection
+level only), and the scheme is inferred from the port. The capability report
+distinguishes an enforced boundary from static URL validation
+(`target_only_network_enforced`), and strict egress (`ARGUS_STRICT_EGRESS=1`)
+refuses a network-capable execution that has neither a boundary nor a durable
+audit sink.
 - A limit on the child's process tree is not enforced through rlimits because
   `RLIMIT_NPROC` is per-user, not per process tree, and breaks forking work that
   legitimately spawns subprocesses.
