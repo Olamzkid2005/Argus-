@@ -325,7 +325,7 @@ async def guarded_request(
                 visibility="http_metadata",
             )
         try:
-            authorized_target = guard.authorize(current)
+            guard.authorize(current)
             hop_verdict = None
             engagement_id = getattr(guard, "engagement_id", None)
             if engagement_id:
@@ -335,7 +335,16 @@ async def guarded_request(
                 # (it already applied the target-origin rule).
                 from runtime.egress_authority import EgressAuthority, EgressRequest
 
-                hop_verdict = EgressAuthority(engagement_id).evaluate(
+                hop_verdict = EgressAuthority(
+                    engagement_id,
+                    mode=getattr(guard, "mode", "allowlist"),
+                    allowed_targets=getattr(guard, "allowed_targets", None),
+                    blocked_targets=getattr(guard, "blocked_targets", None),
+                    # The guard's own allow_internal decision is the opt-in;
+                    # the authority still validates every address and refuses
+                    # metadata, but does not require a second opt-in.
+                    allow_internal=bool(getattr(guard, "allow_internal", False)),
+                ).evaluate(
                     EgressRequest(host, port, scheme, "tcp", source="verification")
                 )
                 if not hop_verdict.allowed:
@@ -370,7 +379,8 @@ async def guarded_request(
         client_records_lifecycle = bool(
             getattr(client, "records_lifecycle", False)
         )
-        if not getattr(client, "supports_pinned_connect", False):
+        supports_pin = bool(getattr(client, "supports_pinned_connect", False))
+        if not supports_pin:
             from runtime.egress_authority import strict_egress_enabled
 
             if strict_egress_enabled():
@@ -382,20 +392,22 @@ async def guarded_request(
                     "to the validated pinned address and no enforced broker is "
                     "available"
                 )
-        try:
-            response = await client.request(
-                request_method,
-                current,
-                headers=request_headers,
-                params=request_params,
-                data=request_data,
-                follow_redirects=False,
-                timeout=timeout,
-                _network_request_id=request_id,
-                _pinned_address=(
-                    hop_verdict.candidate_address if hop_verdict is not None else ""
-                ),
+        request_kwargs: dict[str, Any] = {
+            "headers": request_headers,
+            "params": request_params,
+            "data": request_data,
+            "follow_redirects": False,
+            "timeout": timeout,
+        }
+        if supports_pin:
+            # Only a pinning client understands these; a generic client would
+            # reject them, so they are never sent to one.
+            request_kwargs["_network_request_id"] = request_id
+            request_kwargs["_pinned_address"] = (
+                hop_verdict.candidate_address if hop_verdict is not None else ""
             )
+        try:
+            response = await client.request(request_method, current, **request_kwargs)
         except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
             if audit is not None:
                 audit.result(

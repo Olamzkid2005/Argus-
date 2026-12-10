@@ -197,12 +197,18 @@ class EgressAuthority:
         allowed_targets: list[str] | None = None,
         blocked_targets: list[str] | None = None,
         resolver: Callable[..., Any] | None = None,
+        allow_internal: bool | None = None,
     ) -> None:
         self.engagement_id = engagement_id or ""
         self.mode = mode
         self.allowed_targets = allowed_targets
         self.blocked_targets = blocked_targets
         self._resolver = resolver
+        # Internal destinations are permitted only with the operator opt-in
+        # *and* an explicit address grant. A caller that has already made its
+        # own opt-in decision (the verification engine's test-environment
+        # flag) states it here; otherwise the process-wide setting applies.
+        self.allow_internal_override = allow_internal
 
     def _authorize_hostname(self, host: str, port: int, scheme: str):
         target = _url_for(scheme, host, port) if scheme in ("http", "https") else f"{_host_for_url(host)}:{int(port)}"
@@ -252,9 +258,16 @@ class EgressAuthority:
             authorized = bool(ip_decision.authorized)
         else:
             authorized = False
-        if ScopeValidator.is_blocked_internal_target(
-            host, normalized, authorized=authorized
-        ):
+        if self.allow_internal_override is not None:
+            # A caller that made its own explicit opt-in decision: the address
+            # still needs its scope grant, and metadata was already refused
+            # above, but the process-wide setting is not consulted twice.
+            blocked = not (authorized and self.allow_internal_override)
+        else:
+            blocked = ScopeValidator.is_blocked_internal_target(
+                host, normalized, authorized=authorized
+            )
+        if blocked:
             reason = (
                 f"resolved address {normalized} is loopback/private/link-local "
                 "and is not explicitly authorized by scope plus the "
