@@ -104,6 +104,49 @@ export interface RegistryToolResult {
 }
 
 /**
+ * Fixed heading that separates registry-authored operational warnings from the
+ * tool's ordinary description. The model sees both in the tool definition it
+ * is given before it chooses a tool; the heading keeps "what this tool does"
+ * and "what to expect when it runs" distinguishable instead of blending the
+ * warnings into the prose as if they described behaviour.
+ */
+export const OPERATIONAL_NOTES_HEADING = "Operational notes (registry-declared, advisory only):"
+
+/**
+ * Render `RegistryToolSpec.headsUp` as an operational-notes section.
+ *
+ * The entries are registry-authored advisory text: they inform the model's
+ * choice of tool but never grant permission, change a risk tier, alter a
+ * parameter or bypass the deterministic scope/policy checks in
+ * `runRegistryInvocation`. An empty, absent or malformed list renders nothing,
+ * so a tool without warnings keeps exactly its previous description.
+ */
+export function operationalNotesSection(headsUp: readonly string[] | undefined | null): string {
+  const notes = (Array.isArray(headsUp) ? headsUp : []).filter(
+    (note): note is string => typeof note === "string" && note.trim() !== "",
+  )
+  if (notes.length === 0) return ""
+  return [OPERATIONAL_NOTES_HEADING, ...notes.map((note) => `- ${note.trim()}`)].join("\n")
+}
+
+/**
+ * The description a registry tool advertises to the model: the registry's own
+ * description, then this tool's operational notes when it has any.
+ *
+ * The generated wrappers call this with `<Tool>Spec.headsUp`, so the warning
+ * data has one source of truth (the generated spec) and cannot drift from what
+ * the registry declares. Only static registry metadata reaches this function —
+ * tool output never does, so a scanner's stdout cannot forge a note.
+ */
+export function describeRegistryTool(
+  description: string,
+  headsUp: readonly string[] | undefined | null,
+): string {
+  const section = operationalNotesSection(headsUp)
+  return section === "" ? description : `${description}\n\n${section}`
+}
+
+/**
  * Find the project root by walking up from this file's location.
  * This file is at: Argus-Tui/packages/opencode/src/tool/argus-tools.ts
  * Project root is: Argus Cli/ (parent of Argus-Tui/ and argus-workers/)
