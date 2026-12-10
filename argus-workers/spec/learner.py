@@ -73,6 +73,10 @@ class OutcomeSubmission:
     verifier_id: str = ""
     verifier_version: str = ""
     verification_timestamp: str = ""
+    #: The tool that produced the finding. The canonical gate refuses a
+    #: non-verifier source unless the evidence carries the complete contract
+    #: block, which is what stops a scanner's self-reported proof.
+    source_tool: str = ""
     #: The engine's attestation that it contacted the real target. A None or
     #: False value is refused by the canonical provenance rule.
     real_http: bool | None = None
@@ -176,11 +180,13 @@ def _proof_is_verified(
 
     from database.verification_provenance import verifier_provenance_error
 
-    # No source_tool is passed: SPEC is not a scanner claiming proof, and the
-    # verifier id is not the finding's source tool. The contract block below is
-    # what identifies the verifier, so the canonical gate judges it on its own
-    # terms (as persistence does for a verifier-produced row).
-    provenance_error = verifier_provenance_error(evidence)
+    # The finding's own source tool travels with the proof, so a scanner's
+    # self-report is refused exactly as persistence refuses it. When the source
+    # is unknown (""), the contract block below still has to be complete and
+    # catalogue-consistent.
+    provenance_error = verifier_provenance_error(
+        evidence, source_tool=submission.source_tool or None
+    )
     if provenance_error is not None:
         return False, f"verifier provenance is not canonical: {provenance_error}"
 

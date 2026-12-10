@@ -61,6 +61,7 @@ def _submission_from_finding(finding: dict, *, engagement="ENG-a") -> OutcomeSub
         verifier_id=pick("verifier_id"),
         verifier_version=pick("verifier_version"),
         verification_timestamp=pick("verification_timestamp"),
+        source_tool=pick("source_tool"),
         real_http=real_http,
         evidence_refs=[str(r) for r in refs if r],
         evidence_engagement_id=engagement,
@@ -219,6 +220,41 @@ def test_uncatalogued_contract_is_rejected(store):
     )
     decision = SpecLearner(store).submit(submission, tenant_id=TENANT)
     assert not (decision.record and decision.record.is_reusable)
+
+
+def test_scanner_prose_without_contract_block_is_rejected(store, contract):
+    """Scanner self-reported proof shape is refused: only a verifier block counts.
+
+    A scanner may keep a finding when the evidence carries the complete
+    verifier-identity block (a merged verifier verdict) -- that is the
+    canonical rule. Scanner prose that merely looks like proof, with no
+    contract block, is a claim and is refused.
+    """
+    submission = OutcomeSubmission(
+        engagement_id="ENG-a",
+        action_id="act-nuclei",
+        category="sqli",
+        objective="probe",
+        tool="nuclei",
+        source_tool="nuclei",  # a scanner, not a verifier
+        proof_status="reproduced",
+        evidence_refs=["evidence/scanner/claim.json"],
+        independently_verified=True,
+    )
+    decision = SpecLearner(store).submit(submission, tenant_id=TENANT)
+    assert not (decision.record and decision.record.is_reusable)
+    assert "not a verifier" in decision.reason
+
+
+def test_verifier_sourced_proof_is_accepted(store, contract):
+    """The verifier's own row is accepted (the positive counterpart)."""
+    promoted = _promoted(contract)
+    promoted["source_tool"] = "verification_agent"
+    decision = SpecLearner(store).submit(
+        _submission_from_finding(promoted), tenant_id=TENANT
+    )
+    assert decision.record is not None
+    assert decision.record.is_reusable
 
 
 def test_unverified_finding_never_becomes_reusable(store, contract):

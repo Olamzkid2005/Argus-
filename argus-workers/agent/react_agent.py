@@ -2036,6 +2036,14 @@ Based on these findings, what capabilities should the next phase use?
                 if isinstance(f, dict) and f.get("type")
             }
         )
+        # The summary is tool output: redact it now, not only at persistence, so
+        # the in-memory history never holds a secret either.
+        try:
+            from spec.redaction import sanitize_text
+
+            summary = sanitize_text(str(getattr(result, "output", "") or ""))[:300]
+        except Exception:  # noqa: BLE001 - no summary rather than a raw one
+            summary = ""
         self._spec_history.append(
             {
                 "action_id": str(getattr(action, "action_id", "") or ""),
@@ -2048,7 +2056,7 @@ Based on these findings, what capabilities should the next phase use?
                 },
                 "outcome": outcome,
                 "finding_types": finding_types,
-                "summary": str(getattr(result, "output", "") or "")[:300],
+                "summary": summary,
             }
         )
         del self._spec_history[: -self.SPEC_MAX_HISTORY]
@@ -2093,6 +2101,9 @@ Based on these findings, what capabilities should the next phase use?
             real_http = finding.get("real_http")
         return {
             "proof_status": pick("proof_status"),
+            # The tool that produced the finding: the canonical gate uses it to
+            # refuse a scanner's self-reported proof.
+            "source_tool": pick("source_tool"),
             "contract_id": pick("verification_contract_id", "contract_id"),
             "contract_version": pick(
                 "verification_contract_version", "contract_version"
@@ -2209,6 +2220,7 @@ Based on these findings, what capabilities should the next phase use?
                 verifier_id=proof["verifier_id"],
                 verifier_version=proof["verifier_version"],
                 verification_timestamp=proof["timestamp"],
+                source_tool=proof.get("source_tool", ""),
                 real_http=proof["real_http"],
                 evidence_refs=proof["evidence_refs"],
                 tool_execution_refs=[str(getattr(action, "action_id", "") or "")],
