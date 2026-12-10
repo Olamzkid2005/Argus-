@@ -96,11 +96,17 @@ def _render_entry(index: int, match: RecallMatch, max_chars: int) -> str:
             )
         lines.append("  procedure: " + " -> ".join(stage_lines))
     if match.compatibility:
-        lines.append("  current environment: " + "; ".join(match.compatibility[:4]))
+        lines.append("  current environment (confirmed): " + "; ".join(match.compatibility[:4]))
     else:
-        lines.append("  current environment: no compatibility could be confirmed")
+        lines.append(
+            "  current environment: no compatibility could be confirmed"
+        )
     if match.differences:
-        lines.append("  differences to check: " + "; ".join(match.differences[:4]))
+        # Unknown or differing attributes, never presented as matches.
+        lines.append(
+            "  differences / unknowns to check: "
+            + "; ".join(match.differences[:4])
+        )
     if record.reusability.known_failure_conditions:
         lines.append(
             "  known failure conditions: "

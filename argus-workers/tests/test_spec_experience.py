@@ -349,16 +349,36 @@ def test_diagnostics_are_never_recalled_as_baseline(service, engagement):
 
 
 def test_prohibited_method_is_not_recommended(store):
-    _insert_verified(store, objective="extract data from a database", category="data-extraction")
-    query = RecallQuery(
-        objective="extract data from a database",
-        category="data-extraction",
-        environment=EnvironmentProfile(platform="linux"),
-        prohibited_methods=("data-extraction",),
+    """A prohibited method excludes through the registry's tool mapping.
+
+    The experience's tools (nmap) are authored as reconnaissance, so a
+    reconnaissance prohibition excludes it; a data-extraction prohibition
+    does not, because the mapping is by tool metadata, not by string equality
+    between a SPEC category and a policy category.
+    """
+    _insert_verified(store, objective="enumerate the target", category="recon")
+    records = store.query(TENANT, limit=10)
+
+    prohibited = rank_experiences(
+        records,
+        RecallQuery(
+            objective="enumerate the target",
+            environment=EnvironmentProfile(platform="linux"),
+            prohibited_methods=("reconnaissance",),
+        ),
     )
-    matches = rank_experiences(store.query(TENANT, limit=10), query)
-    assert matches and not matches[0].applicable
-    assert any("prohibits" in r for r in matches[0].exclusion_reasons)
+    assert prohibited and not prohibited[0].applicable
+    assert any("prohibits" in r for r in prohibited[0].exclusion_reasons)
+
+    unrelated = rank_experiences(
+        records,
+        RecallQuery(
+            objective="enumerate the target",
+            environment=EnvironmentProfile(platform="linux"),
+            prohibited_methods=("data-extraction",),
+        ),
+    )
+    assert unrelated[0].applicable
 
 
 # ── Improvement and lineage ──────────────────────────────────────────────

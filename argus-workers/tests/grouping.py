@@ -93,6 +93,7 @@ IMPORT_GROUPS: dict[str, tuple[str, ...]] = {
     "mcp": ("mcp",),
     "mcp_server": ("mcp",),
     "database": ("database",),
+    "spec": ("intelligence", "continuity"),
     "intelligence": ("intelligence",),
     "recon": ("recon",),
     "scanning": ("scanning",),

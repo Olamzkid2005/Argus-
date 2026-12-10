@@ -169,7 +169,75 @@ def _environment_verdicts(
         else:
             compatibility.append("all required tools are available")
 
+    # Essential prerequisites are hard constraints. A prerequisite the current
+    # environment cannot confirm is not a match: unknown is not satisfied.
+    current_facts = {
+        str(item).strip().lower()
+        for item in (
+            *current.prerequisites,
+            *current.configuration_assumptions,
+            current.initial_access,
+            *current.privileges,
+        )
+        if str(item or "").strip()
+    }
+    for prerequisite in stored.prerequisites:
+        wanted = str(prerequisite or "").strip()
+        if not wanted:
+            continue
+        if not current_facts:
+            exclusions.append(
+                f"essential prerequisite {wanted!r} cannot be confirmed: the "
+                "current environment declares nothing about it"
+            )
+        elif wanted.lower() in current_facts:
+            compatibility.append(f"prerequisite satisfied ({wanted})")
+        else:
+            exclusions.append(f"essential prerequisite {wanted!r} is not satisfied")
+
     return exclusions, compatibility, differences
+
+
+#: Same mapping the engagement policy applies to a tool: authored registry
+#: phases and exploit categories, grouped into policy method categories. Kept
+#: here as a read of the registry, never as a second policy implementation.
+def method_categories_for_tools(tools: list[str]) -> set[str]:
+    """Method categories the registry records for *tools*.
+
+    An unknown tool contributes nothing: an unmapped tool is not evidence that
+    it is permitted, but neither is it evidence that it is prohibited, and this
+    filter is supplementary to the execution gate, which stays authoritative.
+    """
+    try:
+        from tool_definitions import TOOLS
+
+        from runtime.engagement_policy import (
+            _CATEGORY_EXPLOIT_SIGNALS,
+            _CATEGORY_PHASES,
+        )
+    except Exception:  # noqa: BLE001 - no registry means no extra filtering
+        return set()
+
+    found: set[str] = set()
+    for tool in tools:
+        definition = TOOLS.get(tool)
+        if definition is None:
+            continue
+        phases = {str(p) for p in (getattr(definition, "phases", None) or ())}
+        exploit = {
+            str(c) for c in (getattr(definition, "exploit_categories", None) or ())
+        }
+        found |= {
+            category
+            for category, category_phases in _CATEGORY_PHASES.items()
+            if phases & category_phases
+        }
+        found |= {
+            category
+            for category, signals in _CATEGORY_EXPLOIT_SIGNALS.items()
+            if exploit & signals
+        }
+    return found
 
 
 def match_experience(
@@ -214,11 +282,19 @@ def match_experience(
                 + ", ".join(sorted(missing))
             )
 
-    if query.prohibited_methods and record.category:
-        category = record.category.strip().lower()
-        if category in {m.strip().lower() for m in query.prohibited_methods}:
+    if query.prohibited_methods:
+        # Map the procedure's tools to the policy's method categories through
+        # the same registry metadata the engagement policy uses. Comparing a
+        # raw tool name or SPEC category against a method category would match
+        # unrelated strings.
+        methods = method_categories_for_tools(record.tool_sequence)
+        prohibited = {m.strip().lower() for m in query.prohibited_methods}
+        blocked = sorted(methods & prohibited)
+        if blocked:
             exclusions.append(
-                f"the current engagement policy prohibits {record.category!r} testing"
+                "the current engagement policy prohibits "
+                + ", ".join(blocked)
+                + " testing"
             )
 
     # ── ranking ────────────────────────────────────────────────────────
@@ -262,6 +338,10 @@ def match_experience(
         # still valid knowledge) but ranks behind its successor, so a bounded
         # shortlist shows the improved version rather than three old ones.
         score *= 0.7
+    if differences and not compatibility:
+        # Everything about the environment is unknown, not matched: the entry
+        # may still be shown, but never at the confidence of a confirmed match.
+        score = min(score, 0.4)
     if exclusions:
         # Never outrank an applicable record, never becomes applicable.
         score = min(score, 0.25)

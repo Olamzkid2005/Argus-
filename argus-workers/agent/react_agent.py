@@ -1968,8 +1968,17 @@ Based on these findings, what capabilities should the next phase use?
         try:
             from spec.models import EnvironmentProfile
 
-            environment = EnvironmentProfile()
+            environment = EnvironmentProfile(
+                available_tools=[
+                    t.get("name", "")
+                    for t in self.registry.list_tools()
+                    if t.get("name")
+                ],
+            )
             if target:
+                # The target's shape is known; its platform and version are not.
+                # Leaving them empty is the honest answer, and the matcher
+                # reports them as unknown rather than as a match.
                 environment.initial_access = "unauthenticated assessment"
             result = self.spec_service.recall_for_objective(
                 objective,
@@ -2182,7 +2191,9 @@ Based on these findings, what capabilities should the next phase use?
             submission = OutcomeSubmission(
                 engagement_id=str(self.engagement_id or ""),
                 action_id=str(getattr(action, "action_id", "") or ""),
-                category=str(action.tool or ""),
+                # The technical category, never a bare tool name: the finding's
+                # own family when known, else the registry's method category.
+                category=self._spec_category(action, result),
                 objective=self._spec_objective(),
                 tool=action.tool,
                 tool_sequence=[entry["tool"] for entry in window],
@@ -2216,6 +2227,29 @@ Based on these findings, what capabilities should the next phase use?
 
     def _spec_objective(self) -> str:
         return str(self._spec_recalled_for or self._phase or "assessment")[:200]
+
+    @staticmethod
+    def _spec_category(action: AgentAction, result: AgentResult) -> str:
+        """The technical category of an outcome.
+
+        A finding family is the most specific answer; otherwise the method
+        category the tool registry records for the tool. The tool name is the
+        last resort and is never confused with a policy method category.
+        """
+        for finding in getattr(result, "findings", None) or []:
+            if isinstance(finding, dict):
+                family = str(finding.get("type") or finding.get("family") or "")
+                if family:
+                    return family.lower()
+        try:
+            from spec.matcher import method_categories_for_tools
+
+            methods = method_categories_for_tools([str(action.tool or "")])
+            if methods:
+                return sorted(methods)[0]
+        except Exception:  # noqa: BLE001 - category is descriptive
+            pass
+        return str(action.tool or "")
 
     def _spec_submit_failure(
         self, action: AgentAction, result: AgentResult, tenant_id: str
