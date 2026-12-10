@@ -88,7 +88,7 @@ _DECISIONS_SQL = """
            COALESCE(SUM(output_tokens), 0) AS output_tokens,
            COALESCE(SUM(cost_usd), 0) AS cost_usd
     FROM agent_decisions
-    WHERE engagement_id = %s::uuid
+    WHERE engagement_id = %s
     GROUP BY phase, provider, model
     ORDER BY phase, provider, model
 """

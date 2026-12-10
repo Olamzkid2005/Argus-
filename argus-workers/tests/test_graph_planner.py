@@ -1737,6 +1737,17 @@ class TestProductionDrainAndFlags:
         monkeypatch.setenv("ARGUS_ORCHESTRATION_V2", "shadow")
         monkeypatch.delenv("ARGUS_GRAPH_EXPLORATION", raising=False)
 
+        import psycopg2
+
+        with psycopg2.connect(os.environ["DATABASE_URL"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM graph_outbox "
+                    "WHERE scope_type = 'graph' AND status = 'queued' "
+                    "AND scope_id <> %s",
+                    (shadow_engagement,),
+                )
+
         shadow = drain_planner_outbox()
         after = _counts(shadow_engagement)
 

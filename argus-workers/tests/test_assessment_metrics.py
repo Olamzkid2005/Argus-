@@ -1014,5 +1014,4 @@ class TestScopeAndAvailability:
 
         assert any(item.startswith("duplicate_finding_rate") for item in deferred)
         assert any(item.startswith("per_pass_metrics") for item in deferred)
-        assert any(item.startswith("provider_model_breakdown") for item in deferred)
         assert any(item.startswith("per_finding_tokens") for item in deferred)

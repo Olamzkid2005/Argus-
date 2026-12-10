@@ -111,3 +111,6 @@ livefire-runs/
 
 # Local SQLite left by ad-hoc runs (never committed)
 argus.db
+
+# Turborepo cache
+.turbo/
