@@ -152,13 +152,22 @@ class TestConnectionErrors:
     def test_ssl_error_retries(self):
         """On SSLError, scanner reports finding and retries without SSL."""
         scanner = WebScanner()
+        # The request is authorized for this test host; the transport below is
+        # what fails, which is the behavior under test.
+        scanner._pin_destination = lambda method, url: SimpleNamespace(
+            allowed=True,
+            reason="test",
+            addresses=("127.0.0.1",),
+            candidate_address="127.0.0.1",
+            scope_rule="hostname",
+        )
         import requests
 
         ssl_err = Mock(
             side_effect=requests.exceptions.SSLError("SSL: CERTIFICATE_VERIFY_FAILED")
         )
 
-        with patch.object(scanner.session, "get", ssl_err):
+        with patch("requests.Session.request", ssl_err):
             # scan() internally calls _add_finding which routes to builder
             scanner.scan("https://example.com")
 

@@ -185,19 +185,30 @@ bypass test exercises it. Today, on a host with a confinement mechanism:
 
 * **AEE scripts** (`aee_script`): `ENFORCED` for connection-level policy. HTTPS
   tunnels are opaque, so the visibility is `connection_only`, not HTTP metadata.
+  Each resolved candidate address is its own connection attempt with its own
+  identity: a failed candidate records its failure and the next one starts a
+  fresh lifecycle.
 * **External scanners** (`external_scanners`): `PARTIAL`. The scanner process is
-  not confined; only its arguments are inspected before launch, and the
-  invocation record says `STATIC_ONLY` visibility. In strict mode a tool whose
-  required transports (from `runtime/egress_transports.py`) include raw TCP,
-  UDP or DNS is refused, because an HTTP proxy cannot cover them.
+  not confined; only its arguments are inspected before launch. The invocation
+  is recorded as a `tool_invocation` event (not a network request), and its
+  visibility is `STATIC_ONLY`. In strict mode a tool whose required transports
+  (from `runtime/egress_transports.py`) include raw TCP, UDP or DNS is refused,
+  because an HTTP proxy cannot cover them.
 * **First-party HTTP** (`first_party_http`): `PARTIAL`. Every hop is authorized
-  by the same authority and the socket is pinned to a validated address through
-  a pinned adapter; the injected verification client is pinned only when its
-  transport supports it.
+  by the same authority; the socket is pinned per request to the validated
+  candidate through a thread-local pin (never a scheme-wide adapter), so
+  concurrent origins cannot share a destination. The injected verification
+  client is pinned only when it declares that capability, and is refused in
+  strict mode otherwise.
 * **Browser** (`browser`): `PARTIAL`. Playwright route interception plus a
   scope guard is not an OS-level network boundary, so a resolution race is
   possible; service workers are blocked and WebSocket handshakes are guarded,
-  but this is not claimed as enforced egress.
+  but strict mode refuses browser execution rather than accepting this as
+  enforced egress.
+
+Strict mode consults this same report through one gate (`strict_refuses_path`)
+before a path does network work, so a path that is not `ENFORCED` is refused
+rather than downgraded to static checks.
 
 Direct `subprocess.run` launches in `tools/attack_surface/` are refused under
 strict mode and otherwise remain unconfined; they are never represented as
