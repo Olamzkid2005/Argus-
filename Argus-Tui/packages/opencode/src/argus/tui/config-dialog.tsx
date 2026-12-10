@@ -32,9 +32,11 @@ import {
   effectLabel,
   isListSetting,
   isReadOnlyInScope,
+  parseListInput,
   refreshRuntimeConfig,
   resolveSetting,
   scopePath,
+  validateListEntries,
   verifyWritten,
   writeSetting,
   type ConfigScope,
@@ -65,6 +67,8 @@ export function ConfigDialog(props: ConfigDialogProps) {
   // Bumped after a save so every row re-resolves against the files on disk.
   const [revision, setRevision] = createSignal(0)
   const [confirm, setConfirm] = createSignal<{ setting: SettingDefinition; value: string; from: string }>()
+  // The target list being typed right now (allowed/blocked targets).
+  const [listEdit, setListEdit] = createSignal<{ setting: SettingDefinition; draft: string }>()
 
   const rows = createMemo(() => {
     const needle = query().trim().toLowerCase()
@@ -103,7 +107,9 @@ export function ConfigDialog(props: ConfigDialogProps) {
     const setting = current()
     if (!setting) return
     if (isListSetting(setting)) {
-      setStatus({ kind: "info", text: `${setting.label} is a list — edit it in ${scopePath(scope())}` })
+      // A list has no fixed choices: Tab/Enter open the inline editor with
+      // the current effective entries as the draft.
+      beginListEdit(setting)
       return
     }
     const resolved = resolutionOf(setting)
@@ -122,6 +128,33 @@ export function ConfigDialog(props: ConfigDialogProps) {
     })
   }
 
+  let searchInput: { focus?: () => void; isDestroyed?: boolean } | undefined
+
+  /** Return focus to the search box once an inline edit ends. */
+  function endListEdit() {
+    setListEdit(undefined)
+    setTimeout(() => {
+      if (!searchInput || searchInput.isDestroyed) return
+      searchInput.focus?.()
+    }, 1)
+  }
+
+  function beginListEdit(setting: SettingDefinition) {
+    const resolved = resolutionOf(setting)
+    if (isReadOnlyInScope(resolved)) {
+      setStatus({
+        kind: "info",
+        text: `${SOURCE_LABELS[resolved.source]} overrides ${setting.label} — change that source instead.`,
+      })
+      return
+    }
+    setListEdit({ setting, draft: resolved.value === "" ? "" : resolved.value })
+    setStatus({
+      kind: "info",
+      text: `${setting.label}: type hosts/globs separated by commas. Enter to save, Esc to cancel.`,
+    })
+  }
+
   function switchScope(direction: 1 | -1) {
     setScope((at) => (direction === 1 ? (at === "user" ? "project" : "user") : at === "project" ? "user" : "project"))
   }
@@ -137,7 +170,33 @@ export function ConfigDialog(props: ConfigDialogProps) {
     const setting = current()
     if (!setting) return
     if (isListSetting(setting)) {
-      setStatus({ kind: "info", text: `${setting.label} is a list — edit it in ${scopePath(scope())}` })
+      const editing = listEdit()
+      if (!editing || editing.setting.id !== setting.id) {
+        beginListEdit(setting)
+        return
+      }
+      // Enter inside the editor commits the parsed list (never a "NONE"
+      // collapse of invalid or empty input into an allow-all policy).
+      const entries = parseListInput(editing.draft)
+      const invalid = validateListEntries(entries)
+      if (invalid) {
+        setStatus({ kind: "error", text: `Not saved: ${invalid}` })
+        return
+      }
+      if (entries.length === 0) {
+        setStatus({
+          kind: "info",
+          text: "Not saved: an empty list is not a policy. Use NONE by clearing the file entry, or add at least one entry.",
+        })
+        return
+      }
+      const value = entries.join(", ")
+      endListEdit()
+      if (setting.securitySensitive && weakensGuardrail(setting, value, resolutionOf(setting).value)) {
+        setConfirm({ setting, value, from: resolutionOf(setting).value })
+        return
+      }
+      await persist(setting, value)
       return
     }
     const resolved = resolutionOf(setting)
@@ -192,6 +251,10 @@ export function ConfigDialog(props: ConfigDialogProps) {
       return (strength[next] ?? 0) < (strength[previous] ?? 0)
     }
     if (setting.id === "security.scope.git_host_policy") return previous === "allowlist" && next === "allow_all"
+    const count = (value: string) => value.split(",").filter((entry) => entry.trim()).length
+    // Shrinking the allowlist or the denylist loosens a guardrail.
+    if (setting.id === "security.scope.allowed_targets") return count(next) < count(previous)
+    if (setting.id === "security.scope.blocked_targets") return count(next) < count(previous)
     return setting.id === "storage.encryption.enabled" && previous === "true" && next === "false"
   }
 
@@ -208,6 +271,19 @@ export function ConfigDialog(props: ConfigDialogProps) {
       { key: "return", desc: "Save value", group: "Config", cmd: () => void save() },
       { key: "ctrl+left", desc: "User scope", group: "Config", cmd: () => !confirm() && switchScope(-1) },
       { key: "ctrl+right", desc: "Project scope", group: "Config", cmd: () => !confirm() && switchScope(1) },
+      {
+        key: "escape",
+        desc: "Cancel list edit",
+        group: "Config",
+        // While the inline list editor is open, Esc cancels only that edit;
+        // the dialog's own Esc (close) is handled below when it is not.
+        cmd: () => {
+          if (!listEdit()) return false
+          endListEdit()
+          setStatus({ kind: "info", text: "List edit cancelled." })
+          return true
+        },
+      },
     ],
   }))
 
@@ -254,6 +330,7 @@ export function ConfigDialog(props: ConfigDialogProps) {
           cursorColor={theme.primary}
           focusedTextColor={theme.textMuted}
           ref={(input) => {
+            searchInput = input
             input.traits = { status: "SEARCH" }
             setTimeout(() => {
               if (!input || input.isDestroyed) return
@@ -263,6 +340,35 @@ export function ConfigDialog(props: ConfigDialogProps) {
           placeholder="Search settings..."
           placeholderColor={theme.textMuted}
         />
+
+        <Show when={listEdit()}>
+          {(editing) => (
+            <box gap={0}>
+              <text fg={theme.accent} attributes={TextAttributes.BOLD}>
+                {editing().setting.label} ({scope()} scope)
+              </text>
+              <input
+                onInput={(value) => setListEdit({ ...editing(), draft: value })}
+                value={editing().draft}
+                focusedBackgroundColor={theme.backgroundPanel}
+                cursorColor={theme.primary}
+                focusedTextColor={theme.text}
+                placeholder="host1.example.com, *.example.com"
+                placeholderColor={theme.textMuted}
+                ref={(input) => {
+                  input.traits = { status: "LIST" }
+                  setTimeout(() => {
+                    if (!input || input.isDestroyed) return
+                    input.focus()
+                  }, 1)
+                }}
+              />
+              <text fg={theme.textMuted}>
+                {parseListInput(editing().draft).length} entr{parseListInput(editing().draft).length === 1 ? "y" : "ies"} · Enter save · Esc cancel
+              </text>
+            </box>
+          )}
+        </Show>
 
         <Show
           when={rows().length > 0}
@@ -313,6 +419,12 @@ export function ConfigDialog(props: ConfigDialogProps) {
                             </text>
                             <text fg={active() ? fg : sourceColor(resolved()?.source ?? "default", theme)} flexShrink={0}>
                               {SOURCE_LABELS[resolved()?.source ?? "default"]}
+                              {/* The effective value is global; mark the rows the
+                                  selected scope's file actually sets, so an edit
+                                  there is visible even when a higher source wins. */}
+                              <Show when={resolved()?.source === scope() || resolved()?.inheritedSource === scope()}>
+                                <span> ·EDITED</span>
+                              </Show>
                             </text>
                           </box>
                         )

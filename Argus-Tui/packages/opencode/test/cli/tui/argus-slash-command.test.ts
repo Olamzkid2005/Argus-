@@ -79,33 +79,7 @@ test("pasting /config and pressing enter once opens the configuration overlay", 
   app.theme.resolve("dark")
   await app.handle.ready
 
-  const textarea = await Effect.runPromise(
-    pollWithTimeout(
-      Effect.promise(async () => {
-        await app.setup.renderOnce()
-        const editor = app.setup.renderer.currentFocusedEditor
-        return editor instanceof TextareaRenderable ? editor : undefined
-      }),
-      "Argus prompt did not take focus",
-    ),
-  )
-
-  // The terminal sends a bracketed paste for a real paste.
-  await app.setup.mockInput.pasteBracketedText("/config")
-  await Effect.runPromise(
-    pollWithTimeout(
-      Effect.promise(async () => {
-        await app.setup.renderOnce()
-        // The prompt asks the keymap for submit/tab while the autocomplete is
-        // open, so this is the state where Enter used to re-fill the command.
-        const capture = (textarea.traits as { capture?: readonly string[] }).capture
-        return capture?.includes("submit") ? true : undefined
-      }),
-      "slash autocomplete did not open for the pasted command",
-    ),
-  )
-
-  app.setup.mockInput.pressEnter()
+  const textarea = await pasteAndSubmit(app, "/config")
 
   // Bare /config now opens the interactive overlay instead of posting a text
   // answer into the session: no prompt is submitted, and the dialog renders.
@@ -124,6 +98,114 @@ test("pasting /config and pressing enter once opens the configuration overlay", 
   expect(app.submitted).toHaveLength(0)
   expect(textarea.plainText).toBe("")
 })
+
+test("/config <query> opens the overlay with the search prefilled", async () => {
+  const app = await startTui()
+  app.theme.resolve("dark")
+  await app.handle.ready
+
+  // Same as --cli: paste and press Enter directly instead of waiting for the
+  // autocomplete's submit state, which an argument keeps in completion mode.
+  await Effect.runPromise(
+    pollWithTimeout(
+      Effect.promise(async () => {
+        await app.setup.renderOnce()
+        const editor = app.setup.renderer.currentFocusedEditor
+        return editor instanceof TextareaRenderable ? editor : undefined
+      }),
+      "Argus prompt did not take focus",
+    ),
+  )
+  await app.setup.mockInput.pasteBracketedText("/config retention")
+  await app.setup.renderOnce()
+  app.setup.mockInput.pressEnter()
+
+  const frame = await Effect.runPromise(
+    pollWithTimeout(
+      Effect.promise(async () => {
+        await app.setup.renderOnce()
+        const capture = app.setup.captureCharFrame()
+        return capture.includes("ARGUS CONFIGURATION") && capture.includes("Retention") ? capture : undefined
+      }),
+      "the prefilled overlay did not open",
+    ),
+  )
+  expect(frame).toContain("Retention")
+  expect(frame).not.toContain("Workflow registry")
+}, 20000)
+
+// The TUI boot alone takes a few seconds in this suite.
+test("/config --cli prints the original text configuration listing", async () => {
+  const app = await startTui()
+  app.theme.resolve("dark")
+  await app.handle.ready
+
+  // With an argument the autocomplete stays in completion mode rather than
+  // offering submit, so paste and press Enter directly: the dispatcher parses
+  // the whole first line either way.
+  await Effect.runPromise(
+    pollWithTimeout(
+      Effect.promise(async () => {
+        await app.setup.renderOnce()
+        const editor = app.setup.renderer.currentFocusedEditor
+        return editor instanceof TextareaRenderable ? editor : undefined
+      }),
+      "Argus prompt did not take focus",
+    ),
+  )
+  await app.setup.mockInput.pasteBracketedText("/config --cli")
+  await app.setup.renderOnce()
+  app.setup.mockInput.pressEnter()
+
+  // The text listing is posted into the session, exactly as before the overlay.
+  const submitted = await Effect.runPromise(
+    pollWithTimeout(
+      Effect.promise(async () => {
+        await app.setup.renderOnce()
+        return app.submitted.length > 0 ? app.submitted : undefined
+      }),
+      "/config --cli did not post the text listing",
+    ),
+  )
+  const text = submitted.map((body) => JSON.stringify(body)).join("\n")
+  expect(text).toContain("Argus Configuration")
+  expect(text).toContain("evidence.retention_days")
+  // The flag is a mode selector, never a search filter.
+  expect(text).not.toContain("0 entries match filter")
+  expect(text).not.toContain("ARGUS CONFIGURATION")
+}, 20000)
+
+/** Paste a slash command and press Enter once the autocomplete is ready. */
+async function pasteAndSubmit(app: Awaited<ReturnType<typeof startTui>>, command: string) {
+  const textarea = await Effect.runPromise(
+    pollWithTimeout(
+      Effect.promise(async () => {
+        await app.setup.renderOnce()
+        const editor = app.setup.renderer.currentFocusedEditor
+        return editor instanceof TextareaRenderable ? editor : undefined
+      }),
+      "Argus prompt did not take focus",
+    ),
+  )
+
+  // The terminal sends a bracketed paste for a real paste.
+  await app.setup.mockInput.pasteBracketedText(command)
+  await Effect.runPromise(
+    pollWithTimeout(
+      Effect.promise(async () => {
+        await app.setup.renderOnce()
+        // The prompt asks the keymap for submit/tab while the autocomplete is
+        // open, so this is the state where Enter used to re-fill the command.
+        const capture = (textarea.traits as { capture?: readonly string[] }).capture
+        return capture?.includes("submit") ? true : undefined
+      }),
+      "slash autocomplete did not open for the pasted command",
+    ),
+  )
+
+  app.setup.mockInput.pressEnter()
+  return textarea
+}
 
 async function startTui() {
   const previous = {

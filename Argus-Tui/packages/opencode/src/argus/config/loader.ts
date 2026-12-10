@@ -9,9 +9,8 @@
  * Precedence (future):  CLI flags > Env vars > Project config > User config > Defaults
  * Current: Project config only (feature flags + evidence settings).
  */
-import { join } from "path"
-import { StoragePaths } from "../storage/paths"
 import { existsSync, readFileSync } from "fs"
+import { projectConfigPath, userConfigPath } from "./paths"
 import { z } from "zod"
 import { parse as YAML } from "yaml"
 import { Confidence } from "../shared/types"
@@ -91,8 +90,14 @@ export type ArgusConfig = z.infer<typeof ArgusConfigSchema>
 export type Parsed = z.input<typeof ArgusConfigSchema>
 
 export class ConfigLoader {
-  static readonly PROJECT_CONFIG_PATH = join(process.cwd(), "argus.config.yaml")
-  static readonly USER_CONFIG_PATH = StoragePaths.config
+  /** <project root>/argus.config.yaml, resolved by config/paths. */
+  static get PROJECT_CONFIG_PATH(): string {
+    return projectConfigPath()
+  }
+  /** ~/.argus/config.yaml (honours ARGUS_DATA_DIR), resolved by config/paths. */
+  static get USER_CONFIG_PATH(): string {
+    return userConfigPath()
+  }
 
   /**
    * Load and validate config from project config file.
@@ -101,6 +106,20 @@ export class ConfigLoader {
    */
   static loadProjectConfig(): ArgusConfig {
     return ConfigLoader.loadFrom(ConfigLoader.PROJECT_CONFIG_PATH)
+  }
+
+  /**
+   * The effective evidence settings: user config under project config, each
+   * validated by EvidenceConfigSchema. Project wins entry by entry, matching
+   * the documented precedence (evidence has no env/CLI override).
+   * A malformed file throws rather than silently falling back.
+   */
+  static loadEvidenceConfig(): NonNullable<ArgusConfig["evidence"]> {
+    const merged = {
+      ...ConfigLoader.loadUserConfig().evidence,
+      ...ConfigLoader.loadProjectConfig().evidence,
+    }
+    return EvidenceConfigSchema.parse(merged)
   }
 
   /**

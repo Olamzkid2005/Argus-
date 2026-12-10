@@ -14,7 +14,7 @@ import { TuiConfigProvider } from "@tui/context/tui-config"
 import { KVProvider } from "@tui/context/kv"
 import { createTuiResolvedConfig } from "../../../fixture/tui-runtime"
 import { ConfigDialog } from "../../../../src/argus/tui/config-dialog"
-import { setConfigPaths } from "../../../../src/argus/config/settings"
+import { setConfigPaths } from "../../../../src/argus/config/paths"
 
 let dir: string
 let previous: { data?: string; home?: string; scope?: string }
@@ -112,7 +112,7 @@ describe("ConfigDialog", () => {
       const frame = app.captureCharFrame()
       expect(frame).toContain("ARGUS CONFIGURATION")
       expect(frame).toContain("FEATURES")
-      expect(frame).toContain("Workflow registry")
+      expect(frame).toContain("LLM finding analysis")
       expect(frame).toContain("DEFAULT")
       expect(frame).toContain("Search settings...")
     } finally {
@@ -140,7 +140,7 @@ describe("ConfigDialog", () => {
       await settle(app)
       const frame = app.captureCharFrame()
       expect(frame).toContain("Retention")
-      expect(frame).not.toContain("Workflow registry")
+      expect(frame).not.toContain("LLM finding analysis")
     } finally {
       app.cleanup()
     }
@@ -151,7 +151,7 @@ describe("ConfigDialog", () => {
     try {
       const frame = app.captureCharFrame()
       expect(frame).toContain("HAR capture")
-      expect(frame).not.toContain("Workflow registry")
+      expect(frame).not.toContain("LLM finding analysis")
     } finally {
       app.cleanup()
     }
@@ -160,9 +160,9 @@ describe("ConfigDialog", () => {
   test("down moves the selection to the next setting", async () => {
     const app = await mountDialog()
     try {
-      expect(app.captureCharFrame()).toContain("> Workflow registry")
+      expect(app.captureCharFrame()).toContain("> LLM finding analysis")
       await press(app, "ARROW_DOWN")
-      expect(app.captureCharFrame()).toContain("> Engagement persistence")
+      expect(app.captureCharFrame()).toContain("> Deterministic fallback")
     } finally {
       app.cleanup()
     }
@@ -200,7 +200,7 @@ describe("ConfigDialog", () => {
       await press(app, "TAB")
       app.mockInput.pressEnter()
       await settle(app, "Saved ✓")
-      expect(parse(readFileSync(USER_CONFIG(), "utf-8")).features.workflow_registry).toBe(false)
+      expect(parse(readFileSync(USER_CONFIG(), "utf-8")).features.llm_finding_analysis).toBe(false)
       expect(app.captureCharFrame()).toContain("Saved ✓")
       expect(app.captureCharFrame()).not.toContain("OFF*")
     } finally {
@@ -259,10 +259,82 @@ describe("ConfigDialog", () => {
       await press(app, "TAB")
       app.mockInput.pressEnter()
       await settle(app, "Saved ✓")
-      expect(parse(readFileSync(PROJECT_CONFIG(), "utf-8")).features.workflow_registry).toBe(false)
+      expect(parse(readFileSync(PROJECT_CONFIG(), "utf-8")).features.llm_finding_analysis).toBe(false)
       expect(existsSync(USER_CONFIG())).toBe(false)
     } finally {
       app.cleanup()
     }
   })
+
+  test("allowed targets can be edited, validated and saved", async () => {
+    const app = await mountDialog("allowed targets")
+    try {
+      await press(app, "TAB")
+      await settle(app, "type hosts/globs")
+      // The inline editor input is focused; type an invalid entry first.
+      await typeIntoFocusedInput(app, "bad entry!")
+      await press(app, "RETURN")
+      await settle(app, "Not saved")
+      expect(app.captureCharFrame()).toContain("Not saved")
+      expect(existsSync(USER_CONFIG())).toBe(false)
+
+      // A valid multi-entry list is accepted and persisted as an array.
+      await typeIntoFocusedInput(app, "*.example.com, api.example.com")
+      await press(app, "RETURN")
+      await settle(app, "Saved ✓")
+      expect(parse(readFileSync(USER_CONFIG(), "utf-8")).security.scope.allowed_targets).toEqual([
+        "*.example.com",
+        "api.example.com",
+      ])
+    } finally {
+      app.cleanup()
+    }
+  }, 20000)
+
+  test("an empty list is refused rather than becoming allow-all", async () => {
+    const app = await mountDialog("allowed targets")
+    try {
+      await press(app, "TAB")
+      await settle(app, "type hosts/globs")
+      await typeIntoFocusedInput(app, "   ,  ")
+      await press(app, "RETURN")
+      await settle(app, "Not saved")
+      expect(app.captureCharFrame()).toContain("empty list is not a policy")
+      expect(existsSync(USER_CONFIG())).toBe(false)
+    } finally {
+      app.cleanup()
+    }
+  }, 20000)
+
+  test("Esc cancels a list edit without writing", async () => {
+    const app = await mountDialog("allowed targets")
+    try {
+      await press(app, "TAB")
+      await settle(app, "type hosts/globs")
+      await typeIntoFocusedInput(app, "example.com")
+      await press(app, "ESCAPE")
+      await settle(app, "cancelled")
+      expect(app.captureCharFrame()).toContain("cancelled")
+      expect(existsSync(USER_CONFIG())).toBe(false)
+    } finally {
+      app.cleanup()
+    }
+  }, 20000)
 })
+
+/** Set the inline list editor's text, as a keystroke-driven paste would. */
+async function typeIntoFocusedInput(app: Awaited<ReturnType<typeof mountDialog>>, text: string) {
+  // The inline editor focuses on a deferred tick; the search input is focused
+  // until then, so wait for the editor specifically (traits.status LIST).
+  for (let attempt = 0; attempt < 50; attempt++) {
+    await app.renderOnce()
+    const input = app.renderer.currentFocusedEditor as { value?: string; traits?: { status?: string } } | undefined
+    if (input && "value" in input && input.traits?.status === "LIST") {
+      input.value = text
+      await app.renderOnce()
+      return
+    }
+    await Bun.sleep(10)
+  }
+  throw new Error("list editor did not take focus")
+}

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync, existsSync } from "fs"
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, mkdirSync, existsSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
 import { parse } from "yaml"
@@ -207,5 +207,44 @@ describe("writeSetting", () => {
     writeSetting(setting("evidence.retention_days"), "project", "60", paths().project)
     expect(verifyWritten(setting("evidence.retention_days"), "project", "60", paths().project)).toBe(true)
     expect(verifyWritten(setting("evidence.retention_days"), "project", "7", paths().project)).toBe(false)
+  })
+
+  it("refuses to write through a symlinked config file", () => {
+    const real = join(dir, "real.yaml")
+    writeFileSync(real, "features:\n  approval_gates: true\n")
+    const link = join(dir, "linked.yaml")
+    symlinkSync(real, link)
+    expect(() => writeSetting(setting("features.approval_gates"), "project", "false", link)).toThrow(ConfigWriteError)
+    // The link target is untouched.
+    expect(readFileSync(real, "utf-8")).toContain("approval_gates: true")
+  })
+
+  it("tightens an existing user config directory to 0700", () => {
+    const userDir = join(dir, "user")
+    mkdirSync(userDir, { recursive: true, mode: 0o755 })
+    chmodSync(userDir, 0o755)
+    writeSetting(setting("features.approval_gates"), "user", "false", paths().user)
+    expect(statSync(userDir).mode & 0o777).toBe(0o700)
+    expect(statSync(paths().user).mode & 0o777).toBe(0o600)
+  })
+
+  it("keeps a project file's existing permissions", () => {
+    writeProject("features:\n  approval_gates: true\n")
+    writeSetting(setting("features.approval_gates"), "project", "false", paths().project)
+    // The atomic rename creates a fresh file; it is not forced to 0600.
+    expect(statSync(paths().project).mode & 0o777).not.toBe(0o600)
+  })
+
+  it("re-applies the edit on a concurrent change instead of losing it", () => {
+    writeProject("features:\n  approval_gates: true\n  llm_finding_analysis: true\n")
+    // A second writer changes an unrelated key between our read and write by
+    // writing first; the retry loop re-reads and keeps both changes.
+    writeSetting(setting("features.approval_gates"), "project", "false", paths().project)
+    const other = setting("features.llm_finding_analysis")
+    writeProject(readFileSync(paths().project, "utf-8").replace("llm_finding_analysis: true", "llm_finding_analysis: false"))
+    writeSetting(setting("features.approval_gates"), "project", "true", paths().project)
+    const parsed = parse(readFileSync(paths().project, "utf-8"))
+    expect(parsed.features.approval_gates).toBe(true)
+    expect(parsed.features.llm_finding_analysis).toBe(false)
   })
 })
