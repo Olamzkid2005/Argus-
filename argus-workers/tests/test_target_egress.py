@@ -9,7 +9,7 @@ neither they assert the fail-closed contract instead of pretending enforcement.
 from __future__ import annotations
 
 import http.server
-import socket as socketModule
+import socket
 import socketserver
 import threading
 from pathlib import Path
@@ -362,10 +362,10 @@ def test_broker_persists_the_allow_decision_before_connecting():
 
     def connector(address, _timeout):
         order.append(f"connect:{address[0]}")
-        listener = socketModule.socket()
+        listener = socket.socket()
         listener.bind((address[0], 0))
         listener.listen(1)
-        client = socketModule.create_connection(listener.getsockname(), timeout=2)
+        client = socket.create_connection(listener.getsockname(), timeout=2)
         conn, _ = listener.accept()
         conn.close()
         listener.close()
@@ -443,6 +443,103 @@ def test_broker_denial_survives_audit_failure():
     assert response.startswith("DENY")
     assert "could not be journaled" in response
     assert broker.audit_failures >= 1
+
+
+def test_broker_gives_each_fallback_candidate_its_own_identity():
+    import socket as socket_module
+
+    listener = socket_module.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    def serve():
+        conn, _ = listener.accept()
+        conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    dialed = []
+
+    def connector(address, _timeout):
+        dialed.append(address[0])
+        if address[0] == "192.0.2.1":
+            # TEST-NET-1 is never a real service: this attempt must fail.
+            raise OSError("first candidate refuses")
+        return socket_module.create_connection(address, timeout=2)
+
+    decisions = []
+    broker = TargetEgressBroker(
+        lambda host, p, protocol, ip: (True, "authorized"),
+        resolver=lambda h, p, *a, **k: [
+            (2, 1, 6, "", ("192.0.2.1", p)),
+            (2, 1, 6, "", ("127.0.0.1", p)),
+        ],
+        connector=connector,
+        on_decision=decisions.append,
+        pool_size=4,
+    )
+    broker.start()
+    try:
+        channel = _channel_socket(broker)
+        # A hostname, not an IP literal: a literal skips the resolver and would
+        # never exercise the multi-address fallback.
+        channel.sendall(f"CONNECT multi.test {port}\n".encode())
+        assert _read_line(channel) == "OK"
+        channel.close()
+    finally:
+        broker.close()
+        listener.close()
+
+    assert dialed == ["192.0.2.1", "127.0.0.1"]
+    assert [item["candidate_ip"] for item in decisions] == [
+        "192.0.2.1",
+        "192.0.2.1",
+        "127.0.0.1",
+        "127.0.0.1",
+    ]
+    assert [item["kind"] for item in decisions] == [
+        "decision",
+        "result",
+        "decision",
+        "result",
+    ]
+    assert [item["outcome"] for item in decisions if item["kind"] == "result"] == [
+        "connect_failed",
+        "connected",
+    ]
+    # Each attempt has its own identity; the failed one never claims a peer.
+    identities = [item["network_request_id"] for item in decisions]
+    assert identities[0] == identities[1]
+    assert identities[2] == identities[3]
+    assert identities[0] != identities[2]
+    assert decisions[1]["connected_ip"] == ""
+    assert decisions[3]["connected_ip"] == "127.0.0.1"
+
+
+def test_broker_does_not_dial_a_candidate_whose_decision_cannot_be_persisted():
+    dialed = []
+
+    def failing_sink(_record):
+        raise OSError("journal unavailable")
+
+    broker = TargetEgressBroker(
+        lambda host, p, protocol, ip: (True, "authorized"),
+        resolver=lambda h, p, *a, **k: [(2, 1, 6, "", ("192.0.2.1", p))],
+        connector=lambda address, _timeout: dialed.append(address[0]),
+        on_decision=failing_sink,
+        pool_size=4,
+    )
+    broker.start()
+    try:
+        channel = _channel_socket(broker)
+        channel.sendall(b"CONNECT multi.test 80\n")
+        response = _read_line(channel)
+        channel.close()
+    finally:
+        broker.close()
+
+    assert response.startswith("DENY")
+    assert dialed == []
 
 
 def test_broker_checks_every_resolved_address():

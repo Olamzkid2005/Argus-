@@ -622,12 +622,69 @@ class TargetEgressBroker:
                 )
                 return
 
-            # Persist the allow decision BEFORE dialing. The decision names the
-            # validated candidate addresses, never a connected peer: at this
-            # point no connection exists. If it cannot be made durable the
-            # connection is never attempted, so a security-critical allow can
-            # never be silent.
-            try:
+            # Each validated address is a separate connection attempt with its
+            # own identity and lifecycle. A fallback from a failed candidate to
+            # the next one is two attempts, not one.
+            upstream = None
+            connected_ip = ""
+            connected_request_id = ""
+            last_reason = ""
+            for candidate in allowed:
+                candidate_id = str(uuid.uuid4())
+                # Persist this candidate's decision BEFORE dialing it. The
+                # decision names the candidate, never a connected peer.
+                try:
+                    self._record(
+                        EgressDecisionRecord(
+                            host=host,
+                            port=port,
+                            protocol=protocol,
+                            decision="allow",
+                            reason="destination authorized by the engagement scope",
+                            resolved_ips=tuple(allowed),
+                            candidate_ip=candidate,
+                            network_request_id=candidate_id,
+                        ),
+                        required=True,
+                    )
+                except EgressAuditError as exc:
+                    last_reason = (
+                        "the egress decision could not be journaled, so the "
+                        f"connection is refused: {exc}"
+                    )
+                    self._deny(
+                        conn,
+                        host,
+                        port,
+                        last_reason,
+                        protocol=protocol,
+                        resolved=addresses,
+                        network_request_id=candidate_id,
+                        required=False,
+                    )
+                    return
+                upstream = self._connect_one(candidate, port)
+                if upstream is None:
+                    last_reason = "no authorized address accepted the connection"
+                    self._record(
+                        EgressDecisionRecord(
+                            host=host,
+                            port=port,
+                            protocol=protocol,
+                            decision="allow",
+                            reason=f"{candidate} did not accept the connection",
+                            resolved_ips=tuple(allowed),
+                            candidate_ip=candidate,
+                            network_request_id=candidate_id,
+                            kind="result",
+                            outcome="connect_failed",
+                        )
+                    )
+                    continue
+                connected_ip = str(upstream.getpeername()[0])
+                connected_request_id = candidate_id
+                # The observed outcome is a separate record under the same
+                # identity: the peer address is only known after connecting.
                 self._record(
                     EgressDecisionRecord(
                         host=host,
@@ -636,70 +693,25 @@ class TargetEgressBroker:
                         decision="allow",
                         reason="destination authorized by the engagement scope",
                         resolved_ips=tuple(allowed),
-                        candidate_ip=allowed[0],
-                        network_request_id=network_request_id,
-                    ),
-                    required=True,
-                )
-            except EgressAuditError as exc:
-                self._deny(
-                    conn,
-                    host,
-                    port,
-                    "the egress decision could not be journaled, so the "
-                    f"connection is refused: {exc}",
-                    protocol=protocol,
-                    resolved=addresses,
-                    network_request_id=network_request_id,
-                    required=False,
-                )
-                return
-
-            upstream = self._connect_pinned(allowed, port)
-            if upstream is None:
-                self._record(
-                    EgressDecisionRecord(
-                        host=host,
-                        port=port,
-                        protocol=protocol,
-                        decision="allow",
-                        reason="no authorized address accepted the connection",
-                        resolved_ips=tuple(allowed),
-                        candidate_ip=allowed[0],
-                        network_request_id=network_request_id,
+                        connected_ip=connected_ip,
+                        candidate_ip=candidate,
+                        network_request_id=candidate_id,
                         kind="result",
-                        outcome="connect_failed",
+                        outcome="connected",
                     )
                 )
+                break
+            if upstream is None:
                 self._deny(
                     conn,
                     host,
                     port,
-                    "no authorized address accepted the connection",
+                    last_reason or "no authorized address accepted the connection",
                     protocol=protocol,
                     resolved=addresses,
-                    network_request_id=network_request_id,
                 )
                 return
 
-            connected_ip = str(upstream.getpeername()[0])
-            # The observed outcome is a separate record: the peer address is
-            # only known now, after the pre-connection decision was persisted.
-            self._record(
-                EgressDecisionRecord(
-                    host=host,
-                    port=port,
-                    protocol=protocol,
-                    decision="allow",
-                    reason="destination authorized by the engagement scope",
-                    resolved_ips=tuple(allowed),
-                    connected_ip=connected_ip,
-                    candidate_ip=allowed[0],
-                    network_request_id=network_request_id,
-                    kind="result",
-                    outcome="connected",
-                )
-            )
             tunnel = _Tunnel(
                 conn=conn,
                 upstream=upstream,
@@ -708,7 +720,7 @@ class TargetEgressBroker:
                 protocol=protocol,
                 connected_ip=connected_ip,
                 last_checked=time.monotonic(),
-                network_request_id=network_request_id,
+                network_request_id=connected_request_id,
             )
             with self._lock:
                 self._tunnels[id(conn)] = tunnel
@@ -795,19 +807,17 @@ class TargetEgressBroker:
                 addresses.append(address)
         return addresses
 
-    def _connect_pinned(self, addresses: list[str], port: int) -> socket.socket | None:
-        """Connect only to addresses already authorized, never re-resolving."""
-        for address in addresses:
-            try:
-                upstream = self._connector((address, port), self._timeout)
-            except OSError:
-                continue
-            try:
-                upstream.settimeout(self._timeout)
-            except OSError:
-                pass
-            return upstream
-        return None
+    def _connect_one(self, address: str, port: int) -> socket.socket | None:
+        """Connect to one already-authorized address, never re-resolving."""
+        try:
+            upstream = self._connector((address, port), self._timeout)
+        except OSError:
+            return None
+        try:
+            upstream.settimeout(self._timeout)
+        except OSError:
+            pass
+        return upstream
 
     def _relay(self, conn: socket.socket, upstream: socket.socket) -> None:
         sockets = [conn, upstream]
