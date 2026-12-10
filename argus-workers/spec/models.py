@@ -273,12 +273,83 @@ class ExperienceRecord:
 
     @property
     def is_reusable(self) -> bool:
-        """Whether recall may present this as a baseline."""
+        """Whether the record is structurally a verified baseline.
+
+        This is the state/verification predicate only; it does not look at the
+        clock. Freshness is a separate question (:meth:`is_fresh`) so a caller
+        that has no "now" cannot accidentally treat an expired procedure as
+        current, and one that does can pass the same instant everywhere.
+        """
         return (
             not self.is_diagnostic
             and self.state in REUSABLE_STATES
             and self.independently_verified
         )
+
+    def authoritative_verified_at(self) -> str:
+        """The latest verification timestamp, which freshness is measured from.
+
+        The most recent of the record's own verification instant and its
+        reusability marker: a revalidation legitimately moves eligibility
+        forward, while the historical ``verified_at`` is never rewritten. If
+        one is missing the other is the answer; if both are, the record is
+        expired (an unknown date is not a recent one).
+        """
+        candidates = [
+            value
+            for value in (self.verified_at, self.reusability.last_verified_at)
+            if value
+        ]
+        if not candidates:
+            return ""
+        parsed = []
+        for value in candidates:
+            try:
+                moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=UTC)
+            parsed.append((moment, value))
+        if not parsed:
+            return candidates[0]
+        return max(parsed)[1]
+
+    def is_fresh(self, now: datetime | None = None) -> tuple[bool, str]:
+        """Whether this verified baseline is still within its freshness window.
+
+        Returns ``(fresh, reason)``. A structurally reusable record whose last
+        verification is older than ``reusability.revalidation_days`` is
+        reported as expired: it stays stored, readable and auditable, but it
+        cannot be presented as *currently* verified and reusable. A fresh
+        independent verification (a new verified instance, or a revalidation)
+        updates the timestamp and restores eligibility without touching the
+        historical record.
+
+        An unknown or unparseable timestamp is not fresh: "we cannot tell when
+        this was verified" is not evidence that it was recent.
+        """
+        if not self.is_reusable:
+            return False, "not a verified reusable procedure"
+        raw = self.authoritative_verified_at()
+        if not raw:
+            return False, "no verification timestamp is recorded"
+        moment = now or datetime.now(UTC)
+        try:
+            verified = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except ValueError:
+            return False, f"the verification timestamp {raw!r} cannot be parsed"
+        if verified.tzinfo is None:
+            verified = verified.replace(tzinfo=UTC)
+        age_days = (moment - verified).total_seconds() / 86400.0
+        window = max(1, int(self.reusability.revalidation_days or DEFAULT_REVALIDATION_DAYS))
+        if age_days > window:
+            return (
+                False,
+                f"verified {age_days:.0f} day(s) ago, beyond the {window}-day "
+                "freshness window; revalidation is required",
+            )
+        return True, f"verified {max(0.0, age_days):.0f} day(s) ago"
 
     def procedure_digest(self) -> str:
         """Stable identity of the *procedure*, independent of target specifics.

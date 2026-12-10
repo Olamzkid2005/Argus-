@@ -573,3 +573,33 @@ def test_stats_report_the_catalogue(service, contract):
     assert stats["experiences"] == 1
     assert stats["reusable"] == 1
     assert stats["by_state"]["verified"] == 1
+
+
+def test_orderly_shutdown_learns_accepted_work(store, contract):
+    """stop() drains what was accepted instead of discarding it."""
+    service = SpecService(store, queue_size=8)
+    for index in range(3):
+        assert service.submit_outcome(
+            tenant_id=TENANT,
+            submission=verified_submission(contract, action=f"shutdown-{index}",
+                                           objective=f"objective {index}"),
+        )
+    service.stop(timeout=10)
+    assert service.pending() == 0
+    assert service.dropped == 0
+    assert len(store.list_all(TENANT, limit=10)) == 3
+
+
+def test_shutdown_counts_undrained_work_instead_of_losing_it_silently(
+    store, contract, monkeypatch
+):
+    service = SpecService(store, queue_size=8)
+    monkeypatch.setattr(service, "learn_now", lambda *a, **k: None)
+    for index in range(2):
+        assert service.submit_outcome(
+            tenant_id=TENANT,
+            submission=verified_submission(contract, action=f"lost-{index}"),
+        )
+    # A zero bound cannot drain: the work is reported as dropped, not hidden.
+    service.stop(timeout=0)
+    assert service.dropped == 2

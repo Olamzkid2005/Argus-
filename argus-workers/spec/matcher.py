@@ -68,6 +68,9 @@ class RecallMatch:
     exclusion_reasons: list[str] = field(default_factory=list)
     compatibility: list[str] = field(default_factory=list)
     differences: list[str] = field(default_factory=list)
+    #: Freshness of the record's verification (kept apart from environment
+    #: compatibility, which is about the current target, not the record's age).
+    freshness: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -80,6 +83,7 @@ class RecallMatch:
             "exclusion_reasons": list(self.exclusion_reasons),
             "compatibility": list(self.compatibility),
             "differences": list(self.differences),
+            "freshness": self.freshness,
             "verified_environment_count": self.record.verified_environment_count,
             "evidence_refs": list(self.record.evidence_refs),
         }
@@ -248,6 +252,7 @@ def match_experience(
     exclusions: list[str] = []
     compatibility: list[str] = []
     differences: list[str] = []
+    freshness: str = ""
 
     if record.is_diagnostic:
         exclusions.append("diagnostic history is never offered as a reusable baseline")
@@ -255,6 +260,13 @@ def match_experience(
         exclusions.append(
             f"the experience is {record.state!r}, not a verified reusable procedure"
         )
+    else:
+        # Age is a hard filter, not a ranking nudge: an expired verification
+        # must never be presented as currently verified and reusable.
+        fresh, freshness_reason = record.is_fresh(query.now)
+        freshness = freshness_reason if fresh else ""
+        if not fresh:
+            exclusions.append(f"stale verification: {freshness_reason}")
     if record.superseded_by:
         differences.append(
             f"a newer verified variant exists ({record.superseded_by})"
@@ -353,6 +365,7 @@ def match_experience(
         exclusion_reasons=exclusions,
         compatibility=compatibility,
         differences=differences,
+        freshness=freshness,
     )
 
 
