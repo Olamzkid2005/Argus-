@@ -1,0 +1,513 @@
+"""SPEC experience lifecycle: recording, verification gate, lineage, matching.
+
+Every test drives the real entry points (``SpecService`` / ``SpecLearner``)
+against a real SQLite store in a temporary directory. The verification
+fixtures use the actual shared contract catalogue, so "verified" here means the
+same thing it means in production: a catalogued contract, the verifier that ran
+it, a reproduced proof and captured evidence.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from spec.learner import OutcomeSubmission, SpecLearner
+from spec.matcher import RecallQuery, rank_experiences
+from spec.models import (
+    EnvironmentProfile,
+    ExperienceRecord,
+    ProcedureStep,
+    ReusabilityProfile,
+)
+from spec.service import SpecService
+from spec.store import SpecStore, _SQLiteSpecStore
+from tools.verification.contracts import contracts
+
+
+@pytest.fixture()
+def store(tmp_path) -> SpecStore:
+    return _SQLiteSpecStore(str(tmp_path / "spec.db"))
+
+
+@pytest.fixture()
+def service(store) -> SpecService:
+    return SpecService(store, queue_size=8)
+
+
+@pytest.fixture()
+def contract():
+    return contracts()[0]
+
+
+def verified_submission(
+    contract,
+    *,
+    engagement: str = "ENG-a",
+    action: str = "act-1",
+    objective: str = "privilege escalation via misconfigured sudo rule",
+    category: str = "privilege-escalation",
+    environment: EnvironmentProfile | None = None,
+    tools: list[str] | None = None,
+) -> OutcomeSubmission:
+    return OutcomeSubmission(
+        engagement_id=engagement,
+        action_id=action,
+        category=category,
+        objective=objective,
+        tool="nmap",
+        tool_sequence=tools or ["nmap", "enum4linux"],
+        steps=[
+            ProcedureStep(stage="enumerate", tool="nmap", parameters={"flags": "-sV"}),
+            ProcedureStep(stage="exploit", tool="enum4linux"),
+        ],
+        rationale="the target exposed a writable sudoers entry",
+        expected_result="a shell as another user",
+        environment=environment or EnvironmentProfile(platform="linux"),
+        proof_status="reproduced",
+        verification_contract_id=contract.contract_id,
+        verification_contract_version=contract.version,
+        verifier_id=contract.verifier_id,
+        verifier_version=contract.verifier_version,
+        evidence_refs=["evidence/pkg-1/artifact.json"],
+        verification_result="CONFIRMED",
+        independently_verified=True,
+        actual_result="obtained a shell as www-data",
+        state_change="uid changed from 1000 to 33",
+    )
+
+
+# ── Recording ─────────────────────────────────────────────────────────────
+
+
+def test_verified_procedure_is_stored_as_reusable(service, contract):
+    decision = service.learn_now(verified_submission(contract))
+    assert decision.recorded
+    assert decision.relation == "new"
+    assert decision.record.state == "verified"
+    assert decision.record.is_reusable
+    stored = service.get_experience(decision.record.experience_id)
+    assert stored is not None
+    assert stored.verification_contract_id == contract.contract_id
+    assert stored.evidence_refs == ["evidence/pkg-1/artifact.json"]
+
+
+def test_unverified_attempt_cannot_enter_the_verified_catalogue(service):
+    submission = OutcomeSubmission(
+        engagement_id="ENG-a",
+        action_id="act-unverified",
+        category="sqli",
+        objective="probe a login form",
+        tool="sqlmap",
+        proof_status="suspected",
+        independently_verified=True,  # a caller's claim alone is not enough
+        evidence_refs=["evidence/whatever.json"],
+        verification_contract_id="made-up-contract",
+        verification_contract_version="1.0",
+        verifier_id="self",
+        verifier_version="1.0",
+    )
+    decision = service.learn_now(submission)
+    assert decision.recorded
+    assert decision.relation == "diagnostic"
+    assert decision.record.record_kind == "diagnostic"
+    assert not decision.record.is_reusable
+    assert "no reproduced proof status" in decision.reason
+
+
+def test_exit_zero_style_success_without_contract_is_diagnostic(service):
+    """A tool that "succeeded" but proved nothing is history, not experience."""
+    submission = OutcomeSubmission(
+        engagement_id="ENG-a",
+        action_id="act-zero",
+        category="misconfiguration",
+        objective="check an exposed admin panel",
+        tool="nuclei",
+        proof_status="reproduced",
+        independently_verified=True,
+        evidence_refs=["evidence/x.json"],
+        # no contract, no verifier
+    )
+    decision = service.learn_now(submission)
+    assert decision.relation == "diagnostic"
+    assert not decision.record.independently_verified
+
+
+def test_duplicate_submissions_are_idempotent(service, contract):
+    submission = verified_submission(contract, action="act-dup")
+    first = service.learn_now(submission)
+    second = service.learn_now(submission)
+    assert second.relation == "duplicate"
+    assert second.record.experience_id == first.record.experience_id
+    assert len(service.list_experiences()) == 1
+
+
+def test_inconclusive_verification_is_not_learned(service):
+    """Neither reusable experience nor a diagnosable failure: nothing happened."""
+    submission = OutcomeSubmission(
+        engagement_id="ENG-a",
+        action_id="act-inconclusive",
+        category="sqli",
+        objective="probe a parameter",
+        tool="sqlmap",
+        proof_status="inconclusive",
+    )
+    decision = service.learn_now(submission)
+    assert not decision.recorded
+    assert "nothing was established" in decision.reason
+    assert service.list_experiences() == []
+
+
+def test_secrets_and_target_hosts_are_redacted_before_storage(service, contract):
+    submission = verified_submission(contract, action="act-secret")
+    submission.steps = [
+        ProcedureStep(
+            stage="auth",
+            tool="curl",
+            parameters={
+                "password": "hunter2",
+                "url": "https://victim.customer.example.com/admin",
+            },
+        )
+    ]
+    submission.actual_result = (
+        "logged in with Authorization: Bearer abcdef123456 and token=deadbeef"
+    )
+    submission.environment.prerequisites = ["a session cookie for 10.1.2.3"]
+    decision = service.learn_now(submission)
+    stored = service.get_experience(decision.record.experience_id)
+    serialized = str(stored.to_dict())
+    assert "hunter2" not in serialized
+    assert "victim.customer.example.com" not in serialized
+    assert "abcdef123456" not in serialized
+    assert "10.1.2.3" not in serialized
+    # The shape survives so the procedure stays meaningful.
+    assert stored.steps[0].parameters.get("password") == "[REDACTED]"
+    assert "<target-host>" in stored.steps[0].parameters.get("url", "")
+
+
+# ── Recall ────────────────────────────────────────────────────────────────
+
+
+def _insert_verified(store, *, objective: str, category: str = "privilege-escalation",
+                     environment: EnvironmentProfile | None = None,
+                     evidence_env: str = "linux-debian", experience_id: str = "") -> ExperienceRecord:
+    record = ExperienceRecord(
+        experience_id=experience_id or ExperienceRecord().experience_id,
+        category=category,
+        objective=objective,
+        tool_sequence=["nmap"],
+        source_engagement_id="ENG-origin",
+        environment=environment or EnvironmentProfile(platform="linux"),
+        state="verified",
+        outcome="verified",
+        independently_verified=True,
+        evidence_refs=["evidence/pkg/artifact.json"],
+        proof_status="reproduced",
+        verified_environment_count=1,
+        verified_environments=[evidence_env],
+        success_count=1,
+        reusability=ReusabilityProfile(
+            applicability_confidence=0.8,
+            last_verified_at="2026-12-01T00:00:00+00:00",
+        ),
+    )
+    store.save(record)
+    return record
+
+
+def test_relevant_experience_is_recalled_across_engagements(service, store):
+    _insert_verified(
+        store, objective="privilege escalation via writable sudoers"
+    )
+    result = service.recall_for_objective(
+        "privilege escalation through a writable sudo rule",
+        environment=EnvironmentProfile(platform="linux"),
+    )
+    assert result.applicable
+    assert "<spec_recall>" in result.packet
+    assert "evidence/pkg/artifact.json" in result.packet
+    assert "HISTORICAL INTELLIGENCE" in result.packet
+
+
+def test_irrelevant_experience_is_excluded(service, store):
+    _insert_verified(store, objective="SQL injection in a search parameter", category="sqli")
+    result = service.recall_for_objective(
+        "privilege escalation via sudoers",
+        category="privilege-escalation",
+        environment=EnvironmentProfile(platform="linux"),
+    )
+    assert not result.applicable
+    assert result.packet == ""
+
+
+def test_incompatible_platform_is_a_hard_exclusion_not_a_low_score(service, store):
+    _insert_verified(
+        store,
+        objective="escalate through a setuid binary",
+        environment=EnvironmentProfile(platform="windows"),
+    )
+    result = service.recall_for_objective(
+        "escalate through a setuid binary",
+        environment=EnvironmentProfile(platform="linux"),
+    )
+    assert result.matches
+    assert not result.applicable
+    assert any("platform" in reason for reason in result.matches[0].exclusion_reasons)
+    # A high textual similarity did not resurrect it.
+    assert result.matches[0].score <= 0.25
+
+
+def test_missing_privilege_excludes(service, store):
+    _insert_verified(
+        store,
+        objective="dump a local credential store",
+        environment=EnvironmentProfile(platform="linux", privileges=["root"]),
+    )
+    result = service.recall_for_objective(
+        "dump a local credential store",
+        environment=EnvironmentProfile(
+            platform="linux", privileges=["low-privilege user"]
+        ),
+    )
+    assert not result.applicable
+    assert any("required privilege" in r for r in result.matches[0].exclusion_reasons)
+
+
+def test_unknown_environment_is_reported_as_difference_not_match(service, store):
+    _insert_verified(
+        store,
+        objective="enumerate an LDAP service",
+        environment=EnvironmentProfile(platform="linux", operating_system="debian"),
+    )
+    result = service.recall_for_objective(
+        "enumerate an LDAP service", environment=EnvironmentProfile()
+    )
+    assert result.applicable  # unknown is not incompatible
+    assert any("does not declare" in d for d in result.matches[0].differences)
+
+
+def test_diagnostics_are_never_recalled_as_baseline(service):
+    submission = OutcomeSubmission(
+        engagement_id="ENG-a",
+        action_id="act-fail",
+        category="privilege-escalation",
+        objective="exploit a sudo rule",
+        tool="sudo",
+        failed=True,
+        error="the rule was read-only",
+        environment=EnvironmentProfile(platform="linux"),
+    )
+    service.learn_now(submission)
+    result = service.recall_for_objective(
+        "exploit a sudo rule", environment=EnvironmentProfile(platform="linux")
+    )
+    assert not result.applicable
+    assert result.packet == ""
+
+
+def test_prohibited_method_is_not_recommended(store):
+    _insert_verified(store, objective="extract data from a database", category="data-extraction")
+    query = RecallQuery(
+        objective="extract data from a database",
+        category="data-extraction",
+        environment=EnvironmentProfile(platform="linux"),
+        prohibited_methods=("data-extraction",),
+    )
+    matches = rank_experiences(store.query(limit=10), query)
+    assert matches and not matches[0].applicable
+    assert any("prohibits" in r for r in matches[0].exclusion_reasons)
+
+
+# ── Improvement and lineage ──────────────────────────────────────────────
+
+
+def test_second_environment_creates_an_instance_and_keeps_the_parent(service, store):
+    first = service.learn_now(
+        verified_submission(
+            contracts()[0],
+            action="act-1",
+            environment=EnvironmentProfile(platform="linux", operating_system="debian"),
+        )
+    )
+    parent_id = first.record.experience_id
+    second = service.learn_now(
+        verified_submission(
+            contracts()[0],
+            action="act-2",
+            environment=EnvironmentProfile(platform="linux", operating_system="ubuntu"),
+        )
+    )
+    assert second.relation == "instance"
+    assert second.parent_id == parent_id
+    parent = service.get_experience(parent_id)
+    assert parent is not None  # never overwritten or deleted
+    assert parent.verified_environment_count == 2
+    assert parent.success_count == 2
+    assert parent.reusability.applicability_confidence > 0.5
+
+
+def test_same_environment_again_is_a_revalidation_not_a_new_environment(service):
+    contract = contracts()[0]
+    environment = EnvironmentProfile(platform="linux", operating_system="debian")
+    first = service.learn_now(
+        verified_submission(contract, action="act-1", environment=environment)
+    )
+    second = service.learn_now(
+        verified_submission(contract, action="act-2", environment=environment)
+    )
+    assert second.relation == "instance"
+    parent = service.get_experience(first.record.experience_id)
+    assert parent.verified_environment_count == 1
+    assert second.record.state == "revalidated"
+
+
+def test_changed_procedure_is_a_variant_and_history_is_preserved(service):
+    contract = contracts()[0]
+    base = service.learn_now(
+        verified_submission(contract, action="act-base", tools=["nmap", "enum4linux"])
+    )
+    parent_id = base.record.experience_id
+    variant = service.learn_now(
+        verified_submission(contract, action="act-variant", tools=["nmap"])
+    )
+    assert variant.relation == "variant"
+    assert variant.record.variant_of == parent_id
+    assert variant.record.differences_from_parent
+    parent = service.get_experience(parent_id)
+    assert parent is not None
+    assert parent.superseded_by == variant.record.experience_id
+    # Both procedures remain retrievable.
+    ids = {r.experience_id for r in service.list_experiences()}
+    assert {parent_id, variant.record.experience_id} <= ids
+
+
+def test_superseded_experience_ranks_behind_its_variant(store):
+    """Both stay recallable, but a bounded shortlist prefers the improved one."""
+    parent = _insert_verified(store, objective="escalate through a cron job")
+    parent.superseded_by = "variant-id"
+    store.update(parent)
+    variant = _insert_verified(
+        store,
+        objective="escalate through a cron job",
+        experience_id="variant-id",
+    )
+    matches = rank_experiences(
+        store.query(limit=10),
+        RecallQuery(
+            objective="escalate through a cron job",
+            environment=EnvironmentProfile(platform="linux"),
+        ),
+    )
+    applicable = [m for m in matches if m.applicable]
+    assert [m.record.experience_id for m in applicable][0] == variant.experience_id
+    assert any(m.record.experience_id == parent.experience_id for m in matches)
+
+
+def test_failure_does_not_invalidate_an_experience_verified_elsewhere(service, store):
+    contract = contracts()[0]
+    verified = service.learn_now(
+        verified_submission(
+            contract,
+            action="act-verified",
+            environment=EnvironmentProfile(platform="linux", operating_system="debian"),
+        )
+    )
+    experience_id = verified.record.experience_id
+    # A failure in a different environment is diagnostic only.
+    service.learn_now(
+        OutcomeSubmission(
+            engagement_id="ENG-b",
+            action_id="act-fail",
+            category="privilege-escalation",
+            objective=verified.record.objective,
+            tool="nmap",
+            tool_sequence=["nmap", "enum4linux"],
+            steps=[ProcedureStep(stage="enumerate", tool="nmap"),
+                   ProcedureStep(stage="exploit", tool="enum4linux")],
+            environment=EnvironmentProfile(platform="windows"),
+            failed=True,
+            error="no sudo on Windows",
+        )
+    )
+    still = service.get_experience(experience_id)
+    assert still.state == "verified"
+    assert still.reusability.applicability_confidence == pytest.approx(0.5) or still.reusability.applicability_confidence > 0
+
+
+def test_failure_in_the_same_environment_marks_stale_without_deleting(service):
+    contract = contracts()[0]
+    environment = EnvironmentProfile(platform="linux", operating_system="debian")
+    verified = service.learn_now(
+        verified_submission(contract, action="act-verified", environment=environment)
+    )
+    experience_id = verified.record.experience_id
+    service.learn_now(
+        OutcomeSubmission(
+            engagement_id="ENG-b",
+            action_id="act-fail",
+            category="privilege-escalation",
+            objective=verified.record.objective,
+            tool="nmap",
+            tool_sequence=["nmap", "enum4linux"],
+            steps=[ProcedureStep(stage="enumerate", tool="nmap"),
+                   ProcedureStep(stage="exploit", tool="enum4linux")],
+            environment=environment,
+            failed=True,
+            error="the sudo rule was patched",
+        )
+    )
+    stale = service.get_experience(experience_id)
+    assert stale is not None
+    assert stale.state == "stale"
+    assert stale.failure_count == 1
+    assert stale.reusability.known_failure_conditions
+
+
+# ── Background queue ────────────────────────────────────────────────────
+
+
+def test_background_learning_is_bounded_and_drains(service, contract):
+    for index in range(4):
+        assert service.submit_outcome(
+            verified_submission(contract, action=f"bg-{index}", objective=f"objective {index}")
+        )
+    assert service.drain(timeout=10)
+    assert service.pending() == 0
+    assert service.learned == 4
+    service.stop()
+
+
+def test_queue_drops_instead_of_blocking(store, contract, monkeypatch):
+    service = SpecService(store, queue_size=1)
+    gate = threading.Event()
+
+    def blocked_learn(submission):
+        gate.wait(timeout=5)
+        return SpecLearner(store).submit(submission)
+
+    monkeypatch.setattr(service, "learn_now", blocked_learn)
+    # The worker takes the first item and blocks inside it; the queue (size 1)
+    # then holds exactly one more and every further submission is dropped
+    # immediately instead of waiting for the worker.
+    assert service.submit_outcome(verified_submission(contract, action="b-1"))
+    deadline = time.monotonic() + 2
+    while service.pending() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert service.submit_outcome(verified_submission(contract, action="b-2"))
+    assert not service.submit_outcome(verified_submission(contract, action="b-3"))
+    assert service.dropped == 1
+    gate.set()
+    assert service.drain(timeout=5)
+    service.stop()
+
+
+def test_stats_report_the_catalogue(service, contract):
+    service.learn_now(verified_submission(contract, action="stats-1"))
+    stats = service.stats()
+    assert stats["total"] == 1
+    assert stats["experiences"] == 1
+    assert stats["reusable"] == 1
+    assert stats["by_state"]["verified"] == 1
