@@ -1,7 +1,9 @@
 """The HTTP transport dials the validated address, not a fresh resolution.
 
-Every test uses a local server and an unresolvable logical hostname, so the
-request can only succeed if the socket really goes to the pinned address.
+Every test uses local servers and unresolvable logical hostnames, so a request
+can only succeed if the socket really goes to the pinned address. The pin is
+per request, not per scheme mount: two origins never share or overwrite one
+another's destination.
 """
 
 from __future__ import annotations
@@ -14,14 +16,19 @@ import threading
 import pytest
 import requests
 
-from tools.verification.pinned_transport import PinnedHTTPAdapter
+from tools.verification.pinned_transport import (
+    pinned_adapter,
+    pinned_connection_scope,
+)
 
 LOGICAL_HOST = "logical.example.test"
+OTHER_HOST = "other.example.test"
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802 - stdlib hook
         self.server.seen_host = self.headers.get("Host", "")
+        self.server.peer = self.client_address[0]
         self.send_response(200)
         self.send_header("Content-Length", "2")
         self.end_headers()
@@ -31,21 +38,32 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def _server(tls_context: ssl.SSLContext | None = None):
-    server = socketserver.TCPServer(("127.0.0.1", 0), _Handler)
+def _server(tls_context: ssl.SSLContext | None = None, address: str = "127.0.0.1"):
+    server = socketserver.TCPServer((address, 0), _Handler)
     if tls_context is not None:
         server.socket = tls_context.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
 
-def test_pinned_adapter_reaches_the_pinned_address_for_an_unresolvable_host():
+def _session() -> requests.Session:
+    session = requests.Session()
+    for scheme in ("http", "https"):
+        session.mount(f"{scheme}://", pinned_adapter())
+    return session
+
+
+def _get(session, url, host, address, **kwargs):
+    with pinned_connection_scope(host, kwargs.pop("port"), address):
+        return session.get(url, timeout=5, **kwargs)
+
+
+def test_unresolvable_host_is_reached_through_the_pinned_address():
     server = _server()
+    port = server.server_address[1]
     try:
-        session = requests.Session()
-        session.mount("http://", PinnedHTTPAdapter("127.0.0.1"))
-        response = session.get(
-            f"http://{LOGICAL_HOST}:{server.server_address[1]}/x", timeout=5
+        response = _get(
+            _session(), f"http://{LOGICAL_HOST}:{port}/x", LOGICAL_HOST, "127.0.0.1", port=port
         )
     finally:
         server.shutdown()
@@ -54,27 +72,125 @@ def test_pinned_adapter_reaches_the_pinned_address_for_an_unresolvable_host():
     assert response.status_code == 200
     # The logical hostname is preserved for virtual hosting.
     assert server.seen_host.startswith(LOGICAL_HOST)
+    assert server.peer == "127.0.0.1"
 
 
-def test_pinned_adapter_does_not_dial_a_different_resolution(monkeypatch):
-    """A hostile resolution of the logical name must not be used."""
-    import socket
+def test_no_pin_means_no_override(monkeypatch):
+    """Without a pin the connection uses the logical host, not a stale address."""
+    calls = []
 
-    real_getaddrinfo = socket.getaddrinfo
+    def recording_create_connection(address, *args, **kwargs):
+        calls.append(address)
+        raise OSError("stop before dialing")
 
-    def hostile(host, *args, **kwargs):
-        if host == LOGICAL_HOST:
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.99", 0))]
-        return real_getaddrinfo(host, *args, **kwargs)
+    import urllib3.util.connection as connection
 
-    monkeypatch.setattr(socket, "getaddrinfo", hostile)
-    server = _server()
+    monkeypatch.setattr(connection, "create_connection", recording_create_connection)
+    with pytest.raises(Exception):
+        _session().get(f"http://{LOGICAL_HOST}:9/x", timeout=2)
+
+    assert calls and calls[0][0] == LOGICAL_HOST
+
+
+def test_two_origins_use_their_own_pinned_addresses():
+    first = _server()
+    second = _server()
+    session = _session()
     try:
-        session = requests.Session()
-        session.mount("http://", PinnedHTTPAdapter("127.0.0.1"))
-        response = session.get(
-            f"http://{LOGICAL_HOST}:{server.server_address[1]}/x", timeout=5
+        response_a = _get(
+            session,
+            f"http://{LOGICAL_HOST}:{first.server_address[1]}/x",
+            LOGICAL_HOST,
+            "127.0.0.1",
+            port=first.server_address[1],
         )
+        response_b = _get(
+            session,
+            f"http://{OTHER_HOST}:{second.server_address[1]}/x",
+            OTHER_HOST,
+            "127.0.0.1",
+            port=second.server_address[1],
+        )
+    finally:
+        first.shutdown()
+        second.shutdown()
+        first.server_close()
+        second.server_close()
+
+    assert response_a.status_code == 200
+    assert response_b.status_code == 200
+    assert first.seen_host.startswith(LOGICAL_HOST)
+    assert second.seen_host.startswith(OTHER_HOST)
+
+
+def test_concurrent_requests_to_different_origins_do_not_cross():
+    first = _server()
+    second = _server()
+    session = _session()
+    results = {}
+    errors = []
+
+    def fetch(name, server, host):
+        try:
+            response = _get(
+                session,
+                f"http://{host}:{server.server_address[1]}/x",
+                host,
+                "127.0.0.1",
+                port=server.server_address[1],
+            )
+            results[name] = response.status_code
+        except Exception as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=fetch, args=("a", first, LOGICAL_HOST)),
+        threading.Thread(target=fetch, args=("b", second, OTHER_HOST)),
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+    finally:
+        first.shutdown()
+        second.shutdown()
+        first.server_close()
+        second.server_close()
+
+    assert errors == []
+    assert results == {"a": 200, "b": 200}
+    assert first.seen_host.startswith(LOGICAL_HOST)
+    assert second.seen_host.startswith(OTHER_HOST)
+
+
+def test_a_pin_for_one_origin_does_not_apply_to_another():
+    server = _server()
+    session = _session()
+    try:
+        with pytest.raises(Exception):
+            # The pin names a different origin than the request, so it must
+            # not be used: the logical host cannot resolve.
+            _get(
+                session,
+                f"http://{LOGICAL_HOST}:{server.server_address[1]}/x",
+                OTHER_HOST,
+                "127.0.0.1",
+                port=server.server_address[1],
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_explicit_session_is_pinned_too():
+    server = _server()
+    session = _session()
+    try:
+        with pinned_connection_scope(LOGICAL_HOST, server.server_address[1], "127.0.0.1"):
+            response = session.get(
+                f"http://{LOGICAL_HOST}:{server.server_address[1]}/x", timeout=5
+            )
     finally:
         server.shutdown()
         server.server_close()
@@ -83,7 +199,7 @@ def test_pinned_adapter_does_not_dial_a_different_resolution(monkeypatch):
 
 
 def test_pinned_adapter_preserves_tls_sni(tmp_path):
-    """HTTPS keeps the logical hostname for SNI even while dialing the pinned IP."""
+    """HTTPS keeps the logical hostname for SNI while dialing the pinned IP."""
     openssl = __import__("shutil").which("openssl")
     if not openssl:
         pytest.skip("openssl is not available to create a test certificate")
@@ -105,12 +221,14 @@ def test_pinned_adapter_preserves_tls_sni(tmp_path):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(str(cert), str(key))
     server = _server(context)
+    port = server.server_address[1]
     try:
-        session = requests.Session()
-        session.mount("https://", PinnedHTTPAdapter("127.0.0.1"))
-        response = session.get(
-            f"https://{LOGICAL_HOST}:{server.server_address[1]}/x",
-            timeout=5,
+        response = _get(
+            _session(),
+            f"https://{LOGICAL_HOST}:{port}/x",
+            LOGICAL_HOST,
+            "127.0.0.1",
+            port=port,
             verify=str(cert),
         )
     finally:

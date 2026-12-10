@@ -16,14 +16,42 @@ check, so the connection goes exactly where the decision said.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import threading
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 
+#: The pin for the request this thread is currently sending. A pooled session
+#: is used by one thread at a time, so a thread-local pin cannot leak from one
+#: request to another or from one origin to another.
+_pin_state = threading.local()
+
+
+def pinned_connection_scope(host: str, port: int, address: str):
+    """Context manager that pins this thread's next connection to *address*.
+
+    The connection is used only for the request made inside the scope: the
+    origin host and port must match, so a redirect to another origin never
+    reuses it.
+    """
+
+    @contextlib.contextmanager
+    def scope():
+        previous = getattr(_pin_state, "current", None)
+        _pin_state.current = (host, int(port), address)
+        try:
+            yield
+        finally:
+            _pin_state.current = previous
+
+    return scope()
+
+
 def _pinned_new_conn(self: Any) -> Any:
-    """Establish the TCP connection to the pinned address.
+    """Establish the TCP connection, pinned when this request is pinned.
 
     Only the socket destination is pinned. ``self.host`` is untouched, so the
     HTTP ``Host`` header and the TLS SNI/certificate check still use the
@@ -37,9 +65,17 @@ def _pinned_new_conn(self: Any) -> Any:
     )
     from urllib3.util import connection as _connection
 
+    pin = getattr(_pin_state, "current", None)
+    if pin is not None and pin[0] == self.host and pin[1] == self.port:
+        dial_host = pin[2]
+    else:
+        # No pin for this exact origin: fall back to the logical host so
+        # behavior is unchanged outside a pinned scope. Callers that require
+        # enforcement always enter a scope first.
+        dial_host = self.host
     try:
         sock = _connection.create_connection(
-            (self._argus_pinned_host, self.port),
+            (dial_host, self.port),
             self.timeout,
             source_address=self.source_address,
             socket_options=self.socket_options,
@@ -54,14 +90,14 @@ def _pinned_new_conn(self: Any) -> Any:
     return sock
 
 
-def _connection_classes(pinned_host: str) -> tuple[type, type]:
-    """Connection subclasses whose socket dials *pinned_host*."""
+def _connection_classes() -> tuple[type, type]:
+    """Connection subclasses whose socket dials this thread's current pin."""
     from urllib3.connection import HTTPConnection, HTTPSConnection
 
-    namespace = {"_argus_pinned_host": pinned_host, "_new_conn": _pinned_new_conn}
+    namespace = {"_new_conn": _pinned_new_conn}
     return (
-        type("PinnedHTTPConnection", (HTTPConnection,), dict(namespace)),
-        type("PinnedHTTPSConnection", (HTTPSConnection,), dict(namespace)),
+        type("ArgusPinnedHTTPConnection", (HTTPConnection,), dict(namespace)),
+        type("ArgusPinnedHTTPSConnection", (HTTPSConnection,), dict(namespace)),
     )
 
 
@@ -70,37 +106,30 @@ def _pool_class(connection_cls: type, scheme: str) -> type:
 
     base = HTTPConnectionPool if scheme == "http" else HTTPSConnectionPool
     return type(
-        f"Pinned{scheme.title()}ConnectionPool",
+        f"ArgusPinned{scheme.title()}ConnectionPool",
         (base,),
         {"ConnectionCls": connection_cls},
     )
 
 
-class PinnedHTTPAdapter:
-    """Build a ``requests`` adapter that dials one validated address.
+def pinned_adapter() -> Any:
+    """A ``requests`` adapter whose connections honor the thread's pin.
 
-    The returned object is a real ``requests.adapters.HTTPAdapter`` (a subclass
-    created per pinned address), so it can be mounted on a session exactly like
-    the stock adapter: cookies, redirects, proxies and auth handling all stay in
-    ``requests``; only the socket's destination is pinned. The pool manager is
-    reconfigured after construction, because ``HTTPAdapter.__init__`` builds it
-    before any subclass code could run.
+    One adapter per session is enough: the destination is chosen per request by
+    :func:`pinned_connection_scope`, never baked into a scheme-wide mount. That
+    is what keeps two origins (or two concurrent requests) from sharing or
+    overwriting one another's pinned address.
     """
+    from requests.adapters import HTTPAdapter
 
-    def __new__(cls, pinned_host: str, **kwargs: Any) -> Any:
-        from requests.adapters import HTTPAdapter
-
-        adapter_cls = type(
-            f"PinnedAdapter{abs(hash(pinned_host))}", (HTTPAdapter,), {}
-        )
-        adapter = adapter_cls(**kwargs)
-        adapter._argus_pinned_host = pinned_host  # type: ignore[attr-defined]
-        http_cls, https_cls = _connection_classes(pinned_host)
-        adapter.poolmanager.pool_classes_by_scheme = {
-            "http": _pool_class(http_cls, "http"),
-            "https": _pool_class(https_cls, "https"),
-        }
-        return adapter
+    adapter_cls = type("ArgusPinnedAdapter", (HTTPAdapter,), {})
+    adapter = adapter_cls()
+    http_cls, https_cls = _connection_classes()
+    adapter.poolmanager.pool_classes_by_scheme = {
+        "http": _pool_class(http_cls, "http"),
+        "https": _pool_class(https_cls, "https"),
+    }
+    return adapter
 
 
 class PinnedAsyncTransport:
