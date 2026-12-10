@@ -311,6 +311,48 @@ def _prohibited_methods(engagement_id: str) -> tuple[str, ...]:
         return ()
 
 
+#: The feature flag that turns SPEC on. Off is the code default; a deployment
+#: enables it. It is read in exactly one place (``attach_spec``) so every
+#: production construction path honours the same switch.
+SPEC_FEATURE_FLAG = "SPEC_SELF_LEARNING"
+
+
+def spec_enabled() -> bool:
+    """Whether SPEC is enabled in this process (never raises)."""
+    try:
+        from feature_flags import is_enabled
+
+        return bool(is_enabled(SPEC_FEATURE_FLAG, default=False))
+    except Exception:  # noqa: BLE001 - a broken flag read is "off", not "on"
+        logger.debug("SPEC feature flag could not be read; treating SPEC as off")
+        return False
+
+
+def attach_spec(agent: Any) -> Any:
+    """Attach the configured SPEC service to *agent*, once.
+
+    This is the one construction path every production ``ReActAgent`` site uses
+    (the MCP planning agents, the replan fallback and the phase-complete
+    analyser, plus ``AgentRuntime``), so the feature flag cannot activate SPEC
+    on one path and not another.
+
+    Returns the agent unchanged. When the flag is off nothing is constructed
+    and no service is attached, so there is no recall or learning side effect.
+    A failure to initialise SPEC is logged and leaves the agent without it:
+    experience is an optimisation and must never weaken tool authorization or
+    the engagement policy.
+    """
+    if agent is None or getattr(agent, "spec_service", None) is not None:
+        return agent
+    if not spec_enabled():
+        return agent
+    try:
+        agent.spec_service = get_spec_service()
+    except Exception as exc:  # noqa: BLE001 - experience is an optimisation
+        logger.debug("SPEC could not be attached: %s", exc)
+    return agent
+
+
 _service: SpecService | None = None
 _service_lock = threading.Lock()
 

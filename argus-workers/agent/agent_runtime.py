@@ -71,22 +71,6 @@ class AgentRuntime:
 
         registry = ToolRegistry()
 
-        # SPEC is attached when it is enabled for this deployment. Its recall
-        # is advisory and its learning is off the primary path, so a missing or
-        # broken experience store can never stop the assessment.
-        spec_service = None
-        try:
-            from feature_flags import is_enabled
-
-            if is_enabled("SPEC_SELF_LEARNING", default=False):
-                from spec.service import get_spec_service
-
-                spec_service = get_spec_service()
-        except Exception as exc:  # noqa: BLE001 - experience is an optimisation
-            import logging
-
-            logging.getLogger(__name__).debug("SPEC could not be attached: %s", exc)
-
         agent = ReActAgent(
             registry=registry,
             llm_client=self.llm_client,
@@ -96,8 +80,12 @@ class AgentRuntime:
             mode=self.mode,
             governance=self.governance,
             engagement_state=self.engagement_state,
-            spec_service=spec_service,
         )
+        # The one shared attachment path: flag-gated, failure-isolated, and the
+        # same one the MCP production agents use.
+        from spec.service import attach_spec
+
+        attach_spec(agent)
         agent.set_tool_runner(self.tool_runner)
 
         # AEE owns the execution lifecycle: authorization, dispatch, timeout,
