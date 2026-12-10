@@ -325,14 +325,21 @@ async def guarded_request(
                 visibility="http_metadata",
             )
         try:
-            guard.authorize(current)
-            from runtime.egress_authority import EgressAuthority, EgressRequest
+            authorized_target = guard.authorize(current)
+            hop_verdict = None
+            engagement_id = getattr(guard, "engagement_id", None)
+            if engagement_id:
+                # With an engagement, the same authority that decides every
+                # other path also decides this hop, and names the address to
+                # pin. Without one, the guard's own scope is the authority
+                # (it already applied the target-origin rule).
+                from runtime.egress_authority import EgressAuthority, EgressRequest
 
-            hop_verdict = EgressAuthority(
-                getattr(guard, "engagement_id", None)
-            ).evaluate(EgressRequest(host, port, scheme, "tcp", source="verification"))
-            if not hop_verdict.allowed:
-                raise VerificationBlocked(hop_verdict.reason)
+                hop_verdict = EgressAuthority(engagement_id).evaluate(
+                    EgressRequest(host, port, scheme, "tcp", source="verification")
+                )
+                if not hop_verdict.allowed:
+                    raise VerificationBlocked(hop_verdict.reason)
         except VerificationBlocked as exc:
             if audit is not None:
                 audit.decision(
@@ -385,7 +392,9 @@ async def guarded_request(
                 follow_redirects=False,
                 timeout=timeout,
                 _network_request_id=request_id,
-                _pinned_address=hop_verdict.candidate_address,
+                _pinned_address=(
+                    hop_verdict.candidate_address if hop_verdict is not None else ""
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
             if audit is not None:
