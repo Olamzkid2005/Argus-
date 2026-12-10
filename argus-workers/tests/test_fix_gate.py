@@ -684,13 +684,41 @@ class TestVerifyWiring:
     """The helpers ``argus verify`` uses to build a claim and observation."""
 
     def test_a_legacy_reproduction_is_a_baseline(self):
+        """A historical reproduced row (with its verifier block) is a baseline."""
         from cli.cmd.verify import _baseline_from_finding
 
         baseline = _baseline_from_finding(
-            {"id": "f-1", "evidence": {"verification": {"verified": True}}}
+            {
+                "id": "f-1",
+                "evidence": {
+                    "proof_status": "reproduced",
+                    "proof_evidence_refs": ["evidence/request.txt"],
+                    "verification_contract_id": "sql-injection-differential-response",
+                    "verification_contract_version": "1.0.0",
+                    "verifier_id": "finding_verifier.sqli_differential",
+                    "verifier_version": "1.0.0",
+                    "verification_timestamp": "2026-12-03T00:00:00+00:00",
+                    "real_http": True,
+                },
+            }
         )
         assert baseline is not None
         assert baseline.attempt_id == "finding:f-1"
+
+    def test_an_unattested_proof_is_not_a_new_baseline(self):
+        """A proof shape without the real-HTTP attestation proves nothing new."""
+        from cli.cmd.verify import _baseline_from_finding
+
+        baseline = _baseline_from_finding(
+            {
+                "id": "f-1",
+                "evidence": {
+                    "proof_status": "reproduced",
+                    "proof_evidence_refs": ["evidence/request.txt"],
+                },
+            }
+        )
+        assert baseline is None
 
     def test_a_scanner_claim_is_not_a_baseline(self):
         from cli.cmd.verify import _baseline_from_finding

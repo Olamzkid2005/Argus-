@@ -41,6 +41,7 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -77,6 +78,10 @@ SQL_ERROR_MARKERS: tuple[str, ...] = (
 
 DEFAULT_SQLI_PAYLOAD = "' OR '1'='1"
 DEFAULT_BENIGN_VALUE = "arguscontrol123"
+
+#: Environment that says this process really is a test run, and is therefore
+#: the only thing that may unlock loopback/private targets for verification.
+TEST_ENVIRONMENT_VARIABLE = "ARGUS_VERIFICATION_TEST_ENV"
 
 
 @dataclass(frozen=True)
@@ -295,17 +300,37 @@ def _origin(url: str) -> tuple[str, str, int | None] | None:
     return (parts.scheme, (parts.hostname or "").lower(), port)
 
 
+def is_test_environment() -> bool:
+    """Whether this process declares itself a verification test run.
+
+    Only an explicit ``ARGUS_VERIFICATION_TEST_ENV`` opt-in counts. A test that
+    needs loopback targets sets it; production never does, so ``allow_internal``
+    cannot be turned on by configuration alone.
+    """
+    return os.environ.get(TEST_ENVIRONMENT_VARIABLE, "").strip().lower() in (
+        "1",
+        "true",
+    )
+
+
 class ReproductionEngine:
     """Reproduce a finding through its versioned contract, or say why not.
 
     Args:
         http_client: Optional async httpx-compatible client. Used by tests to
             drive controlled local fixtures through the real code path; the
-            production path creates a short-lived ``httpx.AsyncClient``.
+            production path creates a short-lived ``httpx.AsyncClient``. An
+            outcome produced with an injected client is never marked as having
+            used the real network (``real_http`` False), so a mocked response
+            cannot become a production-confirmed finding.
         guard_factory: Optional callable returning a
             :class:`VerificationTargetGuard`. Tests inject an explicit scope;
             production resolves the engagement's effective scope.
         per_request_timeout: Overrides the contract's per-request timeout.
+        allow_internal: Explicit opt-in for controlled local fixtures. It is
+            only honoured when the process declares itself a test environment
+            (``ARGUS_VERIFICATION_TEST_ENV``), so production cannot be
+            configured into scanning loopback/private hosts.
     """
 
     def __init__(
@@ -320,8 +345,19 @@ class ReproductionEngine:
         self._guard_factory = guard_factory
         self._per_request_timeout = per_request_timeout
         # Explicit opt-in for controlled local fixtures. Production never sets
-        # this: internal hosts are refused unless the caller says otherwise.
-        self._allow_internal = allow_internal
+        # this: internal hosts are refused unless the caller says otherwise AND
+        # the process is a declared test environment.
+        self._allow_internal = allow_internal and is_test_environment()
+
+    @property
+    def uses_injected_client(self) -> bool:
+        """Whether this engine was given a client instead of opening real HTTP."""
+        return self._http_client is not None
+
+    @property
+    def real_http(self) -> bool:
+        """Whether an outcome from this engine reflects real target traffic."""
+        return not self.uses_injected_client
 
     # ── Public API ─────────────────────────────────────────────────────
 
@@ -374,7 +410,40 @@ class ReproductionEngine:
         mode: str = "allowlist",
         contract: VerificationContract | None = None,
     ) -> dict:
-        """Reproduce *finding* against *target* under its versioned contract."""
+        """Reproduce *finding* against *target* under its versioned contract.
+
+        Every outcome is stamped with ``evidence.real_http``: whether the run
+        talked to the target through a real HTTP client or through one a test
+        injected. Downstream confirmation refuses anything that is not real, so
+        the stamp is decided here, by the engine that made the requests.
+        """
+        outcome = await self._reproduce_under_contract(
+            finding,
+            target,
+            engagement_id=engagement_id,
+            implementation=implementation,
+            allowed_targets=allowed_targets,
+            blocked_targets=blocked_targets,
+            mode=mode,
+            contract=contract,
+        )
+        evidence = outcome.get("evidence")
+        if isinstance(evidence, dict):
+            evidence["real_http"] = self.real_http
+        return outcome
+
+    async def _reproduce_under_contract(
+        self,
+        finding: dict,
+        target: str,
+        *,
+        engagement_id: str,
+        implementation: str,
+        allowed_targets: list[str] | None,
+        blocked_targets: list[str] | None,
+        mode: str,
+        contract: VerificationContract | None,
+    ) -> dict:
         finding_type = finding.get("type") or finding.get("subtype") or ""
         contract = contract or resolve_contract(
             str(finding_type), implementation=implementation

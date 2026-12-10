@@ -50,6 +50,12 @@ def _block_dotenv_in_tests() -> None:
 
 _block_dotenv_in_tests()
 
+# The pytest process is a verification test run. This is what unlocks loopback
+# fixtures for the reproduction engine's explicit allow_internal opt-in;
+# production never sets it, so the opt-in cannot be enabled by configuration
+# alone outside tests.
+os.environ.setdefault("ARGUS_VERIFICATION_TEST_ENV", "1")
+
 import pytest  # noqa: E402 - after the dotenv block
 
 logger = logging.getLogger(__name__)

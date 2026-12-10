@@ -86,6 +86,13 @@ def _verification_payload(outcome: dict, *, endpoint: str) -> dict:
         "confidence": _confidence_for(status),
         "reason": outcome.get("reason"),
         "proof_status": status,
+        "completed": outcome.get("completed", True),
+        "blocked": outcome.get("blocked", False),
+        "inconclusive": outcome.get("inconclusive", False),
+        # Whether the reproduction talked to the target or only to a client a
+        # test injected. Missing is not True: a caller may not confirm a finding
+        # unless the engine attested a real interaction.
+        "real_http": (outcome.get("evidence") or {}).get("real_http") is True,
         "contract_id": outcome.get("contract_id", ""),
         "contract_version": outcome.get("contract_version", ""),
         "verifier_id": outcome.get("verifier_id", ""),

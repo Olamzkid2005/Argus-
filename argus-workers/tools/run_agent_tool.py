@@ -242,6 +242,16 @@ def main():
             continue
         setattr(ctx, f"_{key}", value)
 
+    # The checkout a repo scan used is runtime context, not an authorization
+    # boundary: it lets a source finding be traced and its history read after
+    # the scan process is gone. It is only honoured for a real directory.
+    _repo_path = str(extra.get("repo_path") or "")
+    if _repo_path and os.path.isdir(_repo_path):
+        ctx._repo_path = _repo_path
+    _history_mode = str(extra.get("history_mode") or "")
+    if _history_mode:
+        ctx._history_mode = _history_mode
+
     # The verification input contract (D2). ``tools/verification_agent.py``
     # verifies accumulated findings, so the invocation has to carry them: the
     # tool used to read ``ctx._verification_input`` and nothing ever set it,
@@ -268,6 +278,32 @@ def main():
     tool_instance = tool_class()
     result = tool_instance.execute(ctx)
     duration_ms = int((time.time() - start) * 1000)
+
+    # A production verification process must not be able to confirm through a
+    # mocked client or an internal-target opt-in. Tests set the environment
+    # variable; a real deployment never does, so anything else is refused here
+    # even if a caller handed the tool a test client or an internal opt-in.
+    from tools.verification.reproduction_engine import is_test_environment
+
+    _test_env = is_test_environment()
+    _injected_client = getattr(ctx, "_http_client", None) is not None
+    _allow_internal = bool(getattr(ctx, "_allow_internal", False))
+    if not _test_env and (_injected_client or _allow_internal):
+        logger.error(
+            "verification ran with %s outside a test environment; "
+            "refusing to report any confirmation",
+            "an injected HTTP client" if _injected_client else "internal targets enabled",
+        )
+        for finding in result.findings:
+            evidence = finding.get("evidence")
+            if isinstance(evidence, dict):
+                evidence["real_http"] = False
+            if str(finding.get("status") or "").upper() in ("CONFIRMED", "VERIFIED"):
+                finding["status"] = "PENDING"
+                finding["verification_status"] = "PENDING"
+                finding["verification_reason"] = (
+                    "verification did not use a real authorized client"
+                )
 
     # Stamp the worker's goal on the findings, including those a tool built
     # without a FindingBuilder (the verifier's own promotion keeps an explicit

@@ -43,6 +43,13 @@ _PYTHON_IMPLEMENTATION = "python"
 #: A CVE identifier as it appears in a contract id, category or alias.
 _CVE_TOKEN_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
 
+#: Proof statuses that are not negatives: a blocked, unsupported or
+#: inconclusive verification established nothing either way, so a low
+#: confidence score must not turn it into a rejection.
+_NON_NEGATIVE_PROOF = frozenset(
+    {ProofStatus.BLOCKED, ProofStatus.UNSUPPORTED, ProofStatus.INCONCLUSIVE}
+)
+
 
 def _contract_cve_targets(contract: VerificationContract) -> tuple[str, ...]:
     """CVE identifiers the contract itself declares a procedure for.
@@ -117,6 +124,8 @@ def promote_finding(
     blocked_reason: str = "",
     contract: VerificationContract | None = None,
     verifier_version: str = "",
+    repo_proof: dict | None = None,
+    real_http: bool | None = None,
 ) -> dict:
     """Update a finding's status based on a contract-backed verification.
 
@@ -144,6 +153,14 @@ def promote_finding(
             confirmation; a string id is not enough.
         verifier_version: The verifier version that ran. Defaults to the
             contract's declared version when omitted.
+        repo_proof: The source-code verification this finding rests on, from
+            ``tools.source_context``. When supplied, the finding is also held
+            unless the weakness is traceable in the real call flow and was not
+            mitigated by an interacting function.
+        real_http: Whether the reproduction used a real HTTP client against the
+            target. ``False`` (an injected/mocked client) can never confirm;
+            ``None`` means the caller did not report it and the existing
+            contract checks decide.
 
     Returns:
         The updated finding dict (a copy; the input is not mutated).
@@ -190,16 +207,59 @@ def promote_finding(
         # P6: the timestamp is part of the audit block, so a persisted proof
         # states when the verifier observed the reproduction.
         updated["verification_timestamp"] = datetime.now(UTC).isoformat()
+    if real_http is True:
+        # The attestation travels with the proof on the finding itself, so
+        # ``evidence_with_proof`` and every persistence boundary can read it.
+        updated["real_http"] = True
 
     contract_error = _confirmation_contract_error(
         proof=proof, contract=contract, verifier_version=proof.verifier_version
     )
     has_auditable_proof = bool(proof.evidence_refs or proof.control_refs)
+    repo_error = _repo_proof_error(repo_proof)
+    # Missing real-HTTP provenance fails closed. A reproduction only counts when
+    # the engine attested that it talked to the target: the truth is stamped on
+    # `evidence.real_http`, and a caller's `real_http=True` is a claim that can
+    # never override an evidence stamp of False (an injected client). Legacy
+    # proofs that carry neither are refused too, so an old shape cannot create a
+    # new confirmed finding.
+    evidence_real_http = (
+        (updated.get("evidence") or {}).get("real_http")
+        if isinstance(updated.get("evidence"), dict)
+        else None
+    )
+    mocked_error = None
+    if real_http is False or evidence_real_http is False:
+        mocked_error = (
+            "the reproduction used an injected HTTP client, not the real target"
+        )
+    elif evidence_real_http is True:
+        pass  # the engine already attested a real interaction
+    elif real_http is True:
+        # The attestation is recorded beside the proof, so persistence and the
+        # graph can enforce the same requirement from the row alone.
+        attestation = dict(updated.get("evidence") or {})
+        attestation["real_http"] = True
+        updated["evidence"] = attestation
+    else:
+        mocked_error = (
+            "no real-HTTP provenance: the verification did not attest that it "
+            "contacted the target"
+        )
+    if repo_proof is not None:
+        # The source references and their conclusions are part of the record,
+        # confirmed or not: an incomplete analysis must stay visible on the row
+        # rather than disappear because the finding was not confirmed.
+        evidence = dict(updated.get("evidence") or {})
+        evidence["source_context"] = dict(repo_proof)
+        updated["evidence"] = evidence
 
     if (
         proof.status is ProofStatus.REPRODUCED
         and contract_error is None
         and has_auditable_proof
+        and repo_error is None
+        and mocked_error is None
     ):
         updated["status"] = "CONFIRMED"
         updated["verification"] = "REPRODUCED"
@@ -244,18 +304,26 @@ def promote_finding(
                 proof.verifier_id,
                 proof.verifier_version,
             )
-    elif confidence >= 0.4:
+    elif confidence >= 0.4 or proof.status in _NON_NEGATIVE_PROOF:
         # Confidence no longer confirms on its own: metadata and error-artifact
         # scores stop at PENDING, which is why a failed verification cannot be
         # promoted by calling this again with the same inputs.
+        #
+        # A low score only rejects a *negative* (or a bare suspicion).
+        # Blocked, unsupported and inconclusive outcomes are not negatives
+        # ("we could not ask" is not "it is not there"), so they hold at
+        # PENDING however low the score.
         updated["status"] = "PENDING"
         updated["verification"] = "NEEDS_REVIEW"
         logger.info(
-            "Finding %s PENDING (confidence %.2f, proof %s, contract=%s)",
+            "Finding %s PENDING (confidence %.2f, proof %s, contract=%s, "
+            "source=%s, mocked=%s)",
             finding.get("id", "unknown"),
             confidence,
             proof.status,
             "yes" if contract is not None else "no",
+            repo_error or "n/a",
+            "yes" if mocked_error else "no",
         )
     else:
         updated["status"] = "REJECTED"
@@ -267,6 +335,29 @@ def promote_finding(
         )
 
     return updated
+
+
+def _repo_proof_error(repo_proof: dict | None) -> str | None:
+    """Explain why a source-code verification cannot confirm the finding.
+
+    A source finding is a claim about code, so a reproduced HTTP interaction
+    is not enough: the weakness must be present in the real call flow
+    (``interaction_traceable``), and an interacting function that already
+    enforces the control must not be contradicted (``mitigated``). Incomplete
+    analysis is not a confirmation either: ``analysis_complete`` False keeps
+    the finding at PENDING rather than asserting a whole-flow review.
+    """
+    if repo_proof is None:
+        return None
+    if repo_proof.get("mitigated"):
+        control = repo_proof.get("mitigation_control") or "a security control"
+        where = repo_proof.get("mitigation_location") or "an interacting function"
+        return f"the weakness is mitigated by {control} in {where}"
+    if repo_proof.get("interaction_traceable") is not True:
+        return "the vulnerable function's interaction with the application flow was not traced"
+    if repo_proof.get("analysis_complete") is not True:
+        return "the source-context analysis is incomplete"
+    return None
 
 
 def _confirmation_contract_error(

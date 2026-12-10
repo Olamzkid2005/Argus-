@@ -606,6 +606,14 @@ def _raw_query(sql: str, params: tuple = ()) -> list[tuple]:
 REPRODUCED_EVIDENCE = {
     "proof_status": "reproduced",
     "proof_evidence_refs": ["artifacts/sqli-response-diff.html"],
+    # The verifier block and the real-HTTP attestation a production verifier
+    # writes: without them a proof shape is legacy and cannot confirm.
+    "verification_contract_id": "sql-injection-differential-response",
+    "verification_contract_version": "1.0.0",
+    "verifier_id": "finding_verifier.sqli_differential",
+    "verifier_version": "1.0.0",
+    "verification_timestamp": "2026-12-03T00:00:00+00:00",
+    "real_http": True,
     "verification": {
         "verified": True,
         "confidence": "high",
@@ -838,6 +846,14 @@ class TestGoalProofRequiresVerifierProvenance:
             "hash": "abc123",
             "collector": "verification_agent",
             "verification_status": "CONFIRMED",
+            # The engine's real-HTTP attestation and the verifier identity
+            # travel with the proof.
+            "real_http": True,
+            "verification_contract_id": "sql-injection-differential-response",
+            "verification_contract_version": "1.0.0",
+            "verifier_id": "finding_verifier.sqli_differential",
+            "verifier_version": "1.0.0",
+            "verification_timestamp": "2026-12-03T00:00:00+00:00",
             "artifacts": [
                 {"path": "/tmp/argus_evidence/f-1/evidence.json", "type": "evidence_data"}
             ],
@@ -929,6 +945,8 @@ class TestPersistedProofCanConcludeAGoal:
                 **finding,
             },
             contract=SQLI_CONTRACT,
+            verifier_version=SQLI_CONTRACT.verifier_version,
+            real_http=True,
             **promote_kwargs,
         )
 
@@ -1009,6 +1027,8 @@ class TestVerifierConcludesGoals:
                 **finding,
             },
             contract=SQLI_CONTRACT,
+            verifier_version=SQLI_CONTRACT.verifier_version,
+            real_http=True,
             **promote_kwargs,
         )
         service = FindingPersistenceService(
