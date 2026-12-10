@@ -396,6 +396,7 @@ class ReActAgent:
         engagement_state=None,
         degradation_awareness=None,
         continuity_context: str = "",
+        spec_service=None,
     ) -> "ReActAgent":
         """
         Create a ReActAgent for a specific phase with tools pre-registered.
@@ -427,6 +428,7 @@ class ReActAgent:
             engagement_state=engagement_state,
             degradation_awareness=degradation_awareness,
             continuity_context=continuity_context,
+            spec_service=spec_service,
         )
         # Register through the same path an existing agent uses. The phase
         # factory used to carry a near-copy of this loop that skipped login and
@@ -451,6 +453,7 @@ class ReActAgent:
         degradation_awareness: Any = None,
         budget_ledger: Any = None,
         continuity_context: str = "",
+        spec_service: Any = None,
     ):
         self.registry = registry
         self.max_iterations = max_iterations
@@ -460,6 +463,14 @@ class ReActAgent:
         self.governance = governance
         # Already filtered by the Phase 3 invalidation pass in `agent_start`.
         self.continuity_context = str(continuity_context or "")
+        # SPEC: recalled verified experience for the current objective. It is
+        # procedural intelligence rendered into the selection prompt; it grants
+        # no authorization and does not replace the agent's own reasoning.
+        self.spec_service = spec_service
+        self.spec_recall_text: str = ""
+        # The objective SPEC was last consulted for, so one iteration does not
+        # re-query the store for the same objective.
+        self._spec_recalled_for: str = ""
         self.engagement_state = engagement_state
         # Fallback history list when EngagementState is not provided
         self.history: list[dict] = []
@@ -1393,6 +1404,7 @@ class ReActAgent:
             hypotheses=_hypotheses,
             adaptive_plan=self._adaptive_plan_text,
             skill_guidance=self._skill_guidance,
+            spec_recall=self.spec_recall_text,
         )
 
         system_prompt = self._get_system_prompt(recon_context)
@@ -1897,6 +1909,118 @@ Based on these findings, what capabilities should the next phase use?
             "reasoning": f"Deterministic phase progression from '{phase_lower}': {len(next_caps)} next capability(ies)",
             "stop": stop,
         }
+
+    def _spec_recall(self, task: str, target: str = "") -> None:
+        """Consult SPEC once for the current objective, before planning.
+
+        The recall is advisory: its packet is injected as historical
+        intelligence and the agent remains free to ignore it. Failures are
+        isolated because experience is an optimisation, not a requirement.
+        """
+        if self.spec_service is None:
+            return
+        objective = str(task or "").strip()
+        if not objective or objective == self._spec_recalled_for:
+            return
+        self._spec_recalled_for = objective
+        try:
+            from spec.models import EnvironmentProfile
+
+            environment = EnvironmentProfile()
+            if target:
+                environment.initial_access = "unauthenticated assessment"
+            result = self.spec_service.recall_for_objective(
+                objective,
+                environment=environment,
+                available_tools=[t.get("name", "") for t in self.registry.list_tools() if t.get("name")],
+                engagement_id=str(self.engagement_id or ""),
+            )
+            self.spec_recall_text = result.packet
+            if result.packet:
+                logger.info(
+                    "SPEC recalled %d applicable experience(s) for %r",
+                    len(result.applicable),
+                    objective[:80],
+                )
+        except Exception as exc:  # noqa: BLE001 - experience must never break a run
+            logger.debug("SPEC recall failed: %s", exc)
+            self.spec_recall_text = ""
+
+    def _spec_learn(self, action: AgentAction, result: AgentResult) -> None:
+        """Report a meaningful execution outcome to SPEC's background learner.
+
+        Only technically meaningful outcomes are submitted: a tool that found
+        something, or a verification result. Trivial empty runs are not. The
+        learner independently decides whether the outcome is verified; this
+        method never marks anything successful.
+        """
+        if self.spec_service is None:
+            return
+        try:
+            outcome = classify_experiment(result)
+            # Only a ran-to-conclusion execution is learned from. FAILED means
+            # the tool never tested anything (missing binary, rejected
+            # arguments) and INCONCLUSIVE established no outcome: neither is
+            # technical experience, and recording them would poison recall with
+            # noise. A HIT (findings) or an explicit CLEAN is meaningful.
+            if outcome not in ("HIT", "CLEAN"):
+                return
+            from agent.auth_sessions import redact_arguments
+            from spec.learner import OutcomeSubmission
+            from spec.models import EnvironmentProfile, ProcedureStep
+
+            verification: dict = {}
+            for finding in getattr(result, "findings", None) or []:
+                if isinstance(finding, dict) and isinstance(finding.get("verification"), dict):
+                    verification = finding["verification"]
+                    break
+            evidence = verification.get("evidence") or []
+            if not isinstance(evidence, list):
+                evidence = [evidence]
+
+            submission = OutcomeSubmission(
+                engagement_id=str(self.engagement_id or ""),
+                action_id=str(getattr(action, "action_id", "") or ""),
+                category=str(getattr(action, "tool", "") or ""),
+                objective=str(getattr(action, "reasoning", "") or action.tool or "")[:200],
+                tool=action.tool,
+                tool_sequence=[action.tool],
+                steps=[
+                    ProcedureStep(
+                        stage=str(getattr(action, "source", "") or "execution"),
+                        tool=action.tool,
+                        parameters=redact_arguments(action.arguments),
+                    )
+                ],
+                environment=EnvironmentProfile(
+                    available_tools=[action.tool],
+                ),
+                proof_status=str(verification.get("proof_status") or ""),
+                verification_contract_id=str(
+                    verification.get("contract_id")
+                    or verification.get("verification_contract_id")
+                    or ""
+                ),
+                verification_contract_version=str(
+                    verification.get("contract_version")
+                    or verification.get("verification_contract_version")
+                    or ""
+                ),
+                verifier_id=str(verification.get("verifier_id") or ""),
+                verifier_version=str(verification.get("verifier_version") or ""),
+                evidence_refs=[str(ref) for ref in evidence if ref],
+                tool_execution_refs=[str(getattr(action, "action_id", "") or "")],
+                verification_result=str(verification.get("status") or ""),
+                independently_verified=bool(
+                    verification.get("reproduced") is True
+                    and verification.get("status") == "CONFIRMED"
+                ),
+                actual_result=str(getattr(result, "output", "") or "")[:1000],
+                failed=not getattr(result, "success", False),
+            )
+            self.spec_service.submit_outcome(submission)
+        except Exception as exc:  # noqa: BLE001 - learning is off the critical path
+            logger.debug("SPEC learning submission failed: %s", exc)
 
     def plan_next_action(
         self,
@@ -2675,6 +2799,12 @@ Based on these findings, what capabilities should the next phase use?
 
             plan_kwargs["hypotheses"] = _active_hypotheses
 
+            # ── SPEC recall (before planning) ──
+            # Verified procedures from earlier engagements are presented as a
+            # baseline for the agent's own reasoning. They authorize nothing:
+            # the action still passes scope validation and the policy gate.
+            self._spec_recall(task, initial_target)
+
             action = self.plan_next_action(
                 task,
                 self.get_context(),
@@ -2840,6 +2970,11 @@ Based on these findings, what capabilities should the next phase use?
                     self.governance.stop_active_timer()
             tried_tools.add(action.tool)
             results.append(result)
+
+            # ── SPEC learning (after meaningful execution) ──
+            # Queued to the background learner; it independently decides what
+            # qualifies as verified experience. Never blocks the loop.
+            self._spec_learn(action, result)
 
             # ── Record tool result with DegradationAwareness (Blocker #1 Phase 3) ──
             # Feeds finding counts into the rolling window so the system can
