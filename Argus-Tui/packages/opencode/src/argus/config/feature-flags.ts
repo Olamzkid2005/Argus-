@@ -216,24 +216,47 @@ export class FeatureFlags implements IFeatureFlags {
 /** Singleton instance for app-wide use */
 let _instance: FeatureFlags | null = null
 
-export function getFeatureFlags(): FeatureFlags {
+/**
+ * Resolve a feature-flag file path: an explicit override (tests, callers that
+ * already resolved a path) wins, else the shared default.
+ */
+function envPaths(overrides?: FeatureFlagPaths): Required<FeatureFlagPaths> {
+  return {
+    project: overrides?.project ?? join(process.cwd(), "argus.config.yaml"),
+    user: overrides?.user ?? StoragePaths.config,
+  }
+}
+
+export interface FeatureFlagPaths {
+  project?: string
+  user?: string
+}
+
+export function getFeatureFlags(paths?: FeatureFlagPaths): FeatureFlags {
   if (!_instance) {
+    const resolved = envPaths(paths)
     _instance = new FeatureFlags()
-    // Load from env vars first (takes precedence over config files)
-    _instance.loadFromEnv()
-    // Then load from project config file (argus.config.yaml)
+    // Files first, lowest precedence to highest: user config
+    // (~/.argus/config.yaml), then project config (argus.config.yaml).
+    // Applying user config last let a user-wide file beat the project file,
+    // the reverse of the documented CLI > env > project > user > defaults order.
+    _instance.loadFromUserConfig(resolved.user)
     try {
-      const configPath = join(process.cwd(), "argus.config.yaml")
-      const raw = readFileSync(configPath, "utf-8")
+      const raw = readFileSync(resolved.project, "utf-8")
       const parsed = YAML(raw) as { features?: Record<string, boolean> } | undefined
       if (parsed?.features) {
         _instance.loadFromConfig(parsed.features)
+        for (const key of Object.keys(parsed.features)) {
+          const feature = Object.values(Feature).find((f) => f === key)
+          if (feature) _instance.applyOverrides({ [feature]: parsed.features[key] }, "project_config")
+        }
       }
     } catch {
-      console.warn("[feature-flags] Project config file missing or invalid — using env/defaults")
+      // Missing project config is the normal case outside a repo checkout.
     }
-    // Then load from user config (~/.argus/config.yaml)
-    _instance.loadFromUserConfig()
+    // Environment variables last: they override both config files. CLI flags
+    // are applied by the run itself on a separate FeatureFlags instance.
+    _instance.loadFromEnv()
   }
   return _instance
 }

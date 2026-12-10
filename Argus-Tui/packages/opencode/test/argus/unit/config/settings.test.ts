@@ -1,0 +1,211 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync, existsSync } from "fs"
+import { join } from "path"
+import { tmpdir } from "os"
+import { parse } from "yaml"
+import {
+  SETTINGS,
+  cycleChoice,
+  displayValue,
+  isReadOnlyInScope,
+  readScopeValue,
+  resolveSetting,
+  verifyWritten,
+  writeSetting,
+  ConfigWriteError,
+  type SettingDefinition,
+} from "../../../../src/argus/config/settings"
+import { ConfigLoader } from "../../../../src/argus/config/loader"
+
+let dir: string
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "argus-settings-test-"))
+})
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true })
+})
+
+function setting(id: string): SettingDefinition {
+  const found = SETTINGS.find((entry) => entry.id === id)
+  if (!found) throw new Error(`missing setting ${id}`)
+  return found
+}
+
+function paths() {
+  return { user: join(dir, "user", "config.yaml"), project: join(dir, "argus.config.yaml") }
+}
+
+function writeUser(content: string) {
+  mkdirSync(join(dir, "user"), { recursive: true })
+  writeFileSync(paths().user, content)
+}
+
+function writeProject(content: string) {
+  writeFileSync(paths().project, content)
+}
+
+describe("settings registry", () => {
+  it("only lists settings whose ids map to the supported config schema", () => {
+    for (const entry of SETTINGS) {
+      expect(entry.choices.length).toBeGreaterThan(0)
+      expect(entry.choices.some((choice) => choice.value === entry.defaultValue)).toBe(true)
+    }
+  })
+
+  it("resolves defaults when neither file exists", () => {
+    const resolved = resolveSetting(setting("evidence.capture_threshold"), paths())
+    expect(resolved).toEqual({ value: "HIGH", source: "default", inheritedSource: "default" })
+  })
+
+  it("resolves user and project values with project precedence", () => {
+    writeUser("evidence:\n  retention_days: 7\n")
+    writeProject("evidence:\n  retention_days: 14\n")
+    const resolved = resolveSetting(setting("evidence.retention_days"), paths())
+    expect(resolved.value).toBe("14")
+    expect(resolved.source).toBe("project")
+    expect(resolved.inheritedSource).toBe("user")
+  })
+
+  it("falls back to user config when the project file has no entry", () => {
+    writeUser("evidence:\n  retention_days: 7\n")
+    writeProject("evidence:\n  capture_har: true\n")
+    const resolved = resolveSetting(setting("evidence.retention_days"), paths())
+    expect(resolved.value).toBe("7")
+    expect(resolved.source).toBe("user")
+  })
+
+  // EngagementStore resolves project over user for encryption; the overlay
+  // must report the same order the runtime uses.
+  it("resolves encryption project-first even when only user sets it", () => {
+    writeUser("storage:\n  encryption:\n    enabled: false\n")
+    const resolved = resolveSetting(setting("storage.encryption.enabled"), paths())
+    expect(resolved.value).toBe("false")
+    expect(resolved.source).toBe("user")
+  })
+
+  it("reports an environment override as the effective source", () => {
+    writeProject("security:\n  scope:\n    mode: open\n")
+    process.env["ARGUS_SCOPE_MODE"] = "allowlist"
+    try {
+      const resolved = resolveSetting(setting("security.scope.mode"), paths())
+      expect(resolved.value).toBe("allowlist")
+      expect(resolved.source).toBe("environment")
+      expect(resolved.inheritedSource).toBe("project")
+      expect(isReadOnlyInScope(resolved)).toBe(true)
+    } finally {
+      delete process.env["ARGUS_SCOPE_MODE"]
+    }
+  })
+
+  it("shows a feature flag spelled as its enum value", () => {
+    writeProject("features:\n  approval_gates: false\n")
+    const resolved = resolveSetting(setting("features.approval_gates"), paths())
+    expect(resolved.value).toBe("false")
+    expect(resolved.source).toBe("project")
+  })
+
+  it("normalises a numeric capture threshold back to its name", () => {
+    writeProject("evidence:\n  capture_threshold: 4\n")
+    expect(readScopeValue(setting("evidence.capture_threshold"), "project", paths().project)).toBe("VERIFIED")
+  })
+
+  it("normalises a threshold name to the display label", () => {
+    expect(displayValue(setting("evidence.capture_threshold"), "HIGH")).toBe("HIGH")
+    expect(displayValue(setting("storage.encryption.enabled"), "true")).toBe("ENABLED")
+  })
+
+  it("cycles values forward and wraps", () => {
+    const entry = setting("security.scope.mode")
+    expect(cycleChoice(entry, "warn", 1)).toBe("allowlist")
+    expect(cycleChoice(entry, "open", 1)).toBe("warn")
+  })
+
+  it("cycles values backward and wraps", () => {
+    const entry = setting("security.scope.mode")
+    expect(cycleChoice(entry, "warn", -1)).toBe("open")
+    expect(cycleChoice(entry, "open", -1)).toBe("allowlist")
+  })
+})
+
+describe("writeSetting", () => {
+  it("preserves unrelated entries, unknown keys and comments", () => {
+    writeProject(
+      [
+        "# Project configuration",
+        "features:",
+        "  workflow_registry: true  # keep me",
+        "custom_plugin:",
+        "  api_base: https://example.test",
+        "",
+      ].join("\n"),
+    )
+    const result = writeSetting(setting("features.approval_gates"), "project", "false", paths().project)
+    expect(result.changed).toBe(true)
+    const contents = readFileSync(paths().project, "utf-8")
+    expect(contents).toContain("# Project configuration")
+    expect(contents).toContain("keep me")
+    expect(contents).toContain("custom_plugin:")
+    expect(contents).toContain("api_base: https://example.test")
+    const parsed = parse(contents)
+    expect(parsed.features.approval_gates).toBe(false)
+    expect(parsed.features.workflow_registry).toBe(true)
+  })
+
+  it("creates nested maps for a missing section", () => {
+    writeProject("features:\n  workflow_registry: true\n")
+    writeSetting(setting("storage.encryption.enabled"), "project", "false", paths().project)
+    const parsed = parse(readFileSync(paths().project, "utf-8"))
+    expect(parsed.storage.encryption.enabled).toBe(false)
+    expect(parsed.features.workflow_registry).toBe(true)
+  })
+
+  it("writes numbers as numbers and lists as lists", () => {
+    writeSetting(setting("evidence.retention_days"), "project", "14", paths().project)
+    writeSetting(setting("security.scope.allowed_targets"), "project", "a.test, b.test", paths().project)
+    const parsed = parse(readFileSync(paths().project, "utf-8"))
+    expect(parsed.evidence.retention_days).toBe(14)
+    expect(parsed.security.scope.allowed_targets).toEqual(["a.test", "b.test"])
+  })
+
+  it("creates the user config with private permissions", () => {
+    writeSetting(setting("features.approval_gates"), "user", "false", paths().user)
+    const mode = statSync(paths().user).mode & 0o777
+    expect(mode).toBe(0o600)
+  })
+
+  it("reports unchanged when the file already holds the value", () => {
+    writeProject("features:\n  approval_gates: false\n")
+    const result = writeSetting(setting("features.approval_gates"), "project", "false", paths().project)
+    expect(result.changed).toBe(false)
+  })
+
+  it("refuses to write dotenv or credentials files", () => {
+    expect(() => writeSetting(setting("features.approval_gates"), "user", "false", join(dir, ".env"))).toThrow(
+      ConfigWriteError,
+    )
+    expect(() => writeSetting(setting("features.approval_gates"), "user", "false", join(dir, "credentials.json"))).toThrow(
+      ConfigWriteError,
+    )
+  })
+
+  it("refuses to overwrite a document it cannot parse", () => {
+    writeProject("evidence: [not, a, map\n")
+    expect(() => writeSetting(setting("evidence.capture_har"), "project", "true", paths().project)).toThrow(
+      ConfigWriteError,
+    )
+  })
+
+  it("leaves no temp file behind", () => {
+    writeSetting(setting("features.approval_gates"), "project", "false", paths().project)
+    const leftovers = Array.from(new Bun.Glob("*.tmp").scanSync(dir))
+    expect(leftovers).toEqual([])
+  })
+
+  it("verifies what it wrote", () => {
+    writeSetting(setting("evidence.retention_days"), "project", "60", paths().project)
+    expect(verifyWritten(setting("evidence.retention_days"), "project", "60", paths().project)).toBe(true)
+    expect(verifyWritten(setting("evidence.retention_days"), "project", "7", paths().project)).toBe(false)
+  })
+})

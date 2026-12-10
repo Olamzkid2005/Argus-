@@ -74,7 +74,7 @@ afterEach(async () => {
   await current?.tmp?.[Symbol.asyncDispose]()
 })
 
-test("pasting /config and pressing enter once runs the command", async () => {
+test("pasting /config and pressing enter once opens the configuration overlay", async () => {
   const app = await startTui()
   app.theme.resolve("dark")
   await app.handle.ready
@@ -107,20 +107,21 @@ test("pasting /config and pressing enter once runs the command", async () => {
 
   app.setup.mockInput.pressEnter()
 
-  const submitted = await Effect.runPromise(
+  // Bare /config now opens the interactive overlay instead of posting a text
+  // answer into the session: no prompt is submitted, and the dialog renders.
+  const frame = await Effect.runPromise(
     pollWithTimeout(
       Effect.promise(async () => {
         await app.setup.renderOnce()
-        return app.submitted.length > 0 ? app.submitted : undefined
+        const capture = app.setup.captureCharFrame()
+        return capture.includes("ARGUS CONFIGURATION") ? capture : undefined
       }),
-      "one enter did not run the pasted command",
+      "the configuration overlay did not open",
     ),
   )
-
-  const text = submitted.map((body) => JSON.stringify(body)).join("\n")
-  expect(submitted).toHaveLength(1)
-  expect(text).toContain("Argus Configuration")
-  expect(text).toContain("evidence.retention_days")
+  expect(frame).toContain("ARGUS CONFIGURATION")
+  expect(frame).toContain("FEATURES")
+  expect(app.submitted).toHaveLength(0)
   expect(textarea.plainText).toBe("")
 })
 

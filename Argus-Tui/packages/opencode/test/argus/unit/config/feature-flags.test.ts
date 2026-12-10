@@ -1,5 +1,8 @@
-import { describe, expect, test, beforeEach } from "bun:test"
-import { FeatureFlags, Feature, resetFeatureFlags } from "../../../../src/argus/config/feature-flags"
+import { describe, expect, test, beforeEach, afterEach } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "fs"
+import { join } from "path"
+import { tmpdir } from "os"
+import { FeatureFlags, Feature, getFeatureFlags, resetFeatureFlags } from "../../../../src/argus/config/feature-flags"
 
 describe("FeatureFlags", () => {
   let flags: FeatureFlags
@@ -85,5 +88,41 @@ describe("FeatureFlags", () => {
       expect(val).toHaveProperty("enabled")
       expect(val).toHaveProperty("source")
     }
+  })
+
+  // getFeatureFlags() used to apply the user config after the project config,
+  // so a user-wide file beat the project file. The documented order is
+  // CLI > env > project > user > defaults.
+  describe("getFeatureFlags() precedence", () => {
+    let dir: string
+
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), "feature-flags-precedence-"))
+      writeFileSync(join(dir, "argus.config.yaml"), "features:\n  workflow_registry: true\n")
+      writeFileSync(join(dir, "user.yaml"), "features:\n  workflow_registry: false\n")
+      resetFeatureFlags()
+    })
+
+    afterEach(() => {
+      resetFeatureFlags()
+      delete process.env["ARGUS_FEATURE_WORKFLOW_REGISTRY"]
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    function load() {
+      const paths = { project: join(dir, "argus.config.yaml"), user: join(dir, "user.yaml") }
+      return getFeatureFlags(paths)
+    }
+
+    test("project config overrides user config", () => {
+      expect(load().isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(true)
+      expect(load().dump()["workflow_registry"].source).toBe("project_config")
+    })
+
+    test("environment overrides both config files", () => {
+      process.env["ARGUS_FEATURE_WORKFLOW_REGISTRY"] = "false"
+      expect(load().isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(false)
+      expect(load().dump()["workflow_registry"].source).toBe("env")
+    })
   })
 })
