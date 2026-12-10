@@ -2001,10 +2001,15 @@ Based on these findings, what capabilities should the next phase use?
     ) -> None:
         """Append one executed action to the objective's bounded history.
 
-        Only actions that actually ran to a conclusion are kept, and their
-        arguments are redacted before they are held in memory, so no credential
-        can later reach a stored procedure. Tool failures that never tested
-        anything are excluded: they are not steps of a procedure.
+        Every action that actually ran is kept, whatever it concluded
+        (HIT/CLEAN/INCONCLUSIVE), so the stored procedure is the real ordered
+        sequence and not a curated one with the gaps removed. An action that
+        never ran (``FAILED``: missing binary, rejected arguments) is not a
+        step and is excluded.
+
+        Arguments are redacted *before* they are held, and target-specific
+        keys are dropped: the reusable part of a step is what it did, not
+        against which customer host or with which credential.
         """
         outcome = classify_experiment(result)
         if outcome == "FAILED":
@@ -2015,8 +2020,16 @@ Based on these findings, what capabilities should the next phase use?
             safe_arguments = redact_arguments(action.arguments or {})
         except Exception:  # noqa: BLE001 - redaction failure means no parameters
             safe_arguments = {}
+        finding_types = sorted(
+            {
+                str(f.get("type") or "")
+                for f in (getattr(result, "findings", None) or [])
+                if isinstance(f, dict) and f.get("type")
+            }
+        )
         self._spec_history.append(
             {
+                "action_id": str(getattr(action, "action_id", "") or ""),
                 "tool": str(action.tool or ""),
                 "source": str(getattr(action, "source", "") or "execution"),
                 "parameters": {
@@ -2025,6 +2038,7 @@ Based on these findings, what capabilities should the next phase use?
                     if key not in ("target", "url", "engagement_id")
                 },
                 "outcome": outcome,
+                "finding_types": finding_types,
                 "summary": str(getattr(result, "output", "") or "")[:300],
             }
         )
@@ -2082,6 +2096,31 @@ Based on these findings, what capabilities should the next phase use?
             "verification_result": pick("verification_status", "status"),
         }
 
+    def _spec_associate_proof(
+        self, action: AgentAction, result: AgentResult
+    ) -> tuple[dict, dict | None]:
+        """The canonical proof on this result and the step that produced it.
+
+        A finding is associated only when its provenance points at a recorded
+        step: the same action id, or a finding type the step reported. Anything
+        else returns ``({}, None)``, so an unrelated verified finding cannot
+        retroactively bless a sequence it did not come from.
+        """
+        action_id = str(getattr(action, "action_id", "") or "")
+        for finding in getattr(result, "findings", None) or []:
+            proof = self._canonical_proof_from_finding(finding)
+            if not proof.get("proof_status"):
+                continue
+            finding_type = str(finding.get("type") or "")
+            for entry in reversed(self._spec_history):
+                same_action = action_id and entry.get("action_id") == action_id
+                same_type = finding_type and finding_type in entry.get(
+                    "finding_types", []
+                )
+                if same_action or same_type:
+                    return proof, entry
+        return {}, None
+
     def _spec_learn(self, action: AgentAction, result: AgentResult) -> None:
         """Report an execution outcome to SPEC's learner.
 
@@ -2111,26 +2150,26 @@ Based on these findings, what capabilities should the next phase use?
                 if self._spec_recalled_experience_id and not result.success:
                     self._spec_submit_failure(action, result, tenant_id)
                 return
+
+            # Every action that ran is a step, whatever it concluded.
+            self._spec_record_step(action, result)
             if outcome not in ("HIT", "CLEAN"):
                 return
 
-            self._spec_record_step(action, result)
-
-            proof: dict = {}
-            for finding in getattr(result, "findings", None) or []:
-                candidate = self._canonical_proof_from_finding(finding)
-                if candidate.get("proof_status"):
-                    proof = candidate
-                    break
-            if not proof:
-                # A clean or unverified hit is diagnostic history, not a
-                # reusable procedure.
+            # A verified finding must be attributable to a step of *this*
+            # objective's history. If no canonical proof is on the result, or
+            # it cannot be associated with a recorded step, the history is
+            # diagnostic only: an arbitrary sequence is never promoted just
+            # because a later finding was verified.
+            proof, proving_step = self._spec_associate_proof(action, result)
+            if not proof or proving_step is None:
                 self._spec_submit_diagnostic(action, result, tenant_id)
                 return
 
             from spec.learner import OutcomeSubmission
             from spec.models import EnvironmentProfile, ProcedureStep
 
+            window = self._spec_history[-self.SPEC_MAX_PROCEDURE_STEPS :]
             steps = [
                 ProcedureStep(
                     stage=entry["source"],
@@ -2138,21 +2177,20 @@ Based on these findings, what capabilities should the next phase use?
                     parameters=entry["parameters"],
                     expected_observation=entry["summary"][:200],
                 )
-                for entry in self._spec_history[-self.SPEC_MAX_PROCEDURE_STEPS :]
+                for entry in window
             ]
-            from agent.auth_sessions import redact_arguments
-
             submission = OutcomeSubmission(
                 engagement_id=str(self.engagement_id or ""),
                 action_id=str(getattr(action, "action_id", "") or ""),
                 category=str(action.tool or ""),
                 objective=self._spec_objective(),
                 tool=action.tool,
-                tool_sequence=[entry["tool"] for entry in self._spec_history][
-                    -self.SPEC_MAX_PROCEDURE_STEPS :
-                ],
+                tool_sequence=[entry["tool"] for entry in window],
                 steps=steps,
-                rationale=f"the agent executed {len(steps)} step(s) for this objective",
+                rationale=(
+                    f"{len(steps)} step(s) ran for this objective; step "
+                    f"{proving_step['tool']} produced the verified finding"
+                ),
                 environment=EnvironmentProfile(available_tools=[action.tool]),
                 proof_status=proof["proof_status"],
                 verification_contract_id=proof["contract_id"],
@@ -2165,7 +2203,7 @@ Based on these findings, what capabilities should the next phase use?
                 tool_execution_refs=[str(getattr(action, "action_id", "") or "")],
                 verification_result=proof["verification_result"],
                 evidence_engagement_id=str(self.engagement_id or ""),
-                independently_verified=bool(proof["proof_status"]),
+                independently_verified=True,
                 actual_result=str(getattr(result, "output", "") or "")[:1000],
             )
             self.spec_service.submit_outcome(
