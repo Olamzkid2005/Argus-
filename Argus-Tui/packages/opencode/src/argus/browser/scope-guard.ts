@@ -212,11 +212,11 @@ export interface ScopeDecision {
 /**
  * The run's browser authorization.
  *
- * With no explicit entries the first navigation pins the run's own origin and
- * everything after it must be that origin — a run is authorized for its target,
- * not for whatever URL a finding or a redirect chain names. With entries, each
- * request is checked against them, and a pinned origin (from the engagement
- * target) still applies.
+ * Every request is checked against the run's explicit entries (normally the
+ * engagement target's origin, optionally with a pinned origin). With no
+ * entries nothing is authorized: a run is authorized for its target, not for
+ * whatever URL a finding or a redirect chain names, so the first navigation
+ * never authorizes itself.
  */
 export class BrowserScope {
   readonly mode: "enforce" | "warn"

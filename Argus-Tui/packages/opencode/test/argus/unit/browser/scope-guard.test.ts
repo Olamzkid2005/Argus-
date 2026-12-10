@@ -21,6 +21,10 @@ const state = {
   aborted: [] as string[],
   continued: [] as string[],
   routeHandler: null as ((route: any) => Promise<void>) | null,
+  wsRouteHandler: null as ((ws: any) => Promise<void> | void) | null,
+  wsConnected: [] as string[],
+  wsClosed: [] as string[],
+  contextOptions: {} as Record<string, unknown>,
 }
 
 function makeRoute(request: RoutedRequest) {
@@ -63,11 +67,17 @@ mock.module("playwright", () => {
     route: async (_pattern: string, handler: (route: any) => Promise<void>) => {
       state.routeHandler = handler
     },
+    routeWebSocket: async (_pattern: string, handler: (ws: any) => Promise<void> | void) => {
+      state.wsRouteHandler = handler
+    },
   }
 
   const mockBrowser = {
     launch: async () => mockBrowser,
-    newContext: async () => mockContext,
+    newContext: async (options?: Record<string, unknown>) => {
+      state.contextOptions = options ?? {}
+      return mockContext
+    },
     close: async () => {},
   }
 
@@ -79,6 +89,10 @@ beforeEach(() => {
   state.aborted = []
   state.continued = []
   state.routeHandler = null
+  state.wsRouteHandler = null
+  state.wsConnected = []
+  state.wsClosed = []
+  state.contextOptions = {}
 })
 
 describe("parseOrigin", () => {
@@ -190,15 +204,17 @@ describe("PlaywrightEngine scope enforcement", () => {
     await engine.close()
   })
 
-  test("with no configured entries the first navigation pins the run's origin", async () => {
+  test("with no configured entries nothing is authorized, not even the first navigation", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
     const engine = new PlaywrightEngine()
     await engine.launch()
     await engine.createContext()
 
-    await engine.navigate("https://example.com/login")
+    // A URL named by a finding or a redirect chain must not authorize itself
+    // just by being navigated to first.
+    await expect(engine.navigate("https://example.com/login")).rejects.toThrow()
     await expect(engine.navigate("https://api.example.com/v1")).rejects.toThrow()
-    expect(state.goto).toEqual(["https://example.com/login"])
+    expect(state.goto).toEqual([])
     await engine.close()
   })
 
@@ -274,6 +290,78 @@ describe("PlaywrightEngine scope enforcement", () => {
     expect(state.aborted).toEqual([])
     expect(state.continued).toEqual(["https://cdn.evil.test/x.js"])
     expect(engine.scopeViolations).toHaveLength(1)
+    await engine.close()
+  })
+})
+
+describe("PlaywrightEngine transport coverage", () => {
+  test("file: and other unsupported schemes are aborted, not continued", async () => {
+    const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    await engine.launch()
+    await engine.createContext()
+
+    await state.routeHandler!(makeRoute({ url: "file:///etc/passwd" }))
+
+    expect(state.continued).toEqual([])
+    expect(state.aborted).toHaveLength(1)
+    expect(state.aborted[0]).toContain("file:///etc/passwd")
+    expect(engine.scopeViolations.at(-1)?.reason).toContain("unsupported scheme")
+    await engine.close()
+  })
+
+  test("service workers are blocked in the browser context", async () => {
+    const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    await engine.launch()
+    await engine.createContext()
+
+    const options = state.contextOptions as Record<string, unknown>
+    expect(options.serviceWorkers).toBe("block")
+    await engine.close()
+  })
+
+  test("an unauthorized WebSocket handshake is closed without connecting", async () => {
+    const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    await engine.launch()
+    await engine.createContext()
+
+    const ws = state.wsRouteHandler
+    expect(ws).not.toBeNull()
+    const socket = {
+      url: () => "wss://evil.test/socket",
+      connectToServer: () => {
+        state.wsConnected.push("evil")
+      },
+      close: async () => {
+        state.wsClosed.push("evil")
+      },
+    }
+    await ws!(socket)
+    expect(state.wsConnected).toEqual([])
+    expect(state.wsClosed).toEqual(["evil"])
+    await engine.close()
+  })
+
+  test("an authorized WebSocket handshake connects", async () => {
+    const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    await engine.launch()
+    await engine.createContext()
+
+    const socket = {
+      url: () => "wss://example.com/socket",
+      connectToServer: () => {
+        state.wsConnected.push("allowed")
+      },
+      close: async () => {
+        state.wsClosed.push("allowed")
+      },
+    }
+    await state.wsRouteHandler!(socket)
+    expect(state.wsConnected).toEqual(["allowed"])
+    expect(state.wsClosed).toEqual([])
     await engine.close()
   })
 })
