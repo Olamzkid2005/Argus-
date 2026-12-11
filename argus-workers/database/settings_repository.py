@@ -5,6 +5,7 @@ Uses the shared ConnectionManager pool instead of creating one-off
 connections to prevent connection exhaustion (H-29).
 """
 
+import base64
 import logging
 
 from cryptography.fernet import Fernet
@@ -17,33 +18,66 @@ logger = logging.getLogger(__name__)
 _SETTINGS_ENCRYPTION_KEY = None
 
 
-def _get_cipher():
+def _get_cipher() -> Fernet:
+    """Return the settings cipher, or raise when no persistent key exists.
+
+    There is deliberately no ephemeral fallback: encrypting under a key that
+    disappears at process exit silently orphans the database values on the
+    next restart. Callers translate the failure into a refused operation.
+    """
     global _SETTINGS_ENCRYPTION_KEY
     if _SETTINGS_ENCRYPTION_KEY is None:
         key = resolve_settings_key()
         if not key:
-            logger.critical(
-                "No persistent settings encryption key is available. Generated "
-                "random key is EPHEMERAL — stored API keys will be UNREADABLE "
-                "after process restart. Set SETTINGS_ENCRYPTION_KEY to a "
-                "persistent Fernet key (32 url-safe base64 bytes)."
+            raise RuntimeError(
+                "No persistent settings encryption key is available. Set "
+                "SETTINGS_ENCRYPTION_KEY or make the Argus data directory "
+                "writable; refusing to encrypt or decrypt settings without one."
             )
-            key = Fernet.generate_key().decode()
         _SETTINGS_ENCRYPTION_KEY = key.encode()
     return Fernet(_SETTINGS_ENCRYPTION_KEY)
 
 
-def _encrypt(value: str) -> str:
+def _looks_encrypted(value: str) -> bool:
+    """True when ``value`` is structurally a Fernet token.
+
+    Fernet tokens are base64url of a payload whose first byte is 0x80 (version).
+    Used to tell legacy plaintext (safe to return as-is) apart from ciphertext
+    that cannot be decrypted with the current key (must not be treated as
+    plaintext).
+    """
     try:
-        return _get_cipher().encrypt(value.encode()).decode()
+        raw = base64.urlsafe_b64decode(value.encode())
     except Exception:
-        return value
+        return False
+    return bool(raw) and raw[0] == 0x80
+
+
+def _encrypt(value: str) -> str:
+    """Encrypt ``value``; raise on failure so the caller never stores plaintext."""
+    return _get_cipher().encrypt(value.encode()).decode()
 
 
 def _decrypt(value: str) -> str:
+    """Decrypt ``value``.
+
+    Legacy plaintext values (not Fernet tokens) are returned unchanged, which
+    keeps installations written by the old plaintext fallback readable. A value
+    that is a Fernet token but cannot be decrypted raises: returning the
+    ciphertext as if it were the secret would be worse than failing.
+    """
     try:
         return _get_cipher().decrypt(value.encode()).decode()
-    except Exception:
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        if _looks_encrypted(value):
+            raise RuntimeError(
+                "Stored setting could not be decrypted with the current "
+                "settings encryption key. Restore the original key rather "
+                "than generating a new one; the data is otherwise lost."
+            ) from exc
+        logger.debug("Returning non-Fernet setting value unchanged (legacy plaintext)")
         return value
 
 

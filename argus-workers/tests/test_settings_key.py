@@ -2,7 +2,9 @@
 
 Reproduces the original defect: without SETTINGS_ENCRYPTION_KEY a fresh
 ephemeral key was minted per process, so a value encrypted before a restart
-could not be decrypted afterwards.
+could not be decrypted afterwards. Also covers the fail-closed policy: when no
+persistent key is available, encryption is refused rather than silently
+continuing under a temporary key or storing plaintext.
 """
 
 import os
@@ -17,6 +19,13 @@ from cryptography.fernet import Fernet
 WORKERS_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _reset_repository_key_cache():
+    """Clear the module-level key cache in database.settings_repository."""
+    import database.settings_repository as repo
+
+    repo._SETTINGS_ENCRYPTION_KEY = None
+
+
 @pytest.fixture(autouse=True)
 def isolated_data_dir(tmp_path, monkeypatch):
     """Point the key file at a temporary directory and reset the key cache."""
@@ -25,13 +34,6 @@ def isolated_data_dir(tmp_path, monkeypatch):
     _reset_repository_key_cache()
     yield tmp_path
     _reset_repository_key_cache()
-
-
-def _reset_repository_key_cache():
-    """Clear the module-level key cache in database.settings_repository."""
-    import database.settings_repository as repo
-
-    repo._SETTINGS_ENCRYPTION_KEY = None
 
 
 class TestFirstRunGeneration:
@@ -67,6 +69,7 @@ class TestPersistenceAcrossRestarts:
 
         existing = Fernet.generate_key().decode()
         key_path().write_text(existing + "\n", encoding="utf-8")
+        key_path().chmod(0o600)
 
         assert resolve_settings_key() == existing
         assert key_path().read_text(encoding="utf-8").strip() == existing
@@ -83,15 +86,35 @@ class TestPersistenceAcrossRestarts:
         assert new_key == old_key
         assert Fernet(new_key.encode()).decrypt(ciphertext) == b"sk-secret-api-key"
 
-    def test_repository_decrypts_after_restart(self, isolated_data_dir):
-        from database.settings_repository import _decrypt, _encrypt
+    def test_genuine_process_restart(self, isolated_data_dir):
+        """Encrypt in process A, exit, decrypt in a fresh process B."""
+        encrypt_script = (
+            "from database.settings_repository import _encrypt;"
+            "print(_encrypt('sk-openrouter-secret'), end='')"
+        )
+        decrypt_script = (
+            "import sys;"
+            "from database.settings_repository import _decrypt;"
+            "print(_decrypt(sys.stdin.read()), end='')"
+        )
+        env = os.environ.copy()
+        env.pop("SETTINGS_ENCRYPTION_KEY", None)
+        env["ARGUS_DATA_DIR"] = str(isolated_data_dir)
 
-        encrypted = _encrypt("sk-openrouter-secret")
+        proc_a = subprocess.run(
+            [sys.executable, "-c", encrypt_script],
+            cwd=WORKERS_ROOT, env=env, capture_output=True, text=True, check=True,
+        )
+        ciphertext = proc_a.stdout.strip()
+        assert ciphertext and ciphertext != "sk-openrouter-secret"
 
-        # Restart: drop the cached key and re-resolve from disk.
-        _reset_repository_key_cache()
-
-        assert _decrypt(encrypted) == "sk-openrouter-secret"
+        proc_b = subprocess.run(
+            [sys.executable, "-c", decrypt_script],
+            cwd=WORKERS_ROOT, env=env, input=ciphertext,
+            capture_output=True, text=True, check=True,
+        )
+        assert proc_b.stdout.strip() == "sk-openrouter-secret"
+        assert (isolated_data_dir / "settings-encryption.key").exists()
 
 
 class TestEnvironmentOverride:
@@ -111,11 +134,41 @@ class TestEnvironmentOverride:
         assert resolve_settings_key() is None
 
 
+class TestConfigBasePath:
+    def test_storage_base_path_used_without_env(self, tmp_path, monkeypatch):
+        """storage.base_path in argus.config.yaml resolves the data dir like StoragePaths."""
+        import config.settings_key as settings_key
+
+        monkeypatch.delenv("ARGUS_DATA_DIR", raising=False)
+        root = tmp_path / "repo"
+        root.mkdir()
+        (root / "argus.config.yaml").write_text(
+            f"storage:\n  base_path: {tmp_path / 'custom-data'}\n", encoding="utf-8"
+        )
+        monkeypatch.setattr(settings_key, "_project_root", lambda: root)
+
+        assert settings_key.data_dir() == tmp_path / "custom-data"
+
+    def test_env_var_beats_config(self, tmp_path, monkeypatch):
+        import config.settings_key as settings_key
+
+        monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "env-data"))
+        root = tmp_path / "repo"
+        root.mkdir()
+        (root / "argus.config.yaml").write_text(
+            f"storage:\n  base_path: {tmp_path / 'config-data'}\n", encoding="utf-8"
+        )
+        monkeypatch.setattr(settings_key, "_project_root", lambda: root)
+
+        assert settings_key.data_dir() == tmp_path / "env-data"
+
+
 class TestCorruptedKey:
     def test_malformed_key_is_never_replaced(self, isolated_data_dir):
         from config.settings_key import key_path, resolve_settings_key
 
         key_path().write_text("garbage\n", encoding="utf-8")
+        key_path().chmod(0o600)
 
         assert resolve_settings_key() is None
         assert key_path().read_text(encoding="utf-8") == "garbage\n"
@@ -124,21 +177,37 @@ class TestCorruptedKey:
         from config.settings_key import key_path, resolve_settings_key
 
         key_path().write_text("\n", encoding="utf-8")
+        key_path().chmod(0o600)
 
         assert resolve_settings_key() is None
         assert key_path().read_text(encoding="utf-8") == "\n"
 
-    def test_repository_falls_back_to_ephemeral(self, isolated_data_dir):
+    def test_repository_refuses_instead_of_ephemeral(self, isolated_data_dir):
+        """The old defect's fallback is gone: no key means no encryption."""
         from config.settings_key import key_path
-        from database.settings_repository import _decrypt, _encrypt
+        from database.settings_repository import _encrypt
 
         key_path().write_text("garbage\n", encoding="utf-8")
+        key_path().chmod(0o600)
         _reset_repository_key_cache()
 
-        encrypted = _encrypt("value")
-        assert encrypted != "value"
-        assert _decrypt(encrypted) == "value"
+        with pytest.raises(RuntimeError, match="No persistent settings encryption key"):
+            _encrypt("value")
         assert key_path().read_text(encoding="utf-8") == "garbage\n"
+
+    def test_decrypt_never_returns_ciphertext_as_plaintext(self, isolated_data_dir):
+        """A Fernet token under a different key raises instead of leaking ciphertext."""
+        from database.settings_repository import _decrypt
+
+        wrong_key_token = Fernet(Fernet.generate_key()).encrypt(b"secret").decode()
+        with pytest.raises(RuntimeError, match="could not be decrypted"):
+            _decrypt(wrong_key_token)
+
+    def test_legacy_plaintext_still_readable(self, isolated_data_dir):
+        """Values written by the old plaintext fallback pass through unchanged."""
+        from database.settings_repository import _decrypt
+
+        assert _decrypt("sk-legacy-plaintext") == "sk-legacy-plaintext"
 
 
 class TestStorageFailures:
@@ -160,6 +229,35 @@ class TestStorageFailures:
             assert resolve_settings_key() is None
         finally:
             key_path().chmod(0o600)
+
+
+class TestKeyFileSecurity:
+    def test_lax_permissions_are_tightened(self, isolated_data_dir):
+        from config.settings_key import key_path, resolve_settings_key
+
+        existing = Fernet.generate_key().decode()
+        key_path().write_text(existing + "\n", encoding="utf-8")
+        key_path().chmod(0o644)
+
+        assert resolve_settings_key() == existing
+        assert stat.S_IMODE(key_path().stat().st_mode) == 0o600
+
+    def test_symlink_is_rejected(self, isolated_data_dir, tmp_path):
+        from config.settings_key import key_path, resolve_settings_key
+
+        real = tmp_path / "elsewhere.key"
+        real.write_text(Fernet.generate_key().decode(), encoding="utf-8")
+        real.chmod(0o600)
+        key_path().symlink_to(real)
+
+        assert resolve_settings_key() is None
+        assert key_path().is_symlink()
+
+    def test_non_regular_file_is_rejected(self, isolated_data_dir):
+        from config.settings_key import key_path, resolve_settings_key
+
+        key_path().mkdir()  # a directory, not a file
+        assert resolve_settings_key() is None
 
 
 class TestConcurrentInitialization:
