@@ -9,7 +9,8 @@ so the worker always starts — even with missing tools or config.
 Checks performed:
   1. Critical tools — binary exists on PATH (ToolHealthChecker probe)
   2. Placeholder credentials — env vars like POSTGRES_PASSWORD (startup_guard)
-  3. SETTINGS_ENCRYPTION_KEY — is a persistent key set (not ephemeral)?
+  3. Settings encryption key — is a persistent key available (environment or
+     key file), valid, and free of env/file conflicts?
   4. AUTH_CHECKPOINT_KEY — is a valid Fernet key set?
   5. Scope config — is ARGUS_ALLOW_UNSCOPED set? Are authorized scopes configured?
   6. DNS resolution — can we resolve an external hostname?

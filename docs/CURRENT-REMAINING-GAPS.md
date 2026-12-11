@@ -74,8 +74,7 @@ the surviving list, newest evidence first.
     resolves environment-first (workers load `.env` without overriding real env vars), and
     `argus init` aborts without writing anything if the environment, `.env` and the key file
     hold different keys; preflight reports an environment/key-file conflict as an error.
-    Remaining in this area: `_decrypt()` still swallows failures by returning
-    the ciphertext, and a second, unencrypted settings repository exists at
+    Remaining in this area: a second, unencrypted settings repository exists at
     `database/repositories/settings_repository.py` with no shared callers.
     Legacy values have no format marker, so telling historical plaintext from damaged
     ciphertext is heuristic (`_looks_encrypted` checks the Fernet version byte); a damaged
