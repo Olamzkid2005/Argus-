@@ -1,0 +1,178 @@
+⠀                                ▄     
+█▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█
+█  █ █  █ █▀▀▀ █  █ █    █  █ █  █ █▀▀▀
+▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀  ▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀
+
+Commands:
+  argus completion               generate shell completion script
+  argus acp                      start ACP (Agent Client Protocol) server
+  argus mcp                      manage MCP (Model Context Protocol) servers
+  argus [project]                start opencode tui                                        [default]
+  argus attach <url>             attach to a running opencode server
+  argus run [message..]          run opencode with a message
+  argus debug                    debugging and troubleshooting tools
+  argus providers                manage AI providers and credentials                 [aliases: auth]
+  argus agent                    manage agents
+  argus upgrade [target]         upgrade opencode to the latest or a specific version
+  argus uninstall                uninstall opencode and remove all related files
+  argus serve                    starts a headless opencode server
+  argus web                      start opencode server and open web interface
+  argus models [provider]        list all available models
+  argus stats                    show token usage and cost statistics
+  argus export [sessionID]       export session data as JSON
+  argus import <file>            import session data from JSON file or URL
+  argus github                   manage GitHub agent
+  argus pr <number>              fetch and checkout a GitHub PR branch, then run opencode
+  argus session                  manage sessions
+  argus plugin <module>          install plugin and update config                    [aliases: plug]
+  argus db                       database tools
+  argus assess <target>          Run a full autonomous security assessment against a target
+  argus blitz <target>           Run a full assessment with adaptive, LLM-directed multi-agent
+                                 execution (the LLM decides per-phase fan-out)
+  argus doctor                   Run comprehensive health checks on the Argus runtime
+  argus report <engagement-id>   Generate a report for a completed engagement
+  argus resume <engagement-id>   Resume a paused or running engagement (or an opencode session by
+                                 ses_ id)
+  argus skill <action> [args..]  Inspect and verify the imported skill library (list, show, search,
+                                 categories, provenance, verify)
+
+Positionals:
+  project  path to start opencode in                                                        [string]
+
+Options:
+  -h, --help         show help                                                             [boolean]
+  -v, --version      show version number                                                   [boolean]
+      --print-logs   print logs to stderr                                                  [boolean]
+      --log-level    log level                  [string] [choices: "DEBUG", "INFO", "WARN", "ERROR"]
+      --pure         run without external plugins                                          [boolean]
+      --port         port to listen on                                         [number] [default: 0]
+      --hostname     hostname to listen on                           [string] [default: "127.0.0.1"]
+      --mdns         enable mDNS service discovery (defaults hostname to 0.0.0.0)
+                                                                          [boolean] [default: false]
+      --mdns-domain  custom domain name for mDNS service (default: opencode.local)
+                                                                [string] [default: "opencode.local"]
+      --cors         additional domains to allow for CORS                      [array] [default: []]
+  -m, --model        model to use in the format of provider/model                           [string]
+  -c, --continue     continue the last session                                             [boolean]
+  -s, --session      session id to continue                                                 [string]
+      --fork         fork the session when continuing (use with --continue or --session)   [boolean]
+      --prompt       prompt to use                                                          [string]
+      --agent        agent to use                                                           [string]⠀                                ▄     
+█▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█
+█  █ █  █ █▀▀▀ █  █ █    █  █ █  █ █▀▀▀
+▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀  ▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀
+
+Commands:
+  argus completion               generate shell completion script
+  argus acp                      start ACP (Agent Client Protocol) server
+  argus mcp                      manage MCP (Model Context Protocol) servers
+  argus [project]                start opencode tui                                        [default]
+  argus attach <url>             attach to a running opencode server
+  argus run [message..]          run opencode with a message
+  argus debug                    debugging and troubleshooting tools
+  argus providers                manage AI providers and credentials                 [aliases: auth]
+  argus agent                    manage agents
+  argus upgrade [target]         upgrade opencode to the latest or a specific version
+  argus uninstall                uninstall opencode and remove all related files
+  argus serve                    starts a headless opencode server
+  argus web                      start opencode server and open web interface
+  argus models [provider]        list all available models
+  argus stats                    show token usage and cost statistics
+  argus export [sessionID]       export session data as JSON
+  argus import <file>            import session data from JSON file or URL
+  argus github                   manage GitHub agent
+  argus pr <number>              fetch and checkout a GitHub PR branch, then run opencode
+  argus session                  manage sessions
+  argus plugin <module>          install plugin and update config                    [aliases: plug]
+  argus db                       database tools
+  argus assess <target>          Run a full autonomous security assessment against a target
+  argus blitz <target>           Run a full assessment with adaptive, LLM-directed multi-agent
+                                 execution (the LLM decides per-phase fan-out)
+  argus doctor                   Run comprehensive health checks on the Argus runtime
+  argus report <engagement-id>   Generate a report for a completed engagement
+  argus resume <engagement-id>   Resume a paused or running engagement (or an opencode session by
+                                 ses_ id)
+  argus skill <action> [args..]  Inspect and verify the imported skill library (list, show, search,
+                                 categories, provenance, verify)
+
+Positionals:
+  project  path to start opencode in                                                        [string]
+
+Options:
+  -h, --help         show help                                                             [boolean]
+  -v, --version      show version number                                                   [boolean]
+      --print-logs   print logs to stderr                                                  [boolean]
+      --log-level    log level                  [string] [choices: "DEBUG", "INFO", "WARN", "ERROR"]
+      --pure         run without external plugins                                          [boolean]
+      --port         port to listen on                                         [number] [default: 0]
+      --hostname     hostname to listen on                           [string] [default: "127.0.0.1"]
+      --mdns         enable mDNS service discovery (defaults hostname to 0.0.0.0)
+                                                                          [boolean] [default: false]
+      --mdns-domain  custom domain name for mDNS service (default: opencode.local)
+                                                                [string] [default: "opencode.local"]
+      --cors         additional domains to allow for CORS                      [array] [default: []]
+  -m, --model        model to use in the format of provider/model                           [string]
+  -c, --continue     continue the last session                                             [boolean]
+  -s, --session      session id to continue                                                 [string]
+      --fork         fork the session when continuing (use with --continue or --session)   [boolean]
+      --prompt       prompt to use                                                          [string]
+      --agent        agent to use                                                           [string]⠀                                ▄     
+█▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█
+█  █ █  █ █▀▀▀ █  █ █    █  █ █  █ █▀▀▀
+▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀  ▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀
+
+Commands:
+  argus completion               generate shell completion script
+  argus acp                      start ACP (Agent Client Protocol) server
+  argus mcp                      manage MCP (Model Context Protocol) servers
+  argus [project]                start opencode tui                                        [default]
+  argus attach <url>             attach to a running opencode server
+  argus run [message..]          run opencode with a message
+  argus debug                    debugging and troubleshooting tools
+  argus providers                manage AI providers and credentials                 [aliases: auth]
+  argus agent                    manage agents
+  argus upgrade [target]         upgrade opencode to the latest or a specific version
+  argus uninstall                uninstall opencode and remove all related files
+  argus serve                    starts a headless opencode server
+  argus web                      start opencode server and open web interface
+  argus models [provider]        list all available models
+  argus stats                    show token usage and cost statistics
+  argus export [sessionID]       export session data as JSON
+  argus import <file>            import session data from JSON file or URL
+  argus github                   manage GitHub agent
+  argus pr <number>              fetch and checkout a GitHub PR branch, then run opencode
+  argus session                  manage sessions
+  argus plugin <module>          install plugin and update config                    [aliases: plug]
+  argus db                       database tools
+  argus assess <target>          Run a full autonomous security assessment against a target
+  argus blitz <target>           Run a full assessment with adaptive, LLM-directed multi-agent
+                                 execution (the LLM decides per-phase fan-out)
+  argus doctor                   Run comprehensive health checks on the Argus runtime
+  argus report <engagement-id>   Generate a report for a completed engagement
+  argus resume <engagement-id>   Resume a paused or running engagement (or an opencode session by
+                                 ses_ id)
+  argus skill <action> [args..]  Inspect and verify the imported skill library (list, show, search,
+                                 categories, provenance, verify)
+
+Positionals:
+  project  path to start opencode in                                                        [string]
+
+Options:
+  -h, --help         show help                                                             [boolean]
+  -v, --version      show version number                                                   [boolean]
+      --print-logs   print logs to stderr                                                  [boolean]
+      --log-level    log level                  [string] [choices: "DEBUG", "INFO", "WARN", "ERROR"]
+      --pure         run without external plugins                                          [boolean]
+      --port         port to listen on                                         [number] [default: 0]
+      --hostname     hostname to listen on                           [string] [default: "127.0.0.1"]
+      --mdns         enable mDNS service discovery (defaults hostname to 0.0.0.0)
+                                                                          [boolean] [default: false]
+      --mdns-domain  custom domain name for mDNS service (default: opencode.local)
+                                                                [string] [default: "opencode.local"]
+      --cors         additional domains to allow for CORS                      [array] [default: []]
+  -m, --model        model to use in the format of provider/model                           [string]
+  -c, --continue     continue the last session                                             [boolean]
+  -s, --session      session id to continue                                                 [string]
+      --fork         fork the session when continuing (use with --continue or --session)   [boolean]
+      --prompt       prompt to use                                                          [string]
+      --agent        agent to use                                                           [string]

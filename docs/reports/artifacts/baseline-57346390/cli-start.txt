@@ -1,0 +1,3 @@
+run1 rc=0 wall=5.332s load=9.81
+run2 rc=0 wall=3.845s load=10.31
+run3 rc=0 wall=3.904s load=10.20
