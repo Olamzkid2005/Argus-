@@ -56,6 +56,20 @@ export type ExtendInput = {
   run: Effect.Effect<string, unknown>
 }
 
+/**
+ * Explicit re-dispatch of a job recovered from a previous process. The caller
+ * supplies the fresh run effect, which is the execution context (session,
+ * permission checks and tool approvals) the journal cannot reconstruct. This
+ * is an internal service API, never a model-facing parameter.
+ */
+export type ResumeInput = {
+  id: string
+  type?: string
+  title?: string
+  metadata?: Record<string, unknown>
+  run: Effect.Effect<string, unknown>
+}
+
 export type WaitInput = {
   id: string
   timeout?: number
@@ -68,9 +82,9 @@ export type WaitResult = {
 
 /**
  * Raised when a start would duplicate or replay an existing durable job.
- * Failing closed is deliberate. The product has no trusted resume path that
- * can re-establish a job's session and permission context, so an interrupted
- * job is never restarted behind a free-text flag.
+ * Failing closed is deliberate. Replay is only possible through
+ * `resume({ id, run })`, which requires a caller that can re-establish the
+ * job's execution context; there is no free-text or automatic path.
  */
 export class JobConflictError extends Error {
   constructor(
@@ -87,6 +101,13 @@ export interface Interface {
   readonly list: () => Effect.Effect<Info[]>
   readonly get: (id: string) => Effect.Effect<Info | undefined>
   readonly start: (input: StartInput) => Effect.Effect<Info>
+  /**
+   * Re-dispatch an interrupted job from a previous process. The journal row is
+   * re-queued, then claimed and run with the caller-supplied effect. Fails
+   * closed when the job is not interrupted, already known in memory, or past
+   * its recovery limit. Never exposed to the model as a free-text flag.
+   */
+  readonly resume: (input: ResumeInput) => Effect.Effect<Info>
   readonly extend: (input: ExtendInput) => Effect.Effect<boolean>
   readonly wait: (input: WaitInput) => Effect.Effect<WaitResult>
   readonly cancel: (id: string) => Effect.Effect<Info | undefined>
@@ -406,7 +427,7 @@ export const layer = Layer.effect(
                       latest?.status ?? "missing",
                       latest?.status === "running"
                         ? `job ${id} is already running`
-                        : `job ${id} is ${latest?.status ?? "missing"}; interrupted jobs are not replayed without trusted resumption`,
+                        : `job ${id} is ${latest?.status ?? "missing"}; resume it only through the typed internal API with a fresh run context`,
                     ),
                   )
                 }
@@ -436,6 +457,58 @@ export const layer = Layer.effect(
           )
         }),
       )
+    })
+
+    const resume: Interface["resume"] = Effect.fn("BackgroundJob.resume")(function* (input: ResumeInput) {
+      const s = yield* InstanceState.get(state)
+      if (!journal) {
+        return yield* Effect.die(new JobConflictError(input.id, "missing", "durable job journal is not installed"))
+      }
+      const existing = (yield* SynchronizedRef.get(s.jobs)).get(input.id)
+      if (existing) {
+        return yield* Effect.die(
+          new JobConflictError(
+            input.id,
+            existing.info.status,
+            `job ${input.id} is ${existing.info.status}; only a job discovered from a previous process can be resumed`,
+          ),
+        )
+      }
+      const row = yield* persist<DurableJobJournal.JobRecord | undefined>(undefined, (journal) =>
+        journal.get(input.id),
+      ).pipe(Effect.orDie)
+      if (!row) return yield* Effect.die(new JobConflictError(input.id, "missing", `job ${input.id} was not found`))
+      if (row.status !== "interrupted") {
+        return yield* Effect.die(
+          new JobConflictError(
+            input.id,
+            row.status,
+            `job ${input.id} is ${row.status}; only interrupted jobs can be resumed`,
+          ),
+        )
+      }
+      // The guarded transition re-checks the observed owner, so a concurrent
+      // recovery/resume cannot re-queue a row this caller no longer owns.
+      const resumed = yield* persist(false, (journal) =>
+        journal.resume({ id: input.id, expectedOwnerToken: row.ownerToken }),
+      ).pipe(Effect.orDie)
+      if (!resumed) {
+        return yield* Effect.die(
+          new JobConflictError(
+            input.id,
+            row.status,
+            `job ${input.id} could not be resumed; it changed concurrently or reached its retry limit`,
+          ),
+        )
+      }
+      return yield* start({
+        id: input.id,
+        type: input.type ?? row.type,
+        title: input.title ?? row.title,
+        metadata: input.metadata ?? row.metadata,
+        parentId: row.parentId,
+        run: input.run,
+      })
     })
 
     const extend: Interface["extend"] = Effect.fn("BackgroundJob.extend")(function* (input: ExtendInput) {
@@ -529,7 +602,7 @@ export const layer = Layer.effect(
       return row ? infoFromRecord(row) : undefined
     })
 
-    return Service.of({ list, get, start, extend, wait, cancel, shutdown, recover })
+    return Service.of({ list, get, start, resume, extend, wait, cancel, shutdown, recover })
   }),
 )
 

@@ -16,7 +16,8 @@ import { Timestamps } from "@opencode-ai/core/database/schema.sql"
  *   failed      finished with an error, or abandoned after interruption
  *   cancelled   stopped on request
  *   interrupted the owning process died while it was running (never reported
- *               as success; resuming requires an explicit caller)
+ *               as success; re-dispatch requires the typed internal
+ *               `BackgroundJob.resume({ id, run })` caller)
  */
 export const DurableJobTable = sqliteTable(
   "durable_job",
@@ -33,6 +34,13 @@ export const DurableJobTable = sqliteTable(
     parent_session_id: text(),
     /** Process that last owned the job, kept for diagnostics. */
     owner_pid: integer().notNull(),
+    /**
+     * Platform start fingerprint for `owner_pid` (Linux starttime ticks or
+     * macOS `ps lstart`). A pid is reused after its owner dies; pairing it with
+     * this value lets recovery detect the reuse instead of reporting a live
+     * owner. Null for legacy rows or platforms that cannot report it.
+     */
+    owner_start: text(),
     /**
      * Random token for the service instance that claimed the job. Unlike a
      * pid, this is never reused, so a restarted process cannot mistake a
@@ -65,12 +73,13 @@ export const DurableJobTable = sqliteTable(
  * Append-only audit trail for a durable job.
  *
  * Event kinds: created, started, completed, failed, cancelled, interrupted,
- * recovered, deferred, abandoned. Rows are append-only while the job is
- * retained; terminal jobs and their events are pruned after
+ * recovered, resumed, deferred, abandoned. Rows are append-only while the job
+ * is retained; terminal jobs and their events are pruned after
  * `DEFAULT_TERMINAL_RETENTION_MS`. Queued, running and interrupted jobs are
  * never pruned because recovery depends on them. Metadata, output, error and
- * detail values are size-capped and metadata is stripped of credential-shaped
- * keys before it is written (see `JOURNAL_LIMITS` in `journal.ts`).
+ * detail values are size-capped, credential-shaped content is redacted, and
+ * metadata is stripped of credential-shaped keys before it is written (see
+ * `JOURNAL_LIMITS` and `redactSecrets` in `journal.ts`).
  */
 export const DurableJobEventTable = sqliteTable(
   "durable_job_event",

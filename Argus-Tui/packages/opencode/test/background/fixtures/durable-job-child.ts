@@ -4,6 +4,8 @@
  * `create` starts a background job that appends exactly one line to the marker
  * file and then blocks forever, so the parent can SIGKILL it mid-flight.
  * `recover` runs in a fresh process and inspects what the journal recorded.
+ * `resume` recovers, then re-dispatches the job through the typed internal
+ * API with a fresh run effect (the crash-restart acceptance gate).
  */
 import { appendFileSync, writeFileSync } from "node:fs"
 import { Effect, Exit, Layer } from "effect"
@@ -16,14 +18,18 @@ import path from "node:path"
 
 const [mode, databasePath, outputPath, markerPath] = process.argv.slice(2)
 if (!mode || !databasePath || !outputPath || !markerPath) {
-  console.error("usage: durable-job-child.ts <create|recover> <db> <output.json> <marker>")
+  console.error("usage: durable-job-child.ts <create|recover|resume> <db> <output.json> <marker>")
   process.exit(2)
 }
 
 // BackgroundJob keeps its in-memory state in InstanceState, which resolves the
 // current instance directory from InstanceRef. Only `directory` is consumed.
 const directory = path.dirname(path.resolve(databasePath))
-const instance = { directory, worktree: directory, project: { id: "prj_acceptance", worktree: directory } } as InstanceContext
+const instance = {
+  directory,
+  worktree: directory,
+  project: { id: "prj_acceptance", worktree: directory },
+} as InstanceContext
 
 const database = Database.layerFromPath(databasePath)
 const journal = DurableJobJournal.layer.pipe(Layer.provide(database))
@@ -47,6 +53,33 @@ const program = Effect.gen(function* () {
     })
     writeFileSync(outputPath, JSON.stringify({ id: info.id }))
     return yield* Effect.never
+  }
+
+  if (mode === "resume") {
+    const before = yield* jobs.get(jobId)
+    const discovery = yield* jobs.recover({ isAlive: () => false, ownerToken: "previous-process-token" })
+    const info = yield* backgroundJobs.resume({
+      id: jobId,
+      run: Effect.sync(() => {
+        appendFileSync(markerPath, "resumed\n")
+        return "resumed"
+      }),
+    })
+    const done = yield* backgroundJobs.wait({ id: info.id })
+    const row = yield* jobs.get(jobId)
+    writeFileSync(
+      outputPath,
+      JSON.stringify({
+        discovery: discovery.find((result) => result.job.id === jobId)?.action,
+        before: before?.status,
+        status: done.info?.status,
+        output: done.info?.output,
+        rowStatus: row?.status,
+        attempts: row?.recoveryAttempts,
+        events: (yield* jobs.events(jobId)).map((event) => event.kind),
+      }),
+    )
+    return
   }
 
   // The parent process was killed while the job was running. Recovery must

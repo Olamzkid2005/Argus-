@@ -1,4 +1,6 @@
 import { Database } from "@opencode-ai/core/database/database"
+import { execFileSync } from "node:child_process"
+import { readFileSync } from "node:fs"
 import { and, asc, eq, inArray, isNull, lt } from "drizzle-orm"
 import { Cause, Context, Effect, Layer, Schedule } from "effect"
 import { Identifier } from "@/id/id"
@@ -10,10 +12,10 @@ import type { SqlError } from "effect/unstable/sql/SqlError"
  * Durable job journal.
  *
  * Persistence infrastructure for `background/job.ts`; it never grants
- * permissions and never re-executes work. There is deliberately no resume
- * entry point: the current product has no trusted caller that can
- * re-establish a job's session and permission context, so an interrupted job
- * stays interrupted rather than being replayed behind a free-text flag.
+ * permissions and never re-executes work. `resume` is a typed internal API
+ * that only re-queues an interrupted row; the caller must supply fresh
+ * execution context (a new run effect) before anything runs. There is no
+ * free-text, model-controlled or automatic replay path.
  *
  * Concurrency and idempotency come from conditional updates inside immediate
  * SQLite transactions: a transition only applies when the row is still in the
@@ -33,6 +35,7 @@ export type EventKind =
   | "cancelled"
   | "interrupted"
   | "recovered"
+  | "resumed"
   | "deferred"
   | "abandoned"
 
@@ -46,6 +49,8 @@ export type JobRecord = {
   parentSessionId?: string
   ownerPid: number
   ownerToken: string
+  /** Platform start fingerprint for `ownerPid`; detects pid reuse. */
+  ownerStart?: string
   metadata?: Record<string, unknown>
   output?: string
   error?: string
@@ -98,6 +103,7 @@ export type CreateInput = {
   metadata?: Record<string, unknown>
   ownerPid?: number
   ownerToken?: string
+  ownerStart?: string
 }
 
 export type MarkRunningInput = {
@@ -118,8 +124,11 @@ export type RecoverOptions = {
   maxInterruptedMs?: number
   /** An interrupted job recovered more often than this is abandoned. */
   maxAttempts?: number
-  /** Check liveness of the owning pid. Defaults to `process.kill(pid, 0)`. */
-  isAlive?: (pid: number) => boolean
+  /**
+   * Check liveness of the owning pid. Defaults to {@link processAlive}, which
+   * also rejects a reused pid when a start fingerprint is recorded.
+   */
+  isAlive?: (pid: number, start?: string) => boolean
   /** Clock override for deterministic tests. */
   now?: () => number
 }
@@ -139,6 +148,16 @@ export interface Interface {
   readonly interrupt: (id: string, reason: string) => Effect.Effect<boolean, JournalError>
   /** Mark every running job owned by this service as interrupted (shutdown). */
   readonly interruptOwned: (reason: string, ownerToken?: string) => Effect.Effect<number, JournalError>
+  /**
+   * Re-queue an interrupted job for explicit re-dispatch. This never executes
+   * anything; the caller must supply a fresh run effect to the job service.
+   * Rejected unless the row is still interrupted and under the retry limit.
+   */
+  readonly resume: (input: {
+    id: string
+    maxAttempts?: number
+    expectedOwnerToken?: string
+  }) => Effect.Effect<boolean, JournalError>
   /** Discover unfinished jobs and record what happened to each. */
   readonly recover: (options?: RecoverOptions) => Effect.Effect<RecoveryResult[], JournalError>
   /**
@@ -184,14 +203,18 @@ export const JOURNAL_LIMITS = {
 
 export const DEFAULT_TERMINAL_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 export const DEFAULT_PRUNE_BATCH = 500
+/** Upper bound on prune work per call (20 × 500 rows by default). */
+export const DEFAULT_PRUNE_MAX_BATCHES = 20
 
 export type PruneOptions = {
   /** Terminal rows whose `time_updated` is older than this are deleted. */
   terminalOlderThanMs?: number
   /** Clock override for deterministic tests. */
   now?: () => number
-  /** Maximum rows deleted in one call. */
+  /** Maximum rows deleted in one batch. */
   batch?: number
+  /** Batches attempted per call; a large backlog drains across bounded work. */
+  maxBatches?: number
 }
 
 const SENSITIVE_KEY = /token|secret|password|passwd|credential|authorization|api[_-]?key|private[_-]?key|bearer/i
@@ -201,9 +224,48 @@ export function truncateText(value: string, max: number): string {
   return `${value.slice(0, max)}…[truncated]`
 }
 
+/**
+ * Credential-shaped substrings commonly emitted by tools and model output.
+ * Key-name stripping alone is not enough: a valid command result can still
+ * contain a token in its stdout/stderr. These patterns are deliberately
+ * specific (provider prefixes and `key=value` assignments) to avoid mangling
+ * ordinary prose.
+ */
+const SECRET_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
+  {
+    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    replacement: "[REDACTED PRIVATE KEY]",
+  },
+  { pattern: /\bAKIA[0-9A-Z]{16}\b/g, replacement: "[REDACTED]" },
+  {
+    pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
+    replacement: "[REDACTED]",
+  },
+  { pattern: /\bglpat-[A-Za-z0-9_-]{20,}\b/g, replacement: "[REDACTED]" },
+  { pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, replacement: "[REDACTED]" },
+  { pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g, replacement: "[REDACTED]" },
+  { pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g, replacement: "[REDACTED]" },
+  { pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/g, replacement: "[REDACTED]" },
+  { pattern: /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{16,}/gi, replacement: "$1 [REDACTED]" },
+  {
+    pattern:
+      /\b((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\s*[:=]\s*["']?)[^\s"',;]{8,}/gi,
+    replacement: "$1[REDACTED]",
+  },
+]
+
+export function redactSecrets(value: string): string {
+  return SECRET_PATTERNS.reduce((text, { pattern, replacement }) => text.replace(pattern, replacement), value)
+}
+
+/** Redact before capping, so truncation cannot leave a partial secret behind. */
+export function sanitizeText(value: string, max: number): string {
+  return truncateText(redactSecrets(value), max)
+}
+
 function sanitizeValue(value: unknown, depth: number): unknown {
   if (value === null) return null
-  if (typeof value === "string") return truncateText(value, JOURNAL_LIMITS.metadataString)
+  if (typeof value === "string") return sanitizeText(value, JOURNAL_LIMITS.metadataString)
   if (typeof value === "number" || typeof value === "boolean") return value
   if (typeof value !== "object") return undefined
   if (depth >= JOURNAL_LIMITS.metadataDepth) return "[truncated]"
@@ -237,12 +299,61 @@ export function sanitizeMetadata(value: unknown): Record<string, unknown> | unde
  * exists but belongs to someone else). ESRCH means it is gone.
  */
 export function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
     return true
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM"
   }
+}
+
+/**
+ * Platform start fingerprint for a pid. A pid alone is not an identity: after
+ * the owner dies the OS can reuse the number for an unrelated process. Pairing
+ * the pid with its start time lets recovery tell the two apart.
+ *
+ * - Linux: `/proc/<pid>/stat` field 22 (starttime, clock ticks since boot).
+ * - macOS: `ps -p <pid> -o lstart=` (second granularity).
+ *
+ * Returns undefined when the platform cannot report it.
+ */
+export function processStartFingerprint(pid: number): string | undefined {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined
+  try {
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+      const end = stat.lastIndexOf(")")
+      const fields = stat
+        .slice(end + 2)
+        .trim()
+        .split(/\s+/)
+      const start = fields[19]
+      return start === undefined ? undefined : `linux:${start}`
+    }
+    if (process.platform === "darwin") {
+      const output = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim()
+      return output.length === 0 ? undefined : `darwin:${output}`
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+/**
+ * Liveness that also rejects a reused pid. A missing stored fingerprint (legacy
+ * row) or an unreadable current one falls back to pid liveness — the safe
+ * direction is leaving a possibly-live owner untouched, never replaying it.
+ */
+export function processAlive(pid: number, start?: string): boolean {
+  if (!pidAlive(pid)) return false
+  if (start === undefined) return true
+  const current = processStartFingerprint(pid)
+  return current === undefined || current === start
 }
 
 const TERMINAL: JobStatus[] = ["completed", "failed", "cancelled"]
@@ -262,6 +373,7 @@ function toRecord(row: typeof DurableJobTable.$inferSelect): JobRecord {
     parentSessionId: row.parent_session_id ?? undefined,
     ownerPid: row.owner_pid,
     ownerToken: row.owner_token,
+    ownerStart: row.owner_start ?? undefined,
     metadata: (row.metadata ?? undefined) as Record<string, unknown> | undefined,
     output: row.output ?? undefined,
     error: row.error ?? undefined,
@@ -338,7 +450,7 @@ const eventRow = (jobId: string, kind: EventKind, detail?: string, metadata?: Re
     id: Identifier.ascending("event"),
     job_id: jobId,
     kind,
-    detail: detail === undefined ? undefined : truncateText(detail, JOURNAL_LIMITS.detail),
+    detail: detail === undefined ? undefined : sanitizeText(detail, JOURNAL_LIMITS.detail),
     metadata: sanitizeMetadata(metadata),
     time_created: now,
     time_updated: now,
@@ -352,6 +464,7 @@ export const layer = Layer.effect(
     // A fresh token per service construction. It is intentionally not the pid:
     // pids are reused, tokens are not.
     const ownerToken = crypto.randomUUID()
+    const ownerStart = processStartFingerprint(process.pid)
 
     const get = Effect.fn("DurableJobJournal.get")(function* (id: string) {
       const row = yield* db.select().from(DurableJobTable).where(eq(DurableJobTable.id, id)).get()
@@ -379,13 +492,14 @@ export const layer = Layer.effect(
                 .values({
                   id: input.id,
                   type: input.type,
-                  title: input.title === undefined ? undefined : truncateText(input.title, JOURNAL_LIMITS.title),
+                  title: input.title === undefined ? undefined : sanitizeText(input.title, JOURNAL_LIMITS.title),
                   status: "queued",
                   parent_id: parentId,
                   session_id: input.sessionId,
                   parent_session_id: input.parentSessionId,
                   owner_pid: input.ownerPid ?? defaultPid(),
                   owner_token: input.ownerToken ?? ownerToken,
+                  owner_start: input.ownerStart ?? (input.ownerPid === undefined ? ownerStart : undefined),
                   metadata: sanitizeMetadata(input.metadata),
                   time_created: now,
                   time_updated: now,
@@ -489,6 +603,7 @@ export const layer = Layer.effect(
                   status: "running",
                   owner_pid: input.ownerPid ?? defaultPid(),
                   owner_token: ownerToken,
+                  owner_start: input.ownerPid === undefined ? ownerStart : processStartFingerprint(input.ownerPid),
                   started_at: row.status === "queued" ? (row.started_at ?? now) : now,
                   completed_at: null,
                   output: null,
@@ -524,7 +639,7 @@ export const layer = Layer.effect(
         from: ["running"],
         set: {
           status: "completed",
-          output: input.output === undefined ? null : truncateText(input.output, JOURNAL_LIMITS.output),
+          output: input.output === undefined ? null : sanitizeText(input.output, JOURNAL_LIMITS.output),
           completed_at: now,
         },
         event: "completed",
@@ -540,7 +655,7 @@ export const layer = Layer.effect(
         from: ["running"],
         set: {
           status: "failed",
-          error: truncateText(input.error, JOURNAL_LIMITS.error),
+          error: sanitizeText(input.error, JOURNAL_LIMITS.error),
           completed_at: now,
         },
         event: "failed",
@@ -609,6 +724,42 @@ export const layer = Layer.effect(
           }),
         { behavior: "immediate" },
       )
+    })
+
+    /**
+     * Re-queue an interrupted job. The transition itself executes nothing and
+     * grants no permissions; `BackgroundJob.resume` must still create and claim
+     * the job with a caller-supplied run effect. Kept here (rather than in the
+     * in-memory service) so a stale snapshot cannot overwrite a row that was
+     * resumed or abandoned concurrently.
+     */
+    const resume = Effect.fn("DurableJobJournal.resume")(function* (input: {
+      id: string
+      maxAttempts?: number
+      expectedOwnerToken?: string
+    }) {
+      const now = Date.now()
+      const maxAttempts = input.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
+      const current = yield* get(input.id)
+      if (!current || current.status !== "interrupted") return false
+      if (current.recoveryAttempts >= maxAttempts) return false
+      return yield* transition({
+        id: input.id,
+        from: ["interrupted"],
+        set: {
+          status: "queued",
+          recovery_attempts: current.recoveryAttempts + 1,
+          last_recovered_at: now,
+          recovery_reason: "resumed by a trusted internal caller with fresh execution context",
+          completed_at: null,
+          output: null,
+          error: null,
+        },
+        event: "resumed",
+        detail: "queued for explicit re-dispatch; recovery never replays automatically",
+        expectedOwnerToken: input.expectedOwnerToken,
+        now,
+      })
     })
 
     /**
@@ -683,8 +834,30 @@ export const layer = Layer.effect(
       const token = options?.ownerToken ?? ownerToken
       const maxInterruptedMs = options?.maxInterruptedMs ?? DEFAULT_MAX_INTERRUPTED_MS
       const maxAttempts = options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
-      const isAlive = options?.isAlive ?? pidAlive
+      // Fingerprint once per pid per pass: on macOS each lookup spawns `ps`,
+      // and a live backlog would otherwise pay that cost per row.
+      const starts = new Map<number, string | undefined>()
+      const startOf = (pid: number) => {
+        if (!starts.has(pid)) starts.set(pid, processStartFingerprint(pid))
+        return starts.get(pid)
+      }
+      const isAlive =
+        options?.isAlive ??
+        ((pid: number, start?: string) => {
+          if (!pidAlive(pid)) return false
+          if (start === undefined) return true
+          const current = startOf(pid)
+          return current === undefined || current === start
+        })
       const now = options?.now?.() ?? Date.now()
+      const ownerGoneReason = (job: JobRecord) => {
+        if (job.ownerStart !== undefined && pidAlive(job.ownerPid)) {
+          const current = startOf(job.ownerPid)
+          if (current !== undefined && current !== job.ownerStart)
+            return `owner pid ${job.ownerPid} was reused by another process`
+        }
+        return `owner pid ${job.ownerPid} is gone`
+      }
 
       const unfinished = yield* db
         .select()
@@ -718,7 +891,7 @@ export const layer = Layer.effect(
         }
 
         if (job.status === "running") {
-          if (job.ownerToken === token || isAlive(job.ownerPid)) {
+          if (job.ownerToken === token || isAlive(job.ownerPid, job.ownerStart)) {
             results.push({
               job,
               action: "live",
@@ -730,6 +903,7 @@ export const layer = Layer.effect(
           // The owning process is gone. Record the interruption; never report
           // it as success and never replay its side effects.
           const attempts = job.recoveryAttempts + 1
+          const reason = ownerGoneReason(job)
           const changed = yield* transition({
             id: job.id,
             from: ["running"],
@@ -737,11 +911,11 @@ export const layer = Layer.effect(
               status: "interrupted",
               recovery_attempts: attempts,
               last_recovered_at: now,
-              recovery_reason: `owner pid ${job.ownerPid} is gone`,
+              recovery_reason: reason,
             },
             event: "recovered",
             detail: "marked interrupted; not replayed",
-            metadata: { previousOwnerPid: job.ownerPid, attempts },
+            metadata: { previousOwnerPid: job.ownerPid, previousOwnerStart: job.ownerStart, attempts },
             expectedOwnerToken: job.ownerToken,
             now,
           })
@@ -809,34 +983,44 @@ export const layer = Layer.effect(
 
     const prune = Effect.fn("DurableJobJournal.prune")(function* (options?: PruneOptions) {
       const cutoff = (options?.now?.() ?? Date.now()) - (options?.terminalOlderThanMs ?? DEFAULT_TERMINAL_RETENTION_MS)
-      const batch = options?.batch ?? DEFAULT_PRUNE_BATCH
-      return yield* retryBusyCause(
-        db.transaction(
-          (tx) =>
-            Effect.gen(function* () {
-              const rows = yield* tx
-                .select({ id: DurableJobTable.id })
-                .from(DurableJobTable)
-                .where(and(inArray(DurableJobTable.status, TERMINAL), lt(DurableJobTable.time_updated, cutoff)))
-                .limit(batch)
-                .all()
-              if (rows.length === 0) return 0
-              // Events are removed by the `ON DELETE CASCADE` foreign key;
-              // non-terminal rows are excluded by the status predicate above.
-              yield* tx
-                .delete(DurableJobTable)
-                .where(
-                  inArray(
-                    DurableJobTable.id,
-                    rows.map((row) => row.id),
-                  ),
-                )
-                .run()
-              return rows.length
-            }),
-          { behavior: "immediate" },
-        ),
-      )
+      const batch = Math.max(1, options?.batch ?? DEFAULT_PRUNE_BATCH)
+      const maxBatches = Math.max(1, options?.maxBatches ?? DEFAULT_PRUNE_MAX_BATCHES)
+      let total = 0
+      // Drain in bounded batches so one startup clears a large terminal backlog
+      // instead of waiting for one backlog generation per process start. Each
+      // batch is its own immediate transaction; non-terminal rows are excluded
+      // by the status predicate and events cascade.
+      for (let pass = 0; pass < maxBatches; pass++) {
+        const deleted = yield* retryBusyCause(
+          db.transaction(
+            (tx) =>
+              Effect.gen(function* () {
+                const rows = yield* tx
+                  .select({ id: DurableJobTable.id })
+                  .from(DurableJobTable)
+                  .where(and(inArray(DurableJobTable.status, TERMINAL), lt(DurableJobTable.time_updated, cutoff)))
+                  .limit(batch)
+                  .all()
+                if (rows.length === 0) return 0
+                yield* tx
+                  .delete(DurableJobTable)
+                  .where(
+                    inArray(
+                      DurableJobTable.id,
+                      rows.map((row) => row.id),
+                    ),
+                  )
+                  .run()
+                return rows.length
+              }),
+            { behavior: "immediate" },
+          ),
+        )
+        total += deleted
+        if (deleted < batch) break
+        yield* Effect.yieldNow
+      }
+      return total
     })
 
     const list = Effect.fn("DurableJobJournal.list")(function* (options?: { status?: JobStatus[] }) {
@@ -885,6 +1069,7 @@ export const layer = Layer.effect(
       cancel,
       interrupt,
       interruptOwned,
+      resume,
       recover,
       prune,
       get,

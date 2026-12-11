@@ -3,7 +3,7 @@ import { Database as SqliteDatabase } from "bun:sqlite"
 import { eq, sql } from "drizzle-orm"
 import { Effect, Exit, Layer } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
-import { DurableJobJournal } from "@/background/journal"
+import { DurableJobJournal, processAlive, processStartFingerprint } from "@/background/journal"
 import { BackgroundJob } from "@/background/job"
 import { DurableJobTable } from "@/background/sql"
 import { InstanceRef } from "@/effect/instance-ref"
@@ -944,4 +944,204 @@ describe("durable job journal", () => {
       expect(readFileSync(marker, "utf8").trim().split("\n")).toEqual(["executed"])
     })
   }, 30000)
+
+  test("resumes a crashed job exactly once through the trusted internal API", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "jobs.db")
+      const out = path.join(dir, "out.json")
+      const marker = path.join(dir, "marker.txt")
+      const fixture = path.join(import.meta.dir, "fixtures", "durable-job-child.ts")
+      const cwd = path.join(import.meta.dir, "..", "..")
+      const bun = process.execPath
+
+      const create = Bun.spawn([bun, "run", fixture, "create", file, out, marker], {
+        cwd,
+        stdout: "ignore",
+        stderr: "pipe",
+      })
+      const deadline = Date.now() + 15000
+      while (Date.now() < deadline && !(existsSync(out) && existsSync(marker))) {
+        await Bun.sleep(50)
+      }
+      if (!(existsSync(out) && existsSync(marker))) {
+        create.kill("SIGKILL")
+        throw new Error(`fixture did not start: ${await new Response(create.stderr).text()}`)
+      }
+
+      create.kill("SIGKILL")
+      await create.exited
+      expect(readFileSync(marker, "utf8").trim().split("\n")).toEqual(["executed"])
+
+      const resume = Bun.spawn([bun, "run", fixture, "resume", file, out, marker], {
+        cwd,
+        stdout: "ignore",
+        stderr: "pipe",
+      })
+      const code = await resume.exited
+      if (code !== 0) throw new Error(`resume fixture failed: ${await new Response(resume.stderr).text()}`)
+
+      const result = JSON.parse(readFileSync(out, "utf8")) as {
+        before?: string
+        status?: string
+        output?: string
+        rowStatus?: string
+        attempts?: number
+        events: string[]
+      }
+      expect(result.before).toBe("interrupted")
+      expect(result.status).toBe("completed")
+      expect(result.output).toBe("resumed")
+      expect(result.rowStatus).toBe("completed")
+      expect(result.attempts).toBe(2)
+      expect(result.events).toContain("resumed")
+      // Exactly one resumed execution: the crashed attempt plus the explicit
+      // re-dispatch, never an automatic replay.
+      expect(readFileSync(marker, "utf8").trim().split("\n")).toEqual(["executed", "resumed"])
+    })
+  }, 30000)
+
+  it.instance("resumes an interrupted job only through the typed internal API", () =>
+    Effect.gen(function* () {
+      const jobs = yield* DurableJobJournal.Service
+      const background = yield* BackgroundJob.Service
+
+      yield* jobs.create({ id: "job_resume", type: "task", ownerPid: DEAD_PID })
+      yield* jobs.markRunning({ id: "job_resume" })
+      yield* jobs.recover({ isAlive: () => false, ownerToken: "previous-process-token" })
+      expect((yield* jobs.get("job_resume"))?.status).toBe("interrupted")
+
+      // start() alone still refuses to replay an interrupted job.
+      let executed = 0
+      const startExit = yield* Effect.exit(
+        background.start({
+          id: "job_resume",
+          type: "task",
+          run: Effect.sync(() => {
+            executed++
+            return "duplicate"
+          }),
+        }),
+      )
+      expect(Exit.isFailure(startExit)).toBe(true)
+      expect(executed).toBe(0)
+
+      const info = yield* background.resume({
+        id: "job_resume",
+        run: Effect.sync(() => {
+          executed++
+          return "resumed-output"
+        }),
+      })
+      const done = yield* background.wait({ id: info.id })
+      expect(done.info?.status).toBe("completed")
+      expect(done.info?.output).toBe("resumed-output")
+      expect(executed).toBe(1)
+
+      const row = yield* jobs.get("job_resume")
+      expect(row?.status).toBe("completed")
+      expect(row?.recoveryAttempts).toBe(2)
+      expect((yield* jobs.events("job_resume")).map((event) => event.kind)).toEqual([
+        "created",
+        "started",
+        "recovered",
+        "resumed",
+        "started",
+        "completed",
+      ])
+
+      // A completed job is terminal and cannot be resumed again.
+      const again = yield* Effect.exit(background.resume({ id: "job_resume", run: Effect.succeed("no") }))
+      expect(Exit.isFailure(again)).toBe(true)
+      expect(executed).toBe(1)
+    }),
+  )
+
+  test("treats a reused pid as dead when the start fingerprint differs", async () => {
+    const fingerprint = processStartFingerprint(process.pid)
+    if (fingerprint === undefined) return
+    expect(processAlive(process.pid, fingerprint)).toBe(true)
+    expect(processAlive(process.pid, "stale:0")).toBe(false)
+
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "jobs.db")
+      await runWithFile(
+        file,
+        Effect.gen(function* () {
+          const jobs = yield* DurableJobJournal.Service
+          yield* jobs.create({ id: "job_reused", type: "task" })
+          yield* jobs.markRunning({ id: "job_reused" })
+        }),
+      )
+
+      const result = await runJournalWithFile(
+        file,
+        Effect.gen(function* () {
+          const jobs = yield* DurableJobJournal.Service
+          rawSql(file, (db) => {
+            db.run("UPDATE durable_job SET owner_token = 'old-owner', owner_start = 'stale:0' WHERE id = 'job_reused'")
+          })
+          const results = yield* jobs.recover({ ownerToken: "new-owner" })
+          return {
+            results,
+            row: yield* jobs.get("job_reused"),
+            events: (yield* jobs.events("job_reused")).map((event) => event.kind),
+          }
+        }),
+      )
+
+      expect(result.results.find((entry) => entry.job.id === "job_reused")?.action).toBe("interrupted")
+      expect(result.row?.status).toBe("interrupted")
+      expect(result.row?.recoveryReason).toContain("reused")
+      expect(result.events).toContain("recovered")
+    })
+  })
+
+  it.effect("redacts credential-shaped content from persisted text", () =>
+    Effect.gen(function* () {
+      const jobs = yield* DurableJobJournal.Service
+      const aws = "AKIAABCDEFGHIJKLMNOP"
+      const bearer = "Bearer abcdefghijklmnopqrstuvwxyz123456"
+
+      yield* jobs.create({ id: "job_secret", type: "task", title: `run ${aws}` })
+      yield* jobs.markRunning({ id: "job_secret" })
+      yield* jobs.fail({ id: "job_secret", error: `${bearer} password=hunter2hunter2` })
+
+      const row = yield* jobs.get("job_secret")
+      expect(row?.title).toContain("[REDACTED]")
+      expect(row?.title).not.toContain(aws)
+      expect(row?.error).toContain("Bearer [REDACTED]")
+      expect(row?.error).not.toContain("abcdefghijklmnopqrstuvwxyz123456")
+      expect(row?.error).not.toContain("hunter2hunter2")
+      const failed = (yield* jobs.events("job_secret")).find((event) => event.kind === "failed")
+      expect(failed?.detail).not.toContain("hunter2hunter2")
+
+      // Metadata string values are scanned too, not just key names.
+      const metadata = yield* jobs.create({
+        id: "job_secret_meta",
+        type: "task",
+        metadata: { note: `token=${"a".repeat(24)}`, keep: "safe" },
+      })
+      expect(metadata.metadata).toEqual({ note: "token=[REDACTED]", keep: "safe" })
+    }),
+  )
+
+  it.effect("drains a terminal backlog across bounded prune batches", () =>
+    Effect.gen(function* () {
+      const jobs = yield* DurableJobJournal.Service
+      const { db } = yield* Database.Service
+      const cutoff = Date.now() - 1000
+
+      for (let index = 0; index < 5; index++) {
+        const id = `job_prune_${index}`
+        yield* jobs.create({ id, type: "task" })
+        yield* jobs.markRunning({ id })
+        yield* jobs.complete({ id })
+        yield* db.run(sql`UPDATE durable_job SET time_updated = ${cutoff - 1} WHERE id = ${id}`)
+      }
+
+      const pruned = yield* jobs.prune({ terminalOlderThanMs: 1000, now: () => cutoff + 1000, batch: 2 })
+      expect(pruned).toBe(5)
+      expect(yield* jobs.list({ status: ["completed"] })).toEqual([])
+    }),
+  )
 })
