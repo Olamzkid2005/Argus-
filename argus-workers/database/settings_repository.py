@@ -6,11 +6,10 @@ connections to prevent connection exhaustion (H-29).
 """
 
 import logging
-import os
-import sys
 
 from cryptography.fernet import Fernet
 
+from config.settings_key import resolve_settings_key
 from database.connection import db_cursor
 
 logger = logging.getLogger(__name__)
@@ -21,26 +20,16 @@ _SETTINGS_ENCRYPTION_KEY = None
 def _get_cipher():
     global _SETTINGS_ENCRYPTION_KEY
     if _SETTINGS_ENCRYPTION_KEY is None:
-        key = os.environ.get("SETTINGS_ENCRYPTION_KEY")
+        key = resolve_settings_key()
         if not key:
             logger.critical(
-                "SETTINGS_ENCRYPTION_KEY not set! Generated random key is EPHEMERAL — "
-                "stored API keys will be UNREADABLE after process restart. "
-                "Set SETTINGS_ENCRYPTION_KEY to a persistent Fernet key (32 url-safe base64 bytes)."
+                "No persistent settings encryption key is available. Generated "
+                "random key is EPHEMERAL — stored API keys will be UNREADABLE "
+                "after process restart. Set SETTINGS_ENCRYPTION_KEY to a "
+                "persistent Fernet key (32 url-safe base64 bytes)."
             )
-            key = Fernet.generate_key()
-            os.environ["SETTINGS_ENCRYPTION_KEY"] = key.decode()
-            # Print to stderr instead of logger so the key does not persist in log files.
-            # The operator needs this value exactly once at startup to persist it.
-            print(
-                f"[SECURITY] Ephemeral encryption key generated: {key.decode()}. "
-                f"Save this key as SETTINGS_ENCRYPTION_KEY to persist stored secrets "
-                f"across restarts. Remove this line from logs after saving.",
-                file=sys.stderr,
-            )
-        if isinstance(key, str):
-            key = key.encode()
-        _SETTINGS_ENCRYPTION_KEY = key
+            key = Fernet.generate_key().decode()
+        _SETTINGS_ENCRYPTION_KEY = key.encode()
     return Fernet(_SETTINGS_ENCRYPTION_KEY)
 
 

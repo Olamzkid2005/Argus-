@@ -258,27 +258,60 @@ def _check_placeholder_credentials() -> CheckResult:
 
 
 def _check_settings_encryption_key() -> CheckResult:
-    """Check if SETTINGS_ENCRYPTION_KEY is set (not ephemeral).
+    """Check that a durable settings encryption key is available.
 
-    The settings repository generates a random key on the fly when none is set,
-    which means stored API keys become undecryptable after a restart.
+    ``config.settings_key`` resolves the key from ``SETTINGS_ENCRYPTION_KEY``
+    or from ``<data dir>/settings-encryption.key``, persisting a generated key
+    on first use. A key that exists but cannot be used is an error: the
+    settings repository must never silently replace it, because that would
+    make every value encrypted under the old key undecryptable.
     """
     key = os.environ.get("SETTINGS_ENCRYPTION_KEY")
     if key:
+        try:
+            from cryptography.fernet import Fernet
+
+            Fernet(key.encode())
+        except Exception as e:
+            return CheckResult(
+                name="settings_encryption_key",
+                severity=CheckSeverity.ERROR,
+                message=f"SETTINGS_ENCRYPTION_KEY is invalid: {e}",
+                detail="Generate a valid Fernet key with: python3 -c \"from "
+                "cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\"",
+            )
         return CheckResult(
             name="settings_encryption_key",
             severity=CheckSeverity.OK,
-            message="SETTINGS_ENCRYPTION_KEY is set",
+            message="SETTINGS_ENCRYPTION_KEY is set and valid",
+        )
+
+    from config.settings_key import key_path, resolve_settings_key
+
+    if key_path().exists():
+        resolved = resolve_settings_key()
+        if resolved:
+            return CheckResult(
+                name="settings_encryption_key",
+                severity=CheckSeverity.OK,
+                message=f"Persisted settings key found at {key_path()}",
+            )
+        return CheckResult(
+            name="settings_encryption_key",
+            severity=CheckSeverity.ERROR,
+            message=f"Settings key at {key_path()} is unreadable or malformed",
+            detail="Restore the file from backup or set SETTINGS_ENCRYPTION_KEY. "
+            "It will not be replaced automatically because that would make "
+            "existing encrypted settings unreadable.",
         )
 
     return CheckResult(
         name="settings_encryption_key",
-        severity=CheckSeverity.ERROR,
-        message="SETTINGS_ENCRYPTION_KEY is not set — ephemeral key will be generated",
-        detail="Stored API keys will become UNREADABLE after process restart. "
-        "Set SETTINGS_ENCRYPTION_KEY to a valid Fernet key (44 URL-safe base64 chars). "
-        "Generate one with: python3 -c \"from cryptography.fernet import Fernet; "
-        "print(Fernet.generate_key().decode())\"",
+        severity=CheckSeverity.WARNING,
+        message="No settings encryption key yet — one will be persisted on first use",
+        detail=f"A key will be generated at {key_path()} (or set "
+        "SETTINGS_ENCRYPTION_KEY to manage it yourself). If that directory is "
+        "not writable, stored settings will not survive a restart.",
     )
 
 

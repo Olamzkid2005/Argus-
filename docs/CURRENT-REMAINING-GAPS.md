@@ -64,11 +64,14 @@ the surviving list, newest evidence first.
     failures included; a clean rebuild under one role is a manual step (§2).
 12. **Per-pass metrics and provider attribution.** No `assessment_passes` table or `pass_id`;
     `agent_decisions` has no `provider`/`model` column (`architecture/phase-5-metrics.md`).
-13. **Settings encryption is still ephemeral.** `argus-workers/database/settings_repository.py`
-    generates a key into `os.environ` when `SETTINGS_ENCRYPTION_KEY` is unset, and `_decrypt()`
-    swallows failures by returning the ciphertext; a second, unencrypted settings repository exists
-    at `database/repositories/settings_repository.py` with no shared callers. The preflight reports
-    it, `init` persists a key, but nothing forces the encrypted path.
+13. **Settings encryption key persistence.** Fixed: `database/settings_repository.py` now
+    resolves its key through `config/settings_key.py`, which uses `SETTINGS_ENCRYPTION_KEY`
+    when set and otherwise persists a generated Fernet key at
+    `<ARGUS_DATA_DIR or ~/.argus>/settings-encryption.key` (mode 0600, atomic first-writer-wins
+    creation). An existing key is never replaced, and a malformed key fails closed instead of
+    being regenerated. Remaining in this area: `_decrypt()` still swallows failures by returning
+    the ciphertext, and a second, unencrypted settings repository exists at
+    `database/repositories/settings_repository.py` with no shared callers.
 14. **TUI scope.** No settings route and no embedded terminal route; OpenCode branding remains in
     parts of the shell (§4).
 15. **Governance.** Signed authorization, reviewer sign-off, legal/licence review, retention

@@ -179,27 +179,62 @@ class TestPreflightReport:
 class TestCheckSettingsEncryptionKey:
     """Test _check_settings_encryption_key()."""
 
-    def test_key_set_returns_ok(self):
-        """When SETTINGS_ENCRYPTION_KEY is set, returns OK."""
+    def test_key_set_returns_ok(self, monkeypatch):
+        """When SETTINGS_ENCRYPTION_KEY is a valid Fernet key, returns OK."""
+        from cryptography.fernet import Fernet
+
         from runtime.preflight import CheckSeverity, _check_settings_encryption_key
 
-        os.environ["SETTINGS_ENCRYPTION_KEY"] = "test-key"
-        try:
-            result = _check_settings_encryption_key()
-            assert result.severity == CheckSeverity.OK
-            assert "is set" in result.message
-        finally:
-            del os.environ["SETTINGS_ENCRYPTION_KEY"]
+        monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", Fernet.generate_key().decode())
+        result = _check_settings_encryption_key()
+        assert result.severity == CheckSeverity.OK
+        assert "is set" in result.message
 
-    def test_key_missing_returns_error(self):
-        """When SETTINGS_ENCRYPTION_KEY is not set, returns ERROR."""
+    def test_key_missing_but_no_persisted_key_returns_warning(self, tmp_path, monkeypatch):
+        """Without an env key or a persisted key, returns WARNING (first run)."""
         from runtime.preflight import CheckSeverity, _check_settings_encryption_key
 
-        # Ensure it's not set
-        os.environ.pop("SETTINGS_ENCRYPTION_KEY", None)
+        monkeypatch.delenv("SETTINGS_ENCRYPTION_KEY", raising=False)
+        monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path))
+        result = _check_settings_encryption_key()
+        assert result.severity == CheckSeverity.WARNING
+        assert "persisted on first use" in result.message
+
+    def test_key_missing_but_persisted_key_returns_ok(self, tmp_path, monkeypatch):
+        """A valid persisted key is reported OK without the env var."""
+        from cryptography.fernet import Fernet
+
+        from runtime.preflight import CheckSeverity, _check_settings_encryption_key
+
+        monkeypatch.delenv("SETTINGS_ENCRYPTION_KEY", raising=False)
+        monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path))
+        (tmp_path / "settings-encryption.key").write_text(
+            Fernet.generate_key().decode() + "\n", encoding="utf-8"
+        )
+        result = _check_settings_encryption_key()
+        assert result.severity == CheckSeverity.OK
+        assert "Persisted settings key found" in result.message
+
+    def test_corrupted_persisted_key_returns_error(self, tmp_path, monkeypatch):
+        """An unreadable persisted key is an ERROR, never silently replaced."""
+        from runtime.preflight import CheckSeverity, _check_settings_encryption_key
+
+        monkeypatch.delenv("SETTINGS_ENCRYPTION_KEY", raising=False)
+        monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path))
+        key_file = tmp_path / "settings-encryption.key"
+        key_file.write_text("not-a-valid-fernet-key\n", encoding="utf-8")
         result = _check_settings_encryption_key()
         assert result.severity == CheckSeverity.ERROR
-        assert "not set" in result.message
+        assert key_file.read_text(encoding="utf-8") == "not-a-valid-fernet-key\n"
+
+    def test_invalid_env_key_returns_error(self, monkeypatch):
+        """A malformed SETTINGS_ENCRYPTION_KEY is an ERROR."""
+        from runtime.preflight import CheckSeverity, _check_settings_encryption_key
+
+        monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", "not-a-valid-fernet-key")
+        result = _check_settings_encryption_key()
+        assert result.severity == CheckSeverity.ERROR
+        assert "invalid" in result.message.lower()
 
 
 class TestCheckAuthCheckpointKey:
