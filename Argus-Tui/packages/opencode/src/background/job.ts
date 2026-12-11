@@ -1,6 +1,8 @@
 import { InstanceState } from "@/effect/instance-state"
 import { Identifier } from "@/id/id"
-import { Cause, Clock, Context, Deferred, Effect, Exit, Layer, Scope, SynchronizedRef } from "effect"
+import { DurableJobJournal } from "./journal"
+import { Log } from "@opencode-ai/core/util/log"
+import { Cause, Clock, Context, Deferred, Effect, Exit, Layer, Option, Scope, SynchronizedRef } from "effect"
 
 export type Status = "running" | "completed" | "error" | "cancelled"
 
@@ -29,6 +31,8 @@ type Active = {
 type State = {
   jobs: SynchronizedRef.SynchronizedRef<Map<string, Active>>
   scope: Scope.Scope
+  /** Ids this service started; instance shutdown only touches its own work. */
+  owned: Set<string>
 }
 
 type FinishResult = {
@@ -42,6 +46,13 @@ export type StartInput = {
   type: string
   title?: string
   metadata?: Record<string, unknown>
+  /** Parent job id when this job was spawned by another background job. */
+  parentId?: string
+  /**
+   * Explicitly resume an interrupted journal row after the caller has verified
+   * it is safe. Never set implicitly: a recovered job is not replayed.
+   */
+  resume?: { verification: string }
   run: Effect.Effect<string, unknown>
 }
 
@@ -60,6 +71,21 @@ export type WaitResult = {
   timedOut: boolean
 }
 
+/**
+ * Raised when a start would duplicate or replay an existing durable job.
+ * Failing closed is deliberate: the caller must explicitly resume instead.
+ */
+export class JobConflictError extends Error {
+  constructor(
+    readonly id: string,
+    readonly status: string,
+    message: string,
+  ) {
+    super(message)
+    this.name = "JobConflictError"
+  }
+}
+
 export interface Interface {
   readonly list: () => Effect.Effect<Info[]>
   readonly get: (id: string) => Effect.Effect<Info | undefined>
@@ -67,6 +93,16 @@ export interface Interface {
   readonly extend: (input: ExtendInput) => Effect.Effect<boolean>
   readonly wait: (input: WaitInput) => Effect.Effect<WaitResult>
   readonly cancel: (id: string) => Effect.Effect<Info | undefined>
+  /**
+   * Mark every running job owned by this process as interrupted in the
+   * journal. Call on graceful shutdown, before the process exits.
+   */
+  readonly shutdown: () => Effect.Effect<number>
+  /**
+   * Discover unfinished jobs from previous processes. Never replays them:
+   * running jobs whose owner is gone become `interrupted`.
+   */
+  readonly recover: () => Effect.Effect<DurableJobJournal.RecoveryResult[]>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/BackgroundJob") {}
@@ -83,21 +119,109 @@ function errorText(error: unknown) {
   return String(error)
 }
 
+function infoFromRecord(record: DurableJobJournal.JobRecord): Info {
+  const status: Status =
+    record.status === "failed"
+      ? "error"
+      : record.status === "running"
+        ? "running"
+        : record.status === "completed"
+          ? "completed"
+          : "cancelled"
+  return {
+    id: record.id,
+    type: record.type,
+    title: record.title,
+    status,
+    started_at: record.startedAt ?? record.timeCreated,
+    completed_at: record.completedAt,
+    output: record.output,
+    error: record.error,
+    metadata: record.metadata,
+  }
+}
+
+const logJournalFailure = (cause: Cause.Cause<unknown>) =>
+  Effect.sync(() => {
+    Log.Default.warn("durable job journal write failed", { cause: Cause.pretty(cause) })
+  })
+
+const metaString = (metadata: Record<string, unknown> | undefined, key: string) => {
+  const value = metadata?.[key]
+  return typeof value === "string" ? value : undefined
+}
+
 export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
+    const journal = Option.getOrUndefined(yield* Effect.serviceOption(DurableJobJournal.Service))
+
+    /** Journal a value-producing transition, returning the fallback when no journal is installed. */
+    const persist = <A>(fallback: A, effect: (journal: DurableJobJournal.Interface) => Effect.Effect<A, unknown>) =>
+      journal ? effect(journal).pipe(Effect.tapCause(logJournalFailure)) : Effect.succeed(fallback)
+
+    /**
+     * Best-effort write used after execution finished or during teardown.
+     * Returns whether the journal write completed without error; the boolean
+     * result of the transition itself is intentionally not conflated with it.
+     */
+    const attempt = (effect: (journal: DurableJobJournal.Interface) => Effect.Effect<unknown, unknown>) =>
+      journal
+        ? effect(journal).pipe(
+            Effect.as(true),
+            Effect.catchCause((cause) => logJournalFailure(cause).pipe(Effect.as(false))),
+          )
+        : Effect.succeed(true)
+
+    // Discover work left behind by previous processes before this service
+    // hands out any new job. Failure is fatal: starting work without knowing
+    // what was already running is how duplicates happen.
+    const recovered = journal
+      ? yield* journal.recover().pipe(Effect.tapCause(logJournalFailure), Effect.orDie)
+      : []
+    const changed = recovered.filter((result) => result.action === "interrupted" || result.action === "abandoned")
+    if (changed.length > 0) {
+      Log.Default.info("durable job recovery", {
+        recovered: changed.map((result) => ({ id: result.job.id, action: result.action, reason: result.reason })),
+      })
+    }
+
     const state = yield* InstanceState.make<State>(
       Effect.fn("BackgroundJob.state")(function* () {
-        return {
+        const s: State = {
           jobs: yield* SynchronizedRef.make(new Map()),
           scope: yield* Scope.Scope,
+          owned: new Set<string>(),
         }
+        // Scope teardown is the graceful path (instance disposal, worker
+        // shutdown). Abrupt termination is handled by recovery on next start.
+        yield* Effect.addFinalizer(() =>
+          Effect.forEach(
+            [...s.owned],
+            (id) => attempt((journal) => journal.interrupt(id, "instance disposed while the job was running")),
+            { discard: true },
+          ).pipe(Effect.asVoid),
+        )
+        return s
       }),
     )
 
+    const shutdown = Effect.fn("BackgroundJob.shutdown")(function* () {
+      if (!journal) return 0
+      return yield* journal.interruptOwned("process shut down while the job was running").pipe(
+        Effect.tapCause(logJournalFailure),
+        Effect.catchCause(() => Effect.succeed(0)),
+      )
+    })
+
+    const recover = Effect.fn("BackgroundJob.recover")(function* () {
+      if (!journal) return []
+      return yield* journal.recover().pipe(Effect.tapCause(logJournalFailure), Effect.orDie)
+    })
+
     const settle = Effect.fn("BackgroundJob.settle")(function* (
       id: string,
-      token: object,
+      jobToken: object,
       sequence: number,
       exit: Exit.Exit<string, unknown>,
     ) {
@@ -106,7 +230,7 @@ export const layer = Layer.effect(
       const result = yield* SynchronizedRef.modify(s.jobs, (jobs): readonly [FinishResult, Map<string, Active>] => {
         const job = jobs.get(id)
         if (!job) return [{}, jobs]
-        if (job.token !== token) return [{}, jobs]
+        if (job.token !== jobToken) return [{}, jobs]
         if (job.info.status !== "running") return [{ info: snapshot(job) }, jobs]
         const pending = job.pending - 1
         const output =
@@ -135,6 +259,27 @@ export const layer = Layer.effect(
         }
         return [{ info: snapshot(next), done: job.done, scope: job.scope }, new Map(jobs).set(id, next)]
       })
+      // Persist the terminal row BEFORE waking waiters: `wait()` resolving
+      // while the durable row is still `running` would let a crash + recovery
+      // report a finished job as interrupted. `attempt` never fails, so a
+      // journal error still cannot break execution.
+      if (result.scope && result.info) {
+        const info = result.info
+        const interrupted = Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+        const persisted =
+          info.status === "completed"
+            ? yield* attempt((journal) => journal.complete({ id, output: info.output }))
+            : info.status === "error"
+              ? yield* attempt((journal) => journal.fail({ id, error: info.error ?? "unknown error" }))
+              : yield* attempt((journal) =>
+                  interrupted
+                    ? journal.interrupt(id, "execution was interrupted")
+                    : journal.cancel(id),
+                )
+        // Keep the id in `owned` when persistence failed so a later shutdown
+        // still tries to record the interruption.
+        if (persisted) s.owned.delete(id)
+      }
       if (result.info && result.done) yield* Deferred.succeed(result.done, result.info).pipe(Effect.ignore)
       if (result.scope) {
         yield* Scope.close(result.scope, Exit.void).pipe(Effect.forkIn(s.scope, { startImmediately: true }))
@@ -145,14 +290,14 @@ export const layer = Layer.effect(
     const fork = Effect.fn("BackgroundJob.fork")(function* (
       scope: Scope.Scope,
       id: string,
-      token: object,
+      jobToken: object,
       sequence: number,
       run: Effect.Effect<string, unknown>,
     ) {
       return yield* run.pipe(
         Effect.matchCauseEffect({
-          onSuccess: (output) => settle(id, token, sequence, Exit.succeed(output)),
-          onFailure: (cause) => settle(id, token, sequence, Exit.failCause(cause)),
+          onSuccess: (output) => settle(id, jobToken, sequence, Exit.succeed(output)),
+          onFailure: (cause) => settle(id, jobToken, sequence, Exit.failCause(cause)),
         }),
         Effect.asVoid,
         Effect.forkIn(scope, { startImmediately: true }),
@@ -171,21 +316,83 @@ export const layer = Layer.effect(
       return snapshot(job)
     })
 
-    const start: Interface["start"] = Effect.fn("BackgroundJob.start")(function* (input) {
+    const start: Interface["start"] = Effect.fn("BackgroundJob.start")(function* (input: StartInput) {
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const s = yield* InstanceState.get(state)
           const id = input.id ?? Identifier.ascending("job")
           const started_at = yield* Clock.currentTimeMillis
           const done = yield* Deferred.make<Info>()
+          const metadata = input.metadata
+
           return yield* SynchronizedRef.modifyEffect(
             s.jobs,
             Effect.fnUntraced(function* (jobs) {
               const existing = jobs.get(id)
               if (existing?.info.status === "running") return [snapshot(existing), jobs] as const
+
+              if (journal) {
+                // Journal before execution: a job that runs must already have
+                // a row, so a crash can never leave an untracked job behind.
+                yield* persist<void>(undefined, (journal) =>
+                  journal
+                    .create({
+                      id,
+                      type: input.type,
+                      title: input.title,
+                      metadata,
+                      parentId: input.parentId ?? metaString(metadata, "parentJobId"),
+                      sessionId: metaString(metadata, "sessionId"),
+                      parentSessionId: metaString(metadata, "parentSessionId"),
+                    })
+                    .pipe(Effect.asVoid),
+                ).pipe(Effect.orDie)
+
+                const current = yield* persist<DurableJobJournal.JobRecord | undefined>(undefined, (journal) =>
+                  journal.get(id),
+                ).pipe(Effect.orDie)
+
+                if (input.resume && current?.status === "interrupted") {
+                  const resumed = yield* persist(false, (journal) =>
+                    journal.resume({ id, verification: input.resume?.verification ?? "" }),
+                  ).pipe(Effect.orDie)
+                  if (!resumed) {
+                    return yield* Effect.die(
+                      new JobConflictError(
+                        id,
+                        current.status,
+                        `job ${id} cannot be resumed: verification was rejected or the retry limit was reached`,
+                      ),
+                    )
+                  }
+                }
+
+                // A job this process already knows may be deliberately
+                // restarted after it finished. A job discovered only in the
+                // journal must be freshly queued or explicitly resumed.
+                const claimed = yield* persist(true, (journal) =>
+                  journal.markRunning({ id, allowRestart: existing !== undefined }),
+                ).pipe(Effect.orDie)
+                if (!claimed) {
+                  const latest = yield* persist<DurableJobJournal.JobRecord | undefined>(undefined, (journal) =>
+                    journal.get(id),
+                  ).pipe(Effect.orDie)
+                  return yield* Effect.die(
+                    new JobConflictError(
+                      id,
+                      latest?.status ?? "missing",
+                      latest?.status === "running"
+                        ? `job ${id} is already running`
+                        : `job ${id} is ${latest?.status ?? "missing"}; recovery requires an explicit verified resume`,
+                    ),
+                  )
+                }
+              }
+
               const scope = yield* Scope.fork(s.scope, "parallel")
-              const token = {}
-              yield* fork(scope, id, token, 0, restore(input.run))
+              const jobToken = {}
+              s.owned.add(id)
+              yield* fork(scope, id, jobToken, 0, restore(input.run))
               const job = {
                 info: {
                   id,
@@ -193,11 +400,11 @@ export const layer = Layer.effect(
                   title: input.title,
                   status: "running" as const,
                   started_at,
-                  metadata: input.metadata,
+                  metadata,
                 },
                 done,
                 scope,
-                token,
+                token: jobToken,
                 pending: 1,
                 next: 1,
               }
@@ -208,7 +415,7 @@ export const layer = Layer.effect(
       )
     })
 
-    const extend: Interface["extend"] = Effect.fn("BackgroundJob.extend")(function* (input) {
+    const extend: Interface["extend"] = Effect.fn("BackgroundJob.extend")(function* (input: ExtendInput) {
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const s = yield* InstanceState.get(state)
@@ -232,7 +439,7 @@ export const layer = Layer.effect(
       )
     })
 
-    const wait: Interface["wait"] = Effect.fn("BackgroundJob.wait")(function* (input) {
+    const wait: Interface["wait"] = Effect.fn("BackgroundJob.wait")(function* (input: WaitInput) {
       const job = (yield* SynchronizedRef.get((yield* InstanceState.get(state)).jobs)).get(input.id)
       if (!job) return { timedOut: false }
       if (job.info.status !== "running") return { info: snapshot(job), timedOut: false }
@@ -243,35 +450,54 @@ export const layer = Layer.effect(
       return { info: snapshot(job), timedOut: true }
     })
 
-    const cancel: Interface["cancel"] = Effect.fn("BackgroundJob.cancel")(function* (id) {
+    const cancel: Interface["cancel"] = Effect.fn("BackgroundJob.cancel")(function* (id: string) {
       const completed_at = yield* Clock.currentTimeMillis
-      const result = yield* SynchronizedRef.modify(
-        (yield* InstanceState.get(state)).jobs,
-        (jobs): readonly [FinishResult, Map<string, Active>] => {
-          const job = jobs.get(id)
-          if (!job) return [{}, jobs]
-          if (job.info.status !== "running") return [{ info: snapshot(job) }, jobs]
-          const next = {
-            ...job,
-            pending: 0,
-            info: {
-              ...job.info,
-              status: "cancelled" as const,
-              completed_at,
-            },
-          }
-          return [{ info: snapshot(next), done: job.done, scope: job.scope }, new Map(jobs).set(id, next)]
-        },
-      )
+      const s = yield* InstanceState.get(state)
+      const result = yield* SynchronizedRef.modify(s.jobs, (jobs): readonly [FinishResult, Map<string, Active>] => {
+        const job = jobs.get(id)
+        if (!job) return [{}, jobs]
+        if (job.info.status !== "running") return [{ info: snapshot(job) }, jobs]
+        const next = {
+          ...job,
+          pending: 0,
+          info: {
+            ...job.info,
+            status: "cancelled" as const,
+            completed_at,
+          },
+        }
+        return [{ info: snapshot(next), done: job.done, scope: job.scope }, new Map(jobs).set(id, next)]
+      })
+      // Same ordering as settle(): persist before waking waiters and before
+      // closing the scope, so a returned cancellation is already durable.
+      if (result.scope && result.info) {
+        if (yield* attempt((journal) => journal.cancel(id))) s.owned.delete(id)
+      }
       if (result.info && result.done) yield* Deferred.succeed(result.done, result.info).pipe(Effect.ignore)
       if (result.scope) yield* Scope.close(result.scope, Exit.void)
-      return result.info
+      if (result.info) return result.info
+
+      if (!journal) return undefined
+      const current = yield* persist<DurableJobJournal.JobRecord | undefined>(undefined, (journal) =>
+        journal.get(id),
+      ).pipe(Effect.catchCause((cause) => logJournalFailure(cause).pipe(Effect.as(undefined))))
+      if (!current) return undefined
+      if (current.status === "cancelled") return infoFromRecord(current)
+      // A running job belongs to another live process; this service cannot
+      // stop it and must not pretend it was cancelled. Queued and interrupted
+      // work has no live execution to stop.
+      if (current.status === "running" || current.status === "completed" || current.status === "failed") return undefined
+      if (!(yield* attempt((journal) => journal.cancel(id)))) return undefined
+      const row = yield* persist<DurableJobJournal.JobRecord | undefined>(undefined, (journal) =>
+        journal.get(id),
+      ).pipe(Effect.catchCause((cause) => logJournalFailure(cause).pipe(Effect.as(undefined))))
+      return row ? infoFromRecord(row) : undefined
     })
 
-    return Service.of({ list, get, start, extend, wait, cancel })
+    return Service.of({ list, get, start, extend, wait, cancel, shutdown, recover })
   }),
 )
 
-export const defaultLayer = layer
+export const defaultLayer = layer.pipe(Layer.provide(DurableJobJournal.defaultLayer))
 
 export * as BackgroundJob from "./job"

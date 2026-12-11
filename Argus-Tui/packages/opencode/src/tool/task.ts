@@ -255,6 +255,7 @@ export const TaskTool = Tool.define(
           type: id,
           title: params.description,
           metadata,
+          parentId: ctx.sessionID,
           run: runTask(),
         })
         yield* background.wait({ id: info.id }).pipe(
