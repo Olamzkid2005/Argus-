@@ -234,6 +234,19 @@ class TestBuildToolProcessEnv:
         assert env["PLAYWRIGHT_BROWSERS_PATH"] == "/browsers"
         assert parent == before
 
+    def test_explicitly_empty_git_policy_survives_nested_child_env(self):
+        parent = {
+            "PATH": "/usr/bin",
+            "ARGUS_GIT_HOST_POLICY": "allowlist",
+            "ARGUS_ALLOWED_GIT_HOSTS": "",
+        }
+
+        env = tool_utils.build_tool_process_env(environ=parent)
+
+        assert env["ARGUS_GIT_HOST_POLICY"] == "allowlist"
+        assert "ARGUS_ALLOWED_GIT_HOSTS" in env
+        assert env["ARGUS_ALLOWED_GIT_HOSTS"] == ""
+
 
 class TestToolLaunchability:
     """Launcher prerequisites: interpreter, script and engine, distinct.

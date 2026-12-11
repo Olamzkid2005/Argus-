@@ -120,18 +120,35 @@ class GitSSRFConfig:
 
     @classmethod
     def from_env(cls) -> "GitSSRFConfig":
-        base = cls()
-        extra = os.getenv("ARGUS_ALLOWED_GIT_HOSTS", "")
-        if extra.strip():
-            extra_hosts = tuple(
-                sorted(h.strip() for h in extra.split(",") if h.strip())
-            )
-            return cls(
-                host_allowlist=tuple(
-                    sorted(set(base.host_allowlist) | set(extra_hosts))
+        """Legacy direct-env construction.
+
+        Presence of ``ARGUS_GIT_HOST_POLICY`` is the explicit-policy marker.
+        When it is absent this remains the old defaults-plus-hosts behavior;
+        when present, an empty ``ARGUS_ALLOWED_GIT_HOSTS`` means no custom
+        hosts at all and must not imply an absent override.
+        """
+        if "ARGUS_GIT_HOST_POLICY" not in os.environ:
+            base = cls()
+            extra = os.getenv("ARGUS_ALLOWED_GIT_HOSTS", "")
+            if extra.strip():
+                extra_hosts = tuple(
+                    sorted(h.strip() for h in extra.split(",") if h.strip())
                 )
-            )
-        return base
+                return cls(
+                    host_allowlist=tuple(
+                        sorted(set(base.host_allowlist) | set(extra_hosts))
+                    )
+                )
+            return base
+
+        if os.getenv("ARGUS_GIT_HOST_POLICY", "").strip() == "allow_all":
+            return cls(host_allowlist=())
+        extra = os.getenv("ARGUS_ALLOWED_GIT_HOSTS", "")
+        extra_hosts = tuple(sorted(h.strip() for h in extra.split(",") if h.strip()))
+        base = cls()
+        return cls(
+            host_allowlist=tuple(sorted(set(base.host_allowlist) | set(extra_hosts)))
+        )
 
     @classmethod
     def from_config(cls, config_manager: object | None = None) -> "GitSSRFConfig":
@@ -158,11 +175,22 @@ class GitSSRFConfig:
         else:
             cm = config_manager
 
-        policy = cm.get("security.git_host_policy", "allowlist")
+        # The TS runtime forwards its resolved policy in the worker environment
+        # (ARGUS_GIT_HOST_POLICY / ARGUS_ALLOWED_GIT_HOSTS). This worker reads a
+        # different YAML file, so presence—not non-emptiness—must select env:
+        # an explicitly forwarded empty host list means curated defaults only
+        # and must not fall back to this worker YAML's extra hosts.
+        forwarded = "ARGUS_GIT_HOST_POLICY" in os.environ
+        env_policy = os.getenv("ARGUS_GIT_HOST_POLICY", "").strip()
+        policy = env_policy if forwarded else cm.get("security.git_host_policy", "allowlist")
         if policy == "allow_all":
             return cls(host_allowlist=())  # Empty tuple = allow all
 
-        extra_hosts = cm.get("security.allowed_git_hosts", [])
+        if forwarded:
+            env_hosts = os.getenv("ARGUS_ALLOWED_GIT_HOSTS", "")
+            extra_hosts = [h.strip() for h in env_hosts.split(",") if h.strip()]
+        else:
+            extra_hosts = cm.get("security.allowed_git_hosts", [])
         base = cls()  # Get defaults
         merged = tuple(sorted(set(base.host_allowlist) | set(extra_hosts)))
         return cls(host_allowlist=merged)

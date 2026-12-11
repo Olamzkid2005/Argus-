@@ -1327,7 +1327,18 @@ export function Prompt(props: PromptProps) {
                   })
                 }
               })()
+            } else if (cmdName === "config" && !arg.split(/\s+/).includes("--cli")) {
+              // Bare /config opens the interactive settings overlay instead of
+              // posting a text answer. `/config <query>` opens it with the
+              // search prefilled; `/config --cli` keeps the text listing.
+              const { showConfigDialog } = await import("@/argus/tui/config-dialog")
+              showConfigDialog(dialog, arg || undefined)
             } else {
+              // `/config --cli [filter]`: the flag selects the text listing and
+              // is not itself a search filter.
+              const handlerArg = cmdName === "config"
+                ? arg.split(/\s+/).filter((token) => token !== "--cli").join(" ")
+                : arg
               // Unlike assessments, these commands answer by posting their
               // output into the session. On the home route nothing else
               // navigates there, so the output used to land in a session the
@@ -1344,7 +1355,7 @@ export function Prompt(props: PromptProps) {
               })
               void (async () => {
                 try {
-                  const output = await argusCmd.handler(arg)
+                  const output = await argusCmd.handler(handlerArg)
                   void sdk.client.session.prompt({
                     sessionID,
                     ...selectedModel,

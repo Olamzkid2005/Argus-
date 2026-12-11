@@ -26,6 +26,7 @@ export interface ScopeConfig {
     blocked_targets?: string[];
     /** If true, requires user confirmation before running assessment on a new target */
     require_confirmation?: boolean;
+    configuration_state?: ScopeConfigurationState;
 }
 export interface SecurityConfig {
     allowed_git_hosts: string[];
@@ -56,10 +57,15 @@ export interface ValidationResult {
  * default + configured allowlist (exact match or subdomain match).
  */
 export declare function isGitHostAllowed(host: string, config?: GitHostPolicy): boolean;
+export type ScopeConfigurationState = "unconfigured" | "configured" | "fail_closed";
 export declare class TargetValidator {
     private config;
     private loaded;
+    private configurationState;
+    private explicit;
     constructor(config?: Partial<SecurityConfig>);
+    get scopeConfigurationState(): ScopeConfigurationState;
+    invalidate(): void;
     /**
      * Load scope/security configuration from argus.config.yaml.
      * Falls back to defaults if the file is missing or malformed.

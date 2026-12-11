@@ -1,6 +1,6 @@
 import { mkdir, writeFile, readdir, stat, unlink, rmdir, chmod } from "fs/promises"
 import { join, extname } from "path"
-import { existsSync } from "fs"
+import { existsSync, readFileSync } from "fs"
 import { createHash, randomBytes } from "crypto"
 import type { ChainOfCustodyContext, EvidenceManifest, ArtifactEntry } from "./types"
 import { buildManifest, type ManifestBuildOptions } from "./custody"
@@ -282,6 +282,68 @@ export class EvidenceCollector {
     }
   }
 
+  /**
+   * Whether an artifact at `confidence` should be captured.
+   *
+   * evidence.capture_threshold is the minimum confidence worth storing: a
+   * LOW-threshold engagement keeps everything, a CONFIRMED one keeps only
+   * confirmed findings. Callers that know a finding's confidence gate on this
+   * so the setting changes real capture behavior.
+   */
+  shouldCapture(confidence: Confidence): boolean {
+    return confidence >= this.config.capture_threshold
+  }
+
+  /** Whether browser video capture is enabled (evidence.capture_video). */
+  get capturesVideo(): boolean {
+    return this.config.capture_video
+  }
+
+  /** Whether HAR recording/ingestion is enabled (evidence.capture_har). */
+  get capturesHar(): boolean {
+    return this.config.capture_har
+  }
+
+  /** Evidence settings callers need when configuring a browser context. */
+  get captureConfig(): CollectorConfig {
+    return { ...this.config }
+  }
+
+  /**
+   * Persist a Playwright video file through the same storage-limit and
+   * optional encryption lifecycle as other artifacts. The video is copied,
+   * never moved, so the producing context/page remains owner of its temp file
+   * until normal browser cleanup.
+   */
+  async saveVideo(engagementId: string, findingId: string, videoPath: string): Promise<ArtifactEntry> {
+    this.validateId(engagementId, "engagementId")
+    this.validateId(findingId, "findingId")
+    if (!this.config.capture_video) throw new Error("Video capture is disabled by evidence.capture_video")
+    if (!(await this.checkStorageLimit(engagementId))) throw new Error(`Storage limit exceeded for engagement ${engagementId}`)
+    const encrypted = this._isEncrypted()
+    const plaintext = readFileSync(videoPath)
+    const dir = join(this.baseDir, engagementId, "artifacts", findingId, "videos")
+    await this.ensureDir(dir)
+    const fileName = `video-${Date.now()}-${randomBytes(4).toString("hex")}.webm`
+    const filePath = join(dir, fileName)
+    const relativePath = join("videos", fileName)
+
+    if (encrypted) {
+      const masterKey = this._getMasterKey()!
+      const fileId = EncryptedFileHandle.fileIdFromPath(relativePath)
+      EncryptedFileHandle.writeEncrypted(filePath, plaintext, masterKey, this.encryptionEngagementId!, fileId)
+    } else {
+      await writeFile(filePath, plaintext, { mode: 0o600 })
+    }
+
+    return {
+      path: relativePath,
+      hash: createHash("sha256").update(plaintext).digest("hex"),
+      type: "video" as const,
+      size_bytes: plaintext.length,
+    }
+  }
+
   async captureScreenshot(engagementId: string, findingId: string, screenshotBuffer: Buffer): Promise<ArtifactEntry> {
     this.validateId(engagementId, "engagementId")
     this.validateId(findingId, "findingId")
@@ -325,6 +387,10 @@ export class EvidenceCollector {
   async ingestHarFiles(engagementId: string, findingId: string, harDir: string): Promise<ArtifactEntry[]> {
     this.validateId(engagementId, "engagementId")
     this.validateId(findingId, "findingId")
+
+    // evidence.capture_har: HAR ingestion is opt-in, so the documented
+    // setting actually decides whether archives are stored.
+    if (!this.config.capture_har) return []
 
     if (!existsSync(harDir)) {
       return []

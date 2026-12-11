@@ -86,7 +86,7 @@ Inside the interactive TUI (launched with `argus` or `bun dev`):
 | `/report [id]` | Generate report |
 | `/tools` | Show registered MCP tools |
 | `/workflows` | Show workflow definitions |
-| `/config` | Show configuration |
+| `/config` | Edit configuration in place (`/config <query>` filters, `/config --cli` prints) |
 | `/spec [list\|stats]` | Inspect the SPEC experience catalogue (read-only; delegates to the Python SPEC CLI) |
 | `/encryption` (alias `/encrypt`) | Show or change encryption at rest |
 | `/help` (alias `/?`) | Show all commands |

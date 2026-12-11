@@ -9,9 +9,8 @@
  * Precedence (future):  CLI flags > Env vars > Project config > User config > Defaults
  * Current: Project config only (feature flags + evidence settings).
  */
-import { join } from "path"
-import { StoragePaths } from "../storage/paths"
 import { existsSync, readFileSync } from "fs"
+import { projectConfigPath, userConfigPath } from "./paths"
 import { z } from "zod"
 import { parse as YAML } from "yaml"
 import { Confidence } from "../shared/types"
@@ -87,10 +86,18 @@ const ArgusConfigSchema = z.object({
 })
 
 export type ArgusConfig = z.infer<typeof ArgusConfigSchema>
+/** The parsed YAML shape, before defaults are applied. */
+export type Parsed = z.input<typeof ArgusConfigSchema>
 
 export class ConfigLoader {
-  static readonly PROJECT_CONFIG_PATH = join(process.cwd(), "argus.config.yaml")
-  static readonly USER_CONFIG_PATH = StoragePaths.config
+  /** <project root>/argus.config.yaml, resolved by config/paths. */
+  static get PROJECT_CONFIG_PATH(): string {
+    return projectConfigPath()
+  }
+  /** ~/.argus/config.yaml (honours ARGUS_DATA_DIR), resolved by config/paths. */
+  static get USER_CONFIG_PATH(): string {
+    return userConfigPath()
+  }
 
   /**
    * Load and validate config from project config file.
@@ -102,12 +109,63 @@ export class ConfigLoader {
   }
 
   /**
+   * The effective evidence settings: user config under project config, each
+   * validated by EvidenceConfigSchema. Project wins entry by entry, matching
+   * the documented precedence (evidence has no env/CLI override).
+   *
+   * The files are read raw and merged before the schema is applied: parsing
+   * each file first fills every missing field with a default, and those
+   * defaults would then overwrite values the user file explicitly set.
+   * A malformed file throws rather than silently falling back.
+   */
+  static loadEvidenceConfig(): NonNullable<ArgusConfig["evidence"]> {
+    const merged = {
+      ...ConfigLoader.readRaw(ConfigLoader.USER_CONFIG_PATH).evidence,
+      ...ConfigLoader.readRaw(ConfigLoader.PROJECT_CONFIG_PATH).evidence,
+    }
+    return EvidenceConfigSchema.parse(merged)
+  }
+
+  /**
    * Load and validate config from user config file.
    * Returns defaults if file is missing or unparseable.
    * Throws ZodError if the file exists but has structurally invalid fields.
    */
   static loadUserConfig(): ArgusConfig {
     return ConfigLoader.loadFrom(ConfigLoader.USER_CONFIG_PATH)
+  }
+
+  /**
+   * Validate an already-parsed config object with the same schema loadFrom
+   * uses. The /config overlay checks an edited YAML tree with this before it
+   * writes it, so an invalid value can never reach disk.
+   */
+  static parse(value: unknown): ArgusConfig {
+    return ArgusConfigSchema.parse(value ?? {})
+  }
+
+  /**
+   * Read and parse a config file without applying schema defaults.
+   *
+   * The /config overlay resolves precedence per key, so it must see only the
+   * entries a file actually sets: a defaulted value from the project file
+   * would otherwise mask a real user value below it.
+   *
+   * Missing files return {}. Existing files with YAML syntax errors throw:
+   * silently treating a broken security/evidence file as empty would mask
+   * the same failure loadEvidenceConfig documents as an error and could let
+   * defaults replace an operator's intended stricter values.
+   */
+  static readRaw(path: string): Parsed {
+    if (!existsSync(path)) return {}
+    let parsed: unknown
+    try {
+      parsed = YAML(readFileSync(path, "utf-8"))
+    } catch (err) {
+      throw new Error(`Could not parse ${path}: ${(err as Error).message}`)
+    }
+    if (typeof parsed !== "object" || parsed === null) return {}
+    return parsed as Parsed
   }
 
   /**

@@ -1,8 +1,10 @@
 import { describe, it, expect } from "bun:test"
 import { resolve } from "path"
 
-// Resolve the YAML path using process.cwd() (bun test runs from package root)
-const yamlPath = resolve(process.cwd(), "src/argus/workflows/tool-definitions.yaml")
+// Resolve from this file, not process.cwd(): cwd is process-global and another
+// test file in the same bun run can change it, which silently pointed this at a
+// non-existent path and made every version check come back empty.
+const yamlPath = resolve(import.meta.dir, "../../../../src/argus/workflows/tool-definitions.yaml")
 
 describe("parseSemver", () => {
   it("parses standard semver 1.2.3", async () => {

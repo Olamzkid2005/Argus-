@@ -6,6 +6,7 @@ import { EvidenceCollector } from "../evidence/collector"
 import { verifyPackage } from "../evidence/integrity"
 import { StoragePaths } from "../storage/paths"
 import { EncryptionManager } from "../storage/encryption"
+import { ConfigLoader } from "../config/loader"
 import type { IntegrityReport } from "../evidence/types"
 
 /**
@@ -167,13 +168,17 @@ export async function evidenceCommand(
       }
       const engagements = store.listEngagements()
       let totalPruned = 0
+      // An explicit day argument still wins; otherwise the collector falls
+      // back to the configured evidence.retention_days.
+      const configured = ConfigLoader.loadEvidenceConfig()
+      const effectiveDays = args[0] ? retentionDays : configured.retention_days
       for (const eng of engagements) {
-        const collector = overrides?.collector ?? new EvidenceCollector(evidenceBaseDir)
-        const pruned = await collector.pruneEngagement(eng.id, retentionDays)
+        const collector = overrides?.collector ?? new EvidenceCollector(evidenceBaseDir, configured)
+        const pruned = await collector.pruneEngagement(eng.id, args[0] ? retentionDays : undefined)
         totalPruned += pruned
-        store.appendAuditLog(eng.id, "EVIDENCE_PRUNE", `Pruned ${pruned} artifact(s) older than ${retentionDays} days`)
+        store.appendAuditLog(eng.id, "EVIDENCE_PRUNE", `Pruned ${pruned} artifact(s) older than ${effectiveDays} days`)
       }
-      lines.push(`Pruned ${totalPruned} artifact(s) older than ${retentionDays} days across ${engagements.length} engagement(s)`)
+      lines.push(`Pruned ${totalPruned} artifact(s) older than ${effectiveDays} days across ${engagements.length} engagement(s)`)
       break
     }
 

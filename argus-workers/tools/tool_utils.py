@@ -138,6 +138,11 @@ OPERATIONAL_ENV_VARS: tuple[str, ...] = (
     "ARGUS_BLOCKED_TARGETS",
     "ARGUS_ALLOW_INTERNAL_TARGETS",
     "ARGUS_ALLOW_UNSCOPED",
+    # The exact TS-resolved git policy. Presence matters: an explicitly empty
+    # hosts value must survive nested subprocess launches and must not be
+    # omitted merely because it has no entries.
+    "ARGUS_GIT_HOST_POLICY",
+    "ARGUS_ALLOWED_GIT_HOSTS",
 )
 
 #: Names that identify a credential. Undeclared ones are never inherited, and
@@ -221,9 +226,11 @@ def env_for_declared_vars(
 
     values: dict[str, str] = {}
     for var in declared:
-        value = source.get(var)
-        if value:
-            values[var] = value
+        # Presence, even with an empty value, is the contract for policy-like
+        # settings. Copying only non-empty strings would erase an explicitly
+        # empty forwarding value before a nested child can observe it.
+        if var in source:
+            values[var] = str(source[var])
     return values
 
 
@@ -256,12 +263,22 @@ def build_tool_process_env(
     for name in OPERATIONAL_ENV_VARS:
         if is_sensitive_env_name(name):
             continue
-        value = source.get(name)
-        if value:
-            env[name] = value
+        # Preserve explicitly set empty operational values (not merely truthy
+        # ones), especially policy forwarding markers whose presence is data.
+        if name in source:
+            env[name] = str(source[name])
     env.update(env_for_declared_vars(required_env, optional_env, dict(source)))
     if overrides:
-        env.update({str(k): str(v) for k, v in overrides.items() if v})
+        # Presence-valued policy overrides are applied even when empty; every
+        # other empty override remains absent, preserving prior behavior.
+        env.update(
+            {
+                str(k): str(v)
+                for k, v in overrides.items()
+                if v is not None
+                and (str(v) != "" or str(k) in {"ARGUS_GIT_HOST_POLICY", "ARGUS_ALLOWED_GIT_HOSTS"})
+            }
+        )
     return env
 
 

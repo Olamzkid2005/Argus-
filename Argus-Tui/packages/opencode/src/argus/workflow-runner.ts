@@ -20,7 +20,10 @@ import { ConfidenceEngine } from "./engagement/confidence"
 import { selectVerificationCandidates } from "./engagement/verification-candidates"
 import { goalConclusionForFinding, verificationAccounting } from "./engagement/goal-conclusion"
 import { mergeFinding } from "./engagement/finding-identity"
-import { FeatureFlags, Feature } from "./config/feature-flags"
+import { resolveFeatureFlags, Feature } from "./config/feature-flags"
+import { ConfigLoader } from "./config/loader"
+import { EvidenceCollector } from "./evidence/collector"
+import { StoragePaths } from "./storage/paths"
 import { detectTargetType, detectAuthState } from "./planner/strategy"
 import { synthesizeHypotheses } from "./planner/replan-rules"
 import { collectSkillIds } from "./skills/planner-bridge"
@@ -583,6 +586,7 @@ export class WorkflowRunner {
     emit({ type: "verification_start", phaseId: "", total: toVerify.length })
 
     const runner = new VerificationRunner()
+    const evidenceCollector = new EvidenceCollector(StoragePaths.evidenceDir, ConfigLoader.loadEvidenceConfig())
     // Verification reuses the run's authenticated browser, so the engine is
     // authorized for the engagement target's origin only (Stage 3.2 item 2).
     const engine = new PlaywrightEngine({ allowedTargets: scopeEntriesFor(target) })
@@ -616,7 +620,7 @@ export class WorkflowRunner {
             scenario = new StoredXSSVerifier(
               engine,
               plan,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
               { payloadTemplate: options?.xssDefaultPayload },
@@ -637,7 +641,7 @@ export class WorkflowRunner {
               engine,
               target,
               plan,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )
@@ -651,7 +655,7 @@ export class WorkflowRunner {
               target,
               endpoints.slice(0, 5),
               creds!,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )
@@ -664,7 +668,7 @@ export class WorkflowRunner {
               engine,
               target,
               ssrfEndpoint,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )
@@ -678,7 +682,7 @@ export class WorkflowRunner {
               engine,
               target,
               lfiParam.startsWith("/") ? lfiParam : `?${lfiParam}=`,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )
@@ -695,7 +699,7 @@ export class WorkflowRunner {
               target,
               protectedEndpoint,
               jwtMatch?.[0],
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )
@@ -709,7 +713,7 @@ export class WorkflowRunner {
               engine,
               target,
               scanEndpoint,
-              undefined,
+              evidenceCollector,
               engagementId,
               finding.id,
             )
@@ -1306,7 +1310,11 @@ export class WorkflowRunner {
     const runStartedAt = new Date().toISOString()
 
     // ── 2. Load credentials, feature flags & replan config ──
-    const featureFlags = new FeatureFlags(options.features)
+    // One resolution for the whole runtime: user → project → env, with this
+    // run's CLI overrides applied last. Building a fresh FeatureFlags here and
+    // loading only the project file ignored user config and let project/env
+    // values overwrite CLI flags.
+    const featureFlags = resolveFeatureFlags({ cli: options.features })
     let configMaxReplans: number | undefined
     let configLlmMaxReplans: number | undefined
     const isAutonomous = process.env.ARGUS_AUTONOMOUS === "1" || process.env.ARGUS_AUTONOMOUS === "true"
@@ -1316,13 +1324,8 @@ export class WorkflowRunner {
       const configPath = join(process.cwd(), "argus.config.yaml")
       const raw = readFileSync(configPath, "utf-8")
       const parsed = YAML(raw) as {
-        features?: Record<string, boolean>
         replan?: { max_cycles?: number; llm_max_cycles?: number }
-        security?: { scope?: { mode?: string; allowed_targets?: string[] } }
       } | undefined
-      if (parsed?.features) {
-        featureFlags.loadFromConfig(parsed.features)
-      }
       configMaxReplans = parsed?.replan?.max_cycles
       configLlmMaxReplans = parsed?.replan?.llm_max_cycles
     } catch (configErr) {
@@ -1378,8 +1381,6 @@ export class WorkflowRunner {
         throw scopeErr
       }
     }
-
-    featureFlags.loadFromEnv()
 
     const credStore = this.deps?.credStore ?? new CredentialStore()
     const creds = options.credsPath ? credStore.load(options.credsPath) : credStore.load()
@@ -2347,7 +2348,10 @@ export class WorkflowRunner {
       try {
         const { EvidenceCollector } = await import("./evidence/collector")
         const { StoragePaths } = await import("./storage/paths")
-        const collector = new EvidenceCollector(StoragePaths.evidenceDir)
+        const { ConfigLoader } = await import("./config/loader")
+        // The validated evidence settings decide what retention means, so a
+        // configured retention_days actually bounds what is pruned.
+        const collector = new EvidenceCollector(StoragePaths.evidenceDir, ConfigLoader.loadEvidenceConfig())
         const pruned = await collector.pruneEngagement(engagementId)
         if (pruned > 0) {
           emit(`✓ Pruned ${pruned} stale evidence file(s)`)

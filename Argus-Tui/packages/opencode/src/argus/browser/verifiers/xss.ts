@@ -7,7 +7,7 @@ import { packageProvenance } from "../../evidence/custody"
 import { randomUUID, createHash } from "crypto"
 import { tmpdir } from "os"
 import { join } from "path"
-import { existsSync, mkdirSync, rmSync } from "fs"
+import { existsSync, mkdirSync, rmSync, readdirSync } from "fs"
 import {
   createXssNonce,
   installXssProbe,
@@ -53,6 +53,7 @@ export class StoredXSSVerifier implements VerificationScenario {
   private capturedResponses: string[] = []
   private capturedRequests: string[] = []
   private harDir: string | null = null
+  private videoDir: string | null = null
 
   private nonce = ""
   private payload = ""
@@ -89,11 +90,13 @@ export class StoredXSSVerifier implements VerificationScenario {
     // Create a temp directory for HAR capture
     this.harDir = join(tmpdir(), `argus-har-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
     mkdirSync(this.harDir, { recursive: true })
+    this.videoDir = join(tmpdir(), `argus-video-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+    mkdirSync(this.videoDir, { recursive: true })
 
     // The injection session is its own browser context: the attacker's cookies
     // and storage never become the victim's, and nothing about the victim
     // session is reused from it.
-    await this.engine.createContext({ harDir: this.harDir })
+    await this.engine.createContext({ harDir: this.harDir ?? undefined, captureHar: this.collector?.capturesHar ?? false, videoDir: this.videoDir ?? undefined, captureVideo: this.collector?.capturesVideo ?? false })
     this.controls.push({
       kind: "injection-session",
       description: `inject the payload at discovered endpoint ${this.plan.url} (${this.plan.method} ${this.plan.encoding} parameter "${this.plan.parameter}")`,
@@ -119,6 +122,9 @@ export class StoredXSSVerifier implements VerificationScenario {
     let ok = true
     try {
       await this.engine.close()
+    if (this.videoDir && existsSync(this.videoDir)) {
+      try { rmSync(this.videoDir, { recursive: true, force: true }) } catch { /* best-effort cleanup */ }
+    }
       notes.push("browser closed")
     } catch (error) {
       ok = false
@@ -208,7 +214,7 @@ export class StoredXSSVerifier implements VerificationScenario {
    * The nonce probe goes onto that fresh context before its first navigation.
    */
   private async viewAsVictim(): Promise<void> {
-    const victimContext = await this.engine.createContext({ harDir: this.harDir ?? undefined })
+    const victimContext = await this.engine.createContext({ harDir: this.harDir ?? undefined, captureHar: this.collector?.capturesHar ?? false, videoDir: this.videoDir ?? undefined, captureVideo: this.collector?.capturesVideo ?? false })
     this.controls.push({
       kind: "victim-session",
       description: "victim view opened in a new browser context, separate from the injection session",
@@ -449,7 +455,7 @@ export class StoredXSSVerifier implements VerificationScenario {
     await this.collector.saveLog(this.engagementId, this.findingId, text)
   }
 
-  async collectEvidence(): Promise<EvidencePackage> {
+  async collectEvidence(confidence: Confidence = Confidence.INFORMATIONAL): Promise<EvidencePackage> {
     // Persist screenshots and requests/responses through the EvidenceCollector if available
     const collectedArtifacts: import("../../evidence/types").ArtifactEntry[] = []
     let computedHash = ""
@@ -462,7 +468,10 @@ export class StoredXSSVerifier implements VerificationScenario {
       target_url: this.plan.url,
       parent_finding_id: this.findingId,
     }
-    if (this.collector && this.engagementId && this.findingId) {
+    // The threshold governs how much is *stored*, never whether the package is
+    // authenticated: signing and provenance are unconditional.
+    const capture = typeof this.collector?.shouldCapture !== "function" || this.collector.shouldCapture(confidence)
+    if (this.collector && this.engagementId && this.findingId && capture) {
       for (const shot of this.capturedScreenshots) {
         const entry = await this.collector.captureScreenshot(this.engagementId, this.findingId, shot.data).catch(() => null)
         if (entry) collectedArtifacts.push(entry)
@@ -492,6 +501,17 @@ export class StoredXSSVerifier implements VerificationScenario {
         collectedArtifacts.push(...harArtifacts)
       }
       // Capture the real package_hash from the persisted manifest
+      if (this.videoDir && existsSync(this.videoDir)) {
+        const videoFiles = readdirSync(this.videoDir).filter((file) => file.endsWith(".webm")).sort()
+        for (const videoFile of videoFiles) {
+          const entry = await this.collector.saveVideo(this.engagementId, this.findingId, join(this.videoDir, videoFile)).catch(() => null)
+          if (entry) collectedArtifacts.push(entry)
+        }
+      }
+
+    }
+
+    if (this.collector && this.engagementId && this.findingId) {
       manifest = await this.collector.createPackage(this.engagementId, this.findingId, collectedArtifacts, custody).catch(() => null)
       if (manifest) computedHash = manifest.package_hash
     }

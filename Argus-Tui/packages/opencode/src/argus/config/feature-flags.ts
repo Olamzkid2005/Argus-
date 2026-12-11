@@ -12,10 +12,9 @@
  *   5. Built-in defaults (all false)
  */
 
-import { join } from "path"
-import { StoragePaths } from "../storage/paths"
 import { readFileSync } from "fs"
 import { parse as YAML } from "yaml"
+import { projectConfigPath, userConfigPath } from "./paths"
 import type { IFeatureFlags } from "@opencode/runtime"
 
 export enum Feature {
@@ -162,7 +161,7 @@ export class FeatureFlags implements IFeatureFlags {
 
   /** Load from ~/.argus/config.yaml (user config) */
   loadFromUserConfig(configPath?: string): void {
-    const path = configPath ?? StoragePaths.config
+    const path = configPath ?? userConfigPath()
     try {
       const content = readFileSync(path, "utf-8")
       const parsed = YAML(content) as { features?: Record<string, boolean> } | undefined
@@ -216,25 +215,66 @@ export class FeatureFlags implements IFeatureFlags {
 /** Singleton instance for app-wide use */
 let _instance: FeatureFlags | null = null
 
-export function getFeatureFlags(): FeatureFlags {
-  if (!_instance) {
-    _instance = new FeatureFlags()
-    // Load from env vars first (takes precedence over config files)
-    _instance.loadFromEnv()
-    // Then load from project config file (argus.config.yaml)
-    try {
-      const configPath = join(process.cwd(), "argus.config.yaml")
-      const raw = readFileSync(configPath, "utf-8")
-      const parsed = YAML(raw) as { features?: Record<string, boolean> } | undefined
-      if (parsed?.features) {
-        _instance.loadFromConfig(parsed.features)
-      }
-    } catch {
-      console.warn("[feature-flags] Project config file missing or invalid — using env/defaults")
-    }
-    // Then load from user config (~/.argus/config.yaml)
-    _instance.loadFromUserConfig()
+/**
+ * Resolve a feature-flag file path: an explicit override (tests, callers that
+ * already resolved a path) wins, else the shared default.
+ */
+function envPaths(overrides?: FeatureFlagPaths): Required<FeatureFlagPaths> {
+  return {
+    project: overrides?.project ?? projectConfigPath(),
+    user: overrides?.user ?? userConfigPath(),
   }
+}
+
+export interface FeatureFlagPaths {
+  project?: string
+  user?: string
+}
+
+export interface FeatureFlagResolveOptions {
+  /** File locations; defaults to the shared runtime paths. */
+  paths?: FeatureFlagPaths
+  /** Per-run CLI overrides: the highest-precedence source. */
+  cli?: Partial<Record<Feature, boolean>>
+}
+
+/**
+ * The one authoritative feature-flag resolution.
+ *
+ * Sources are applied lowest precedence first so each later source wins:
+ *   1. built-in defaults (the constructor)
+ *   2. user config      (~/.argus/config.yaml)
+ *   3. project config   (<project root>/argus.config.yaml)
+ *   4. environment      (ARGUS_FEATURE_*, ARGUS_AUTONOMOUS profile)
+ *   5. CLI overrides    (--enable-* flags, passed by the caller)
+ *
+ * getFeatureFlags() and the assessment runner both call this; neither reads
+ * the files on its own, so they can no longer disagree.
+ */
+export function resolveFeatureFlags(options: FeatureFlagResolveOptions = {}): FeatureFlags {
+  const resolved = envPaths(options.paths)
+  const flags = new FeatureFlags()
+  flags.loadFromUserConfig(resolved.user)
+  try {
+    const raw = readFileSync(resolved.project, "utf-8")
+    const parsed = YAML(raw) as { features?: Record<string, boolean> } | undefined
+    if (parsed?.features) {
+      flags.loadFromConfig(parsed.features)
+      for (const key of Object.keys(parsed.features)) {
+        const feature = Object.values(Feature).find((f) => f === key)
+        if (feature) flags.applyOverrides({ [feature]: parsed.features[key] }, "project_config")
+      }
+    }
+  } catch {
+    // Missing project config is the normal case outside a repo checkout.
+  }
+  flags.loadFromEnv()
+  if (options.cli) flags.applyOverrides(options.cli, "cli")
+  return flags
+}
+
+export function getFeatureFlags(paths?: FeatureFlagPaths): FeatureFlags {
+  if (!_instance) _instance = resolveFeatureFlags({ paths })
   return _instance
 }
 

@@ -13,7 +13,7 @@ export interface VerificationScenario {
   setup(): Promise<void>
   execute(): Promise<void>
   verify(): Promise<VerifierResult>
-  collectEvidence(): Promise<EvidencePackage>
+  collectEvidence(confidence?: Confidence): Promise<EvidencePackage>
   cleanup?(): Promise<void>
   /**
    * What the cleanup actually did, read by the runner after `cleanup()` so the
