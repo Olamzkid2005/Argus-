@@ -170,26 +170,47 @@ series exercises the new ownership path (`connect()` → supervisor → spawn �
 
 ### 7.2 Bridge series, interleaved before/after on the same machine
 
-Legacy tree = `master` @ `57346390`; new tree = `feat/worker-supervisor`. Two N=1 rounds each, then N=8.
-Load average during runs: **12.7 – 19.4** (contaminated; another session's e2e test was running).
+Legacy tree = `master` @ `57346390`; new tree = `feat/worker-supervisor`. The harness alternates
+before/after inside one session so ambient drift hits both. Definition throughout: `connect_ms` =
+`connect()` promise resolution (spawn + readiness), `shutdown_ms` = `disconnect()` promise resolution.
+
+**Round A** — load average **12.7 – 19.4** (contaminated; another session's e2e test running).
+
+| Metric | Before (legacy) | After (supervisor) |
+|---|---|---|
+| N=1 connect | 2 343, 2 009 ms | 1 905, 1 884 ms |
+| N=1 disconnect | 1, 1 ms | 2, 2 ms |
+| N=1 RSS | 62 MB | 62 MB |
+| N=8 connect (wall) | 4 902 ms | 4 957 ms |
+| N=8 per-worker | 613 ms | 620 ms |
+| N=8 processes | 8 | 8 |
+| N=8 RSS total | 494 MB | 498 MB |
+| Orphans | 0 | 0 |
+
+**Round B** — re-run at the lowest load the machine reached, **3.57 – 5.58** (still above the < 2
+requirement, see §11.3). Three interleaved N=1 rounds plus two N=8 rounds per tree.
 
 | Metric | Before (legacy) | After (supervisor) | Reading |
 |---|---|---|---|
-| N=1 connect (full, incl. readiness) | 2 343 ms, 2 009 ms | 1 905 ms, 1 884 ms | within noise at this load; **no regression claimed as a win** |
-| N=1 disconnect | 1 ms, 1 ms | 2 ms, 2 ms | equal |
-| N=1 RSS | 62 MB | 62 MB | identical |
-| N=8 connect (wall) | 4 902 ms | 4 957 ms | within noise |
-| N=8 per-worker | 613 ms | 620 ms | within noise |
+| N=1 connect | 2 192, 1 463, 1 405 ms (median **1 463**) | 1 407, 1 386, 1 365 ms (median **1 386**) | after medians lower, ranges still overlap → **no regression**, no speed-up claimed |
+| N=1 disconnect | 3, 1, 1 ms (median 1) | 1, 2, 2 ms (median 2) | equal |
+| N=1 RSS | 62, 61, 61 MB (median 61) | 61, 61, 61 MB (median 61) | identical |
+| N=8 connect (wall) | 2 873, 3 155 ms (median 2 873) | 2 748, 3 148 ms (median 2 748) | within noise |
+| N=8 per-worker | 359, 394 ms | 343, 393 ms | within noise |
 | N=8 processes | 8 | 8 | **isolation preserved** |
-| N=8 RSS total | 494 MB | 498 MB (+0.8 %) | within noise / run-to-run variance |
-| Orphans after shutdown | 0 | 0 | **[MEASURED]** |
-| Supervisor state after connect | n/a (`legacy`) | `ready` × 8 | new observability |
+| N=8 RSS total | 504, 500 MB | 501, 508 MB | within noise (±1 %) |
+| Orphans after shutdown | 0 (both rounds) | 0 (both rounds) | **[MEASURED]** |
+| Supervisor state after connect | n/a (`legacy`) | `ready` × 8 (both rounds) | new observability |
+| Stray `mcp_server.py` after all runs | 0 | 0 | **[MEASURED]** |
 
 **Honest reading:** this change buys *reliability and observability*, not throughput. No CPU, RSS,
-startup or shutdown improvement is claimed. Note the two shutdown figures are **different
-definitions**: Phase 3.0 measured an external `SIGTERM → process exit` (8.68 ms median); the bridge
-series measures the JS `disconnect()` promise resolving (1–2 ms, both trees). They are not comparable
+startup or shutdown improvement is claimed. The two shutdown figures across reports are **different
+definitions**: Phase 3.0 measured an external `SIGTERM → process exit` (8.68 ms median); this series
+measures the JS `disconnect()` promise resolving (1–3 ms on **both** trees). They are not comparable
 and no speed-up is inferred from the difference.
+
+Raw data: `artifacts/worker-supervisor/perf-before-after.jsonl` (round A), `perf-idle-rerun.jsonl`
+and `perf-idle-load.log` (round B).
 
 ## 8. Security guarantees preserved
 
@@ -224,9 +245,13 @@ and no speed-up is inferred from the difference.
 6. `supervisor.d.ts` was left as-is; it declares the older public surface and does not include the new
    members. Typecheck of the source is clean; the declaration file is a separate artifact.
 
-## 10. Final GO / NO-GO recommendation
+## 10. Implementation verdict (superseded by §11)
 
-**GO.**
+> The verdict below was reached against base `57346390`. By the time of the final acceptance pass
+> (§11) master had advanced 20 commits and this branch conflicts with it, so the **current** verdict is
+> **NO-GO, blocked** — see §11.6. The implementation-level assessment below still stands.
+
+**GO (implementation level).**
 
 - Lifecycle ownership is genuinely unified: one component decides restart, shutdown, degradation and
   death; the bridge only performs process mechanics; the previous single-flight guard, the two
@@ -236,6 +261,122 @@ and no speed-up is inferred from the difference.
 - No measurable regression: connect, RSS, process count and orphan count are equal within noise.
 - Delivery is clean: 3 commits on `feat/worker-supervisor`, `master` untouched, no merge.
 
-**Conditions before merge:** re-run the bridge series and the Phase 3.0 component harness on an **idle**
-machine (load < 2) to produce uncontaminated numbers, and re-run G8 on the merge candidate. Then the
-next approved improvement (MCP listing cache) can start from this baseline.
+**Conditions before merge:** rebase onto current master and resolve `supervisor.ts` (§11.3), re-run
+G8 on the rebased tree, and repeat the harness at load < 2 (§11.5).
+
+---
+
+---
+
+## 11. Final acceptance verification
+
+### 11.1 Git state **[MEASURED]**
+
+| Check | Result |
+|---|---|
+| Feature branch | `feat/worker-supervisor` in `.worktrees/worker-supervisor` |
+| HEAD | `aefa771e78d25593f28bb57cd908c95db4b2f875` |
+| Commits since base | 3 — `002bb711` (implementation), `0aad8211` (tests), `aefa771e` (report) |
+| Branch base | `57346390` |
+| `master` | **`56095669` — NOT the pinned `573463907ab624c003ddea20b55201343f6522f9`** |
+| Branch merged? | **No** — `git branch --contains 002bb711` lists only `feat/worker-supervisor` |
+| Merge/push performed by this work | **None** |
+| Main tree | clean apart from the two previously documented untracked report paths |
+| Feature worktree | clean before this report edit; isolated worktree, own HEAD and index |
+| This branch's delta | 6 files (2 source, 2 test, 1 report, 1 measurement artifact) — no unintended file |
+
+**Finding:** master advanced **20 commits** past the pin while this branch sat —
+`57346390 → 56095669`, absorbing PRs #85 (`fix/egress-crash-recovery-verdict-wait`),
+#86 (`fix/tui-supervisor-recovery-timer`), #79 (`feat/tui-interactive-config`, incl. the `/config`
+remediation) and `fix(supervisor)` work. This branch did not cause it: nothing here was merged or
+pushed, and the branch is not an ancestor of master. The acceptance premise "master remains at
+`57346390`" therefore **no longer holds**, and it is not something this verification-only task can
+restore.
+
+### 11.2 Cross-bridge ownership — conclusion
+
+Inspected `shared-worker.ts` and every `killChild` / `terminateWorker` / `shutdown` call site.
+
+| Question | Finding |
+|---|---|
+| Does `shared-worker` only cache/deduplicate? | **Effectively yes.** It holds `Map<python+workersPath, bridge>`, replaces unhealthy entries via `isHealthy(5000)`, and never applies attempt counting, backoff, degraded mode or restart policy. It does hold one direct teardown trigger (`process.once("exit")` → `bridge.killChild()`). |
+| Do lifecycle decisions always pass through the supervisor? | **Yes.** All three restart causes converge on `requestRestart()` (`notifyExit`, `notifyUnhealthy`, legacy `restartWorker()`). No caller outside `supervisor.ts` can start a restart. |
+| Is restart ownership duplicated? | **No.** `_restartInFlight` was deleted; single-flight lives only in the supervisor. `shared-worker` has no restart path. |
+| Can kill/termination bypass the supervisor? | **Mechanics can, decisions cannot.** `killChild()` survives as a bridge primitive, used by the supervisor's own restart path and by shared-worker's exit hook; those paths skip state bookkeeping and reaping verification. |
+| Can two bridges kill each other's replacement? | **No.** One process per bridge, key `"default"` in a per-bridge registry; a supervisor never touches another bridge's handle. The former cross-trigger race was within one bridge and is single-flighted. |
+| Engagement isolation? | **Intact.** Boundary is the bridge (one process each). Pre-existing caveat unchanged: `acquireSharedWorker`'s key has no engagement dimension, so it must stay limited to engagement-agnostic diagnostics. |
+
+**Independent lifecycle authorities: none.** Remaining non-supervisor *termination mechanisms*: (1)
+`restart()`/`attemptRecovery()` call `callbacks.killChild()` rather than `handle.terminate()` +
+reaping check, so restart kills are **not reaping-verified**; (2) shared-worker's process-exit hook.
+Both are recorded, not concealed.
+
+### 11.3 Rebase status — **CONFLICT, blocked**
+
+`git merge-tree --write-tree master HEAD` (read-only; no worktree or master touched) reports:
+
+```
+CONFLICT (content): Merge conflict in
+  Argus-Tui/packages/opencode/src/argus/bridge/supervisor.ts
+```
+
+That is the **only** overlapping file between this branch and the 20 new master commits. It carries
+two behavioural fixes that this branch's rewrite does not have:
+
+| Fix | Master (`56095669`) | This branch (`aefa771e`) |
+|---|---|---|
+| Cooldown env clamp | `Number.isFinite(n) && n >= 0 ? Math.max(1, n) : 60_000` | `Number.isFinite(n) && n >= 1000 ? n : 60_000` — **discards sub-second overrides** |
+| Recovery timer after successful reconnect | `cancelRecovery()` called on success | not called in `start()` / `restart()` |
+
+Also, master's `479c6f3c` added three tests (degraded-recovery timer cancellation, SIGTERM handling)
+inside the supervisor test file this branch replaced; a naive rebase would drop them.
+
+**Not resolved here on purpose:** rebasing is a code change and a history rewrite, outside a
+verification-only mandate.
+
+### 11.4 Verification that still holds on the branch as-is **[MEASURED]**
+
+| Check | Result |
+|---|---|
+| Lifecycle tests | `bun test test/argus/unit/bridge/worker-supervisor.test.ts` → **17 passed, 0 failed** (50 assertions) |
+| Bridge suites | `bun test test/argus/unit/bridge/` → **101 passed, 0 failed** (4 files, 237 assertions) |
+| G8 security suite | 11-file pytest → **291 passed, 0 failed**, 13.98 s — same inventory as baseline |
+| Security tests modified/skipped | `git diff 57346390..HEAD -- argus-workers/` → **empty**; 0 added `skip`/`xfail` |
+| Typecheck | `tsgo --noEmit` → **clean** (exit 0) |
+
+### 11.5 Idle-machine validation — **blocked**
+
+Required load: < 2. Lowest observed: **3.57**; load during this pass: **3.88 – 4.14**.
+
+Polls over 160 s: 4.26 → 3.62 → 3.57 → 5.58 → 4.65 → 4.30 → 4.03 → 3.88 → 4.14.
+Top consumers were a VS Code renderer (29 – 36 % CPU) and this agent's own process; another
+session's `oxlint` (~285 % CPU, 6 GB) dominated earlier at load 17. No worker, test or assessment
+process of mine was running before each run (`mcp_server.py` 0, `bun` 0, `nuclei` 0), and **nothing was
+killed** to manufacture idleness.
+
+Round B (§7.2) is therefore **still contaminated** (load ≈ 4 rather than ≈ 13 – 19). Its numbers are
+preserved in `artifacts/worker-supervisor/perf-idle-rerun.jsonl` and labelled; no conclusion beyond
+"no regression" is drawn.
+
+### 11.6 Final merge recommendation
+
+**NO-GO — blocked, not failed.**
+
+The implementation itself passes every check that is still meaningful on its own base: one lifecycle
+authority, no duplicated restart ownership, 17/17 lifecycle tests, 101/101 bridge tests, G8 **291
+passed** with no security test touched, typecheck clean, isolation preserved (8 workers → 8 processes
+→ 0 children → 0 orphans, both trees).
+
+It cannot be accepted for merge because the audit premise is stale: master is 20 commits ahead, the
+one overlapping file conflicts, and this branch would **regress two master fixes** (cooldown clamp,
+recovery-timer cancellation) while dropping three master tests. Uncontaminated performance numbers
+are also outstanding.
+
+**Required before merge (a separate, non-verification task):**
+
+1. Rebase `feat/worker-supervisor` onto `56095669`, resolving `supervisor.ts` to keep this branch's
+   registry/state-machine/shutdown work **and** master's clamp + `cancelRecovery()`-on-success.
+2. Keep master's three recovery-timer tests alongside the 17 new lifecycle tests.
+3. Re-run §11.4 plus G8 on the rebased tree.
+4. Repeat the harness at load < 2 for uncontaminated figures.
+
