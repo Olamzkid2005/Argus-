@@ -136,18 +136,29 @@ class TestExistingKeyOutsideDotEnv:
 
         assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == env_key
 
-    def test_environment_key_differs_from_dotenv(self, env_tree, monkeypatch):
-        """The durable .env value wins so later restarts keep the same key."""
-        workers_env, _root_env, _data = env_tree
+    def test_environment_key_differs_from_dotenv(self, env_tree, monkeypatch, capsys):
+        """Conflicting env/.env keys abort init: nothing written, nothing leaked.
+
+        Regression test: init used to silently keep the .env value while the
+        runtime resolved the environment value, so init reported/keyed one
+        thing and the worker encrypted with another.
+        """
+        workers_env, _root_env, data_dir = env_tree
         workers_env.parent.mkdir(parents=True)
         file_key = Fernet.generate_key().decode()
         env_key = Fernet.generate_key().decode()
-        workers_env.write_text(f"SETTINGS_ENCRYPTION_KEY={file_key}\n", encoding="utf-8")
+        original = f"SETTINGS_ENCRYPTION_KEY={file_key}\n"
+        workers_env.write_text(original, encoding="utf-8")
         monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", env_key)
 
-        _run(force=True)
+        assert _run(force=True) == 1
 
-        assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == file_key
+        assert workers_env.read_text(encoding="utf-8") == original
+        assert not (data_dir / "settings-encryption.key").exists()
+        out = capsys.readouterr()
+        assert file_key not in out.out and file_key not in out.err
+        assert env_key not in out.out and env_key not in out.err
+        assert "Conflicting" in out.out
 
     def test_quoted_dotenv_value_is_reused(self, env_tree):
         workers_env, _root_env, _data = env_tree
@@ -158,6 +169,126 @@ class TestExistingKeyOutsideDotEnv:
         _run(force=True)
 
         assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == quoted
+
+
+class TestConflictingKeySources:
+    """Different valid keys in different sources must abort init, fail closed.
+
+    Init must agree with the runtime resolver (environment, populated from
+    .env without overriding real env vars, ahead of the key file) instead of
+    silently selecting one source: choosing wrong orphans stored settings.
+    """
+
+    def test_environment_matches_dotenv(self, env_tree, monkeypatch):
+        workers_env, _root_env, _data = env_tree
+        workers_env.parent.mkdir(parents=True)
+        key = Fernet.generate_key().decode()
+        workers_env.write_text(f"SETTINGS_ENCRYPTION_KEY={key}\n", encoding="utf-8")
+        monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", key)
+
+        assert _run(force=True) == 0
+        assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == key
+
+    def test_environment_differs_from_key_file(self, env_tree, monkeypatch, capsys):
+        workers_env, _root_env, data_dir = env_tree
+        persisted = Fernet.generate_key().decode()
+        _write_persisted_key(data_dir, persisted)
+        env_key = Fernet.generate_key().decode()
+        monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", env_key)
+
+        assert _run(force=True) == 1
+
+        assert not workers_env.exists()
+        assert (data_dir / "settings-encryption.key").read_text(encoding="utf-8").strip() == persisted
+        out = capsys.readouterr()
+        assert persisted not in out.out and persisted not in out.err
+        assert env_key not in out.out and env_key not in out.err
+
+    def test_dotenv_differs_from_key_file(self, env_tree):
+        workers_env, _root_env, data_dir = env_tree
+        workers_env.parent.mkdir(parents=True)
+        persisted = Fernet.generate_key().decode()
+        _write_persisted_key(data_dir, persisted)
+        file_key = Fernet.generate_key().decode()
+        original = f"SETTINGS_ENCRYPTION_KEY={file_key}\n"
+        workers_env.write_text(original, encoding="utf-8")
+
+        assert _run(force=True) == 1
+        assert workers_env.read_text(encoding="utf-8") == original
+        assert (data_dir / "settings-encryption.key").read_text(encoding="utf-8").strip() == persisted
+
+    def test_all_three_sources_agree(self, env_tree, monkeypatch):
+        workers_env, _root_env, data_dir = env_tree
+        workers_env.parent.mkdir(parents=True)
+        key = Fernet.generate_key().decode()
+        _write_persisted_key(data_dir, key)
+        workers_env.write_text(f"SETTINGS_ENCRYPTION_KEY={key}\n", encoding="utf-8")
+        monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", key)
+
+        assert _run(force=True) == 0
+        assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == key
+
+    def test_all_three_sources_disagree(self, env_tree, monkeypatch):
+        workers_env, _root_env, data_dir = env_tree
+        workers_env.parent.mkdir(parents=True)
+        _write_persisted_key(data_dir, Fernet.generate_key().decode())
+        workers_env.write_text(
+            f"SETTINGS_ENCRYPTION_KEY={Fernet.generate_key().decode()}\n", encoding="utf-8"
+        )
+        monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", Fernet.generate_key().decode())
+
+        assert _run(force=True) == 1
+
+    def test_force_does_not_bypass_conflict(self, env_tree, monkeypatch):
+        workers_env, _root_env, data_dir = env_tree
+        workers_env.parent.mkdir(parents=True)
+        persisted = Fernet.generate_key().decode()
+        _write_persisted_key(data_dir, persisted)
+        original = f"SETTINGS_ENCRYPTION_KEY={Fernet.generate_key().decode()}\n"
+        workers_env.write_text(original, encoding="utf-8")
+
+        assert _run(force=True) == 1
+        assert workers_env.read_text(encoding="utf-8") == original
+        assert (data_dir / "settings-encryption.key").read_text(encoding="utf-8").strip() == persisted
+
+    def test_auth_key_environment_differs_from_dotenv(self, env_tree, monkeypatch):
+        """The same fail-closed policy applies to AUTH_CHECKPOINT_KEY."""
+        workers_env, _root_env, _data = env_tree
+        workers_env.parent.mkdir(parents=True)
+        file_key = Fernet.generate_key().decode()
+        original = f"AUTH_CHECKPOINT_KEY={file_key}\n"
+        workers_env.write_text(original, encoding="utf-8")
+        monkeypatch.setenv("AUTH_CHECKPOINT_KEY", Fernet.generate_key().decode())
+
+        assert _run(force=True) == 1
+        assert workers_env.read_text(encoding="utf-8") == original
+
+    def test_no_source_generates_persisted_key_matching_dotenv(self, env_tree, monkeypatch):
+        """Fresh key is persisted AND written to .env, so every later
+        resolution path (env, .env, key file) yields the same key."""
+        workers_env, _root_env, data_dir = env_tree
+
+        assert _run(force=False) == 0
+
+        env_key = _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY")
+        persisted = (data_dir / "settings-encryption.key").read_text(encoding="utf-8").strip()
+        assert env_key == persisted
+        # With the environment variable gone, runtime resolution still finds it.
+        monkeypatch.delenv("SETTINGS_ENCRYPTION_KEY", raising=False)
+        from config.settings_key import resolve_settings_key
+
+        assert resolve_settings_key() == persisted
+
+    def test_repeated_init_preserves_generated_key(self, env_tree, monkeypatch):
+        workers_env, _root_env, data_dir = env_tree
+        assert _run(force=False) == 0
+        first = _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY")
+
+        monkeypatch.delenv("SETTINGS_ENCRYPTION_KEY", raising=False)
+        assert _run(force=True) == 0
+
+        assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == first
+        assert (data_dir / "settings-encryption.key").read_text(encoding="utf-8").strip() == first
 
 
 class TestUnusableExistingKey:

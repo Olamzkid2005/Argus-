@@ -179,13 +179,18 @@ class TestPreflightReport:
 class TestCheckSettingsEncryptionKey:
     """Test _check_settings_encryption_key()."""
 
-    def test_key_set_returns_ok(self, monkeypatch):
-        """When SETTINGS_ENCRYPTION_KEY is a valid Fernet key, returns OK."""
+    def test_key_set_returns_ok(self, tmp_path, monkeypatch):
+        """When SETTINGS_ENCRYPTION_KEY is a valid Fernet key, returns OK.
+
+        ARGUS_DATA_DIR is isolated so a key file already on the developer
+        machine cannot turn this into an env/persisted conflict.
+        """
         from cryptography.fernet import Fernet
 
         from runtime.preflight import CheckSeverity, _check_settings_encryption_key
 
         monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", Fernet.generate_key().decode())
+        monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path))
         result = _check_settings_encryption_key()
         assert result.severity == CheckSeverity.OK
         assert "is set" in result.message
@@ -235,6 +240,43 @@ class TestCheckSettingsEncryptionKey:
         result = _check_settings_encryption_key()
         assert result.severity == CheckSeverity.ERROR
         assert "invalid" in result.message.lower()
+
+    def test_env_key_conflicting_with_persisted_key_returns_error(self, tmp_path, monkeypatch):
+        """Env wins at runtime, but a different persisted key is an ERROR.
+
+        Unsetting the variable later would silently switch keys and orphan
+        settings encrypted under the persisted one, so preflight must surface
+        the conflict (naming locations, never values).
+        """
+        from cryptography.fernet import Fernet
+
+        from runtime.preflight import CheckSeverity, _check_settings_encryption_key
+
+        env_key = Fernet.generate_key().decode()
+        persisted_key = Fernet.generate_key().decode()
+        monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", env_key)
+        monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path))
+        (tmp_path / "settings-encryption.key").write_text(persisted_key + "\n", encoding="utf-8")
+
+        result = _check_settings_encryption_key()
+        assert result.severity == CheckSeverity.ERROR
+        assert "onflict" in result.message
+        assert env_key not in result.message and env_key not in (result.detail or "")
+        assert persisted_key not in result.message and persisted_key not in (result.detail or "")
+
+    def test_env_key_matching_persisted_key_returns_ok(self, tmp_path, monkeypatch):
+        """Identical env and persisted keys are consistent, not a conflict."""
+        from cryptography.fernet import Fernet
+
+        from runtime.preflight import CheckSeverity, _check_settings_encryption_key
+
+        key = Fernet.generate_key().decode()
+        monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", key)
+        monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path))
+        (tmp_path / "settings-encryption.key").write_text(key + "\n", encoding="utf-8")
+
+        result = _check_settings_encryption_key()
+        assert result.severity == CheckSeverity.OK
 
 
 class TestCheckAuthCheckpointKey:

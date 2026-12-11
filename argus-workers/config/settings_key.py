@@ -20,6 +20,11 @@ Failure policy:
   - If no key can be persisted, ``resolve_settings_key`` returns None and the
     caller must refuse to encrypt or decrypt. There is deliberately no
     ephemeral fallback: a temporary key silently orphans data on restart.
+  - The environment value wins over the key file at runtime (workers load
+    ``.env`` without overriding real environment variables, so ``.env`` feeds
+    the environment). Tooling must not silently pick a different winner:
+    ``argus init`` aborts when sources disagree, and preflight reports an
+    environment/key-file conflict as an error.
 """
 
 from __future__ import annotations
@@ -234,6 +239,30 @@ def load_persisted_settings_key() -> str | None:
     exactly like the normal read path.
     """
     return _read_key_file(key_path())
+
+
+def create_persisted_settings_key() -> str:
+    """Generate a key and persist it, unless a valid one already exists.
+
+    Used by ``argus init`` when no key source (environment, ``.env`` or key
+    file) provides a key, so the value init writes to ``.env`` is exactly the
+    value later worker processes resolve from disk. First writer wins: a
+    racing process's key is returned instead of overwriting. Raises
+    RuntimeError when an existing key file is unusable (never replaced) or
+    when the new key cannot be persisted.
+    """
+    existing = _read_key_file(key_path())
+    if existing is not None:
+        return existing
+    try:
+        from cryptography.fernet import Fernet
+
+        generated = Fernet.generate_key().decode()
+        return _write_private(key_path(), generated)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not persist a new settings encryption key at {key_path()}: {exc}"
+        ) from exc
 
 
 def resolve_settings_key() -> str | None:

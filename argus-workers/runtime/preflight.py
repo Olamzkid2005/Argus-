@@ -280,6 +280,28 @@ def _check_settings_encryption_key() -> CheckResult:
                 detail="Generate a valid Fernet key with: python3 -c \"from "
                 "cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\"",
             )
+        # The environment wins at runtime, but a *different* persisted key is
+        # a conflict waiting to happen: unset the variable and the worker
+        # silently switches keys, orphaning settings encrypted under the
+        # other. Surface it instead of reporting a clean OK.
+        try:
+            from config.settings_key import key_path, load_persisted_settings_key
+
+            persisted = load_persisted_settings_key() if key_path().exists() else None
+        except RuntimeError:
+            persisted = None  # unusable file; reported on the no-env path below
+        if persisted and persisted != key:
+            return CheckResult(
+                name="settings_encryption_key",
+                severity=CheckSeverity.ERROR,
+                message="Conflicting settings encryption keys: the process "
+                "environment and the persisted key file differ",
+                detail=f"SETTINGS_ENCRYPTION_KEY (environment) takes "
+                f"precedence over {key_path()} at runtime. Align them to the "
+                "value that encrypted your stored settings, or remove one "
+                "source; values encrypted under the other key will be "
+                "unreadable.",
+            )
         return CheckResult(
             name="settings_encryption_key",
             severity=CheckSeverity.OK,

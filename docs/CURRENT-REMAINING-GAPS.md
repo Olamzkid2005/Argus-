@@ -70,7 +70,11 @@ the surviving list, newest evidence first.
     `<ARGUS_DATA_DIR | storage.base_path in argus.config.yaml | ~/.argus>/settings-encryption.key`
     (mode 0600, atomic first-writer-wins creation). An existing key is never replaced, and a
     malformed key fails closed instead of
-    being regenerated. Remaining in this area: `_decrypt()` still swallows failures by returning
+    being regenerated. When several sources are configured they must agree: the runtime
+    resolves environment-first (workers load `.env` without overriding real env vars), and
+    `argus init` aborts without writing anything if the environment, `.env` and the key file
+    hold different keys; preflight reports an environment/key-file conflict as an error.
+    Remaining in this area: `_decrypt()` still swallows failures by returning
     the ciphertext, and a second, unencrypted settings repository exists at
     `database/repositories/settings_repository.py` with no shared callers.
     Legacy values have no format marker, so telling historical plaintext from damaged

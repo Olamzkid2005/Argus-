@@ -112,34 +112,65 @@ def _existing_key_sources(name: str, existing_env: Path | None) -> dict[str, str
     return sources
 
 
+def _source_labels(sources: dict[str, str], existing_env: Path | None) -> dict[str, str]:
+    """Human-readable location per source, for conflict reports (no values)."""
+    labels = {
+        ".env": f".env ({existing_env})" if existing_env else ".env",
+        "environment": "the process environment",
+    }
+    if "key file" in sources:
+        try:
+            from config.settings_key import key_path
+
+            labels["key file"] = f"the key file ({key_path()})"
+        except Exception:  # pragma: no cover - label falls back to the plain name
+            labels["key file"] = "the key file"
+    return labels
+
+
 def _reuse_or_generate_key(
     name: str, existing_env: Path | None, generated: list[str]
 ) -> str:
-    """Return an existing valid key if any source has one, else a new key.
+    """Return the one consistent existing key, else create a new one.
 
-    Precedence for the *durable* choice is .env, then the process environment,
-    then the persisted key file. The .env value wins because it is the durable
-    source the worker loads: overwriting it with a different value would rotate
-    the key for every later restart. Nothing is ever rotated here; conflicting
-    sources are reported (by source name, never by value) for manual review.
+    Runtime precedence (see ``config/settings_key.py``) is: the process
+    environment — which the workers populate from ``.env`` without overriding
+    real environment variables — ahead of the persisted key file. Init must
+    agree with that, so instead of silently picking a winner it fails closed
+    when sources disagree: two different valid values across the environment,
+    ``.env`` and the key file abort init before anything is written, naming
+    only the conflicting locations. Picking one silently risks making values
+    encrypted under the other unreadable. Identical values across sources are
+    consistent and are preserved as-is.
+
+    When no source has a key, the settings key is created through the
+    persisted mechanism (so later worker processes resolve the same key from
+    disk) and the auth key is generated for ``.env`` only, as before.
     """
     from cryptography.fernet import Fernet
 
     sources = _existing_key_sources(name, existing_env)
     if sources:
-        chosen_source = next(
-            s for s in (".env", "environment", "key file") if s in sources
-        )
-        if len(set(sources.values())) > 1:
-            print(
-                f"  [WARN] Different {name} values exist in: "
-                f"{', '.join(sources)}. Keeping the {chosen_source} value. "
-                "The environment variable takes precedence at runtime; "
-                "reconcile them manually if encrypted data is unreadable."
+        distinct = set(sources.values())
+        if len(distinct) > 1:
+            labels = _source_labels(sources, existing_env)
+            conflicting = ", ".join(
+                labels.get(source, source) for source in sources
             )
-        return sources[chosen_source]
+            raise RuntimeError(
+                f"Conflicting {name} values found in: {conflicting}. "
+                "At runtime the process environment takes precedence, and "
+                "init will not choose between different keys or overwrite "
+                "any of them. Keep the value that encrypted your existing "
+                "data, remove or align the others, then re-run init."
+            )
+        return next(iter(distinct))
 
     generated.append(name)
+    if name == "SETTINGS_ENCRYPTION_KEY":
+        from config.settings_key import create_persisted_settings_key
+
+        return create_persisted_settings_key()
     return Fernet.generate_key().decode()
 
 
@@ -190,8 +221,10 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     Checks for:
     1. Existing .env file (--force to update it)
-    2. Reuses any existing valid encryption key (.env, environment or key file);
-       generates only keys that exist nowhere
+    2. Reuses an existing valid encryption key when every configured source
+       (environment, .env, persisted key file) agrees; generates only keys
+       that exist nowhere. Conflicting sources abort before anything is
+       written, matching the runtime's environment-first resolution.
     3. Creates local SQLite database directory
     4. Runs preflight check to verify setup
 
