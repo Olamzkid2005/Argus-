@@ -420,16 +420,19 @@ describe("WorkersBridge — connect/disconnect lifecycle", () => {
     expect(() => (bridge as any).validatePaths()).toThrow(/does not exist or is not readable/)
   })
 
-  test("disconnect() calls killChild and cleanup", async () => {
+  test("disconnect() delegates shutdown to the supervisor, then cleans up", async () => {
     const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
     const bridge = new WorkersBridge("/path/to/mcp_server.py")
 
     const calls: string[] = []
-    ;(bridge as any).killChild = () => { calls.push("killChild") }
+    // Shutdown ownership moved to the supervisor; the bridge now only cleans up
+    // its own request bookkeeping afterwards.
+    ;(bridge as any).supervisor.shutdown = async () => { calls.push("shutdown") }
+    ;(bridge as any).supervisor.cancel = () => { calls.push("cancel") }
     ;(bridge as any).cleanup = () => { calls.push("cleanup") }
 
     await bridge.disconnect()
-    expect(calls).toEqual(["killChild", "cleanup"])
+    expect(calls).toEqual(["cancel", "shutdown", "cleanup"])
   })
 
   test("cleanup() clears the pending Map and resets pendingCount", async () => {
@@ -772,15 +775,15 @@ describe("WorkersBridge — Edge cases", () => {
     expect(healthy).toBe(false)
   })
 
-  test("restartWorker() delegates to supervisor.restartWorker()", async () => {
+  test("restartWorker() delegates to the supervisor's unhealthy path", async () => {
     const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
     const bridge = new WorkersBridge("/path/to/mcp_server.py")
 
-    let supervisorCalled = false
-    ;(bridge as any).supervisor.restartWorker = async () => { supervisorCalled = true }
+    let notified: string | undefined
+    ;(bridge as any).supervisor.notifyUnhealthy = async (key: string) => { notified = key }
 
     await bridge.restartWorker()
-    expect(supervisorCalled).toBe(true)
+    expect(notified).toBe("default")
   })
 
   test("supervisor is created with bridge callbacks in constructor", async () => {
@@ -911,7 +914,7 @@ describe("worker restart races", () => {
     ;(bridge as any).process = child
     ;(bridge as any).pendingCount = 1
     let restarts = 0
-    ;(bridge as any).restartWorker = async () => { restarts++ }
+    ;(bridge as any).supervisor.notifyExit = async () => { restarts++ }
     const rejections: Error[] = []
     ;(bridge as any).pending = new Map([[
       "1",
@@ -929,17 +932,26 @@ describe("worker restart races", () => {
   test("overlapping restart triggers restart only once", async () => {
     const { WorkersBridge } = await import("../../../../src/argus/bridge/mcp-client")
     const bridge = new WorkersBridge("/path/to/mcp_server.py")
-    let supervisorRestarts = 0
-    ;(bridge as any).supervisor = {
-      restartWorker: async () => {
-        supervisorRestarts++
-        await new Promise((r) => setTimeout(r, 10))
-      },
+
+    // Single-flight now lives in the supervisor itself, so this exercises the
+    // real mechanism rather than a stub: three concurrent triggers, one connect.
+    let connects = 0
+    ;(bridge as any).supervisor.callbacks.connect = async () => {
+      connects++
+      await new Promise((r) => setTimeout(r, 20))
     }
+    ;(bridge as any).supervisor.callbacks.killChild = () => {}
+    ;(bridge as any).supervisor.register({
+      key: "default",
+      spawn: async () => {},
+      isAlive: () => true,
+      terminate: async () => true,
+      forceTerminate: async () => {},
+    })
 
     await Promise.all([bridge.restartWorker(), bridge.restartWorker(), bridge.restartWorker()])
 
-    expect(supervisorRestarts).toBe(1)
+    expect(connects).toBe(1)
   })
 })
 

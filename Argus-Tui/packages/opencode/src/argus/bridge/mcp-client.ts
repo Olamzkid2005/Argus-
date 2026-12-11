@@ -142,6 +142,12 @@ export function resolveDefaultPython(): string {
   return "python3"
 }
 
+/** Registry key for this bridge's single worker. `default` keeps the legacy
+ * `bridge.supervisor.degraded` contract used by the workflow runner. */
+const WORKER_KEY = "default"
+/** Bounded grace before a graceful stop escalates to SIGKILL. */
+const WORKER_SIGTERM_GRACE_MS = 3_000
+
 export class WorkersBridge {
   private process: ChildProcess | null = null
   private target: string | undefined
@@ -205,8 +211,6 @@ export class WorkersBridge {
   private forwardingEnabled = false
   /** Flag to prevent restart races when disconnect is intentional */
   private _disconnecting = false
-  /** Single-flight guard so two restart triggers cannot kill each other's worker. */
-  private _restartInFlight = false
   /** Periodic health probe interval handle (blocker 15). */
   private _healthProbeTimer: ReturnType<typeof setInterval> | null = null
   /** Default health probe interval in ms (30s). */
@@ -244,8 +248,23 @@ export class WorkersBridge {
     this.target = options?.target
     this.supervisor = new WorkerSupervisor({
       killChild: () => this.killChild(),
-      connect: () => this.connect(),
+      // Raw connect: the supervisor's own restart path must not re-enter
+      // `connect()` (which starts the supervisor again) or a restart would
+      // recurse through the state machine.
+      connect: () => this.connectRaw(),
       isHealthy: () => this.isHealthy(),
+    })
+    // Register the mechanics the supervisor drives. The supervisor owns the
+    // lifecycle; this class keeps only the process handle. Process isolation is
+    // unchanged: one bridge still owns exactly one worker process.
+    this.supervisor.register({
+      key: WORKER_KEY,
+      spawn: () => this.connectRaw(),
+      isAlive: () => this.workerAlive(),
+      terminate: (graceMs: number) => this.terminateWorker(graceMs),
+      forceTerminate: async () => {
+        this.killChildNow("SIGKILL")
+      },
     })
   }
 
@@ -325,6 +344,15 @@ export class WorkersBridge {
 
   async connect(): Promise<void> {
     this.validatePaths()
+    // A bridge may be reconnected after `disconnect()` cancelled it.
+    this.supervisor.resume()
+    // Delegated so a failed start cleans up any partially spawned process and
+    // so the lifecycle state is owned in one place.
+    await this.supervisor.start(WORKER_KEY)
+  }
+
+  /** Spawn and wire the process. Mechanics only — no lifecycle decisions. */
+  private async connectRaw(): Promise<void> {
     this.cleanup()
     await this.spawnChild()
     this.enableSignalForwarding()
@@ -473,49 +501,70 @@ export class WorkersBridge {
       console.warn(`[MCP] Worker exited with code ${code} — setting UNAVAILABLE`)
       this.setLLMStatus("UNAVAILABLE")
       if (!this._disconnecting) {
-        this.restartWorker().catch((err) => {
+        // One recovery entry point: the supervisor counts attempts, bounds them
+        // and never starts a second restart for this worker.
+        this.supervisor.notifyExit(WORKER_KEY, code).catch((err) => {
           console.error(`[MCP] Worker restart failed after exit code ${code}:`, err)
         })
       }
     }
   }
 
+  /**
+   * Fire-and-forget stop, kept for callers that cannot await (the process
+   * `exit` hook in shared-worker.ts). The *decision* to stop belongs to the
+   * supervisor; this is only the mechanism it drives.
+   */
   killChild(): void {
+    void this.terminateWorker(WORKER_SIGTERM_GRACE_MS).then((exited) => {
+      if (!exited) this.killChildNow("SIGKILL")
+    })
+  }
+
+  /**
+   * Signal the worker's whole process group, falling back to the child alone.
+   * Group kill keeps grandchildren (nuclei, nmap, sqlmap) from being orphaned.
+   */
+  private signalWorker(signal: NodeJS.Signals): void {
     const proc = this.process
-    if (proc && !proc.killed && proc.exitCode === null && proc.pid !== undefined) {
-      // Send SIGTERM to the process group to ensure child processes are also
-      // terminated (blocker 40). Without this, orphaned grandchild processes
-      // (nuclei, nmap, sqlmap subprocesses) linger after the parent dies.
+    if (!proc || proc.pid === undefined || proc.exitCode !== null || proc.killed) return
+    try {
+      process.kill(-proc.pid, signal)
+    } catch {
       try {
-        process.kill(-proc.pid, "SIGTERM")
+        proc.kill(signal)
       } catch {
-        // Negative PID kill may not work on all platforms — fall back to
-        // killing just the parent process
-        proc.kill("SIGTERM")
+        // already gone
       }
-      setTimeout(() => {
-        if (proc && !proc.killed && proc.exitCode === null && proc.pid !== undefined) {
-          try {
-            process.kill(-proc.pid, "SIGKILL")
-          } catch {
-            proc.kill("SIGKILL")
-          }
-        }
-      }, 3000)
     }
   }
 
-  async restartWorker(): Promise<void> {
-    // Single-flight: the health probe and a worker exit can ask for a restart at
-    // the same moment. Two overlapping restarts race on `this.process`, and the
-    // loser's killChild() terminates the winner's freshly spawned worker.
-    if (this._restartInFlight) return
-    this._restartInFlight = true
-    try {
-      await this.supervisor.restartWorker()
-    } finally {
-      this._restartInFlight = false
+  /** Forced termination, used only after the graceful grace period expires. */
+  killChildNow(signal: NodeJS.Signals = "SIGKILL"): void {
+    this.signalWorker(signal)
+  }
+
+  /** True while the spawned worker can still be signalled. */
+  private workerAlive(): boolean {
+    return this.process !== null && this.process.exitCode === null && !this.process.killed
+  }
+
+  /** Graceful stop: SIGTERM, then wait up to `graceMs` for the worker to exit. */
+  private async terminateWorker(graceMs: number): Promise<boolean> {
+    if (!this.workerAlive()) return true
+    const proc = this.process
+    this.signalWorker("SIGTERM")
+    const deadline = Date.now() + Math.max(0, graceMs)
+    while (Date.now() < deadline) {
+      if (this.process !== proc || !this.workerAlive()) return true
+      await new Promise((resolve) => setTimeout(resolve, 25))
     }
+    return !this.workerAlive()
+  }
+
+  /** Ask the supervisor to restart the worker (single-flight lives there now). */
+  async restartWorker(): Promise<void> {
+    await this.supervisor.notifyUnhealthy(WORKER_KEY)
   }
 
   async isHealthy(timeoutMs?: number): Promise<boolean> {
@@ -696,7 +745,7 @@ export class WorkersBridge {
           `${Math.round((Date.now() - this._lastWorkerOutputAt) / 1000)}s — restarting`,
       )
       this.setLLMStatus("UNAVAILABLE")
-      this.restartWorker().catch((err) => {
+      this.supervisor.notifyUnhealthy(WORKER_KEY).catch((err) => {
         console.error(`[MCP] Worker restart from health probe failed:`, err)
       })
     }, WorkersBridge.HEALTH_PROBE_INTERVAL_MS)
@@ -1386,9 +1435,15 @@ export class WorkersBridge {
 
   async disconnect(): Promise<void> {
     this._disconnecting = true
-    this.supervisor.cancelRecovery()
+    // Cooperative cancellation first, so no restart or recovery timer can
+    // respawn the worker while it is being shut down.
+    this.supervisor.cancel()
+    // Graceful stop with a bounded grace period, then forced termination, then
+    // reaping verification — owned by the supervisor and idempotent.
+    await this.supervisor.shutdown(WORKER_KEY).catch((error) => {
+      console.error(`[MCP] Worker shutdown did not complete cleanly:`, error)
+    })
     this.supervisor.resetAttempts()
-    this.killChild()
     this.cleanup()
   }
 }
