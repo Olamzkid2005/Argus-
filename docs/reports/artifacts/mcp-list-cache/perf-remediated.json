@@ -1,0 +1,37 @@
+{
+  "toolCount": 93,
+  "runs": 5,
+  "loadStart": 7.22,
+  "loadEnd": 6.86,
+  "contaminated": true,
+  "connectMs": 1607,
+  "coldListingMsMedian": 88.06,
+  "warmListingMsMedian": 0.038,
+  "concurrentCallers": 8,
+  "concurrentMs": 72.44,
+  "concurrentListRpcs": 1,
+  "reconnectMs": 1742.4,
+  "generationBefore": 1,
+  "generationAfter": 3,
+  "reconnectListRpcs": 1,
+  "staleToolInvalidated": true,
+  "staleRecoveryListRpcs": 1,
+  "cacheStats": {
+    "entries": 1,
+    "inflight": 0,
+    "hits": 8,
+    "misses": 16,
+    "coalesced": 7,
+    "staleDiscards": 0
+  },
+  "bunParentRssMb": 75.4,
+  "pythonWorkerRssMb": [
+    68.8
+  ],
+  "spawnedWorkerPids": [
+    58014,
+    58038
+  ],
+  "preexistingWorkerPids": [],
+  "survivingWorkerPids": []
+}
