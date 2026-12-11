@@ -42,6 +42,8 @@ export declare class WorkersBridge {
     private static readonly HEALTH_PROBE_INTERVAL_MS;
     constructor(workersPath: string, pythonPath?: string, options?: {
         maxPending?: number;
+        target?: string;
+        engagementId?: string;
     });
     private validatePaths;
     /** Register signal forwarding from parent to child process */
@@ -70,7 +72,9 @@ export declare class WorkersBridge {
     private _stopHealthProbes;
     private sendRequest;
     callTool(name: string, args: unknown, timeoutMs?: number, cacheMode?: CacheMode): Promise<ToolResult>;
-    getTools(): Promise<ToolDefinition[]>;
+    getTools(options?: {
+        refresh?: boolean;
+    }): Promise<ToolDefinition[]>;
     /** Phase 4.2.2: Check if degraded mode is active (worker unavailable). */
     isDegraded(): boolean;
     /** Phase 4.2.2: Get a cached tool result from the degraded cache.
