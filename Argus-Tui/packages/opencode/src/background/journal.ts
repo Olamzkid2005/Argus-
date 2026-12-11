@@ -1,5 +1,5 @@
 import { Database } from "@opencode-ai/core/database/database"
-import { and, asc, eq, inArray, isNull } from "drizzle-orm"
+import { and, asc, eq, inArray, isNull, lt } from "drizzle-orm"
 import { Cause, Context, Effect, Layer, Schedule } from "effect"
 import { Identifier } from "@/id/id"
 import { DurableJobEventTable, DurableJobTable } from "./sql"
@@ -10,9 +10,10 @@ import type { SqlError } from "effect/unstable/sql/SqlError"
  * Durable job journal.
  *
  * Persistence infrastructure for `background/job.ts`; it never grants
- * permissions and never re-executes work. The only actor allowed to resume a
- * job is an explicit caller that re-establishes the job's context and
- * re-passes whatever approval gate the work needs.
+ * permissions and never re-executes work. There is deliberately no resume
+ * entry point: the current product has no trusted caller that can
+ * re-establish a job's session and permission context, so an interrupted job
+ * stays interrupted rather than being replayed behind a free-text flag.
  *
  * Concurrency and idempotency come from conditional updates inside immediate
  * SQLite transactions: a transition only applies when the row is still in the
@@ -32,7 +33,6 @@ export type EventKind =
   | "cancelled"
   | "interrupted"
   | "recovered"
-  | "resumed"
   | "deferred"
   | "abandoned"
 
@@ -75,7 +75,8 @@ export type JobEvent = {
  * - `queued`: recorded but never started, so nothing was executed. Left queued
  *   for an explicit dispatcher.
  * - `live`: still owned by a live process; left untouched.
- * - `deferred`: an interrupted job awaiting an explicit resume decision.
+ * - `deferred`: an interrupted job awaiting an operator decision. There is no
+ *   automatic replay and no resume entry point.
  * - `abandoned`: interrupted for too long / too many attempts; marked failed
  *   with an explicit reason.
  */
@@ -110,13 +111,6 @@ export type MarkRunningInput = {
   allowRestart?: boolean
 }
 
-export type ResumeInput = {
-  id: string
-  /** Why the caller believes resuming is safe. Recorded for audit. */
-  verification: string
-  maxAttempts?: number
-}
-
 export type RecoverOptions = {
   /** Token of the recovering service. Defaults to this service's token. */
   ownerToken?: string
@@ -145,14 +139,14 @@ export interface Interface {
   readonly interrupt: (id: string, reason: string) => Effect.Effect<boolean, JournalError>
   /** Mark every running job owned by this service as interrupted (shutdown). */
   readonly interruptOwned: (reason: string, ownerToken?: string) => Effect.Effect<number, JournalError>
-  /**
-   * interrupted → queued after an explicit, recorded verification. This only
-   * makes the job dispatchable; it does not execute it and grants no
-   * permissions.
-   */
-  readonly resume: (input: ResumeInput) => Effect.Effect<boolean, JournalError>
   /** Discover unfinished jobs and record what happened to each. */
   readonly recover: (options?: RecoverOptions) => Effect.Effect<RecoveryResult[], JournalError>
+  /**
+   * Delete terminal jobs (and their events, by cascade) older than the
+   * retention window. Non-terminal rows are never deleted, so recovery data
+   * cannot be pruned away.
+   */
+  readonly prune: (options?: PruneOptions) => Effect.Effect<number, JournalError>
   readonly get: (id: string) => Effect.Effect<JobRecord | undefined, JournalError>
   readonly list: (options?: { status?: JobStatus[] }) => Effect.Effect<JobRecord[], JournalError>
   /** Jobs spawned by `parentId`. */
@@ -166,6 +160,77 @@ export const defaultPid = () => process.pid
 
 export const DEFAULT_MAX_ATTEMPTS = 3
 export const DEFAULT_MAX_INTERRUPTED_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Retention and size policy for the durable journal.
+ *
+ * Terminal jobs are kept for a week so a user can inspect what happened after
+ * a restart; after that they are pruned together with their events. Queued,
+ * running and interrupted rows are never pruned because recovery depends on
+ * them. Persisted payloads are capped and metadata is stripped of
+ * credential-shaped keys, so the journal cannot become an unbounded store of
+ * secrets or model output.
+ */
+export const JOURNAL_LIMITS = {
+  title: 500,
+  output: 16_000,
+  error: 4_000,
+  detail: 1_000,
+  metadataString: 512,
+  metadataEntries: 50,
+  metadataDepth: 3,
+  metadataBytes: 8_000,
+} as const
+
+export const DEFAULT_TERMINAL_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+export const DEFAULT_PRUNE_BATCH = 500
+
+export type PruneOptions = {
+  /** Terminal rows whose `time_updated` is older than this are deleted. */
+  terminalOlderThanMs?: number
+  /** Clock override for deterministic tests. */
+  now?: () => number
+  /** Maximum rows deleted in one call. */
+  batch?: number
+}
+
+const SENSITIVE_KEY = /token|secret|password|passwd|credential|authorization|api[_-]?key|private[_-]?key|bearer/i
+
+export function truncateText(value: string, max: number): string {
+  if (value.length <= max) return value
+  return `${value.slice(0, max)}…[truncated]`
+}
+
+function sanitizeValue(value: unknown, depth: number): unknown {
+  if (value === null) return null
+  if (typeof value === "string") return truncateText(value, JOURNAL_LIMITS.metadataString)
+  if (typeof value === "number" || typeof value === "boolean") return value
+  if (typeof value !== "object") return undefined
+  if (depth >= JOURNAL_LIMITS.metadataDepth) return "[truncated]"
+  if (Array.isArray(value)) {
+    return value.slice(0, JOURNAL_LIMITS.metadataEntries).map((item) => sanitizeValue(item, depth + 1))
+  }
+  const out: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value as Record<string, unknown>).slice(0, JOURNAL_LIMITS.metadataEntries)) {
+    if (SENSITIVE_KEY.test(key)) continue
+    out[truncateText(key, 128)] = sanitizeValue(item, depth + 1)
+  }
+  return out
+}
+
+/**
+ * Strip credential-shaped keys and cap the size of persisted metadata. The
+ * journal only needs execution context (session ids, agent/model identity);
+ * everything else is best-effort and must not become a secret store.
+ */
+export function sanitizeMetadata(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const sanitized = sanitizeValue(value, 0) as Record<string, unknown>
+  if (JSON.stringify(sanitized).length > JOURNAL_LIMITS.metadataBytes) {
+    return { note: "metadata omitted: exceeds durable journal size limit" }
+  }
+  return sanitized
+}
 
 /**
  * A pid is alive when signal 0 succeeds, or fails with EPERM (the process
@@ -234,9 +299,7 @@ function toEvent(row: typeof DurableJobEventTable.$inferSelect): JobEvent {
 const isBusy = (cause: Cause.Cause<unknown>): boolean => {
   const squashed = Cause.squash(cause) as { reason?: { _tag?: string }; cause?: unknown } | undefined
   if (squashed?.reason?._tag === "LockTimeoutError") return true
-  const nested = Cause.squash(cause) as
-    | { cause?: { cause?: { code?: string }; code?: string } }
-    | undefined
+  const nested = Cause.squash(cause) as { cause?: { cause?: { code?: string }; code?: string } } | undefined
   return nested?.cause?.cause?.code === "SQLITE_BUSY" || nested?.cause?.code === "SQLITE_BUSY"
 }
 
@@ -275,8 +338,8 @@ const eventRow = (jobId: string, kind: EventKind, detail?: string, metadata?: Re
     id: Identifier.ascending("event"),
     job_id: jobId,
     kind,
-    detail,
-    metadata,
+    detail: detail === undefined ? undefined : truncateText(detail, JOURNAL_LIMITS.detail),
+    metadata: sanitizeMetadata(metadata),
     time_created: now,
     time_updated: now,
   }
@@ -297,52 +360,54 @@ export const layer = Layer.effect(
 
     const create = Effect.fn("DurableJobJournal.create")(function* (input: CreateInput) {
       const now = Date.now()
-      return yield* retryBusyCause(db.transaction(
-        (tx) =>
-          Effect.gen(function* () {
-            let parentId = input.parentId
-            if (parentId) {
-              const parent = yield* tx
-                .select({ id: DurableJobTable.id })
-                .from(DurableJobTable)
-                .where(eq(DurableJobTable.id, parentId))
+      return yield* retryBusyCause(
+        db.transaction(
+          (tx) =>
+            Effect.gen(function* () {
+              let parentId = input.parentId
+              if (parentId) {
+                const parent = yield* tx
+                  .select({ id: DurableJobTable.id })
+                  .from(DurableJobTable)
+                  .where(eq(DurableJobTable.id, parentId))
+                  .get()
+                if (!parent || parentId === input.id) parentId = undefined
+              }
+
+              const inserted = yield* tx
+                .insert(DurableJobTable)
+                .values({
+                  id: input.id,
+                  type: input.type,
+                  title: input.title === undefined ? undefined : truncateText(input.title, JOURNAL_LIMITS.title),
+                  status: "queued",
+                  parent_id: parentId,
+                  session_id: input.sessionId,
+                  parent_session_id: input.parentSessionId,
+                  owner_pid: input.ownerPid ?? defaultPid(),
+                  owner_token: input.ownerToken ?? ownerToken,
+                  metadata: sanitizeMetadata(input.metadata),
+                  time_created: now,
+                  time_updated: now,
+                })
+                .onConflictDoNothing()
+                .returning({ id: DurableJobTable.id })
                 .get()
-              if (!parent || parentId === input.id) parentId = undefined
-            }
 
-            const inserted = yield* tx
-              .insert(DurableJobTable)
-              .values({
-                id: input.id,
-                type: input.type,
-                title: input.title,
-                status: "queued",
-                parent_id: parentId,
-                session_id: input.sessionId,
-                parent_session_id: input.parentSessionId,
-                owner_pid: input.ownerPid ?? defaultPid(),
-                owner_token: input.ownerToken ?? ownerToken,
-                metadata: input.metadata,
-                time_created: now,
-                time_updated: now,
-              })
-              .onConflictDoNothing()
-              .returning({ id: DurableJobTable.id })
-              .get()
+              if (inserted) {
+                yield* tx
+                  .insert(DurableJobEventTable)
+                  .values(eventRow(input.id, "created", undefined, { type: input.type }))
+                  .run()
+              }
 
-            if (inserted) {
-              yield* tx
-                .insert(DurableJobEventTable)
-                .values(eventRow(input.id, "created", undefined, { type: input.type }))
-                .run()
-            }
-
-            const row = yield* tx.select().from(DurableJobTable).where(eq(DurableJobTable.id, input.id)).get()
-            if (!row) return yield* Effect.die(new Error(`durable job ${input.id} vanished after insert`))
-            return toRecord(row)
-          }),
-        { behavior: "immediate" },
-      ))
+              const row = yield* tx.select().from(DurableJobTable).where(eq(DurableJobTable.id, input.id)).get()
+              if (!row) return yield* Effect.die(new Error(`durable job ${input.id} vanished after insert`))
+              return toRecord(row)
+            }),
+          { behavior: "immediate" },
+        ),
+      )
     })
 
     /**
@@ -358,84 +423,98 @@ export const layer = Layer.effect(
       detail?: string
       metadata?: Record<string, unknown>
       requireOwner?: boolean
+      /**
+       * Owner token observed when the row was snapshotted. Recovery passes
+       * carry this so a row claimed by a new owner between the snapshot and
+       * the transition cannot be interrupted by a stale pass.
+       */
+      expectedOwnerToken?: string
       now?: number
     }) {
       const now = input.now ?? Date.now()
-      return yield* retryBusyCause(db.transaction(
-        (tx) =>
-          Effect.gen(function* () {
-            const row = yield* tx.select().from(DurableJobTable).where(eq(DurableJobTable.id, input.id)).get()
-            if (!row || !input.from.includes(row.status as JobStatus)) return false
-            if (input.requireOwner && row.owner_token !== ownerToken) return false
+      return yield* retryBusyCause(
+        db.transaction(
+          (tx) =>
+            Effect.gen(function* () {
+              const row = yield* tx.select().from(DurableJobTable).where(eq(DurableJobTable.id, input.id)).get()
+              if (!row || !input.from.includes(row.status as JobStatus)) return false
+              if (input.requireOwner && row.owner_token !== ownerToken) return false
+              if (input.expectedOwnerToken !== undefined && row.owner_token !== input.expectedOwnerToken) return false
 
-            const updated = yield* tx
-              .update(DurableJobTable)
-              .set({ ...input.set, time_updated: now })
-              .where(
-                and(
-                  eq(DurableJobTable.id, input.id),
-                  eq(DurableJobTable.status, row.status),
-                  ...(input.requireOwner ? [eq(DurableJobTable.owner_token, ownerToken)] : []),
-                ),
-              )
-              .returning({ id: DurableJobTable.id })
-              .get()
-            if (!updated) return false
+              const updated = yield* tx
+                .update(DurableJobTable)
+                .set({ ...input.set, time_updated: now })
+                .where(
+                  and(
+                    eq(DurableJobTable.id, input.id),
+                    eq(DurableJobTable.status, row.status),
+                    ...(input.requireOwner ? [eq(DurableJobTable.owner_token, ownerToken)] : []),
+                    ...(input.expectedOwnerToken !== undefined
+                      ? [eq(DurableJobTable.owner_token, input.expectedOwnerToken)]
+                      : []),
+                  ),
+                )
+                .returning({ id: DurableJobTable.id })
+                .get()
+              if (!updated) return false
 
-            yield* tx
-              .insert(DurableJobEventTable)
-              .values(eventRow(input.id, input.event, input.detail, input.metadata))
-              .run()
-            return true
-          }),
-        { behavior: "immediate" },
-      ))
+              yield* tx
+                .insert(DurableJobEventTable)
+                .values(eventRow(input.id, input.event, input.detail, input.metadata))
+                .run()
+              return true
+            }),
+          { behavior: "immediate" },
+        ),
+      )
     })
 
     const markRunning = Effect.fn("DurableJobJournal.markRunning")(function* (input: MarkRunningInput) {
       const now = Date.now()
-      return yield* retryBusyCause(db.transaction(
-        (tx) =>
-          Effect.gen(function* () {
-            const row = yield* tx.select().from(DurableJobTable).where(eq(DurableJobTable.id, input.id)).get()
-            if (!row) return false
+      return yield* retryBusyCause(
+        db.transaction(
+          (tx) =>
+            Effect.gen(function* () {
+              const row = yield* tx.select().from(DurableJobTable).where(eq(DurableJobTable.id, input.id)).get()
+              if (!row) return false
 
-            const allowed: JobStatus[] = input.allowRestart
-              ? ["queued", "completed", "failed", "cancelled"]
-              : ["queued"]
-            if (!allowed.includes(row.status as JobStatus)) return false
+              const allowed: JobStatus[] = input.allowRestart
+                ? ["queued", "completed", "failed", "cancelled"]
+                : ["queued"]
+              if (!allowed.includes(row.status as JobStatus)) return false
 
-            const updated = yield* tx
-              .update(DurableJobTable)
-              .set({
-                status: "running",
-                owner_pid: input.ownerPid ?? defaultPid(),
-                owner_token: ownerToken,
-                started_at: row.status === "queued" ? (row.started_at ?? now) : now,
-                completed_at: null,
-                output: null,
-                error: null,
-                recovery_reason: null,
-                time_updated: now,
-              })
-              .where(and(eq(DurableJobTable.id, input.id), eq(DurableJobTable.status, row.status)))
-              .returning({ id: DurableJobTable.id })
-              .get()
-            if (!updated) return false
+              const updated = yield* tx
+                .update(DurableJobTable)
+                .set({
+                  status: "running",
+                  owner_pid: input.ownerPid ?? defaultPid(),
+                  owner_token: ownerToken,
+                  started_at: row.status === "queued" ? (row.started_at ?? now) : now,
+                  completed_at: null,
+                  output: null,
+                  error: null,
+                  recovery_reason: null,
+                  time_updated: now,
+                })
+                .where(and(eq(DurableJobTable.id, input.id), eq(DurableJobTable.status, row.status)))
+                .returning({ id: DurableJobTable.id })
+                .get()
+              if (!updated) return false
 
-            yield* tx
-              .insert(DurableJobEventTable)
-              .values(
-                eventRow(input.id, "started", undefined, {
-                  previousStatus: row.status,
-                  recoveryAttempts: row.recovery_attempts,
-                }),
-              )
-              .run()
-            return true
-          }),
-        { behavior: "immediate" },
-      ))
+              yield* tx
+                .insert(DurableJobEventTable)
+                .values(
+                  eventRow(input.id, "started", undefined, {
+                    previousStatus: row.status,
+                    recoveryAttempts: row.recovery_attempts,
+                  }),
+                )
+                .run()
+              return true
+            }),
+          { behavior: "immediate" },
+        ),
+      )
     })
 
     const complete = Effect.fn("DurableJobJournal.complete")(function* (input: { id: string; output?: string }) {
@@ -445,7 +524,7 @@ export const layer = Layer.effect(
         from: ["running"],
         set: {
           status: "completed",
-          output: input.output ?? null,
+          output: input.output === undefined ? null : truncateText(input.output, JOURNAL_LIMITS.output),
           completed_at: now,
         },
         event: "completed",
@@ -461,7 +540,7 @@ export const layer = Layer.effect(
         from: ["running"],
         set: {
           status: "failed",
-          error: input.error,
+          error: truncateText(input.error, JOURNAL_LIMITS.error),
           completed_at: now,
         },
         event: "failed",
@@ -502,10 +581,7 @@ export const layer = Layer.effect(
       })
     })
 
-    const interruptOwned = Effect.fn("DurableJobJournal.interruptOwned")(function* (
-      reason: string,
-      token?: string,
-    ) {
+    const interruptOwned = Effect.fn("DurableJobJournal.interruptOwned")(function* (reason: string, token?: string) {
       const now = Date.now()
       const owner = token ?? ownerToken
       return yield* db.transaction(
@@ -535,75 +611,69 @@ export const layer = Layer.effect(
       )
     })
 
-    const resume = Effect.fn("DurableJobJournal.resume")(function* (input: ResumeInput) {
-      const verification = input.verification.trim()
-      if (verification.length === 0) return false
-      const now = Date.now()
-      const maxAttempts = input.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
-
-      return yield* db.transaction(
-        (tx) =>
-          Effect.gen(function* () {
-            const row = yield* tx.select().from(DurableJobTable).where(eq(DurableJobTable.id, input.id)).get()
-            if (!row || row.status !== "interrupted") return false
-            if (row.recovery_attempts >= maxAttempts) return false
-
-            const attempts = row.recovery_attempts + 1
-            const updated = yield* tx
-              .update(DurableJobTable)
-              .set({
-                status: "queued",
-                recovery_attempts: attempts,
-                last_recovered_at: now,
-                recovery_reason: `resume requested: ${verification}`,
-                started_at: null,
-                completed_at: null,
-                output: null,
-                error: null,
-                time_updated: now,
-              })
-              .where(and(eq(DurableJobTable.id, input.id), eq(DurableJobTable.status, "interrupted")))
-              .returning({ id: DurableJobTable.id })
-              .get()
-            if (!updated) return false
-
-            yield* tx
-              .insert(DurableJobEventTable)
-              .values(eventRow(input.id, "resumed", verification, { attempts }))
-              .run()
-            return true
-          }),
-        { behavior: "immediate" },
-      )
-    })
-
     /**
-     * Record one deferred event per job, even if recovery runs many times.
-     * The check and insert share an immediate transaction so two recoverers
-     * cannot both write it.
+     * Record one deferred event per job, even if recovery runs many times, and
+     * only while the row still matches the snapshot the recovery pass read.
+     * The state check, conditional update and event insert share one immediate
+     * transaction, so a job that was started or claimed by a new owner between
+     * the snapshot and this call is neither annotated nor overwritten.
      */
-    const recordDeferred = Effect.fnUntraced(function* (id: string, reason: string, now: number) {
+    const recordDeferred = Effect.fnUntraced(function* (
+      id: string,
+      reason: string,
+      now: number,
+      expected: { status: JobStatus; ownerToken: string; lastRecoveredAt?: number },
+    ) {
       return yield* db.transaction(
         (tx) =>
           Effect.gen(function* () {
+            const row = yield* tx
+              .select({
+                status: DurableJobTable.status,
+                ownerToken: DurableJobTable.owner_token,
+                lastRecoveredAt: DurableJobTable.last_recovered_at,
+              })
+              .from(DurableJobTable)
+              .where(eq(DurableJobTable.id, id))
+              .get()
+            if (!row) return false
+            if (row.status !== expected.status) return false
+            if (row.ownerToken !== expected.ownerToken) return false
+            if ((row.lastRecoveredAt ?? undefined) !== expected.lastRecoveredAt) return false
+
             const existing = yield* tx
               .select({ id: DurableJobEventTable.id })
               .from(DurableJobEventTable)
               .where(and(eq(DurableJobEventTable.job_id, id), eq(DurableJobEventTable.kind, "deferred")))
               .get()
-            if (!existing) {
-              yield* tx.insert(DurableJobEventTable).values(eventRow(id, "deferred", reason)).run()
-            }
-            yield* tx
+            if (existing) return true
+
+            const updated = yield* tx
               .update(DurableJobTable)
               .set({
                 last_recovered_at: now,
                 recovery_reason: reason,
                 time_updated: now,
               })
-              .where(and(eq(DurableJobTable.id, id), isNull(DurableJobTable.last_recovered_at)))
+              .where(
+                and(
+                  eq(DurableJobTable.id, id),
+                  eq(DurableJobTable.status, expected.status),
+                  eq(DurableJobTable.owner_token, expected.ownerToken),
+                  expected.lastRecoveredAt === undefined
+                    ? isNull(DurableJobTable.last_recovered_at)
+                    : eq(DurableJobTable.last_recovered_at, expected.lastRecoveredAt),
+                ),
+              )
+              .returning({ id: DurableJobTable.id })
+              .get()
+            if (!updated) return false
+
+            yield* tx
+              .insert(DurableJobEventTable)
+              .values(eventRow(id, "deferred", reason))
               .run()
-            return !existing
+            return true
           }),
         { behavior: "immediate" },
       )
@@ -634,11 +704,15 @@ export const layer = Layer.effect(
         if (job.status === "queued") {
           // Nothing was executed, so there is nothing to verify. It stays
           // queued for an explicit dispatcher; recovery never starts work.
-          yield* recordDeferred(job.id, "queued job left for explicit dispatch", now)
+          const recorded = yield* recordDeferred(job.id, "queued job left for explicit dispatch", now, {
+            status: "queued",
+            ownerToken: job.ownerToken,
+            lastRecoveredAt: job.lastRecoveredAt,
+          })
           results.push({
             job: (yield* get(job.id)) ?? job,
-            action: "queued",
-            reason: "never started; left queued for explicit dispatch",
+            action: recorded ? "queued" : "deferred",
+            reason: recorded ? "never started; left queued for explicit dispatch" : "state changed concurrently",
           })
           continue
         }
@@ -668,6 +742,7 @@ export const layer = Layer.effect(
             event: "recovered",
             detail: "marked interrupted; not replayed",
             metadata: { previousOwnerPid: job.ownerPid, attempts },
+            expectedOwnerToken: job.ownerToken,
             now,
           })
           results.push({
@@ -696,6 +771,7 @@ export const layer = Layer.effect(
             },
             event: "abandoned",
             detail: "interrupted beyond recovery limits",
+            expectedOwnerToken: job.ownerToken,
             now,
           })
           results.push({
@@ -706,11 +782,15 @@ export const layer = Layer.effect(
           continue
         }
 
-        yield* recordDeferred(job.id, "interrupted job awaiting explicit verification", now)
+        const recorded = yield* recordDeferred(job.id, "interrupted job awaiting an operator decision", now, {
+          status: "interrupted",
+          ownerToken: job.ownerToken,
+          lastRecoveredAt: job.lastRecoveredAt,
+        })
         results.push({
           job: (yield* get(job.id)) ?? job,
           action: "deferred",
-          reason: "awaiting explicit verification",
+          reason: recorded ? "awaiting an operator decision; replay is unavailable" : "state changed concurrently",
         })
       }
 
@@ -725,6 +805,38 @@ export const layer = Layer.effect(
      */
     const recover = Effect.fn("DurableJobJournal.recover")(function* (options?: RecoverOptions) {
       return yield* retryBusyCause(recoverPass(options))
+    })
+
+    const prune = Effect.fn("DurableJobJournal.prune")(function* (options?: PruneOptions) {
+      const cutoff = (options?.now?.() ?? Date.now()) - (options?.terminalOlderThanMs ?? DEFAULT_TERMINAL_RETENTION_MS)
+      const batch = options?.batch ?? DEFAULT_PRUNE_BATCH
+      return yield* retryBusyCause(
+        db.transaction(
+          (tx) =>
+            Effect.gen(function* () {
+              const rows = yield* tx
+                .select({ id: DurableJobTable.id })
+                .from(DurableJobTable)
+                .where(and(inArray(DurableJobTable.status, TERMINAL), lt(DurableJobTable.time_updated, cutoff)))
+                .limit(batch)
+                .all()
+              if (rows.length === 0) return 0
+              // Events are removed by the `ON DELETE CASCADE` foreign key;
+              // non-terminal rows are excluded by the status predicate above.
+              yield* tx
+                .delete(DurableJobTable)
+                .where(
+                  inArray(
+                    DurableJobTable.id,
+                    rows.map((row) => row.id),
+                  ),
+                )
+                .run()
+              return rows.length
+            }),
+          { behavior: "immediate" },
+        ),
+      )
     })
 
     const list = Effect.fn("DurableJobJournal.list")(function* (options?: { status?: JobStatus[] }) {
@@ -773,8 +885,8 @@ export const layer = Layer.effect(
       cancel,
       interrupt,
       interruptOwned,
-      resume,
       recover,
+      prune,
       get,
       list,
       children,

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { eq } from "drizzle-orm"
+import { Database as SqliteDatabase } from "bun:sqlite"
+import { eq, sql } from "drizzle-orm"
 import { Effect, Exit, Layer } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { DurableJobJournal } from "@/background/journal"
@@ -42,9 +43,29 @@ function fileLayer(file: string) {
 
 function runWithFile<A, E, R>(file: string, effect: Effect.Effect<A, E, R>) {
   return Effect.runPromise(
+    provideInstance(path.dirname(file), effect).pipe(Effect.scoped, Effect.provide(fileLayer(file))) as Effect.Effect<
+      A,
+      E,
+      never
+    >,
+  )
+}
+
+/**
+ * Journal-only layer. `BackgroundJob.layer` runs recovery eagerly at build
+ * time, which would preempt the deterministic interleavings these tests
+ * construct between a recovery snapshot and its guarded transition.
+ */
+function journalOnlyLayer(file: string) {
+  const database = Database.layerFromPath(file)
+  return Layer.mergeAll(DurableJobJournal.layer.pipe(Layer.provide(database)), database)
+}
+
+function runJournalWithFile<A, E, R>(file: string, effect: Effect.Effect<A, E, R>) {
+  return Effect.runPromise(
     provideInstance(path.dirname(file), effect).pipe(
       Effect.scoped,
-      Effect.provide(fileLayer(file)),
+      Effect.provide(journalOnlyLayer(file)),
     ) as Effect.Effect<A, E, never>,
   )
 }
@@ -52,6 +73,20 @@ function runWithFile<A, E, R>(file: string, effect: Effect.Effect<A, E, R>) {
 function withTempDir<T>(fn: (dir: string) => Promise<T>) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "argus-durable-job-"))
   return fn(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
+}
+
+/**
+ * Synchronous side connection used to simulate another process mutating the
+ * journal between a recovery pass's snapshot and its guarded transition.
+ * Keeping it synchronous makes the interleaving deterministic.
+ */
+function rawSql<T>(file: string, fn: (db: SqliteDatabase) => T): T {
+  const db = new SqliteDatabase(file)
+  try {
+    return fn(db)
+  } finally {
+    db.close()
+  }
 }
 
 /**
@@ -279,7 +314,7 @@ describe("durable job journal", () => {
     }),
   )
 
-  it.instance("rejects a start that would replay an interrupted job without verification", () =>
+  it.instance("keeps interrupted jobs unavailable for restart (no trusted resume path)", () =>
     Effect.gen(function* () {
       const jobs = yield* DurableJobJournal.Service
       const background = yield* BackgroundJob.Service
@@ -302,32 +337,383 @@ describe("durable job journal", () => {
       )
       expect(Exit.isFailure(rejected)).toBe(true)
       expect(executed).toBe(0)
-      expect((yield* jobs.get("job_gate"))?.status).toBe("interrupted")
 
-      const resumed = yield* background.start({
-        id: "job_gate",
-        type: "task",
-        resume: { verification: "operator confirmed no duplicate side effects" },
-        run: Effect.succeed("resumed"),
-      })
-      expect(resumed.status).toBe("running")
-      const done = yield* background.wait({ id: "job_gate" })
-      expect(done.info?.status).toBe("completed")
-      expect(done.info?.output).toBe("resumed")
+      // Repeated attempts cannot replay the job either: the only resume path
+      // was removed because no trusted caller can re-establish its context.
+      const again = yield* Effect.exit(
+        background.start({
+          id: "job_gate",
+          type: "task",
+          run: Effect.sync(() => {
+            executed++
+            return "duplicate"
+          }),
+        }),
+      )
+      expect(Exit.isFailure(again)).toBe(true)
+      expect(executed).toBe(0)
 
-      // settle() persists before waking waiters: the row must already be
-      // terminal the moment wait() returns.
       const row = yield* jobs.get("job_gate")
-      expect(row?.status).toBe("completed")
-      expect(row?.recoveryAttempts).toBe(2)
-      expect((yield* jobs.events("job_gate")).map((event) => event.kind)).toEqual([
-        "created",
-        "started",
-        "recovered",
-        "resumed",
-        "started",
-        "completed",
-      ])
+      expect(row?.status).toBe("interrupted")
+      expect(row?.recoveryAttempts).toBe(1)
+      expect((yield* jobs.events("job_gate")).map((event) => event.kind)).toEqual(["created", "started", "recovered"])
+    }),
+  )
+
+  test("a stale recovery pass cannot interrupt a job claimed by a new owner", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "jobs.db")
+
+      await runWithFile(
+        file,
+        Effect.gen(function* () {
+          const jobs = yield* DurableJobJournal.Service
+          yield* jobs.create({ id: "job_claimed", type: "task", ownerPid: DEAD_PID })
+          yield* jobs.markRunning({ id: "job_claimed", ownerPid: DEAD_PID })
+        }),
+      )
+
+      const result = await runJournalWithFile(
+        file,
+        Effect.gen(function* () {
+          const jobs = yield* DurableJobJournal.Service
+          const results = yield* jobs.recover({
+            ownerToken: "stale-recoverer",
+            isAlive: (pid) => {
+              if (pid !== DEAD_PID) return false
+              // A new owner claims the job after this pass took its snapshot.
+              rawSql(file, (db) => {
+                db.run(
+                  "UPDATE durable_job SET status = 'running', owner_token = 'new-owner-token' WHERE id = 'job_claimed'",
+                )
+                db.run(
+                  "INSERT INTO durable_job_event (id, job_id, kind, time_created, time_updated) VALUES ('evt_claimed_started', 'job_claimed', 'started', ?, ?)",
+                  [Date.now(), Date.now()],
+                )
+              })
+              return false
+            },
+          })
+          return {
+            action: results.find((entry) => entry.job.id === "job_claimed")?.action,
+            row: yield* jobs.get("job_claimed"),
+            events: (yield* jobs.events("job_claimed")).map((event) => event.kind),
+          }
+        }),
+      )
+
+      expect(result.action).toBe("deferred")
+      expect(result.row?.status).toBe("running")
+      expect(result.row?.ownerToken).toBe("new-owner-token")
+      // The stale pass must not change the new owner's state or append a
+      // misleading interruption event.
+      expect(result.events).toEqual(["created", "started", "started"])
+      expect(result.events.filter((kind) => kind === "recovered" || kind === "interrupted")).toHaveLength(0)
+    })
+  })
+
+  test("a stale recovery pass cannot double-record an interruption committed by another recoverer", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "jobs.db")
+
+      await runWithFile(
+        file,
+        Effect.gen(function* () {
+          const jobs = yield* DurableJobJournal.Service
+          yield* jobs.create({ id: "job_double_recover", type: "task", ownerPid: DEAD_PID })
+          yield* jobs.markRunning({ id: "job_double_recover", ownerPid: DEAD_PID })
+        }),
+      )
+
+      const result = await runJournalWithFile(
+        file,
+        Effect.gen(function* () {
+          const jobs = yield* DurableJobJournal.Service
+          const results = yield* jobs.recover({
+            ownerToken: "stale-recoverer",
+            isAlive: (pid) => {
+              if (pid !== DEAD_PID) return false
+              // Another recoverer wins the same guarded transition first.
+              rawSql(file, (db) => {
+                const now = Date.now()
+                db.run(
+                  "UPDATE durable_job SET status = 'interrupted', recovery_attempts = 1, last_recovered_at = ?, recovery_reason = 'owner gone' WHERE id = 'job_double_recover'",
+                  [now],
+                )
+                db.run(
+                  "INSERT INTO durable_job_event (id, job_id, kind, detail, time_created, time_updated) VALUES ('evt_double_recovered', 'job_double_recover', 'recovered', 'marked interrupted; not replayed', ?, ?)",
+                  [now, now],
+                )
+              })
+              return false
+            },
+          })
+          return {
+            action: results.find((entry) => entry.job.id === "job_double_recover")?.action,
+            row: yield* jobs.get("job_double_recover"),
+            events: (yield* jobs.events("job_double_recover")).map((event) => event.kind),
+          }
+        }),
+      )
+
+      expect(result.action).toBe("deferred")
+      expect(result.row?.status).toBe("interrupted")
+      expect(result.row?.recoveryAttempts).toBe(1)
+      expect(result.events.filter((kind) => kind === "recovered")).toHaveLength(1)
+    })
+  })
+
+  test("a stale recovery pass does not annotate a queued job started by another process", async () => {
+    await withTempDir(async (dir) => {
+      const file = path.join(dir, "jobs.db")
+
+      await runWithFile(
+        file,
+        Effect.gen(function* () {
+          const jobs = yield* DurableJobJournal.Service
+          // The running row is ordered first, so its isAlive probe is the
+          // deterministic interleaving point before the queued row is visited.
+          yield* jobs.create({ id: "job_a_running", type: "task", ownerPid: DEAD_PID })
+          yield* jobs.markRunning({ id: "job_a_running", ownerPid: DEAD_PID })
+          yield* jobs.create({ id: "job_b_queued", type: "task" })
+        }),
+      )
+
+      const result = await runJournalWithFile(
+        file,
+        Effect.gen(function* () {
+          const jobs = yield* DurableJobJournal.Service
+          const results = yield* jobs.recover({
+            ownerToken: "stale-recoverer",
+            isAlive: (pid) => {
+              if (pid !== DEAD_PID) return false
+              rawSql(file, (db) => {
+                const now = Date.now()
+                db.run(
+                  "UPDATE durable_job SET status = 'running', owner_token = 'queued-new-owner', owner_pid = ?, started_at = ? WHERE id = 'job_b_queued'",
+                  [process.pid, now],
+                )
+                db.run(
+                  "INSERT INTO durable_job_event (id, job_id, kind, time_created, time_updated) VALUES ('evt_queued_started', 'job_b_queued', 'started', ?, ?)",
+                  [now, now],
+                )
+              })
+              return false
+            },
+          })
+          return {
+            runningAction: results.find((entry) => entry.job.id === "job_a_running")?.action,
+            queuedAction: results.find((entry) => entry.job.id === "job_b_queued")?.action,
+            queued: yield* jobs.get("job_b_queued"),
+            queuedEvents: (yield* jobs.events("job_b_queued")).map((event) => event.kind),
+          }
+        }),
+      )
+
+      expect(result.runningAction).toBe("interrupted")
+      expect(result.queuedAction).toBe("deferred")
+      expect(result.queued?.status).toBe("running")
+      expect(result.queued?.ownerToken).toBe("queued-new-owner")
+      expect(result.queuedEvents).toEqual(["created", "started"])
+      expect(result.queuedEvents).not.toContain("deferred")
+    })
+  })
+
+  it.effect("prunes only terminal jobs past retention and preserves recovery data", () =>
+    Effect.gen(function* () {
+      const jobs = yield* DurableJobJournal.Service
+      const { db } = yield* Database.Service
+
+      yield* jobs.create({ id: "job_old_completed", type: "task" })
+      yield* jobs.markRunning({ id: "job_old_completed" })
+      yield* jobs.complete({ id: "job_old_completed", output: "ok" })
+      yield* jobs.create({ id: "job_old_failed", type: "task" })
+      yield* jobs.markRunning({ id: "job_old_failed" })
+      yield* jobs.fail({ id: "job_old_failed", error: "boom" })
+      yield* jobs.create({ id: "job_old_cancelled", type: "task" })
+      yield* jobs.cancel("job_old_cancelled")
+      yield* jobs.create({ id: "job_boundary_completed", type: "task" })
+      yield* jobs.markRunning({ id: "job_boundary_completed" })
+      yield* jobs.complete({ id: "job_boundary_completed" })
+      yield* jobs.create({ id: "job_old_queued", type: "task" })
+      yield* jobs.create({ id: "job_old_running", type: "task" })
+      yield* jobs.markRunning({ id: "job_old_running" })
+      yield* jobs.create({ id: "job_old_interrupted", type: "task" })
+      yield* jobs.markRunning({ id: "job_old_interrupted" })
+      yield* jobs.interrupt("job_old_interrupted", "owner gone")
+
+      const cutoff = Date.now() - 1000
+      const stale = [
+        "job_old_completed",
+        "job_old_failed",
+        "job_old_cancelled",
+        "job_old_queued",
+        "job_old_running",
+        "job_old_interrupted",
+      ]
+      for (const id of stale) {
+        yield* db.run(sql`UPDATE durable_job SET time_updated = ${cutoff - 1} WHERE id = ${id}`)
+      }
+      yield* db.run(sql`UPDATE durable_job SET time_updated = ${cutoff} WHERE id = ${"job_boundary_completed"}`)
+
+      const pruned = yield* jobs.prune({ terminalOlderThanMs: 1000, now: () => cutoff + 1000 })
+      expect(pruned).toBe(3)
+
+      expect(yield* jobs.get("job_old_completed")).toBeUndefined()
+      expect(yield* jobs.get("job_old_failed")).toBeUndefined()
+      expect(yield* jobs.get("job_old_cancelled")).toBeUndefined()
+      const orphaned = yield* db.get(
+        sql`SELECT count(*) as count FROM durable_job_event WHERE job_id = ${"job_old_completed"}`,
+      )
+      expect(orphaned).toEqual({ count: 0 })
+
+      // Active recovery data and the exact retention boundary survive.
+      expect((yield* jobs.get("job_old_queued"))?.status).toBe("queued")
+      expect((yield* jobs.get("job_old_running"))?.status).toBe("running")
+      expect((yield* jobs.get("job_old_interrupted"))?.status).toBe("interrupted")
+      expect((yield* jobs.get("job_boundary_completed"))?.status).toBe("completed")
+    }),
+  )
+
+  it.effect("strips credential-shaped metadata and caps persisted payloads", () =>
+    Effect.gen(function* () {
+      const jobs = yield* DurableJobJournal.Service
+
+      const created = yield* jobs.create({
+        id: "job_sanitize",
+        type: "task",
+        title: "t".repeat(2000),
+        metadata: {
+          sessionId: "ses_keep",
+          apiKey: "sk-secret",
+          nested: { authorization: "Bearer secret", keep: "yes" },
+          long: "x".repeat(2000),
+        },
+      })
+
+      expect(created.metadata).toEqual({
+        sessionId: "ses_keep",
+        nested: { keep: "yes" },
+        long: `${"x".repeat(512)}…[truncated]`,
+      })
+      expect(created.title?.endsWith("…[truncated]")).toBe(true)
+      expect(created.title?.length).toBeLessThan(2000)
+
+      yield* jobs.markRunning({ id: "job_sanitize" })
+      yield* jobs.fail({ id: "job_sanitize", error: "e".repeat(5000) })
+      const row = yield* jobs.get("job_sanitize")
+      expect(row?.error?.endsWith("…[truncated]")).toBe(true)
+      expect(row?.error?.length).toBeLessThan(5000)
+      const failed = (yield* jobs.events("job_sanitize")).find((event) => event.kind === "failed")
+      expect(failed?.detail?.endsWith("…[truncated]")).toBe(true)
+    }),
+  )
+
+  it.instance("reports persistence failure instead of a durably terminal completion", () =>
+    Effect.gen(function* () {
+      const jobs = yield* DurableJobJournal.Service
+      const background = yield* BackgroundJob.Service
+      const { db } = yield* Database.Service
+
+      yield* db.run(`DROP TRIGGER IF EXISTS fail_completed_event`)
+      yield* db.run(`CREATE TRIGGER fail_completed_event BEFORE INSERT ON durable_job_event
+        WHEN NEW.kind = 'completed'
+        BEGIN SELECT RAISE(ABORT, 'forced completed event failure'); END;`)
+
+      const result = yield* Effect.ensuring(
+        Effect.gen(function* () {
+          yield* background.start({ id: "job_persist_complete", type: "task", run: Effect.succeed("executed") })
+          const done = yield* background.wait({ id: "job_persist_complete" })
+          return {
+            done,
+            row: yield* jobs.get("job_persist_complete"),
+            events: (yield* jobs.events("job_persist_complete")).map((event) => event.kind),
+          }
+        }),
+        db.run(`DROP TRIGGER IF EXISTS fail_completed_event`).pipe(Effect.ignore),
+      )
+
+      expect(result.done.info?.status).toBe("persistence_failed")
+      expect(result.done.info?.error).toContain("could not be recorded durably")
+      expect(result.done.info?.output).toBe("executed")
+      expect(result.row?.status).toBe("running")
+      expect(result.events).toEqual(["created", "started"])
+
+      // Recovery must not turn the unpersisted result into success.
+      const recovered = yield* jobs.recover({ isAlive: () => false, ownerToken: "previous-process-token" })
+      expect(recovered.find((entry) => entry.job.id === "job_persist_complete")?.action).toBe("interrupted")
+      expect((yield* jobs.get("job_persist_complete"))?.status).toBe("interrupted")
+      expect((yield* jobs.events("job_persist_complete")).map((event) => event.kind)).not.toContain("completed")
+    }),
+  )
+
+  it.instance("reports persistence failure instead of a durably terminal error", () =>
+    Effect.gen(function* () {
+      const jobs = yield* DurableJobJournal.Service
+      const background = yield* BackgroundJob.Service
+      const { db } = yield* Database.Service
+
+      yield* db.run(`DROP TRIGGER IF EXISTS fail_failed_event`)
+      yield* db.run(`CREATE TRIGGER fail_failed_event BEFORE INSERT ON durable_job_event
+        WHEN NEW.kind = 'failed'
+        BEGIN SELECT RAISE(ABORT, 'forced failed event failure'); END;`)
+
+      const result = yield* Effect.ensuring(
+        Effect.gen(function* () {
+          yield* background.start({
+            id: "job_persist_fail",
+            type: "task",
+            run: Effect.fail(new Error("boom")),
+          })
+          const done = yield* background.wait({ id: "job_persist_fail" })
+          return {
+            done,
+            row: yield* jobs.get("job_persist_fail"),
+            events: (yield* jobs.events("job_persist_fail")).map((event) => event.kind),
+          }
+        }),
+        db.run(`DROP TRIGGER IF EXISTS fail_failed_event`).pipe(Effect.ignore),
+      )
+
+      expect(result.done.info?.status).toBe("persistence_failed")
+      expect(result.done.info?.error).toContain("could not be recorded durably")
+      expect(result.row?.status).toBe("running")
+      expect(result.events).toEqual(["created", "started"])
+    }),
+  )
+
+  it.instance("reports persistence failure instead of a durably terminal cancellation", () =>
+    Effect.gen(function* () {
+      const jobs = yield* DurableJobJournal.Service
+      const background = yield* BackgroundJob.Service
+      const { db } = yield* Database.Service
+
+      yield* db.run(`DROP TRIGGER IF EXISTS fail_cancelled_event`)
+      yield* db.run(`CREATE TRIGGER fail_cancelled_event BEFORE INSERT ON durable_job_event
+        WHEN NEW.kind = 'cancelled'
+        BEGIN SELECT RAISE(ABORT, 'forced cancelled event failure'); END;`)
+
+      const result = yield* Effect.ensuring(
+        Effect.gen(function* () {
+          yield* background.start({ id: "job_persist_cancel", type: "task", run: Effect.never })
+          const cancelled = yield* background.cancel("job_persist_cancel")
+          const interrupted = yield* background.shutdown()
+          return {
+            cancelled,
+            interrupted,
+            row: yield* jobs.get("job_persist_cancel"),
+            events: (yield* jobs.events("job_persist_cancel")).map((event) => event.kind),
+          }
+        }),
+        db.run(`DROP TRIGGER IF EXISTS fail_cancelled_event`).pipe(Effect.ignore),
+      )
+
+      expect(result.cancelled?.status).toBe("persistence_failed")
+      expect(result.cancelled?.error).toContain("could not be recorded durably")
+      expect(result.row?.status).toBe("interrupted")
+      // The id stayed in `owned`, so shutdown retried the interruption record.
+      expect(result.interrupted).toBe(1)
+      expect(result.events).toEqual(["created", "started", "interrupted"])
     }),
   )
 

@@ -65,8 +65,12 @@ export const DurableJobTable = sqliteTable(
  * Append-only audit trail for a durable job.
  *
  * Event kinds: created, started, completed, failed, cancelled, interrupted,
- * recovered, resumed, deferred, abandoned. Rows are never updated or deleted,
- * so the history of a job survives any later state change.
+ * recovered, deferred, abandoned. Rows are append-only while the job is
+ * retained; terminal jobs and their events are pruned after
+ * `DEFAULT_TERMINAL_RETENTION_MS`. Queued, running and interrupted jobs are
+ * never pruned because recovery depends on them. Metadata, output, error and
+ * detail values are size-capped and metadata is stripped of credential-shaped
+ * keys before it is written (see `JOURNAL_LIMITS` in `journal.ts`).
  */
 export const DurableJobEventTable = sqliteTable(
   "durable_job_event",
