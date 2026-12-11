@@ -173,10 +173,10 @@ Final run on this branch after the remediation:
 
 | Check | Command | Result |
 |---|---|---|
-| Bridge suites | `bun test test/argus/unit/bridge/` | **139 passed, 0 failed** (6 files) |
+| Bridge suites | `bun test test/argus/unit/bridge/` | **140 passed, 0 failed** (6 files) |
 | Worker Supervisor lifecycle | within the above | 17 passed |
 | Master recovery tests | within the above | 7 passed |
-| Full Argus unit suite | `bun test test/argus/unit --timeout 30000` | **2089 passed, 2 skipped (pre-existing), 0 failed** (135 files, 83 s) |
+| Full Argus unit suite | `bun test test/argus/unit --timeout 30000` | **2090 passed, 2 skipped (pre-existing), 0 failed** (135 files, 93 s) |
 | Typecheck | `tsgo --noEmit` | clean (exit 0) |
 
 New regression tests in this remediation:
@@ -196,7 +196,7 @@ New regression tests in this remediation:
 Same 11-file command as the Worker Supervisor report, re-established on this tree:
 
 ```
-291 passed, 0 failed (13.53 s)
+291 passed, 0 failed (15.80 s)
 --collect-only: 291 tests collected
 ```
 
@@ -285,7 +285,7 @@ Earlier review findings, still standing:
 deterministic regression tests: the real MCP unknown-tool shape is handled without replay, cache
 invalidation is race-safe in both completion orders, explicit refresh cannot masquerade as stale
 data, disconnect invalidates the live generation, the benchmarks clean up and verify by PID, and
-the documentation matches the implementation. Validation: 139 bridge tests, 2089 unit tests (2
+the documentation matches the implementation. Validation: 140 bridge tests, 2092 unit tests (2
 pre-existing skips), clean typecheck, G8 291/291 with an unchanged inventory and no policy file
 touched. Engagement isolation and the Python policy boundary are preserved. Performance
 conclusions remain limited by machine load and are reported as contaminated. The PR stays open
