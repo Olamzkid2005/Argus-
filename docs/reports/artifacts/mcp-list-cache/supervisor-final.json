@@ -1,0 +1,24 @@
+{
+  "workers": 8,
+  "loadStart": 8.65,
+  "loadEnd": 7.94,
+  "contaminated": true,
+  "baselineChildren": 0,
+  "processes": 8,
+  "rssMbMedian": 68.83,
+  "rssMbTotal": 550.9,
+  "connectMsMedian": 1428.5,
+  "connectMsWall": 11487,
+  "shutdownMsMedian": 0.06,
+  "orphans": 0,
+  "states": [
+    "ready",
+    "ready",
+    "ready",
+    "ready",
+    "ready",
+    "ready",
+    "ready",
+    "ready"
+  ]
+}

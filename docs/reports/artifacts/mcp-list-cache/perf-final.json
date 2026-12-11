@@ -1,0 +1,27 @@
+{
+  "toolCount": 93,
+  "runs": 5,
+  "loadStart": 8.01,
+  "loadEnd": 8.65,
+  "contaminated": true,
+  "connectMs": 1561.3,
+  "coldListingMsMedian": 94.08,
+  "warmListingMsMedian": 0.037,
+  "concurrentCallers": 8,
+  "concurrentMs": 176.44,
+  "concurrentListRpcs": 1,
+  "reconnectMs": 1447.7,
+  "generationBefore": 1,
+  "generationAfter": 3,
+  "reconnectListRpcs": 1,
+  "staleToolInvalidated": true,
+  "staleRecoveryListRpcs": 1,
+  "cacheStats": {
+    "entries": 2,
+    "inflight": 0,
+    "hits": 8,
+    "misses": 16,
+    "coalesced": 7
+  },
+  "rssMb": 74.2
+}
