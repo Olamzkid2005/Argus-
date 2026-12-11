@@ -1,0 +1,6 @@
+Argus-Tui|N=1|{"n":1,"connect_ms":2343,"per_worker_ms":2343,"processes":1,"rss_total_mb":62,"rss_median_mb":62,"shutdown_ms":1,"orphan_count":0,"states":["legacy"]}
+Argus-Tui|N=1|{"n":1,"connect_ms":1905,"per_worker_ms":1905,"processes":1,"rss_total_mb":62,"rss_median_mb":62,"shutdown_ms":2,"orphan_count":0,"states":["ready"]}
+Argus-Tui|N=1|{"n":1,"connect_ms":2009,"per_worker_ms":2009,"processes":1,"rss_total_mb":62,"rss_median_mb":62,"shutdown_ms":1,"orphan_count":0,"states":["legacy"]}
+Argus-Tui|N=1|{"n":1,"connect_ms":1884,"per_worker_ms":1884,"processes":1,"rss_total_mb":62,"rss_median_mb":62,"shutdown_ms":2,"orphan_count":0,"states":["ready"]}
+Argus-Tui|N=8|{"n":8,"connect_ms":4902,"per_worker_ms":613,"processes":8,"rss_total_mb":494,"rss_median_mb":62,"shutdown_ms":1,"orphan_count":0,"states":["legacy","legacy","legacy","legacy","legacy","legacy","legacy","legacy"]}
+Argus-Tui|N=8|{"n":8,"connect_ms":4957,"per_worker_ms":620,"processes":8,"rss_total_mb":498,"rss_median_mb":62,"shutdown_ms":2,"orphan_count":0,"states":["ready","ready","ready","ready","ready","ready","ready","ready"]}
