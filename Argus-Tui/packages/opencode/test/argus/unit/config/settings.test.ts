@@ -261,7 +261,10 @@ describe("writeSetting", () => {
   it("serializes concurrent processes without losing unrelated settings", async () => {
     writeProject("# keep\nfeatures:\n  approval_gates: true\n  llm_finding_analysis: true\ncustom:\n  untouched: yes\n")
     const script = join(dir, "concurrent-writer.ts")
-    const modulePath = join(process.cwd(), "src/argus/config/settings.ts")
+    // Resolve from this file, not process.cwd(): cwd is process-global, and a
+    // sibling test file that chdirs made the child processes import a path that
+    // does not exist, so both writers exited 1 and lost the update.
+    const modulePath = join(import.meta.dir, "../../../../src/argus/config/settings.ts")
     writeFileSync(script, `
       const { writeSetting, SETTINGS } = await import(${JSON.stringify(modulePath)})
       const setting = SETTINGS.find((entry) => entry.id === process.argv[2])!

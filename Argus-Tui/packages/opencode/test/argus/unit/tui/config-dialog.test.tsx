@@ -94,12 +94,25 @@ async function settle(
   app: { renderOnce: () => Promise<void>; captureCharFrame: () => string },
   expected = "ARGUS CONFIGURATION",
 ) {
-  for (let attempt = 0; attempt < 100; attempt++) {
+  // The palette/custom-theme bootstrap is async, so the first frames are blank.
+  // Poll on a wall-clock budget rather than a fixed attempt count: a shared CI
+  // runner can take far longer per frame than a developer machine, and the old
+  // fixed budget silently returned the blank frame, which then failed every
+  // assertion with an opaque whitespace diff.
+  const deadline = Date.now() + 30_000
+  let frame = app.captureCharFrame()
+  while (Date.now() < deadline) {
     await app.renderOnce()
-    if (app.captureCharFrame().includes(expected)) return app.captureCharFrame()
+    frame = app.captureCharFrame()
+    if (frame.includes(expected)) return frame
     await Bun.sleep(20)
   }
-  return app.captureCharFrame()
+  // Never hand back whitespace: report what was being waited for so a genuine
+  // rendering regression is obvious instead of looking like a missing feature.
+  throw new Error(
+    `ConfigDialog never rendered ${JSON.stringify(expected)} within 30s. ` +
+      `Last frame (${frame.length} chars, ${frame.trim().length} non-space): ${JSON.stringify(frame.slice(0, 400))}`,
+  )
 }
 
 async function press(app: Awaited<ReturnType<typeof mountDialog>>, key: string, times = 1) {
