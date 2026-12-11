@@ -201,6 +201,27 @@ def negative(tool: str, endpoint: str, what: str, note: str = "") -> dict:
     )
 
 
+def inconclusive(tool: str, endpoint: str, what: str, note: str) -> dict:
+    """An executed probe that could not reach a verdict.
+
+    Distinct from ``negative()``: a check that never completed its core step
+    (for example, no TLS handshake) must not read as "no issues reported".
+    Report it as low-confidence and state the limit instead.
+    """
+    return {
+        "title": f"{what} inconclusive: {note}",
+        "type": f"{tool.upper().replace('-', '_')}_INCONCLUSIVE".replace("__", "_"),
+        "severity": "info",
+        "confidence": "low",
+        "description": (
+            f"{tool} could not complete its {what.lower()} check against {endpoint} ({note}). "
+            "No conclusion about the target is possible from this run."
+        ),
+        "endpoint": endpoint,
+        "tool": tool,
+    }
+
+
 def _leftovers(findings: list[dict], tool: str, endpoint: str, what: str, note: str = "") -> list[dict]:
     return findings or [negative(tool, endpoint, what, note)]
 
@@ -530,7 +551,9 @@ def run_testssl(tool: str, target: str) -> list[dict]:
     endpoint = f"{host}:{port}"
     accepted = _tls_versions(host, port)
     if not accepted:
-        return [negative(tool, endpoint, "TLS audit", "no TLS handshake succeeded")]
+        # No handshake means the audit never ran. "Clean negative" here was a
+        # false pass: it claimed no TLS issues when nothing measured TLS.
+        return [inconclusive(tool, endpoint, "TLS audit", "no TLS handshake succeeded")]
 
     findings = [
         finding(tool, f"Obsolete protocol accepted: {legacy}", "WEAK_TLS", "medium",

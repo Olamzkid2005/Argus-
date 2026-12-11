@@ -361,10 +361,15 @@ def test_failed_sca_canary_is_retried(monkeypatch, tmp_path):
     assert len(calls) == 4, "each audit re-attempts the unusable canary scan"
 
 
-def test_tls_probe_reports_negative_when_nothing_answers(tmp_path):
+def test_tls_probe_without_handshake_is_inconclusive_not_a_clean_negative(tmp_path):
     findings = ds.run_testssl("testssl", "127.0.0.1:1")
     assert findings[0]["tool"] == "testssl"
+    assert findings[0]["type"] == "TESTSSL_INCONCLUSIVE"
+    assert findings[0]["confidence"] == "low"
+    assert "inconclusive" in findings[0]["title"].lower()
     assert "no TLS handshake" in findings[0]["description"]
+    assert "no issues" not in findings[0]["description"].lower()
+    assert "clean negative" not in findings[0]["description"].lower()
 
 
 def test_exposure_lookup_uses_internetdb_without_a_key(monkeypatch):

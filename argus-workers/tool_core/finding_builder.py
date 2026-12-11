@@ -205,6 +205,7 @@ class FindingBuilder:
             "GITHUB_REFERENCE",
             "TLS_CERTIFICATE",
             "TLS_AUDIT",
+            "TESTSSL_INCONCLUSIVE",
             "AI_ENDPOINT_EXPOSURE",
             "WP_CORE_VULNERABILITY",
             "USER_ENUMERATION",
