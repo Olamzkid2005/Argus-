@@ -17,7 +17,11 @@ WORKER_ROOT = Path(__file__).resolve().parents[1]
 if str(WORKER_ROOT) not in sys.path:
     sys.path.insert(0, str(WORKER_ROOT))
 
-from tool_core.parser.dispatcher import ZWORD_TOOL_NAMES, dispatch, has_parser  # noqa: E402
+from tool_core.parser.dispatcher import (  # noqa: E402
+    ZWORD_TOOL_NAMES,
+    dispatch,
+    has_parser,
+)
 from tool_core.parser.parsers import zword as zword_parser  # noqa: E402
 
 

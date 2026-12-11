@@ -411,6 +411,8 @@ PATH_RULES: tuple[tuple[str, str], ...] = (
     ("database", r"transaction"),
     ("database", r"storage"),
     ("database", r"settings_repository"),
+    ("database", r"settings_key"),
+    ("workers", r"test_init_command"),
     ("intelligence", r"intelligence"),
     ("intelligence", r"hypothes"),
     ("intelligence", r"attack_graph"),

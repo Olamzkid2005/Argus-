@@ -66,7 +66,9 @@ def _write_retention_audit(
     satisfied by deleting quietly.
     """
     try:
-        from database.connection import _json_dumps as _dumps  # type: ignore[attr-defined]
+        from database.connection import (
+            _json_dumps as _dumps,  # type: ignore[attr-defined]
+        )
     except Exception:  # pragma: no cover - fall back to stdlib json
         import json
 

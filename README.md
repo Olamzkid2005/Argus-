@@ -167,11 +167,11 @@ argus-workers/               # Python MCP server
 ## Development
 
 ```bash
-# TypeScript: the Argus CLI/TUI suites (5,877 declared test blocks across 568
+# TypeScript: the Argus CLI/TUI suites (4,543 declared test blocks across 601
 # .test.ts / .test.tsx / .spec.ts files)
 make test-v5
 
-# Python: the worker and MCP server suite (6,867 test functions in 508 modules)
+# Python: the worker and MCP server suite (8,462 test functions in 593 modules)
 # Expects the DATABASE_URL / REDIS_URL from .env; without them the tests that
 # need PostgreSQL skip themselves rather than fail.
 cd argus-workers && ./venv/bin/python -m pytest tests -q
@@ -378,6 +378,19 @@ Every evidence package carries a `manifest.json` whose `package_hash` covers the
 Setting `ARGUS_EVIDENCE_HMAC_KEY` (64 hex characters — `openssl rand -hex 32`) makes new packages use HMAC-SHA256 instead. The manifest records `hash_algorithm: "hmac-sha256"` and a non-secret `signing_key_id`; `argus evidence show` and `argus evidence verify-package` report **integrity** (do the bytes match the record?) separately from **authenticity** (does an HMAC prove the writer?). An unsigned or historical package is reported as intact but not authenticated, never as tampered; a signed package with no key is reported unverifiable, and one that fails its HMAC as an authentication failure.
 
 HMAC is a shared-secret message authentication code, not a public-key signature, so anyone who can verify can also forge. Keep the key secret, back it up, and use `ARGUS_EVIDENCE_HMAC_KEYS` to retain retired keys after a rotation — a package signed with a lost key can never be authenticated again. The chain link (`previous_package_hash`) is a deterministic hash reference, not an append-only ledger: deleting or re-linking packages is not detectable. See `docs/adr/ADR-010.md` and §10 of `docs/CURRENT-REMAINING-GAPS.md`.
+
+### Settings Encryption Key
+
+Separately from engagement encryption above, the Python workers encrypt stored user settings (for example LLM provider API keys in the `user_settings` table) with Fernet, using a key resolved by `argus-workers/config/settings_key.py`:
+
+1. `SETTINGS_ENCRYPTION_KEY`, when set, is used as-is (operator-managed; takes precedence over the file).
+2. Otherwise a key is generated once and persisted at `<data dir>/settings-encryption.key` with mode `0600`, where the data dir is `ARGUS_DATA_DIR`, else `storage.base_path` from `argus.config.yaml`, else `~/.argus`.
+
+Resolution fails closed: if no key can be persisted, settings reads and writes refuse rather than falling back to an ephemeral in-memory key that would orphan stored values on the next restart. At runtime the environment wins over the key file (the workers load `.env` without overriding real environment variables), so the sources must agree: if the environment, `.env`, and the key file hold *different* keys, `argus init` refuses to run — it will not pick one, overwrite anything, or print values — and preflight reports the conflict as an error. Align them to the value that encrypted your stored settings, then re-run. An existing key file that is unreadable or malformed is **never replaced automatically** — a replacement key would make every value encrypted under the old one undecryptable, so restore the file from backup or set `SETTINGS_ENCRYPTION_KEY` explicitly. The Python workers' `argus init` reuses an existing key when all sources agree and never rotates one implicitly; it also never prints key values.
+
+Legacy plaintext values (written before encryption existed) remain readable. A value that is structurally a Fernet token but cannot be decrypted with the current key raises an error instead of being returned as if it were the secret.
+
+> **Back up the key.** Losing the key file (without `SETTINGS_ENCRYPTION_KEY` set to the same value) makes every stored setting undecryptable, and there is deliberately no recovery path. See §13 of `docs/CURRENT-REMAINING-GAPS.md`.
 
 ### Cloud Sync & Backup Warnings
 

@@ -9,7 +9,8 @@ so the worker always starts — even with missing tools or config.
 Checks performed:
   1. Critical tools — binary exists on PATH (ToolHealthChecker probe)
   2. Placeholder credentials — env vars like POSTGRES_PASSWORD (startup_guard)
-  3. SETTINGS_ENCRYPTION_KEY — is a persistent key set (not ephemeral)?
+  3. Settings encryption key — is a persistent key available (environment or
+     key file), valid, and free of env/file conflicts?
   4. AUTH_CHECKPOINT_KEY — is a valid Fernet key set?
   5. Scope config — is ARGUS_ALLOW_UNSCOPED set? Are authorized scopes configured?
   6. DNS resolution — can we resolve an external hostname?
@@ -258,27 +259,82 @@ def _check_placeholder_credentials() -> CheckResult:
 
 
 def _check_settings_encryption_key() -> CheckResult:
-    """Check if SETTINGS_ENCRYPTION_KEY is set (not ephemeral).
+    """Check that a durable settings encryption key is available.
 
-    The settings repository generates a random key on the fly when none is set,
-    which means stored API keys become undecryptable after a restart.
+    ``config.settings_key`` resolves the key from ``SETTINGS_ENCRYPTION_KEY``
+    or from ``<data dir>/settings-encryption.key``, persisting a generated key
+    on first use. A key that exists but cannot be used is an error: the
+    settings repository must never silently replace it, because that would
+    make every value encrypted under the old key undecryptable.
     """
     key = os.environ.get("SETTINGS_ENCRYPTION_KEY")
     if key:
+        try:
+            from cryptography.fernet import Fernet
+
+            Fernet(key.encode())
+        except Exception as e:
+            return CheckResult(
+                name="settings_encryption_key",
+                severity=CheckSeverity.ERROR,
+                message=f"SETTINGS_ENCRYPTION_KEY is invalid: {e}",
+                detail="Generate a valid Fernet key with: python3 -c \"from "
+                "cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\"",
+            )
+        # The environment wins at runtime, but a *different* persisted key is
+        # a conflict waiting to happen: unset the variable and the worker
+        # silently switches keys, orphaning settings encrypted under the
+        # other. Surface it instead of reporting a clean OK.
+        try:
+            from config.settings_key import key_path, load_persisted_settings_key
+
+            persisted = load_persisted_settings_key() if key_path().exists() else None
+        except RuntimeError:
+            persisted = None  # unusable file; reported on the no-env path below
+        if persisted and persisted != key:
+            return CheckResult(
+                name="settings_encryption_key",
+                severity=CheckSeverity.ERROR,
+                message="Conflicting settings encryption keys: the process "
+                "environment and the persisted key file differ",
+                detail=f"SETTINGS_ENCRYPTION_KEY (environment) takes "
+                f"precedence over {key_path()} at runtime. Align them to the "
+                "value that encrypted your stored settings, or remove one "
+                "source; values encrypted under the other key will be "
+                "unreadable.",
+            )
         return CheckResult(
             name="settings_encryption_key",
             severity=CheckSeverity.OK,
-            message="SETTINGS_ENCRYPTION_KEY is set",
+            message="SETTINGS_ENCRYPTION_KEY is set and valid",
+        )
+
+    from config.settings_key import key_path, resolve_settings_key
+
+    if key_path().exists():
+        resolved = resolve_settings_key()
+        if resolved:
+            return CheckResult(
+                name="settings_encryption_key",
+                severity=CheckSeverity.OK,
+                message=f"Persisted settings key found at {key_path()}",
+            )
+        return CheckResult(
+            name="settings_encryption_key",
+            severity=CheckSeverity.ERROR,
+            message=f"Settings key at {key_path()} is unreadable or malformed",
+            detail="Restore the file from backup or set SETTINGS_ENCRYPTION_KEY. "
+            "It will not be replaced automatically because that would make "
+            "existing encrypted settings unreadable.",
         )
 
     return CheckResult(
         name="settings_encryption_key",
-        severity=CheckSeverity.ERROR,
-        message="SETTINGS_ENCRYPTION_KEY is not set — ephemeral key will be generated",
-        detail="Stored API keys will become UNREADABLE after process restart. "
-        "Set SETTINGS_ENCRYPTION_KEY to a valid Fernet key (44 URL-safe base64 chars). "
-        "Generate one with: python3 -c \"from cryptography.fernet import Fernet; "
-        "print(Fernet.generate_key().decode())\"",
+        severity=CheckSeverity.WARNING,
+        message="No settings encryption key yet — one will be persisted on first use",
+        detail=f"A key will be generated at {key_path()} (or set "
+        "SETTINGS_ENCRYPTION_KEY to manage it yourself). If that directory is "
+        "not writable, stored settings will not survive a restart.",
     )
 
 
