@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger("cli.cmd")
@@ -27,6 +28,14 @@ def _env_candidates() -> list[Path]:
     return [workers_root / ".env", workers_root.parent / ".env"]
 
 
+def _parse_env_value(raw: str) -> str:
+    """Strip dotenv quoting (`KEY="value"` / `KEY='value'`) from a value."""
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    return value
+
+
 def _read_env_keys(env_file: Path | None) -> dict[str, str]:
     """Return the encryption keys already present in an .env file."""
     values: dict[str, str] = {}
@@ -38,8 +47,11 @@ def _read_env_keys(env_file: Path | None) -> dict[str, str]:
             if not stripped or stripped.startswith("#") or "=" not in stripped:
                 continue
             name, value = stripped.split("=", 1)
-            if name in _KEY_NAMES and value.strip():
-                values[name] = value.strip()
+            name = name.strip().removeprefix("export ").strip()
+            if name in _KEY_NAMES:
+                value = _parse_env_value(value)
+                if value:
+                    values[name] = value
     except OSError as e:
         logger.warning("Could not read existing keys from %s: %s", env_file, e)
     return values
@@ -57,12 +69,108 @@ def _valid_fernet_key(value: str | None) -> bool:
         return False
 
 
+def _existing_key_sources(name: str, existing_env: Path | None) -> dict[str, str]:
+    """Every valid value already in effect for ``name``, by source name."""
+    sources: dict[str, str] = {}
+    file_key = _read_env_keys(existing_env).get(name)
+    if _valid_fernet_key(file_key):
+        sources[".env"] = file_key
+    process_key = os.environ.get(name)
+    if _valid_fernet_key(process_key):
+        sources["environment"] = process_key
+    if name == "SETTINGS_ENCRYPTION_KEY":
+        try:
+            from config.settings_key import load_persisted_settings_key
+
+            persisted = load_persisted_settings_key()
+        except RuntimeError as e:
+            # A corrupt key file is left untouched; never replace it here.
+            logger.warning("%s", e)
+            persisted = None
+        if persisted:
+            sources["key file"] = persisted
+    return sources
+
+
+def _reuse_or_generate_key(
+    name: str, existing_env: Path | None, generated: list[str]
+) -> str:
+    """Return an existing valid key if any source has one, else a new key.
+
+    Precedence for the *durable* choice is .env, then the process environment,
+    then the persisted key file. The .env value wins because it is the durable
+    source the worker loads: overwriting it with a different value would rotate
+    the key for every later restart. Nothing is ever rotated here; conflicting
+    sources are reported (by source name, never by value) for manual review.
+    """
+    from cryptography.fernet import Fernet
+
+    sources = _existing_key_sources(name, existing_env)
+    if sources:
+        chosen_source = next(
+            s for s in (".env", "environment", "key file") if s in sources
+        )
+        if len(set(sources.values())) > 1:
+            print(
+                f"  [WARN] Different {name} values exist in: "
+                f"{', '.join(sources)}. Keeping the {chosen_source} value. "
+                "The environment variable takes precedence at runtime; "
+                "reconcile them manually if encrypted data is unreadable."
+            )
+        return sources[chosen_source]
+
+    generated.append(name)
+    return Fernet.generate_key().decode()
+
+
+def _write_secret_file(path: Path, content: str) -> None:
+    """Atomically write ``content`` to ``path`` with mode 0600.
+
+    The file is created private from the start and renamed into place, so it is
+    never briefly world-readable and never left half-written. Raises OSError if
+    the result cannot be secured.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+    os.chmod(path, 0o600)
+    mode = path.stat().st_mode & 0o777
+    if mode != 0o600:
+        raise OSError(f"Could not secure {path}: mode is {oct(mode)}, expected 0o600")
+
+
+def _run_preflight_report() -> tuple[str, bool, bool]:
+    """Run preflight and return (rendered report, has_errors, has_warnings).
+
+    Kept as one boundary so tests can replace it instead of relying on the
+    local import inside cmd_init being patchable.
+    """
+    from runtime.preflight import display_preflight_report, run_preflight
+
+    report = run_preflight()
+    return display_preflight_report(report, verbose=True), report.has_errors(), report.has_warnings()
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     """Initialize Argus configuration: generate encryption keys and .env file.
 
     Checks for:
-    1. Existing .env file (--force to overwrite)
-    2. Reuses existing valid encryption keys; generates only missing ones
+    1. Existing .env file (--force to update it)
+    2. Reuses any existing valid encryption key (.env, environment or key file);
+       generates only keys that exist nowhere
     3. Creates local SQLite database directory
     4. Runs preflight check to verify setup
 
@@ -87,76 +195,59 @@ def cmd_init(args: argparse.Namespace) -> int:
         exit_code = 1
     else:
         try:
-            from cryptography.fernet import Fernet
-
-            existing_keys = _read_env_keys(existing_env)
-            keys: dict[str, str] = {}
-            for name in _KEY_NAMES:
-                current = existing_keys.get(name)
-                if _valid_fernet_key(current):
-                    keys[name] = current  # never rotate an existing valid key
-                else:
-                    keys[name] = Fernet.generate_key().decode()
-                    generated.append(name)
-
-        except ImportError:
-            logger.error("cryptography package not installed — cannot generate Fernet keys")
-            print("Error: cryptography package is required. Install with: pip install cryptography")
-            return 1
-
-        # ── Write .env ──
-        target_env = existing_env if existing_env else candidates[0]
-
-        # Backup existing file if overwriting
-        if existing_env:
-            backup = existing_env.with_suffix(".env.bak")
-            import shutil
-            shutil.copy2(existing_env, backup)
-            print(f"  Backed up existing .env to: {backup}")
-
-        try:
+            keys = {
+                name: _reuse_or_generate_key(name, existing_env, generated)
+                for name in _KEY_NAMES
+            }
             from datetime import datetime
 
             if existing_env:
-                # Read existing content, strip old key lines, add keys.
-                # This preserves ALL other config (DATABASE_URL, LLM_API_KEY, etc.).
+                # Keep every unrelated setting (DATABASE_URL, LLM_API_KEY, ...)
+                # and only refresh the encryption-key lines.
                 existing_lines = existing_env.read_text(encoding="utf-8").splitlines()
                 filtered = [
                     line for line in existing_lines
-                    if not line.startswith(tuple(f"{name}=" for name in _KEY_NAMES))
+                    if not line.strip().removeprefix("export ").startswith(
+                        tuple(f"{name}=" for name in _KEY_NAMES)
+                    )
                 ]
                 filtered.append("")
                 filtered.append(f"# Updated by `argus init` on {datetime.now().isoformat()}")
                 filtered.append("# -- Encryption Keys -------------------------------------------")
-                for name in _KEY_NAMES:
-                    filtered.append(f"{name}={keys[name]}")
-                target_env.write_text("\n".join(filtered) + "\n", encoding="utf-8")
+                filtered.extend(f"{name}={keys[name]}" for name in _KEY_NAMES)
+                content = "\n".join(filtered) + "\n"
+                target_env = existing_env
             else:
-                # No existing .env — create a fresh one
-                target_env.parent.mkdir(parents=True, exist_ok=True)
-                with open(target_env, "w", encoding="utf-8") as f:
-                    f.write("# Argus Environment Configuration (auto-generated by `argus init`)\n")
-                    f.write(f"# Generated: {datetime.now().isoformat()}\n")
-                    f.write("# ---------------------------------------------------------------\n\n")
-                    f.write("# -- Encryption Keys -------------------------------------------\n")
-                    for name in _KEY_NAMES:
-                        f.write(f"{name}={keys[name]}\n")
+                target_env = candidates[0]
+                header = (
+                    "# Argus Environment Configuration (auto-generated by `argus init`)\n"
+                    f"# Generated: {datetime.now().isoformat()}\n"
+                    "# ---------------------------------------------------------------\n\n"
+                    "# -- Encryption Keys -------------------------------------------\n"
+                )
+                content = header + "".join(f"{name}={keys[name]}\n" for name in _KEY_NAMES)
 
-            # The .env holds secrets; keep it private.
-            try:
-                os.chmod(target_env, 0o600)
-            except OSError as e:
-                logger.warning("Could not set 0600 on %s: %s", target_env, e)
+            # Backup first, atomically and private, so a failed write cannot
+            # leave the original .env half-replaced.
+            if existing_env:
+                backup = existing_env.with_suffix(".env.bak")
+                _write_secret_file(backup, existing_env.read_text(encoding="utf-8"))
+                print(f"  Backed up existing .env to: {backup}")
 
+            _write_secret_file(target_env, content)
             print(f"  Wrote config to: {target_env}")
 
             # Load the keys into the current process (never printed).
             for name in _KEY_NAMES:
                 os.environ[name] = keys[name]
 
+        except ImportError:
+            logger.error("cryptography package not installed — cannot generate Fernet keys")
+            print("Error: cryptography package is required. Install with: pip install cryptography")
+            return 1
         except OSError as e:
-            logger.error("Failed to write .env file: %s", e)
-            print(f"Error: Could not write .env file: {e}")
+            logger.error("Failed to write secret file: %s", e)
+            print(f"Error: Could not securely write .env: {e}")
             return 1
 
     # ── Create local SQLite database directory ──
@@ -171,15 +262,12 @@ def cmd_init(args: argparse.Namespace) -> int:
     # ── Run preflight check ──
     print()
     try:
-        from runtime.preflight import display_preflight_report, run_preflight
-
-        preflight = run_preflight()
-        print(display_preflight_report(preflight, verbose=True))
-
-        if preflight.has_errors():
+        rendered, has_errors, has_warnings = _run_preflight_report()
+        print(rendered)
+        if has_errors:
             print("  Some preflight checks failed. Review the issues above.")
             exit_code = 1
-        elif preflight.has_warnings():
+        elif has_warnings:
             print("  All checks passed with warnings. Review the issues above.")
         else:
             print("  All checks passed!")

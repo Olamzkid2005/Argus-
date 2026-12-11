@@ -67,11 +67,16 @@ the surviving list, newest evidence first.
 13. **Settings encryption key persistence.** Fixed: `database/settings_repository.py` now
     resolves its key through `config/settings_key.py`, which uses `SETTINGS_ENCRYPTION_KEY`
     when set and otherwise persists a generated Fernet key at
-    `<ARGUS_DATA_DIR or ~/.argus>/settings-encryption.key` (mode 0600, atomic first-writer-wins
-    creation). An existing key is never replaced, and a malformed key fails closed instead of
+    `<ARGUS_DATA_DIR | storage.base_path in argus.config.yaml | ~/.argus>/settings-encryption.key`
+    (mode 0600, atomic first-writer-wins creation). An existing key is never replaced, and a
+    malformed key fails closed instead of
     being regenerated. Remaining in this area: `_decrypt()` still swallows failures by returning
     the ciphertext, and a second, unencrypted settings repository exists at
     `database/repositories/settings_repository.py` with no shared callers.
+    Legacy values have no format marker, so telling historical plaintext from damaged
+    ciphertext is heuristic (`_looks_encrypted` checks the Fernet version byte); a damaged
+    token whose version byte was altered could still be returned as plaintext. A versioned
+    encrypted-value envelope with a legacy migration is the proper long-term fix.
 14. **TUI scope.** No settings route and no embedded terminal route; OpenCode branding remains in
     parts of the shell (§4).
 15. **Governance.** Signed authorization, reviewer sign-off, legal/licence review, retention

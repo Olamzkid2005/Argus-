@@ -1,7 +1,8 @@
 """Tests for `argus init` encryption-key handling.
 
 The command must never print key material, must never rotate an existing valid
-key (even with --force), and must write the .env the worker actually loads.
+key from any source (.env, environment, persisted key file) even with
+--force, must secure its backup, and must write the .env the worker loads.
 """
 
 import argparse
@@ -14,20 +15,24 @@ import cli.cmd.init as init_module
 
 @pytest.fixture
 def env_tree(tmp_path, monkeypatch):
-    """Redirect .env discovery into a temporary directory tree."""
+    """Isolate .env discovery, the key file, process env and preflight."""
     workers_env = tmp_path / "argus-workers" / ".env"
     root_env = tmp_path / ".env"
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    monkeypatch.setattr(init_module, "_env_candidates", lambda: [workers_env, root_env])
+    # Extract the preflight boundary: cmd_init calls _run_preflight_report().
     monkeypatch.setattr(
-        init_module, "_env_candidates", lambda: [workers_env, root_env]
+        init_module,
+        "_run_preflight_report",
+        lambda: ("  (preflight stubbed)", False, False),
     )
-    # Avoid touching the real home directory or running heavy checks.
-    monkeypatch.setattr(init_module, "run_preflight", None, raising=False)
-    monkeypatch.setattr(
-        init_module.Path,
-        "home",
-        classmethod(lambda cls: tmp_path / "home"),
-    )
-    return workers_env, root_env
+    monkeypatch.setattr(init_module.Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("SETTINGS_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("AUTH_CHECKPOINT_KEY", raising=False)
+    return workers_env, root_env, data_dir
 
 
 def _run(force: bool) -> int:
@@ -42,9 +47,15 @@ def _env_value(content: str, name: str) -> str:
     )
 
 
+def _write_persisted_key(data_dir, key: str) -> None:
+    path = data_dir / "settings-encryption.key"
+    path.write_text(key + "\n", encoding="utf-8")
+    path.chmod(0o600)
+
+
 class TestInitKeys:
     def test_force_preserves_existing_valid_keys(self, env_tree):
-        workers_env, _root_env = env_tree
+        workers_env, _root_env, _data = env_tree
         workers_env.parent.mkdir(parents=True)
         existing_settings = Fernet.generate_key().decode()
         existing_auth = Fernet.generate_key().decode()
@@ -63,7 +74,7 @@ class TestInitKeys:
         assert "DATABASE_URL=postgresql://x" in content  # unrelated config preserved
 
     def test_first_run_generates_valid_keys_in_private_file(self, env_tree):
-        workers_env, _root_env = env_tree
+        workers_env, _root_env, _data = env_tree
 
         _run(force=False)
 
@@ -73,7 +84,7 @@ class TestInitKeys:
         assert (workers_env.stat().st_mode & 0o777) == 0o600
 
     def test_keys_never_printed(self, env_tree, capsys):
-        workers_env, _root_env = env_tree
+        workers_env, _root_env, _data = env_tree
 
         _run(force=False)
 
@@ -84,10 +95,90 @@ class TestInitKeys:
         assert settings_key not in out.err
 
     def test_existing_env_without_force_is_not_rewritten(self, env_tree):
-        workers_env, _root_env = env_tree
+        workers_env, _root_env, _data = env_tree
         workers_env.parent.mkdir(parents=True)
         original = "SETTINGS_ENCRYPTION_KEY=keep-me\n"
         workers_env.write_text(original, encoding="utf-8")
 
         assert _run(force=False) == 1
         assert workers_env.read_text(encoding="utf-8") == original
+
+
+class TestExistingKeyOutsideDotEnv:
+    """argus init must reuse a key that is already in effect elsewhere."""
+
+    def test_persisted_key_with_no_dotenv(self, env_tree):
+        workers_env, _root_env, data_dir = env_tree
+        persisted = Fernet.generate_key().decode()
+        _write_persisted_key(data_dir, persisted)
+
+        _run(force=False)
+
+        assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == persisted
+
+    def test_persisted_key_with_force(self, env_tree):
+        workers_env, _root_env, data_dir = env_tree
+        workers_env.parent.mkdir(parents=True)
+        workers_env.write_text("DATABASE_URL=postgresql://x\n", encoding="utf-8")
+        persisted = Fernet.generate_key().decode()
+        _write_persisted_key(data_dir, persisted)
+
+        _run(force=True)
+
+        assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == persisted
+
+    def test_environment_key_with_no_dotenv(self, env_tree, monkeypatch):
+        workers_env, _root_env, _data = env_tree
+        env_key = Fernet.generate_key().decode()
+        monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", env_key)
+
+        _run(force=False)
+
+        assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == env_key
+
+    def test_environment_key_differs_from_dotenv(self, env_tree, monkeypatch):
+        """The durable .env value wins so later restarts keep the same key."""
+        workers_env, _root_env, _data = env_tree
+        workers_env.parent.mkdir(parents=True)
+        file_key = Fernet.generate_key().decode()
+        env_key = Fernet.generate_key().decode()
+        workers_env.write_text(f"SETTINGS_ENCRYPTION_KEY={file_key}\n", encoding="utf-8")
+        monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", env_key)
+
+        _run(force=True)
+
+        assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == file_key
+
+    def test_quoted_dotenv_value_is_reused(self, env_tree):
+        workers_env, _root_env, _data = env_tree
+        workers_env.parent.mkdir(parents=True)
+        quoted = Fernet.generate_key().decode()
+        workers_env.write_text(f'SETTINGS_ENCRYPTION_KEY="{quoted}"\n', encoding="utf-8")
+
+        _run(force=True)
+
+        assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == quoted
+
+
+class TestBackupSecurity:
+    def test_backup_is_private(self, env_tree):
+        workers_env, _root_env, _data = env_tree
+        workers_env.parent.mkdir(parents=True)
+        workers_env.write_text("SETTINGS_ENCRYPTION_KEY=abc\n", encoding="utf-8")
+        workers_env.chmod(0o644)
+
+        _run(force=True)
+
+        backup = workers_env.with_suffix(".env.bak")
+        assert backup.exists()
+        assert (backup.stat().st_mode & 0o777) == 0o600
+
+    def test_unsecurable_env_fails_initialization(self, env_tree, monkeypatch):
+        workers_env, _root_env, _data = env_tree
+
+        def _fail(path, mode):
+            raise OSError("operation not permitted")
+
+        monkeypatch.setattr(init_module.os, "chmod", _fail)
+
+        assert _run(force=False) == 1

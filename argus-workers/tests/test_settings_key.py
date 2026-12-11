@@ -259,6 +259,29 @@ class TestKeyFileSecurity:
         key_path().mkdir()  # a directory, not a file
         assert resolve_settings_key() is None
 
+    def test_group_writable_directory_fails_closed(self, isolated_data_dir):
+        from config.settings_key import resolve_settings_key
+
+        isolated_data_dir.chmod(0o770)
+        try:
+            assert resolve_settings_key() is None
+            assert not (isolated_data_dir / "settings-encryption.key").exists()
+        finally:
+            isolated_data_dir.chmod(0o700)
+
+    def test_race_loser_returns_validated_winner(self, isolated_data_dir):
+        """After a creation race, the winner is re-read through the safe reader."""
+        from config.settings_key import _write_private, key_path
+
+        winner = Fernet.generate_key().decode()
+        key_path().write_text(winner + "\n", encoding="utf-8")
+        key_path().chmod(0o600)
+
+        result = _write_private(key_path(), Fernet.generate_key().decode())
+
+        assert result == winner
+        assert key_path().read_text(encoding="utf-8").strip() == winner
+
 
 class TestConcurrentInitialization:
     def test_concurrent_processes_agree_on_one_key(self, isolated_data_dir):

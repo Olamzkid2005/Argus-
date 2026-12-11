@@ -130,20 +130,24 @@ def _check_file_security(fd: int, path: Path) -> None:
             ) from exc
 
 
-def _warn_if_directory_writable(path: Path) -> None:
-    """Warn when another user could replace the key file in its directory."""
+def _check_directory_security(directory: Path) -> None:
+    """Raise when the key directory is writable by other users.
+
+    A group/other-writable directory lets another user replace the key file,
+    which defeats the file's own 0600 mode, so this fails closed instead of
+    warning.
+    """
     if os.name != "posix":
         return
     try:
-        mode = stat.S_IMODE(path.stat().st_mode)
+        mode = stat.S_IMODE(directory.stat().st_mode)
     except OSError:
         return
     if mode & 0o022:
-        logger.warning(
-            "Settings key directory %s is group/world-writable (mode %s); "
-            "another user could replace the key file.",
-            path,
-            oct(mode),
+        raise RuntimeError(
+            f"Settings key directory {directory} is group/other-writable "
+            f"(mode {oct(mode)}); another user could replace the key. "
+            f"Fix it with: chmod go-w {directory}"
         )
 
 
@@ -196,7 +200,7 @@ def _write_private(path: Path, key: str) -> str:
     silently making the losers' ciphertexts undecryptable.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    _warn_if_directory_writable(path.parent)
+    _check_directory_security(path.parent)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         os.fchmod(fd, 0o600)
@@ -213,7 +217,22 @@ def _write_private(path: Path, key: str) -> str:
             os.unlink(tmp_name)
         except OSError:
             pass
-    return path.read_text(encoding="utf-8").strip()
+    # Validate whichever file won through the hardened reader, so a replaced
+    # or symlinked path cannot bypass the checks applied to the read path.
+    winner = _read_key_file(path)
+    if winner is None:
+        raise RuntimeError(f"Settings encryption key at {path} disappeared after creation.")
+    return winner
+
+
+def load_persisted_settings_key() -> str | None:
+    """Return the key stored on disk, without generating or modifying anything.
+
+    Used by tooling (``argus init``) that must notice an existing key before
+    deciding whether one is missing. Raises RuntimeError for an unusable file,
+    exactly like the normal read path.
+    """
+    return _read_key_file(key_path())
 
 
 def resolve_settings_key() -> str | None:
