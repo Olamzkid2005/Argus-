@@ -426,9 +426,13 @@ describe("WorkerSupervisor edge cases", () => {
       }
     }
     // The suite runs this file alongside every other integration test, each
-    // spawning MCP workers. A genuine hang still fails; the wider budget only
-    // stops a starved event loop from being reported as one.
-  }, 30_000)
+    // spawning MCP workers. On the shared CI runner the loop starved for
+    // ~118s once (run 48741087609) despite the timer fixes above: the test
+    // itself is sub-millisecond logic, so the budget covers runner
+    // starvation, not hangs. A genuine hang still fails — at 180s. The
+    // deterministic guard for this behavior is the same case in
+    // test/argus/unit/bridge/supervisor.test.ts.
+  }, 180_000)
 
   test("Worker health check that alternates healthy/unhealthy", async () => {
     let healthy = true
@@ -451,7 +455,7 @@ describe("WorkerSupervisor edge cases", () => {
       connect: async () => {},
       isHealthy: async () => true,
     }
-    const supervisor = new WorkerSupervisor(bridge)
+    const supervisor = new WorkerSupervisor(bridge, 0)
     supervisor.resetAttempts()
     supervisor.resetAttempts()
     supervisor.resetAttempts()
