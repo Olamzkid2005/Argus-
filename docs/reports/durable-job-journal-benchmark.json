@@ -1,0 +1,195 @@
+{
+  "benchmark": "durable-job-journal",
+  "generatedAt": "2026-12-11T14:47:38.867Z",
+  "machine": {
+    "platform": "darwin",
+    "arch": "x64",
+    "cpus": 8,
+    "totalMemMb": 16384,
+    "bun": "1.3.14",
+    "runtime": "v24.3.0",
+    "loadAvg1m": 6.834,
+    "loadAvg5m": 5.7754,
+    "loadAvg15m": 4.8037,
+    "loadEnd": {
+      "platform": "darwin",
+      "arch": "x64",
+      "cpus": 8,
+      "totalMemMb": 16384,
+      "bun": "1.3.14",
+      "runtime": "v24.3.0",
+      "loadAvg1m": 6.834,
+      "loadAvg5m": 5.7754,
+      "loadAvg15m": 4.8037
+    },
+    "contaminated": true
+  },
+  "samples": {
+    "writeCycles": 200,
+    "warmupCycles": 20,
+    "recoveryJobs": 100,
+    "concurrentRecoveryJobs": 100,
+    "concurrentConnections": 2
+  },
+  "notes": [
+    "The in-memory Map row is a harness baseline (same loop shape, no I/O), not a product latency claim.",
+    "Recovery timings cover the recover() call only; connection open + migration is excluded.",
+    "All timings are wall-clock milliseconds from performance.now() in a single Bun process."
+  ],
+  "writeOverhead": {
+    "journalCycle": {
+      "n": 200,
+      "median": 3.1392,
+      "p95": 6.8306,
+      "mean": 4.1782,
+      "min": 2.4363,
+      "max": 34.86,
+      "total": 835.6466
+    },
+    "journalPhases": {
+      "create": {
+        "n": 200,
+        "median": 1.0451,
+        "p95": 3.2174,
+        "mean": 1.4703,
+        "min": 0.8108,
+        "max": 24.1671,
+        "total": 294.069
+      },
+      "markRunning": {
+        "n": 200,
+        "median": 1.0392,
+        "p95": 3.335,
+        "mean": 1.4387,
+        "min": 0.8094,
+        "max": 15.5469,
+        "total": 287.7455
+      },
+      "complete": {
+        "n": 200,
+        "median": 0.9965,
+        "p95": 2.9456,
+        "mean": 1.2692,
+        "min": 0.7568,
+        "max": 17.9674,
+        "total": 253.8321
+      }
+    },
+    "memoryBaselineCycle": {
+      "n": 200,
+      "median": 0.0005,
+      "p95": 0.0007,
+      "mean": 0.0005,
+      "min": 0.0005,
+      "max": 0.0017,
+      "total": 0.1084
+    },
+    "memoryBaselinePhases": {
+      "set": {
+        "n": 200,
+        "median": 0.0002,
+        "p95": 0.0004,
+        "mean": 0.0003,
+        "min": 0.0002,
+        "max": 0.0015,
+        "total": 0.057
+      },
+      "get": {
+        "n": 200,
+        "median": 0.0001,
+        "p95": 0.0001,
+        "mean": 0.0001,
+        "min": 0.0001,
+        "max": 0.0002,
+        "total": 0.0263
+      },
+      "delete": {
+        "n": 200,
+        "median": 0.0001,
+        "p95": 0.0001,
+        "mean": 0.0001,
+        "min": 0.0001,
+        "max": 0.0001,
+        "total": 0.0251
+      }
+    },
+    "overhead": {
+      "medianMultiple": 6278.4,
+      "medianDeltaMs": 3.1387
+    }
+  },
+  "recovery": {
+    "recoverMs": 142.613,
+    "actions": {
+      "interrupted": 100
+    },
+    "correctness": {
+      "jobs": 100,
+      "interrupted": 100,
+      "running": 0,
+      "completed": 0,
+      "queued": 0,
+      "failed": 0,
+      "cancelled": 0,
+      "attemptsAllOne": true,
+      "attemptsMin": 1,
+      "attemptsMax": 1,
+      "recoveredEventsTotal": 100,
+      "maxPerJob": 1,
+      "jobsWithMoreThanOne": 0,
+      "extraEvents": 0
+    }
+  },
+  "concurrentRecovery": {
+    "wallMs": 206.7369,
+    "eventLoopTicks": 100,
+    "connections": [
+      {
+        "ok": true,
+        "ms": 183.995,
+        "actions": {
+          "interrupted": 100
+        }
+      },
+      {
+        "ok": true,
+        "ms": 178.5135,
+        "actions": {
+          "deferred": 100
+        }
+      }
+    ],
+    "errors": [],
+    "correctness": {
+      "jobs": 100,
+      "interrupted": 100,
+      "running": 0,
+      "completed": 0,
+      "jobsTransitionedTwice": 0,
+      "attemptsMax": 1,
+      "maxPerJob": 1,
+      "jobsWithMoreThanOne": 0,
+      "extraEvents": 0
+    }
+  },
+  "orphanCountsAfterRecovery": {
+    "unfinishedRunningRows": 0,
+    "distinctJobs": 100,
+    "recoveredEventMaxPerJob": 1,
+    "jobsWithMultipleRecoveredEvents": 0,
+    "duplicateRecoveredEvents": 0
+  },
+  "idempotency": {
+    "ms": 98.1682,
+    "allDeferred": true,
+    "actions": {
+      "deferred": 100
+    },
+    "stateChanges": 0,
+    "changedIds": [],
+    "recoveredEventsBefore": 100,
+    "recoveredEventsAfter": 100,
+    "deferredEventsAfter": 100
+  },
+  "anomalies": []
+}
