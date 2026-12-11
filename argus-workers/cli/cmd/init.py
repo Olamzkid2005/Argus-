@@ -70,7 +70,12 @@ def _valid_fernet_key(value: str | None) -> bool:
 
 
 def _existing_key_sources(name: str, existing_env: Path | None) -> dict[str, str]:
-    """Every valid value already in effect for ``name``, by source name."""
+    """Every valid value already in effect for ``name``, by source name.
+
+    Raises RuntimeError when a source HAS a value that cannot be used. That is
+    deliberate: generating a replacement would shadow (or overwrite) a key
+    that existing encrypted data may depend on.
+    """
     sources: dict[str, str] = {}
     file_key = _read_env_keys(existing_env).get(name)
     if _valid_fernet_key(file_key):
@@ -78,17 +83,32 @@ def _existing_key_sources(name: str, existing_env: Path | None) -> dict[str, str
     process_key = os.environ.get(name)
     if _valid_fernet_key(process_key):
         sources["environment"] = process_key
+
+    persisted: str | None = None
+    persisted_error: str | None = None
     if name == "SETTINGS_ENCRYPTION_KEY":
         try:
             from config.settings_key import load_persisted_settings_key
 
             persisted = load_persisted_settings_key()
         except RuntimeError as e:
-            # A corrupt key file is left untouched; never replace it here.
-            logger.warning("%s", e)
-            persisted = None
+            persisted_error = str(e)
         if persisted:
             sources["key file"] = persisted
+
+    problems: list[str] = []
+    if file_key and not _valid_fernet_key(file_key):
+        problems.append(".env")
+    if process_key and not _valid_fernet_key(process_key):
+        problems.append("environment")
+    if persisted_error:
+        problems.append(f"key file ({persisted_error})")
+    if problems:
+        raise RuntimeError(
+            f"{name} is present but unusable in: {', '.join(problems)}. "
+            "Fix or remove it before running init: a replacement key would "
+            "make data encrypted with the original unreadable."
+        )
     return sources
 
 
@@ -133,7 +153,8 @@ def _write_secret_file(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
             handle.flush()
@@ -146,10 +167,10 @@ def _write_secret_file(path: Path, content: str) -> None:
             pass
         raise
 
-    os.chmod(path, 0o600)
-    mode = path.stat().st_mode & 0o777
-    if mode != 0o600:
-        raise OSError(f"Could not secure {path}: mode is {oct(mode)}, expected 0o600")
+    if os.name == "posix":
+        mode = path.stat().st_mode & 0o777
+        if mode != 0o600:
+            raise OSError(f"Could not secure {path}: mode is {oct(mode)}, expected 0o600")
 
 
 def _run_preflight_report() -> tuple[str, bool, bool]:
@@ -244,6 +265,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         except ImportError:
             logger.error("cryptography package not installed — cannot generate Fernet keys")
             print("Error: cryptography package is required. Install with: pip install cryptography")
+            return 1
+        except RuntimeError as e:
+            logger.error("%s", e)
+            print(f"Error: {e}")
             return 1
         except OSError as e:
             logger.error("Failed to write secret file: %s", e)

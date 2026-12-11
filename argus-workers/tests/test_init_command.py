@@ -160,11 +160,42 @@ class TestExistingKeyOutsideDotEnv:
         assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == quoted
 
 
+class TestUnusableExistingKey:
+    """A present-but-unusable key must abort init, never be replaced."""
+
+    def test_corrupt_persisted_key_aborts(self, env_tree):
+        workers_env, _root_env, data_dir = env_tree
+        (data_dir / "settings-encryption.key").write_text("garbage\n", encoding="utf-8")
+        (data_dir / "settings-encryption.key").chmod(0o600)
+
+        assert _run(force=False) == 1
+        assert not workers_env.exists()
+        assert (data_dir / "settings-encryption.key").read_text(encoding="utf-8") == "garbage\n"
+
+    def test_invalid_environment_key_aborts(self, env_tree, monkeypatch):
+        workers_env, _root_env, _data = env_tree
+        monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", "not-a-fernet-key")
+
+        assert _run(force=False) == 1
+        assert not workers_env.exists()
+
+    def test_invalid_dotenv_key_aborts_without_rewriting(self, env_tree):
+        workers_env, _root_env, _data = env_tree
+        workers_env.parent.mkdir(parents=True)
+        original = "SETTINGS_ENCRYPTION_KEY=not-a-fernet-key\n"
+        workers_env.write_text(original, encoding="utf-8")
+
+        assert _run(force=True) == 1
+        assert workers_env.read_text(encoding="utf-8") == original
+
+
 class TestBackupSecurity:
     def test_backup_is_private(self, env_tree):
         workers_env, _root_env, _data = env_tree
         workers_env.parent.mkdir(parents=True)
-        workers_env.write_text("SETTINGS_ENCRYPTION_KEY=abc\n", encoding="utf-8")
+        workers_env.write_text(
+            f"SETTINGS_ENCRYPTION_KEY={Fernet.generate_key().decode()}\n", encoding="utf-8"
+        )
         workers_env.chmod(0o644)
 
         _run(force=True)
@@ -174,11 +205,17 @@ class TestBackupSecurity:
         assert (backup.stat().st_mode & 0o777) == 0o600
 
     def test_unsecurable_env_fails_initialization(self, env_tree, monkeypatch):
+        """If the written file does not end up 0600, init fails instead of continuing."""
         workers_env, _root_env, _data = env_tree
 
-        def _fail(path, mode):
-            raise OSError("operation not permitted")
+        class _LaxStat:
+            st_mode = 0o644
 
-        monkeypatch.setattr(init_module.os, "chmod", _fail)
+        real_stat = init_module.Path.stat
+        monkeypatch.setattr(
+            init_module.Path,
+            "stat",
+            lambda self, *a, **k: _LaxStat() if self == workers_env else real_stat(self, *a, **k),
+        )
 
         assert _run(force=False) == 1
