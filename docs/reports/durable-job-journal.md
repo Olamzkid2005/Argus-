@@ -362,11 +362,12 @@ is made here.
   `egress_policy.py`, `aee/manager.py` are absent from
   `git diff --name-only origin/master` (§5.6).
 - **G8 unmodified and green:** 291/291 (§5.5), no test added/edited/skipped.
-- **Fail-closed on resume/start conflicts:** empty verification ⇒ resume
-  rejected; attempts ≥ 3 ⇒ rejected; non-`interrupted` ⇒ rejected; start of a
-  restart-discovered non-queued job without verified resume ⇒
-  `JobConflictError` defect, no execution. Cancel of another process's live
-  `running` job ⇒ `undefined`, never a false "cancelled".
+- **Resume unavailable:** the free-text `resume({verification})` path and the
+  journal `resume` transition were removed during review remediation because no
+  trusted caller can re-establish a job's session and permission context.
+  Interrupted jobs are never replayed; a start that would replay one fails
+  closed with `JobConflictError` and no execution. Cancel of another process's
+  live `running` job ⇒ `undefined`, never a false "cancelled".
 - **Ownership without pid reuse:** jobs are claimed under a per-instance random
   `owner_token` (UUID); `owner_pid` is diagnostic/liveness only. A restarted
   process can never mistake a previous owner's row for its own.
@@ -388,14 +389,15 @@ is made here.
    direction — job left untouched, never replayed); a zombie/external
    namespace pid can misclassify. `owner_token` prevents self-confusion but
    cannot prove another pid's identity.
-4. **No auto-replay by design:** interrupted jobs are never re-executed
-   automatically, and queued jobs are never dispatched by recovery. Resuming
-   requires an explicit caller-supplied verification string; there is
-   deliberately no automatic "resume everything on boot" path. The baseline
-   gate ("≥ 1 resumed job after SIGTERM with 0 duplicated gated executions")
-   is therefore met at the *journal* level (interrupted → verified resume →
-   queued → dispatchable, with duplicate-prevention proven), but an
-   end-to-end provider-backed SIGTERM→resume run (G6/G9) remains unmeasured.
+4. **No replay/resume by design:** interrupted jobs are never re-executed
+   automatically, and queued jobs are never dispatched by recovery. Review
+   remediation removed the free-text `resume({verification})` path entirely:
+   the product has no trusted caller that can re-establish the job's session
+   and permission context, so resume is unavailable rather than weakly gated.
+   The baseline gate ("≥ 1 resumed job after SIGTERM with 0 duplicated gated
+   executions") is therefore **not** met end to end; the journal records the
+   interruption honestly and refuses replay. An end-to-end provider-backed
+   SIGTERM→resume run (G6/G9) remains unmeasured and is not claimed.
 5. **Session prompt flakes:** 6 pre-existing timeout failures in
    `test/session/prompt.test.ts` under load (§5.3) are unattributed until
    re-run on an idle machine / `origin/master`.
@@ -460,3 +462,34 @@ writes). Final gates on the pushed tree:
 review. Merge withheld** pending (a) idle-machine benchmark re-measurement,
 (b) session-flake attribution, and (c) reviewer sign-off — per the original
 brief ("do not merge into master").
+
+---
+
+## Independent review remediation (2026-12-11, final tree)
+
+This section supersedes the state described in §§4–5 and adds the review fixes.
+Those earlier sections were written mid-flight (the tree was still being edited
+by a parallel agent); the addendum above already corrected the typecheck and
+migration-count status, and this section records the security hardening.
+
+| Review finding | Resolution |
+|---|---|
+| P1 stale recovery ownership | Recovery carries the observed `owner_token` (and `last_recovered_at` for deferred recording) into guarded transitions. A running row claimed by a new owner after the snapshot is not interrupted, annotated or overwritten. Regression tests cover a new-owner claim, a second recoverer winning first, and a queued job started mid-pass. |
+| P1 terminal persistence failure | `settle()`/`cancel()` write the terminal row inside the job-state lock and only commit a terminal status the journal accepted. Rejected/failed writes produce the distinct `persistence_failed` status (execution output preserved), keep the id in `owned` for the shutdown interruption retry, and are forwarded to the parent task as an error. Tests force completion, failure and cancellation event-insert failures. |
+| P1 resume authorization | Removed the free-text `resume({verification})` input and the journal `resume` transition. No trusted caller exists that can re-establish the job's session/permission context, so interrupted work is not replayable; starts fail closed with `JobConflictError`. The `resumed` event kind is no longer produced. |
+| P2 retention / sensitive data | `journal.prune()` deletes terminal jobs older than 7 days (events cascade) and runs best-effort at startup; queued/running/interrupted rows are never pruned. Title/output/error/detail are size-capped; metadata is stripped of credential-shaped keys and bounded by `JOURNAL_LIMITS`. |
+| Docs | `durable-job-journal-architecture.md` now records the actual branch base (`f479ea00`), preserves the original investigation, and appends the final implementation/remediation in §7. No benchmark was re-run; no clean-machine performance claim is made. |
+
+### Review-remediation validation (exact commands, final tree)
+
+- `bun run typecheck` (`Argus-Tui/packages/opencode`, `tsgo --noEmit`) → **exit 0**.
+- `bun test --timeout 30000 test/background/ test/tool/task.test.ts test/permission-task.test.ts` → **68 pass, 0 fail** (385 expects).
+- `bun test test/database-migration.test.ts` (`Argus-Tui/packages/core`) → **8 pass, 0 fail**.
+- `oxlint` on changed files → **0 errors** (21 warnings, consistent with baseline).
+- G8 Python security suite (11 files, unchanged) → **291 passed, 0 failed, 3 warnings**.
+- Untouched protected files: `engagement_policy.py`, `scope_validator.py`, `egress_policy.py`, `aee/manager.py`.
+
+**Remediation recommendation: CONDITIONAL GO.** The P1/P2 findings are
+resolved and verified, but merge still depends on the earlier conditions that
+this task did not close: idle-machine benchmark re-measurement, attribution of
+the pre-existing `test/session/prompt.test.ts` flakes, and reviewer sign-off.

@@ -1,8 +1,9 @@
 # Durable Job Journal — Architecture Investigation
 
 - **Branch:** `feat/durable-job-journal`
-- **Base:** `13d7053f4d618acae596ef51c89bb9596b4fc682` (origin/master, verified at start)
-- **Scope:** investigation only. No code changed in this phase.
+- **Base (branch merge base, verified 2026-12-11):** `f479ea00c097ebab9d17f3811ea4ad74131aedb6`
+- **Investigation snapshot:** `13d7053f4d618acae596ef51c89bb9596b4fc682` (the `origin/master` tip when the investigation was written; it moved before the branch was reviewed)
+- **Scope of this document:** the investigation below is the original pre-implementation analysis. The final implementation and the independent-review remediation are appended in §7; where this document and §7 disagree, §7 is authoritative.
 
 ---
 
@@ -139,7 +140,84 @@ background/job.ts  ──(lifecycle transitions)──▶  DurableJobJournal
 ## 6. Constraints confirmed
 
 - SQLite/Drizzle only; no Postgres or Redis introduced.
-- The four protected files (`engagement_policy.py`, `scope_validator.py`,
-  `egress_policy.py`, `aee/manager.py`) are untouched.
-- Out of scope: subagent depth caps, graded context shedding, MCP connection
-  pooling, OpenCode v2 migration, permission architecture changes.
+- The four protected files (`engagement_policy.py`, `scope_validator.py`, `egress_policy.py`, `aee/manager.py`) are untouched.
+- Out of scope: subagent depth caps, graded context shedding, MCP connection pooling, OpenCode v2 migration, permission architecture changes.
+
+---
+
+## 7. Final implementation and independent-review remediation (2026-12-11)
+
+This section records what shipped and what the independent review changed. It
+supersedes any conflicting statement in §§1–6 (the investigation text is kept
+as written so the original reasoning and the final state remain
+_distinguishable_).
+
+### 7.1 What shipped
+
+- `background/sql.ts`: `durable_job` and `durable_job_event` tables (the
+  investigation text's plural table names were a proposal, not the shipped
+  names).
+- `background/journal.ts`: conditional lifecycle transitions inside immediate
+  SQLite transactions, recovery classification, deferred-event recording, and
+  retention pruning.
+- `packages/core/src/database/migration/20261211000000_durable_jobs.ts`,
+  registered last in `migration.gen.ts` (migration count 25 → 26).
+- `background/job.ts`: journal-before-execution on `start`, write-through on
+  terminal settlement and cancellation, startup recovery, and shutdown
+  interruption.
+- `tool/task.ts`: passes the spawning session id as `parentId` (job ids in
+  this service are session ids).
+
+### 7.2 Review remediation
+
+1. **Stale recovery snapshots (P1).** A recovery pass carries the observed
+   owner token into every `running → interrupted` and
+   `interrupted → failed` transition, and the conditional `UPDATE` requires
+   that token. Deferred events are inserted only when the row still matches
+   the observed status, owner token and `last_recovered_at`, all inside the
+   same immediate transaction. A job claimed by a new owner between the
+   snapshot and the transition is therefore never interrupted, annotated or
+   overwritten.
+2. **Terminal persistence failure (P1).** `settle()` and `cancel()` perform
+   the terminal journal write inside the job-state lock and commit a terminal
+   status only when the journal applied it. A failed or rejected write
+   produces the distinct `persistence_failed` status, preserves the
+   execution output, and keeps the job id in `owned` so shutdown still
+   records the interruption. `task.ts` forwards this status to the parent
+   session as an error. A finished execution is therefore never presented as
+   durably terminal when it is not.
+3. **Explicit resume authorization (P1).** The free-text
+   `resume({ verification })` input and the journal `resume` transition were
+   removed. The current product has no trusted caller that can re-establish a
+   job's session and permission context, so interrupted work is never
+   replayed; repeated starts fail closed with `JobConflictError`. The
+   `resumed` event kind is no longer produced. This is deliberate
+   unavailability rather than a placeholder authorization mechanism.
+4. **Retention and sensitive data (P2).** `journal.prune()` deletes terminal
+   jobs older than `DEFAULT_TERMINAL_RETENTION_MS` (7 days); their events are
+   removed by the existing cascade. Queued, running and interrupted rows are
+   never pruned. Pruning runs best-effort at startup and never blocks
+   recovery. Persisted title/output/error/detail values are size-capped and
+   metadata is recursively stripped of credential-shaped keys and bounded by
+   `JOURNAL_LIMITS` before it is written.
+5. **Investigation corrections:** tables are `durable_job` /
+   `durable_job_event`; event ids use the `evt_` prefix; `extend` is not
+   separately journaled (it continues execution of an already-recorded job
+   rather than introducing a lifecycle state); recovery does not auto-resume
+   anything.
+
+### 7.3 Evidence (commands run 2026-12-11 in this worktree)
+
+- `bun run typecheck` (`packages/opencode`, `tsgo --noEmit`): exit 0.
+- `bun test --timeout 30000 test/background/ test/tool/task.test.ts test/permission-task.test.ts`:
+  68 pass, 0 fail (385 expects).
+- `bun test test/database-migration.test.ts` (`packages/core`): 8 pass,
+  0 fail.
+- `oxlint` on the changed files: 0 errors (warnings only, consistent with the
+  codebase baseline).
+- G8 Python security suite (same 11 files as the baseline gate): 291 passed,
+  0 failed, 3 pre-existing environment warnings.
+
+No new benchmark was run for this remediation. The numbers in
+`durable-job-journal-benchmark.json` remain the earlier, load-contaminated
+measurements and are not claimed here as clean-machine performance evidence.
