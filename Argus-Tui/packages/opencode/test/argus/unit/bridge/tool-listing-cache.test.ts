@@ -174,3 +174,101 @@ describe("ToolListingCache", () => {
     expect(retry.tools).toEqual([{ name: "nmap" }])
   })
 })
+
+describe("ToolListingCache invalidation races", () => {
+  /** A fetch whose resolution is controlled by the test. */
+  function deferredFetch<T>() {
+    let resolve: (value: T[]) => void = () => {}
+    let reject: (error: Error) => void = () => {}
+    const promise = new Promise<T[]>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { fetch: () => promise, resolve, reject }
+  }
+
+  test("an invalidated request cannot write its result (old resolves after invalidate)", async () => {
+    const cache = makeCache()
+    const first = deferredFetch<Tool>()
+    const pending = cache.getOrFetch(key(), 1, first.fetch)
+    cache.invalidate(key())
+    first.resolve([{ name: "old" }])
+    await pending
+    expect(cache.get(key())).toBeUndefined()
+    expect(cache.stats().staleDiscards).toBe(1)
+  })
+
+  test("an old request cannot delete a newer request's in-flight reference", async () => {
+    const cache = makeCache()
+    const old = deferredFetch<Tool>()
+    const oldPending = cache.getOrFetch(key(), 1, old.fetch)
+    // Invalidate and start a second request that is still in flight.
+    cache.invalidate(key())
+    const newer = deferredFetch<Tool>()
+    const newPending = cache.getOrFetch(key(), 1, newer.fetch)
+    // Old completes first; its finally must not remove the newer record.
+    old.resolve([{ name: "old" }])
+    await oldPending
+    expect(cache.stats().inflight).toBe(1)
+    // The newer request is still the one a third caller would join.
+    const third = cache.getOrFetch(key(), 1, async () => [{ name: "third" }])
+    expect(cache.stats().coalesced).toBe(1)
+    newer.resolve([{ name: "new" }])
+    await newPending
+    expect((await third).tools).toEqual([{ name: "new" }])
+  })
+
+  test("a newer result is not overwritten by an older result (new resolves first)", async () => {
+    const cache = makeCache()
+    const old = deferredFetch<Tool>()
+    const oldPending = cache.getOrFetch(key(), 1, old.fetch)
+    cache.invalidate(key())
+    const newer = deferredFetch<Tool>()
+    const newPending = cache.getOrFetch(key(), 1, newer.fetch)
+    // New completes first and stores.
+    newer.resolve([{ name: "new" }])
+    await newPending
+    // Old completes later; it must not overwrite.
+    old.resolve([{ name: "old" }])
+    await oldPending
+    expect(cache.get(key())?.tools).toEqual([{ name: "new" }])
+  })
+
+  test("clear() prevents earlier pending requests from repopulating the cache", async () => {
+    const cache = makeCache()
+    const first = deferredFetch<Tool>()
+    const pending = cache.getOrFetch(key(), 1, first.fetch)
+    cache.clear()
+    first.resolve([{ name: "old" }])
+    await pending
+    expect(cache.size).toBe(0)
+  })
+
+  test("engagement invalidation blocks that engagement's outstanding requests", async () => {
+    const cache = makeCache()
+    const mine = deferredFetch<Tool>()
+    const theirs = deferredFetch<Tool>()
+    const minePending = cache.getOrFetch(key({ engagement: "eng-1" }), 1, mine.fetch)
+    const theirsPending = cache.getOrFetch(key({ engagement: "eng-2" }), 1, theirs.fetch)
+    cache.invalidateEngagement("eng-1")
+    mine.resolve([{ name: "one" }])
+    theirs.resolve([{ name: "two" }])
+    await Promise.all([minePending, theirsPending])
+    expect(cache.get(key({ engagement: "eng-1" }))).toBeUndefined()
+    expect(cache.get(key({ engagement: "eng-2" }))?.tools).toEqual([{ name: "two" }])
+  })
+
+  test("generation invalidation blocks older outstanding requests only", async () => {
+    const cache = makeCache()
+    const old = deferredFetch<Tool>()
+    const current = deferredFetch<Tool>()
+    const oldPending = cache.getOrFetch(key({ generation: 1 }), 1, old.fetch)
+    const currentPending = cache.getOrFetch(key({ generation: 3 }), 3, current.fetch)
+    cache.invalidateOlderThan(3)
+    old.resolve([{ name: "old" }])
+    current.resolve([{ name: "new" }])
+    await Promise.all([oldPending, currentPending])
+    expect(cache.get(key({ generation: 1 }))).toBeUndefined()
+    expect(cache.get(key({ generation: 3 }))?.tools).toEqual([{ name: "new" }])
+  })
+})

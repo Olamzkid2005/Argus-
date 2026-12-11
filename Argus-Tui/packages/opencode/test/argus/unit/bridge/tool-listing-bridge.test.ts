@@ -90,26 +90,26 @@ describe("WorkersBridge tool-listing cache", () => {
     expect(two.map((t: ToolDefinition) => t.name)).toEqual(["scoped-2"])
   })
 
-  test("disconnect invalidates the listing", async () => {
+  test("disconnect invalidates the entry of the generation that was live", async () => {
     const bridge = await makeBridge()
     stubListing(bridge, [tool("nmap")])
     await bridge.getTools()
-    expect(bridge.toolListingCacheStats().entries).toBe(1)
+    const oldKey = bridge.toolListingCacheKey()
+    expect(bridge._toolListingCache.get(oldKey)).toBeDefined()
 
     bridge.supervisor.shutdown = async () => {}
     bridge.supervisor.cancel = () => {}
     bridge.cleanup = () => {}
     await bridge.disconnect()
 
-    // disconnect() bumps the generation, so the old entry can never be served
-    // again even though it is still stored until the LRU evicts it.
-    expect(bridge.toolListingCacheStats().hits).toBe(0)
+    // The old generation's entry is gone, not merely bypassed by a new key.
+    expect(bridge._toolListingCache.get(oldKey)).toBeUndefined()
     const counts = stubListing(bridge, [tool("nmap")])
     await bridge.getTools()
     expect(counts.list).toBe(1)
   })
 
-  test("an unknown-tool error invalidates the listing and is not replayed", async () => {
+  test("an unknown-tool error result invalidates the listing and is not replayed", async () => {
     const bridge = await makeBridge()
     let listCalls = 0
     let callCalls = 0
@@ -120,11 +120,14 @@ describe("WorkersBridge tool-listing cache", () => {
         return { tools: [tool("nmap"), tool("ghost")] }
       }
       callCalls++
-      throw new Error("Unknown tool: ghost")
+      // The real Python shape: an ordinary result with isError: true.
+      return { content: [{ type: "text", text: "Unknown tool: ghost" }], isError: true, meta: { tool: "ghost", success: false } }
     }
     await bridge.getTools()
 
-    await expect(bridge.callTool("ghost", {})).rejects.toThrow("Unknown tool")
+    const result = await bridge.callTool("ghost", {})
+    expect(result.success).toBe(false)
+    expect(result.error).toBe("Unknown tool: ghost")
     // The stale entry was dropped, and the call was attempted exactly once.
     expect(bridge.toolListingCacheStats().entries).toBe(0)
     expect(callCalls).toBe(1)
@@ -169,13 +172,14 @@ describe("WorkersBridge tool-listing cache", () => {
     bridge.sendRequest = async (method: string) => {
       if (method === "list_tools") return { tools: [tool("nmap")] }
       callCalls++
-      throw new Error("Unknown tool: nmap")
+      return { content: [{ type: "text", text: "Unknown tool: nmap" }], isError: true, meta: { tool: "nmap", success: false } }
     }
     await bridge.getTools()
 
     // The cached listing still contains nmap, so the call goes to the worker,
     // which is the authority. Its unknown-tool answer invalidates the entry.
-    await expect(bridge.callTool("nmap", {})).rejects.toThrow("Unknown tool")
+    const result = await bridge.callTool("nmap", {})
+    expect(result.success).toBe(false)
     expect(callCalls).toBe(1)
     expect(bridge.toolListingCacheStats().entries).toBe(0)
   })
@@ -207,14 +211,124 @@ describe("WorkersBridge tool-listing cache", () => {
     await expect(bridge.getTools()).rejects.toThrow("MCP worker tools never successfully fetched")
   })
 
-  test("a failed refresh falls back to the last known listing", async () => {
+  test("ordinary listing access falls back to the last listing and marks it stale", async () => {
     const bridge = await makeBridge()
     stubListing(bridge, [tool("nmap")])
     await bridge.getTools()
 
     bridge.sendRequest = async () => { throw new Error("worker down") }
-    bridge._toolListingCache.invalidate(bridge.toolListingCacheKey())
+    bridge.invalidateToolListing()
     const tools = await bridge.getTools()
+
     expect(tools.map((t: ToolDefinition) => t.name)).toEqual(["nmap"])
+    expect(bridge.listingStale()).toBe(true)
+    expect(bridge.listingError()).toContain("worker down")
+
+    // A successful access clears the staleness marker.
+    stubListing(bridge, [tool("nmap")])
+    await bridge.getTools({ refresh: true })
+    expect(bridge.listingStale()).toBe(false)
+  })
+
+  test("an explicit refresh throws instead of returning the stale listing", async () => {
+    const bridge = await makeBridge()
+    stubListing(bridge, [tool("nmap")])
+    await bridge.getTools()
+
+    bridge.sendRequest = async () => { throw new Error("worker down") }
+    await expect(bridge.getTools({ refresh: true })).rejects.toThrow("worker down")
+    // The old listing is still there for ordinary access, marked stale.
+    expect(bridge.listingStale()).toBe(true)
+  })
+
+  test("detectDrift() propagates a failed refresh instead of reporting a stale listing", async () => {
+    const bridge = await makeBridge()
+    stubListing(bridge, [tool("nmap")])
+    await bridge.getTools()
+
+    bridge.sendRequest = async () => { throw new Error("worker down") }
+    await expect(bridge.detectDrift()).rejects.toThrow("worker down")
+  })
+
+  test("the real MCP unknown-tool result invalidates the listing and forces a refresh next time", async () => {
+    const bridge = await makeBridge()
+    const counts = { list: 0, call: 0 }
+    // Shape produced by MCPToolResult(success=False, error=...).to_dict():
+    // a normal result with isError: true and the error text as content.
+    bridge.sendRequest = async (method: string) => {
+      if (method === "list_tools") {
+        counts.list++
+        return { tools: [tool("ghost")] }
+      }
+      counts.call++
+      return {
+        content: [{ type: "text", text: "Unknown tool: ghost" }],
+        isError: true,
+        meta: { tool: "ghost", duration_ms: 0, success: false },
+      }
+    }
+    await bridge.getTools()
+
+    const first = await bridge.callTool("ghost", {})
+    expect(first.success).toBe(false)
+    expect(first.error).toBe("Unknown tool: ghost")
+    expect(counts.call).toBe(1) // not replayed
+
+    // Second invocation refreshes the listing before relying on it.
+    bridge.sendRequest = async (method: string) => {
+      if (method === "list_tools") {
+        counts.list++
+        return { tools: [tool("nmap")] }
+      }
+      counts.call++
+      return { content: [{ type: "text", text: "ok" }], meta: { success: true, duration_ms: 1 } }
+    }
+    await expect(bridge.callTool("ghost", {})).rejects.toThrow("is not in the current MCP listing")
+    expect(counts.list).toBe(2)
+  })
+
+  test("a failed refresh after an unknown-tool answer keeps the refresh pending", async () => {
+    const bridge = await makeBridge()
+    // Cached listing does not contain the tool, and refresh is required.
+    bridge._mcpToolsCache = [tool("nmap")]
+    bridge._toolsEverFetched = true
+    bridge._listingRefreshRequired = true
+    let listAttempts = 0
+    bridge.sendRequest = async (method: string) => {
+      if (method === "list_tools") {
+        listAttempts++
+        throw new Error("worker down")
+      }
+      return { content: [{ type: "text", text: "ok" }], meta: { success: true, duration_ms: 1 } }
+    }
+
+    // The refresh fails, so the call is not rejected on a stale listing...
+    await bridge.callTool("ghost", {})
+    expect(listAttempts).toBe(1)
+    // ...and the refresh stays pending for the next invocation.
+    await bridge.callTool("ghost", {})
+    expect(listAttempts).toBe(2)
+  })
+
+  test("an unrelated tool failure does not invalidate the listing", async () => {
+    const bridge = await makeBridge()
+    const counts = { list: 0 }
+    bridge.sendRequest = async (method: string) => {
+      if (method === "list_tools") {
+        counts.list++
+        return { tools: [tool("nmap")] }
+      }
+      return {
+        content: [{ type: "text", text: "nmap: command timed out after 60s" }],
+        isError: true,
+        meta: { tool: "nmap", success: false },
+      }
+    }
+    await bridge.getTools()
+    const result = await bridge.callTool("nmap", {})
+    expect(result.success).toBe(false)
+    // Still cached: a generic failure says nothing about the tool inventory.
+    await bridge.getTools()
+    expect(counts.list).toBe(1)
   })
 })
