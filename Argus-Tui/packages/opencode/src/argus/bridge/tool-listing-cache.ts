@@ -12,6 +12,13 @@
  * engagement scope and one connection generation. A worker restart bumps the
  * generation, so the next lookup misses instead of serving a listing from a
  * process that no longer exists.
+ *
+ * Race safety: a fetch may store its result only while it is still the
+ * in-flight record registered for its key. Invalidation removes that record,
+ * so an invalidated (or cleared) request can never repopulate the cache with
+ * its old result, in either completion order. In-flight records are removed
+ * only by the request that owns them, so an old request can never delete a
+ * newer request's in-flight reference.
  */
 
 export interface ToolListingKeyParts {
@@ -19,7 +26,7 @@ export interface ToolListingKeyParts {
   server: string
   /** Fingerprint of the configuration that shapes the listing. */
   config: string
-  /** Engagement scope. Engagements never share a listing. */
+  /** Engagement scope. Entries are never shared across scopes. */
   engagement: string
   /** Connection generation: changes on every spawn or teardown. */
   generation: number
@@ -50,11 +57,22 @@ export function toolListingKey(parts: ToolListingKeyParts): string {
   return [parts.server, parts.config, `eng:${parts.engagement}`, `gen:${parts.generation}`].join("\0")
 }
 
+interface Inflight<T> {
+  promise: Promise<T[]>
+  /** Generation the request was issued for. */
+  generation: number
+}
+
 export class ToolListingCache<T> {
   /** Insertion-ordered: re-inserting on hit makes the first key the LRU one. */
   private readonly entries = new Map<string, ToolListingEntry<T>>()
-  /** In-flight fetches per key, so concurrent misses share one request. */
-  private readonly inflight = new Map<string, Promise<T[]>>()
+  /**
+   * In-flight fetches per key, so concurrent misses share one request. A
+   * request may store its result only while it is still the record registered
+   * here: invalidation removes the record, so an invalidated request can never
+   * repopulate the cache, and an old request can never remove a newer one.
+   */
+  private readonly inflight = new Map<string, Inflight<T>>()
   private readonly maxEntries: number
   private readonly ttlMs: number
   private readonly now: () => number
@@ -62,6 +80,7 @@ export class ToolListingCache<T> {
   private hits = 0
   private misses = 0
   private coalesced = 0
+  private staleDiscards = 0
 
   constructor(options?: ToolListingCacheOptions) {
     this.maxEntries = Math.max(1, options?.maxEntries ?? DEFAULT_MAX_ENTRIES)
@@ -101,8 +120,11 @@ export class ToolListingCache<T> {
   /**
    * Return a cached listing or fetch one. Concurrent callers for the same key
    * await the same fetch: a cold start with ten callers still costs one
-   * `list_tools`, not ten. `isCurrent` is checked before storing, so a fetch
-   * that resolves after a restart cannot publish a stale listing.
+   * `list_tools`, not ten.
+   *
+   * The result is stored only while this request is still the registered one
+   * and `isCurrent` holds when the fetch resolves; otherwise it is discarded
+   * (the caller still receives it, but the cache is not repopulated).
    */
   async getOrFetch(
     key: string,
@@ -119,27 +141,46 @@ export class ToolListingCache<T> {
     const pending = this.inflight.get(key)
     if (pending) {
       this.coalesced++
-      return { tools: await pending, hit: false }
+      return { tools: await pending.promise, hit: false }
     }
-    const promise = fetch()
+    const record: Inflight<T> = {
+      generation,
+      promise: Promise.resolve([]),
+    }
+    record.promise = fetch()
       .then((tools) => {
-        if (!isCurrent || isCurrent()) this.set(key, tools, generation)
+        // Still the registered request and the connection still current:
+        // only then may the result be published.
+        if (this.inflight.get(key) === record && (!isCurrent || isCurrent())) {
+          this.set(key, tools, generation)
+        } else {
+          this.staleDiscards++
+        }
         return tools
       })
       .finally(() => {
-        this.inflight.delete(key)
+        // Only the owner removes its own record: an older request must not
+        // delete a newer request's in-flight reference.
+        if (this.inflight.get(key) === record) this.inflight.delete(key)
       })
-    this.inflight.set(key, promise)
-    return { tools: await promise, hit: false }
+    this.inflight.set(key, record)
+    return { tools: await record.promise, hit: false }
   }
 
-  /** Drop one entry (stale tool, unknown tool, config change). */
+  /**
+   * Drop one entry (stale tool, unknown tool, config change). Any request
+   * already in flight for the key is prevented from storing its result
+   * because its in-flight record is removed.
+   */
   invalidate(key: string): boolean {
     this.inflight.delete(key)
     return this.entries.delete(key)
   }
 
-  /** Drop every entry whose generation is older than `generation`. */
+  /**
+   * Drop every entry whose generation is older than `generation`, and block
+   * outstanding requests of those generations from storing.
+   */
   invalidateOlderThan(generation: number): number {
     let removed = 0
     for (const [key, entry] of this.entries) {
@@ -148,10 +189,17 @@ export class ToolListingCache<T> {
         removed++
       }
     }
+    for (const [key, record] of [...this.inflight]) {
+      // Removing the record is what blocks the request from storing.
+      if (record.generation < generation) this.inflight.delete(key)
+    }
     return removed
   }
 
-  /** Drop every entry for one engagement (engagement teardown). */
+  /**
+   * Drop every entry for one engagement (engagement teardown), and block that
+   * engagement's outstanding requests from storing.
+   */
   invalidateEngagement(engagement: string): number {
     const marker = `\0eng:${engagement}\0`
     let removed = 0
@@ -161,9 +209,13 @@ export class ToolListingCache<T> {
         removed++
       }
     }
+    for (const key of [...this.inflight.keys()]) {
+      if (key.includes(marker)) this.inflight.delete(key)
+    }
     return removed
   }
 
+  /** Drop everything. Requests already pending cannot repopulate the cache. */
   clear(): void {
     this.entries.clear()
     this.inflight.clear()
@@ -173,13 +225,21 @@ export class ToolListingCache<T> {
     return this.entries.size
   }
 
-  stats(): { entries: number; inflight: number; hits: number; misses: number; coalesced: number } {
+  stats(): {
+    entries: number
+    inflight: number
+    hits: number
+    misses: number
+    coalesced: number
+    staleDiscards: number
+  } {
     return {
       entries: this.entries.size,
       inflight: this.inflight.size,
       hits: this.hits,
       misses: this.misses,
       coalesced: this.coalesced,
+      staleDiscards: this.staleDiscards,
     }
   }
 }
