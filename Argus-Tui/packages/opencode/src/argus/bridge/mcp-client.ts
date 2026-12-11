@@ -5,6 +5,7 @@ import { join } from "path"
 import type { ToolDefinition, ToolResult, MCPError, DriftReport, CacheMode } from "./types"
 import { LLMUnavailableError } from "./types"
 import { WorkerSupervisor } from "./supervisor"
+import { ToolListingCache, toolListingKey } from "./tool-listing-cache"
 import { PROJECT_ROOT } from "../shared/path"
 import { scopeEnvironment } from "../shared/target-validator"
 
@@ -158,8 +159,30 @@ export class WorkersBridge {
   private requestId = 0
   public supervisor: WorkerSupervisor
   private toolsCache: ToolDefinition[] = []     // Registry tools (set by setRegistryTools)
-  private _mcpToolsCache: ToolDefinition[] = []  // MCP tools (fetched from worker)
+  private _mcpToolsCache: ToolDefinition[] = []  // Last MCP listing (for drift/fallback)
   private _toolsEverFetched = false
+  /**
+   * Bounded `list_tools` cache. Entries are keyed by server identity, config
+   * fingerprint, engagement scope and connection generation, so a restart or a
+   * different engagement can never be served another connection's listing.
+   * It holds listing metadata only: never an authorization decision. A hit is
+   * used to *reject* a tool that is no longer listed, never to approve one.
+   */
+  private readonly _toolListingCache = new ToolListingCache<ToolDefinition>()
+  /** Bumped on every spawn and teardown; part of the cache key. */
+  private _connectionGeneration = 0
+  /** Engagement scope for this bridge's listings. */
+  private readonly _engagementScope: string
+  /**
+   * Set when the worker answered that a tool is unknown: the listing it was
+   * resolved against is out of date, so the next invocation must refresh it
+   * before relying on it. Cleared only by a successful refresh.
+   */
+  private _listingRefreshRequired = false
+  /** True when the last listing access fell back to an older listing. */
+  private _lastListingStale = false
+  /** Last listing failure, for diagnostics. */
+  private _lastListingError?: string
   private _llmStatus: LLMStatus = "AVAILABLE"
   private statusListeners: Array<(status: string) => void> = []
 
@@ -242,10 +265,14 @@ export class WorkersBridge {
   constructor(
     private workersPath: string,
     private pythonPath: string = resolveDefaultPython(),
-    options?: { maxPending?: number; target?: string },
+    options?: { maxPending?: number; target?: string; engagementId?: string },
   ) {
     this.maxPending = options?.maxPending ?? 10
     this.target = options?.target
+    // Tool listings are engagement-scoped by default: two workers serving
+    // different engagements never share a cached capability set. The explicit
+    // engagement id wins; otherwise the target is the scope this worker serves.
+    this._engagementScope = options?.engagementId ?? options?.target ?? "default"
     this.supervisor = new WorkerSupervisor({
       killChild: () => this.killChild(),
       // Raw connect: the supervisor's own restart path must not re-enter
@@ -354,6 +381,9 @@ export class WorkersBridge {
   /** Spawn and wire the process. Mechanics only — no lifecycle decisions. */
   private async connectRaw(): Promise<void> {
     this.cleanup()
+    // New process, new connection: any listing fetched before this point
+    // belongs to a worker that no longer exists.
+    this._connectionGeneration++
     await this.spawnChild()
     this.enableSignalForwarding()
     this._startHealthProbes()
@@ -831,6 +861,11 @@ export class WorkersBridge {
       throw new LLMUnavailableError("UNAVAILABLE", retryAfter)
     }
 
+    // Call-time revalidation against the current listing. This can only
+    // *reject* a tool the worker no longer publishes: a cache hit is never
+    // authorization to run one. The live worker still validates the call.
+    await this.revalidateToolBeforeCall(name)
+
     try {
       // The engagement is carried on every tool call so the worker can build the
       // run's scope validator from the same record the initial run used: a
@@ -886,6 +921,16 @@ export class WorkersBridge {
       }
       // Phase 4.2.2: Cache successful results for degraded-mode fallback
       this.cacheToolResult(name, result)
+      // The worker answered that this tool is unknown: the listing it was
+      // resolved against is out of date. Mark it for a bounded refresh on the
+      // next invocation. The call is NOT replayed (it may have had side
+      // effects), and only this specific answer invalidates, never a generic
+      // tool failure.
+      if (mcpResponse.isError && this.isUnknownToolMessage(name, text)) {
+        this.invalidateToolListing()
+        this._listingRefreshRequired = true
+        console.warn(`[MCP] Worker reported tool "${name}" as unknown — listing refresh required`)
+      }
       return result
     } catch (error) {
       // Python mcp_transport now includes structured error_type in error.data
@@ -926,16 +971,51 @@ export class WorkersBridge {
     }
   }
 
-  async getTools(): Promise<ToolDefinition[]> {
+  /**
+   * List the worker's tools, through the listing cache.
+   *
+   * Ordinary access (no `refresh`) may fall back to the last known listing
+   * when the worker cannot answer, as it always has; `listingStale()` and
+   * `listingError()` make that fallback observable.
+   *
+   * An explicit `refresh` requires a fresh listing: it bypasses the entry and
+   * throws when the worker cannot produce one, so a caller can never mistake
+   * an old listing for a live one.
+   */
+  async getTools(options?: { refresh?: boolean }): Promise<ToolDefinition[]> {
+    const key = this.toolListingCacheKey()
+    const generation = this._connectionGeneration
+    if (options?.refresh) this._toolListingCache.invalidate(key)
     try {
-      const result = await this.sendRequest("list_tools", {}) as { tools: ToolDefinition[] }
-      this._mcpToolsCache = result.tools ?? []
+      const { tools } = await this._toolListingCache.getOrFetch(
+        key,
+        generation,
+        async () => {
+          const result = await this.sendRequest("list_tools", {}) as { tools: ToolDefinition[] }
+          return result.tools ?? []
+        },
+        // A listing fetched while a restart happened must not be stored: it
+        // describes a worker that is already gone.
+        () => this._connectionGeneration === generation,
+      )
+      this._mcpToolsCache = tools
       this._toolsEverFetched = true
-      return this._mcpToolsCache
-    } catch {
+      this._lastListingStale = false
+      this._lastListingError = undefined
+      if (options?.refresh) this._listingRefreshRequired = false
+      return tools
+    } catch (error) {
+      const message = (error as Error)?.message ?? String(error)
+      this._lastListingError = message
+      // Whatever listing is retained is now older than the failure: label it,
+      // for explicit refreshes too (the caller also gets the thrown error).
+      if (this._toolsEverFetched) this._lastListingStale = true
+      if (options?.refresh) throw error
       if (!this._toolsEverFetched) {
         throw new Error("MCP worker tools never successfully fetched")
       }
+      // Ordinary access: the stale fallback is returned, but it is labelled.
+      console.warn(`[MCP] list_tools failed (${message}); using the last known listing`)
       return this._mcpToolsCache
     }
   }
@@ -1007,7 +1087,8 @@ export class WorkersBridge {
    */
   async quickDriftCheck(): Promise<boolean> {
     const { createHash } = await import("crypto")
-    // Use the separate MCP tools cache so setRegistryTools() is not overwritten
+    // Use the separate MCP tools cache so setRegistryTools() is not overwritten.
+    // getTools() is cache-backed: a drift check no longer pays for an RPC.
     const mcpTools = this._toolsEverFetched ? this._mcpToolsCache : await this.getTools()
     const regTools = this.toolsCache
 
@@ -1040,7 +1121,9 @@ export class WorkersBridge {
   }
 
   async detectDrift(): Promise<DriftReport> {
-    const mcpTools = await this.getTools()
+    // Deliberately a live listing, and a failure is propagated: a report built
+    // from a stale listing would describe a worker state that may not exist.
+    const mcpTools = await this.getTools({ refresh: true })
     const mcpNames = new Set(mcpTools.map((t) => t.name))
     const registryNames = new Set(this.toolsCache.map((t) => t.name))
 
@@ -1444,6 +1527,118 @@ export class WorkersBridge {
       console.error(`[MCP] Worker shutdown did not complete cleanly:`, error)
     })
     this.supervisor.resetAttempts()
+    // The process is gone; its listing must not outlive it. Invalidate the
+    // generation that was actually live, then move to the next one.
+    const previousGeneration = this._connectionGeneration
+    this._connectionGeneration++
+    this._toolListingCache.invalidate(this.toolListingCacheKeyFor(previousGeneration))
+    this._listingRefreshRequired = false
     this.cleanup()
+  }
+
+  // ------------------------------------------------------ tool-listing cache
+
+  /** Identity of the MCP server this bridge talks to. */
+  private serverIdentity(): string {
+    return `${this.pythonPath}\0${this.workersPath}`
+  }
+
+  /**
+   * Fingerprint of everything that shapes a listing. The worker reports tool
+   * availability per engagement scope, so the scope is part of the config.
+   */
+  private listingConfigFingerprint(): string {
+    return `scope:${this._engagementScope}`
+  }
+
+  private toolListingCacheKeyFor(generation: number): string {
+    return toolListingKey({
+      server: this.serverIdentity(),
+      config: this.listingConfigFingerprint(),
+      engagement: this._engagementScope,
+      generation,
+    })
+  }
+
+  private toolListingCacheKey(): string {
+    return this.toolListingCacheKeyFor(this._connectionGeneration)
+  }
+
+  /**
+   * Drop the cached listing for the current connection.
+   *
+   * The last known listing is kept as a fallback: a restart whose listing
+   * fetch fails must degrade to the previous listing (as it always did), not
+   * report that tools were never fetched. An in-flight request for the key is
+   * prevented from repopulating the cache.
+   */
+  invalidateToolListing(): void {
+    this._toolListingCache.invalidate(this.toolListingCacheKey())
+  }
+
+  /** Whether the last listing access fell back to an older listing. */
+  listingStale(): boolean {
+    return this._lastListingStale
+  }
+
+  /** Why the last listing access failed, if it did. */
+  listingError(): string | undefined {
+    return this._lastListingError
+  }
+
+  /**
+   * Reject a tool that the current listing no longer contains.
+   *
+   * Only a *known* listing can reject: before the first successful fetch there
+   * is nothing to compare against, and the worker stays authoritative. A miss
+   * triggers one bounded refresh first, so "published since the listing" is
+   * distinguished from "gone". If that refresh fails, the tool is NOT
+   * rejected: a stale listing cannot prove a tool invalid, so the call goes
+   * to the worker, which is the authority. A tool the worker reports as
+   * unavailable is likewise left to the worker.
+   */
+  private async revalidateToolBeforeCall(name: string): Promise<void> {
+    const needsRefresh = this._listingRefreshRequired
+    this._listingRefreshRequired = false
+    if (!needsRefresh && !this._toolsEverFetched) return
+    if (!needsRefresh && this._mcpToolsCache.length === 0) return
+    if (!needsRefresh && this._mcpToolsCache.some((tool) => tool.name === name)) return
+    let refreshed: ToolDefinition[]
+    try {
+      refreshed = await this.getTools({ refresh: true })
+    } catch {
+      // Worker unavailable: keep the refresh pending so the next invocation
+      // retries it, and let the real call surface the real error instead of
+      // masking it with a listing complaint.
+      this._listingRefreshRequired = true
+      return
+    }
+    if (refreshed.some((tool) => tool.name === name)) return
+    throw new Error(`Tool "${name}" is not in the current MCP listing`)
+  }
+
+  /**
+   * Classify a worker answer as a genuine unknown/stale-tool response.
+   *
+   * The Python server answers an unknown tool with an ordinary MCP result:
+   * `{"content": [{"text": "Unknown tool: <name>"}], "isError": true, ...}`
+   * (`MCPToolResult(...).to_dict()`), not a thrown JSON-RPC error. So the test
+   * is the specific text, never `isError` alone: an ordinary tool failure
+   * (timeout, binary error) also sets `isError` and must not invalidate the
+   * listing.
+   */
+  private isUnknownToolMessage(name: string, text: string): boolean {
+    const message = text.toLowerCase()
+    const tool = name.toLowerCase()
+    return (
+      message.includes(`unknown tool: ${tool}`) ||
+      message.includes(`tool '${tool}' not found`) ||
+      message.includes(`tool "${tool}" not found`)
+    )
+  }
+
+  /** Diagnostics for the listing cache. */
+  toolListingCacheStats(): ReturnType<ToolListingCache<ToolDefinition>["stats"]> {
+    return this._toolListingCache.stats()
   }
 }

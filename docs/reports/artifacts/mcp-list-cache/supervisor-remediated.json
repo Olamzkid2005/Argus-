@@ -1,0 +1,36 @@
+{
+  "workers": 8,
+  "loadStart": 6.86,
+  "loadEnd": 6.99,
+  "contaminated": true,
+  "preexistingWorkerPids": [],
+  "spawnedWorkerPids": [
+    58075,
+    58092,
+    58107,
+    58127,
+    58143,
+    58156,
+    58169,
+    58181
+  ],
+  "processes": 8,
+  "rssMbMedian": 68.94,
+  "rssMbTotal": 551.2,
+  "bunParentRssMb": 76.6,
+  "connectMsMedian": 1396,
+  "connectMsWall": 11315,
+  "shutdownMsMedian": 0.08,
+  "survivingWorkerPids": [],
+  "orphans": 0,
+  "states": [
+    "ready",
+    "ready",
+    "ready",
+    "ready",
+    "ready",
+    "ready",
+    "ready",
+    "ready"
+  ]
+}
