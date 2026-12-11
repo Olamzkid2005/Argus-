@@ -1,6 +1,6 @@
 {
   "benchmark": "durable-job-journal",
-  "generatedAt": "2026-12-11T14:47:38.867Z",
+  "generatedAt": "2026-12-11T15:47:18.497Z",
   "machine": {
     "platform": "darwin",
     "arch": "x64",
@@ -8,9 +8,9 @@
     "totalMemMb": 16384,
     "bun": "1.3.14",
     "runtime": "v24.3.0",
-    "loadAvg1m": 6.834,
-    "loadAvg5m": 5.7754,
-    "loadAvg15m": 4.8037,
+    "loadAvg1m": 4.207,
+    "loadAvg5m": 4.1846,
+    "loadAvg15m": 4.5098,
     "loadEnd": {
       "platform": "darwin",
       "arch": "x64",
@@ -18,9 +18,9 @@
       "totalMemMb": 16384,
       "bun": "1.3.14",
       "runtime": "v24.3.0",
-      "loadAvg1m": 6.834,
-      "loadAvg5m": 5.7754,
-      "loadAvg15m": 4.8037
+      "loadAvg1m": 4.5659,
+      "loadAvg5m": 4.271,
+      "loadAvg15m": 4.5347
     },
     "contaminated": true
   },
@@ -39,87 +39,87 @@
   "writeOverhead": {
     "journalCycle": {
       "n": 200,
-      "median": 3.1392,
-      "p95": 6.8306,
-      "mean": 4.1782,
-      "min": 2.4363,
-      "max": 34.86,
-      "total": 835.6466
+      "median": 3.1267,
+      "p95": 7.0109,
+      "mean": 4.0641,
+      "min": 2.456,
+      "max": 28.7826,
+      "total": 812.8289
     },
     "journalPhases": {
       "create": {
         "n": 200,
-        "median": 1.0451,
-        "p95": 3.2174,
-        "mean": 1.4703,
-        "min": 0.8108,
-        "max": 24.1671,
-        "total": 294.069
+        "median": 1.0396,
+        "p95": 3.5712,
+        "mean": 1.437,
+        "min": 0.8222,
+        "max": 19.3001,
+        "total": 287.4073
       },
       "markRunning": {
         "n": 200,
-        "median": 1.0392,
-        "p95": 3.335,
-        "mean": 1.4387,
-        "min": 0.8094,
-        "max": 15.5469,
-        "total": 287.7455
+        "median": 1.0592,
+        "p95": 2.0811,
+        "mean": 1.2614,
+        "min": 0.8225,
+        "max": 7.6431,
+        "total": 252.2731
       },
       "complete": {
         "n": 200,
-        "median": 0.9965,
-        "p95": 2.9456,
-        "mean": 1.2692,
-        "min": 0.7568,
-        "max": 17.9674,
-        "total": 253.8321
+        "median": 0.9956,
+        "p95": 3.2909,
+        "mean": 1.3657,
+        "min": 0.7745,
+        "max": 17.5043,
+        "total": 273.1485
       }
     },
     "memoryBaselineCycle": {
       "n": 200,
-      "median": 0.0005,
-      "p95": 0.0007,
-      "mean": 0.0005,
-      "min": 0.0005,
-      "max": 0.0017,
-      "total": 0.1084
+      "median": 0.0007,
+      "p95": 0.0008,
+      "mean": 0.0008,
+      "min": 0.0006,
+      "max": 0.0104,
+      "total": 0.1506
     },
     "memoryBaselinePhases": {
       "set": {
         "n": 200,
-        "median": 0.0002,
+        "median": 0.0003,
         "p95": 0.0004,
-        "mean": 0.0003,
-        "min": 0.0002,
-        "max": 0.0015,
-        "total": 0.057
+        "mean": 0.0004,
+        "min": 0.0003,
+        "max": 0.0101,
+        "total": 0.0777
       },
       "get": {
         "n": 200,
-        "median": 0.0001,
-        "p95": 0.0001,
-        "mean": 0.0001,
-        "min": 0.0001,
+        "median": 0.0002,
+        "p95": 0.0002,
+        "mean": 0.0002,
+        "min": 0.0002,
         "max": 0.0002,
-        "total": 0.0263
+        "total": 0.0387
       },
       "delete": {
         "n": 200,
-        "median": 0.0001,
-        "p95": 0.0001,
-        "mean": 0.0001,
-        "min": 0.0001,
-        "max": 0.0001,
-        "total": 0.0251
+        "median": 0.0002,
+        "p95": 0.0002,
+        "mean": 0.0002,
+        "min": 0.0002,
+        "max": 0.0002,
+        "total": 0.0342
       }
     },
     "overhead": {
-      "medianMultiple": 6278.4,
-      "medianDeltaMs": 3.1387
+      "medianMultiple": 4466.7143,
+      "medianDeltaMs": 3.126
     }
   },
   "recovery": {
-    "recoverMs": 142.613,
+    "recoverMs": 133.2203,
     "actions": {
       "interrupted": 100
     },
@@ -141,19 +141,19 @@
     }
   },
   "concurrentRecovery": {
-    "wallMs": 206.7369,
+    "wallMs": 439.4764,
     "eventLoopTicks": 100,
     "connections": [
       {
         "ok": true,
-        "ms": 183.995,
+        "ms": 351.2654,
         "actions": {
           "interrupted": 100
         }
       },
       {
         "ok": true,
-        "ms": 178.5135,
+        "ms": 277.8774,
         "actions": {
           "deferred": 100
         }
@@ -180,7 +180,8 @@
     "duplicateRecoveredEvents": 0
   },
   "idempotency": {
-    "ms": 98.1682,
+    "ms": 70.2469,
+    "annotationMs": 154.8324,
     "allDeferred": true,
     "actions": {
       "deferred": 100

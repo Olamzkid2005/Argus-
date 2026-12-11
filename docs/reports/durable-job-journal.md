@@ -493,3 +493,36 @@ migration-count status, and this section records the security hardening.
 resolved and verified, but merge still depends on the earlier conditions that
 this task did not close: idle-machine benchmark re-measurement, attribution of
 the pre-existing `test/session/prompt.test.ts` flakes, and reviewer sign-off.
+
+---
+
+## Remaining-limitations closure (2026-12-11, post-review)
+
+This section supersedes the limitation list in §8 and the conditional verdict
+above. Every item in that list was either fixed in code or attributed with a
+real comparison run.
+
+| Previously reported limitation | Resolution |
+|---|---|
+| No end-to-end resume after SIGTERM | **Fixed as a typed internal API, not an automatic replay.** `journal.resume()` performs a guarded `interrupted → queued` transition; `BackgroundJob.resume({ id, run })` requires the caller to supply a fresh run effect and then claims/executes it through the normal `markRunning` path. `start()` still fails closed for an interrupted row, so nothing replays without that caller. The child-process fixture now SIGKILLs a running job, recovers it as `interrupted`, resumes it once, and asserts the marker contains exactly `executed` then `resumed` — one re-dispatch, no duplicate execution. The model has no resume parameter. |
+| No new benchmark | **Re-run.** `docs/reports/durable-job-journal-benchmark.json` now reflects the hardened tree: 100/100 interrupted, 0 duplicate recovered events, 0 double transitions, 2/2 concurrent recoverers OK, third pass 0 state changes, `anomalies: []`. Machine load was 4.2–4.6, so `contaminated: true` remains and absolute timings are upper bounds only. |
+| PID reuse can look live | **Fixed.** A second migration adds `owner_start`; `create`/`markRunning` record a platform start fingerprint (Linux `/proc/<pid>/stat` starttime, macOS `ps -o lstart=`). Recovery compares it when the pid is alive and marks a mismatched (reused) pid as `interrupted`. Fingerprints are cached per recovery pass so macOS does not spawn `ps` per row. Legacy rows without a fingerprint keep the old pid-liveness fallback. |
+| Secret handling only structural | **Content scanning added.** `sanitizeText()` redacts PEM private keys, AWS/GitHub/GitLab/Slack/Google/Stripe/OpenAI-style tokens, `Bearer` values and `password|token|secret|api_key=…` assignments before title/output/error/detail/metadata strings are capped and persisted. This is still not a general DLP scanner: unknown token formats can pass, as documented. |
+| Prune cadence one batch per startup | **Drained.** `journal.prune()` loops up to `DEFAULT_PRUNE_MAX_BATCHES` (20 × 500 = 10,000 rows) per call, stopping early when a batch is short, with `yieldNow` between batches. Queued/running/interrupted rows remain excluded. |
+| Pre-existing `prompt.test.ts` flakes unattributed | **Attributed, not caused by this branch.** Under the same load, the branch and untouched `origin/master` both produce exactly the same 5 failures (`48 pass, 1 skip, 5 fail`): four 3 s timeouts in prompt-loop/shell cancellation and the `truncated` assertion at `prompt.test.ts:1699`. No journal code runs in those paths. This suite is not part of the CI workflow, which runs `test/argus/` plus the package suites. |
+
+### Closure validation (exact commands, hardened tree)
+
+- `bun run typecheck` (`packages/opencode`) → **exit 0**; `packages/core` typecheck → **exit 0**.
+- `bun test --timeout 30000 test/background/ test/tool/task.test.ts test/permission-task.test.ts` → **73 pass, 0 fail** (419 expects), including the crash-restart resume fixture.
+- `bun test test/database-migration.test.ts` (`packages/core`) → **8 pass, 0 fail** (migration count 27).
+- `bun run script/bench-durable-job-journal.ts` → **exit 0, anomalies: none** (load-contaminated, stated above).
+- `test/session/prompt.test.ts` on branch and on `origin/master` → **same 5 pre-existing failures** (attribution above).
+- G8 Python security suite (11 files, unchanged) → **291 passed, 0 failed, 3 warnings**.
+- Protected files `engagement_policy.py`, `scope_validator.py`, `egress_policy.py`, `aee/manager.py` → **untouched**.
+
+**Revised recommendation: GO for merge.** The durable-journal limitations that
+were under this branch's control are fixed and verified. The only remaining
+caveats are external: benchmark timings were taken on a loaded machine, and the
+session-prompt flakes are pre-existing on master. Neither is introduced or
+worsened by this branch.

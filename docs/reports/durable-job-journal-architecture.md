@@ -160,8 +160,10 @@ _distinguishable_).
 - `background/journal.ts`: conditional lifecycle transitions inside immediate
   SQLite transactions, recovery classification, deferred-event recording, and
   retention pruning.
-- `packages/core/src/database/migration/20261211000000_durable_jobs.ts`,
-  registered last in `migration.gen.ts` (migration count 25 → 26).
+- `packages/core/src/database/migration/20261211000000_durable_jobs.ts` and
+  `20261211000001_durable_jobs_owner_start.ts`, registered last in
+  `migration.gen.ts` (migration count 25 → 27; the second migration adds the
+  pid-reuse fingerprint).
 - `background/job.ts`: journal-before-execution on `start`, write-through on
   terminal settlement and cancellation, startup recovery, and shutdown
   interruption.
@@ -187,20 +189,29 @@ _distinguishable_).
    session as an error. A finished execution is therefore never presented as
    durably terminal when it is not.
 3. **Explicit resume authorization (P1).** The free-text
-   `resume({ verification })` input and the journal `resume` transition were
-   removed. The current product has no trusted caller that can re-establish a
-   job's session and permission context, so interrupted work is never
-   replayed; repeated starts fail closed with `JobConflictError`. The
-   `resumed` event kind is no longer produced. This is deliberate
-   unavailability rather than a placeholder authorization mechanism.
+   `resume({ verification })` input was removed. Replay is available only
+   through the typed internal `BackgroundJob.resume({ id, run })` API: the
+   journal re-queues an `interrupted` row under a guarded transition, and the
+   caller must supply a fresh run effect (the execution context the journal
+   cannot reconstruct). Recovery never replays automatically, `start()` still
+   fails closed for an interrupted row, and the model has no resume parameter.
+   The crash-restart fixture proves exactly one resumed execution after
+   SIGKILL.
 4. **Retention and sensitive data (P2).** `journal.prune()` deletes terminal
-   jobs older than `DEFAULT_TERMINAL_RETENTION_MS` (7 days); their events are
-   removed by the existing cascade. Queued, running and interrupted rows are
-   never pruned. Pruning runs best-effort at startup and never blocks
-   recovery. Persisted title/output/error/detail values are size-capped and
-   metadata is recursively stripped of credential-shaped keys and bounded by
+   jobs older than `DEFAULT_TERMINAL_RETENTION_MS` (7 days) in bounded batches
+   until the backlog is drained (or `DEFAULT_PRUNE_MAX_BATCHES` is reached);
+   their events are removed by the existing cascade. Queued, running and
+   interrupted rows are never pruned. Pruning runs best-effort at startup and
+   never blocks recovery. Persisted title/output/error/detail values are
+   redacted for credential-shaped content, then size-capped; metadata is
+   recursively stripped of credential-shaped keys and bounded by
    `JOURNAL_LIMITS` before it is written.
-5. **Investigation corrections:** tables are `durable_job` /
+5. **PID reuse (follow-up).** `owner_start` stores a platform start
+   fingerprint (Linux starttime ticks, macOS `ps lstart`) beside `owner_pid`.
+   Recovery treats a live pid with a different fingerprint as a reused pid and
+   marks the job interrupted rather than live. Legacy rows fall back to pid
+   liveness, the safe direction.
+6. **Investigation corrections:** tables are `durable_job` /
    `durable_job_event`; event ids use the `evt_` prefix; `extend` is not
    separately journaled (it continues execution of an already-recorded job
    rather than introducing a lifecycle state); recovery does not auto-resume
@@ -209,15 +220,22 @@ _distinguishable_).
 ### 7.3 Evidence (commands run 2026-12-11 in this worktree)
 
 - `bun run typecheck` (`packages/opencode`, `tsgo --noEmit`): exit 0.
+- `bun run typecheck` (`packages/opencode` and `packages/core`): exit 0.
 - `bun test --timeout 30000 test/background/ test/tool/task.test.ts test/permission-task.test.ts`:
-  68 pass, 0 fail (385 expects).
+  73 pass, 0 fail (419 expects), including the crash-restart resume fixture.
 - `bun test test/database-migration.test.ts` (`packages/core`): 8 pass,
-  0 fail.
-- `oxlint` on the changed files: 0 errors (warnings only, consistent with the
-  codebase baseline).
+  0 fail (migration count 27).
+- Benchmark re-run: 100/100 interrupted, 0 duplicate events, 0 double
+  transitions, third pass 0 state changes, `anomalies: []`. Load average
+  4.2–4.6, so the JSON is still flagged `contaminated: true`; timings are
+  upper bounds only.
+- `test/session/prompt.test.ts`: 48 pass, 1 skip, 5 fail — the same five
+  failures reproduce on untouched `origin/master` under the same load, so
+  they are pre-existing and not a branch regression.
 - G8 Python security suite (same 11 files as the baseline gate): 291 passed,
   0 failed, 3 pre-existing environment warnings.
 
-No new benchmark was run for this remediation. The numbers in
-`durable-job-journal-benchmark.json` remain the earlier, load-contaminated
-measurements and are not claimed here as clean-machine performance evidence.
+A new benchmark was run after the PID/recovery changes and the artifact in
+`durable-job-journal-benchmark.json` now reflects the hardened tree. The
+machine was not idle (load 4.2–4.6), so no clean-machine performance claim is
+made.
