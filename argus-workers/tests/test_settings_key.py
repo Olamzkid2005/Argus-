@@ -134,6 +134,36 @@ class TestEnvironmentOverride:
         assert resolve_settings_key() is None
 
 
+class TestCreatePersistedKey:
+    def test_creates_and_returns_persisted_key(self, isolated_data_dir):
+        from config.settings_key import create_persisted_settings_key, key_path
+
+        created = create_persisted_settings_key()
+
+        Fernet(created.encode())  # valid Fernet key
+        assert key_path().read_text(encoding="utf-8").strip() == created
+        assert (key_path().stat().st_mode & 0o777) == 0o600
+
+    def test_existing_key_is_returned_not_replaced(self, isolated_data_dir):
+        from config.settings_key import create_persisted_settings_key, key_path
+
+        first = create_persisted_settings_key()
+        second = create_persisted_settings_key()
+
+        assert second == first
+        assert key_path().read_text(encoding="utf-8").strip() == first
+
+    def test_malformed_existing_key_raises_and_is_preserved(self, isolated_data_dir):
+        from config.settings_key import create_persisted_settings_key, key_path
+
+        key_path().write_text("garbage\n", encoding="utf-8")
+        key_path().chmod(0o600)
+
+        with pytest.raises(RuntimeError):
+            create_persisted_settings_key()
+        assert key_path().read_text(encoding="utf-8") == "garbage\n"
+
+
 class TestConfigBasePath:
     def test_storage_base_path_used_without_env(self, tmp_path, monkeypatch):
         """storage.base_path in argus.config.yaml resolves the data dir like StoragePaths."""
@@ -257,6 +287,15 @@ class TestKeyFileSecurity:
         from config.settings_key import key_path, resolve_settings_key
 
         key_path().mkdir()  # a directory, not a file
+        assert resolve_settings_key() is None
+
+    def test_fifo_is_rejected_without_hanging(self, isolated_data_dir):
+        """A FIFO at the key path must fail fast, not block on open."""
+        import os
+
+        from config.settings_key import key_path, resolve_settings_key
+
+        os.mkfifo(key_path())
         assert resolve_settings_key() is None
 
     def test_group_writable_directory_fails_closed(self, isolated_data_dir):

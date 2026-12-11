@@ -69,40 +69,47 @@ def _valid_fernet_key(value: str | None) -> bool:
         return False
 
 
-def _existing_key_sources(name: str, existing_env: Path | None) -> dict[str, str]:
-    """Every valid value already in effect for ``name``, by source name.
+def _existing_key_sources(name: str, env_candidates: list[Path]) -> dict[str, str]:
+    """Every valid value already in effect for ``name``, keyed by location label.
+
+    All existing ``.env`` candidates count as sources: entry points load the
+    workers ``.env`` when present and the repository-root ``.env`` otherwise
+    (``celery_app`` finds one upward the same way), so a key in either file
+    can be the effective one. Labels name locations only — never values.
 
     Raises RuntimeError when a source HAS a value that cannot be used. That is
     deliberate: generating a replacement would shadow (or overwrite) a key
     that existing encrypted data may depend on.
     """
     sources: dict[str, str] = {}
-    file_key = _read_env_keys(existing_env).get(name)
-    if _valid_fernet_key(file_key):
-        sources[".env"] = file_key
+    problems: list[str] = []
+
+    for env_file in env_candidates:
+        if not env_file.exists():
+            continue
+        label = f".env ({env_file})"
+        file_key = _read_env_keys(env_file).get(name)
+        if _valid_fernet_key(file_key):
+            sources[label] = file_key
+        elif file_key:
+            problems.append(label)
+
     process_key = os.environ.get(name)
     if _valid_fernet_key(process_key):
-        sources["environment"] = process_key
+        sources["the process environment"] = process_key
+    elif process_key:
+        problems.append("the process environment")
 
-    persisted: str | None = None
-    persisted_error: str | None = None
     if name == "SETTINGS_ENCRYPTION_KEY":
         try:
-            from config.settings_key import load_persisted_settings_key
+            from config.settings_key import key_path, load_persisted_settings_key
 
             persisted = load_persisted_settings_key()
+            if persisted:
+                sources[f"the key file ({key_path()})"] = persisted
         except RuntimeError as e:
-            persisted_error = str(e)
-        if persisted:
-            sources["key file"] = persisted
+            problems.append(f"the key file ({e})")
 
-    problems: list[str] = []
-    if file_key and not _valid_fernet_key(file_key):
-        problems.append(".env")
-    if process_key and not _valid_fernet_key(process_key):
-        problems.append("environment")
-    if persisted_error:
-        problems.append(f"key file ({persisted_error})")
     if problems:
         raise RuntimeError(
             f"{name} is present but unusable in: {', '.join(problems)}. "
@@ -112,24 +119,8 @@ def _existing_key_sources(name: str, existing_env: Path | None) -> dict[str, str
     return sources
 
 
-def _source_labels(sources: dict[str, str], existing_env: Path | None) -> dict[str, str]:
-    """Human-readable location per source, for conflict reports (no values)."""
-    labels = {
-        ".env": f".env ({existing_env})" if existing_env else ".env",
-        "environment": "the process environment",
-    }
-    if "key file" in sources:
-        try:
-            from config.settings_key import key_path
-
-            labels["key file"] = f"the key file ({key_path()})"
-        except Exception:  # pragma: no cover - label falls back to the plain name
-            labels["key file"] = "the key file"
-    return labels
-
-
 def _reuse_or_generate_key(
-    name: str, existing_env: Path | None, generated: list[str]
+    name: str, env_candidates: list[Path], generated: list[str]
 ) -> str:
     """Return the one consistent existing key, else create a new one.
 
@@ -149,16 +140,12 @@ def _reuse_or_generate_key(
     """
     from cryptography.fernet import Fernet
 
-    sources = _existing_key_sources(name, existing_env)
+    sources = _existing_key_sources(name, env_candidates)
     if sources:
         distinct = set(sources.values())
         if len(distinct) > 1:
-            labels = _source_labels(sources, existing_env)
-            conflicting = ", ".join(
-                labels.get(source, source) for source in sources
-            )
             raise RuntimeError(
-                f"Conflicting {name} values found in: {conflicting}. "
+                f"Conflicting {name} values found in: {', '.join(sources)}. "
                 "At runtime the process environment takes precedence, and "
                 "init will not choose between different keys or overwrite "
                 "any of them. Keep the value that encrypted your existing "
@@ -250,7 +237,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     else:
         try:
             keys = {
-                name: _reuse_or_generate_key(name, existing_env, generated)
+                name: _reuse_or_generate_key(name, candidates, generated)
                 for name in _KEY_NAMES
             }
             from datetime import datetime
@@ -261,7 +248,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 existing_lines = existing_env.read_text(encoding="utf-8").splitlines()
                 filtered = [
                     line for line in existing_lines
-                    if not line.strip().removeprefix("export ").startswith(
+                    if not line.strip().removeprefix("export ").strip().startswith(
                         tuple(f"{name}=" for name in _KEY_NAMES)
                     )
                 ]

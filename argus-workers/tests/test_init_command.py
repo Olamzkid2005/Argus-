@@ -154,6 +154,7 @@ class TestExistingKeyOutsideDotEnv:
         assert _run(force=True) == 1
 
         assert workers_env.read_text(encoding="utf-8") == original
+        assert not workers_env.with_suffix(".env.bak").exists()
         assert not (data_dir / "settings-encryption.key").exists()
         out = capsys.readouterr()
         assert file_key not in out.out and file_key not in out.err
@@ -250,6 +251,30 @@ class TestConflictingKeySources:
         assert _run(force=True) == 1
         assert workers_env.read_text(encoding="utf-8") == original
         assert (data_dir / "settings-encryption.key").read_text(encoding="utf-8").strip() == persisted
+
+    def test_root_dotenv_differs_from_workers_dotenv(self, env_tree):
+        """Both .env files are sources (entry points load one or the other)."""
+        workers_env, root_env, _data = env_tree
+        workers_env.parent.mkdir(parents=True)
+        workers_env.write_text(
+            f"SETTINGS_ENCRYPTION_KEY={Fernet.generate_key().decode()}\n", encoding="utf-8"
+        )
+        root_env.write_text(
+            f"SETTINGS_ENCRYPTION_KEY={Fernet.generate_key().decode()}\n", encoding="utf-8"
+        )
+
+        assert _run(force=True) == 1
+
+    def test_key_only_in_root_dotenv_is_preserved(self, env_tree):
+        """A key only in the root .env is in effect there and must be kept."""
+        workers_env, root_env, _data = env_tree
+        workers_env.parent.mkdir(parents=True)
+        key = Fernet.generate_key().decode()
+        workers_env.write_text("DATABASE_URL=postgresql://x\n", encoding="utf-8")
+        root_env.write_text(f"SETTINGS_ENCRYPTION_KEY={key}\n", encoding="utf-8")
+
+        assert _run(force=True) == 0
+        assert _env_value(workers_env.read_text(encoding="utf-8"), "SETTINGS_ENCRYPTION_KEY") == key
 
     def test_auth_key_environment_differs_from_dotenv(self, env_tree, monkeypatch):
         """The same fail-closed policy applies to AUTH_CHECKPOINT_KEY."""

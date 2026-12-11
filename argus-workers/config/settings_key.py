@@ -99,8 +99,13 @@ def _validate(key: str) -> bool:
 
 
 def _open_no_follow(path: Path) -> int:
-    """Open ``path`` read-only without following a symlink."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    """Open ``path`` read-only without following a symlink.
+
+    O_NONBLOCK keeps a FIFO (or other non-regular file) planted at the key
+    path from blocking the open forever; ``_check_file_security`` then
+    rejects it as non-regular. Regular files ignore O_NONBLOCK.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     return os.open(str(path), flags)
 
 
