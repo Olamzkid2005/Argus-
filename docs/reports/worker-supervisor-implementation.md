@@ -358,9 +358,9 @@ Round B (§7.2) is therefore **still contaminated** (load ≈ 4 rather than ≈ 
 preserved in `artifacts/worker-supervisor/perf-idle-rerun.jsonl` and labelled; no conclusion beyond
 "no regression" is drawn.
 
-### 11.6 Final merge recommendation
+### 11.6 Verdict as of the pre-rebase audit
 
-**NO-GO — blocked, not failed.**
+**NO-GO — blocked, not failed.** (Superseded by §11.7.)
 
 The implementation itself passes every check that is still meaningful on its own base: one lifecycle
 authority, no duplicated restart ownership, 17/17 lifecycle tests, 101/101 bridge tests, G8 **291
@@ -379,4 +379,134 @@ are also outstanding.
 2. Keep master's three recovery-timer tests alongside the 17 new lifecycle tests.
 3. Re-run §11.4 plus G8 on the rebased tree.
 4. Repeat the harness at load < 2 for uncontaminated figures.
+
+---
+
+## 11.7 Rebase and integration reconciliation (final)
+
+### 11.7.1 Baseline and rebased HEAD
+
+| Item | Value |
+|---|---|
+| Repository root | `/Users/mac/Documents/Argus-` |
+| Prior master | `57346390` (branch base) |
+| **New master baseline** | **`56095669770ea76bb6167dd0341e92a195a60b5a`** (= `origin/master`) |
+| Pre-rebase feature HEAD | `8ee99c324c00f2abbdd30eabd87202e9e867cb1c` |
+| Backup ref (recoverable) | `backup/worker-supervisor-pre-rebase-8ee99c32` → `8ee99c32` |
+| **Rebased feature HEAD** | **`4f0ae33c778ebb477c62e8911bd867004c9644e9`** (pre-report-commit) |
+| Rebased commit sequence | `27eecf83` implementation → `e24b08ca` tests → `88af2d61` report → `4f0ae33c` acceptance |
+| Ahead / behind master | **0 behind, 4 ahead** |
+| Master modified by this task | **No** — `master` and `origin/master` both still `56095669` |
+
+Rebase was linear (`git rebase master`), no force, nothing pushed. The original 4-commit history is preserved
+verbatim in the backup ref, so the pre-rebase implementation remains recoverable byte-for-byte.
+
+### 11.7.2 Conflict resolution — `supervisor.ts` (single conflicted hunk)
+
+Exactly one hunk conflicted: the success/failure body of `restart()`.
+
+| Fix | Source | Resolution |
+|---|---|---|
+| **A — cooldown clamp** | master `c77fe7bb` | **Preserved verbatim** (auto-merged): `Number.isFinite(n) && n >= 0 ? Math.max(1, n) : 60_000`. Sub-second overrides are honoured, timer-safe minimum 1 ms, invalid values still fall back to 60 s. |
+| **B — recovery timer cancellation** | master `c77fe7bb` | **Re-applied semantically** into the feature's state-machine `restart()`: after a successful `connect()` it now sets `entry.attempts = 0`, `entry.state = "ready"` **and** calls `this.cancelRecovery()`, so a stale degraded-recovery timer cannot fire after a healthy restart. |
+| **C — master recovery tests** | master `479c6f3c` | **Preserved untouched.** `test/argus/unit/bridge/supervisor.test.ts` is byte-identical to master (`git diff master..HEAD -- …/supervisor.test.ts` is empty) — all **7** tests, including the degraded-mode cleanup assertions (`cancelRecovery()` + `resetAttempts()`) added by that commit. |
+
+Feature-side behaviour kept in full: registry + duplicate prevention, lifecycle state machine, single-flight
+restart, bounded attempts → degraded → cooldown recovery, idempotent shutdown with graceful → forced →
+reaping verification, cooperative cancellation/resume, partial-start cleanup, error observer, and the legacy
+accessor surface (`degraded`, `restartWorker`, `resetAttempts`, `attemptsRemaining`, `cancelRecovery`) that
+`workflow-runner.ts` and the master tests depend on.
+
+No conflict marker remains anywhere in `src/argus/bridge/` or `test/argus/unit/bridge/`.
+
+### 11.7.3 Lifecycle ownership after rebase
+
+| Check | Result |
+|---|---|
+| `shared-worker.ts` caches/deduplicates only | **Yes** — cache keyed by python+workersPath, `isHealthy(5000)` replacement, no attempt counting/backoff/degraded/restart |
+| Restart decisions converge on the supervisor | **Yes** — `handleChildExit → notifyExit`, health probe → `notifyUnhealthy`, legacy `restartWorker() → notifyUnhealthy` |
+| `_restartInFlight` removed | **Yes** — absent; single-flight lives only in `supervisor._restarts` (per key) |
+| External caller able to restart independently | **No** |
+| One process per bridge | **Yes** — registry key `"default"` per bridge instance |
+| Engagement isolation | **Intact** — bridge is the boundary; the shared cache's engagement-agnostic key is unchanged and still diagnostics-only |
+
+The two documented termination paths were re-classified:
+
+1. `restart()` / `attemptRecovery()` calling `callbacks.killChild()` — **process mechanics, not authority**:
+   they are the supervisor's own decisions and the supervisor owns the subsequent state transition, but the
+   kill itself is fire-and-forget with escalation inside `killChild()`. **It is not reaping-verified.** Only
+   `shutdown()` performs terminate → force → reap verification. Stated as a limitation, not claimed fixed.
+2. `shared-worker`'s `process.once("exit")` hook calling `bridge.killChild()` — **teardown mechanics** during
+   interpreter exit, where no restart decision is possible.
+
+### 11.7.4 Validation on the rebased source
+
+| Check | Command | Result |
+|---|---|---|
+| Lifecycle tests | `bun test …/worker-supervisor.test.ts` | **17 passed, 0 failed** (50 assertions) |
+| Master recovery tests | `bun test …/supervisor.test.ts` | **7 passed, 0 failed** (17 assertions) — including degraded cleanup |
+| Bridge suites | `bun test test/argus/unit/bridge/` | **101 passed, 0 failed** (4 files, 237 assertions) |
+| Argus unit suite | `bun test test/argus/unit --timeout 30000` | **2 051 passed, 2 skipped (pre-existing), 0 failed** (133 files, 84.4 s) |
+| Typecheck | `tsgo --noEmit` | **clean** (exit 0) |
+| G8 security suite | 11-file pytest on rebased tree | **291 passed, 0 failed**, 13.77 s |
+| G8 inventory vs master | `--collect-only` on both trees | **291 vs 291 — identical** |
+| Security files modified | `git diff master..HEAD -- argus-workers/` | **empty** |
+| Skips/xfail added | word-boundary diff scan | **none** |
+
+### 11.7.5 Performance on the rebased source — **gate bypassed by decision, results recorded as contaminated**
+
+The machine never reached the required load < 2. Polling over ~13 minutes: 5.93 → 3.28 → 5.23 → 3.53 →
+3.42 (never < 2.5). Load was not manufactured and no process was killed. **On the operator's explicit
+instruction, the idle-machine gate was bypassed and the harness run at load 3.4 – 4.5**, recorded here as
+contaminated. Same definitions as §7.2: `connect_ms` = `connect()` resolution (spawn + readiness);
+`shutdown_ms` = `disconnect()` resolution.
+
+| Metric | Before (master `56095669`) | After (rebased branch) | Reading |
+|---|---|---|---|
+| n=1 connect | 1 602 / 1 407 / 1 408 ms (median **1 408**) | 1 412 / 1 399 / 1 518 ms (median **1 412**) | equal |
+| n=1 disconnect | 1 / 1 / 1 ms | 2 / 2 / 2 ms | equal |
+| n=1 RSS | 61 MB | 61 MB | identical |
+| n=8 connect (wall) | 2 884 ms | 2 788 ms | within noise |
+| n=8 per-worker | 360 ms | 349 ms | within noise |
+| n=8 processes | 8 | 8 | **isolation preserved** |
+| n=8 RSS total | 498 MB | 509 MB (+2.2 %) | within noise; recorded, not explained away |
+| Orphans / strays | 0 / 0 | 0 / 0 | **[MEASURED]** |
+| State after connect | `legacy` | `ready` × 8 | new observability |
+
+**No improvement is claimed.** A load-3.4 run cannot distinguish a 2 % RSS difference from noise, and the
+two shutdown figures still use a definition different from Phase 3.0's external `SIGTERM → exit` (8.68 ms),
+so no cross-report comparison is made.
+
+Raw: `artifacts/worker-supervisor/perf-postrebase.jsonl`, `perf-postrebase-load.log`.
+
+### 11.7.6 Final Git verification
+
+| Check | Result |
+|---|---|
+| master unchanged by this task | **`56095669770ea76bb6167dd0341e92a195a60b5a`** |
+| `origin/master` unchanged | same SHA; no push performed |
+| Feature contains latest verified master | **Yes** — 0 behind |
+| Complete feature diff | 7 files: `supervisor.ts`, `mcp-client.ts`, 2 bridge test files, report, 2 measurement artifacts |
+| Unrelated changes introduced | **None** |
+| Intended commits present | 4 rebased commits + this report commit; backup ref intact |
+| `git merge-tree master HEAD` | **clean, no conflicts** |
+| Conflict markers | none |
+
+### 11.7.7 Remaining limitations
+
+1. Restart-path kills are **not reaping-verified** (only `shutdown()` is). Unchanged by the rebase.
+2. Registry is per bridge, not process-global; cross-bridge dedup relies on `shared-worker`'s cache key.
+3. `shared-worker.ts` retains a cache and an exit hook (teardown mechanics only).
+4. Legacy supervisor accessors are retained as a compatibility layer.
+5. **Performance figures are contaminated** (load 3.4 – 4.5); the < 2 gate was bypassed by explicit decision.
+6. No provider-backed live engagement was exercised.
+7. `supervisor.d.ts` still declares the older public surface.
+
+### 11.7.8 Final recommendation
+
+**GO.** The rebase is clean, both master fixes and all seven master recovery tests are preserved, the feature
+behaviour is intact, functional and security validation are green on the rebased source (G8 291 vs master's
+291, inventory identical, no policy file touched), and `merge-tree` shows no conflict. The single unmet gate —
+load < 2 — was **bypassed by explicit operator instruction** and is recorded as contaminated rather than
+presented as a pass.
 
