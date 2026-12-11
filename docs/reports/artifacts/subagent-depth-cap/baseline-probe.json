@@ -1,0 +1,131 @@
+{
+  "harness": "script/phase-4-depth-probe.ts",
+  "mode": "in-process structural probe; no provider call, no credential read",
+  "timestamp": "2026-12-11T21:57:04.799Z",
+  "machine": {
+    "platform": "darwin",
+    "arch": "x64",
+    "cpus": 8,
+    "bun": "1.3.14",
+    "loadavg": [
+      5.22998046875,
+      8.15234375,
+      7.66357421875
+    ]
+  },
+  "configuration": {
+    "subagent_depth": null,
+    "proposed_key_status": "absent (baseline has no key)",
+    "proposed_default_for_comparison": 3
+  },
+  "scenario_1_foreground": {
+    "harness_ceiling": 6,
+    "root_session": "ses_d98e3e626ffe70huAGOopEBL1s",
+    "sessions_created_excluding_root": 6,
+    "observed_max_depth": 6,
+    "tree": [
+      {
+        "sessionID": "ses_d98e3e5d3ffegwN7Ui5jB8e5ly",
+        "parentID": "ses_d98e3e626ffe70huAGOopEBL1s",
+        "depth": 1
+      },
+      {
+        "sessionID": "ses_d98e3e5c5ffeQaVnz9DA9qRK9k",
+        "parentID": "ses_d98e3e5d3ffegwN7Ui5jB8e5ly",
+        "depth": 2
+      },
+      {
+        "sessionID": "ses_d98e3e5bdffeKDbnPFtj0rYPt7",
+        "parentID": "ses_d98e3e5c5ffeQaVnz9DA9qRK9k",
+        "depth": 3
+      },
+      {
+        "sessionID": "ses_d98e3e5b6ffecb63aImECVmgRP",
+        "parentID": "ses_d98e3e5bdffeKDbnPFtj0rYPt7",
+        "depth": 4
+      },
+      {
+        "sessionID": "ses_d98e3e5aeffeEMR5FIdWZIZVZ3",
+        "parentID": "ses_d98e3e5b6ffecb63aImECVmgRP",
+        "depth": 5
+      },
+      {
+        "sessionID": "ses_d98e3e59fffezPv5wXyY8J1GXf",
+        "parentID": "ses_d98e3e5aeffeEMR5FIdWZIZVZ3",
+        "depth": 6
+      }
+    ],
+    "ancestry_checks": {
+      "every_child_has_parent": true,
+      "depths_contiguous": true
+    },
+    "nesting_results": [
+      {
+        "childDepth": 6,
+        "ok": true
+      },
+      {
+        "childDepth": 5,
+        "ok": true
+      },
+      {
+        "childDepth": 4,
+        "ok": true
+      },
+      {
+        "childDepth": 3,
+        "ok": true
+      },
+      {
+        "childDepth": 2,
+        "ok": true
+      }
+    ],
+    "terminations": [
+      "harness ceiling 6 reached at session depth 6; no attempt was made to create depth 7"
+    ],
+    "attempted_depth_that_would_be_next": 7,
+    "exceeded_proposed_default": true,
+    "runtime_refusals": 0,
+    "total_ms": 129.561,
+    "nested_call_ms_inclusive": [
+      {
+        "parentDepth": 5,
+        "nestedCallMsInclusive": 15.645
+      },
+      {
+        "parentDepth": 4,
+        "nestedCallMsInclusive": 24.22
+      },
+      {
+        "parentDepth": 3,
+        "nestedCallMsInclusive": 32.163
+      },
+      {
+        "parentDepth": 2,
+        "nestedCallMsInclusive": 39.651
+      },
+      {
+        "parentDepth": 1,
+        "nestedCallMsInclusive": 47.617
+      }
+    ]
+  },
+  "scenario_2_background": {
+    "dispatched": true,
+    "dispatch_ms": 15.404,
+    "job": {
+      "id": "ses_d98e3e57effeA10yM0oYAH03K6",
+      "status": "completed",
+      "output": "background done"
+    },
+    "child_session": {
+      "sessionID": "ses_d98e3e57effeA10yM0oYAH03K6",
+      "parentID": "ses_d98e3e58cffeyvUkT0AlUwGYcL"
+    },
+    "child_has_parent": true,
+    "execution_prompt_calls": 1,
+    "injected_completion_prompts": 1
+  },
+  "verdict": "BASELINE UNBOUNDED (structural): depth exceeded the proposed default because no runtime cap exists. Provider-backed G7 remains BLOCKED."
+}
