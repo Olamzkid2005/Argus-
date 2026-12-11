@@ -27,5 +27,6 @@ export const migrations = (
     import("./migration/20260601202201_amazing_prowler"),
     import("./migration/20260602002951_lowly_union_jack"),
     import("./migration/20260602182828_add_project_directories"),
+    import("./migration/20261211000000_durable_jobs"),
   ])
 ).map((module) => module.default) satisfies DatabaseMigration.Migration[]
