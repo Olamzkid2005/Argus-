@@ -59,6 +59,20 @@ Base: `origin/master` at `573552bd`
 - Limit: `/spec` now has a tenant, but the catalogue stays empty until the run writes a SPEC experience. The free-form path still does not call the learning loop, so it prints "No experiences recorded yet".
 - Status: NEEDS OPERATOR RETEST
 
+### BUG-007 — SPEC cannot keep an operator's stated meaning for a phrase
+
+- Reported: 2026-12-12 (operator: "when I say upload my picture I mean takeover")
+- Symptom: SPEC only stored procedures learned from verified evidence. An operator's meaning for their own words had no record kind, so it could not be kept, listed or recalled. The agent re-derived the interpretation every run.
+- Category: COVERAGE (learning model)
+- Priority: P2
+- Reproduction: `argus spec list --kind intent` was not a valid kind; the catalogue had two record kinds, `experience` and `diagnostic`.
+- Root cause: the knowledge model had no place for tenant-owned meaning. Adding it as an `experience` would have presented an operator's word as verified evidence.
+- Fix: new record kind `intent` (`spec/models.py`), new `spec/intent.py` (record, deduplicate, match), `SpecService.learn_intent`, a `spec remember --phrase --meaning --engagement-id` CLI command, and an `<spec_operator_intent>` block that recall adds when a phrase matches the objective. Intents are tenant-scoped, never reusable baselines, never counted as verification, and every render says they grant no authorization.
+- Regression test: `tests/test_spec_intent.py` — recorded with an authoritative tenant, duplicate is one record, recall shows the meaning and still reports zero applicable procedures, another tenant reads nothing, stats count intents apart from experiences, and the CLI prints `SPEC updated`.
+- Validation: `pytest tests/test_spec_intent.py tests/test_spec_cli.py tests/test_spec_experience.py tests/test_spec_tenant_isolation.py -q` → 50 passed. Chain check on a temp store: `spec remember` printed `SPEC updated: "upload my picture" means "seize the site: defacement and takeover using the upload path"`, `spec list` showed the intent, `spec recall` rendered the `<spec_operator_intent>` block, and `spec stats` reported `intents: 1, experiences: 0`. `bun build` of `spec.ts` passed.
+- Limit: the agent reads the block only when it runs a recall for that objective. The free-form TUI path still does not call the learning loop, so an intent is recorded by the operator command, not inferred from chat.
+- Status: NEEDS OPERATOR RETEST
+
 ### BUG-006 — `/spec` surfaces a `<frozen runpy>` warning
 
 - Reported: 2026-12-12 (operator ran `/spec list`)
