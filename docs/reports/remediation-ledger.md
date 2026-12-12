@@ -14,6 +14,20 @@ record the command and the environment it ran in; `requires_db` suites are not
 executed by CI (`-m "not requires_db"`), so their results are local PostgreSQL
 runs and are marked as such.
 
+### BUG-010 — a corrupt persisted scope was read as "no scope recorded" (PR #89 review, P1)
+
+- Reported: 2026-12-12 (independent review of PR #89)
+- Symptom: a non-empty but unparseable `authorized_scope` value returned `None` from the parser, so the resolver treated corruption as an absent scope and `ARGUS_ALLOW_UNSCOPED=1` authorized targets the engagement had restricted.
+- Category: AUTHORIZATION (fail-open on corruption)
+- Priority: P1
+- Reproduction: on a real row with `authorized_scope = '"corrupt-scope"'`, `resolve_effective_scope` returned `source=explicit_unscoped_override, authorized=True` and `ToolRunner._scope_block_reason("http://evil.example/x")` returned no denial.
+- Root cause: the parser answered `dict | None`; "unusable" and "absent" collapsed into the same `None`, and every reader treated `None` as permission to fall through to the environment.
+- Fix: typed authority. `PersistedScope` carries `missing` / `valid` / `invalid` / `unavailable`; only `missing` may fall through. `EngagementService.load_authorized_scope_record`, `effective_scope.resolve_effective_scope`, `ToolRunner._scope_authority`, `runtime/engagement_policy` and both orchestrator scope sites use it. A corrupt higher-precedence value stops there rather than honouring a stale legacy key; a read failure is `unavailable`, never `missing`. A local `ENG-…` id remains a known absence and is never queried.
+- Regression test: `tests/test_scope_persisted_engagement.py` (real PostgreSQL: valid wins, malformed denies, read failure denies, override cannot reopen, all readers agree, missing scope still honours the documented development override) and `tests/test_persisted_scope_parser.py` (every parser/reader branch, no database).
+- Validation: `pytest tests/test_scope_persisted_engagement.py` → 26 passed; `pytest tests/test_persisted_scope_parser.py` → 40 passed; combined scope/policy batch → 540 passed; `pytest` with no environment override and a fresh migrated PostgreSQL → 32 passed, 0 skipped.
+- CI: new `Python Workers (persisted scope, PostgreSQL)` job runs both DB suites, exports no authorization override, and fails if any test skips.
+- Status: FIXED
+
 ### BUG-008 — a persisted engagement scope was invisible, so ARGUS_ALLOW_UNSCOPED replaced it (issue #36)
 
 - Reported: 2026-12-01 (PR #35 review, item 6), open as issue #36
@@ -130,9 +144,10 @@ runs and are marked as such.
 - Priority: P3
 - Reproduction: confirmed in the session database.
 - Root cause: an in-flight tool part is written `running` and rewritten on completion or by the abort finalizer in `session/processor.ts`. A killed process runs neither, so the row survived across launches with no owner.
-- Fix: `session/interrupted-parts.ts` repairs them once per process at Session layer construction. `pending`/`running` parts created before this process become `error` with `metadata.interrupted = true` (the marker the transcript renderer already turns into "[Tool execution was interrupted]"). Completed parts and a tool's own errors are never rewritten; a part created after the process started is left alone; the repair is idempotent and a repair failure is logged without blocking startup. Interrupted stays a failure, so unfinished work is resumable but is not presented as successful.
-- Regression test: `test/session/interrupted-parts.test.ts` — running and pending become interrupted, a live part is skipped, a completed part is untouched, and a second pass is a no-op.
-- Validation: `bun test test/session/interrupted-parts.test.ts` → 5 passed; `bun test test/session/session.test.ts` → 6 passed; `bunx tsgo --noEmit` (packages/opencode) → clean for the changed files; `oxlint` → 0 errors.
+- Fix: `session/interrupted-parts.ts` repairs orphaned in-flight tool parts at Session layer construction. `pending`/`running` parts become `error` with `metadata.interrupted = true` (the marker the transcript renderer already turns into "[Tool execution was interrupted]"). Completed parts and a tool's own errors are never rewritten; interrupted stays a failure, so unfinished work is resumable but is not presented as successful.
+- Review update (PR #89, P2): age alone is not ownership. Two Argus instances can share the database, so recovery would have interrupted another live instance's task. Migration `20261212000000_part_owner_lease` adds `owner_token`/`owner_pid`/`owner_start` to `part`; the projector claims the lease on `pending`/`running`, never re-claims an existing one, and releases it on a terminal state. Recovery reclaims only when the owner is gone (this process is live; another is live while pid **and** start fingerprint match; a dead owner or ownerless legacy row is reclaimed) and writes conditionally on the `time_updated` snapshot it read, so a completion that lands in between is preserved. Idempotent.
+- Regression test: `test/session/interrupted-parts.test.ts` (8 cross-process cases, including the completion-vs-recovery race at the conditional-update seam and during a full pass) and `test/session/part-owner-lease.test.ts` (4 projector cases: claim, never-steal, release, non-tool part).
+- Validation: `bun test` on both files → 12 passed; `bun test test/session/session.test.ts test/session/message-v2.test.ts test/background/durable-job-journal.test.ts test/argus/unit/tool/argus-tools.test.ts` → 127 passed in the combined run; `bunx tsgo --noEmit` → clean; `oxlint` → 0 errors.
 - Status: FIXED
 
 ## Intake rules

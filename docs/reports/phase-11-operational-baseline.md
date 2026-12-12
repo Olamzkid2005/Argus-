@@ -129,9 +129,14 @@ Two honest notes:
    stated rather than hidden.
 2. **Skipped suites:** `Python Workers (DB/Redis/E2E full suite)` and
    `(fixture full matrix)` are `skipping` by workflow design on pull requests.
-   `requires_db` suites are excluded from every CI Python job, so the #36 and
-   workflow proofs only run locally (or via the PostgreSQL service job, which
-   covers `test_graph_repository`, not these files).
+   `requires_db` suites are excluded from every Python job, so at the time of
+   that run the #36 and workflow proofs were local-only.
+
+   **Superseded by the review remediation (section 14):** the new
+   `Python Workers (persisted scope, PostgreSQL)` job now runs
+   `test_scope_persisted_engagement.py` and
+   `test_autonomy_workflows_integration.py` in CI, so this gap is closed and the
+   P1/P2 work in section 14 is covered by a permanent gate.
 
 ## 7. Engagement persistence validation (BUG-004)
 
@@ -177,6 +182,11 @@ product. `live-testing/FIRST-PROVEN-RUN.md` states this in full.
 | Test obtains no authorization from the environment | PASS | every test asserts the four env sources are absent |
 | Removing the stored scope removes the authorization | PASS | `test_removing_the_stored_scope_makes_the_in_scope_action_fail` |
 | No policy weakened to make it pass | PASS | the change only reads an additional authoritative source; it can add denials, never remove one |
+| Malformed non-empty persisted scope denies execution | PASS | `test_a_malformed_persisted_scope_denies_execution` (real PostgreSQL) |
+| Database read failure denies execution | PASS | `test_a_read_failure_denies_and_does_not_fall_back`, `test_a_read_failure_is_unavailable_not_missing` |
+| Override cannot reopen a corrupt or unreadable record | PASS | `test_allow_unscoped_cannot_reopen_a_corrupt_record`, unit equivalents |
+| All readers agree on one decision (valid and corrupt) | PASS | `test_all_readers_reach_the_same_authorization_decision` |
+| Local SQLite run-scope behaviour unchanged | PASS | `test_run_scope_publication.py`, `test_scope_integration.py`; a local `ENG-…` id is never queried |
 
 Local proof, no override:
 
@@ -280,6 +290,73 @@ is required (blocker 1), or any run where target secrets would be captured
 without a redaction layer (blocker 4). Blocker 5 should be fixed before any run
 that relies on the shell path for scope safety.
 
+## 14. Review remediation (PR #89 review)
+
+Two blocking findings were raised against the first revision of this branch.
+
+### P1 — persisted authorization must fail closed on corruption
+
+Confirmed defect: `parse_persisted_scope` returned `None` for a non-empty value it
+could not interpret, so corruption was indistinguishable from "no scope
+recorded". Reproduced on a real row — `authorized_scope = '"corrupt-scope"'`
+resolved to `explicit_unscoped_override, authorized=True`, and the tool gate
+allowed an out-of-scope host.
+
+Fix: a typed authority. `PersistedScope` carries `missing`, `valid`, `invalid` or
+`unavailable`; only `missing` may fall through to another source. Every reader
+uses it — `EngagementService.load_authorized_scope_record`,
+`effective_scope.resolve_effective_scope`, `ToolRunner._scope_authority`,
+`runtime/engagement_policy` (which now raises so its deny-all branch runs) and
+both orchestrator scope sites (which install a deny-all `ScopeValidator`). A
+corrupt higher-precedence value stops there instead of honouring a stale legacy
+key; a read failure is `unavailable`, never `missing`.
+
+Acceptance tests: valid scope beats every override; missing scope still honours
+the documented development override; malformed scope denies; a read failure
+denies; `ARGUS_ALLOW_UNSCOPED=1` cannot reopen either; all readers agree; and the
+local SQLite run-scope path is unchanged (a local `ENG-…` id is a known absence
+and never queried).
+
+### P2 — interrupted task recovery is lease-based, not age-based
+
+Confirmed defect: recovery marked every in-flight part older than startup as
+interrupted, which would mark another live Argus instance's task interrupted when
+two share the database.
+
+Fix: ownership is recorded. Migration `20261212000000_part_owner_lease` adds
+`owner_token`/`owner_pid`/`owner_start` to `part`; the projector claims the lease
+on `pending`/`running`, never re-claims an existing one, and releases it on a
+terminal state. Recovery reclaims only when the owner is gone (this process is
+live; another process is live while its pid **and** start fingerprint match; a
+dead owner or an ownerless legacy row is reclaimed) and writes conditionally on
+the `time_updated` snapshot it read, so a completion that lands in between is
+never overwritten. Reclaimed parts are `error` + `metadata.interrupted`, which is
+what the transcript already renders; the work stays resumable and is never
+presented as successful. Idempotent.
+
+Tests: 8 cross-process recovery cases (live owner in this and another process,
+dead owner, legacy ownerless row, reused pid, completion-vs-recovery race at the
+conditional-update seam and during a full pass, idempotency) and 4 projector
+cases (claim, never-steal, release, non-tool part).
+
+### CI — the PostgreSQL suites are now a permanent gate
+
+New job `Python Workers (persisted scope, PostgreSQL)` provisions a disposable
+database, applies all migrations, asserts `engagements.authorized_scope` exists,
+and runs `test_scope_persisted_engagement.py` plus
+`test_autonomy_workflows_integration.py`. It exports only `DATABASE_URL`, fails if
+any authorization override is present in the environment, and fails if any test
+skipped — a skip means the database was unreachable and the contract went
+unproven.
+
+### Limitations deliberately unchanged
+
+BUG-004 still needs a live run; the first run's findings are still not retrievable
+with the current key; no live verified finding exists; SPEC integration is still
+partial (CLI assessment and the free-form TUI do not consult it); session-database
+secret leakage and the missing `bash`/`shell.ts` scope gate remain outstanding.
+None of these was re-classified to improve the tally above.
+
 ## Acceptance summary
 
 | # | Criterion | Result |
@@ -294,3 +371,14 @@ that relies on the shell path for scope safety.
 | 8 | CI and validation executed | **PASS** — 16/16 CI checks green; remaining environment-gated suites stated |
 | 9 | Engineering boundaries respected | **PASS** — no refactor, no new store, no policy weakening, no merge, no force push |
 | 10 | Report with evidence | **PASS** (this document) |
+
+**Tally: 7 PASS, 3 PARTIAL, 0 FAIL.** The three PARTIALs are #2 (the first run's
+findings are not retrievable and none is verified), #3 (the engagement chain has
+no live evidence yet) and #6 (SPEC is consulted by the MCP path only). None of
+them is a code-completion gap; all three need an activity that has not happened
+yet — a live run, or the operator's old master key.
+
+> Correction (review remediation): an earlier summary of this report said
+> "6 PASS, 3 PARTIAL". The table above was and is 7 PASS / 3 PARTIAL; the count in
+> prose was wrong and is corrected here. No status was changed to make the count
+> reach seven — the three PARTIAL entries are the same three as before.
