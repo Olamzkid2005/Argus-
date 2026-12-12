@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""One engagement per Argus run, and everything the run produced under it.
+
+A run started from the TUI had no engagement identity. Each tool ran in its own
+process with no engagement id, returned its findings to the model, and nothing
+was written under an engagement or its evidence directory — so a finished run
+had findings in the transcript and none in the store.
+
+This module is the single writer for that identity in the free-form path:
+
+* ``create_engagement`` opens the run's engagement in the local SQLite store —
+  the same file the CLI and SPEC's tenant resolver read — with an explicit
+  ``org_id``, so the tenant is authoritative and never inferred.
+* ``attach_run`` writes the tool's raw output under the engagement's evidence
+  directory and upserts its findings into the same engagement.
+
+Both calls are idempotent: an explicit ``engagement_id`` is reused, and findings
+upsert on ``(engagement_id, endpoint, type, source_tool)``.
+
+Run directly to open an engagement from the TUI::
+
+    python3 tools/run_engagement.py --target https://example.test --json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+# The module is also run as a script (tools/run_engagement.py), which puts
+# tools/ on sys.path instead of the worker root; the store modules it imports
+# live under the root.
+_WORKERS_DIR = str(Path(__file__).resolve().parent.parent)
+if _WORKERS_DIR not in sys.path:
+    sys.path.insert(0, _WORKERS_DIR)
+
+#: Confidence words the shims use, mapped to the store's numeric column.
+_CONFIDENCE = {"high": 0.85, "medium": 0.65, "low": 0.35}
+
+
+def data_dir() -> Path:
+    """The engagement data root (``ARGUS_DATA_DIR`` or ``~/.argus``)."""
+    configured = (os.getenv("ARGUS_DATA_DIR") or "").strip()
+    return Path(configured) if configured else Path.home() / ".argus"
+
+
+def default_db_path() -> Path:
+    """The local store SPEC's tenant resolver reads, then the run overrides.
+
+    The order mirrors ``spec.tenancy._local_tenant``: an engagement must land in
+    the same file the tenant lookup opens, or the run owns an engagement the
+    catalogue cannot see.
+    """
+    for name in (
+        "ARGUS_SPEC_DB",
+        "ARGUS_CONTINUITY_DB",
+        "ARGUS_LOCAL_DB",
+        "ARGUS_RUN_DB",
+    ):
+        configured = (os.getenv(name) or "").strip()
+        if configured:
+            return Path(configured)
+    return Path.home() / ".argus" / "assessments" / "assessments.db"
+
+
+def _open(db_path: Path) -> sqlite3.Connection:
+    from database.sqlite_backend import _ensure_tables
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    _ensure_tables(conn)
+    return conn
+
+
+def ensure_engagement(
+    engagement_id: str,
+    target: str,
+    *,
+    org_id: str = "local",
+    db_path: Path | None = None,
+) -> str:
+    """Record *engagement_id* for *target*, or return its existing id.
+
+    The id is never regenerated: a caller that already named an engagement gets
+    that same engagement back, so a run cannot fork into several.
+    """
+    engagement_id = str(engagement_id or "").strip()
+    if not engagement_id:
+        return create_engagement(target, org_id=org_id, db_path=db_path)
+
+    path = db_path or default_db_path()
+    conn = _open(path)
+    try:
+        row = conn.execute(
+            "SELECT id, org_id FROM engagements WHERE id = ?", (engagement_id,)
+        ).fetchone()
+        if row is not None:
+            # An engagement without a tenant cannot be read by SPEC; filling it
+            # in repairs a record created before this path existed.
+            if not (row["org_id"] or "").strip():
+                conn.execute(
+                    "UPDATE engagements SET org_id = ? WHERE id = ?",
+                    (org_id, engagement_id),
+                )
+                conn.commit()
+            return engagement_id
+        now = datetime.now(UTC).isoformat()
+        conn.execute(
+            """INSERT INTO engagements
+               (id, org_id, target, target_url, status, scan_type,
+                created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'created', 'url', ?, ?)""",
+            (engagement_id, org_id, target, target, now, now),
+        )
+        conn.commit()
+        return engagement_id
+    finally:
+        conn.close()
+
+
+def create_engagement(
+    target: str,
+    *,
+    org_id: str = "local",
+    engagement_id: str | None = None,
+    db_path: Path | None = None,
+) -> str:
+    """Open one engagement for *target* and return its id."""
+    new_id = engagement_id or str(uuid.uuid4())
+    return ensure_engagement(new_id, target, org_id=org_id, db_path=db_path)
+
+
+def evidence_path(engagement_id: str, tool: str) -> Path:
+    """Where one tool's raw output for *engagement_id* is kept."""
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    safe_tool = "".join(c if c.isalnum() or c in "-_." else "_" for c in tool)
+    return data_dir() / "evidence" / engagement_id / f"{safe_tool}-{stamp}.json"
+
+
+def attach_run(
+    engagement_id: str,
+    tool: str,
+    target: str,
+    findings: list[dict],
+    *,
+    db_path: Path | None = None,
+) -> dict:
+    """Write *findings* and their raw output under *engagement_id*.
+
+    Each finding receives an ``evidence_file`` entry pointing at the JSON file
+    that holds this run's complete output, so a reader can go from a row in the
+    store to the bytes the tool produced. The findings are persisted with
+    ``UNVERIFIED`` status: this path records what a tool reported, nothing more.
+    """
+    engagement_id = str(engagement_id or "").strip()
+    if not engagement_id:
+        raise ValueError("an engagement id is required to attach a run")
+
+    path = db_path or default_db_path()
+    ensure_engagement(engagement_id, target, db_path=path)
+
+    evidence_file = evidence_path(engagement_id, tool)
+    evidence_file.parent.mkdir(parents=True, exist_ok=True)
+    evidence_file.write_text(
+        json.dumps(
+            {
+                "engagement_id": engagement_id,
+                "tool": tool,
+                "target": target,
+                "recorded_at": datetime.now(UTC).isoformat(),
+                "findings": findings,
+            },
+            indent=2,
+            sort_keys=True,
+            default=str,
+        ),
+        encoding="utf-8",
+    )
+
+    rows = []
+    for entry in findings:
+        if not isinstance(entry, dict):
+            continue
+        evidence = entry.get("evidence")
+        evidence = dict(evidence) if isinstance(evidence, dict) else {}
+        evidence["evidence_file"] = str(evidence_file)
+        entry["evidence"] = evidence
+        confidence = entry.get("confidence", 0.5)
+        if isinstance(confidence, str):
+            confidence = _CONFIDENCE.get(confidence.strip().lower(), 0.5)
+        try:
+            confidence = float(confidence)
+        except (TypeError, ValueError):
+            confidence = 0.5
+        rows.append(
+            {
+                "type": entry.get("type") or "UNKNOWN",
+                "title": entry.get("title") or "",
+                "severity": (entry.get("severity") or "INFO").upper(),
+                "endpoint": entry.get("endpoint") or target,
+                "evidence": evidence,
+                "confidence": confidence,
+                "source_tool": entry.get("tool") or tool,
+            }
+        )
+
+    from database.sqlite_backend import SQLiteFindingRepo
+
+    repo = SQLiteFindingRepo(str(path))
+    try:
+        repo.batch_create_or_update_findings(engagement_id, rows)
+    finally:
+        repo.close()
+
+    return {
+        "engagement_id": engagement_id,
+        "evidence_file": str(evidence_file),
+        "findings": len(rows),
+        "db": str(path),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Open one engagement for a TUI run and print its id."
+    )
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--engagement-id", default="")
+    parser.add_argument("--json", action="store_true", help="Print JSON")
+    args = parser.parse_args()
+
+    engagement_id = create_engagement(args.target, engagement_id=args.engagement_id or None)
+    payload = {
+        "engagement_id": engagement_id,
+        "target": args.target,
+        "db": str(default_db_path()),
+    }
+    if args.json:
+        print(json.dumps(payload))
+    else:
+        print(engagement_id)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

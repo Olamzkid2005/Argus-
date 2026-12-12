@@ -25,6 +25,7 @@ import {
   BLOCKED_TARGETS_ENV_VAR,
   SCOPE_MODE_ENV_VAR,
 } from "../argus/shared/target-validator"
+import { engagementForRun } from "../argus/engagement/run-context"
 
 /** One declared parameter, in registry declaration order. */
 export interface RegistryToolParamSpec {
@@ -947,6 +948,41 @@ function augmentedNativePath(parentPath: string, extraPathValue: string | undefi
   return out.join(delimiter)
 }
 
+/** Shims that accept `--engagement-id` on the command line. */
+function acceptsEngagementFlag(spec: RegistryToolSpec): boolean {
+  return spec.args.some(
+    (arg) => arg.endsWith("delegate_shim.py") || arg.endsWith("run_agent_tool.py"),
+  )
+}
+
+/**
+ * Bind one invocation to the run's engagement.
+ *
+ * A native tool used to run with no engagement identity, so its findings had
+ * nowhere to be stored and its evidence was never written. The run's engagement
+ * is opened once per target (see `engagementForRun`) and passed two ways: the
+ * shims take `--engagement-id`, and every child receives `ARGUS_ENGAGEMENT_ID`
+ * so a nested process can resolve the same engagement.
+ *
+ * A path-only tool analyses a local artifact, not a target, so it is not bound
+ * to a run. When no engagement can be opened the invocation still runs, exactly
+ * as before: scope authorization never depended on it.
+ */
+function bindRunEngagement(
+  spec: RegistryToolSpec,
+  params: Record<string, unknown>,
+  argv: string[],
+): { argv: string[]; env: Record<string, string> } {
+  const engagementId = spec.targetKind === "path" ? undefined : engagementForRun(params["target"])
+  const env = buildNativeToolEnv(spec)
+  if (!engagementId) return { argv, env }
+  env["ARGUS_ENGAGEMENT_ID"] = engagementId
+  if (!argv.includes("--engagement-id") && acceptsEngagementFlag(spec)) {
+    argv.push("--engagement-id", engagementId)
+  }
+  return { argv, env }
+}
+
 /**
  * Keep Bun-based children from auto-loading `.env` from the repository root.
  *
@@ -1054,17 +1090,21 @@ export function runRegistryInvocation(
     return { success: false, data: "", error: cwdResult.error, durationMs: Date.now() - start }
   }
 
-  const argv = isolateBunEnvironment(spec.command, buildRegistryArgv(spec, params))
+  const binding = bindRunEngagement(
+    spec,
+    params,
+    isolateBunEnvironment(spec.command, buildRegistryArgv(spec, params)),
+  )
   const launcher = isLauncherTool(spec)
   try {
-    const stdout = execFileSync(spec.command, argv, {
+    const stdout = execFileSync(spec.command, binding.argv, {
       encoding: "utf-8",
       timeout: spec.timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
       cwd: cwdResult.cwd,
       // Explicit, per-tool environment: the child never inherits the TUI's
       // process environment (see buildNativeToolEnv).
-      env: buildNativeToolEnv(spec),
+      env: binding.env,
       // Close stdin immediately. ProjectDiscovery tools (httpx, alterx, dnsx,
       // ...) switch to "read targets from stdin" whenever stdin is any pipe at
       // all, even an idle one, and then never exit because no EOF arrives.
@@ -1122,19 +1162,23 @@ export function runRegistryInvocationAsync(
     })
   }
 
-  const argv = isolateBunEnvironment(spec.command, buildRegistryArgv(spec, params))
+  const binding = bindRunEngagement(
+    spec,
+    params,
+    isolateBunEnvironment(spec.command, buildRegistryArgv(spec, params)),
+  )
   const launcher = isLauncherTool(spec)
   return new Promise((resolve) => {
     const child = execFile(
       spec.command,
-      argv,
+      binding.argv,
       {
         encoding: "utf-8",
         timeout: spec.timeoutMs,
         maxBuffer: 10 * 1024 * 1024,
         cwd: cwdResult.cwd,
         // Same scoped environment as the synchronous path.
-        env: buildNativeToolEnv(spec),
+        env: binding.env,
       },
       (error, stdout, stderr) => {
         const out = typeof stdout === "string" ? stdout : String(stdout ?? "")

@@ -11,12 +11,29 @@
  */
 
 import { spawn } from "child_process"
+import { existsSync, readFileSync } from "fs"
+import { homedir } from "os"
 import { join } from "path"
 
 import { resolveDefaultPython } from "../bridge/mcp-client"
 import { PROJECT_ROOT } from "../shared/path"
 
 const WORKERS_DIR = join(PROJECT_ROOT, "argus-workers")
+
+/** The engagement the current TUI run opened, if it recorded one. */
+function runEngagementId(): string {
+  const configured = (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+  if (configured) return configured
+  const dataDir = (process.env.ARGUS_DATA_DIR ?? "").trim() || join(homedir(), ".argus")
+  const path = join(dataDir, "run-engagement.json")
+  try {
+    if (!existsSync(path)) return ""
+    const parsed = JSON.parse(readFileSync(path, "utf-8")) as { engagementId?: unknown }
+    return typeof parsed.engagementId === "string" ? parsed.engagementId.trim() : ""
+  } catch {
+    return ""
+  }
+}
 
 const USAGE =
   "Usage: /spec [list|stats] [--json] [--engagement-id <id>]  " +
@@ -65,7 +82,20 @@ export async function specCommand(
     return USAGE
   }
 
-  const argv = ["-m", "cli.main", "spec", action, "--json", ...tokens.slice(1)]
+  // Local runs keep their engagements in the SQLite assessment store, and the
+  // CLI resolves a SPEC tenant from that record only in local mode. Without
+  // this flag a local catalogue is unreachable: every read reports "a tenant
+  // context is required" even when the run's engagement exists.
+  const localDb = (process.env.ARGUS_RUN_DB ?? process.env.ARGUS_LOCAL_DB ?? "").trim()
+  const local = process.env.DATABASE_URL ? [] : ["--local"]
+  const db = localDb && !process.env.DATABASE_URL ? ["--db", localDb] : []
+  // Name the run's engagement when the operator did not. The catalogue is
+  // still read per tenant — this only supplies the id, never a global read.
+  const tenant = tokens.includes("--engagement-id") ? [] : (() => {
+    const id = runEngagementId()
+    return id ? ["--engagement-id", id] : []
+  })()
+  const argv = ["-m", "cli.main", "spec", action, "--json", ...local, ...db, ...tenant, ...tokens.slice(1)]
   try {
     const output = await execPython(python, argv)
     const rows = JSON.parse(output)

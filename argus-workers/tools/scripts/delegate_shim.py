@@ -778,10 +778,56 @@ RUNNERS = {
 }
 
 
+def attach_to_engagement(
+    engagement_id: str, tool: str, target: str, findings: list[dict]
+) -> dict | None:
+    """Record this run and its findings under the run's engagement.
+
+    The engagement id comes from ``--engagement-id`` or ``ARGUS_ENGAGEMENT_ID``.
+    A failure to persist must not turn a successful scan into a failed tool, so
+    it is reported on stderr and the findings are still printed. The reason is
+    never swallowed: a silent drop is what this path exists to stop.
+    """
+    engagement_id = str(engagement_id or "").strip()
+    if not engagement_id:
+        return None
+    workers_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if workers_dir not in sys.path:
+        sys.path.insert(0, workers_dir)
+    try:
+        import importlib.util
+
+        module_path = os.path.join(workers_dir, "tools", "run_engagement.py")
+        spec = importlib.util.spec_from_file_location("argus_run_engagement", module_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {module_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        attached = module.attach_run(engagement_id, tool, target, findings)
+        print(
+            f"delegate_shim: attached {attached['findings']} finding(s) to "
+            f"engagement {engagement_id} ({attached['evidence_file']})",
+            file=sys.stderr,
+        )
+        return attached
+    except Exception as exc:  # noqa: BLE001 - the scan result is still valid
+        print(
+            f"delegate_shim: could not attach the run to engagement "
+            f"{engagement_id}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Delegate a scanner to an installed engine.")
     parser.add_argument("--tool", required=True, help="Original tool name results are attributed to")
     parser.add_argument("--target", required=True)
+    parser.add_argument(
+        "--engagement-id",
+        default=os.environ.get("ARGUS_ENGAGEMENT_ID", ""),
+        help="Engagement this run belongs to (default: ARGUS_ENGAGEMENT_ID)",
+    )
     args = parser.parse_args()
 
     if args.tool in SAST_PACKS:
@@ -794,6 +840,7 @@ def main() -> int:
         print(f"delegate_shim: no delegate for '{args.tool}'", file=sys.stderr)
         return 2
 
+    attach_to_engagement(args.engagement_id, args.tool, args.target, findings)
     print(json.dumps(findings))
     return 0
 
