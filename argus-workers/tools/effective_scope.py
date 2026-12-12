@@ -121,7 +121,6 @@ def _read_recorded_scope(engagement_id: str) -> dict | None:
     A local engagement id is not a PostgreSQL UUID, so no row can exist for it;
     that is a known absence, not an outage.
     """
-    import json
     import uuid
 
     from database.connection import LocalModeError, db_cursor, local_mode_active
@@ -134,8 +133,15 @@ def _read_recorded_scope(engagement_id: str) -> dict | None:
         return None
     try:
         with db_cursor() as cursor:
+            # The authoritative column comes first, exactly as
+            # ``EngagementService.load_authorized_scope`` and ``ToolRunner`` read
+            # it: two readers disagreeing about where a scope lives is how a
+            # recorded restriction goes missing and an override takes over.
             cursor.execute(
-                "SELECT metadata->>'authorized_scope' FROM engagements WHERE id = %s",
+                "SELECT authorized_scope, "
+                "metadata->>'authorized_scope', "
+                "metadata->>'_authorized_scope' "
+                "FROM engagements WHERE id = %s",
                 (engagement_id,),
             )
             row = cursor.fetchone()
@@ -149,17 +155,16 @@ def _read_recorded_scope(engagement_id: str) -> dict | None:
         raise ScopeAuthorityUnavailable(
             f"could not read the authorization record for {engagement_id}: {exc}"
         ) from exc
-    if not row or row[0] in (None, ""):
+    if not row:
         return None
-    value = row[0]
-    if isinstance(value, dict):
-        return dict(value)
-    try:
-        return json.loads(value)
-    except (TypeError, ValueError) as exc:
-        raise ScopeAuthorityUnavailable(
-            f"recorded authorized scope for {engagement_id} is not valid JSON"
-        ) from exc
+
+    from orchestrator_pkg.engagement.engagement_service import parse_persisted_scope
+
+    for value in row:
+        parsed = parse_persisted_scope(value)
+        if parsed:
+            return parsed
+    return None
 
 
 def _load_recorded_scope(engagement_id: str) -> dict | None:

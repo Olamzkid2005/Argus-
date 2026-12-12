@@ -157,33 +157,29 @@ class ToolRunner:
         if not self.engagement_id or not self.connection_string:
             return None
         try:
+            from orchestrator_pkg.engagement.engagement_service import (
+                parse_persisted_scope,
+            )
+
             repo = EngagementRepository(connection=self.connection_string)
             engagement = repo.find_by_id(self.engagement_id)
             if not engagement:
                 return None
 
-            # Primary: authorized_scope column (migration 022)
-            scope = engagement.get("authorized_scope")
-            if scope:
-                if isinstance(scope, str):
-                    import json
-                    try:
-                        scope = json.loads(scope)
-                    except json.JSONDecodeError:
-                        scope = None
-                if scope:
-                    return scope
-
-            # Fallback: metadata._authorized_scope (pre-migration)
+            # Same precedence and the same parser as every other reader of this
+            # authority: column (migration 022), then the two legacy metadata
+            # keys. One parser means a recorded scope cannot be read one way by
+            # the gate and another way by the resolver.
             metadata = engagement.get("metadata") or {}
-            scope = metadata.get("_authorized_scope")
-            if isinstance(scope, str):
-                import json
-                try:
-                    scope = json.loads(scope)
-                except json.JSONDecodeError:
-                    scope = None
-            return scope
+            for value in (
+                engagement.get("authorized_scope"),
+                metadata.get("authorized_scope"),
+                metadata.get("_authorized_scope"),
+            ):
+                parsed = parse_persisted_scope(value)
+                if parsed:
+                    return parsed
+            return None
         except Exception:
             return None
 

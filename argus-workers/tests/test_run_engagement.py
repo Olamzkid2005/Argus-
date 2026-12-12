@@ -140,3 +140,99 @@ def test_delegate_shim_attaches_the_run_to_its_engagement(store, monkeypatch):
     assert printed[0]["evidence"]["evidence_file"]
     assert Path(printed[0]["evidence"]["evidence_file"]).is_file()
     assert len(_rows(store, engagement_id)) == 1
+
+
+def _attach_finding() -> dict:
+    return {
+        "title": "AI surface exposed",
+        "type": "AI_ENDPOINT_EXPOSURE",
+        "severity": "medium",
+        "confidence": "high",
+        "endpoint": "https://target.test/openapi.json",
+        "tool": "ai-surface",
+    }
+
+
+def test_a_failed_attach_is_reported_and_never_looks_like_a_clean_run(store, monkeypatch):
+    """BUG-004: persistence failure must be visible, and must not be exit 0.
+
+    The scan itself succeeded, so the tool is still a success — but a run whose
+    findings and evidence were not written is reported as exit 3 (the TUI keeps
+    the result and surfaces the reason). A silent exit 0 is what made a lost run
+    indistinguishable from a recorded one.
+    """
+    import delegate_shim as ds
+
+    engagement_id = run_engagement.create_engagement("https://target.test")
+    monkeypatch.setitem(ds.RUNNERS, "ai-surface", lambda tool, target: [_attach_finding()])
+    monkeypatch.setenv("ARGUS_ENGAGEMENT_ID", engagement_id)
+
+    # A real persistence failure, not a patched helper: the configured store is
+    # a directory, so opening it as SQLite fails inside ``attach_run``. The shim
+    # loads ``run_engagement.py`` as its own module, so patching the imported
+    # one would not reach it.
+    for name in ("ARGUS_SPEC_DB", "ARGUS_CONTINUITY_DB", "ARGUS_LOCAL_DB", "ARGUS_RUN_DB"):
+        monkeypatch.setenv(name, str(store.parent))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["delegate_shim.py", "--tool", "ai-surface", "--target", "https://target.test"],
+    )
+    stdout, stderr = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    assert ds.main() == 3
+
+    # The scan result is intact: the model still sees the findings.
+    assert json.loads(stdout.getvalue())[0]["type"] == "AI_ENDPOINT_EXPOSURE"
+    # And the reason is stated, not swallowed.
+    assert "could not attach the run" in stderr.getvalue()
+
+
+def test_no_engagement_means_no_attach_and_a_clean_exit(store, monkeypatch):
+    import delegate_shim as ds
+
+    monkeypatch.setitem(ds.RUNNERS, "ai-surface", lambda tool, target: [_attach_finding()])
+    monkeypatch.delenv("ARGUS_ENGAGEMENT_ID", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["delegate_shim.py", "--tool", "ai-surface", "--target", "https://target.test"],
+    )
+    out, err = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+
+    assert ds.main() == 0
+    assert "could not attach" not in err.getvalue()
+
+
+def test_attach_writes_the_evidence_file_before_the_rows_so_evidence_always_resolves(store):
+    """Every stored finding's ``evidence_file`` points at a file that exists."""
+    db = store
+    engagement_id = run_engagement.create_engagement("https://target.test")
+    attached = run_engagement.attach_run(
+        engagement_id, "ai-surface", "https://target.test", [_attach_finding()]
+    )
+    assert Path(attached["evidence_file"]).is_file()
+
+    for row in _rows(db, engagement_id):
+        evidence = row.get("evidence") or {}
+        if isinstance(evidence, str):
+            evidence = json.loads(evidence)
+        assert evidence.get("evidence_file"), "a persisted finding has no evidence reference"
+        assert Path(evidence["evidence_file"]).is_file(), "an evidence reference does not resolve"
+
+
+def test_reattaching_the_same_finding_upserts_instead_of_duplicating(store):
+    """A re-run of the same tool updates one row, so learning stays idempotent."""
+    db = store
+    engagement_id = run_engagement.create_engagement("https://target.test")
+    for _ in range(2):
+        result = run_engagement.attach_run(
+            engagement_id, "ai-surface", "https://target.test", [_attach_finding()]
+        )
+        assert result["findings"] == 1
+    rows = _rows(db, engagement_id)
+    assert len(rows) == 1, f"a re-run produced {len(rows)} rows for one finding"

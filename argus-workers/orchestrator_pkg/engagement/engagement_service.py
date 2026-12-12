@@ -6,11 +6,56 @@ All methods are @staticmethod taking ``engagement_id`` as the first parameter.
 
 from __future__ import annotations
 
+import json
 import logging
 
 from config.constants import HARD_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
+
+
+def parse_persisted_scope(value):
+    """One parser for a persisted ``authorized_scope`` value.
+
+    The authoritative column is JSONB and holds either an object
+    (``{"domains": [...], "ipRanges": [...]}``) or ``[]`` for "no scope
+    recorded". Migration 022 also documents a legacy *list of allowed
+    targets*, so a non-empty list is read as those domains rather than
+    discarded: ignoring a recorded restriction is the one outcome that must
+    never happen. Anything unparseable returns ``None``, which callers treat as
+    "no scope recorded" and then fail closed on.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, dict):
+        domains = value.get("domains") or []
+        ip_ranges = value.get("ipRanges") or []
+        if not isinstance(domains, (list, tuple)):
+            domains = [domains]
+        if not isinstance(ip_ranges, (list, tuple)):
+            ip_ranges = [ip_ranges]
+        # An object that authorizes nothing is the same answer as ``[]``: there
+        # is no recorded restriction to honour, so callers fall through to the
+        # next source instead of treating it as a decision.
+        if not domains and not ip_ranges:
+            return None
+        return value
+    if isinstance(value, list):
+        domains = [item for item in value if isinstance(item, str) and item.strip()]
+        if not domains:
+            return None
+        return {"domains": domains, "ipRanges": []}
+    return None
 
 
 class EngagementService:
@@ -82,9 +127,18 @@ class EngagementService:
     def load_authorized_scope(engagement_id: str) -> dict | None:
         """Load the authorized scope from the engagement record.
 
-        The scope is stored inside the ``metadata`` JSONB column as
-        ``metadata->>'authorized_scope'`` (a JSON string of the form
-        ``{"domains": [...], "ipRanges": [...]}``).
+        The authoritative source is the ``authorized_scope`` JSONB column added
+        by migration 022. Two legacy locations are still honoured for rows
+        written before it: ``metadata->>'authorized_scope'`` and
+        ``metadata->>'_authorized_scope'``.
+
+        Reading the column first is what makes a *persisted* scope decisive.
+        When this method only read ``metadata`` it returned ``None`` for every
+        engagement created through ``EngagementRepository`` (which writes the
+        column), so callers fell through to the environment allowlist or to
+        ``ARGUS_ALLOW_UNSCOPED`` even though the engagement had a recorded
+        scope. Precedence is column → ``metadata.authorized_scope`` →
+        ``metadata._authorized_scope``.
 
         Returns the parsed scope dict or ``None`` if the engagement
         has no explicit scope configured.
@@ -106,17 +160,20 @@ class EngagementService:
         try:
             with db_cursor() as cursor:
                 cursor.execute(
-                    "SELECT metadata->>'authorized_scope' FROM engagements WHERE id = %s",
+                    "SELECT authorized_scope, "
+                    "metadata->>'authorized_scope', "
+                    "metadata->>'_authorized_scope' "
+                    "FROM engagements WHERE id = %s",
                     (engagement_id,),
                 )
                 row = cursor.fetchone()
-                if row and row[0]:
-                    import json
+                if not row:
+                    return None
 
-                    scope_str = row[0]
-                    if isinstance(scope_str, str):
-                        return json.loads(scope_str)
-                    return dict(scope_str)
+                for value in row:
+                    parsed = parse_persisted_scope(value)
+                    if parsed:
+                        return parsed
                 return None
         except Exception as e:
             from database.connection import log_db_skip
