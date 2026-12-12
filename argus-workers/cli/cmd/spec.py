@@ -36,6 +36,8 @@ def _print_experience(record) -> None:
     print(f"Kind       : {record.record_kind}   State: {record.state}   Outcome: {record.outcome}")
     print(f"Category   : {record.category or '(none)'}")
     print(f"Objective  : {record.objective or '(none)'}")
+    if getattr(record, "intent_meaning", ""):
+        print(f"Means      : {record.intent_meaning}")
     if record.tool_sequence:
         print(f"Tools      : {', '.join(record.tool_sequence)}")
     print(f"Source     : engagement {record.source_engagement_id or '(unknown)'}")
@@ -119,6 +121,30 @@ def cmd_spec(args: argparse.Namespace) -> int:
         return 2
 
     try:
+        if action == "remember":
+            outcome = service.learn_intent(
+                str(getattr(args, "engagement_id", "") or ""),
+                str(getattr(args, "phrase", "") or ""),
+                str(getattr(args, "meaning", "") or ""),
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(outcome, indent=2, default=str))
+            elif not outcome.get("recorded"):
+                print(f"error: {outcome.get('reason', 'the intent was not recorded')}")
+            else:
+                print(
+                    f'SPEC updated: "{outcome["phrase"]}" means '
+                    f'"{outcome["meaning"]}"'
+                )
+                print(
+                    f"Tenant     : {outcome['tenant_id']} "
+                    f"(intent {outcome['experience_id']}, {outcome['relation']})"
+                )
+                from spec.intent import NOT_AUTHORIZATION
+
+                print(f"Limit      : {NOT_AUTHORIZATION}")
+            return 0 if outcome.get("recorded") else 1
+
         if action == "list":
             records = service.list_experiences(
                 _require_tenant(args),
@@ -134,9 +160,16 @@ def cmd_spec(args: argparse.Namespace) -> int:
                 return 0
             for record in records:
                 verified = "verified" if record.is_reusable else record.state
+                # An intent is a stated meaning: print the meaning, not only the
+                # phrase, so the line cannot read like a procedure.
+                body = record.objective
+                if record.record_kind == "intent" and getattr(
+                    record, "intent_meaning", ""
+                ):
+                    body = f"{record.intent_phrase} means {record.intent_meaning}"
                 print(
                     f"{record.experience_id}  {record.record_kind:10} {verified:12} "
-                    f"{record.category or '-':24} {record.objective[:60]}"
+                    f"{record.category or '-':24} {body[:72]}"
                 )
             return 0
 

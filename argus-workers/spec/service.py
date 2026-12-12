@@ -31,9 +31,10 @@ from spec.matcher import RecallMatch, RecallQuery, rank_experiences
 from spec.models import (
     RECORD_KIND_DIAGNOSTIC,
     RECORD_KIND_EXPERIENCE,
+    RECORD_KIND_INTENT,
     EnvironmentProfile,
 )
-from spec.recall import render_recall
+from spec.recall import render_intents, render_recall
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,9 @@ class RecallResult:
     matches: list[RecallMatch] = field(default_factory=list)
     packet: str = ""
     reason: str = ""
+    #: Operator-stated meanings whose phrase appears in the objective. They are
+    #: knowledge, not verification, and never change the applicability verdict.
+    intents: list[Any] = field(default_factory=list)
 
     @property
     def applicable(self) -> list[RecallMatch]:
@@ -71,6 +75,14 @@ class RecallResult:
             "reason": self.reason,
             "applicable": len(self.applicable),
             "candidates": [match.to_dict() for match in self.matches],
+            "intents": [
+                {
+                    "phrase": record.intent_phrase or record.objective,
+                    "meaning": record.intent_meaning or record.actual_result,
+                    "experience_id": record.experience_id,
+                }
+                for record in self.intents
+            ],
             "packet": self.packet,
         }
 
@@ -172,6 +184,23 @@ class SpecService:
             limit=limit,
             max_chars=max_chars or 6000,
         )
+        # The operator's own meaning for the words in the objective. Rendered
+        # in its own block and never merged into the experience packet: a stated
+        # meaning is not evidence and must not read as one.
+        try:
+            from spec.intent import match_intents
+
+            result.intents = match_intents(
+                tenant_id, query.objective, store=self.store
+            )
+        except Exception as exc:  # noqa: BLE001 - recall must never break a run
+            logger.debug("SPEC intent recall unavailable: %s", exc)
+            result.intents = []
+        intent_packet = render_intents(result.intents)
+        if intent_packet:
+            result.packet = (
+                f"{intent_packet}\n\n{result.packet}" if result.packet else intent_packet
+            )
         if not matches:
             result.reason = "no stored experience matches this objective"
         elif not result.applicable:
@@ -215,6 +244,32 @@ class SpecService:
             )
             return False
         return True
+
+    def learn_intent(
+        self, engagement_id: str, phrase: str, meaning: str
+    ) -> dict:
+        """Record an operator-stated meaning. Never a procedure and never proof."""
+        try:
+            from spec.intent import record_intent
+
+            record, created, tenant_id = record_intent(
+                engagement_id, phrase, meaning, store=self.store
+            )
+        except Exception as exc:  # noqa: BLE001 - reported, not raised
+            logger.warning("SPEC intent could not be recorded: %s", exc)
+            return {"recorded": False, "reason": str(exc)}
+        return {
+            "recorded": True,
+            "relation": "new" if created else "duplicate",
+            "experience_id": record.experience_id,
+            "tenant_id": tenant_id,
+            "record_kind": record.record_kind,
+            "phrase": record.intent_phrase or record.objective,
+            "meaning": record.intent_meaning or record.actual_result,
+            "reason": (
+                "recorded" if created else "this intent was already recorded"
+            ),
+        }
 
     def learn_now(
         self,
@@ -342,6 +397,7 @@ class SpecService:
             "total": 0,
             "experiences": 0,
             "diagnostics": 0,
+            "intents": 0,
             "reusable": 0,
             "by_state": {},
             "by_category": {},
@@ -359,6 +415,8 @@ class SpecService:
         for record in records:
             if record.record_kind == RECORD_KIND_DIAGNOSTIC:
                 stats["diagnostics"] += 1
+            elif record.record_kind == RECORD_KIND_INTENT:
+                stats["intents"] += 1
             else:
                 stats["experiences"] += 1
             if record.is_reusable:

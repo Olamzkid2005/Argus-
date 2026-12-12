@@ -361,10 +361,15 @@ def test_failed_sca_canary_is_retried(monkeypatch, tmp_path):
     assert len(calls) == 4, "each audit re-attempts the unusable canary scan"
 
 
-def test_tls_probe_reports_negative_when_nothing_answers(tmp_path):
+def test_tls_probe_without_handshake_is_inconclusive_not_a_clean_negative(tmp_path):
     findings = ds.run_testssl("testssl", "127.0.0.1:1")
     assert findings[0]["tool"] == "testssl"
+    assert findings[0]["type"] == "TESTSSL_INCONCLUSIVE"
+    assert findings[0]["confidence"] == "low"
+    assert "inconclusive" in findings[0]["title"].lower()
     assert "no TLS handshake" in findings[0]["description"]
+    assert "no issues" not in findings[0]["description"].lower()
+    assert "clean negative" not in findings[0]["description"].lower()
 
 
 def test_exposure_lookup_uses_internetdb_without_a_key(monkeypatch):
@@ -488,6 +493,20 @@ def test_ai_surface_probe_flags_exposed_model_listing(monkeypatch):
     assert findings[0]["type"] == "AI_ENDPOINT_EXPOSURE"
     assert findings[0]["endpoint"].endswith("/v1/models")
     assert findings[0]["tool"] == "ai-surface"
+
+
+def test_ai_surface_finds_static_openapi_spec(monkeypatch):
+    """A deployed app can serve its spec from /static (seen on VulnBank)."""
+
+    def fake_get(url, **kw):
+        if url.endswith("/static/openapi.json"):
+            return 200, json.dumps({"openapi": "3.0.0", "paths": {"/login": {}}})
+        return 404, ""
+
+    monkeypatch.setattr(ds, "_get", fake_get)
+    findings = ds.run_ai_surface("ai-surface", "https://demo.example.com")
+    assert findings[0]["type"] == "AI_ENDPOINT_EXPOSURE"
+    assert findings[0]["endpoint"].endswith("/static/openapi.json")
 
 
 def test_clean_ai_surface_yields_an_attributed_negative(monkeypatch):

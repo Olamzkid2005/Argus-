@@ -35,7 +35,12 @@ from typing import Any
 #: both in one query, but they are filtered out of the reusable catalogue.
 RECORD_KIND_EXPERIENCE = "experience"
 RECORD_KIND_DIAGNOSTIC = "diagnostic"
-RECORD_KINDS = (RECORD_KIND_EXPERIENCE, RECORD_KIND_DIAGNOSTIC)
+#: An operator-stated meaning for a phrase ("upload my picture" means "take the
+#: site over"). It is knowledge the operator owns, not a procedure Argus ran and
+#: not a verification. It is never reusable as a baseline and never authorizes
+#: an action; scope and the engagement policy still decide every execution.
+RECORD_KIND_INTENT = "intent"
+RECORD_KINDS = (RECORD_KIND_EXPERIENCE, RECORD_KIND_DIAGNOSTIC, RECORD_KIND_INTENT)
 
 #: Lifecycle states of a success record.
 #:
@@ -268,6 +273,12 @@ class ExperienceRecord:
     #: logical submission; a replay returns the stored record.
     submission_key: str = ""
 
+    # ── operator-stated intent (``record_kind == "intent"``) ───────────
+    #: The phrase the operator used, verbatim.
+    intent_phrase: str = ""
+    #: What that phrase means to the operator, in their terms.
+    intent_meaning: str = ""
+
     # ── derived views ─────────────────���────────────────────────────────
 
     @property
@@ -442,6 +453,8 @@ class ExperienceRecord:
             "superseded_by": self.superseded_by,
             "differences_from_parent": list(self.differences_from_parent),
             "submission_key": self.submission_key,
+            "intent_phrase": self.intent_phrase,
+            "intent_meaning": self.intent_meaning,
         }
 
     @classmethod

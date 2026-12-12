@@ -201,6 +201,27 @@ def negative(tool: str, endpoint: str, what: str, note: str = "") -> dict:
     )
 
 
+def inconclusive(tool: str, endpoint: str, what: str, note: str) -> dict:
+    """An executed probe that could not reach a verdict.
+
+    Distinct from ``negative()``: a check that never completed its core step
+    (for example, no TLS handshake) must not read as "no issues reported".
+    Report it as low-confidence and state the limit instead.
+    """
+    return {
+        "title": f"{what} inconclusive: {note}",
+        "type": f"{tool.upper().replace('-', '_')}_INCONCLUSIVE".replace("__", "_"),
+        "severity": "info",
+        "confidence": "low",
+        "description": (
+            f"{tool} could not complete its {what.lower()} check against {endpoint} ({note}). "
+            "No conclusion about the target is possible from this run."
+        ),
+        "endpoint": endpoint,
+        "tool": tool,
+    }
+
+
 def _leftovers(findings: list[dict], tool: str, endpoint: str, what: str, note: str = "") -> list[dict]:
     return findings or [negative(tool, endpoint, what, note)]
 
@@ -530,7 +551,9 @@ def run_testssl(tool: str, target: str) -> list[dict]:
     endpoint = f"{host}:{port}"
     accepted = _tls_versions(host, port)
     if not accepted:
-        return [negative(tool, endpoint, "TLS audit", "no TLS handshake succeeded")]
+        # No handshake means the audit never ran. "Clean negative" here was a
+        # false pass: it claimed no TLS issues when nothing measured TLS.
+        return [inconclusive(tool, endpoint, "TLS audit", "no TLS handshake succeeded")]
 
     findings = [
         finding(tool, f"Obsolete protocol accepted: {legacy}", "WEAK_TLS", "medium",
@@ -716,6 +739,9 @@ def run_wpscan(tool: str, target: str) -> list[dict]:
 AI_PATHS = (
     ("/.well-known/ai-plugin.json", "AI plugin manifest"),
     ("/openapi.json", "OpenAPI specification"),
+    ("/static/openapi.json", "OpenAPI specification (static)"),
+    ("/api/openapi.json", "OpenAPI specification (API)"),
+    ("/swagger.json", "Swagger specification"),
     ("/v1/models", "OpenAI-compatible model listing"),
     ("/api/tags", "Ollama model listing"),
 )
@@ -737,7 +763,8 @@ def run_ai_surface(tool: str, target: str) -> list[dict]:
         ))
     return _leftovers(
         findings, tool, base, "AI surface checks",
-        "no ai-plugin.json, openapi.json, /v1/models or /api/tags",
+        "no ai-plugin.json, openapi.json (root, /static or /api), "
+        "swagger.json, /v1/models or /api/tags",
     )
 
 
@@ -751,10 +778,56 @@ RUNNERS = {
 }
 
 
+def attach_to_engagement(
+    engagement_id: str, tool: str, target: str, findings: list[dict]
+) -> dict | None:
+    """Record this run and its findings under the run's engagement.
+
+    The engagement id comes from ``--engagement-id`` or ``ARGUS_ENGAGEMENT_ID``.
+    A failure to persist must not turn a successful scan into a failed tool, so
+    it is reported on stderr and the findings are still printed. The reason is
+    never swallowed: a silent drop is what this path exists to stop.
+    """
+    engagement_id = str(engagement_id or "").strip()
+    if not engagement_id:
+        return None
+    workers_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if workers_dir not in sys.path:
+        sys.path.insert(0, workers_dir)
+    try:
+        import importlib.util
+
+        module_path = os.path.join(workers_dir, "tools", "run_engagement.py")
+        spec = importlib.util.spec_from_file_location("argus_run_engagement", module_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {module_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        attached = module.attach_run(engagement_id, tool, target, findings)
+        print(
+            f"delegate_shim: attached {attached['findings']} finding(s) to "
+            f"engagement {engagement_id} ({attached['evidence_file']})",
+            file=sys.stderr,
+        )
+        return attached
+    except Exception as exc:  # noqa: BLE001 - the scan result is still valid
+        print(
+            f"delegate_shim: could not attach the run to engagement "
+            f"{engagement_id}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Delegate a scanner to an installed engine.")
     parser.add_argument("--tool", required=True, help="Original tool name results are attributed to")
     parser.add_argument("--target", required=True)
+    parser.add_argument(
+        "--engagement-id",
+        default=os.environ.get("ARGUS_ENGAGEMENT_ID", ""),
+        help="Engagement this run belongs to (default: ARGUS_ENGAGEMENT_ID)",
+    )
     args = parser.parse_args()
 
     if args.tool in SAST_PACKS:
@@ -767,6 +840,7 @@ def main() -> int:
         print(f"delegate_shim: no delegate for '{args.tool}'", file=sys.stderr)
         return 2
 
+    attach_to_engagement(args.engagement_id, args.tool, args.target, findings)
     print(json.dumps(findings))
     return 0
 

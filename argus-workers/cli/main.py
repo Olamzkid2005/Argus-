@@ -669,7 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
     spec_list = spec_sub.add_parser("list", help="List recorded experiences")
     spec_list.add_argument("--limit", type=_positive_int, default=50)
     spec_list.add_argument(
-        "--kind", choices=["experience", "diagnostic"], default="",
+        "--kind", choices=["experience", "diagnostic", "intent"], default="",
         help="Only records of this kind",
     )
     spec_list.add_argument(
@@ -701,7 +701,24 @@ def build_parser() -> argparse.ArgumentParser:
     spec_recall.add_argument("--json", action="store_true")
     spec_recall.add_argument("--local", action="store_true")
 
-    for _spec_sub in (spec_list, spec_show, spec_stats, spec_recall):
+    spec_remember = spec_sub.add_parser(
+        "remember",
+        help=(
+            "Record what one of the operator's phrases means (tenant knowledge, "
+            "never an authorization)"
+        ),
+    )
+    spec_remember.add_argument("--phrase", required=True, help="The words used")
+    spec_remember.add_argument(
+        "--meaning", required=True, help="What those words mean operationally"
+    )
+    spec_remember.add_argument(
+        "--engagement-id", required=True, help="Engagement that owns the tenant"
+    )
+    spec_remember.add_argument("--json", action="store_true")
+    spec_remember.add_argument("--local", action="store_true")
+
+    for _spec_sub in (spec_list, spec_show, spec_stats, spec_recall, spec_remember):
         _spec_sub.add_argument("--db", "-d", default=None, help="SQLite database path")
     for _spec_sub in (spec_list, spec_show, spec_stats):
         _spec_sub.add_argument(
