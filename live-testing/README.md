@@ -6,6 +6,14 @@ Folder for official live engagement test runs, with screenshots + backend eviden
 
 - `run-01-vulnbank-ENG-mx6pa12j-29/` — **RUN 1 (FAILED — frontend crash)** — 2026-12-02 23:31–23:39 local — target `https://www.vulnbank.org/` — got to phase 5/18 (~22% phases, 4/18 complete) before TUI fatal `TextNodeRenderable` crash. See `RUN-01-REPORT.md` inside.
 this was a manual run and it crashed
+- `run-02-vulnbank-bola-subagents-2026-12-12.md` — **RUN 2 (COMPLETE)** — 2026-12-12 00:19–01:37 — target `www.vulnbank.org` — two parallel BOLA subagents plus an upload and takeover attempt. Confirmed BOLA and a missing-auth bypass on balances and transactions, cross-account BOLA on virtual cards, and a merchant payment BOLA that exposes card data. Also found exposed `.env`, `/debug/users`, SSRF to cloud metadata and an open Werkzeug console (PIN gate held). No Argus engagement, findings or evidence were stored. The deface goal was not reached. Model: `refuseless/deepseek-v4.1-flash-abliterated` (provider Refuseless, reasoning `low`); both BOLA subagents used the same model. Four stage screenshots are stored in the run folder.
+
+### Run 2 screenshots
+
+- [00:23:05 — recon running](run-02-vulnbank-bola-subagents-2026-12-12/screenshots/01-0023-05-recon-running.jpeg)
+- [00:23:32 — explore subagent reads the crawl](run-02-vulnbank-bola-subagents-2026-12-12/screenshots/02-0023-32-explore-subagent-script-review.jpeg)
+- [00:41:38 — BOLA subagents launch](run-02-vulnbank-bola-subagents-2026-12-12/screenshots/03-0041-38-bola-subagents-launch.jpeg)
+- [01:14:23 — admin settings review (password masked)](run-02-vulnbank-bola-subagents-2026-12-12/screenshots/04-0114-23-admin-settings-review-redacted.jpeg)
 
 ## Tool-layer tests
 
