@@ -416,7 +416,90 @@ audit detects structured credentials and reports partial scans as partial.
 Not proven: unknown credential formats, binary payloads, historical WAL/backup contents, and
 future persistence paths that bypass the projector/import/storage helpers.
 
-## 11. Branch and commits
+## 11. Revision 3 — final review corrections
+
+Two remaining review findings were closed without expanding scope.
+
+### 11.1 `summary_diffs` audit coverage
+
+`session_secret-audit.ts` now selects `summary_diffs` from the session table when the column
+exists (older databases without it still scan cleanly), parses the stored array and inspects
+it with the same recursive logic used for `message.data`, `part.data`, `metadata` and
+`revert`. A credential inside `summary_diffs[i].patch` is reported against the exact session
+row and field path (e.g. `summary_diffs[0].patch`) with no value printed.
+
+### 11.2 Plain-text assignments use the structured key policy
+
+The text assignment rule no longer carries its own alias list. It captures
+`KEY[:=]value`, classifies `KEY` with `isSensitiveKey()` (the same normalized suffix rules as
+structured payloads) and masks only the value. Key names, separators, quote style and
+comments are preserved. Header keys (`Authorization`, `Proxy-Authorization`, `Cookie`,
+`Set-Cookie`) stay with their dedicated rules so the scheme word is not rewritten.
+
+Covered aliases in plain text now include `DB_PASS`, `SMTP_PASS`, `PRIVATE_KEY`,
+`SESSION_ID` alongside the earlier `password`/`token`/`secret` family. `token_count`,
+`user_id`, `page`, `status`, `compass` and `bypass` remain untouched, `pass` alone is not
+treated as a credential, and redaction stays idempotent.
+
+### 11.3 Primitive logger extras and truncation text
+
+`Log.build` now evaluates primitive (string/number/boolean) extras by key name as well as
+object-valued extras, so `{ DB_PASS: "…" }`, `{ SMTP_PASS: … }`, `{ PRIVATE_KEY: … }` and
+`{ SESSION_ID: … }` are masked in the written log line. The caller's extra object is not
+mutated.
+
+`sanitizeForDisk()` in the truncation writer keeps its structured JSON path for whole JSON
+documents and falls back to the shared text rules for everything else; the new assignment
+classifier therefore protects plain environment/config dumps written to `tool-output` while
+the in-memory preview returned to the running turn is unchanged. Because `SESSION_ID` is a
+credential-bearing key under the agreed classification, session IDs that appear as log
+extras are masked as well; this is a deliberate trade-off against log correlation.
+
+### 11.4 Revision 3 test results
+
+Commands run from the package directories, with synthetic values only:
+
+| Command | Outcome |
+| --- | --- |
+| `packages/core`: `bun test test/util/redaction.test.ts` | 27 pass, 0 fail |
+| `packages/core`: `bun test test/event.test.ts` | 23 pass, 0 fail |
+| `packages/opencode`: `bun test test/session/secret-persistence.test.ts` | 14 pass, 0 fail |
+| `packages/opencode`: `bun test test/script/session-secret-audit.test.ts` | 8 pass, 0 fail |
+| `packages/opencode`: `bun test test/util/log.test.ts test/cli/import.test.ts test/argus/unit/shared/redaction.test.ts test/argus/unit/reporting/` | 85 pass across 8 files (combined run), 0 fail |
+| `packages/opencode`: `bun test test/session/message-v2.test.ts test/session/session.test.ts --timeout 30000` | 42 pass, 0 fail |
+| `packages/opencode`: `bun test test/session/revert-compact.test.ts --timeout 120000` | 7 pass, 0 fail |
+| `packages/opencode`: `bun test test/tool/shell.test.ts --timeout 180000` | 24 pass, 0 fail (re-run in Revision 3) |
+| `packages/core` / `packages/opencode`: `bun typecheck` | clean |
+| `oxlint` on changed files | 0 errors |
+
+On-disk assertions added: log file contains `DB_PASS=__REDACTED__`, `SMTP_PASS=__REDACTED__`,
+`PRIVATE_KEY=__REDACTED__`, `SESSION_ID=__REDACTED__` and none of the synthetic values;
+truncation file contains the same masked assignments while the returned preview still holds
+the originals; audit output reports `summary_diffs[0].patch` and never the secret value.
+
+### 11.5 Revision 3 CI
+
+- PR #90 final reviewed code head `56a298a2` (three correction commits).
+- Workflow run: https://github.com/Olamzkid2005/Argus-/actions/runs/49029511643 —
+  **conclusion: success** (15 checks pass, 2 repo-configured skips, 0 failures; includes
+  `typecheck`, `lint (javascript)` and `unit (linux)`).
+- A report-only commit follows this section; it re-runs the same workflow. Its run URL and
+  conclusion are reported on PR #90 and in the delivery message.
+
+### 11.6 Revision 3 remaining limitations
+
+- Signature/key auditing remains best-effort; absence of findings does not prove absence of
+  unknown credential formats.
+- `summary_diffs` is inspected only when the column exists and rows are readable; a partial
+  scan is reported as `partial`, never as clean.
+- Headers are intentionally excluded from the generic assignment rule; a non-standard header
+  whose value is not recognizable as a token/credential is covered only by the dedicated
+  header rules and pattern matching.
+- Masking `SESSION_ID` as a log extra reduces log correlation with sessions by design.
+- Historical WAL frames, backups and previously written rows remain unmodified and
+  uninspected; the operator rotation/cleanup procedure in §8 still applies.
+
+## 12. Branch and commits
 
 - Branch: `fix/p1-session-secret-redaction` (created from verified `origin/master`,
   `c52084bd docs(readme): surface the live-testing runs on the landing page`; not merged).
@@ -426,11 +509,15 @@ future persistence paths that bypass the projector/import/storage helpers.
 - `820d7e61` — fix(core): make secret redaction JSON-aware and expand credential keys
 - `550f755b` — fix(session): redact revert diffs, import rows and JSON tool output
 - `33823419` — chore(script): make session secret audit structured and completeness-aware
+- `6e2c5382` — docs(reports): record review corrections and corrected audit coverage
+- `a00f075e` — fix(core): classify plain-text assignments with the shared key policy
+- `716a6592` — fix(tool): cover primitive log extras and plain-text truncation config
+- `56a298a2` — fix(script): audit session summary_diffs for credentials
 - Draft PR: https://github.com/Olamzkid2005/Argus-/pull/90
 - This report is the final commit on the branch; the delivery message records its SHA and the
   pushed branch head (all commits above are preserved; no force-push).
 
-## 12. Tested guarantees vs assumptions
+## 13. Tested guarantees vs assumptions
 
 Tested (asserted against stored bytes or files):
 
