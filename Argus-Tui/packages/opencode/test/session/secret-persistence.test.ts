@@ -33,6 +33,9 @@ const SUBAGENT_TOKEN = "synthetic-subagent-token"
 const JSON_SECRET = "synthetic-json-secret"
 const NESTED_JSON_SECRET = "synthetic-nested-json-secret"
 const LOG_JSON_SECRET = "synthetic-log-json-secret"
+const LOG_PRIMITIVE_SECRET = "synthetic-log-primitive-secret"
+const LOG_SESSION_SECRET = "synthetic-log-session-secret"
+const ENV_SECRET = "synthetic-env-secret"
 const SHARE_URL = "https://opncd.ai/share/Jsj3hNIW"
 const REVERT_DIFF = [
   "diff --git a/app.env b/app.env",
@@ -462,6 +465,34 @@ describe("other sink redaction", () => {
     }),
   )
 
+  truncateT.live("redacts plain-text credential assignments in persisted truncation files", () =>
+    Effect.gen(function* () {
+      const truncate = yield* Truncate.Service
+      const env = [
+        "# captured target environment",
+        `DB_PASS=${ENV_SECRET}`,
+        `SMTP_PASS=${ENV_SECRET}`,
+        `PRIVATE_KEY=${ENV_SECRET}`,
+        `SESSION_ID=${ENV_SECRET}`,
+        "PUBLIC_HOST=app.example.test",
+      ]
+      const body = [...env, ...Array.from({ length: 60 }, (_, i) => `log line ${i}`)].join("\n")
+      const result = yield* truncate.output(body, { maxLines: 20, maxBytes: 512 })
+      expect(result.truncated).toBe(true)
+      if (!result.truncated) return
+      // Live execution still sees the real captured values.
+      expect(result.content).toContain(ENV_SECRET)
+      const onDisk = yield* Effect.promise(() => Bun.file(result.outputPath).text())
+      expect(onDisk).not.toContain(ENV_SECRET)
+      expect(onDisk).toContain("DB_PASS=__REDACTED__")
+      expect(onDisk).toContain("SMTP_PASS=__REDACTED__")
+      expect(onDisk).toContain("PRIVATE_KEY=__REDACTED__")
+      expect(onDisk).toContain("SESSION_ID=__REDACTED__")
+      expect(onDisk).toContain("PUBLIC_HOST=app.example.test")
+      yield* Effect.promise(() => Bun.file(result.outputPath).delete())
+    }),
+  )
+
   storageT.live("redacts JSON documents written to the storage tree", () =>
     Effect.gen(function* () {
       const storage = yield* Storage.Service
@@ -487,12 +518,20 @@ describe("other sink redaction", () => {
     try {
       await Log.init({ print: false })
       const logger = Log.create({ service: "secret-persistence-test" })
-      logger.error("target rejected credentials", {
+      const extra = {
         headers: { Authorization: `Bearer ${BEARER}` },
         url: `https://app.example.test/cb?access_token=${SUBAGENT_TOKEN}`,
         body: { password: LOG_JSON_SECRET, nested: JSON.stringify({ DB_PASSWORD: NESTED_JSON_SECRET }) },
+        DB_PASS: LOG_PRIMITIVE_SECRET,
+        SMTP_PASS: LOG_PRIMITIVE_SECRET,
+        PRIVATE_KEY: LOG_PRIMITIVE_SECRET,
+        SESSION_ID: LOG_SESSION_SECRET,
         status: 401,
-      })
+      }
+      logger.error("target rejected credentials", extra)
+      // The caller's object is never mutated by logging.
+      expect(extra.DB_PASS).toBe(LOG_PRIMITIVE_SECRET)
+      expect(extra.SESSION_ID).toBe(LOG_SESSION_SECRET)
       let text = ""
       for (let i = 0; i < 40; i++) {
         text = await Bun.file(Log.file())
@@ -506,6 +545,12 @@ describe("other sink redaction", () => {
       expect(text).not.toContain(SUBAGENT_TOKEN)
       expect(text).not.toContain(LOG_JSON_SECRET)
       expect(text).not.toContain(NESTED_JSON_SECRET)
+      expect(text).not.toContain(LOG_PRIMITIVE_SECRET)
+      expect(text).not.toContain(LOG_SESSION_SECRET)
+      expect(text).toContain("DB_PASS=__REDACTED__")
+      expect(text).toContain("SMTP_PASS=__REDACTED__")
+      expect(text).toContain("PRIVATE_KEY=__REDACTED__")
+      expect(text).toContain("SESSION_ID=__REDACTED__")
       expect(text).toContain("401")
     } finally {
       Global.Path.log = previous

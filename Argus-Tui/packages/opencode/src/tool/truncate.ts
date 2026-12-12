@@ -35,6 +35,9 @@ function sanitizeForDisk(text: string) {
       // Not a JSON document; fall through to text redaction.
     }
   }
+  // Non-JSON text still goes through the shared rules, which classify
+  // `DB_PASS=`, `SMTP_PASS=`, `PRIVATE_KEY=` and `SESSION_ID=` assignments as
+  // credentials while leaving ordinary config keys readable.
   return redactText(text)
 }
 
