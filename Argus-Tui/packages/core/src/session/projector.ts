@@ -10,12 +10,16 @@ import { WorkspaceTable } from "../control-plane/workspace.sql"
 import { SessionMessage } from "./message"
 import { SessionMessageUpdater } from "./message-updater"
 import { MessageTable, PartTable, SessionMessageTable, SessionTable } from "./sql"
+import { redactValue } from "../util/redaction"
 import type { DeepMutable } from "../schema"
 
 type DatabaseService = Database.Interface["db"]
 
 const decodeMessage = Schema.decodeUnknownSync(SessionMessage.Message)
-const encodeMessage = Schema.encodeSync(SessionMessage.Message)
+const encodeMessageSchema = Schema.encodeSync(SessionMessage.Message)
+// The v2 session message table is a second persistence surface. Sanitize the
+// encoded copy so both tables agree on what gets stored.
+const encodeMessage = (message: SessionMessage.Message) => redactValue(encodeMessageSchema(message))
 
 type Usage = {
   cost: number
@@ -44,7 +48,8 @@ function sessionRow(info: SessionV1.SessionInfo): typeof SessionTable.$inferInse
     slug: info.slug,
     directory: info.directory,
     path: info.path,
-    title: info.title,
+    // A generated title summarizes the first prompt and can quote a credential.
+    title: redactValue(info.title),
     agent: info.agent,
     model: info.model,
     version: info.version,
@@ -52,8 +57,8 @@ function sessionRow(info: SessionV1.SessionInfo): typeof SessionTable.$inferInse
     summary_additions: info.summary?.additions,
     summary_deletions: info.summary?.deletions,
     summary_files: info.summary?.files,
-    summary_diffs: info.summary?.diffs ? [...info.summary.diffs] : undefined,
-    metadata: info.metadata,
+    summary_diffs: info.summary?.diffs ? redactValue([...info.summary.diffs]) : undefined,
+    metadata: info.metadata ? redactValue(info.metadata) : undefined,
     cost: info.cost ?? 0,
     tokens_input: (info.tokens ?? { input: 0 }).input,
     tokens_output: (info.tokens ?? { output: 0 }).output,
@@ -73,12 +78,14 @@ function messageData(
   info: (typeof SessionV1.Event.MessageUpdated.Type)["data"]["info"],
 ): typeof MessageTable.$inferInsert.data {
   const { id: _, sessionID: __, ...rest } = info
-  return rest as DeepMutable<typeof rest>
+  // Redact on the copy that reaches the database. The event payload and every
+  // in-memory consumer keep the original values.
+  return redactValue(rest) as DeepMutable<typeof rest>
 }
 
 function partData(part: (typeof SessionV1.Event.PartUpdated.Type)["data"]["part"]): typeof PartTable.$inferInsert.data {
   const { id: _, messageID: __, sessionID: ___, ...rest } = part
-  return rest as DeepMutable<typeof rest>
+  return redactValue(rest) as DeepMutable<typeof rest>
 }
 
 function applyUsage(

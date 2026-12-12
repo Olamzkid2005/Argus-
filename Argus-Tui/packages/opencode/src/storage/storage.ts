@@ -4,6 +4,7 @@ import { Global } from "@opencode-ai/core/global"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Effect, Exit, Layer, Option, RcMap, Schema, Context, TxReentrantLock } from "effect"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
+import { redactValue } from "@opencode-ai/core/util/redaction"
 import { Git } from "@/git"
 
 const log = Log.create({ service: "storage" })
@@ -250,8 +251,11 @@ export const layer = Layer.effect(
     const wrap = <A>(target: string, body: Effect.Effect<A, FSUtil.Error>) =>
       body.pipe(Effect.catchIf(missing, () => fail(target)))
 
+    // Every JSON document in the storage tree (session diffs, snapshots and
+    // project metadata) is a persistence boundary. Redact the serialized copy;
+    // callers keep the value they passed in.
     const writeJson = Effect.fnUntraced(function* (target: string, content: unknown) {
-      yield* fs.writeWithDirs(target, JSON.stringify(content, null, 2))
+      yield* fs.writeWithDirs(target, JSON.stringify(redactValue(content), null, 2))
     })
 
     const withResolved = <A, E>(

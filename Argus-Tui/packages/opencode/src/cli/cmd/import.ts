@@ -5,6 +5,7 @@ import { MessageV2 } from "../../session/message-v2"
 import { CliError, effectCmd } from "../effect-cmd"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionTable, MessageTable, PartTable } from "@opencode-ai/core/session/sql"
+import { redactValue } from "@opencode-ai/core/util/redaction"
 import { InstanceRef } from "@/effect/instance-ref"
 import { ShareNext } from "@/share/share-next"
 import { EOL } from "os"
@@ -176,7 +177,11 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
     directory: ctx.directory,
     path: path.relative(path.resolve(ctx.worktree), ctx.directory).replaceAll("\\", "/"),
   }) as Session.Info
-  const row = Session.toRow(info)
+  const row = {
+    ...Session.toRow(info),
+    title: redactValue(info.title),
+    metadata: info.metadata === undefined ? undefined : redactValue(info.metadata),
+  }
   yield* db
     .insert(SessionTable)
     .values(row)
@@ -196,7 +201,9 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
         id,
         session_id: row.id,
         time_created: msgInfo.time?.created ?? Date.now(),
-        data: msgData as never,
+        // Import is a persistence boundary too: a bundle written by an older
+        // build may still contain secrets.
+        data: redactValue(msgData) as never,
       })
       .onConflictDoNothing()
       .run()
@@ -211,7 +218,7 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
           id: partId,
           message_id: messageID,
           session_id: row.id,
-          data: partData,
+          data: redactValue(partData),
         })
         .onConflictDoNothing()
         .run()

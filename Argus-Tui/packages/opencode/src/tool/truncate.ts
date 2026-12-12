@@ -7,6 +7,7 @@ import { evaluate } from "@/permission/evaluate"
 import { Config } from "@/config/config"
 import { Identifier } from "../id/id"
 import * as Log from "@opencode-ai/core/util/log"
+import { redactText } from "@opencode-ai/core/util/redaction"
 import { ToolID } from "./schema"
 import { TRUNCATION_DIR } from "./truncation-dir"
 
@@ -66,10 +67,14 @@ export const layer = Layer.effect(
       }
     })
 
+    // Truncation files outlive the turn (7-day retention) and are readable by
+    // later Read/Grep calls. Redact before writing so the overflow copy cannot
+    // become a plaintext secret archive. The in-memory preview returned to the
+    // caller is left untouched.
     const write = Effect.fn("Truncate.write")(function* (text: string) {
       const file = path.join(TRUNCATION_DIR, ToolID.ascending())
       yield* fs.ensureDir(TRUNCATION_DIR).pipe(Effect.orDie)
-      yield* fs.writeFileString(file, text).pipe(Effect.orDie)
+      yield* fs.writeFileString(file, redactText(text)).pipe(Effect.orDie)
       return file
     })
 
