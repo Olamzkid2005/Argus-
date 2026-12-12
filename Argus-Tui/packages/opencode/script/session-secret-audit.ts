@@ -203,7 +203,9 @@ function scanDatabase(file: string) {
 
     if (tables.has("session")) {
       const columns = tableColumns(db, "session")
-      const selected = ["title", "metadata", "revert", "share_url"].filter((column) => columns.has(column))
+      const selected = ["title", "metadata", "revert", "summary_diffs", "share_url"].filter((column) =>
+        columns.has(column),
+      )
       const projection = ["id", ...selected].join(", ")
       const rows = db.query(`SELECT ${projection} FROM session`).iterate() as Iterable<Record<string, string | null>>
       for (const row of rows) {

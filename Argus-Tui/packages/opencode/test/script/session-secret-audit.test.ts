@@ -9,6 +9,7 @@ const JSON_SECRET = "synthetic-audit-json-secret"
 const NESTED_SECRET = "synthetic-audit-nested-secret"
 const REVERT_SECRET = "synthetic-audit-revert-secret"
 const FILE_SECRET = "synthetic-audit-file-secret"
+const SUMMARY_SECRET = "synthetic-audit-summary-secret"
 
 const script = path.join(import.meta.dir, "../../script/session-secret-audit.ts")
 const packageDir = path.join(import.meta.dir, "../..")
@@ -65,7 +66,9 @@ function makeDatabase(dir: string) {
   const db = new Database(path.join(dir, "opencode.db"))
   db.run("CREATE TABLE message (id text primary key, data text)")
   db.run("CREATE TABLE part (id text primary key, data text)")
-  db.run("CREATE TABLE session (id text primary key, title text, metadata text, revert text, share_url text)")
+  db.run(
+    "CREATE TABLE session (id text primary key, title text, metadata text, revert text, summary_diffs text, share_url text)",
+  )
   return db
 }
 
@@ -81,11 +84,12 @@ describe("session secret audit", () => {
       "prt_1",
       JSON.stringify({ type: "tool", state: { input: { api_token: NESTED_SECRET } } }),
     ])
-    db.run("INSERT INTO session VALUES (?, ?, ?, ?, ?)", [
+    db.run("INSERT INTO session VALUES (?, ?, ?, ?, ?, ?)", [
       "ses_1",
       "rotate",
       JSON.stringify({ DB_PASSWORD: JSON_SECRET }),
       JSON.stringify({ messageID: "msg_1", snapshot: "snap-1", diff: `+DB_PASSWORD=${REVERT_SECRET}` }),
+      JSON.stringify([{ file: "app.env", additions: 1, deletions: 0, patch: `+DB_PASS=${SUMMARY_SECRET}` }]),
       "https://opncd.ai/share/Jsj3hNIW",
     ])
     db.close()
@@ -104,15 +108,37 @@ describe("session secret audit", () => {
     expect(result.json.categories["structured-credential"]).toBeGreaterThanOrEqual(4)
     expect(result.json.categories["credential-assignment"]).toBeGreaterThanOrEqual(1)
     expect(result.json.findings.some((item) => item.field === "revert.diff")).toBe(true)
+    expect(result.json.findings.some((item) => item.field === "summary_diffs[0].patch")).toBe(true)
+    expect(result.json.categories["credential-assignment"]).toBeGreaterThanOrEqual(2)
     expect(result.json.share_tokens).toHaveLength(1)
     expect(result.json.share_tokens[0]?.classification).toBe("access-bearing-read-token")
     expect(result.json.databases[0]?.active_rows_scanned).toBe(3)
     expect(result.json.databases[0]?.wal.scanned).toBe(false)
     expect(result.json.databases[0]?.wal.note).toContain("NOT inspected")
     // Never print secret values.
-    for (const secret of [JSON_SECRET, NESTED_SECRET, REVERT_SECRET, FILE_SECRET]) {
+    for (const secret of [JSON_SECRET, NESTED_SECRET, REVERT_SECRET, FILE_SECRET, SUMMARY_SECRET]) {
       expect(result.stdout).not.toContain(secret)
     }
+  })
+
+  test("stays complete against an older session table without summary_diffs", async () => {
+    const dir = await tmpdir()
+    const db = new Database(path.join(dir, "opencode.db"))
+    db.run("CREATE TABLE session (id text primary key, title text, metadata text, revert text, share_url text)")
+    db.run("INSERT INTO session VALUES (?, ?, ?, ?, ?)", [
+      "ses_old",
+      "legacy",
+      JSON.stringify({ status: 200 }),
+      null,
+      null,
+    ])
+    db.close()
+
+    const result = audit(dir)
+    expect(result.code).toBe(0)
+    expect(result.json.status).toBe("complete")
+    expect(result.json.findings).toEqual([])
+    expect(result.json.databases[0]?.active_rows_scanned).toBe(1)
   })
 
   test("reports a missing data directory as a partial scan", async () => {
