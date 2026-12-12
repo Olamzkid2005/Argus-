@@ -11,6 +11,7 @@ import { SessionMessage } from "./message"
 import { SessionMessageUpdater } from "./message-updater"
 import { MessageTable, PartTable, SessionMessageTable, SessionTable } from "./sql"
 import type { DeepMutable } from "../schema"
+import { PROCESS_PID, PROCESS_START, PROCESS_TOKEN } from "../util/process-identity"
 
 type DatabaseService = Database.Interface["db"]
 
@@ -74,6 +75,29 @@ function messageData(
 ): typeof MessageTable.$inferInsert.data {
   const { id: _, sessionID: __, ...rest } = info
   return rest as DeepMutable<typeof rest>
+}
+
+/**
+ * The owner lease a part write should carry, or undefined to leave it alone.
+ *
+ * - in-flight tool part → this process, unless a lease already exists (see the
+ *   caller: re-claiming would let a second instance adopt a live part);
+ * - completed/failed tool part → released (nulls), so a finished part can never
+ *   be reclaimed by recovery;
+ * - anything else → untouched.
+ */
+function partOwner(
+  part: (typeof SessionV1.Event.PartUpdated.Type)["data"]["part"],
+  existingOwner: string | null,
+): Partial<typeof PartTable.$inferInsert> | undefined {
+  if (part.type !== "tool") return undefined
+  const status = part.state.status
+  if (status === "completed" || status === "error") {
+    return { owner_token: null, owner_pid: null, owner_start: null }
+  }
+  if (status !== "pending" && status !== "running") return undefined
+  if (existingOwner) return undefined
+  return { owner_token: PROCESS_TOKEN, owner_pid: PROCESS_PID, owner_start: PROCESS_START }
 }
 
 function partData(part: (typeof SessionV1.Event.PartUpdated.Type)["data"]["part"]): typeof PartTable.$inferInsert.data {
@@ -349,10 +373,27 @@ export const layer = Layer.effectDiscard(
         const sessionID = event.data.part.sessionID
         const data = partData(event.data.part)
         const row = yield* db.select().from(PartTable).where(eq(PartTable.id, id)).get().pipe(Effect.orDie)
+
+        // Claim/release ownership of an in-flight tool part (migration
+        // 20261212000000). Recovery in another process uses these columns to
+        // tell "another Argus is still working" from "the owner is gone".
+        //
+        // A row that already names an owner keeps it while it stays in flight:
+        // only the owning process publishes these events, and re-claiming would
+        // let a second instance adopt and then interrupt it. A terminal state
+        // releases the lease so nothing can reclaim a finished part.
+        const owner = partOwner(event.data.part, row?.owner_token ?? null)
         yield* db
           .insert(PartTable)
-          .values({ id, message_id: messageID, session_id: sessionID, time_created: event.data.time, data })
-          .onConflictDoUpdate({ target: PartTable.id, set: { data } })
+          .values({
+            id,
+            message_id: messageID,
+            session_id: sessionID,
+            time_created: event.data.time,
+            data,
+            ...(owner ?? {}),
+          })
+          .onConflictDoUpdate({ target: PartTable.id, set: { data, ...(owner ?? {}) } })
           .run()
           .pipe(Effect.orDie)
         const previous = row && usage(row.data)

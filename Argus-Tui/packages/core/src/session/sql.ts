@@ -85,6 +85,12 @@ export const PartTable = sqliteTable(
     session_id: text().$type<SessionSchema.ID>().notNull(),
     ...Timestamps,
     data: text({ mode: "json" }).notNull().$type<V1PartData>(),
+    // Which process owns an in-flight tool part (BUG-005/migration
+    // 20261212000000). Cross-process recovery must never interrupt a live
+    // owner's task, and a pid alone cannot prove an owner is still alive.
+    owner_token: text(),
+    owner_pid: integer(),
+    owner_start: text(),
   },
   (table) => [
     index("part_message_id_id_idx").on(table.message_id, table.id),
