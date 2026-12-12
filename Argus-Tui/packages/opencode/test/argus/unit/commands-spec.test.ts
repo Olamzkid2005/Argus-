@@ -11,7 +11,20 @@ function fakeExecutor(output: string, calls: Call[]) {
   }
 }
 
-afterEach(() => setSpecExecutor(undefined))
+// The command adds --local (and the run's engagement) from the process
+// environment. Pin it so the assertion does not depend on the machine: no
+// DATABASE_URL, no recorded engagement.
+const ENV_KEYS = ["DATABASE_URL", "ARGUS_ENGAGEMENT_ID", "ARGUS_DATA_DIR", "ARGUS_RUN_DB", "ARGUS_LOCAL_DB"]
+const savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]))
+for (const key of ENV_KEYS) delete process.env[key]
+
+afterEach(() => {
+  setSpecExecutor(undefined)
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key]
+    else process.env[key] = savedEnv[key]
+  }
+})
 
 describe("/spec command", () => {
   it("delegates to the Python SPEC CLI instead of reading SQLite itself", async () => {
@@ -20,7 +33,7 @@ describe("/spec command", () => {
     await specCommand("list", "/usr/bin/python3")
     expect(calls).toHaveLength(1)
     expect(calls[0].python).toBe("/usr/bin/python3")
-    expect(calls[0].args).toEqual(["-m", "cli.main", "spec", "list", "--json"])
+    expect(calls[0].args).toEqual(["-m", "cli.main", "spec", "list", "--json", "--local"])
   })
 
   it("renders the rows the backend returned", async () => {
@@ -105,8 +118,44 @@ describe("/spec command", () => {
       "spec",
       "list",
       "--json",
+      "--local",
       "--engagement-id",
       "ENG-1",
     ])
+  })
+
+  it("names the run's engagement when the operator does not", async () => {
+    process.env.ARGUS_ENGAGEMENT_ID = "RUN-ENG"
+    const calls: Call[] = []
+    setSpecExecutor(fakeExecutor("[]", calls))
+    await specCommand("list", "/usr/bin/python3")
+    expect(calls[0].args).toEqual([
+      "-m",
+      "cli.main",
+      "spec",
+      "list",
+      "--json",
+      "--local",
+      "--engagement-id",
+      "RUN-ENG",
+    ])
+  })
+
+  it("keeps the operator's engagement id over the run's", async () => {
+    process.env.ARGUS_ENGAGEMENT_ID = "RUN-ENG"
+    const calls: Call[] = []
+    setSpecExecutor(fakeExecutor("[]", calls))
+    await specCommand("list --engagement-id ENG-1", "/usr/bin/python3")
+    expect(calls[0].args.filter((arg) => arg === "--engagement-id")).toHaveLength(1)
+    expect(calls[0].args).toContain("ENG-1")
+    expect(calls[0].args).not.toContain("RUN-ENG")
+  })
+
+  it("drops --local when a PostgreSQL backend is configured", async () => {
+    process.env.DATABASE_URL = "postgresql://example/argus"
+    const calls: Call[] = []
+    setSpecExecutor(fakeExecutor("[]", calls))
+    await specCommand("list", "/usr/bin/python3")
+    expect(calls[0].args).toEqual(["-m", "cli.main", "spec", "list", "--json"])
   })
 })
