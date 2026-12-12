@@ -93,6 +93,17 @@ Inside the interactive TUI (launched with `argus` or `bun dev`):
 
 Natural language also works — type `"assess https://example.com"` or `"find vulnerabilities in example.com"`.
 
+## Live testing
+
+Official live engagement runs against `www.vulnbank.org`, with screenshots and
+backend evidence. Facts only — no credentials are recorded.
+
+- [live-testing/](live-testing/README.md) — run index
+  - **Run 1 (failed):** TUI fatal `TextNodeRenderable` crash at phase 5/18.
+  - **Run 2 (complete):** two parallel BOLA subagents plus upload/takeover — confirmed cross-account BOLA on balances, transactions and virtual cards, a merchant payment BOLA exposing card data, missing-auth bypass, exposed `.env`, `/debug/users`, SSRF to cloud metadata and an open Werkzeug console. No engagement, findings or evidence were stored; deface goal not reached.
+- [Run 2 report](live-testing/run-02-vulnbank-bola-subagents-2026-12-12.md) — full session notes and screenshots.
+- [docs/live-testing/](docs/live-testing/README.md) — session logs and recon artifacts.
+
 ## Architecture
 
 ```
