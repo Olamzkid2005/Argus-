@@ -16,9 +16,10 @@ Base: `origin/master` at `573552bd`
 - Priority: P2
 - Reproduction: confirmed from the run artifact. Tool output claims a clean negative after probing only 4 paths.
 - Root cause: `argus-workers/tools/scripts/delegate_shim.py` `AI_PATHS` contains only `/.well-known/ai-plugin.json`, `/openapi.json`, `/v1/models`, `/api/tags`. No discovery from the page, and no common spec locations such as `/static/openapi.json`.
-- Fix: not started.
-- Regression test: not written.
-- Status: OPEN
+- Fix: `AI_PATHS` now probes `/static/openapi.json`, `/api/openapi.json` and `/swagger.json` in addition to the four original paths; the negative message names every path checked. Commit `4ccef5af`.
+- Regression test: `tests/test_delegate_shim.py::test_ai_surface_finds_static_openapi_spec`.
+- Validation: `pytest tests/test_delegate_shim.py -k ai_surface -q` → 4 passed, 67 deselected. Not yet retested in a live run.
+- Status: NEEDS OPERATOR RETEST
 
 ### BUG-002 — testssl reports a clean negative when no handshake occurred
 
@@ -51,8 +52,22 @@ Base: `origin/master` at `573552bd`
 - Category: EVIDENCE
 - Priority: P1
 - Reproduction: confirmed. `~/.argus/evidence` does not exist; the reports carry no artifact IDs; the run has no engagement ID.
-- Root cause: not established. The TUI recon path is not the assessment path, so it does not create an engagement.
-- Fix: not started. Needs a scoped design decision before code.
+- Root cause: `/assess` creates an engagement, but the free-form run path executes every native tool as a bare subprocess. `src/tool/argus-tools.ts` built the child environment with no engagement id, and `delegate_shim.py` printed its findings and exited — nothing stored them, and nothing wrote evidence.
+- Fix: one engagement per run, created once per target and reused. New `src/argus/engagement/run-context.ts` opens it in the Python store (`tools/run_engagement.py`: `engagements` row with `org_id`, same file the CLI and SPEC tenant resolver read) and records the id in `<data>/run-engagement.json`. `argus-tools.ts` passes `--engagement-id` to `delegate_shim.py`/`run_agent_tool.py` and `ARGUS_ENGAGEMENT_ID` to every child. `delegate_shim.py` accepts `--engagement-id` (defaults to `ARGUS_ENGAGEMENT_ID`) and, in `attach_to_engagement`, writes the run's full output to `<data>/evidence/<engagement>/<tool>-<utc>.json`, adds `evidence_file` to each finding, and upserts the findings into the same engagement. A persistence failure is reported on stderr and never turns a completed scan into a failed tool. `/spec` now runs the CLI in `--local` mode and names the run's engagement, so the tenant resolves instead of returning "a tenant context is required".
+- Regression test: `tests/test_run_engagement.py` — one engagement reused, findings and evidence file stored, tenant resolves to `local`, and `delegate_shim.py` attaches through the CLI flag.
+- Validation: `pytest tests/test_run_engagement.py -q` → 4 passed. Chain check on a temp store: `tools/run_engagement.py` created the engagement, `delegate_shim.py --tool ai-surface --engagement-id` stored 1 finding plus its evidence file, and `cli.main spec list --local --engagement-id` exited 0 with `[]`. `bun build` of the three changed TS files succeeded. The TS typecheck script (`tsgo --noEmit`) cannot run in this environment: the installed tsgo rejects `-noEmit`. Not yet retested in a live TUI run.
+- Limit: `/spec` now has a tenant, but the catalogue stays empty until the run writes a SPEC experience. The free-form path still does not call the learning loop, so it prints "No experiences recorded yet".
+- Status: NEEDS OPERATOR RETEST
+
+### BUG-006 — `/spec` surfaces a `<frozen runpy>` warning
+
+- Reported: 2026-12-12 (operator ran `/spec list`)
+- Symptom: the command succeeds but stderr carries `RuntimeWarning: 'cli.main' found in sys.modules after import of package 'cli', but prior to execution of 'cli.main'`.
+- Category: UX
+- Priority: P4
+- Reproduction: `python3 -m cli.main spec list --json` from `argus-workers`.
+- Root cause: `cli/__init__.py` imports `cli.main` (or a module that does), so `runpy` warns before running the module.
+- Fix: not started. The warning is harmless but it reaches the operator as noise.
 - Status: OPEN
 
 ### BUG-005 — task part stays running after the app closes
