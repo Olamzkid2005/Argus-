@@ -184,6 +184,18 @@ class ToolRunner:
             self._authority = MISSING_SCOPE
             return self._authority
 
+        # Local mode has no PostgreSQL engagement by design; reading one would
+        # raise a local-mode error. That is the same known absence (the run
+        # scope applies), not an unreadable authority.
+        try:
+            from database.connection import local_mode_active
+
+            if local_mode_active():
+                self._authority = MISSING_SCOPE
+                return self._authority
+        except Exception:  # noqa: BLE001 - an unreadable flag is not a decision
+            pass
+
         try:
             repo = EngagementRepository(connection=self.connection_string)
             engagement = repo.find_by_id(self.engagement_id)

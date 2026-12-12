@@ -121,6 +121,18 @@ class EngagementService:
 
         from database.connection import db_cursor
 
+        # Local mode keeps its state in SQLite and has no PostgreSQL engagement
+        # by design. That is a known absence (the published run scope applies),
+        # not an outage: treating it as `unavailable` would deny every local run
+        # and deny the legacy engagement policy its scope-derived rules.
+        try:
+            from database.connection import local_mode_active
+
+            if local_mode_active():
+                return MISSING_SCOPE
+        except Exception:  # noqa: BLE001 - an unreadable flag is not a decision
+            pass
+
         try:
             with db_cursor() as cursor:
                 cursor.execute(
