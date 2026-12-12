@@ -27,6 +27,8 @@ export type SecretKind =
   | "connection-string"
   | "url-credential"
   | "bearer"
+  | "structured-credential"
+  | "share-url"
 
 type Rule = {
   kind: SecretKind
@@ -40,6 +42,20 @@ function maskCookiePairs(value: string) {
   })
 }
 
+function keyFromMember(prefix: string) {
+  const raw = prefix.replace(/\s*:\s*$/, "").trim()
+  if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+    return raw.slice(1, -1).replace(/\\(["'\\])/g, "$1")
+  }
+  return raw
+}
+
+function maskJsonValue(value: string) {
+  if (value.startsWith('"')) return `"${PLACEHOLDER}"`
+  if (value.startsWith("'")) return `'${PLACEHOLDER}'`
+  return PLACEHOLDER
+}
+
 // Order matters: specific credential shapes run before the generic ones so the
 // diagnostic placeholder names the right category.
 const RULES: ReadonlyArray<Rule> = [
@@ -47,6 +63,25 @@ const RULES: ReadonlyArray<Rule> = [
     kind: "private-key",
     pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/gi,
     replacement: "__REDACTED_PRIVATE_KEY__",
+  },
+  // JSON-shaped content: mask the value of a credential-named member while
+  // keeping the member name and the surrounding document intact. This catches
+  // payloads captured as text (API/tool responses, log extras, truncation files)
+  // where the structure was serialized before redaction could see it.
+  {
+    kind: "structured-credential",
+    pattern: /((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,{}[]\s]+)/g,
+    replacement: (match, prefix, value) => {
+      if (!isSensitiveKey(keyFromMember(prefix))) return match
+      return prefix + maskJsonValue(value)
+    },
+  },
+  // Access-bearing share links: the slug is a read capability; keep the origin
+  // and path visible but never persist or log the token itself.
+  {
+    kind: "share-url",
+    pattern: /\b(https?:\/\/[^\s/"']+\/(?:share|s)\/)[A-Za-z0-9_-]+/g,
+    replacement: "$1__REDACTED_SHARE_TOKEN__",
   },
   {
     kind: "authorization",
@@ -172,10 +207,9 @@ export function redactText(input: string): string {
 export function detectSecrets(input: string): SecretKind[] {
   if (!input) return []
   const found = new Set<SecretKind>()
-  for (const rule of RULES) {
-    rule.pattern.lastIndex = 0
-    if (rule.pattern.test(input)) found.add(rule.kind)
-  }
+  // A rule "fires" only when it actually changes the text; a key-aware rule
+  // matches every JSON member, so `.test()` alone would produce false positives.
+  for (const rule of RULES) if (applyRule(rule, input) !== input) found.add(rule.kind)
   return [...found]
 }
 
@@ -191,6 +225,7 @@ const SENSITIVE_KEYS = new Set([
   "pwd",
   "passphrase",
   "secret",
+  "secretkey",
   "clientsecret",
   "apikey",
   "xapikey",
@@ -210,6 +245,10 @@ const SENSITIVE_KEYS = new Set([
   "connectionstring",
   "databaseurl",
   "dburl",
+  "dbpass",
+  "pgpassword",
+  "smtppass",
+  "accesskey",
   "awsaccesskeyid",
   "awssecretaccesskey",
   "secretaccesskey",
@@ -218,6 +257,33 @@ const SENSITIVE_KEYS = new Set([
   "smtppassword",
 ])
 
+// Keys that end with a credential-looking suffix but are ordinary identifiers.
+// `compass`/`bypass` must not be treated as passwords, and `token_count` must
+// not be treated as a token.
+const BENIGN_KEYS = new Set(["pass", "compass", "bypass", "surpass", "underpass", "trespass"])
+
+// Normalized suffix strategy so DB_PASSWORD, MYSQL_ROOT_PASSWORD, API_TOKEN,
+// CLIENT_SECRET, PRIVATE_KEY, REFRESH_TOKEN or SESSION_ID are recognized
+// without listing every combination. `tokencount`, `userid`, `page` and
+// `status` do not end with any of these.
+const SENSITIVE_KEY_SUFFIXES = [
+  "password",
+  "passwd",
+  "passphrase",
+  "secret",
+  "secretkey",
+  "token",
+  "apikey",
+  "accesskey",
+  "accesskeyid",
+  "privatekey",
+  "credential",
+  "credentials",
+  "sessionid",
+  "sessid",
+  "pass",
+]
+
 const MAX_DEPTH = 64
 
 function isScalar(value: unknown) {
@@ -225,7 +291,11 @@ function isScalar(value: unknown) {
 }
 
 export function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEYS.has(key.toLowerCase().replace(/[^a-z0-9]/g, ""))
+  const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, "")
+  if (!normalized) return false
+  if (SENSITIVE_KEYS.has(normalized)) return true
+  if (BENIGN_KEYS.has(normalized)) return false
+  return SENSITIVE_KEY_SUFFIXES.some((suffix) => normalized.endsWith(suffix))
 }
 
 function redactError(error: Error, depth: number, seen: WeakSet<object>): Record<string, unknown> {

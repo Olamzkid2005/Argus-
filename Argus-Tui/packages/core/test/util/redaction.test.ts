@@ -4,9 +4,7 @@ import { detectSecrets, isSensitiveKey, redactText, redactValue } from "../../sr
 describe("redactText", () => {
   test("redacts authorization and proxy authorization headers", () => {
     expect(redactText("Authorization: Bearer synthetic-token-value")).toBe("Authorization: Bearer __REDACTED__")
-    expect(redactText('"Proxy-Authorization": "Basic dXNlcjpwYXNz"')).toBe(
-      '"Proxy-Authorization": "Basic __REDACTED__"',
-    )
+    expect(redactText('"Proxy-Authorization": "Basic dXNlcjpwYXNz"')).toBe('"Proxy-Authorization": "__REDACTED__"')
     expect(redactText("Authorization: ApiKey synthetic-value")).toBe("Authorization: ApiKey __REDACTED__")
   })
 
@@ -133,5 +131,97 @@ describe("redactValue", () => {
     expect(isSensitiveKey("aws_secret_access_key")).toBe(true)
     expect(isSensitiveKey("token_count")).toBe(false)
     expect(isSensitiveKey("keyboard")).toBe(false)
+  })
+})
+
+describe("JSON-shaped content", () => {
+  test("masks quoted JSON credential members and keeps the document shape", () => {
+    expect(redactText('{"password":"synthetic-secret"}')).toBe('{"password":"__REDACTED__"}')
+    expect(redactText('{"DB_PASSWORD":"synthetic-db-secret","user":"operator"}')).toBe(
+      '{"DB_PASSWORD":"__REDACTED__","user":"operator"}',
+    )
+    expect(redactText('{"api_token":"synthetic-api-token"}')).toBe('{"api_token":"__REDACTED__"}')
+  })
+
+  test("masks nested credential objects", () => {
+    expect(redactText('{"nested":{"credentials":{"password":"synthetic","username":"operator"}}}')).toBe(
+      '{"nested":{"credentials":{"password":"__REDACTED__","username":"operator"}}}',
+    )
+    expect(redactText('{"list":[{"token":"synthetic"}]}')).toBe('{"list":[{"token":"__REDACTED__"}]}')
+  })
+
+  test("masks JSON inside an HTTP response body", () => {
+    const response = 'HTTP/1.1 200 OK\nContent-Type: application/json\n\n{"access_token":"synthetic","page":2}'
+    expect(redactText(response)).toBe(
+      'HTTP/1.1 200 OK\nContent-Type: application/json\n\n{"access_token":"__REDACTED__","page":2}',
+    )
+  })
+
+  test("keeps ordinary JSON members and scalar types", () => {
+    const text = '{"token_count":42,"user_id":7,"page":2,"status":200,"endpoint":"/v1/users/42"}'
+    expect(redactText(text)).toBe(text)
+    expect(detectSecrets(text)).toEqual([])
+  })
+
+  test("redacts access-bearing share URLs in text", () => {
+    expect(redactText("see https://opncd.ai/share/Jsj3hNIW for details")).toBe(
+      "see https://opncd.ai/share/__REDACTED_SHARE_TOKEN__ for details",
+    )
+  })
+})
+
+describe("structured credential keys", () => {
+  const credentialKeys = [
+    "DB_PASSWORD",
+    "DB_PASS",
+    "PGPASSWORD",
+    "MYSQL_ROOT_PASSWORD",
+    "REDIS_PASSWORD",
+    "SMTP_PASS",
+    "SMTP_PASSWORD",
+    "API_TOKEN",
+    "CLIENT_SECRET",
+    "SECRET_KEY",
+    "PRIVATE_KEY",
+    "ACCESS_KEY",
+    "REFRESH_TOKEN",
+    "AUTH_TOKEN",
+    "SESSION_ID",
+  ]
+
+  test("recognizes environment-style credential names", () => {
+    for (const key of credentialKeys) expect(isSensitiveKey(key)).toBe(true)
+  })
+
+  test("does not treat ordinary identifiers as credentials", () => {
+    for (const key of ["token_count", "user_id", "page", "status", "compass", "bypass", "keyboard", "public_key"]) {
+      expect(isSensitiveKey(key)).toBe(false)
+    }
+  })
+
+  test("masks each credential property in a structured payload", () => {
+    for (const key of credentialKeys) {
+      const output = redactValue({ [key]: "synthetic-opaque", endpoint: "/v1/users/42", status: 200 }) as Record<
+        string,
+        unknown
+      >
+      expect(output[key]).toBe("__REDACTED__")
+      expect(output.endpoint).toBe("/v1/users/42")
+      expect(output.status).toBe(200)
+    }
+  })
+
+  test("does not mask ordinary structured identifiers", () => {
+    const input = { token_count: 42, user_id: 7, page: 2, status: 200, endpoint: "/v1/users/42" }
+    expect(redactValue(input)).toEqual(input)
+  })
+
+  test("sanitizes nested JSON credential fields inside error bodies", () => {
+    const error = new Error("upstream failed")
+    error.cause = { responseBody: '{"DB_PASSWORD":"synthetic-error-secret","status":500}' }
+    const output = redactValue({ error }) as unknown as { error: { cause: { responseBody: string } } }
+    expect(output.error.cause.responseBody).not.toContain("synthetic-error-secret")
+    expect(output.error.cause.responseBody).toContain("__REDACTED__")
+    expect(output.error.cause.responseBody).toContain("500")
   })
 })

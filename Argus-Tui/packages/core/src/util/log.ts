@@ -6,7 +6,7 @@ import { createWriteStream } from "fs"
 import * as Global from "../global"
 import { Schema } from "effect"
 import { Glob } from "./glob"
-import { redactText } from "./redaction"
+import { redactText, redactValue } from "./redaction"
 
 export const Level = Schema.Literals(["DEBUG", "INFO", "WARN", "ERROR"]).annotate({
   identifier: "LogLevel",
@@ -130,8 +130,10 @@ export function create(tags?: Record<string, any>) {
       .filter(([_, value]) => value !== undefined && value !== null)
       .map(([key, value]) => {
         const prefix = `${key}=`
-        if (value instanceof Error) return prefix + formatError(value)
-        if (typeof value === "object") return prefix + JSON.stringify(value)
+        // Structured extras are sanitized before serialization so a credential
+        // under a JSON key cannot escape the text rules.
+        if (value instanceof Error) return prefix + redactText(formatError(value))
+        if (typeof value === "object") return prefix + JSON.stringify(redactValue(value))
         return prefix + value
       })
       .join(" ")
