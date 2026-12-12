@@ -114,9 +114,19 @@ class EngagementService:
         attempted and the answer is ``missing`` — the local run scope then
         applies exactly as before.
         """
+        import os
+
         from utils.validation import is_uuid
 
         if not is_uuid(engagement_id):
+            return MISSING_SCOPE
+
+        # No PostgreSQL is configured: this deployment keeps its state in SQLite
+        # (local/offline runs) and therefore has no engagement record to read.
+        # That is a known absence — the published run scope applies — not an
+        # outage, which would deny every local run and every tool that asks the
+        # engagement policy.
+        if not os.getenv("DATABASE_URL"):
             return MISSING_SCOPE
 
         from database.connection import db_cursor

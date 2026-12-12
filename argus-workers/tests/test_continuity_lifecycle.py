@@ -313,8 +313,10 @@ def test_unavailable_authority_stops_the_resume(continuity_env, monkeypatch):
     def broken(_engagement_id):
         raise RuntimeError("connection refused")
 
+    # The record API is the authority every reader uses; patching the older
+    # convenience wrapper would no longer reach the resume decision.
     monkeypatch.setattr(
-        EngagementService, "load_authorized_scope", staticmethod(broken)
+        EngagementService, "load_authorized_scope_record", staticmethod(broken)
     )
     blocked = start(new_worker(), engagement_id=eid, continuity_id=cid)
 
