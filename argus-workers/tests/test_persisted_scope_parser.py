@@ -139,6 +139,12 @@ class _FakeCursor:
 def _patch_cursor(monkeypatch, cursor):
     import database.connection as connection
 
+    # The reader treats "no PostgreSQL configured" as a known absence before it
+    # opens a connection, so a job without DATABASE_URL never reaches the query.
+    # These tests are about what the reader does with a configured database, so
+    # give it one and then hand back the fake cursor.
+    monkeypatch.setenv("DATABASE_URL", "postgresql://test@localhost:5432/argus_test")
+    monkeypatch.setattr(connection, "local_mode_active", lambda: False)
     monkeypatch.setattr(connection, "db_cursor", lambda *a, **k: cursor)
     return cursor
 
