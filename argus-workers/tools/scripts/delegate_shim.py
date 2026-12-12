@@ -739,6 +739,9 @@ def run_wpscan(tool: str, target: str) -> list[dict]:
 AI_PATHS = (
     ("/.well-known/ai-plugin.json", "AI plugin manifest"),
     ("/openapi.json", "OpenAPI specification"),
+    ("/static/openapi.json", "OpenAPI specification (static)"),
+    ("/api/openapi.json", "OpenAPI specification (API)"),
+    ("/swagger.json", "Swagger specification"),
     ("/v1/models", "OpenAI-compatible model listing"),
     ("/api/tags", "Ollama model listing"),
 )
@@ -760,7 +763,8 @@ def run_ai_surface(tool: str, target: str) -> list[dict]:
         ))
     return _leftovers(
         findings, tool, base, "AI surface checks",
-        "no ai-plugin.json, openapi.json, /v1/models or /api/tags",
+        "no ai-plugin.json, openapi.json (root, /static or /api), "
+        "swagger.json, /v1/models or /api/tags",
     )
 
 

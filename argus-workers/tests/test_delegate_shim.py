@@ -495,6 +495,20 @@ def test_ai_surface_probe_flags_exposed_model_listing(monkeypatch):
     assert findings[0]["tool"] == "ai-surface"
 
 
+def test_ai_surface_finds_static_openapi_spec(monkeypatch):
+    """A deployed app can serve its spec from /static (seen on VulnBank)."""
+
+    def fake_get(url, **kw):
+        if url.endswith("/static/openapi.json"):
+            return 200, json.dumps({"openapi": "3.0.0", "paths": {"/login": {}}})
+        return 404, ""
+
+    monkeypatch.setattr(ds, "_get", fake_get)
+    findings = ds.run_ai_surface("ai-surface", "https://demo.example.com")
+    assert findings[0]["type"] == "AI_ENDPOINT_EXPOSURE"
+    assert findings[0]["endpoint"].endswith("/static/openapi.json")
+
+
 def test_clean_ai_surface_yields_an_attributed_negative(monkeypatch):
     monkeypatch.setattr(ds, "_get", lambda url, **kw: (404, ""))
     findings = ds.run_ai_surface("ai-surface", "https://demo.example.com")
