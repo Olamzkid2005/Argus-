@@ -157,19 +157,15 @@ def _recon():
 # ── Workflow A: autonomous execution ────────────────────────────────────
 
 
-def test_workflow_a_autonomous_execution_records_decisions_and_findings(engagement, monkeypatch):
-    # This workflow exercises planning/execution, not scope. The agent below is
-    # built with an engagement id but no explicit scope, and its scope resolution
-    # does not pick up the fixture's persisted authorized_scope row, so it falls
-    # back to the environment policy and blocks the tool. State the policy the
-    # test needs instead of inheriting it from the developer's .env — otherwise
-    # this test passes or fails depending on whether ARGUS_ALLOW_UNSCOPED happens
-    # to be set, which is how it appeared as a "load flake".
-    #
-    # Follow-up (not fixed here): the agent should honour the engagement's own
-    # authorized_scope instead of requiring a permissive environment.
-    monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
-
+def test_workflow_a_autonomous_execution_records_decisions_and_findings(engagement):
+    # This workflow exercises planning/execution, not scope: ``RecordingRegistry``
+    # is a double, so no tool-level scope gate runs here. The authorization a run
+    # is actually given from its engagement record is proved separately against
+    # real PostgreSQL in ``tests/test_scope_persisted_engagement.py`` (issue #36),
+    # which needs no environment override. This test used to set
+    # ``ARGUS_ALLOW_UNSCOPED=1`` to work around the persisted scope being
+    # unreadable; that override is gone, so a permissive developer shell is no
+    # longer what makes this test pass.
     from database.repositories.agent_decision_repository import (
         AgentDecisionRepository,
     )
@@ -268,9 +264,24 @@ def test_workflow_c_discovered_finding_is_verified_and_reloads_confirmed(engagem
                     "source_tool": "verification_agent",
                     "status": "CONFIRMED",
                     "verification_status": "CONFIRMED",
+                    # The verifier-identity block the verification pipeline
+                    # persists. A scanner-sourced row can only keep CONFIRMED
+                    # when the contract block names the verifier that ran
+                    # (``database.verification_provenance``); proof_status alone
+                    # is a claim, and the guard now enforces that.
                     "evidence": {
                         "proof_status": "reproduced",
                         "proof_evidence_refs": ["evidence/xss.png"],
+                        "real_http": True,
+                        # Values from the real catalogue
+                        # (contracts/verification_contracts.json), so this
+                        # test proves the guard accepts a genuine verifier
+                        # identity rather than any invented block.
+                        "verification_contract_id": "stored-xss-execution",
+                        "verification_contract_version": "1.0.0",
+                        "verifier_id": "xss.StoredXSSVerifier",
+                        "verifier_version": "1.0.0",
+                        "verification_timestamp": "2026-12-12T00:00:00Z",
                     },
                 }
             ]
@@ -303,6 +314,34 @@ def test_workflow_c_discovered_finding_is_verified_and_reloads_confirmed(engagem
     assert reloaded["status"] == "CONFIRMED"
     assert reloaded["evidence"]["proof_status"] == "reproduced"
 
+
+def test_workflow_c_scanner_proof_without_a_verifier_contract_is_not_confirmed(engagement):
+    """The companion guard: the same proof without a verifier identity fails.
+
+    Workflow C above passes because the evidence names a real catalogued
+    verification contract. Without that block the same ``proof_status`` is only
+    a claim from a scanner, and persistence must not record a CONFIRMED row.
+    """
+    from database.verification_provenance import guard_persisted_status
+
+    evidence = {
+        "proof_status": "reproduced",
+        "proof_evidence_refs": ["evidence/xss.png"],
+        "real_http": True,
+    }
+    assert guard_persisted_status("CONFIRMED", evidence, source_tool="nuclei") == "PENDING"
+
+    broken = dict(evidence)
+    broken.update(
+        {
+            "verification_contract_id": "stored-xss-execution",
+            "verification_contract_version": "1.0.0",
+            "verifier_id": "xss.StoredXSSVerifier",
+            # verifier_version deliberately missing: an incomplete block is not
+            # a verifier identity, so the scanner stays unproven.
+        }
+    )
+    assert guard_persisted_status("CONFIRMED", broken, source_tool="nuclei") == "PENDING"
 
 # ── Workflow D: evidence-backed goal conclusion ─────────────────────────
 
