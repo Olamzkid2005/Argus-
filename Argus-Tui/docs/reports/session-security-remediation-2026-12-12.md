@@ -330,17 +330,107 @@ script deliberately never prints them.
 - **Audit tooling is signature-based.** It reports what the same rules detect; it cannot prove
   absence of an unknown credential format.
 
-## 10. Branch and commits
+## 10. Revision 2 — independent review corrections
+
+An independent source review found additional persistence paths after the first
+implementation. Revision 2 closes them on the same branch.
+
+### 10.1 Newly discovered persistence boundaries
+
+| Boundary | Problem | Correction |
+| --- | --- | --- |
+| Diagnostic log extras | `Log.build` serialized `extra` objects with `JSON.stringify` **before** text redaction, so `{"password":"opaque"}` survived | Extras are recursively sanitized with `redactValue` before serialization; message/tags text still passes `redactText` |
+| Truncation files with JSON bodies | `Truncate.write` applied text-only rules; a JSON response's credential member could be missed | Whole-document JSON (≤ 8 MB) is parsed, recursively sanitized and re-serialized; otherwise text and JSON-member rules apply |
+| Session revert | `projector.sessionRow` persisted `info.revert` (including Git `diff`) verbatim | `revert` is sanitized on the persisted copy; `messageID`, `partID`, `snapshot` and recovery ordering survive |
+| Session import | Imported `revert` was not sanitized (messages/parts were) | `importSessionRow` sanitizes `revert`, title and metadata; message/part sanitization moved into exported helpers the command uses |
+| `share_url` | Access-bearing read token; policy was undocumented | Kept in its dedicated session column (needed for display/unshare), masked in session text, masked in `--sanitize` exports, classified by the audit; revocation still uses the server-side share secret |
+| Structured key gaps | `SENSITIVE_KEYS` missed environment-style names and nested JSON keys were not recognized in text | Normalized suffix strategy plus JSON member rule; false-positive denylist for `compass`, `bypass`, `pass` and pattern-level protection for `token_count`, `user_id`, `page`, `status` |
+
+Additional surfaces covered by Revision 2: error objects whose `cause`/`responseBody` contains
+nested JSON credentials; MCP-shaped tool output that is itself a JSON document; session titles
+and metadata with environment-style credential keys.
+
+### 10.2 Corrected historical audit coverage
+
+`script/session-secret-audit.ts` now:
+
+- walks parsed JSON recursively (message/part/session_message `data`, session `metadata` and
+  `revert`, storage and tool-output JSON files), instead of only running text patterns;
+- applies pattern detection to every string value and key-based detection to every
+  credential-shaped key, reporting the field path (never the value);
+- inspects `session.revert` and classifies `session.share_url` as an access-bearing read token
+  in a separate `share_tokens` list;
+- validates the requested data directory exists, is a directory and is readable;
+- records explicit incomplete-scan reasons: `missing-data-dir`, `unreadable` (files and
+  directories), `unreadable-database`, `too-large`, `traversal-limit`, `max-depth`;
+- reports `status: complete|partial` in JSON, prints `scan status: PARTIAL`, exits `2` on a
+  partial scan and prints `NOT CLEAN` when a partial scan has zero findings;
+- reports WAL/SHM presence and size read-only, marks WAL frames `scanned: false` and states
+  that a clean active-row scan does not prove stale WAL frames or backups are clean;
+- never prints a secret value.
+
+### 10.3 Revision 2 limitations (exact)
+
+- Signature- and key-based auditing is best-effort: it cannot prove the absence of an unknown
+  credential format, and it does not decode binary attachments, images, PDFs or base64 data
+  payloads.
+- Audit depth is capped at 64 and file traversal/scan size at 5,000 files / 64 MiB by default;
+  exceeding either marks the scan `partial` (never silently clean).
+- Historical WAL frames, `-shm`, backups and previously written rows are **not** rewritten or
+  inspected; they require the operator rotation/cleanup procedure in §8.
+- Deliberate over-redaction remains: text that looks like `password=…` in code samples or
+  search patterns is masked, so replayed history can differ from the live turn.
+- After restart/compaction the model replays redacted history; a credential needed verbatim
+  must be re-fetched or re-supplied. Live execution is unaffected.
+- Redaction happens at persistence boundaries only; process memory, terminal scrollback,
+  clipboard, shell history and third-party exporters remain outside this boundary.
+
+### 10.4 Revision 2 test results
+
+- `packages/core`: `bun test test/util/redaction.test.ts` — 25 pass, 0 fail
+  (JSON members, nested JSON, HTTP response bodies, environment-style keys, false positives,
+  nested JSON inside error causes, idempotency, non-mutation).
+- `packages/opencode`: `bun test test/session/secret-persistence.test.ts` — 13 pass, 0 fail
+  (adds revert diff raw-bytes test, share URL policy, import rows/revert/messages/parts,
+  JSON truncation file, log extras with nested JSON).
+- `packages/opencode`: `bun test test/script/session-secret-audit.test.ts` — 7 pass, 0 fail
+  (structured JSON detection, revert, share URLs, missing dir, oversized file, traversal limit,
+  unreadable file/dir, partial never reported clean).
+- `packages/opencode`: `bun test test/util/log.test.ts test/cli/import.test.ts
+  test/argus/unit/shared/redaction.test.ts test/argus/unit/reporting/` — 63 pass, 0 fail.
+- `packages/opencode`: `bun test test/session/revert-compact.test.ts --timeout 120000` —
+  7 pass, 0 fail.
+- `packages/opencode`: `bun test test/tool/shell.test.ts --timeout 180000` — 24 pass, 0 fail.
+- `packages/core`: `bun test test/event.test.ts test/database-migration.test.ts` — 31 pass,
+  0 fail.
+- `bun typecheck` clean in `packages/core` and `packages/opencode`; `oxlint` on changed files
+  reports 0 errors.
+
+### 10.5 Revision 2 remaining guarantees vs assumptions
+
+Tested: JSON credential members are masked in persisted message/part rows, session metadata,
+revert diffs, log files, storage JSON and truncation files; structured environment-style keys
+are masked; ordinary identifiers are untouched; the live event payload keeps originals; the
+audit detects structured credentials and reports partial scans as partial.
+
+Not proven: unknown credential formats, binary payloads, historical WAL/backup contents, and
+future persistence paths that bypass the projector/import/storage helpers.
+
+## 11. Branch and commits
 
 - Branch: `fix/p1-session-secret-redaction` (created from verified `origin/master`,
   `c52084bd docs(readme): surface the live-testing runs on the landing page`; not merged).
 - `7094ed24` — feat(core): add shared secret redaction for persisted and logged text
 - `f4a1ca88` — fix(session): redact credentials at every session persistence boundary
 - `9b50b13e` — chore(script): add read-only audit for historical session secrets
+- `820d7e61` — fix(core): make secret redaction JSON-aware and expand credential keys
+- `550f755b` — fix(session): redact revert diffs, import rows and JSON tool output
+- `33823419` — chore(script): make session secret audit structured and completeness-aware
+- Draft PR: https://github.com/Olamzkid2005/Argus-/pull/90
 - This report is the final commit on the branch; the delivery message records its SHA and the
-  pushed branch head.
+  pushed branch head (all commits above are preserved; no force-push).
 
-## 11. Tested guarantees vs assumptions
+## 12. Tested guarantees vs assumptions
 
 Tested (asserted against stored bytes or files):
 
