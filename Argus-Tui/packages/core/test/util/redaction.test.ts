@@ -72,6 +72,23 @@ describe("redactText", () => {
     }
   })
 
+  test("redacts plain-text assignments for structured credential aliases", () => {
+    expect(redactText("DB_PASS=synthetic-value")).toBe("DB_PASS=__REDACTED__")
+    expect(redactText("SMTP_PASS=synthetic-value")).toBe("SMTP_PASS=__REDACTED__")
+    expect(redactText("PRIVATE_KEY=synthetic-value")).toBe("PRIVATE_KEY=__REDACTED__")
+    expect(redactText("SESSION_ID=synthetic-value")).toBe("SESSION_ID=__REDACTED__")
+    expect(redactText('DB_PASSWORD = "synthetic value"  # keep comment')).toBe(
+      'DB_PASSWORD = "__REDACTED__"  # keep comment',
+    )
+    expect(redactText("export API_TOKEN='synthetic-token'")).toBe("export API_TOKEN='__REDACTED__'")
+  })
+
+  test("keeps false-positive protection for ordinary assignments", () => {
+    const text = "token_count=42 user_id=7 page=2 status=200 compass=north bypass=true"
+    expect(redactText(text)).toBe(text)
+    expect(detectSecrets(text)).toEqual([])
+  })
+
   test("does not destroy ordinary identifiers, endpoints or status codes", () => {
     const text = "GET /api/v1/users/42?page=2 returned 200 in 12ms; token_count=42; user_id=7; password reset endpoint"
     expect(redactText(text)).toBe(text)

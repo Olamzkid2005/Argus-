@@ -50,7 +50,12 @@ function keyFromMember(prefix: string) {
   return raw
 }
 
-function maskJsonValue(value: string) {
+// Header-shaped assignments are already handled by the dedicated header rules;
+// re-applying the generic assignment rule would rewrite the scheme word
+// (`Bearer`) or the first cookie pair instead of the whole header value.
+const HEADER_KEYS = new Set(["authorization", "proxyauthorization", "cookie", "setcookie"])
+
+function maskValue(value: string) {
   if (value.startsWith('"')) return `"${PLACEHOLDER}"`
   if (value.startsWith("'")) return `'${PLACEHOLDER}'`
   return PLACEHOLDER
@@ -73,7 +78,7 @@ const RULES: ReadonlyArray<Rule> = [
     pattern: /((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,{}[]\s]+)/g,
     replacement: (match, prefix, value) => {
       if (!isSensitiveKey(keyFromMember(prefix))) return match
-      return prefix + maskJsonValue(value)
+      return prefix + maskValue(value)
     },
   },
   // Access-bearing share links: the slug is a read capability; keep the origin
@@ -145,13 +150,19 @@ const RULES: ReadonlyArray<Rule> = [
     replacement: "__REDACTED_API_KEY__",
   },
   { kind: "api-key", pattern: /\bya29\.[A-Za-z0-9_-]{20,}\b/g, replacement: "__REDACTED_TOKEN__" },
-  // "name=value" style credentials in free text, JSON fragments and CLI args.
-  // The name and separator are preserved so findings keep their parameter names.
+  // "name=value" credentials in environment/config output, free text and CLI
+  // args. The key is classified with the same normalized rules as structured
+  // payloads (`isSensitiveKey`), so DB_PASS, SMTP_PASS, PRIVATE_KEY and
+  // SESSION_ID behave like password/token keys. The name, separator and quote
+  // style are preserved so findings keep their parameter names.
   {
     kind: "credential-assignment",
-    pattern:
-      /((?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|passphrase|secret|client[_-]?secret|api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|access[_-]?key|aws[_-]?secret[_-]?access[_-]?key|aws[_-]?session[_-]?token|secret[_-]?access[_-]?key|token))\s*[:=]\s*["']?)[^\s"'&,;)}]+/gi,
-    replacement: (_match, prefix) => prefix + PLACEHOLDER,
+    pattern: /\b(([A-Za-z_][A-Za-z0-9_.-]*)\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"'&,;)}\]]+)/g,
+    replacement: (match, prefix, name, value) => {
+      if (HEADER_KEYS.has(name.toLowerCase().replace(/[^a-z0-9]/g, ""))) return match
+      if (!isSensitiveKey(name)) return match
+      return prefix + maskValue(value)
+    },
   },
   // Credentials carried in URL query parameters. Reserved-ish non-secret names
   // (`page`, `sort`, `limit`, `code`, `auth`) are deliberately absent so
