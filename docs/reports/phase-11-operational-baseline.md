@@ -120,6 +120,13 @@ Two honest notes:
    on re-run of the same commit (3m41s); it matches the documented Linux TUI
    termination issue in `docs/testing/tui-unit-ci-termination.md`. It is recorded
    as a flake, not as a fix.
+
+   A **second** `unit (linux)` failure occurred on commit `5ef191f9`, whose only
+   delta from the green `cc7c3d7e` was this Markdown report. That job reported
+   `failure` with null `startedAt`/`completedAt`, a 47-minute wall time and no
+   failed step — a runner loss, not a test failure. It passed on re-run (4m17s).
+   The reruns, not any code change, are what made the job green, and that is
+   stated rather than hidden.
 2. **Skipped suites:** `Python Workers (DB/Redis/E2E full suite)` and
    `(fixture full matrix)` are `skipping` by workflow design on pull requests.
    `requires_db` suites are excluded from every CI Python job, so the #36 and
