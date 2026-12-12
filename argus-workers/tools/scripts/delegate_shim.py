@@ -840,8 +840,15 @@ def main() -> int:
         print(f"delegate_shim: no delegate for '{args.tool}'", file=sys.stderr)
         return 2
 
-    attach_to_engagement(args.engagement_id, args.tool, args.target, findings)
+    attached = attach_to_engagement(args.engagement_id, args.tool, args.target, findings)
     print(json.dumps(findings))
+    # A scan this run cannot attach to its engagement is a completed scan with
+    # a failed persistence step, not a failed scan. Exit 3 says exactly that:
+    # the TUI keeps the result a success and surfaces the stderr reason, so a
+    # lost run can never look like a recorded one. Exiting 0 here (BUG-004)
+    # made the two outcomes indistinguishable.
+    if str(args.engagement_id or "").strip() and attached is None:
+        return 3
     return 0
 
 
