@@ -8,6 +8,38 @@ Base: `origin/master` at `573552bd`
 
 ## Entries
 
+Phase 11 batch (`2026-12-12`, branch `fix/phase-11-reliability-baseline`, base
+`c52084bd`) adds BUG-008 and BUG-009 below and closes BUG-005. Validation lines
+record the command and the environment it ran in; `requires_db` suites are not
+executed by CI (`-m "not requires_db"`), so their results are local PostgreSQL
+runs and are marked as such.
+
+### BUG-008 — a persisted engagement scope was invisible, so ARGUS_ALLOW_UNSCOPED replaced it (issue #36)
+
+- Reported: 2026-12-01 (PR #35 review, item 6), open as issue #36
+- Symptom: a run with a recorded `authorized_scope` could be authorized by an environment override, and `resolve_effective_scope` reported `explicit_unscoped_override` while a scope was on the engagement.
+- Category: AUTHORIZATION (fail-open)
+- Priority: P1
+- Reproduction: on a real PostgreSQL row with `authorized_scope = {"domains":["lab.local"]}`, `EngagementService.load_authorized_scope` returned `None`, `resolve_effective_scope` returned `deny_all`, and with `ARGUS_ALLOW_UNSCOPED=1` it returned `explicit_unscoped_override, authorized=True`. Out-of-scope was therefore allowed.
+- Root cause: three readers disagreed about where the scope lives. `ToolRunner` read the `authorized_scope` column, `EngagementService.load_authorized_scope` and `effective_scope._read_recorded_scope` read `metadata->>'authorized_scope'`, which `EngagementRepository` never writes. The resolver fell through to the environment sources.
+- Fix: one parser (`parse_persisted_scope`, in `engagement_service`) with one precedence — column → `metadata.authorized_scope` → `metadata._authorized_scope` — used by all three readers. An empty object/list means "no scope recorded"; a legacy list of allowed targets is read as domains rather than discarded. No enforcement was relaxed; the change only adds denials.
+- Regression test: `tests/test_scope_persisted_engagement.py` (real PostgreSQL, no environment authorization). In-scope allowed, out-of-scope denied, missing scope fails closed, `ARGUS_ALLOW_UNSCOPED` cannot bypass a persisted denial, removing the stored scope makes the previously-allowed target fail, and both readers agree on the source. The Workflow A integration test no longer sets the override.
+- Validation: `pytest tests/test_scope_persisted_engagement.py -q` → 15 passed with `ARGUS_ALLOW_UNSCOPED` unset; `pytest tests/test_autonomy_workflows_integration.py -q` → 6 passed; `pytest tests/test_effective_scope.py tests/test_scope_validator.py tests/test_scope_fail_closed.py tests/test_scope_integration.py -q` → 163 passed.
+- Status: FIXED (awaiting PR review)
+
+### BUG-009 — a failed run attachment exited 0 and looked like a clean success
+
+- Reported: 2026-12-12 (Phase 11 audit of the BUG-004 chain)
+- Symptom: when `delegate_shim.py` could not attach a run to its engagement, it printed the reason on stderr and exited 0. The TUI discards a successful child's stderr, so the operator and the model saw a clean scan with findings — indistinguishable from a run whose findings were persisted.
+- Category: EVIDENCE / silent failure
+- Priority: P1
+- Reproduction: forced a real persistence failure (configured store path is a directory) and observed exit 0 with the findings on stdout.
+- Root cause: the attach failure was treated as a diagnostic rather than part of the tool's outcome.
+- Fix: the shim exits 3 when the scan succeeded but the attachment failed (a persistence failure, not a tool failure). The registry runner maps exit 3 for `delegate_shim.py` to `success: true` with the reason in `error`, which `formatRegistryResult` renders as "completed with issues". Other non-zero exits are still failures, and a shim run without an engagement id is unchanged.
+- Regression test: `tests/test_run_engagement.py` (exit 3 + reason on stderr + findings intact; no engagement id exits 0; every persisted `evidence_file` resolves; re-attaching upserts one row) and `test/argus/unit/tool/argus-tools.test.ts` (exit 3 stays a success in the sync and async paths and reaches the model; exit 2 still fails).
+- Validation: `pytest tests/test_run_engagement.py -q` → 8 passed; `bun test test/argus/unit/tool/argus-tools.test.ts` → 46 passed.
+- Status: FIXED (chain still needs a live retest)
+
 ### BUG-001 — ai-surface misses known OpenAPI paths
 
 - Reported: 2026-12-12 (live recon report, VulnBank)
@@ -60,6 +92,7 @@ Base: `origin/master` at `573552bd`
 - Validation: `pytest tests/test_run_engagement.py -q` → 4 passed. Chain check on a temp store: `tools/run_engagement.py` created the engagement, `delegate_shim.py --tool ai-surface --engagement-id` stored 1 finding plus its evidence file, and `cli.main spec list --local --engagement-id` exited 0 with `[]`. `bun build` of the three changed TS files succeeded. The TS typecheck script (`tsgo --noEmit`) cannot run in this environment: the installed tsgo rejects `-noEmit`. Not yet retested in a live TUI run.
 - Follow-up: `test/argus/unit/commands-spec.test.ts` still asserted the pre-fix `/spec` argv and read the machine's environment. It now pins the environment, expects `--local`, and covers run-engagement naming, operator override and the PostgreSQL case: `bun test test/argus/unit/commands-spec.test.ts` → 11 passed.
 - Limit: `/spec` now has a tenant, but the catalogue stays empty until the run writes a SPEC experience. The free-form path still does not call the learning loop, so it prints "No experiences recorded yet".
+- Phase 11 update (2026-12-12): the chain is now covered end to end by tests, and one silent-failure defect was found and fixed in it (BUG-009). Audit result: one engagement per run is created once per target and reused (`run-context.ts`), the id reaches every child two ways (`--engagement-id` and `ARGUS_ENGAGEMENT_ID`), `attach_run` writes `evidence/<engagement>/<tool>-<utc>.json` before upserting, every persisted finding carries an `evidence_file` that resolves, re-attaching upserts on `(engagement_id, endpoint, type, source_tool)`, and the CLI report reads the same `assessments.db` the run wrote. **Still not exercised by a live run** — validation remains synthetic. See `docs/reports/phase-11-operational-baseline.md`.
 - Status: NEEDS OPERATOR RETEST
 
 ### BUG-007 — SPEC cannot keep an operator's stated meaning for a phrase
@@ -96,9 +129,11 @@ Base: `origin/master` at `573552bd`
 - Category: RECOVERY
 - Priority: P3
 - Reproduction: confirmed in the session database.
-- Root cause: not established.
-- Fix: not started.
-- Status: OPEN
+- Root cause: an in-flight tool part is written `running` and rewritten on completion or by the abort finalizer in `session/processor.ts`. A killed process runs neither, so the row survived across launches with no owner.
+- Fix: `session/interrupted-parts.ts` repairs them once per process at Session layer construction. `pending`/`running` parts created before this process become `error` with `metadata.interrupted = true` (the marker the transcript renderer already turns into "[Tool execution was interrupted]"). Completed parts and a tool's own errors are never rewritten; a part created after the process started is left alone; the repair is idempotent and a repair failure is logged without blocking startup. Interrupted stays a failure, so unfinished work is resumable but is not presented as successful.
+- Regression test: `test/session/interrupted-parts.test.ts` — running and pending become interrupted, a live part is skipped, a completed part is untouched, and a second pass is a no-op.
+- Validation: `bun test test/session/interrupted-parts.test.ts` → 5 passed; `bun test test/session/session.test.ts` → 6 passed; `bunx tsgo --noEmit` (packages/opencode) → clean for the changed files; `oxlint` → 0 errors.
+- Status: FIXED
 
 ## Intake rules
 

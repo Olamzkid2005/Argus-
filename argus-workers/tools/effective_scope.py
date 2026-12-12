@@ -121,7 +121,6 @@ def _read_recorded_scope(engagement_id: str) -> dict | None:
     A local engagement id is not a PostgreSQL UUID, so no row can exist for it;
     that is a known absence, not an outage.
     """
-    import json
     import uuid
 
     from database.connection import LocalModeError, db_cursor, local_mode_active
