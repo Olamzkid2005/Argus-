@@ -17,6 +17,30 @@ import type { InstanceContext } from "@/project/instance-context"
 const decodeMessageInfo = Schema.decodeUnknownSync(SessionV1.Info)
 const decodePart = Schema.decodeUnknownSync(SessionV1.Part)
 
+/**
+ * Import is a persistence boundary: a bundle exported by an older build can
+ * still contain secrets in its title, metadata, revert diff, messages or parts.
+ * These helpers produce the exact values the command inserts.
+ */
+export function importSessionRow(info: Session.Info) {
+  return {
+    ...Session.toRow(info),
+    title: redactValue(info.title),
+    metadata: info.metadata === undefined ? undefined : redactValue(info.metadata),
+    revert: info.revert ? redactValue(info.revert) : null,
+  }
+}
+
+export function importMessageData(info: SessionV1.Info) {
+  const { id, sessionID: _, ...msgData } = info
+  return { id, data: redactValue(msgData) as never }
+}
+
+export function importPartData(part: SessionV1.Part) {
+  const { id, sessionID: _, messageID, ...partData } = part
+  return { id, messageID, data: redactValue(partData) }
+}
+
 /** Discriminated union returned by the ShareNext API (GET /api/shares/:id/data) */
 export type ShareData =
   | { type: "session"; data: SDKSession }
@@ -177,11 +201,7 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
     directory: ctx.directory,
     path: path.relative(path.resolve(ctx.worktree), ctx.directory).replaceAll("\\", "/"),
   }) as Session.Info
-  const row = {
-    ...Session.toRow(info),
-    title: redactValue(info.title),
-    metadata: info.metadata === undefined ? undefined : redactValue(info.metadata),
-  }
+  const row = importSessionRow(info)
   yield* db
     .insert(SessionTable)
     .values(row)
@@ -194,31 +214,28 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
 
   for (const msg of exportData.messages) {
     const msgInfo = decodeMessageInfo(msg.info) as SessionV1.Info
-    const { id, sessionID: _, ...msgData } = msgInfo
+    const messageRow = importMessageData(msgInfo)
     yield* db
       .insert(MessageTable)
       .values({
-        id,
+        id: messageRow.id,
         session_id: row.id,
         time_created: msgInfo.time?.created ?? Date.now(),
-        // Import is a persistence boundary too: a bundle written by an older
-        // build may still contain secrets.
-        data: redactValue(msgData) as never,
+        data: messageRow.data,
       })
       .onConflictDoNothing()
       .run()
       .pipe(Effect.orDie)
 
     for (const part of msg.parts) {
-      const partInfo = decodePart(part) as SessionV1.Part
-      const { id: partId, sessionID: _s, messageID, ...partData } = partInfo
+      const partRow = importPartData(decodePart(part) as SessionV1.Part)
       yield* db
         .insert(PartTable)
         .values({
-          id: partId,
-          message_id: messageID,
+          id: partRow.id,
+          message_id: partRow.messageID,
           session_id: row.id,
-          data: redactValue(partData),
+          data: partRow.data,
         })
         .onConflictDoNothing()
         .run()

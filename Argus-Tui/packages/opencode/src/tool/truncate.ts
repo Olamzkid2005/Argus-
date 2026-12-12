@@ -7,7 +7,7 @@ import { evaluate } from "@/permission/evaluate"
 import { Config } from "@/config/config"
 import { Identifier } from "../id/id"
 import * as Log from "@opencode-ai/core/util/log"
-import { redactText } from "@opencode-ai/core/util/redaction"
+import { redactText, redactValue } from "@opencode-ai/core/util/redaction"
 import { ToolID } from "./schema"
 import { TRUNCATION_DIR } from "./truncation-dir"
 
@@ -20,6 +20,23 @@ export const DIR = TRUNCATION_DIR
 export const GLOB = path.join(TRUNCATION_DIR, "*")
 
 export type Result = { content: string; truncated: false } | { content: string; truncated: true; outputPath: string }
+
+// Max size that is parsed as a structured document. Larger payloads fall back to
+// text rules so a giant output does not pay JSON.parse/stringify costs.
+const MAX_STRUCTURED_BYTES = 8 * 1024 * 1024
+
+function sanitizeForDisk(text: string) {
+  const trimmed = text.trimStart()
+  if ((trimmed.startsWith("{") || trimmed.startsWith("[")) && Buffer.byteLength(text, "utf8") <= MAX_STRUCTURED_BYTES) {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (parsed !== null && typeof parsed === "object") return JSON.stringify(redactValue(parsed), null, 2)
+    } catch {
+      // Not a JSON document; fall through to text redaction.
+    }
+  }
+  return redactText(text)
+}
 
 export interface Options {
   maxLines?: number
@@ -74,7 +91,7 @@ export const layer = Layer.effect(
     const write = Effect.fn("Truncate.write")(function* (text: string) {
       const file = path.join(TRUNCATION_DIR, ToolID.ascending())
       yield* fs.ensureDir(TRUNCATION_DIR).pipe(Effect.orDie)
-      yield* fs.writeFileString(file, redactText(text)).pipe(Effect.orDie)
+      yield* fs.writeFileString(file, sanitizeForDisk(text)).pipe(Effect.orDie)
       return file
     })
 

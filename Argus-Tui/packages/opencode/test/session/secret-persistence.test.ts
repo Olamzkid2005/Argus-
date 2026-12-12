@@ -13,6 +13,9 @@ import { MessageV2 } from "../../src/session/message-v2"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { Truncate } from "../../src/tool/truncate"
 import { Storage } from "../../src/storage/storage"
+import type { Session } from "../../src/session/session"
+import { importMessageData, importPartData, importSessionRow } from "../../src/cli/cmd/import"
+import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { Global } from "@opencode-ai/core/global"
 import * as Log from "@opencode-ai/core/util/log"
 import { testEffect } from "../lib/effect"
@@ -27,6 +30,19 @@ const DB_PASSWORD = "synthetic-db-password"
 const COOKIE = "synthetic-cookie-value"
 const PRIVATE_KEY = "-----BEGIN PRIVATE KEY-----\nsynthetic-key-material\n-----END PRIVATE KEY-----"
 const SUBAGENT_TOKEN = "synthetic-subagent-token"
+const JSON_SECRET = "synthetic-json-secret"
+const NESTED_JSON_SECRET = "synthetic-nested-json-secret"
+const LOG_JSON_SECRET = "synthetic-log-json-secret"
+const SHARE_URL = "https://opncd.ai/share/Jsj3hNIW"
+const REVERT_DIFF = [
+  "diff --git a/app.env b/app.env",
+  "--- a/app.env",
+  "+++ b/app.env",
+  "@@ -1,2 +1,4 @@",
+  "+DB_PASSWORD=synthetic-db-password",
+  "+Authorization: Bearer synthetic-bearer-0123456789",
+  " DATABASE_URL=postgres://dbuser:synthetic-db-password@db.example.test/app",
+].join("\n")
 
 const projectID = ProjectV2.ID.make("global")
 const sessionID = SessionID.make("ses_secret_persistence")
@@ -134,6 +150,16 @@ function persist() {
     yield* events.publish(SessionV1.Event.Created, { sessionID, info: sessionInfo() })
     yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID, info: assistantInfo() })
     return yield* events.publish(SessionV1.Event.PartUpdated, { sessionID, part: toolPart(), time: 10 })
+  })
+}
+
+function rawColumn(id: string, column: "title" | "revert" | "share_url") {
+  return Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    const rows = (yield* db.all(
+      sql`SELECT coalesce(${sql.identifier(column)}, '') AS data FROM session WHERE id = ${id}`,
+    )) as { data: string }[]
+    return rows[0]?.data ?? ""
   })
 }
 
@@ -264,6 +290,125 @@ describe("session secret redaction at persistence", () => {
       expect(stored).toContain("/v1/users/42")
     }),
   )
+
+  t.live("redacts revert diffs persisted through the session update event", () =>
+    Effect.gen(function* () {
+      yield* persist()
+      const events = yield* EventV2.Service
+      yield* events.publish(SessionV1.Event.Updated, {
+        sessionID,
+        info: {
+          ...sessionInfo(),
+          revert: {
+            messageID: assistantID,
+            partID: toolPartID,
+            snapshot: "snapshot-ref-abc",
+            diff: REVERT_DIFF,
+          },
+        },
+      })
+
+      const revert = yield* rawColumn(sessionID, "revert")
+      expect(revert).not.toContain(DB_PASSWORD)
+      expect(revert).not.toContain(BEARER)
+      // Recovery data survives: message id, part id and snapshot reference.
+      expect(revert).toContain(String(assistantID))
+      expect(revert).toContain(String(toolPartID))
+      expect(revert).toContain("snapshot-ref-abc")
+      expect(revert).toContain("+DB_PASSWORD=__REDACTED__")
+    }),
+  )
+
+  t.live("keeps the share URL in its dedicated column but masks it in session content", () =>
+    Effect.gen(function* () {
+      yield* persist()
+      const events = yield* EventV2.Service
+      yield* events.publish(SessionV1.Event.Updated, {
+        sessionID,
+        info: { ...sessionInfo(), share: { url: SHARE_URL } },
+      })
+
+      // The session row is the canonical place for the share link; cutting it
+      // would break display and the unshare flow.
+      expect(yield* rawColumn(sessionID, "share_url")).toBe(SHARE_URL)
+
+      const shareTextID = PartID.make("prt_secret_persistence_share")
+      yield* events.publish(SessionV1.Event.PartUpdated, {
+        sessionID,
+        time: 20,
+        part: {
+          id: shareTextID,
+          sessionID,
+          messageID: assistantID,
+          type: "text",
+          text: `Live share link: ${SHARE_URL}`,
+        },
+      })
+      const stored = yield* raw("part", shareTextID)
+      expect(stored).not.toContain("Jsj3hNIW")
+      expect(stored).toContain("__REDACTED_SHARE_TOKEN__")
+    }),
+  )
+
+  t.live("sanitizes imported session rows, revert diffs, messages and parts", () =>
+    Effect.gen(function* () {
+      yield* persist()
+      const { db } = yield* Database.Service
+      const importedID = SessionID.make("ses_secret_import")
+      const importedInfo = {
+        id: importedID,
+        projectID,
+        slug: "secret-import",
+        directory: "/project",
+        title: `Rotate the leaked token ${API_KEY}`,
+        version: "0.0.0",
+        time: { created: 1, updated: 2 },
+        revert: { messageID: assistantID, snapshot: "import-snapshot-ref", diff: REVERT_DIFF },
+      } as unknown as Session.Info
+
+      const row = importSessionRow(importedInfo)
+      yield* db.insert(SessionTable).values(row).run().pipe(Effect.orDie)
+      expect(yield* rawColumn(importedID, "title")).not.toContain(API_KEY)
+      expect(yield* rawColumn(importedID, "title")).toMatch(/__REDACTED/)
+      expect(yield* rawColumn(importedID, "revert")).not.toContain(DB_PASSWORD)
+      expect(yield* rawColumn(importedID, "revert")).toContain("import-snapshot-ref")
+
+      const message = importMessageData({ ...assistantInfo(), id: MessageID.make("msg_secret_import") })
+      yield* db
+        .insert(MessageTable)
+        .values({ id: message.id, session_id: importedID, time_created: 1, data: message.data })
+        .run()
+        .pipe(Effect.orDie)
+      const storedMessage = yield* raw("message", message.id)
+      expect(storedMessage).not.toContain(JSON_SECRET)
+
+      const part = importPartData({
+        id: PartID.make("prt_secret_import"),
+        sessionID: importedID,
+        messageID: message.id,
+        type: "tool",
+        callID: "call_secret_import",
+        tool: "mcp_call",
+        state: {
+          status: "completed",
+          input: { args: { api_token: JSON_SECRET } },
+          output: JSON.stringify({ DB_PASSWORD: NESTED_JSON_SECRET, status: 200 }),
+          title: "mcp call",
+          metadata: {},
+          time: { start: 1, end: 2 },
+        },
+      } as SessionV1.Part)
+      yield* db
+        .insert(PartTable)
+        .values({ id: part.id, message_id: part.messageID, session_id: importedID, data: part.data })
+        .run()
+        .pipe(Effect.orDie)
+      const storedPart = yield* raw("part", part.id)
+      expect(storedPart).not.toContain(JSON_SECRET)
+      expect(storedPart).not.toContain(NESTED_JSON_SECRET)
+      expect(storedPart).toContain("mcp_call")
+    }),
+  )
 })
 
 const truncateT = testEffect(Truncate.defaultLayer)
@@ -282,6 +427,37 @@ describe("other sink redaction", () => {
       const onDisk = yield* Effect.promise(() => Bun.file(result.outputPath).text())
       expect(onDisk).not.toContain(BEARER)
       expect(onDisk).toContain("Bearer __REDACTED__")
+      yield* Effect.promise(() => Bun.file(result.outputPath).delete())
+    }),
+  )
+
+  truncateT.live("redacts JSON-shaped credential fields in persisted truncation files", () =>
+    Effect.gen(function* () {
+      const truncate = yield* Truncate.Service
+      const payload = JSON.stringify({
+        status: 200,
+        endpoint: "/v1/users/42",
+        DB_PASSWORD: JSON_SECRET,
+        data: { items: [{ api_token: NESTED_JSON_SECRET }], padding: "x".repeat(1200) },
+      })
+      const result = yield* truncate.output(payload, { maxLines: 5, maxBytes: 256 })
+      expect(result.truncated).toBe(true)
+      if (!result.truncated) return
+      // A single-line JSON document has no preview lines; the guarantee that
+      // matters here is the persisted file, asserted below.
+      const onDisk = yield* Effect.promise(() => Bun.file(result.outputPath).text())
+      const parsed = JSON.parse(onDisk) as {
+        status: number
+        endpoint: string
+        DB_PASSWORD: string
+        data: { items: Array<{ api_token: string }> }
+      }
+      expect(parsed.DB_PASSWORD).toBe("__REDACTED__")
+      expect(parsed.data.items[0]?.api_token).toBe("__REDACTED__")
+      expect(parsed.status).toBe(200)
+      expect(parsed.endpoint).toBe("/v1/users/42")
+      expect(onDisk).not.toContain(JSON_SECRET)
+      expect(onDisk).not.toContain(NESTED_JSON_SECRET)
       yield* Effect.promise(() => Bun.file(result.outputPath).delete())
     }),
   )
@@ -314,6 +490,7 @@ describe("other sink redaction", () => {
       logger.error("target rejected credentials", {
         headers: { Authorization: `Bearer ${BEARER}` },
         url: `https://app.example.test/cb?access_token=${SUBAGENT_TOKEN}`,
+        body: { password: LOG_JSON_SECRET, nested: JSON.stringify({ DB_PASSWORD: NESTED_JSON_SECRET }) },
         status: 401,
       })
       let text = ""
@@ -327,6 +504,8 @@ describe("other sink redaction", () => {
       expect(text).toContain("target rejected credentials")
       expect(text).not.toContain(BEARER)
       expect(text).not.toContain(SUBAGENT_TOKEN)
+      expect(text).not.toContain(LOG_JSON_SECRET)
+      expect(text).not.toContain(NESTED_JSON_SECRET)
       expect(text).toContain("401")
     } finally {
       Global.Path.log = previous

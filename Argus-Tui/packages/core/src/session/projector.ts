@@ -53,6 +53,10 @@ function sessionRow(info: SessionV1.SessionInfo): typeof SessionTable.$inferInse
     agent: info.agent,
     model: info.model,
     version: info.version,
+    // share_url is an access-bearing read token, but it must stay readable for
+    // the UI and for share state; it is never logged or exported unredacted and
+    // the audit classifies it explicitly. It is not the revocation secret (that
+    // lives server-side in SessionShareTable).
     share_url: info.share?.url,
     summary_additions: info.summary?.additions,
     summary_deletions: info.summary?.deletions,
@@ -65,7 +69,9 @@ function sessionRow(info: SessionV1.SessionInfo): typeof SessionTable.$inferInse
     tokens_reasoning: (info.tokens ?? { reasoning: 0 }).reasoning,
     tokens_cache_read: (info.tokens ?? { cache: { read: 0 } }).cache.read,
     tokens_cache_write: (info.tokens ?? { cache: { write: 0 } }).cache.write,
-    revert: info.revert ?? null,
+    // revert.diff carries Git diff text and can quote a secret from an edited
+    // file. IDs and the snapshot reference survive redaction.
+    revert: info.revert ? redactValue(info.revert) : null,
     permission: info.permission ? [...info.permission] : undefined,
     time_created: info.time.created,
     time_updated: info.time.updated,
