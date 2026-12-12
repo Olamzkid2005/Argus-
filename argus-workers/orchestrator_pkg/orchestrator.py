@@ -283,14 +283,34 @@ class Orchestrator:
             _scope_validator = None
             try:
                 from orchestrator_pkg.engagement import EngagementService
+                from tools.effective_scope import POLICY_ALLOWLIST, POLICY_DENY_ALL
                 from tools.scope_validator import ScopeValidator
 
-                _authorized_scope = EngagementService.load_authorized_scope(
+                # The typed record, so corruption or an unreadable authority
+                # installs a deny-all validator instead of silently falling back
+                # to the environment allowlist.
+                _record = EngagementService.load_authorized_scope_record(
                     self.engagement_id
                 )
-                if _authorized_scope:
+                if _record.valid:
                     _scope_validator = ScopeValidator(
-                        self.engagement_id, _authorized_scope
+                        self.engagement_id,
+                        _record.scope,
+                        scope_resolved=True,
+                        policy=POLICY_ALLOWLIST,
+                    )
+                elif _record.denies:
+                    logger.warning(
+                        "Engagement %s authorization is unusable (%s); "
+                        "installing a deny-all scope validator",
+                        self.engagement_id,
+                        _record.error or _record.status,
+                    )
+                    _scope_validator = ScopeValidator(
+                        self.engagement_id,
+                        {},
+                        scope_resolved=True,
+                        policy=POLICY_DENY_ALL,
                     )
             except Exception as _e:
                 logger.warning(
@@ -2573,10 +2593,32 @@ class Orchestrator:
         scope_validator = None
         try:
             from orchestrator_pkg.engagement import EngagementService
+            from tools.effective_scope import POLICY_ALLOWLIST, POLICY_DENY_ALL
 
-            authorized_scope = EngagementService.load_authorized_scope(self.engagement_id)
-            if authorized_scope:
-                scope_validator = ScopeValidator(self.engagement_id, authorized_scope)
+            # Same typed decision as the tool gate: valid → enforce it; corrupt
+            # or unreadable → deny-all; genuinely missing → no validator (the
+            # published run scope, if any, still applies downstream).
+            record = EngagementService.load_authorized_scope_record(self.engagement_id)
+            if record.valid:
+                scope_validator = ScopeValidator(
+                    self.engagement_id,
+                    record.scope,
+                    scope_resolved=True,
+                    policy=POLICY_ALLOWLIST,
+                )
+            elif record.denies:
+                logger.warning(
+                    "Engagement %s authorization is unusable (%s); "
+                    "post-exploitation is deny-all",
+                    self.engagement_id,
+                    record.error or record.status,
+                )
+                scope_validator = ScopeValidator(
+                    self.engagement_id,
+                    {},
+                    scope_resolved=True,
+                    policy=POLICY_DENY_ALL,
+                )
         except Exception as e:
             logger.warning(
                 "Could not load authorized scope for post-exploitation (engagement %s): %s",

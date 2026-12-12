@@ -38,14 +38,23 @@ from typing import Any
 # One parser for the environment allowlist, shared with the scope validator, so
 # "what was declared" and "what a resumed run fingerprints" cannot diverge.
 # Re-exported because callers and tests legitimately import them from here.
-from tools.scope_config import normalize_scope, parse_environment_allowlist
+from tools.scope_config import (
+    MISSING_SCOPE,
+    SCOPE_VALID,
+    PersistedScope,
+    normalize_scope,
+    parse_environment_allowlist,
+    parse_persisted_scope,
+)
 
 __all__ = [
     "EffectiveScope",
+    "PersistedScope",
     "ScopeAuthorityUnavailable",
     "compare_scope_reference",
     "normalize_scope",
     "parse_environment_allowlist",
+    "parse_persisted_scope",
     "resolve_effective_scope",
     "scope_fingerprint",
 ]
@@ -109,14 +118,13 @@ def _unscoped_allowed() -> bool:
     return os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in ("1", "true")
 
 
-def _read_recorded_scope(engagement_id: str) -> dict | None:
-    """Read ``metadata->>'authorized_scope'`` directly, raising when unreadable.
+def _read_recorded_scope(engagement_id: str) -> PersistedScope:
+    """Read the engagement's authorization record with its disposition.
 
-    Returns the parsed scope, or None when the engagement genuinely has no scope
-    recorded. A failed query or unparseable value raises
-    :class:`ScopeAuthorityUnavailable`: a read failure must not be mistaken for
-    "no scope configured", because the caller would then substitute a different
-    (possibly wider) source.
+    Returns a :class:`PersistedScope`: ``valid``, ``missing`` or ``invalid``.
+    A *read failure* raises :class:`ScopeAuthorityUnavailable` instead of
+    returning ``missing``, because the caller must not substitute a different
+    (possibly wider) source when the record could not be read.
 
     A local engagement id is not a PostgreSQL UUID, so no row can exist for it;
     that is a known absence, not an outage.
@@ -126,17 +134,17 @@ def _read_recorded_scope(engagement_id: str) -> dict | None:
     from database.connection import LocalModeError, db_cursor, local_mode_active
 
     if local_mode_active() or not os.getenv("DATABASE_URL"):
-        return None
+        return MISSING_SCOPE
     try:
         uuid.UUID(str(engagement_id))
     except (ValueError, AttributeError, TypeError):
-        return None
+        return MISSING_SCOPE
     try:
         with db_cursor() as cursor:
             # The authoritative column comes first, exactly as
-            # ``EngagementService.load_authorized_scope`` and ``ToolRunner`` read
-            # it: two readers disagreeing about where a scope lives is how a
-            # recorded restriction goes missing and an override takes over.
+            # ``EngagementService`` and ``ToolRunner`` read it: two readers
+            # disagreeing about where a scope lives is how a recorded
+            # restriction goes missing and an override takes over.
             cursor.execute(
                 "SELECT authorized_scope, "
                 "metadata->>'authorized_scope', "
@@ -146,41 +154,46 @@ def _read_recorded_scope(engagement_id: str) -> dict | None:
             )
             row = cursor.fetchone()
     except LocalModeError:
-        return None
+        return MISSING_SCOPE
     except Exception as exc:
         if getattr(exc, "pgcode", "") == "22P02":
             # invalid_text_representation: the id is not a UUID, so there is no
             # PostgreSQL engagement to read. Local record, not an outage.
-            return None
+            return MISSING_SCOPE
         raise ScopeAuthorityUnavailable(
             f"could not read the authorization record for {engagement_id}: {exc}"
         ) from exc
     if not row:
-        return None
-
-    from orchestrator_pkg.engagement.engagement_service import parse_persisted_scope
+        return MISSING_SCOPE
 
     for value in row:
-        parsed = parse_persisted_scope(value)
-        if parsed:
-            return parsed
-    return None
+        record = parse_persisted_scope(value)
+        if record.valid:
+            return record
+        if record.invalid:
+            # Never fall through to a lower-precedence key: a corrupt newer
+            # record is not permission to honour an older one.
+            return record
+    return MISSING_SCOPE
 
 
-def _load_recorded_scope(engagement_id: str) -> dict | None:
+def _load_recorded_scope(engagement_id: str) -> PersistedScope:
     """Read the engagement's recorded scope through the existing authority.
 
-    ``EngagementService.load_authorized_scope`` stays the primary call so every
-    caller sees one implementation of the lookup. It swallows database errors,
-    though, so when it returns None the scope column is read directly: a failure
-    there raises, while a genuinely empty value returns None.
+    ``EngagementService.load_authorized_scope_record`` stays the primary call so
+    every caller sees one implementation of the lookup. It reports read failures
+    as ``unavailable``; this function turns that into
+    :class:`ScopeAuthorityUnavailable` so a caller cannot mistake an outage for
+    an absent scope.
     """
     from orchestrator_pkg.engagement.engagement_service import EngagementService
 
-    scope = EngagementService.load_authorized_scope(engagement_id)
-    if scope is not None:
-        return scope
-    return _read_recorded_scope(engagement_id)
+    record = EngagementService.load_authorized_scope_record(engagement_id)
+    if record.unavailable:
+        raise ScopeAuthorityUnavailable(
+            record.error or f"could not read the authorization record for {engagement_id}"
+        )
+    return record
 
 
 @dataclass(frozen=True)
@@ -223,15 +236,36 @@ class EffectiveScope:
         }
 
 
+def _coerce_record(value: Any) -> PersistedScope:
+    """Accept a typed record, or normalize a legacy ``dict | None`` loader."""
+    if isinstance(value, PersistedScope):
+        return value
+    if value is None:
+        return MISSING_SCOPE
+    if isinstance(value, dict):
+        record = parse_persisted_scope(value)
+        # A dict a test constructed is a declaration, not corruption.
+        return record if record.valid else PersistedScope(SCOPE_VALID, value)
+    raise ScopeAuthorityUnavailable(
+        f"the recorded authorization loader returned {type(value).__name__}"
+    )
+
+
 def resolve_effective_scope(
     engagement_id: str, *, loader: Any = None
 ) -> EffectiveScope:
     """Resolve one engagement's effective scope from the authoritative sources.
 
+    Resolution is three-valued about the record: a ``valid`` record wins over
+    every environment source, a ``missing`` one may fall through to them, and an
+    ``invalid`` or unreadable one **denies** — a corrupt record is not permission
+    to widen authorization, and ``ARGUS_ALLOW_UNSCOPED`` can never reopen it.
+
     Args:
         engagement_id: Engagement whose authorization is being resolved.
         loader: Optional override for the recorded-scope loader (tests). It must
-            return a scope dict or None, and raise when the record is unreadable.
+            return a :class:`PersistedScope` (a bare dict/None is accepted and
+            coerced), and raise when the record is unreadable.
     """
     engagement_id = str(engagement_id or "")
     unscoped_allowed = _unscoped_allowed()
@@ -239,7 +273,7 @@ def resolve_effective_scope(
 
     if engagement_id:
         try:
-            recorded = load(engagement_id)
+            recorded = _coerce_record(load(engagement_id))
         except ScopeAuthorityUnavailable as exc:
             return EffectiveScope(
                 engagement_id=engagement_id,
@@ -260,7 +294,26 @@ def resolve_effective_scope(
                 fingerprint=scope_fingerprint(POLICY_DENY_ALL, {"domains": [], "ipRanges": []}),
                 error=str(exc),
             )
-        normalized = normalize_scope(recorded)
+        if recorded.denies:
+            # Corruption or an unusable value. Deny, and do not consult the
+            # environment: an override documents a *missing* scope, never a
+            # broken one.
+            logger.error(
+                "Engagement %s has an unusable authorization record (%s); refusing every target",
+                engagement_id,
+                recorded.error or recorded.status,
+            )
+            return EffectiveScope(
+                engagement_id=engagement_id,
+                policy=POLICY_DENY_ALL,
+                source=SOURCE_UNAVAILABLE,
+                scope={"domains": [], "ipRanges": []},
+                unscoped_allowed=unscoped_allowed,
+                fingerprint=scope_fingerprint(POLICY_DENY_ALL, {"domains": [], "ipRanges": []}),
+                error=recorded.error or f"the recorded authorization is {recorded.status}",
+            )
+
+        normalized = normalize_scope(recorded.scope)
         if normalized["domains"] or normalized["ipRanges"]:
             return EffectiveScope(
                 engagement_id=engagement_id,

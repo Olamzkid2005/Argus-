@@ -248,28 +248,196 @@ def test_a_metadata_only_scope_is_still_honoured_and_cannot_be_overridden(monkey
 
 
 @pytest.mark.parametrize(
-    "value, expected",
+    "value, status",
     [
-        ({"domains": ["lab.local"], "ipRanges": []}, {"domains": ["lab.local"], "ipRanges": []}),
-        ('{"domains": ["lab.local"], "ipRanges": []}', {"domains": ["lab.local"], "ipRanges": []}),
-        ([], None),
-        (None, None),
-        ("", None),
-        ("not json", None),
-        ({"domains": [], "ipRanges": []}, None),
+        ({"domains": ["lab.local"], "ipRanges": []}, "valid"),
+        ('{"domains": ["lab.local"], "ipRanges": []}', "valid"),
+        ([], "missing"),
+        (None, "missing"),
+        ("", "missing"),
+        ({"domains": [], "ipRanges": []}, "missing"),
+        # Corruption: non-empty but unusable. Must never read as "absent".
+        ("not json", "invalid"),
+        ('"corrupt-scope"', "invalid"),
+        ({"unexpected": "shape"}, "invalid"),
+        ({"domains": "lab.local", "ipRanges": []}, "invalid"),
     ],
 )
-def test_persisted_scope_parser(value, expected):
+def test_persisted_scope_parser(value, status):
     from orchestrator_pkg.engagement.engagement_service import parse_persisted_scope
 
-    assert parse_persisted_scope(value) == expected
+    assert parse_persisted_scope(value).status == status
 
 
 def test_persisted_scope_parser_reads_a_legacy_target_list_as_domains():
     """Migration 022 documents a list of allowed targets; it must not vanish."""
     from orchestrator_pkg.engagement.engagement_service import parse_persisted_scope
 
-    assert parse_persisted_scope(["lab.local", "  ", "api.lab.local"]) == {
+    assert parse_persisted_scope(["lab.local", "  ", "api.lab.local"]).scope == {
         "domains": ["lab.local", "api.lab.local"],
         "ipRanges": [],
     }
+
+
+# ── corruption fails closed (real PostgreSQL) ────────────────────────────
+
+
+def _set_raw_scope(engagement_id: str, raw_json: str) -> None:
+    """Write a raw JSONB value, including ones no parser would produce."""
+    from database.connection import db_cursor
+
+    with db_cursor() as cursor:
+        cursor.execute(
+            "UPDATE engagements SET authorized_scope = %s::jsonb WHERE id = %s",
+            (raw_json, engagement_id),
+        )
+
+
+@pytest.mark.parametrize(
+    "raw, reason",
+    [
+        ('"corrupt-scope"', "unsupported type"),
+        ("42", "unsupported type"),
+        ('{"unexpected": "shape"}', "no domains/ipRanges key"),
+    ],
+)
+def test_a_malformed_persisted_scope_denies_execution(
+    scoped_engagement, no_environment_authorization, monkeypatch, raw, reason
+):
+    """A non-empty record that cannot be read is corruption, not absence."""
+    # The override is present for the whole test: it must not help.
+    monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+    _set_raw_scope(scoped_engagement, raw)
+
+    from tools.effective_scope import resolve_effective_scope
+
+    resolved = resolve_effective_scope(scoped_engagement)
+    assert resolved.denied, f"a corrupt record authorized a run ({raw})"
+    assert resolved.source == "authorization_unavailable"
+    assert resolved.fingerprint
+
+    block = _runner(scoped_engagement)._scope_block_reason(f"{IN_SCOPE}/account/1")
+    assert block, "the in-scope target was allowed under a corrupt authorization record"
+    assert "unusable" in block or "could not be read" in block
+
+
+def test_malformed_text_in_the_legacy_metadata_key_denies(
+    scoped_engagement, no_environment_authorization, monkeypatch
+):
+    """The metadata keys are text, so unparseable JSON can live there."""
+    from database.connection import db_cursor
+
+    monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+    with db_cursor() as cursor:
+        cursor.execute(
+            "UPDATE engagements SET authorized_scope = '[]'::jsonb, "
+            "metadata = %s::jsonb WHERE id = %s",
+            (json.dumps({"authorized_scope": "not-json-at-all"}), scoped_engagement),
+        )
+
+    from orchestrator_pkg.engagement.engagement_service import EngagementService
+    from tools.effective_scope import resolve_effective_scope
+
+    record = EngagementService.load_authorized_scope_record(scoped_engagement)
+    assert record.invalid, "unparseable metadata text was treated as no scope"
+    assert resolve_effective_scope(scoped_engagement).denied
+    assert _runner(scoped_engagement)._scope_block_reason(f"{IN_SCOPE}/x")
+
+
+def test_allow_unscoped_cannot_reopen_a_corrupt_record(
+    scoped_engagement, no_environment_authorization, monkeypatch
+):
+    monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+    _set_raw_scope(scoped_engagement, '"corrupt-scope"')
+
+    from tools.effective_scope import resolve_effective_scope
+
+    resolved = resolve_effective_scope(scoped_engagement)
+    assert resolved.source == "authorization_unavailable"
+    assert not resolved.authorized
+    # Even the target the corrupt record used to allow is refused.
+    assert _runner(scoped_engagement)._scope_block_reason(f"{IN_SCOPE}/x")
+
+
+def test_a_read_failure_denies_and_does_not_fall_back(
+    scoped_engagement, no_environment_authorization, monkeypatch
+):
+    """A database outage must not become the environment allowlist."""
+    monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+    import tools.effective_scope as effective_scope
+
+    def broken_loader(_engagement_id):
+        raise effective_scope.ScopeAuthorityUnavailable("connection refused")
+
+    from tools.scope_config import PersistedScope
+
+    monkeypatch.setattr(
+        "orchestrator_pkg.engagement.engagement_service.EngagementService.load_authorized_scope_record",
+        staticmethod(
+            lambda engagement_id: PersistedScope(
+                "unavailable", error="connection refused"
+            )
+        ),
+    )
+
+    resolved = effective_scope.resolve_effective_scope(scoped_engagement)
+    assert resolved.source == "authorization_unavailable"
+    assert not resolved.authorized
+
+    # The tool gate reads the record through the engagement repository, so break
+    # that read too; the gate must deny, not fall back to the run scope.
+    import database.repositories.engagement_repository as engagement_repository
+
+    def broken_read(*_args, **_kwargs):
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(
+        engagement_repository.EngagementRepository, "find_by_id", broken_read
+    )
+    block = _runner(scoped_engagement)._scope_block_reason(f"{IN_SCOPE}/x")
+    assert block, "a read failure allowed a target"
+    assert "could not be read" in block
+
+
+def test_all_readers_reach_the_same_authorization_decision(
+    scoped_engagement, no_environment_authorization, monkeypatch
+):
+    """Service, resolver and tool gate answer with one voice, valid and corrupt."""
+    from orchestrator_pkg.engagement.engagement_service import EngagementService
+    from tools.effective_scope import resolve_effective_scope
+
+    # Valid: everyone says "the persisted scope is the authority".
+    record = EngagementService.load_authorized_scope_record(scoped_engagement)
+    resolved = resolve_effective_scope(scoped_engagement)
+    runner = _runner(scoped_engagement)
+    assert record.valid and resolved.source == "postgres_authorized_scope"
+    assert runner._scope_authority().valid
+    assert runner._scope_block_reason(f"{IN_SCOPE}/x") is None
+    assert runner._scope_block_reason(f"{OUT_OF_SCOPE}/x")
+
+    # Corrupt: everyone denies, even with the unscoped override set.
+    monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+    _set_raw_scope(scoped_engagement, '"corrupt-scope"')
+    record = EngagementService.load_authorized_scope_record(scoped_engagement)
+    resolved = resolve_effective_scope(scoped_engagement)
+    fresh = _runner(scoped_engagement)
+    assert record.invalid and record.denies
+    assert resolved.denied
+    assert fresh._scope_authority().invalid
+    assert fresh._scope_block_reason(f"{IN_SCOPE}/x")
+
+
+def test_missing_scope_still_honours_the_documented_development_override(
+    no_environment_authorization, monkeypatch
+):
+    """Requirement 2: an *absent* scope may use the explicit dev behaviour."""
+    engagement_id = _create_engagement(None)
+    try:
+        monkeypatch.setenv("ARGUS_ALLOW_UNSCOPED", "1")
+        from tools.effective_scope import resolve_effective_scope
+
+        resolved = resolve_effective_scope(engagement_id)
+        assert resolved.source == "explicit_unscoped_override"
+        assert resolved.authorized
+    finally:
+        _delete_engagement(engagement_id)
