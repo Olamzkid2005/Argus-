@@ -114,9 +114,17 @@ export async function specCommand(
     const lines = ["Recent SPEC experiences (most recent first):", ""]
     for (const row of rows.slice(0, 20)) {
       const status = row.independently_verified ? row.state : "not verified"
-      const kind = row.record_kind === "diagnostic" ? "diagnostic" : "experience"
+      const kind =
+        row.record_kind === "diagnostic" || row.record_kind === "intent"
+          ? row.record_kind
+          : "experience"
+      // An intent is a stated meaning, not a procedure: show the meaning, not
+      // just the phrase, or the line reads like a technique it never was.
+      const body = kind === "intent" && row.intent_meaning
+        ? `${String(row.intent_phrase || row.objective)} means ${String(row.intent_meaning)}`
+        : String(row.objective)
       lines.push(
-        `  ${kind}  ${status}  [${row.category || "-"}]  ${String(row.objective).slice(0, 60)}`
+        `  ${kind}  ${status}  [${row.category || "-"}]  ${body.slice(0, 60)}`
       )
     }
     return lines.join("\n")
