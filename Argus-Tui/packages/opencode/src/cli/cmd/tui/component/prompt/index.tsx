@@ -41,6 +41,10 @@ const ARGUS_TUI_COMMANDS = new Set([
   "resume",
   "help",
   "open",
+  "blitz",
+  "spec",
+  "encryption",
+  "encrypt",
 ])
 /**
  * The assessment verb typed at the prompt, if this input is one.

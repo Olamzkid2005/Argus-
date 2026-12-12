@@ -42,8 +42,10 @@ Base: `origin/master` at `573552bd`
 - Priority: P3
 - Reproduction: static. The set and `getArgusTuiCommands()` differ.
 - Impact: dispatch can route these slashes to a server command if one with the same name exists. It does not cause the empty autocomplete. That was Argus mode not being set.
-- Fix: not started.
-- Status: OPEN
+- Fix: `ARGUS_TUI_COMMANDS` now includes `blitz`, `spec`, `encryption` and `encrypt`, matching every slash in `getArgusTuiCommands()`.
+- Regression test: none yet. The set is module-local to `prompt/index.tsx`; the sync check would need it exported or a TUI render test per slash.
+- Validation: compared the set with `getArgusTuiCommands().flatMap((c) => c.slashes)` (26 slashes, all present). `bun test test/cli/tui/argus-slash-command.test.ts` passes.
+- Status: FIXED (no regression test)
 
 ### BUG-004 — TUI recon runs leave no engagement or evidence records
 
@@ -81,8 +83,10 @@ Base: `origin/master` at `573552bd`
 - Priority: P4
 - Reproduction: `python3 -m cli.main spec list --json` from `argus-workers`.
 - Root cause: `cli/__init__.py` imports `cli.main` (or a module that does), so `runpy` warns before running the module.
-- Fix: not started. The warning is harmless but it reaches the operator as noise.
-- Status: OPEN
+- Fix: `cli/__init__.py` no longer imports eagerly. Its re-exports (`main`, `build_parser`, `cmd_*`) resolve through a module-level `__getattr__`, so `python -m cli.main` starts with a clean `sys.modules`. Loading one name rebinds every export of the same submodule, because importing `cli.main` also sets the `main` module as a package attribute.
+- Regression test: covered indirectly by `tests/test_cli.py` (`from cli import build_parser, main` and the dispatch tests that patch `cli.cmd.*`).
+- Validation: `python3 -m cli.main spec list --json` prints no `RuntimeWarning`. `pytest tests/test_cli.py tests/test_cli_compliance.py tests/test_spec_cli.py -q` → 100 passed.
+- Status: FIXED
 
 ### BUG-005 — task part stays running after the app closes
 
