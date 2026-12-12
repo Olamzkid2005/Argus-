@@ -1,6 +1,7 @@
 /** @jsxImportSource @opentui/solid */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { testRender, useRenderer } from "@opentui/solid"
+import { CliRenderer } from "@opentui/core"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, mkdirSync, existsSync } from "fs"
 import { join } from "path"
@@ -321,6 +322,23 @@ describe("ConfigDialog", () => {
       expect(existsSync(USER_CONFIG())).toBe(false)
     } finally {
       app.cleanup()
+    }
+  }, 20000)
+
+  // The theme provider gates every child on its async bootstrap. A terminal
+  // that never answers the palette query used to leave the whole overlay
+  // blank (measured on CI: 44 empty frames for 30s, then every test in this
+  // file timed out). Ready must be bounded, not tied to a query reply.
+  test("an unanswered palette query must not leave the interface blank", async () => {
+    const spy = spyOn(CliRenderer.prototype as any, "getPalette").mockImplementation(
+      () => new Promise(() => {}) as any,
+    )
+    const app = await mountDialog()
+    try {
+      expect(app.captureCharFrame()).toContain("ARGUS CONFIGURATION")
+    } finally {
+      app.cleanup()
+      spy.mockRestore()
     }
   }, 20000)
 
