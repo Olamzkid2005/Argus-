@@ -75,6 +75,22 @@ export function FormatError(input: unknown): string | undefined {
     return `Failed to initialize provider "${stringField(providerInit, "providerID")}". Check credentials and configuration.`
   }
 
+  // ConfigLoadError: { source: string, stage: string, message: string, issues: ConfigIssue[] }
+  // The typed configuration failure raised by the loader. Its message and issues are
+  // already value-free, so they are safe to show.
+  const configLoad = configData(input, "ConfigLoadError")
+  if (configLoad) {
+    const source = stringField(configLoad, "source")
+    const stage = stringField(configLoad, "stage")
+    const message = stringField(configLoad, "message")
+    const issues = configIssues(configLoad)
+    return [
+      `Configuration is invalid${source ? ` at ${source}` : ""}${stage ? ` (${stage})` : ""}` +
+        (message && !issues.length ? `: ${message}` : ""),
+      ...issues.map((issue) => "↳ " + (issue.path.join(".") ? `${issue.path.join(".")}: ` : "") + issue.message),
+    ].join("\n")
+  }
+
   // ConfigJsonError: { path: string, message?: string }
   const configJson = configData(input, "ConfigJsonError")
   if (configJson) {

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { AccountTransportError } from "../../src/account/schema"
+import { ConfigLoadError } from "@/config/error"
 import { FormatError } from "../../src/cli/error"
 import { UI } from "../../src/cli/ui"
 
@@ -39,16 +40,27 @@ describe("cli.error", () => {
     }
   })
 
-  test("preserves multiline JSONC diagnostics for tagged config errors", () => {
+  test("preserves multiline JSONC diagnostics without echoing the config text", () => {
     const data = {
       path: "/tmp/opencode.jsonc",
-      message:
-        '\n--- JSONC Input ---\n{\n  "model": \n}\n--- Errors ---\nValueExpected at line 3, column 1\n   Line 3: }\n          ^\n--- End ---',
+      message: "ValueExpected at line 3, column 1\nCommaExpected at line 4, column 1",
     }
     const expected = `Config file at ${data.path} is not valid JSON(C): ${data.message}`
 
     expect(FormatError({ name: "ConfigJsonError", data })).toBe(expected)
     expect(FormatError({ _tag: "ConfigJsonError", ...data })).toBe(expected)
+  })
+
+  test("formats typed configuration load errors with source and issues", () => {
+    const error = new ConfigLoadError.LoadError({
+      source: "/tmp/opencode.json",
+      stage: "schema",
+      message: "invalid value",
+      issues: [{ path: ["username"], message: "invalid value" }],
+    })
+    expect(FormatError(error)).toBe(
+      "Configuration is invalid at /tmp/opencode.json (schema)\n↳ username: invalid value",
+    )
   })
 
   test("formats account transport errors clearly", () => {

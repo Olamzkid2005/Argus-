@@ -1,7 +1,9 @@
 import { test, expect, describe, afterEach, beforeEach, spyOn } from "bun:test"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
-import { Effect, Exit, Layer, Option } from "effect"
+import { ConfigErrorV1 } from "@opencode-ai/core/v1/config/error"
+import { ConfigLoadError } from "@/config/error"
+import { Cause, Effect, Exit, Layer, Option } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { NodeFileSystem, NodePath } from "@effect/platform-node"
 import { Config } from "@/config/config"
@@ -2326,3 +2328,230 @@ test("MCP rejection reasons never echo secrets", () => {
   expect(Config.describeMcpEntryError(ConfigMCPV1.Remote, { type: "remote" })).toContain("url")
   expect(Config.describeMcpEntryError(ConfigMCPV1.Local, { type: "local", command: "nope" })).toContain("command")
 })
+
+
+// ── Typed configuration errors ───────────────────────────────────────────────
+// ConfigParse.jsonc()/schema() throw, so inside the loader those exceptions used to
+// become defects: unattributable to a stage and indistinguishable from bugs. They are
+// now recognised configuration failures in the typed channel, while everything else
+// stays a defect and no invalid configuration is ever replaced by an empty one.
+
+const withRawGlobal = <A, E, R>(text: string, effect: () => Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    yield* FSUtil.use.writeWithDirs(path.join(dir, "opencode.json"), text)
+    return yield* withGlobalConfigDir(dir, effect())
+  })
+
+/** Assert the load fails and hand back the typed error plus its cause. */
+const requireLoadFailure = () =>
+  Effect.gen(function* () {
+    const exit = yield* Effect.exit(Config.use.getOrFail())
+    if (Exit.isSuccess(exit)) throw new Error("expected the configuration load to fail")
+    return { cause: exit.cause, error: Option.getOrThrow(Cause.findErrorOption(exit.cause)) }
+  })
+
+/** The text a diagnostic could expose: message, summary and serialized issues. */
+const diagnosticText = (error: InstanceType<typeof ConfigLoadError.LoadError>) =>
+  [error.message, ConfigLoadError.describe(error), JSON.stringify(error.issues)].join("\n")
+
+/** Run an effect that is typed as infallible (it dies instead) and keep its real cause. */
+const exitCause = <A, R>(effect: Effect.Effect<A, unknown, R>) =>
+  Effect.map(Effect.exit(effect), (exit) => exit as Exit.Exit<A, unknown>)
+
+// 1. Malformed JSONC produces a typed failure at the loader boundary
+it.instance("reports malformed JSONC as a typed failure", () =>
+  withRawGlobal('{ "model": }', () =>
+    Effect.gen(function* () {
+      const { cause, error } = yield* requireLoadFailure()
+      expect(Cause.hasFails(cause)).toBe(true)
+      expect(Cause.hasDies(cause)).toBe(false)
+      expect(error).toBeInstanceOf(ConfigLoadError.LoadError)
+      expect(error.stage).toBe("jsonc")
+      expect(error.source).toMatch(/opencode\.json$/)
+    }),
+  ),
+)
+
+// 2. Invalid top-level schema
+it.instance("reports invalid top-level schema as a typed failure", () =>
+  withGlobalConfig({ config: { username: 42 } as never }, () =>
+    Effect.gen(function* () {
+      const { cause, error } = yield* requireLoadFailure()
+      expect(Cause.hasFails(cause)).toBe(true)
+      expect(Cause.hasDies(cause)).toBe(false)
+      expect(error.stage).toBe("schema")
+      expect(error.issues.length).toBeGreaterThan(0)
+    }),
+  ),
+)
+
+// 3. Invalid provider
+it.instance("reports an invalid provider as a typed failure", () =>
+  withGlobalConfig({ config: { provider: { broken: { name: 42 } } } as never }, () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      expect(error.stage).toBe("schema")
+      expect(error.issues.some((issue) => issue.path.includes("provider"))).toBe(true)
+    }),
+  ),
+)
+
+// 4. Invalid model
+it.instance("reports an invalid model as a typed failure", () =>
+  withGlobalConfig({ config: { model: 42 } as never }, () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      expect(error.issues.some((issue) => issue.path.includes("model"))).toBe(true)
+    }),
+  ),
+)
+
+// 5. Invalid project configuration stays rejected
+it.instance("reports invalid project configuration as a typed failure", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    yield* FSUtil.use.writeWithDirs(
+      path.join(directory, "opencode.json"),
+      JSON.stringify({ $schema: "https://opencode.ai/config.json", username: 42 }),
+    )
+    const { cause, error } = yield* withInstanceDir(directory, requireLoadFailure())
+    expect(Cause.hasFails(cause)).toBe(true)
+    expect(error.source).toContain("opencode.json")
+  }),
+)
+
+// 6. Invalid managed configuration
+it.instance("reports invalid managed configuration as a typed failure", () =>
+  Effect.gen(function* () {
+    yield* writeManagedSettingsEffect({ $schema: "https://opencode.ai/config.json", username: 42 })
+    const { error } = yield* withGlobalConfig({ config: { username: "ok" } }, requireLoadFailure)
+    expect(error.stage).toBe("schema")
+    expect(error.source).toContain(managedConfigDir)
+  }),
+)
+
+// 7. Invalid environment-provided configuration
+it.instance("reports invalid OPENCODE_CONFIG_CONTENT as a typed failure", () =>
+  withProcessEnv(
+    "OPENCODE_CONFIG_CONTENT",
+    JSON.stringify({ username: 42 }),
+    withGlobalConfig({ config: { username: "ok" } }, () =>
+      Effect.gen(function* () {
+        const { error } = yield* requireLoadFailure()
+        expect(error.source).toBe("OPENCODE_CONFIG_CONTENT")
+      }),
+    ),
+  ),
+)
+
+// 8. Causes and sources are preserved
+it.instance("preserves the original schema error as the cause", () =>
+  withGlobalConfig({ config: { username: 42 } as never }, () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      expect(ConfigErrorV1.InvalidError.isInstance(error.cause)).toBe(true)
+      expect(error.source).toMatch(/opencode\.json$/)
+    }),
+  ),
+)
+
+it.instance("preserves the original JSONC error as the cause", () =>
+  withRawGlobal("{ not json", () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      expect(ConfigErrorV1.JsonError.isInstance(error.cause)).toBe(true)
+    }),
+  ),
+)
+
+// 9. Global recovery must not silently discard strict validation errors
+it.instance("does not replace an invalid global configuration with an empty one", () =>
+  withGlobalConfig({ config: { model: "kept/model", username: 42 } as never }, () =>
+    Effect.gen(function* () {
+      // The previous `orElseSucceed(() => ({}))` would have resolved here with `{}`.
+      const exit = yield* Effect.exit(Config.use.getOrFail())
+      if (!Exit.isFailure(exit)) throw new Error("expected the configuration load to fail")
+      expect(Option.isNone(Cause.findErrorOption(exit.cause))).toBe(false)
+    }),
+  ),
+)
+
+it.instance("get() still fails fatally but the defect carries the typed error", () =>
+  withGlobalConfig({ config: { username: 42 } as never }, () =>
+    Effect.gen(function* () {
+      const exit = yield* exitCause(Config.use.get())
+      if (!Exit.isFailure(exit)) throw new Error("expected the configuration load to fail")
+      expect(Cause.hasDies(exit.cause)).toBe(true)
+      const defect = Cause.squash(exit.cause)
+      expect(defect).toBeInstanceOf(ConfigLoadError.LoadError)
+      expect((defect as InstanceType<typeof ConfigLoadError.LoadError>).stage).toBe("schema")
+    }),
+  ),
+)
+
+// 10. Unexpected defects stay defects
+test("only recognised configuration errors become typed failures", () => {
+  expect(ConfigLoadError.fromThrown("schema", "/tmp/x.json", new TypeError("boom"))).toBeUndefined()
+  expect(ConfigLoadError.fromThrown("schema", "/tmp/x.json", undefined)).toBeUndefined()
+})
+
+it.instance("updateGlobal reports a bad file safely instead of dying on a bare throw", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    yield* FSUtil.use.writeWithDirs(path.join(directory, "opencode.json"), '{ "username": }')
+    const exit = yield* withGlobalConfigDir(directory, exitCause(Config.use.updateGlobal({})))
+    if (!Exit.isFailure(exit)) throw new Error("expected updateGlobal to fail on a malformed file")
+    // The direct-validation path keeps its infallible signature, so it dies, but the
+    // defect is the typed error rather than a bare exception.
+    expect(Cause.squash(exit.cause)).toBeInstanceOf(ConfigLoadError.LoadError)
+  }),
+)
+
+// 11. Secret-safe diagnostics
+it.instance("JSONC parse diagnostics never echo the configuration text", () =>
+  withRawGlobal('{ "provider": { "x": { "apiKey": "sk-live-SECRET" } ', () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      const text = diagnosticText(error)
+      expect(text).not.toContain("sk-live")
+      expect(text).not.toContain("SECRET")
+      expect(text).not.toContain("apiKey")
+      // Still actionable: it says where the syntax error is.
+      expect(error.message).toMatch(/line \d+, column \d+/)
+    }),
+  ),
+)
+
+it.instance("schema diagnostics never echo configuration values", () =>
+  withGlobalConfig({ config: { username: { nested: "sk-live-SECRET" } } as never }, () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      const text = diagnosticText(error)
+      expect(text).not.toContain("sk-live")
+      expect(text).not.toContain("SECRET")
+      expect(error.issues.some((issue) => issue.path.includes("username"))).toBe(true)
+    }),
+  ),
+)
+
+// 12. Global caching after failure, then invalidation and reload
+it.instance("reloads the global configuration after a failure is fixed", () =>
+  Effect.gen(function* () {
+    const globalDir = yield* tmpdirScoped()
+    yield* FSUtil.use.writeWithDirs(path.join(globalDir, "opencode.json"), JSON.stringify({ username: 42 }))
+    yield* withGlobalConfigDir(
+      globalDir,
+      Effect.gen(function* () {
+        const before = yield* requireLoadFailure()
+        expect(before.error.stage).toBe("schema")
+
+        // Fix the file, then invalidate: the cached failure must not stick.
+        yield* FSUtil.use.writeWithDirs(path.join(globalDir, "opencode.json"), JSON.stringify({ username: "fixed" }))
+        yield* Config.use.invalidate()
+        const after = yield* Config.use.get()
+        expect(after.username).toBe("fixed")
+      }),
+    )
+  }),
+)

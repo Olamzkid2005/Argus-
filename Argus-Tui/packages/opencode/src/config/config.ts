@@ -16,6 +16,7 @@ import { Account } from "@/account/account"
 import { isRecord } from "@/util/record"
 import type { ConsoleState } from "@opencode-ai/core/v1/config/console-state"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { InstanceRef } from "@/effect/instance-ref"
 import { InstanceState } from "@/effect/instance-state"
 import { Cause, Context, Duration, Effect, Exit, Fiber, Layer, Option, Schema, SchemaIssue } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
@@ -27,6 +28,7 @@ import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
 import { ConfigAgent } from "./agent"
 import { ConfigCommand } from "./command"
+import { ConfigLoadError } from "./error"
 import { ConfigManaged } from "./managed"
 import { ConfigParse } from "./parse"
 import { ConfigPaths } from "./paths"
@@ -36,6 +38,54 @@ import { Npm } from "@opencode-ai/core/npm"
 import { withTransientReadRetry } from "@/util/effect-http-client"
 
 const log = Log.create({ service: "config" })
+
+/**
+ * Turn a configuration step's synchronous throw into a typed failure.
+ *
+ * `ConfigParse.jsonc()` and `ConfigParse.schema()` throw, so inside an Effect workflow
+ * their exceptions used to become defects and were indistinguishable from bugs. A
+ * recognised configuration exception (see `ConfigLoadError.fromThrown`) becomes a
+ * typed `LoadError`; anything else is re-raised as a defect, so unexpected failures
+ * can never be mistaken for recoverable configuration problems.
+ */
+function classifyConfig<A, R>(
+  stage: ConfigLoadError.Stage,
+  source: string,
+  effect: Effect.Effect<A, unknown, R>,
+): Effect.Effect<A, ConfigLoadError.LoadError, R> {
+  return Effect.flatMap(Effect.exit(effect), (exit) => {
+    if (Exit.isSuccess(exit)) return Effect.succeed(exit.value)
+    const thrown = Cause.squash(exit.cause)
+    const typed = ConfigLoadError.fromThrown(stage, source, thrown)
+    return typed ? Effect.fail(typed) : Effect.die(thrown)
+  })
+}
+
+/** One value-free diagnostic line per failed configuration load. */
+function reportConfigFailure(error: ConfigLoadError.LoadError) {
+  return Effect.sync(() =>
+    log.error("invalid configuration", {
+      stage: error.stage,
+      path: error.source,
+      reason: ConfigLoadError.describe(error),
+      issues: error.issues.length,
+    }),
+  )
+}
+
+/**
+ * Collapse a typed configuration failure into the defect the service contract already
+ * exposes, after recording a safe diagnostic.
+ *
+ * `Interface.get()` is typed `Effect<Info>` (never fails) and 30+ call sites depend on
+ * that, so the failure still ends up as a defect here. That is deliberate, not a
+ * swallowed error: the diagnostic is emitted first and the defect carries the typed
+ * `LoadError` (source, stage and sanitised issues) rather than a bare exception.
+ * Callers that need to handle it use `getOrFail`.
+ */
+function fatalConfig<A>(effect: Effect.Effect<A, ConfigLoadError.LoadError>) {
+  return effect.pipe(Effect.tapError(reportConfigFailure), Effect.orDie)
+}
 
 // Custom merge function that concatenates array fields instead of replacing them
 // Keep remeda's deep conditional merge type out of hot config-loading paths; TS profiling showed it dominates here.
@@ -264,6 +314,12 @@ type State = {
 
 export interface Interface {
   readonly get: () => Effect.Effect<Info>
+  /**
+   * Same load as `get`, but keeps the typed configuration failure in the error
+   * channel instead of turning it into a defect. Callers that want to handle a bad
+   * configuration (diagnostics, tests, recovery) use this; everything else uses `get`.
+   */
+  readonly getOrFail: () => Effect.Effect<Info, ConfigLoadError.LoadError>
   readonly getGlobal: () => Effect.Effect<Info>
   readonly getConsoleState: () => Effect.Effect<ConsoleState>
   readonly update: (config: Info) => Effect.Effect<void>
@@ -348,15 +404,25 @@ export const layer = Layer.effect(
       env?: Record<string, string>,
     ) {
       const source = "path" in options ? options.path : options.source
-      const expanded = yield* Effect.promise(() =>
-        ConfigVariable.substitute(
-          "path" in options
-            ? { text, type: "path", path: options.path, env }
-            : { text, type: "virtual", ...options, env },
-        ),
+      const expanded = yield* classifyConfig(
+        "variable",
+        source,
+        Effect.tryPromise({
+          try: () =>
+            ConfigVariable.substitute(
+              "path" in options
+                ? { text, type: "path", path: options.path, env }
+                : { text, type: "virtual", ...options, env },
+            ),
+          catch: (error) => error,
+        }),
       )
-      const parsed = ConfigParse.jsonc(expanded, source)
-      const data = ConfigParse.schema(ConfigV1.Info, normalizeLoadedConfig(parsed, source), source)
+      const parsed = yield* classifyConfig("jsonc", source, Effect.sync(() => ConfigParse.jsonc(expanded, source)))
+      const data = yield* classifyConfig(
+        "schema",
+        source,
+        Effect.sync(() => ConfigParse.schema(ConfigV1.Info, normalizeLoadedConfig(parsed, source), source)),
+      )
       if (!("path" in options)) return data
 
       yield* Effect.promise(() => resolveLoadedPlugins(data, options.path))
@@ -410,18 +476,19 @@ export const layer = Layer.effect(
       return result
     })
 
-    const [cachedGlobal, invalidateGlobal] = yield* Effect.cachedInvalidateWithTTL(
-      loadGlobal().pipe(
-        Effect.tapError((error) =>
-          Effect.sync(() => log.error("failed to load global config, using defaults", { error: String(error) })),
-        ),
-        Effect.orElseSucceed((): Info => ({})),
-      ),
-      Duration.infinity,
-    )
+    // No `Effect.orElseSucceed(() => ({}))` here any more. It never actually recovered
+    // anything (schema errors were defects), and if it had, it would have replaced an
+    // invalid global configuration with an empty one — silently discarding the user's
+    // provider, model and servers. An invalid global configuration now stays a typed
+    // failure and surfaces as a diagnostic instead of an apparent success.
+    const [cachedGlobal, invalidateGlobal] = yield* Effect.cachedInvalidateWithTTL(loadGlobal(), Duration.infinity)
+
+    const getGlobalOrFail = Effect.fn("Config.getGlobalOrFail")(function* () {
+      return yield* cachedGlobal
+    })
 
     const getGlobal = Effect.fn("Config.getGlobal")(function* () {
-      return yield* cachedGlobal
+      return yield* fatalConfig(getGlobalOrFail())
     })
 
     const ensureGitignore = Effect.fn("Config.ensureGitignore")(function* (dir: string) {
@@ -526,7 +593,7 @@ export const layer = Layer.effect(
           }
         }
 
-        const global = Object.keys(authEnv).length ? yield* loadGlobal(authEnv) : yield* getGlobal()
+        const global = Object.keys(authEnv).length ? yield* loadGlobal(authEnv) : yield* getGlobalOrFail()
         yield* merge(Global.Path.config, global, "global")
 
         if (Flag.OPENCODE_CONFIG) {
@@ -731,34 +798,50 @@ export const layer = Layer.effect(
       Effect.provideService(FSUtil.Service, fs),
     )
 
-    const state = yield* InstanceState.make<State>(
+    // The cache keeps the typed failure so `getOrFail` can report it; `get` and the
+    // other accessors collapse it once, through `fatalConfig`.
+    const state = yield* InstanceState.make<State, ConfigLoadError.LoadError>(
       Effect.fn("Config.state")(function* (ctx) {
-        return yield* loadInstanceState(ctx).pipe(Effect.orDie)
+        return yield* loadInstanceState(ctx).pipe(
+          // Only configuration failures stay typed. Anything else raised while loading
+          // (filesystem errors, bugs) keeps its previous fatal-defect behaviour rather
+          // than becoming an ordinary, apparently recoverable configuration error.
+          Effect.catchIf(
+            (error) => !(error instanceof ConfigLoadError.LoadError),
+            (error) => Effect.die(error),
+          ),
+        )
       }),
     )
 
-    const get = Effect.fn("Config.get")(function* () {
+    const getOrFail = Effect.fn("Config.getOrFail")(function* () {
       return yield* InstanceState.use(state, (s) => s.config)
     })
 
+    const get = Effect.fn("Config.get")(function* () {
+      return yield* fatalConfig(getOrFail())
+    })
+
     const directories = Effect.fn("Config.directories")(function* () {
-      return yield* InstanceState.use(state, (s) => s.directories)
+      return yield* fatalConfig(InstanceState.use(state, (s) => s.directories))
     })
 
     const getConsoleState = Effect.fn("Config.getConsoleState")(function* () {
-      return yield* InstanceState.use(state, (s) => s.consoleState)
+      return yield* fatalConfig(InstanceState.use(state, (s) => s.consoleState))
     })
 
     const waitForDependencies = Effect.fn("Config.waitForDependencies")(function* () {
-      yield* InstanceState.useEffect(state, (s) =>
-        Effect.forEach(s.deps, Fiber.join, { concurrency: "unbounded" }).pipe(Effect.asVoid),
+      yield* fatalConfig(
+        InstanceState.useEffect(state, (s) =>
+          Effect.forEach(s.deps, Fiber.join, { concurrency: "unbounded" }).pipe(Effect.asVoid),
+        ),
       )
     })
 
     const update = Effect.fn("Config.update")(function* (config: Info) {
       const dir = yield* InstanceState.directory
       const file = path.join(dir, "config.json")
-      const existing = yield* loadFile(file)
+      const existing = yield* fatalConfig(loadFile(file))
       yield* fs
         .writeFileString(file, JSON.stringify(mergeDeep(writable(existing), writable(config)), null, 2))
         .pipe(Effect.orDie)
@@ -766,6 +849,13 @@ export const layer = Layer.effect(
 
     const invalidate = Effect.fn("Config.invalidate")(function* () {
       yield* invalidateGlobal
+      // The resolved configuration is cached per instance, so clearing only the global
+      // effect left `get()` returning stale values (including a cached failure) after a
+      // config file changed. Invalidate both so the documented reload actually reloads.
+      // Outside an instance scope there is nothing cached to clear, so skip it rather
+      // than failing on a missing instance context.
+      if (!(yield* InstanceRef)) return
+      yield* InstanceState.invalidate(state)
     })
 
     const updateGlobal = Effect.fn("Config.updateGlobal")(function* (config: Info) {
@@ -773,10 +863,20 @@ export const layer = Layer.effect(
       const before = (yield* readConfigFile(file)) ?? "{}"
       const patch = writableGlobal(config)
 
+      // `updateGlobal` is also a direct schema-validation path: it validates the file it
+      // is about to rewrite. Route it through the same typed boundary so a syntax or
+      // schema error is reported safely instead of surfacing as a bare defect.
+      const parse = (text: string) =>
+        classifyConfig("jsonc", file, Effect.sync(() => ConfigParse.jsonc(text, file))).pipe(
+          Effect.flatMap((parsed) =>
+            classifyConfig("schema", file, Effect.sync(() => ConfigParse.schema(ConfigV1.Info, parsed, file))),
+          ),
+        )
+
       let next: Info
       let changed: boolean
       if (!file.endsWith(".jsonc")) {
-        const existing = ConfigParse.schema(ConfigV1.Info, ConfigParse.jsonc(before, file), file)
+        const existing = yield* fatalConfig(parse(before))
         const merged = mergeDeep(writable(existing), patch)
         const serialized = JSON.stringify(merged, null, 2)
         changed = serialized !== before
@@ -784,7 +884,7 @@ export const layer = Layer.effect(
         next = merged
       } else {
         const updated = patchJsonc(before, patch)
-        next = ConfigParse.schema(ConfigV1.Info, ConfigParse.jsonc(updated, file), file)
+        next = yield* fatalConfig(parse(updated))
         changed = updated !== before
         if (changed) yield* fs.writeFileString(file, updated).pipe(Effect.orDie)
       }
@@ -795,6 +895,7 @@ export const layer = Layer.effect(
 
     return Service.of({
       get,
+      getOrFail,
       getGlobal,
       getConsoleState,
       update,
