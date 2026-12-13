@@ -15,6 +15,9 @@ Worktree: `.worktrees/browser-egress-boundary`
 | `runtime/egress_audit.py` | `NetworkAuditRecorder` lifecycle (`attempted` → `allowed`/`denied` → `completed`/`failed`), fail-closed `AuditUnavailable`, URL/exception redaction. |
 | `agent/continuity_repository.py` | The durable continuity journal, unchanged. |
 | `runtime/egress_report.py` | The fixed status vocabulary and `strict_refusal` gate. |
+| `runtime/browser_egress_state.py` | Per-session lifecycle registry: prepared / attested / ended / failed, with supervisor, browser and proxy liveness checked on read. |
+| `runtime/strict_mode.py` | The one strict-egress decision (environment, then the `STRICT_EGRESS` flag), fail-closed when unreadable. |
+| `argus/browser/engagement-egress.ts` | Production scope resolution and the managed confined session used by the `verify` command and the workflow runner. |
 | `aee/target_egress.py` | Not adapted directly: its mechanism is pre-connected `AF_UNIX` socketpairs plus a Seccomp/Seatbelt deny-all, which Chromium cannot use. Its *Seatbelt profile style* and confined-probe technique were reused, and its `confinement_kind()` remains the platform capability source. |
 | `argus/browser/scope-guard.ts` | Unchanged. Still the request-level (Playwright) guard; now explicitly not presented as a network boundary. |
 | Browser verifiers (`bola`, `priv-esc`, `xss`, …) | Unchanged. No isolated-session or pre-navigation instrumentation was removed. |
@@ -102,6 +105,7 @@ requires, and records, all of:
 | 6 | Authorization via existing policy | every proxied destination goes through `EgressAuthority` |
 | 7 | Durable journal operational | journal probe at prepare **and again** at finalize; failure = refusal |
 | 8 | Bypass attempts blocked | the confined probe battery above |
+| 9 | Boundary still live at attestation | `proxy_alive` (accept loop running) plus the canary |
 
 The TS driver re-verifies before use (`verifyBrowserEgress`): live `/attest` response must match
 run id, engagement, nonce and checks; the command line must still match; the record must not be
@@ -162,11 +166,12 @@ Observed results (this machine, macOS):
 
 | Suite | Result |
 |---|---|
-| `pytest tests/test_browser_egress_boundary.py` | 23 passed |
-| `pytest` egress authority/audit, policy, target egress, verification HTTP (7 files) | 115 passed |
-| `pytest` scope/engagement-policy/aee recheck (6 files) | 186 passed |
-| `bun test test/argus/browser-egress` | 11 passed |
-| `bun test test/argus/unit/browser` | 215 passed |
+| `pytest tests/test_browser_egress_boundary.py` (proxy, CONNECT, methods, lifecycle) | 48 passed |
+| `pytest tests/test_strict_mode.py` | 21 passed |
+| `pytest` egress authority/audit, policy, adversarial, target egress, verification HTTP, scope/engagement/aee (14 files) | 347 passed |
+| `pytest` tool runner, verification agent, test grouping (4 files) | 67 passed |
+| `bun test test/argus/browser-egress` (real Chromium) | 11 passed |
+| `bun test` browser unit + strict mode + engagement scope + verify/workflow/CLI + production integration (25 files) | 334 passed |
 | `bun test test/mcp` | 45 passed |
 | `bun run typecheck` (packages/opencode) | exit 0 |
 | `ruff check` on changed Python | clean |
@@ -210,6 +215,15 @@ run together; it is not produced by the browser suite and is pre-existing.
 * **No network-namespace isolation.** The boundary is Seatbelt + forced proxy, not a separate
   network namespace; that is sufficient to deny the browser egress, and was chosen because it
   needs no elevated privileges.
+* **CONNECT needs a scheme-agnostic grant.** An `https://host:port` origin entry does not
+  authorize a CONNECT tunnel (its payload cannot be classified); the production resolver adds a
+  port-scoped host entry for the engagement target precisely for this. Operators who configure
+  only origin entries will see browser tunnels denied and must add a host entry.
+* **Strict mode is fail-closed.** An unrecognized `ARGUS_STRICT_EGRESS` value or an unreadable
+  feature-flag store resolves to strict, not permissive.
+* **Non-strict fallback is explicit.** On a platform without a Chromium boundary, a non-strict
+  run keeps the request guard only; that state is never called confined and the report stays
+  `PARTIAL`/`UNSUPPORTED`.
 
 ## 10. Conditions required before reporting `ENFORCED`
 
@@ -231,9 +245,108 @@ execution. There is no path from an environment variable to `ENFORCED`.
 
 ## 11. Production readiness
 
-The boundary is demonstrable on macOS and covered by the adversarial suite. Before production:
-wire `startBrowserEgress()` into the workflow runner/CLI that currently constructs
-`PlaywrightEngine` (so strict runs always carry a confined session), add a Linux
-network-namespace or equivalent story if Linux strict browser work is required, and decide how
-long per-run browser directories are retained (they contain only the launcher, profile marker and
-Seatbelt profile; no credentials are written).
+The production entry points are now wired: `verifyCommand` and the workflow runner's finding
+verification both resolve the engagement's authoritative scope and run through
+`openManagedBrowser`, which stops the session in a `finally` on every exit path. The
+production integration test drives `verifyCommand` end to end with a real engagement store,
+a real server and a real confined browser, and checks that the verifier's engine is attested,
+that a relaunch after the verifier's own `close()` stays attested, that another origin is
+unreachable, and that the capability report is no longer `ENFORCED` afterwards.
+
+Remaining before production: add a Linux network-namespace or equivalent story if Linux strict
+browser work is required, and decide how long per-run browser directories are retained (they
+contain only the launcher, profile marker and Seatbelt profile; no credentials are written).
+
+## 12. Production hardening (this revision)
+
+### 12.1 Actual production integration
+
+Two production call sites built a bare `PlaywrightEngine`: `commands/verify.ts` and
+`WorkflowRunner.verifyFindings`. Both now call `openManagedBrowser` from
+`argus/browser/engagement-egress.ts`:
+
+* the engagement id comes from the engagement that owns the finding (the store lookup the
+  command already performs), never from a model:
+* the target comes from the engagement record (`EngagementStore.getEngagement`);
+* the allowlist and blocklist come from `TargetValidator` (which also applies
+  `ARGUS_SCOPE_MODE` / `ARGUS_ALLOWED_TARGETS`); a configured allowlist must authorize the
+  engagement target before a session opens, and a configured-but-empty allowlist or a
+  `fail_closed` configuration refuses the browser;
+* the engagement target also contributes a port-scoped host entry (`host:port`), because HTTPS
+  to it arrives as an opaque CONNECT tunnel and a scheme-bound entry cannot authorize a tunnel;
+* the identical entry list and `mode: "allowlist"` are handed to the egress supervisor and to
+  the engine's request guard, so the two layers cannot disagree;
+* `stop()` closes the engine and stops the supervisor, is idempotent, and runs in a `finally`
+  for success, a thrown verifier, a timeout and a cancellation. The engine treats the session
+  as externally owned, so the verifier's own `close()`/relaunch cycle keeps the same attested
+  session instead of silently launching unconfined;
+* a run on a platform that reports no boundary continues under the request guard only when
+  strict mode is off; a boundary that was attempted and failed to attest is never downgraded.
+
+The production integration test (`test/argus/integration/browser-egress-production.test.ts`)
+runs `verifyCommand` with a real store and server and asserts the above, including that the
+report is no longer `ENFORCED` after the command returns.
+
+### 12.2 Enforcement-state lifecycle
+
+The registry used to be one process-global value in the supervisor process, invisible to the
+reporting process and overwritten by whichever run wrote last. It is now one JSON record per
+run under `ARGUS_BROWSER_EGRESS_STATE_DIR` (default `~/.argus/runtime/browser-egress`), written
+atomically with mode 0600. Every read evaluates liveness: a session is only `ENFORCED` while
+its recorded supervisor PID is alive, its browser PID is alive and its proxy port still accepts
+a connection. Otherwise it is demoted to `FAILED` (`phase: lost`) with the reason that failed
+and the demotion is persisted.
+
+A clean `close()` writes `phase: ended`; a failure is never converted into a clean end. The
+aggregate reports `ENFORCED` when any attested session is live (with `active_sessions`,
+per-session summaries and every engagement), `PARTIAL` for a prepared-but-unattested boundary
+or an ended one, `UNSUPPORTED` before `FAILED` on platforms with no mechanism, and `FAILED`
+for a lost or failed live session. Concurrent engagements keep separate records and never
+overwrite each other. Regressions cover normal shutdown, browser crash, supervisor loss, proxy
+loss, two simultaneous sessions and a new run after a successful one.
+
+### 12.3 CONNECT scheme authorization
+
+`_scheme_for_port()` guessed `https` for 443/8443/9443 and `http` otherwise. That let an
+HTTP-only grant authorize a CONNECT tunnel on a custom port even though the tunnel can carry
+TLS, WebSocket or any other protocol, and it denied legitimate WSS on nonstandard ports.
+
+CONNECT is now authorized as `tcp` with `EgressRequest.tunnel = True`. The authority filters the
+scope to entries that do not claim a scheme: host entries (optionally port-scoped) and explicit
+operator globs. Origin and path entries stay scheme-bound and cannot authorize a tunnel; the
+denial says so and names the required host entry. Tunnels are journaled with `scheme: "tcp"`.
+Hostname, address, DNS-pinning and Phase 6 checks are unchanged.
+
+### 12.4 HTTP method policy
+
+`ALLOWED_METHODS` is now enforced in `_handle_http` after the target is parsed and before the
+canary path, authorization or dialling. An unlisted method is journaled as a denial and
+answered with 405, so the target receives nothing. Tests cover the seven allowed methods and
+TRACE, TRACK, an extension method (`PROPFIND`) and an arbitrary method (`FROBNICATE`).
+
+### 12.5 Strict-mode configuration
+
+Python resolved strict mode from `ARGUS_STRICT_EGRESS` and then called a non-existent
+`feature_flags.is_feature_enabled`, so the `STRICT_EGRESS` flag silently never applied. The
+browser engine read only the environment variable.
+
+`runtime/strict_mode.py` is now the single resolver: a recognized `ARGUS_STRICT_EGRESS` value
+wins; otherwise the flag store (`is_enabled("STRICT_EGRESS")`, including `ARGUS_FF_STRICT_EGRESS`
+and the DB) is consulted. An unrecognized value, or a flag store that raises, resolves to
+`enabled: True` with a reason. The TypeScript engine asks `python -m runtime.strict_mode --json`
+for the same answer, caches only that subprocess answer, keeps the environment live, and also
+fails closed when the helper cannot answer. `egress_authority.strict_egress_enabled()` delegates
+to the same resolver, so the workers and the browser cannot disagree.
+
+### 12.6 New test results
+
+| Suite | Result |
+|---|---|
+| Browser boundary Python (proxy authorization, CONNECT, methods, attestation, lifecycle) | 48 passed |
+| Strict-mode Python | 21 passed |
+| Python egress/scope/policy regression (14 files) | 347 passed |
+| Python tool runner / verification agent / grouping (4 files) | 67 passed |
+| Real-Chromium adversarial suite | 11 passed |
+| TS browser unit + verify/workflow/CLI + production integration (25 files) | 334 passed |
+| MCP | 45 passed |
+| Typecheck / ruff / oxlint | clean / clean / 0 errors |
