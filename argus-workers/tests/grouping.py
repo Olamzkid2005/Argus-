@@ -114,6 +114,9 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # The guard that stops a test reaching a live model provider: it applies to
     # the whole suite, so it belongs to every group.
     "test_model_independence.py": GROUPS,
+    # Strict-egress configuration is an authorization decision shared by the
+    # workers and the browser; a disagreement is a safety regression.
+    "test_strict_mode.py": ("security",),
     # Masked scanners and their parsers: tool wrappers plus the scan pipeline
     # that consumes their output.
     "test_benchmark_false_negatives.py": ("scanning",),

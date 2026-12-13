@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import ipaddress
 import logging
-import os
 import socket
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -56,20 +55,12 @@ def strict_egress_enabled() -> bool:
     """Whether this run demands an enforceable boundary plus a durable sink.
 
     Strict mode is an operator decision, never something an agent or a tool
-    argument can set: it is read from the environment (and the existing
-    feature-flag override) only.
+    argument can set. The decision itself lives in :mod:`runtime.strict_mode`
+    so the TypeScript browser engine and these workers cannot disagree.
     """
-    value = os.environ.get("ARGUS_STRICT_EGRESS", "").strip().lower()
-    if value in ("1", "true", "yes", "on"):
-        return True
-    if value in ("0", "false", "no", "off"):
-        return False
-    try:
-        from feature_flags import is_feature_enabled
+    from runtime.strict_mode import strict_egress_enabled as resolve
 
-        return bool(is_feature_enabled("STRICT_EGRESS"))
-    except Exception:  # noqa: BLE001 - no flag system means no strict mode
-        return False
+    return resolve()
 
 
 def normalize_host(host: str) -> str:

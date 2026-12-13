@@ -15,15 +15,24 @@ import {
   type BrowserEgressAttestation,
 } from "./egress"
 import type { ConfinedBrowserSession } from "./egress-bridge"
+import { resolveStrictEgress, strictEgressFromEnvironment } from "./strict-mode"
 
 /**
  * Whether the operator requires strict egress for this run.
  *
- * Read from the environment only: an agent or a page cannot turn it off.
+ * The decision is the Python workers' decision (one flag store, one answer),
+ * with the environment variable honoured first exactly as Python does it. A
+ * page or an agent cannot turn it off; an unreadable configuration resolves to
+ * strict so an unconfined browser is never launched by accident.
+ *
+ * An explicit `env` argument is a test seam: it is parsed and nothing beyond
+ * the environment is consulted.
  */
 export function strictEgressEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const value = (env.ARGUS_STRICT_EGRESS ?? "").trim().toLowerCase()
-  return ["1", "true", "yes", "on"].includes(value)
+  if (env !== process.env) {
+    return strictEgressFromEnvironment(env)?.enabled ?? false
+  }
+  return resolveStrictEgress().enabled
 }
 
 /**
