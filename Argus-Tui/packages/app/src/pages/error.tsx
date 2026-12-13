@@ -6,6 +6,7 @@ import { Component, createSignal, onMount, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { usePlatform } from "@/context/platform"
 import { useLanguage } from "@/context/language"
+import { ConfigRedact } from "@opencode-ai/core/v1/config/redact"
 import { Icon } from "@opencode-ai/ui/icon"
 
 export type InitError = {
@@ -15,16 +16,6 @@ export type InitError = {
 
 type Translator = ReturnType<typeof useLanguage>["t"]
 const CHAIN_SEPARATOR = "\n" + "─".repeat(40) + "\n"
-
-function isIssue(value: unknown): value is { message: string; path: string[] } {
-  if (!value || typeof value !== "object") return false
-  if (!("message" in value) || !("path" in value)) return false
-  const message = (value as { message: unknown }).message
-  const path = (value as { path: unknown }).path
-  if (typeof message !== "string") return false
-  if (!Array.isArray(path)) return false
-  return path.every((part) => typeof part === "string")
-}
 
 function isInitError(error: unknown): error is InitError {
   return (
@@ -108,7 +99,7 @@ function formatInitError(error: InitError, t: Translator): string {
     }
     case "ConfigJsonError": {
       const path = typeof data.path === "string" ? data.path : json(data.path)
-      const message = typeof data.message === "string" ? data.message : ""
+      const message = ConfigRedact.redactMessage(data.message)
       if (message) return t("error.chain.configJsonInvalidWithMessage", { path, message })
       return t("error.chain.configJsonInvalid", { path })
     }
@@ -120,14 +111,18 @@ function formatInitError(error: InitError, t: Translator): string {
     }
     case "ConfigFrontmatterError": {
       const path = typeof data.path === "string" ? data.path : json(data.path)
-      const message = typeof data.message === "string" ? data.message : json(data.message)
+      const message = ConfigRedact.redactMessage(data.message) || json(data.message)
       return t("error.chain.configFrontmatterError", { path, message })
     }
     case "ConfigInvalidError": {
+      // Raw InvalidError issues quote the rejected value; the shared redactor keeps the
+      // field paths and drops the values before they reach the page.
       const issues = Array.isArray(data.issues)
-        ? data.issues.filter(isIssue).map((issue) => "↳ " + issue.message + " " + issue.path.join("."))
+        ? ConfigRedact.redactIssues(data.issues).map(
+            (issue) => "↳ " + issue.message + " " + issue.path.join("."),
+          )
         : []
-      const message = typeof data.message === "string" ? data.message : ""
+      const message = ConfigRedact.redactMessage(data.message)
       const path = typeof data.path === "string" ? data.path : json(data.path)
 
       const line = message

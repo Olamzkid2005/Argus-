@@ -142,3 +142,69 @@ describe("formatServerError", () => {
     expect(formatServerError(wrapped, language.t)).toBe("Arquivo de config em config invalido: Missing host")
   })
 })
+
+describe("configuration disclosure in the desktop error path", () => {
+  const SECRET = "sk-live-SECRETVALUE"
+
+  test("parseReadableConfigInvalidError drops rejected values from issues", () => {
+    const error = {
+      name: "ConfigInvalidError",
+      data: {
+        path: "/home/user/.config/opencode/opencode.json",
+        issues: [
+          { path: ["provider", "openai", "options", "apiKey"], message: `Expected string, got "${SECRET}"` },
+          { path: ["username"], message: "Missing key" },
+        ],
+      },
+    } satisfies ConfigInvalidError
+
+    const result = parseReadableConfigInvalidError(error, language.t)
+
+    expect(result).not.toContain(SECRET)
+    expect(result).not.toContain("sk-live")
+    expect(result).toContain("provider.openai.options.apiKey")
+    expect(result).toContain("Expected string")
+    expect(result).toContain("username")
+  })
+
+  test("parseReadableConfigInvalidError drops a root-level object dump", () => {
+    const error = {
+      name: "ConfigInvalidError",
+      data: {
+        path: "config",
+        issues: [{ path: [], message: `Expected object, got {"Authorization":"Bearer ${SECRET}"}` }],
+      },
+    } satisfies ConfigInvalidError
+
+    const result = parseReadableConfigInvalidError(error, language.t)
+
+    expect(result).not.toContain(SECRET)
+    expect(result).not.toContain("Bearer")
+    expect(result).toContain("Expected object")
+  })
+
+  test("parseReadableConfigInvalidError drops values from the top-level message", () => {
+    const error = {
+      name: "ConfigInvalidError",
+      data: { path: "config", message: `invalid {"oauth":{"clientSecret":"${SECRET}"}}` },
+    } satisfies ConfigInvalidError
+
+    const result = parseReadableConfigInvalidError(error, language.t)
+
+    expect(result).not.toContain(SECRET)
+    expect(result).toContain("invalid")
+  })
+
+  test("formatServerError sanitizes an SDK-wrapped cause chain", () => {
+    const body = {
+      name: "ConfigInvalidError",
+      data: { path: "config", issues: [{ path: ["mcp", "browse", "headers"], message: `got "${SECRET}"` }] },
+    } satisfies ConfigInvalidError
+    const wrapped = new Error("ConfigInvalidError", { cause: { body, status: 400 } })
+
+    const result = formatServerError(wrapped, language.t)
+
+    expect(result).not.toContain(SECRET)
+    expect(result).toContain("mcp.browse.headers")
+  })
+})
