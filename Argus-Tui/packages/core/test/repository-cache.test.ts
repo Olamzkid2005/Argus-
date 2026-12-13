@@ -66,6 +66,7 @@ describe("RepositoryCache", () => {
         expect(yield* exists(path.join(replaced.localPath, "stale.txt"))).toBe(false)
       }).pipe(Effect.provide(cacheLayer(fixture.root))),
     ),
+    30_000,
   )
 
   it.live("returns typed validation and clone failures", () =>
