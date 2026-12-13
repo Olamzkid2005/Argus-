@@ -101,12 +101,12 @@ export function resolveStrictEgress(options?: {
   /** Test seam: return null when the configuration cannot be established. */
   query?: () => StrictEgressDecision | null
 }): StrictEgressDecision {
-  if (cached) return cached
+  // The environment is the operator's immediate answer and stays live: a
+  // supervisor may set it for a child run. Only the flag-store answer (a
+  // subprocess query) is cached for the process lifetime.
   const fromEnvironment = strictEgressFromEnvironment(process.env)
-  if (fromEnvironment) {
-    cached = fromEnvironment
-    return cached
-  }
+  if (fromEnvironment) return fromEnvironment
+  if (cached) return cached
   const query = options?.query ?? queryStrictEgress
   try {
     const answer = query()
