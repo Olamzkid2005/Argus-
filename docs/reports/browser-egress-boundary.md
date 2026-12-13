@@ -344,7 +344,7 @@ to the same resolver, so the workers and the browser cannot disagree.
 | Suite | Result |
 |---|---|
 | Browser boundary Python (proxy authorization, CONNECT, methods, attestation, lifecycle, identity, grant limits) | 53 passed |
-| Browser scope resolver + caller-override integration (TS) | 20 + 4 passed |
+| Browser scope resolver + caller-override integration (TS) | 23 + 4 passed |
 | Strict-mode Python | 21 passed |
 | Python egress/scope/policy regression (14 files) | 352 passed |
 | Python tool runner / verification agent / grouping (4 files) | 67 passed |
@@ -455,6 +455,14 @@ The TypeScript validator also learned to compare a port-scoped entry
 default port), so the grant in the table above can actually match. This aligns
 it with the Python permission parser; it does not widen any host-only entry.
 
+Bracketed IPv6 entries are first-class in the same parser: `[2001:db8::1]` and
+`[2001:db8::1]:8443` parse as host grants, malformed brackets are rejected
+rather than guessed, and the comparison strips brackets on either side. CIDR
+entries (`127.0.0.0/8`, `2001:db8::/32`) are matched by a shared
+`shared/ip-cidr.ts`, used by both the target validator and the browser resolver,
+so an address-range grant is satisfied the same way the workers' `_match_cidr`
+satisfies it.
+
 ### 12.10 Regression coverage for grant narrowing
 
 Resolver tests (TS): explicit host grant succeeds and the entry list is passed
@@ -472,7 +480,9 @@ before any browser session is started.
 Python tests: host grants authorize CONNECT (and the journal records
 `scheme: "tcp"`), a `host:port` grant does not authorize another port, a
 one-label wildcard does not authorize a deeper label, and origin/path grants are
-denied with a journaled denial and no connection to the target.
+denied with a journaled denial and no connection to the target. TS tests cover
+bracketed IPv6 host/host:port grants, bracket-aware rejection of malformed
+entries, and IPv4/IPv6 CIDR grants in both the validator and the tunnel check.
 
 Real Chromium: a host-level `127.0.0.1:port` operator grant launches through
 `openManagedBrowser`, is attested, and navigates with the operator's entry list
