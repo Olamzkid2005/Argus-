@@ -174,7 +174,10 @@ export function browserBoundaryEnforced(
 }
 
 export interface VerifyDeps {
-  fetch?: (input: string, init?: { headers?: Record<string, string> }) => Promise<{
+  fetch?: (
+    input: string,
+    init?: { headers?: Record<string, string>; signal?: AbortSignal },
+  ) => Promise<{
     ok: boolean
     status: number
     text(): Promise<string>
@@ -250,6 +253,8 @@ export async function verifyBrowserEgress(
   try {
     response = await request(record.proxy_attest_url, {
       headers: { "x-argus-egress-token": record.proxy_token },
+      // A proxy that stops answering must fail verification, not hang it.
+      signal: AbortSignal.timeout(5_000),
     })
   } catch (error) {
     throw new BrowserEgressAttestationError(
