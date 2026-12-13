@@ -9,24 +9,19 @@ export function jsonc(text: string, filepath: string): unknown {
   const errors: JsoncParseError[] = []
   const data = parseJsoncImpl(text, errors, { allowTrailingComma: true })
   if (errors.length) {
-    const lines = text.split("\n")
+    // Report where the document is broken, never what it contains. The previous
+    // message embedded the whole input (and the offending source line), which copied
+    // API keys, OAuth secrets and header values into terminal output, logs and bug
+    // reports. Codes plus positions are enough to fix a JSONC syntax error.
     const issues = errors
       .map((e) => {
         const beforeOffset = text.substring(0, e.offset).split("\n")
         const line = beforeOffset.length
         const column = beforeOffset[beforeOffset.length - 1].length + 1
-        const problemLine = lines[line - 1]
-
-        const error = `${printParseErrorCode(e.error)} at line ${line}, column ${column}`
-        if (!problemLine) return error
-
-        return `${error}\n   Line ${line}: ${problemLine}\n${"".padStart(column + 9)}^`
+        return `${printParseErrorCode(e.error)} at line ${line}, column ${column}`
       })
       .join("\n")
-    throw new JsonError({
-      path: filepath,
-      message: `\n--- JSONC Input ---\n${text}\n--- Errors ---\n${issues}\n--- End ---`,
-    })
+    throw new JsonError({ path: filepath, message: issues })
   }
 
   return data
