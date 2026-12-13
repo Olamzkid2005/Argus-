@@ -411,7 +411,13 @@ def test_reset_state_is_conservative_on_a_supported_host():
 
 
 def test_unsupported_platform_fails_closed(monkeypatch, tmp_path):
+    from runtime import browser_linux
+
     monkeypatch.setattr("platform.system", lambda: "Linux")
+    # On a real Linux host the capability probe would succeed. The property
+    # under test is the refusal when the backend cannot be prepared, so the
+    # probe is forced to its unavailable answer here.
+    monkeypatch.setattr(browser_linux, "netns_available", lambda: False)
     state.reset_state()
     supervisor = BrowserEgressSupervisor(
         ENGAGEMENT,

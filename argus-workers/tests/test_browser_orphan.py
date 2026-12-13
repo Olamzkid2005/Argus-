@@ -47,6 +47,15 @@ def _fake_browser(tmp_path: Path) -> Path:
     return executable
 
 
+def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _alive(pid)
+
+
 def _assert_watchdog_recovers(
     launcher: subprocess.Popen[str],
     supervisor: subprocess.Popen[str],
@@ -143,7 +152,11 @@ def test_netns_watchdog_kills_the_browser_when_the_supervisor_is_sigkilled(tmp_p
         _assert_watchdog_recovers(launcher, supervisor, identity)
         record = json.loads(identity.read_text(encoding="utf-8"))
         assert record["network_namespace"] is True
-        assert record["relay_pid"] > 0
+        # The relay shares the browser's process group, so namespace cleanup
+        # takes every process with it, not only the browser main process.
+        assert int(record["relay_pid"]) > 0
+        assert _wait_dead(int(record["relay_pid"]))
+        assert _wait_dead(int(record["watchdog_pid"]))
     finally:
         if launcher is not None and launcher.poll() is None:
             launcher.kill()
