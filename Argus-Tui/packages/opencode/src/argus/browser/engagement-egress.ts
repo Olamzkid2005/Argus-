@@ -25,6 +25,7 @@ import {
   type ConfinedBrowserSession,
 } from "./egress-bridge"
 import { originKey, parseOrigin, type ParsedOrigin } from "./scope-guard"
+import { browserSlotLimiter } from "./slots"
 import { resolveStrictEgress } from "./strict-mode"
 import { getTargetValidator } from "../shared/target-validator"
 
@@ -167,6 +168,8 @@ export interface ManagedBrowserOptions {
   workersDir?: string
   pythonPath?: string
   timeoutMs?: number
+  /** How long to wait for a free slot under the queue policy. */
+  slotTimeoutMs?: number
 }
 
 export interface ManagedBrowser {
@@ -174,7 +177,9 @@ export interface ManagedBrowser {
   /** `null` only when the platform offers no boundary and the run is not strict. */
   session: ConfinedBrowserSession | null
   scope: ResolvedBrowserScope
-  /** Idempotent: closes the engine and stops the supervisor. */
+  /** The capacity reservation this session holds while it is open. */
+  slotId: string
+  /** Idempotent: closes the engine, stops the supervisor and frees the slot. */
   stop(): Promise<void>
 }
 
@@ -190,6 +195,10 @@ export async function openManagedBrowser(
   options: ManagedBrowserOptions,
 ): Promise<ManagedBrowser> {
   const scope = resolveBrowserScope(options.engagementId, options.target)
+  const lease = await browserSlotLimiter().acquire(
+    scope.engagementId,
+    options.slotTimeoutMs ?? 60_000,
+  )
   let session: ConfinedBrowserSession | null = null
   try {
     session = await startBrowserEgress({
@@ -202,28 +211,47 @@ export async function openManagedBrowser(
       workersDir: options.workersDir,
       pythonPath: options.pythonPath,
       timeoutMs: options.timeoutMs,
+      slotId: lease.slotId,
     })
   } catch (error) {
-    if (!(error instanceof BrowserEgressUnsupportedError) || scope.strict) throw error
+    if (!(error instanceof BrowserEgressUnsupportedError) || scope.strict) {
+      lease.release()
+      throw error
+    }
     // Non-strict runs keep working on platforms without a Chromium boundary,
     // but only under the request guard; the capability report stays PARTIAL or
     // UNSUPPORTED and this session is never called confined.
+    lease.release()
     console.warn(
       `[argus] browser egress boundary unavailable: ${error.message}; ` +
         "continuing unconfined because strict egress is not enabled",
     )
   }
 
-  const engine = new PlaywrightEngine({
-    allowedTargets: scope.allowedTargets,
-    mode: "enforce",
-    confined: session ?? undefined,
-    // Verifiers close and relaunch the browser between steps; the wrapper, not
-    // the engine, stops the attested session.
-    confinedLifetime: "external",
-  })
+  let engine: PlaywrightEngine
+  try {
+    engine = new PlaywrightEngine({
+      allowedTargets: scope.allowedTargets,
+      mode: "enforce",
+      confined: session ?? undefined,
+      // Verifiers close and relaunch the browser between steps; the wrapper, not
+      // the engine, stops the attested session.
+      confinedLifetime: "external",
+    })
+  } catch (error) {
+    // Do not leak a supervisor or a capacity reservation if engine setup fails.
+    if (session) await session.stop().catch(() => {})
+    lease.release()
+    throw error
+  }
 
   let stopped = false
+  let released = false
+  const releaseSlot = () => {
+    if (released) return
+    released = true
+    lease.release()
+  }
   const stop = async () => {
     if (stopped) return
     stopped = true
@@ -232,16 +260,17 @@ export async function openManagedBrowser(
     } catch (error) {
       console.warn(`[argus] browser close failed: ${String(error)}`)
     }
-    if (session) {
-      try {
-        await session.stop()
-      } catch (error) {
-        console.warn(`[argus] confined session stop failed: ${String(error)}`)
-      }
+    try {
+      if (session) await session.stop()
+    } catch (error) {
+      console.warn(`[argus] confined session stop failed: ${String(error)}`)
+    } finally {
+      // Capacity must be returned even when the supervisor refuses to stop.
+      releaseSlot()
     }
   }
 
-  return { engine, session, scope, stop }
+  return { engine, session, scope, slotId: lease.slotId, stop }
 }
 
 /** Run `work` with a managed browser, stopping it on every exit path. */

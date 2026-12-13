@@ -117,6 +117,10 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # Strict-egress configuration is an authorization decision shared by the
     # workers and the browser; a disagreement is a safety regression.
     "test_strict_mode.py": ("security",),
+    # Per-slot browser isolation: the slot manager is a worker runtime,
+    # cross-slot leakage is a security claim, and the tests run real proxies.
+    "test_browser_slots.py": ("security", "workers", "integration"),
+    "test_browser_netns.py": ("security", "workers", "integration"),
     # Masked scanners and their parsers: tool wrappers plus the scan pipeline
     # that consumes their output.
     "test_benchmark_false_negatives.py": ("scanning",),

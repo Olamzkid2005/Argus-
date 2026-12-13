@@ -298,6 +298,11 @@ class ProxyDecision:
     #: with the verdict and never re-resolved before connecting.
     addresses: tuple[str, ...] = ()
     candidate_address: str = ""
+    #: The slot and proxy instance that made this decision. A decision is
+    #: never reported without the identity that is accountable for it.
+    slot_id: str = ""
+    proxy_instance_id: str = ""
+    policy_version: str = ""
 
 
 class BrowserEgressProxy:
@@ -324,6 +329,9 @@ class BrowserEgressProxy:
         connector: Any = None,
         timeout: float = 15.0,
         on_event: Any = None,
+        slot_id: str = "",
+        proxy_instance_id: str = "",
+        policy_version: str = "",
     ) -> None:
         self.engagement_id = engagement_id
         self.authority = authority
@@ -331,6 +339,9 @@ class BrowserEgressProxy:
         self.token = token
         self.run_id = run_id
         self.canary_nonce = canary_nonce
+        self.slot_id = slot_id or ""
+        self.proxy_instance_id = proxy_instance_id or ""
+        self.policy_version = policy_version or ""
         self.attestation_provider = attestation_provider
         self.finalize_provider = finalize_provider
         self.timeout = float(timeout)
@@ -339,6 +350,9 @@ class BrowserEgressProxy:
         self._on_event = on_event
         self._server: socket.socket | None = None
         self._thread: threading.Thread | None = None
+        self._unix_server: socket.socket | None = None
+        self._unix_thread: threading.Thread | None = None
+        self.unix_path = ""
         self._closed = threading.Event()
         self._lock = threading.Lock()
         self._decisions: list[ProxyDecision] = []
@@ -352,7 +366,15 @@ class BrowserEgressProxy:
 
     # -- lifecycle --
 
-    def start(self) -> int:
+    def start(self, unix_path: str | Path | None = None) -> int:
+        """Start the proxy, optionally also on a Unix socket.
+
+        The TCP listener is the control/attestation endpoint and the macOS
+        browser path. On Linux the browser lives in a network namespace whose
+        loopback is not the host's; a relay inside that namespace reaches this
+        proxy over a filesystem Unix socket instead. It is the same proxy, the
+        same authority and the same journal on both listeners.
+        """
         if self.started:
             raise RuntimeError("the browser egress proxy is already started")
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -366,6 +388,29 @@ class BrowserEgressProxy:
             target=self._accept_loop, name="argus-browser-egress", daemon=True
         )
         self._thread.start()
+        if unix_path is not None:
+            path = Path(unix_path)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            unix_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            unix_server.bind(str(path))
+            unix_server.listen(128)
+            unix_server.settimeout(0.5)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            self._unix_server = unix_server
+            self.unix_path = str(path)
+            self._unix_thread = threading.Thread(
+                target=self._unix_accept_loop,
+                name="argus-browser-egress-unix",
+                daemon=True,
+            )
+            self._unix_thread.start()
         self.started = True
         return self.port
 
@@ -377,9 +422,23 @@ class BrowserEgressProxy:
             except OSError:
                 pass
             self._server = None
+        if self._unix_server is not None:
+            try:
+                self._unix_server.close()
+            except OSError:
+                pass
+            self._unix_server = None
+        if self.unix_path:
+            try:
+                Path(self.unix_path).unlink(missing_ok=True)
+            except OSError:
+                pass
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if self._unix_thread is not None:
+            self._unix_thread.join(timeout=2.0)
+            self._unix_thread = None
         with self._lock:
             threads = list(self._threads)
             self._threads.clear()
@@ -404,19 +463,39 @@ class BrowserEgressProxy:
 
     @property
     def alive(self) -> bool:
-        """Whether the proxy is still accepting connections."""
-        return bool(
+        """Whether every listener the proxy was started with is still up."""
+        if not (
             self.started
             and not self._closed.is_set()
             and self._thread is not None
             and self._thread.is_alive()
-        )
+        ):
+            return False
+        if self._unix_server is not None:
+            return bool(self._unix_thread is not None and self._unix_thread.is_alive())
+        return True
 
     def _accept_loop(self) -> None:
         assert self._server is not None
         while not self._closed.is_set():
             try:
                 conn, _ = self._server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            thread = threading.Thread(
+                target=self._serve_connection, args=(conn,), daemon=True
+            )
+            thread.start()
+            with self._lock:
+                self._threads.append(thread)
+
+    def _unix_accept_loop(self) -> None:
+        assert self._unix_server is not None
+        while not self._closed.is_set():
+            try:
+                conn, _ = self._unix_server.accept()
             except TimeoutError:
                 continue
             except OSError:
@@ -722,6 +801,9 @@ class BrowserEgressProxy:
             kind=kind,
             addresses=tuple(verdict.addresses) if allowed and verdict else (),
             candidate_address=(verdict.candidate_address if allowed and verdict else ""),
+            slot_id=self.slot_id,
+            proxy_instance_id=self.proxy_instance_id,
+            policy_version=self.policy_version,
         )
         with self._lock:
             self._decisions.append(decision)
@@ -824,6 +906,9 @@ class BrowserEgressProxy:
                     allowed=False,
                     reason=reason,
                     network_request_id=request_id,
+                    slot_id=self.slot_id,
+                    proxy_instance_id=self.proxy_instance_id,
+                    policy_version=self.policy_version,
                 )
             )
         self._respond(conn, status, reason)
@@ -946,6 +1031,12 @@ class BrowserEgressLaunch:
     expires_at: str
     journal_backend: str = ""
     journal_path: str = ""
+    slot_id: str = ""
+    proxy_instance_id: str = ""
+    policy_version: str = ""
+    policy_expires_at: str = ""
+    network_backend: str = ""
+    proxy_socket_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -972,6 +1063,12 @@ class BrowserEgressLaunch:
             "expires_at": self.expires_at,
             "journal_backend": self.journal_backend,
             "journal_path": self.journal_path,
+            "slot_id": self.slot_id,
+            "proxy_instance_id": self.proxy_instance_id,
+            "policy_version": self.policy_version,
+            "policy_expires_at": self.policy_expires_at,
+            "network_backend": self.network_backend,
+            "proxy_socket_path": self.proxy_socket_path,
         }
 
 
@@ -1005,6 +1102,11 @@ class BrowserEgressAttestation:
     cdp_url: str = ""
     browser_pid: int = 0
     observed_command_line: str = ""
+    slot_id: str = ""
+    proxy_instance_id: str = ""
+    policy_version: str = ""
+    policy_expires_at: str = ""
+    network_backend: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1031,6 +1133,11 @@ class BrowserEgressAttestation:
             "cdp_url": self.cdp_url,
             "browser_pid": int(self.browser_pid),
             "observed_command_line": self.observed_command_line,
+            "slot_id": self.slot_id,
+            "proxy_instance_id": self.proxy_instance_id,
+            "policy_version": self.policy_version,
+            "policy_expires_at": self.policy_expires_at,
+            "network_backend": self.network_backend,
         }
 
 
@@ -1108,11 +1215,21 @@ class BrowserEgressSupervisor:
         skip_probe: bool = False,
         journal_path: str | None = None,
         run_id: str | None = None,
+        slot_id: str = "",
+        proxy_instance_id: str = "",
+        policy_expires_at: str = "",
     ) -> None:
         self.engagement_id = engagement_id
         self.allowed_targets = list(allowed_targets or [])
         self.blocked_targets = list(blocked_targets or [])
         self.mode = mode
+        # Every supervisor is its own slot: a unique identity is generated when
+        # the caller does not name one, never shared with another session.
+        self.slot_id = slot_id or f"slot-{uuid.uuid4().hex}"
+        self.proxy_instance_id = proxy_instance_id or f"proxy-{uuid.uuid4().hex}"
+        self.policy_expires_at = policy_expires_at or ""
+        self.mechanism = MECHANISM
+        self._revoked = False
         self.run_root = Path(run_root) if run_root else default_run_root()
         self.browser_path = browser_path
         self._journal = journal
@@ -1208,27 +1325,56 @@ class BrowserEgressSupervisor:
             raise BrowserEgressFailed(
                 "the browser boundary needs an engagement to bind to"
             )
-        if platform.system() != "Darwin":
+        system = platform.system()
+        backend = ""
+        if system == "Darwin":
+            backend = "seatbelt"
+        elif system == "Linux":
+            from runtime import browser_linux
+
+            if browser_linux.netns_available():
+                backend = "netns"
+                self.mechanism = browser_linux.MECHANISM
+            else:
+                reason = browser_linux.unavailable_reason()
+                state.record_state(
+                    state.BrowserEgressState(
+                        status=state.UNSUPPORTED,
+                        mechanism=browser_linux.MECHANISM,
+                        reason=f"Linux browser confinement is unavailable: {reason}",
+                        engagement_id=self.engagement_id,
+                        run_id=self.run_id,
+                        slot_id=self.slot_id,
+                        proxy_instance_id=self.proxy_instance_id,
+                        phase=state.PHASE_FAILED,
+                        detail={"platform": system, "prerequisite": reason},
+                        supervisor_pid=os.getpid(),
+                    )
+                )
+                raise BrowserEgressUnsupported(
+                    "strict browser egress is unavailable on Linux: " + reason
+                )
+        else:
             state.record_state(
                 state.BrowserEgressState(
                     status=state.UNSUPPORTED,
                     mechanism=MECHANISM,
                     reason=(
                         "no OS network boundary is available for Chromium on this "
-                        "platform: the AEE seccomp filter blocks socket creation "
-                        "entirely, and a browser that cannot create a socket cannot "
-                        "reach an Argus proxy"
+                        "platform: strict browser execution is refused"
                     ),
                     engagement_id=self.engagement_id,
                     run_id=self.run_id,
+                    slot_id=self.slot_id,
+                    proxy_instance_id=self.proxy_instance_id,
                     phase=state.PHASE_FAILED,
-                    detail={"platform": platform.system()},
+                    detail={"platform": system},
                     supervisor_pid=os.getpid(),
                 )
             )
             raise BrowserEgressUnsupported(
                 "strict browser egress is unsupported on "
-                f"{platform.system()}: no Chromium-compatible OS network boundary"
+                f"{system}: no Chromium-compatible OS network boundary"
             )
 
         try:
@@ -1248,8 +1394,16 @@ class BrowserEgressSupervisor:
 
             self._journal = SQLiteContinuityJournal(self.journal_path)
 
+        policy_version = scope_fingerprint(
+            self.allowed_targets, self.mode, self.blocked_targets
+        )
         recorder = NetworkAuditRecorder(
-            self.engagement_id, tool="browser", journal=self._journal
+            self.engagement_id,
+            tool="browser",
+            journal=self._journal,
+            slot_id=self.slot_id,
+            proxy_instance_id=self.proxy_instance_id,
+            policy_version=policy_version,
         )
         authority = EgressAuthority(
             self.engagement_id,
@@ -1270,10 +1424,15 @@ class BrowserEgressSupervisor:
             canary_nonce=canary,
             resolver=self._resolver,
             connector=self._connector,
+            slot_id=self.slot_id,
+            proxy_instance_id=self.proxy_instance_id,
+            policy_version=policy_version,
         )
         self.proxy = proxy
         try:
-            proxy.start()
+            proxy.start(
+                unix_path=(run_dir / "proxy.sock") if backend == "netns" else None
+            )
         except OSError as exc:
             state.set_failed(
                 f"the browser egress proxy could not start: {exc}",
@@ -1283,41 +1442,80 @@ class BrowserEgressSupervisor:
                 f"the browser egress proxy could not start: {exc}"
             ) from exc
 
-        profile_path = run_dir / "chromium.sb"
-        profile_text = seatbelt_profile(proxy.port)
-        profile_path.write_text(profile_text, encoding="utf-8")
-        profile_path.chmod(0o600)
-        digest = hashlib.sha256(profile_text.encode()).hexdigest()
-
         identity_path = run_dir / "browser-identity.json"
         wrapper_path = run_dir / "chromium-confined.sh"
-        injected = self._injected_args(proxy)
-        wrapper_path.write_text(
-            build_launch_wrapper(
-                profile_path,
-                Path(browser_path),
-                self.profile_dir,
-                identity_path,
-                injected,
-            ),
-            encoding="utf-8",
-        )
-        wrapper_path.chmod(0o700)
-
         self.checks["os_boundary"] = False
         probe_results: dict[str, str] = {}
-        if not self._skip_probe:
-            try:
-                probe_results = probe_direct_egress_denied(
-                    profile_path, self._probe_targets()
-                )
-                # "denied:<errno>" is a sandbox refusal (EPERM/EACCES);
-                # "unreachable:<errno>" is not evidence the boundary works.
-                self.checks["os_boundary"] = bool(probe_results) and all(
-                    str(value).startswith("denied:") for value in probe_results.values()
-                )
-            except BrowserEgressFailed:
-                self.checks["os_boundary"] = False
+        if backend == "seatbelt":
+            profile_path = run_dir / "chromium.sb"
+            profile_text = seatbelt_profile(proxy.port)
+            profile_path.write_text(profile_text, encoding="utf-8")
+            profile_path.chmod(0o600)
+            injected = self._injected_args(proxy)
+            wrapper_path.write_text(
+                build_launch_wrapper(
+                    profile_path,
+                    Path(browser_path),
+                    self.profile_dir,
+                    identity_path,
+                    injected,
+                ),
+                encoding="utf-8",
+            )
+            if not self._skip_probe:
+                try:
+                    probe_results = probe_direct_egress_denied(
+                        profile_path, self._probe_targets()
+                    )
+                    # "denied:<errno>" is a sandbox refusal (EPERM/EACCES);
+                    # "unreachable:<errno>" is not evidence the boundary works.
+                    self.checks["os_boundary"] = bool(probe_results) and all(
+                        str(value).startswith("denied:")
+                        for value in probe_results.values()
+                    )
+                except BrowserEgressFailed:
+                    self.checks["os_boundary"] = False
+        else:
+            from runtime import browser_linux
+
+            profile_path = run_dir / "netns.json"
+            profile_text = json.dumps(
+                {
+                    "mechanism": browser_linux.MECHANISM,
+                    "proxy_socket": proxy.unix_path,
+                    "run_id": self.run_id,
+                    "slot_id": self.slot_id,
+                },
+                sort_keys=True,
+            )
+            profile_path.write_text(profile_text, encoding="utf-8")
+            profile_path.chmod(0o600)
+            injected = self._injected_args(proxy, linux=True)
+            wrapper_path.write_text(
+                browser_linux.build_netns_launcher(
+                    browser_path=browser_path,
+                    profile_dir=str(self.profile_dir),
+                    identity_path=str(identity_path),
+                    injected_args=injected,
+                    unix_proxy_path=proxy.unix_path,
+                ),
+                encoding="utf-8",
+            )
+            if not self._skip_probe:
+                try:
+                    probe_results = browser_linux.probe_netns_denied(
+                        self._probe_targets()
+                    )
+                    # A namespace with no external interface returns
+                    # ENETUNREACH, which is proof that the route is absent.
+                    self.checks["os_boundary"] = bool(probe_results) and all(
+                        str(value).startswith(("denied:", "unreachable:"))
+                        for value in probe_results.values()
+                    )
+                except browser_linux.LinuxBoundaryUnavailable:
+                    self.checks["os_boundary"] = False
+        wrapper_path.chmod(0o700)
+        digest = hashlib.sha256(profile_text.encode()).hexdigest()
 
         self.checks["journal"] = bool(self.checks.get("journal"))
         boundary_ready = bool(self.checks.get("journal")) and bool(
@@ -1327,7 +1525,7 @@ class BrowserEgressSupervisor:
             state.record_state(
                 state.BrowserEgressState(
                     status=state.FAILED,
-                    mechanism=MECHANISM,
+                    mechanism=self.mechanism,
                     reason=(
                         "the browser boundary could not be established: "
                         + ", ".join(
@@ -1341,6 +1539,10 @@ class BrowserEgressSupervisor:
                     detail={"probe": probe_results},
                     supervisor_pid=os.getpid(),
                     proxy_port=proxy.port,
+                    slot_id=self.slot_id,
+                    proxy_instance_id=self.proxy_instance_id,
+                    policy_version=policy_version,
+                    policy_expires_at=self.policy_expires_at,
                 )
             )
             self.close(status=state.FAILED, reason="the boundary could not be established")
@@ -1367,20 +1569,26 @@ class BrowserEgressSupervisor:
             seatbelt_profile_sha256=digest,
             browser_path=browser_path,
             platform=platform.system(),
-            mechanism=MECHANISM,
+            mechanism=self.mechanism,
             checks=dict(self.checks),
             canary_nonce=canary,
             created_at=_now().isoformat(),
             expires_at=(_now() + timedelta(hours=24)).isoformat(),
             journal_backend=getattr(recorder.journal, "backend", "") or "",
             journal_path=self.journal_path or "",
+            slot_id=self.slot_id,
+            proxy_instance_id=self.proxy_instance_id,
+            policy_version=policy_version,
+            policy_expires_at=self.policy_expires_at,
+            network_backend=backend,
+            proxy_socket_path=proxy.unix_path,
         )
         self.launch = launch
         # A prepared launch is NOT an enforced browser: nothing has run yet.
         state.record_state(
             state.BrowserEgressState(
                 status=state.PARTIAL,
-                mechanism=MECHANISM,
+                mechanism=self.mechanism,
                 reason=(
                     "the confined browser boundary is prepared but no managed "
                     "browser has been attested"
@@ -1392,6 +1600,10 @@ class BrowserEgressSupervisor:
                 detail={"probe": probe_results, "proxy_port": proxy.port},
                 supervisor_pid=os.getpid(),
                 proxy_port=proxy.port,
+                slot_id=self.slot_id,
+                proxy_instance_id=self.proxy_instance_id,
+                policy_version=policy_version,
+                policy_expires_at=self.policy_expires_at,
             )
         )
         return launch
@@ -1433,8 +1645,11 @@ class BrowserEgressSupervisor:
             )
             self.browser_pid = pid if observed_ok else 0
             checks["browser_started"] = recorded_ok and observed_ok
-        checks["proxy_alive"] = self.proxy.alive
+        checks["proxy_alive"] = self.proxy.alive and not self._revoked
         checks["proxy_traffic"] = self.proxy.canary_hits >= 1 and self.proxy.requests_seen >= 1
+        # An expired policy authorizes nothing, even if the process that was
+        # launched under it is still alive.
+        checks["policy_active"] = not self._policy_expired() and not self._revoked
         # Re-probe the journal at finalization: a sink that went away between
         # preparation and launch must not be attested as operational.
         checks["journal"] = self._journal_probe()
@@ -1446,6 +1661,7 @@ class BrowserEgressSupervisor:
                 "browser_started",
                 "proxy_alive",
                 "proxy_traffic",
+                "policy_active",
             )
         )
         self.checks = checks
@@ -1472,12 +1688,17 @@ class BrowserEgressSupervisor:
             journal_backend=self.launch.journal_backend,
             browser_pid=self.browser_pid,
             observed_command_line=command_line,
+            slot_id=self.launch.slot_id,
+            proxy_instance_id=self.launch.proxy_instance_id,
+            policy_version=self.launch.policy_version,
+            policy_expires_at=self.launch.policy_expires_at,
+            network_backend=self.launch.network_backend,
         )
         if not checks["attested"]:
             state.record_state(
                 state.BrowserEgressState(
                     status=state.FAILED,
-                    mechanism=MECHANISM,
+                    mechanism=self.mechanism,
                     reason=(
                         "the confined browser could not be attested: "
                         + ", ".join(name for name, ok in checks.items() if not ok)
@@ -1488,6 +1709,10 @@ class BrowserEgressSupervisor:
                     checks=dict(checks),
                     supervisor_pid=os.getpid(),
                     proxy_port=self.proxy.port if self.proxy else 0,
+                    slot_id=self.slot_id,
+                    proxy_instance_id=self.proxy_instance_id,
+                    policy_version=self.launch.policy_version,
+                    policy_expires_at=self.policy_expires_at,
                 )
             )
             raise BrowserEgressFailed(
@@ -1498,7 +1723,7 @@ class BrowserEgressSupervisor:
         state.record_state(
             state.BrowserEgressState(
                 status=state.ENFORCED,
-                mechanism=MECHANISM,
+                mechanism=self.mechanism,
                 reason=(
                     "dedicated confined Chromium with a forced, authorized and "
                     "journalled proxy; direct egress denied by the OS"
@@ -1512,10 +1737,18 @@ class BrowserEgressSupervisor:
                     "proxy_port": self.proxy.port,
                     "browser_pid": self.browser_pid,
                     "canary_hits": self.proxy.canary_hits,
+                    "slot_id": self.slot_id,
+                    "proxy_instance_id": self.proxy_instance_id,
+                    "policy_version": self.launch.policy_version,
+                    "network_backend": self.launch.network_backend,
                 },
                 supervisor_pid=os.getpid(),
                 browser_pid=self.browser_pid,
                 proxy_port=self.proxy.port,
+                slot_id=self.slot_id,
+                proxy_instance_id=self.proxy_instance_id,
+                policy_version=self.launch.policy_version,
+                policy_expires_at=self.policy_expires_at,
             )
         )
         return attestation
@@ -1578,15 +1811,75 @@ class BrowserEgressSupervisor:
         """
         return self._command_line_for(self.browser_pid)
 
-    def _injected_args(self, proxy: BrowserEgressProxy) -> tuple[str, ...]:
+    def _policy_expired(self) -> bool:
+        """Whether the authorization window has closed, or cannot be read."""
+        if not self.policy_expires_at:
+            return False
+        try:
+            from datetime import datetime
+
+            expires = datetime.fromisoformat(self.policy_expires_at)
+        except ValueError:
+            return True
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=UTC)
+        return expires <= _now()
+
+    def revoke(self, reason: str = "authorization was revoked") -> None:
+        """Invalidate this slot immediately: stop the browser and its proxy.
+
+        Revocation is not a clean end. The state record stays FAILED so a
+        report can never show a revoked session as active, and no later close()
+        turns it back into a clean shutdown.
+        """
+        if self._revoked:
+            return
+        self._revoked = True
+        self._stop_browser()
+        if self.proxy is not None:
+            self.proxy.close()
+            self.proxy = None
+        self.attestation = None
+        self._closed = True
+        state.set_failed(
+            reason,
+            engagement_id=self.engagement_id,
+            run_id=self.run_id,
+            detail={
+                "slot_id": self.slot_id,
+                "proxy_instance_id": self.proxy_instance_id,
+                "revoked": True,
+            },
+            slot_id=self.slot_id,
+            proxy_instance_id=self.proxy_instance_id,
+            policy_version=(
+                self.launch.policy_version if self.launch is not None else ""
+            ),
+        )
+
+    def _injected_args(
+        self, proxy: BrowserEgressProxy, *, linux: bool = False
+    ) -> tuple[str, ...]:
         """Egress flags the launcher forces onto the browser's argv.
 
         Headless/sandbox/stealth flags stay Playwright's business; these are
         only the network-path controls, and the launcher strips any conflicting
         value before adding them.
         """
+        if linux:
+            from runtime import browser_linux
+
+            proxy_server = (
+                "--proxy-server=http://127.0.0.1:"
+                + browser_linux.PROXY_PORT_PLACEHOLDER
+            )
+            extra: tuple[str, ...] = ("--no-sandbox",)
+        else:
+            proxy_server = f"--proxy-server={proxy.url}"
+            extra = ()
         return (
-            f"--proxy-server={proxy.url}",
+            proxy_server,
+            *extra,
             # Loopback must not be exempted from the proxy: otherwise a page
             # could skip the authorization decision for local addresses.
             "--proxy-bypass-list=<-loopback>",
@@ -1624,7 +1917,7 @@ class BrowserEgressSupervisor:
 
     def close(self, *, status: str | None = None, reason: str = "") -> None:
         """Idempotent shutdown: stop the browser, the proxy and the session record."""
-        if self._closed:
+        if self._closed or self._revoked:
             return
         self._closed = True
         self._stop_browser()
@@ -1687,6 +1980,9 @@ def serve_stdio(stdin: Any = None, stdout: Any = None) -> int:
         run_root=Path(request["run_root"]) if request.get("run_root") else None,
         browser_path=request.get("browser_path"),
         journal_path=request.get("journal_path"),
+        slot_id=str(request.get("slot_id") or ""),
+        proxy_instance_id=str(request.get("proxy_instance_id") or ""),
+        policy_expires_at=str(request.get("policy_expires_at") or ""),
     )
     try:
         launch = supervisor.prepare()

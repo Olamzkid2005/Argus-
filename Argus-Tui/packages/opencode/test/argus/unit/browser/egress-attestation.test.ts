@@ -68,6 +68,12 @@ describe("browser egress attestation", () => {
     expect(browserBoundaryEnforced({ ...base, checks: { ...base.checks, journal: false } })).toBe(false)
     expect(browserBoundaryEnforced({ ...base, checks: { ...base.checks, proxy_traffic: false } })).toBe(false)
     expect(browserBoundaryEnforced({ ...base, platform: "linux" })).toBe(false)
+    expect(
+      browserBoundaryEnforced({ ...base, platform: "linux", network_backend: "seatbelt" }),
+    ).toBe(false)
+    expect(
+      browserBoundaryEnforced({ ...base, platform: "linux", network_backend: "netns" }),
+    ).toBe(true)
     expect(browserBoundaryEnforced({ ...base, proxy_url: "http://10.0.0.5:1234" })).toBe(false)
   })
 

@@ -45,6 +45,8 @@ export interface BrowserEgressRequest {
   pythonPath?: string
   /** Isolated continuity-journal database (tests, per-run journals). */
   journalPath?: string
+  /** Slot reserved by the capacity limiter; bound into the supervisor. */
+  slotId?: string
   timeoutMs?: number
 }
 
@@ -184,6 +186,7 @@ export async function startBrowserEgress(
       run_root: request.runRoot,
       browser_path: request.browserPath,
       journal_path: request.journalPath,
+      slot_id: request.slotId,
     }) + "\n",
   )
 
@@ -211,11 +214,20 @@ export async function startBrowserEgress(
   }
 
   const launchInfo = answer.launch
-  if ((launchInfo.platform ?? "").toLowerCase() !== "darwin") {
+  const platform = (launchInfo.platform ?? "").toLowerCase()
+  const backend = launchInfo.network_backend ?? ""
+  if (platform !== "darwin" && !(platform === "linux" && backend === "netns")) {
     child.stdin?.end()
     child.kill("SIGTERM")
     throw new BrowserEgressUnsupportedError(
-      `browser egress is not supported on ${launchInfo.platform}`,
+      `browser egress is not supported on ${launchInfo.platform} (${backend || "no backend"})`,
+    )
+  }
+  if (request.slotId && launchInfo.slot_id && launchInfo.slot_id !== request.slotId) {
+    child.stdin?.end()
+    child.kill("SIGTERM")
+    throw new BrowserEgressAttestationError(
+      "the supervisor bound the boundary to a different browser slot",
     )
   }
   if (launchInfo.engagement_id !== request.engagementId) {

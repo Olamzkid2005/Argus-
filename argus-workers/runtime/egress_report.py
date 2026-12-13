@@ -222,7 +222,8 @@ def _browser_capability() -> PathCapability:
             limitations=(
                 "HTTPS tunnels are opaque: method, path and status are not visible inside CONNECT",
                 "enforcement is per launched browser process; an unconfined attached browser is not covered",
-                "macOS only: the Linux seccomp filter blocks socket creation, which a proxy-routed browser cannot use",
+                "Linux uses a user/network namespace; if unprivileged user namespaces are disabled the run refuses instead of degrading",
+                "on Linux Chromium runs with --no-sandbox inside the user namespace; the network namespace does not depend on it",
             ),
             transports=("http_proxy",),
             detail={
@@ -230,6 +231,9 @@ def _browser_capability() -> PathCapability:
                 "sessions": current.detail.get("sessions", []),
                 "engagements": current.detail.get("additional_engagements", []),
                 "phase": current.phase,
+                "slot_id": current.slot_id,
+                "proxy_instance_id": current.proxy_instance_id,
+                "policy_version": current.policy_version,
             },
         )
     if current.status == browser_state.FAILED:

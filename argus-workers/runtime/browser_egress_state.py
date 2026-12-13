@@ -65,6 +65,10 @@ class BrowserEgressState:
     supervisor_pid: int = 0
     browser_pid: int = 0
     proxy_port: int = 0
+    slot_id: str = ""
+    proxy_instance_id: str = ""
+    policy_version: str = ""
+    policy_expires_at: str = ""
     updated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def to_dict(self) -> dict[str, Any]:
@@ -80,6 +84,10 @@ class BrowserEgressState:
             "supervisor_pid": self.supervisor_pid,
             "browser_pid": self.browser_pid,
             "proxy_port": self.proxy_port,
+            "slot_id": self.slot_id,
+            "proxy_instance_id": self.proxy_instance_id,
+            "policy_version": self.policy_version,
+            "policy_expires_at": self.policy_expires_at,
             "updated_at": self.updated_at,
         }
 
@@ -95,6 +103,10 @@ class BrowserEgressState:
             "supervisor_pid",
             "browser_pid",
             "proxy_port",
+            "slot_id",
+            "proxy_instance_id",
+            "policy_version",
+            "policy_expires_at",
             "updated_at",
         }
         values = {name: payload[name] for name in known if name in payload}
@@ -114,6 +126,13 @@ def _host_supports_os_boundary() -> bool:
         import shutil
 
         return bool(shutil.which("sandbox-exec"))
+    if platform.system() == "Linux":
+        try:
+            from runtime.browser_linux import netns_available
+
+            return netns_available()
+        except Exception:  # noqa: BLE001 - a failed capability probe is "no"
+            return False
     return False
 
 
@@ -230,6 +249,10 @@ def _demote(record: BrowserEgressState, reason: str) -> BrowserEgressState:
         supervisor_pid=record.supervisor_pid,
         browser_pid=record.browser_pid,
         proxy_port=record.proxy_port,
+        slot_id=record.slot_id,
+        proxy_instance_id=record.proxy_instance_id,
+        policy_version=record.policy_version,
+        policy_expires_at=record.policy_expires_at,
     )
 
 
@@ -306,6 +329,10 @@ def end_session(
             supervisor_pid=existing.supervisor_pid if existing else 0,
             browser_pid=existing.browser_pid if existing else 0,
             proxy_port=0,
+            slot_id=existing.slot_id if existing else "",
+            proxy_instance_id=existing.proxy_instance_id if existing else "",
+            policy_version=existing.policy_version if existing else "",
+            policy_expires_at=existing.policy_expires_at if existing else "",
         )
         _persist(record)
 
@@ -316,6 +343,9 @@ def set_failed(
     engagement_id: str = "",
     run_id: str = "",
     detail: dict[str, Any] | None = None,
+    slot_id: str = "",
+    proxy_instance_id: str = "",
+    policy_version: str = "",
 ) -> None:
     """Record that enforcement was expected and could not be established."""
     record_state(
@@ -328,6 +358,9 @@ def set_failed(
             phase=PHASE_FAILED,
             detail=dict(detail or {}),
             supervisor_pid=os.getpid(),
+            slot_id=slot_id,
+            proxy_instance_id=proxy_instance_id,
+            policy_version=policy_version,
         )
     )
 
@@ -344,6 +377,9 @@ def _aggregate(records: list[BrowserEgressState]) -> BrowserEgressState:
             "status": record.status,
             "browser_pid": record.browser_pid,
             "proxy_port": record.proxy_port,
+            "slot_id": record.slot_id,
+            "proxy_instance_id": record.proxy_instance_id,
+            "policy_version": record.policy_version,
         }
 
     active = [item for item in records if item.phase in (PHASE_ATTESTED, PHASE_PREPARED)]

@@ -40,6 +40,13 @@ export interface BrowserEgressLaunch {
   expires_at: string
   journal_backend: string
   journal_path: string
+  /** Per-session isolation identity. Present on every V2 supervisor. */
+  slot_id?: string
+  proxy_instance_id?: string
+  policy_version?: string
+  policy_expires_at?: string
+  network_backend?: string
+  proxy_socket_path?: string
 }
 
 export interface BrowserEgressAttestation {
@@ -68,6 +75,12 @@ export interface BrowserEgressAttestation {
   browser_pid: number
   /** The managed browser's argv as read from the OS at attestation time. */
   observed_command_line: string
+  /** Per-session isolation identity, re-checked against the live proxy. */
+  slot_id?: string
+  proxy_instance_id?: string
+  policy_version?: string
+  policy_expires_at?: string
+  network_backend?: string
 }
 
 import { execFile } from "node:child_process"
@@ -120,7 +133,11 @@ export function browserBoundaryEnforced(
 ): boolean {
   if (!attestation) return false
   if (attestation.version !== 1) return false
-  if ((attestation.platform ?? "").toLowerCase() !== "darwin") return false
+  const platform = (attestation.platform ?? "").toLowerCase()
+  // Linux is accepted only with the network-namespace backend. A Linux
+  // attestation that claims anything else did not prove a boundary.
+  const linuxNamespace = platform === "linux" && attestation.network_backend === "netns"
+  if (platform !== "darwin" && !linuxNamespace) return false
   if (!attestation.mechanism) return false
   if (!attestation.checks || attestation.checks.attested !== true) return false
   if (attestation.checks.journal !== true) return false
@@ -228,6 +245,9 @@ export async function verifyBrowserEgress(
     engagement_id?: string
     canary_nonce?: string
     checks?: Record<string, boolean>
+    slot_id?: string
+    proxy_instance_id?: string
+    policy_version?: string
     live?: { browser_command_line?: string }
   }
   try {
@@ -245,6 +265,18 @@ export async function verifyBrowserEgress(
   }
   if (live.canary_nonce !== record.canary_nonce) {
     throw new BrowserEgressAttestationError("the canary nonce does not match this run")
+  }
+  // Slot identity is re-checked when both sides carry it. A proxy that answers
+  // for another slot is a boundary failure, not a cosmetic mismatch.
+  if (record.slot_id && live.slot_id && live.slot_id !== record.slot_id) {
+    throw new BrowserEgressAttestationError("the proxy belongs to a different browser slot")
+  }
+  if (
+    record.proxy_instance_id &&
+    live.proxy_instance_id &&
+    live.proxy_instance_id !== record.proxy_instance_id
+  ) {
+    throw new BrowserEgressAttestationError("the proxy belongs to a different proxy instance")
   }
   if (!live.checks || live.checks.attested !== true) {
     throw new BrowserEgressAttestationError("the proxy does not report a verified boundary")
