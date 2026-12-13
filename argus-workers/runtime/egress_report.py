@@ -197,15 +197,68 @@ def _http_capability() -> PathCapability:
 
 
 def _browser_capability() -> PathCapability:
+    """The browser path, read from the last runtime attestation.
+
+    Deliberately not a static claim: the status comes from
+    :mod:`runtime.browser_egress_state`, which only a completed boundary
+    attestation can set to ``ENFORCED``. Request routing and a scope guard are
+    ``PARTIAL`` controls and stay that way until an OS boundary, a forced
+    proxy, a durable journal and confined bypass probes have all succeeded.
+    """
+    from runtime import browser_egress_state as browser_state
+
+    current = browser_state.current_state()
+    if current.status == ENFORCED:
+        return PathCapability(
+            "browser",
+            ENFORCED,
+            mechanism=current.mechanism or "seatbelt + authorized proxy",
+            visibility="connection",
+            tested=True,
+            reason=current.reason,
+            limitations=(
+                "HTTPS tunnels are opaque: method, path and status are not visible inside CONNECT",
+                "enforcement is per launched browser process; an unconfined attached browser is not covered",
+                "macOS only: the Linux seccomp filter blocks socket creation, which a proxy-routed browser cannot use",
+            ),
+            transports=("http_proxy",),
+        )
+    if current.status == browser_state.FAILED:
+        return PathCapability(
+            "browser",
+            FAILED,
+            mechanism=current.mechanism or "browser_egress",
+            visibility="connection",
+            tested=True,
+            reason=current.reason or "the browser boundary could not be attested",
+            limitations=(
+                "strict egress refuses browser execution in this state",
+            ),
+            transports=("http_proxy", "tcp", "dns", "udp"),
+        )
+    if current.status == browser_state.UNSUPPORTED:
+        return PathCapability(
+            "browser",
+            UNSUPPORTED,
+            mechanism=current.mechanism or "none",
+            visibility="invocation",
+            tested=True,
+            reason=current.reason
+            or "this platform offers no Chromium-compatible OS network boundary",
+            transports=("http_proxy", "tcp", "dns", "udp"),
+        )
     return PathCapability(
         "browser",
         PARTIAL,
         mechanism="Playwright context routing + scope guard",
         visibility="http_metadata",
         tested=True,
+        reason=current.reason
+        or "no browser egress boundary has been attested for this process",
         limitations=(
             "route interception is not an OS-level network boundary: a resolution race can still reach another address",
             "durable journal bridge is required before browser execution can be ENFORCED",
+            "an environment variable cannot attest enforcement; only a completed runtime attestation can",
         ),
         transports=("http_proxy", "tcp", "dns", "udp"),
     )

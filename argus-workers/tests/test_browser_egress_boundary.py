@@ -1,0 +1,493 @@
+"""The browser egress boundary: authorization, audit and attestation.
+
+These tests exercise the proxy and supervisor in isolation (no browser) with
+local servers only. The real-Chromium adversarial suite lives next to the
+driver in ``Argus-Tui/packages/opencode/test/argus/unit/browser`` so it can use
+Playwright; this file proves the decisions and the fail-closed behaviour.
+"""
+
+from __future__ import annotations
+
+import http.server
+import socket
+import socketserver
+import threading
+from pathlib import Path
+
+import pytest
+
+from agent.continuity_repository import NETWORK_REQUEST, SQLiteContinuityJournal
+from runtime import browser_egress_state as state
+from runtime.browser_egress import (
+    CANARY_HOST,
+    BrowserEgressFailed,
+    BrowserEgressProxy,
+    BrowserEgressSupervisor,
+    BrowserEgressUnsupported,
+    probe_direct_egress_denied,
+    seatbelt_profile,
+)
+from runtime.egress_audit import NetworkAuditRecorder
+from runtime.egress_authority import EgressAuthority
+from runtime.egress_report import ENFORCED, build_egress_report, strict_refuses_path
+
+ENGAGEMENT = "eng-browser-boundary"
+
+
+def _serve(handler):
+    server = socketserver.TCPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    hits = 0
+
+    def do_GET(self):  # noqa: N802 - stdlib hook
+        type(self).hits += 1
+        body = b"OK"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+def _resolver(mapping):
+    def resolve(host, port, *args, **kwargs):
+        if host in mapping:
+            address = mapping[host]
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            return [(family, socket.SOCK_STREAM, 6, "", (address, port, 0, 0) if family == socket.AF_INET6 else (address, port))]
+        raise socket.gaierror("not mapped")
+
+    return resolve
+
+
+def _proxy(tmp_path, *, allowed, resolver=None, allow_internal=None, journal=None):
+    journal = journal if journal is not None else SQLiteContinuityJournal(str(tmp_path / "j.db"))
+    recorder = NetworkAuditRecorder(ENGAGEMENT, tool="browser", journal=journal)
+    authority = EgressAuthority(
+        ENGAGEMENT,
+        allowed_targets=allowed,
+        resolver=resolver,
+        allow_internal=allow_internal,
+    )
+    proxy = BrowserEgressProxy(
+        engagement_id=ENGAGEMENT,
+        authority=authority,
+        recorder=recorder,
+        token="t0ken",
+        run_id="run-1",
+        canary_nonce="nonce-123",
+        resolver=resolver,
+    )
+    proxy.start()
+    return proxy, journal
+
+
+def _request(port, head, *, token="t0ken"):
+    sock = socket.create_connection(("127.0.0.1", port), 5)
+    sock.settimeout(10)
+    auth = f"Proxy-Authorization: Bearer {token}\r\n" if token else ""
+    sock.sendall((head.rstrip("\r\n") + "\r\n" + auth + "\r\n").encode())
+    data = b""
+    try:
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except TimeoutError:
+        pass
+    finally:
+        sock.close()
+    return data
+
+
+def _network_events(journal):
+    return [
+        event for event in journal.events(ENGAGEMENT) if event.event_type == NETWORK_REQUEST
+    ]
+
+
+# --- profile and boundary ---------------------------------------------------
+
+
+def test_seatbelt_profile_allows_only_the_proxy_port():
+    profile = seatbelt_profile(54321)
+    assert "(deny network*)" in profile
+    assert '(allow network-outbound (remote ip "localhost:54321"))' in profile
+    # No other outbound IP rule may appear; anything else would be a second path.
+    outbound = [line for line in profile.splitlines() if "network-outbound" in line]
+    assert outbound == [
+        "(allow network-outbound (remote unix-socket))",
+        '(allow network-outbound (remote ip "localhost:54321"))',
+    ]
+
+
+@pytest.mark.skipif(
+    __import__("platform").system() != "Darwin",
+    reason="Seatbelt is a macOS mechanism",
+)
+def test_real_seatbelt_denies_every_direct_probe(tmp_path):
+    """The probe is the boundary test, not a proxy-routing test."""
+    from runtime.browser_egress import seatbelt_profile as build
+
+    profile = tmp_path / "p.sb"
+    profile.write_text(build(1), encoding="utf-8")
+    results = probe_direct_egress_denied(
+        profile,
+        [
+            ("loopback", "127.0.0.1", 9, "tcp"),
+            ("private", "10.255.255.1", 443, "tcp"),
+            ("metadata", "169.254.169.254", 80, "tcp"),
+            ("public", "1.1.1.1", 443, "tcp"),
+            ("udp", "8.8.8.8", 53, "udp"),
+        ],
+    )
+    assert set(results) == {"loopback", "private", "metadata", "public", "udp"}
+    assert all(value.startswith("denied") for value in results.values()), results
+
+
+# --- proxy decisions --------------------------------------------------------
+
+
+def test_in_scope_request_is_allowed_and_journalled(tmp_path):
+    target = _serve(_Handler)
+    port = target.server_address[1]
+    allowed = [f"http://127.0.0.1:{port}"]
+    proxy, journal = _proxy(
+        tmp_path, allowed=allowed, allow_internal=True
+    )
+    try:
+        response = _request(proxy.port, f"GET http://127.0.0.1:{port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n")
+        assert b"200" in response.split(b"\r\n", 1)[0]
+        assert b"OK" in response
+        assert _Handler.hits >= 1
+    finally:
+        proxy.close()
+        target.shutdown()
+
+    events = _network_events(journal)
+    phases = [event.phase for event in events]
+    assert phases[:2] == ["attempted", "allowed"]
+    assert "completed" in phases
+    assert any(event.payload.get("enforcement_source") == "browser_proxy" for event in events)
+    assert all(event.payload.get("network_request_id") for event in events)
+    journal.close()
+
+
+def test_out_of_scope_request_is_denied_and_never_dialled(tmp_path):
+    target = _serve(_Handler)
+    sentinel = _serve(_Handler)
+    allowed = [f"http://127.0.0.1:{target.server_address[1]}"]
+    sentinel_hits_before = _Handler.hits
+    proxy, journal = _proxy(tmp_path, allowed=allowed, allow_internal=True)
+    try:
+        sentinel_port = sentinel.server_address[1]
+        response = _request(
+            proxy.port,
+            f"GET http://127.0.0.1:{sentinel_port}/secret HTTP/1.1\r\nHost: 127.0.0.1:{sentinel_port}\r\n",
+        )
+        assert response.startswith(b"HTTP/1.1 403")
+        assert _Handler.hits == sentinel_hits_before, "the sentinel received a connection"
+    finally:
+        proxy.close()
+        target.shutdown()
+        sentinel.shutdown()
+    denials = [event for event in _network_events(journal) if event.phase == "denied"]
+    assert denials and denials[0].payload["decision"] == "deny"
+    journal.close()
+
+
+def test_proxy_requires_the_per_run_token(tmp_path):
+    target = _serve(_Handler)
+    port = target.server_address[1]
+    proxy, journal = _proxy(tmp_path, allowed=[f"http://127.0.0.1:{port}"], allow_internal=True)
+    try:
+        response = _request(
+            proxy.port,
+            f"GET http://127.0.0.1:{port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n",
+            token="wrong",
+        )
+        assert response.startswith(b"HTTP/1.1 407")
+    finally:
+        proxy.close()
+        target.shutdown()
+        journal.close()
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        "127.0.0.1:9",
+        "10.0.0.5:443",
+        "169.254.169.254:80",
+        "100.100.100.200:80",
+        "[::1]:443",
+        "[fd00:ec2::254]:80",
+    ],
+)
+def test_private_loopback_metadata_and_ipv6_direct_destinations_are_denied(
+    tmp_path, destination
+):
+    host, _, port = destination.rpartition(":")
+    proxy, journal = _proxy(tmp_path, allowed=["http://public.example"], resolver=_resolver({"public.example": "93.184.216.34"}))
+    try:
+        response = _request(proxy.port, f"CONNECT {destination} HTTP/1.1\r\n")
+        assert response.startswith(b"HTTP/1.1 403"), response[:120]
+    finally:
+        proxy.close()
+        journal.close()
+
+
+def test_dns_over_https_and_alternative_resolver_destinations_are_denied(tmp_path):
+    proxy, journal = _proxy(
+        tmp_path,
+        allowed=["http://app.test"],
+        resolver=_resolver({"app.test": "127.0.0.1"}),
+        allow_internal=False,
+    )
+    try:
+        for destination in ("dns.google:443", "1.1.1.1:443", "cloudflare-dns.com:443"):
+            response = _request(proxy.port, f"CONNECT {destination} HTTP/1.1\r\n")
+            assert response.startswith(b"HTTP/1.1 403"), (destination, response[:80])
+    finally:
+        proxy.close()
+        journal.close()
+
+
+def test_rebinding_answer_is_denied_before_connecting(tmp_path):
+    """An authorized name that resolves to loopback must not be dialled."""
+    sentinel = _serve(_Handler)
+    hits_before = _Handler.hits
+    proxy, journal = _proxy(
+        tmp_path,
+        allowed=[f"http://app.test:{sentinel.server_address[1]}"],
+        resolver=_resolver({"app.test": "127.0.0.1"}),
+    )
+    try:
+        response = _request(
+            proxy.port,
+            f"CONNECT app.test:{sentinel.server_address[1]} HTTP/1.1\r\n",
+        )
+        assert response.startswith(b"HTTP/1.1 403")
+        assert _Handler.hits == hits_before
+    finally:
+        proxy.close()
+        sentinel.shutdown()
+        journal.close()
+
+
+def test_canary_returns_only_the_nonce_and_never_dials(tmp_path):
+    proxy, journal = _proxy(tmp_path, allowed=["http://app.test"], resolver=_resolver({"app.test": "93.184.216.34"}))
+    try:
+        response = _request(
+            proxy.port,
+            f"GET http://{CANARY_HOST}/__argus_canary__ HTTP/1.1\r\nHost: {CANARY_HOST}\r\n",
+        )
+        assert response.startswith(b"HTTP/1.1 200")
+        assert response.endswith(b"nonce-123")
+        assert proxy.canary_hits == 1
+    finally:
+        proxy.close()
+    # The canary is not a destination: it produces no network-request records.
+    assert _network_events(journal) == []
+    journal.close()
+
+
+def test_control_endpoints_are_not_reachable_as_proxied_targets(tmp_path):
+    proxy, journal = _proxy(tmp_path, allowed=["http://127.0.0.1:9"], allow_internal=True)
+    try:
+        # Chromium always uses absolute-form through a proxy, so a page cannot
+        # reach the attestation endpoint even knowing the port.
+        response = _request(
+            proxy.port,
+            f"GET http://127.0.0.1:{proxy.port}/__argus_egress__/attest HTTP/1.1\r\nHost: x\r\n",
+        )
+        assert not response.startswith(b"HTTP/1.1 200"), response[:80]
+    finally:
+        proxy.close()
+        journal.close()
+
+
+class _BrokenJournal:
+    backend = "broken"
+
+    def append(self, *args, **kwargs):
+        raise RuntimeError("journal is offline")
+
+    def events(self, *args, **kwargs):  # pragma: no cover - not read
+        return []
+
+    def close(self):
+        pass
+
+
+def test_journal_failure_refuses_an_in_scope_connection(tmp_path):
+    target = _serve(_Handler)
+    port = target.server_address[1]
+    journal = _BrokenJournal()
+    recorder = NetworkAuditRecorder(ENGAGEMENT, tool="browser", journal=journal)
+    authority = EgressAuthority(
+        ENGAGEMENT,
+        allowed_targets=[f"http://127.0.0.1:{port}"],
+        allow_internal=True,
+    )
+    proxy = BrowserEgressProxy(
+        engagement_id=ENGAGEMENT,
+        authority=authority,
+        recorder=recorder,
+        token="t0ken",
+        run_id="run-1",
+        canary_nonce="n",
+    )
+    proxy.start()
+    hits_before = _Handler.hits
+    try:
+        response = _request(
+            proxy.port,
+            f"GET http://127.0.0.1:{port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n",
+        )
+        assert response.startswith(b"HTTP/1.1 403")
+        assert _Handler.hits == hits_before, "traffic flowed with an offline journal"
+        assert proxy.audit_failures >= 1
+    finally:
+        proxy.close()
+        target.shutdown()
+
+
+# --- attestation and capability reporting -----------------------------------
+
+
+def test_environment_variable_cannot_attest_enforcement(monkeypatch):
+    monkeypatch.setenv("ARGUS_BROWSER_EGRESS_ENFORCED", "1")
+    monkeypatch.setenv("ARGUS_STRICT_EGRESS", "1")
+    state.reset_state()
+    report = build_egress_report()
+    capability = report.for_path("browser")
+    assert capability is not None
+    assert capability.status != ENFORCED
+    assert capability.status == "PARTIAL"
+    refusal = strict_refuses_path("browser")
+    assert refusal and "strict egress requires ENFORCED" in refusal
+
+
+def test_reset_state_is_conservative_on_a_supported_host():
+    state.reset_state()
+    current = state.current_state()
+    assert current.status in ("PARTIAL", "UNSUPPORTED")
+
+
+def test_unsupported_platform_fails_closed(monkeypatch, tmp_path):
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    state.reset_state()
+    supervisor = BrowserEgressSupervisor(
+        ENGAGEMENT,
+        allowed_targets=["http://app.test"],
+        run_root=tmp_path,
+        browser_path="/bin/true",
+    )
+    with pytest.raises(BrowserEgressUnsupported):
+        supervisor.prepare()
+    assert state.current_state().status == "UNSUPPORTED"
+    assert build_egress_report().for_path("browser").status == "UNSUPPORTED"
+
+
+def test_missing_engagement_fails_closed(tmp_path):
+    supervisor = BrowserEgressSupervisor(
+        "", run_root=tmp_path, browser_path="/bin/true"
+    )
+    with pytest.raises(BrowserEgressFailed):
+        supervisor.prepare()
+    assert state.current_state().status == "FAILED"
+
+
+def test_offline_journal_makes_attestation_fail(tmp_path):
+    supervisor = BrowserEgressSupervisor(
+        ENGAGEMENT,
+        allowed_targets=["http://app.test"],
+        run_root=tmp_path,
+        browser_path="/bin/true",
+        journal=_BrokenJournal(),
+        skip_probe=True,
+    )
+    with pytest.raises(BrowserEgressFailed):
+        supervisor.prepare()
+    assert state.current_state().status == "FAILED"
+    assert state.current_state().checks.get("journal") is False
+
+
+@pytest.mark.skipif(
+    __import__("platform").system() != "Darwin",
+    reason="Seatbelt is a macOS mechanism",
+)
+def test_prepared_launch_is_not_enforced_until_the_browser_is_attested(tmp_path):
+    """A prepared boundary must not be reported as enforcement.
+
+    The browser does not exist yet, so the launch descriptor proves only that
+    the profile, proxy and OS boundary are ready. Only finalize() may promote
+    the capability, and it refuses when there is no running managed browser.
+    """
+    state.reset_state()
+    supervisor = BrowserEgressSupervisor(
+        ENGAGEMENT,
+        allowed_targets=["http://127.0.0.1:9"],
+        run_root=tmp_path,
+        browser_path="/bin/true",
+    )
+    try:
+        launch = supervisor.prepare()
+        assert launch.checks["journal"] is True
+        assert launch.checks["os_boundary"] is True
+        assert launch.mechanism
+        assert launch.profile_dir.startswith(str(tmp_path))
+        assert any(arg.startswith("--proxy-server=http://127.0.0.1:") for arg in launch.injected_args)
+        assert any(arg.startswith("--user-data-dir=") for arg in launch.injected_args) is False
+        # Not enforced yet, even though the boundary is ready.
+        assert state.current_state().status != ENFORCED
+        assert build_egress_report().for_path("browser").status == "PARTIAL"
+        assert build_egress_report().strict_refusal("browser") is not None
+
+        with pytest.raises(BrowserEgressFailed):
+            supervisor.finalize()
+        assert state.current_state().status == "FAILED"
+        assert state.current_state().checks.get("browser_started") is False
+    finally:
+        supervisor.close()
+        state.reset_state()
+
+
+@pytest.mark.skipif(
+    __import__("platform").system() != "Darwin",
+    reason="Seatbelt is a macOS mechanism",
+)
+def test_closed_proxy_leaves_no_egress_path(tmp_path):
+    """Fail-closed: with the broker gone, the browser has no path out.
+
+    The proxy stopping must not leave the browser able to reach destinations
+    directly; the OS profile, not the proxy's absence, is what refuses it.
+    """
+    sentinel = _serve(_Handler)
+    hits_before = _Handler.hits
+    supervisor = BrowserEgressSupervisor(
+        ENGAGEMENT,
+        allowed_targets=[f"http://127.0.0.1:{sentinel.server_address[1]}"],
+        run_root=tmp_path,
+        browser_path="/bin/true",
+    )
+    try:
+        launch = supervisor.prepare()
+        supervisor.close()
+        results = probe_direct_egress_denied(
+            Path(launch.seatbelt_profile_path),
+            [("sentinel", "127.0.0.1", sentinel.server_address[1], "tcp")],
+        )
+        assert results["sentinel"].startswith("denied:")
+        assert _Handler.hits == hits_before
+    finally:
+        supervisor.close()
+        sentinel.shutdown()
