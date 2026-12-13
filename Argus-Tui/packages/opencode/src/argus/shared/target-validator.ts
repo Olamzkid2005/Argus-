@@ -542,7 +542,32 @@ export class TargetValidator {
    */
   private matchesTargetOrHost(target: string, pattern: string): boolean {
     if (this.matchesGlob(target, pattern)) return true
-    return this.matchesGlob(this.extractHostname(target), pattern)
+    if (this.matchesGlob(this.extractHostname(target), pattern)) return true
+    // A port-scoped host grant (`app.example:443`) is a distinct permission
+    // kind in the workers' authority. Matching it against the host alone could
+    // never satisfy it, and matching it against the whole URL could never
+    // match either, so compare it with the target's host:port explicitly
+    // (including a scheme's default port).
+    const hostPort = this.extractHostPort(target)
+    return hostPort !== null && this.matchesGlob(hostPort, pattern)
+  }
+
+  /** The target's lowercase `host:port`, with the scheme's default port. */
+  private extractHostPort(target: string): string | null {
+    const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(target)?.[1]?.toLowerCase()
+    const authority = target
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .split(/[/?#]/, 1)[0]
+    if (!authority) return null
+    const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(authority)
+    if (bracketed) {
+      const port = bracketed[2] ? Number(bracketed[2]) : scheme === "https" ? 443 : 80
+      return `[${bracketed[1].toLowerCase()}]:${port}`
+    }
+    const [rawHost, rawPort] = authority.split(":")
+    if (!rawHost) return null
+    const port = rawPort && /^\d+$/.test(rawPort) ? Number(rawPort) : scheme === "https" ? 443 : 80
+    return `${rawHost.replace(/\.$/, "").toLowerCase()}:${port}`
   }
 
   private extractHostname(target: string): string {

@@ -18,6 +18,8 @@ import {
   findWorkersDir,
   type ConfinedBrowserSession,
 } from "../../../src/argus/browser/egress-bridge"
+import { openManagedBrowser } from "../../../src/argus/browser/engagement-egress"
+import { resetTargetValidator } from "../../../src/argus/shared/target-validator"
 
 const WORKERS = findWorkersDir()
 const IS_MAC = process.platform === "darwin"
@@ -501,3 +503,49 @@ describe.skipIf(!ENABLED)("confined browser egress (real Chromium)", () => {
   }, 120_000)
 })
 
+
+describe.skipIf(!ENABLED)("host-level operator grant (real Chromium)", () => {
+  test("a scheme-agnostic host:port grant launches the real boundary unchanged", async () => {
+    const base = mkdtempSync(join(tmpdir(), "argus-browser-host-grant-"))
+    const target = await serve((_path, res) => html(res, "HOSTGRANT"))
+    const savedMode = process.env.ARGUS_SCOPE_MODE
+    const savedTargets = process.env.ARGUS_ALLOWED_TARGETS
+    const savedInternal = process.env.ARGUS_ALLOW_INTERNAL_TARGETS
+    process.env.ARGUS_SCOPE_MODE = "allowlist"
+    process.env.ARGUS_ALLOWED_TARGETS = `127.0.0.1:${target.port}`
+    process.env.ARGUS_ALLOW_INTERNAL_TARGETS = "1"
+    resetTargetValidator()
+    let managed: Awaited<ReturnType<typeof openManagedBrowser>> | null = null
+    try {
+      managed = await openManagedBrowser({
+        engagementId: "eng-browser-egress-host-grant",
+        target: `http://127.0.0.1:${target.port}`,
+        runRoot: base,
+        journalPath: join(base, "journal.db"),
+        workersDir: WORKERS ?? undefined,
+        timeoutMs: 90_000,
+      })
+      // The operator's entry is used as written: no synthesized host entry.
+      expect(managed.scope.authorization).toBe("operator-allowlist")
+      expect(managed.scope.allowedTargets).toEqual([`127.0.0.1:${target.port}`])
+      expect(managed.scope.tunnelGrant).toBe(`127.0.0.1:${target.port}`)
+
+      await managed.engine.launch(true)
+      expect(managed.engine.egressEnforced).toBe(true)
+      await managed.engine.createContext()
+      const page = await managed.engine.navigate(`http://127.0.0.1:${target.port}/`)
+      expect(await page.textContent("body")).toContain("HOSTGRANT")
+    } finally {
+      await managed?.stop()
+      await target.close()
+      if (savedMode === undefined) delete process.env.ARGUS_SCOPE_MODE
+      else process.env.ARGUS_SCOPE_MODE = savedMode
+      if (savedTargets === undefined) delete process.env.ARGUS_ALLOWED_TARGETS
+      else process.env.ARGUS_ALLOWED_TARGETS = savedTargets
+      if (savedInternal === undefined) delete process.env.ARGUS_ALLOW_INTERNAL_TARGETS
+      else process.env.ARGUS_ALLOW_INTERNAL_TARGETS = savedInternal
+      resetTargetValidator()
+      rmSync(base, { recursive: true, force: true })
+    }
+  }, 180_000)
+})

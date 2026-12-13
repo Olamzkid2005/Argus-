@@ -66,7 +66,11 @@ export async function verifyCommand(
   if (!engagementId) return `Finding ${findingId} has no engagement`
   const managed = options?.engineOverride
     ? null
-    : await openManagedBrowser({ engagementId, target: targetUrl })
+    : await openManagedBrowser({
+        engagementId,
+        target: targetUrl,
+        targetSource: options?.targetUrl ? "override" : "engagement",
+      })
   const engine = options?.engineOverride ?? managed!.engine
   try {
   const evidenceBaseDir = StoragePaths.engagementsDir

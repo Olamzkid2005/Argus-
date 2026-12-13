@@ -862,6 +862,19 @@ def test_connect_with_a_scheme_agnostic_host_grant_is_authorized(
 @pytest.mark.parametrize(
     ("entry", "destination"),
     [
+        ("app.test:443", "app.test:8443"),
+        ("*.app.example", "deep.api.app.example:443"),
+    ],
+)
+def test_operator_host_grants_keep_their_port_and_label_limits(tmp_path, entry, destination):
+    """A host grant is not a wildcard over ports or over multiple labels."""
+    denials = _tunnel_denied(tmp_path, entry, destination)
+    assert any(event.payload.get("host") == destination.split(":")[0] for event in denials)
+
+
+@pytest.mark.parametrize(
+    ("entry", "destination"),
+    [
         ("https://app.test:443", "app.test:443"),
         ("https://app.test:9443", "app.test:9443"),
         ("http://app.test:8080", "app.test:8080"),

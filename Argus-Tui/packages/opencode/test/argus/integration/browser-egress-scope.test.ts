@@ -61,6 +61,12 @@ describe("browser scope and caller target overrides", () => {
     store = new EngagementStore(join(dataDir, "override.db"))
   })
 
+  function resetScope(mode: string, targets: string) {
+    process.env.ARGUS_SCOPE_MODE = mode
+    process.env.ARGUS_ALLOWED_TARGETS = targets
+    resetTargetValidator()
+  }
+
   afterAll(() => {
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key]
@@ -100,5 +106,29 @@ describe("browser scope and caller target overrides", () => {
         targetUrl: "https://evil.example/login",
       }),
     ).rejects.toThrow(/not authorized by the operator's allowlist/)
+  }, 30_000)
+
+  test("an origin-only grant refuses the browser instead of widening to a host tunnel", async () => {
+    resetScope("allowlist", "http://app.example")
+    const engagement = store.createEngagement("http://app.example", "assessment")
+    const id = `find-verify-origin-${Date.now()}`
+    store.saveFindings(engagement.id, [finding(id, "http://app.example")])
+
+    const { verifyCommand } = await import("../../../src/argus/commands/verify")
+    await expect(
+      verifyCommand(id, { storeOverride: store, credStoreOverride: credStore() as never }),
+    ).rejects.toThrow(/scheme-agnostic grant/)
+  }, 30_000)
+
+  test("a caller override cannot widen an origin-only grant for the workflow runner", async () => {
+    resetScope("allowlist", "http://app.example")
+    const engagement = store.createEngagement("http://app.example", "assessment")
+    const id = `find-runner-origin-${Date.now()}`
+    store.saveFindings(engagement.id, [finding(id, "http://app.example")])
+
+    const runner = new WorkflowRunner({ store, credStore: credStore() as never })
+    await expect(
+      runner.verifyEngagement(engagement.id, { targetUrl: "http://app.example" }),
+    ).rejects.toThrow(/scheme-agnostic grant/)
   }, 30_000)
 })

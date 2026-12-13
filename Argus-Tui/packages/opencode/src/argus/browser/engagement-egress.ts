@@ -24,7 +24,13 @@ import {
   startBrowserEgress,
   type ConfinedBrowserSession,
 } from "./egress-bridge"
-import { originKey, parseOrigin, type ParsedOrigin } from "./scope-guard"
+import {
+  originKey,
+  parseOrigin,
+  parseScopeRule,
+  type ParsedOrigin,
+} from "./scope-guard"
+import { isIP } from "node:net"
 import { resolveStrictEgress } from "./strict-mode"
 import { getTargetValidator } from "../shared/target-validator"
 
@@ -46,6 +52,29 @@ export interface ResolvedBrowserScope {
   allowedTargets: string[]
   blockedTargets: string[]
   strict: boolean
+  /**
+   * Where the entry list came from. `operator-allowlist` passes the operator's
+   * entries unchanged; `unconfigured-target` is the documented legacy
+   * fail-open case, where the engagement target itself is the only statement
+   * of intent and a target-derived host entry is added.
+   */
+  authorization: "operator-allowlist" | "unconfigured-target"
+  /** Whether the run's target is the stored engagement target or a caller override. */
+  targetSource: "engagement" | "override"
+  /**
+   * The operator entry that authorizes the opaque CONNECT tunnel, or "" for
+   * the unconfigured/target-derived case. Never a synthetic grant.
+   */
+  tunnelGrant: string
+}
+
+export interface BrowserScopeOptions {
+  /**
+   * Trust source for `target`. A caller override is verification context, not
+   * an operator permission; it is recorded so nothing downstream can present
+   * it as one.
+   */
+  targetSource?: "engagement" | "override"
 }
 
 function dedupe(entries: string[]): string[] {
@@ -74,6 +103,82 @@ export function hostEntryFor(origin: ParsedOrigin): string {
   return `${host}:${origin.port}`
 }
 
+function ipv4ToInt(address: string): number {
+  return address
+    .split(".")
+    .reduce((value, part) => ((value << 8) + Number(part)) >>> 0, 0)
+}
+
+/** CIDR entries are scheme-agnostic in the workers' authority. */
+function cidrMatches(entry: string, host: string): boolean {
+  const slash = entry.lastIndexOf("/")
+  if (slash === -1) return false
+  const network = entry.slice(0, slash).trim()
+  const bitsText = entry.slice(slash + 1).trim()
+  if (!/^\d+$/.test(bitsText)) return false
+  const bits = Number(bitsText)
+  if (bits < 0 || bits > 32) return false
+  if (isIP(network) !== 4 || isIP(host) !== 4) return false
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0
+  return (ipv4ToInt(host) & mask) === (ipv4ToInt(network) & mask)
+}
+
+/**
+ * Whether one operator entry can authorize an opaque CONNECT tunnel to
+ * `host:port`.
+ *
+ * Only scheme-agnostic entries qualify: typed host entries (`host`,
+ * `host:port`, `*.host`), explicit wildcard patterns and CIDR ranges. Origin
+ * and path entries name one scheme (and one path), which a CONNECT tunnel
+ * cannot promise, so they never qualify. This mirrors the workers'
+ * `EgressAuthority._tunnel_eligible()` instead of broadening their grant.
+ */
+function tunnelEntryMatches(entry: string, host: string, port: number): boolean {
+  const rule = parseScopeRule(entry)
+  if (rule) {
+    if (rule.kind === "host") {
+      // ruleAuthorizes for a host rule ignores the scheme and compares host
+      // (one-label wildcard included) and the stated port.
+      return ruleAuthorizesHost(rule.host, rule.port, host, port)
+    }
+    if (rule.kind === "glob") {
+      return rule.pattern.test(`${host}:${port}`) || rule.pattern.test(host)
+    }
+    return false
+  }
+  return cidrMatches(entry, host)
+}
+
+function ruleAuthorizesHost(
+  ruleHost: string,
+  rulePort: number | null,
+  host: string,
+  port: number,
+): boolean {
+  let hostMatches = ruleHost === host
+  if (!hostMatches && ruleHost.startsWith("*.")) {
+    const suffix = ruleHost.slice(1)
+    if (host.endsWith(suffix)) {
+      const label = host.slice(0, -suffix.length)
+      hostMatches = label.length > 0 && !label.includes(".")
+    }
+  }
+  if (!hostMatches) return false
+  return rulePort === null || rulePort === port
+}
+
+/** The first operator entry that can authorize a CONNECT tunnel, or null. */
+export function tunnelGrantFor(
+  entries: string[],
+  host: string,
+  port: number,
+): string | null {
+  for (const entry of entries) {
+    if (tunnelEntryMatches(entry, host, port)) return entry
+  }
+  return null
+}
+
 /**
  * Resolve the browser authorization for one engagement.
  *
@@ -85,6 +190,7 @@ export function hostEntryFor(origin: ParsedOrigin): string {
 export function resolveBrowserScope(
   engagementId: string,
   target: string,
+  options?: BrowserScopeOptions,
 ): ResolvedBrowserScope {
   const id = (engagementId ?? "").trim()
   if (!id) {
@@ -133,10 +239,10 @@ export function resolveBrowserScope(
   // configured non-empty allowlist. This runs *before* the target's host entry
   // is added below, so adding an entry can never authorize a target the
   // operator refused.
-  const authorization = validator.authorizeTarget(wanted)
-  if (!authorization.valid) {
-    const detail = authorization.message || authorization.reason || "denied"
-    if (authorization.reason === "blocked_target") {
+  const decision = validator.authorizeTarget(wanted)
+  if (!decision.valid) {
+    const detail = decision.message || decision.reason || "denied"
+    if (decision.reason === "blocked_target") {
       throw new BrowserEgressScopeError(
         `the engagement target ${originKey(origin)} is blocked by the operator: ${detail}`,
       )
@@ -148,14 +254,43 @@ export function resolveBrowserScope(
   }
 
   const scope = config.scope
-  const configured = scope?.allowed_targets ?? []
-  const blocked = scope?.blocked_targets ?? []
+  const configured = dedupe(scope?.allowed_targets ?? [])
+  const blocked = dedupe(scope?.blocked_targets ?? [])
+  const targetSource = options?.targetSource ?? "engagement"
 
   const strict = resolveStrictEgress().enabled
-  // The target's own host:port entry is added only after the operator's
-  // authorization above. The same list goes to the supervisor and to the
-  // engine, so neither can be shown a narrower or wider scope.
-  const allowedTargets = dedupe([hostEntryFor(origin), ...configured])
+  let allowedTargets: string[]
+  let scopeAuthorization: ResolvedBrowserScope["authorization"]
+  let tunnelGrant = ""
+
+  if (configured.length > 0) {
+    // The operator stated an allowlist. Pass it through unchanged: the
+    // engagement target must not turn an origin (`https://host`) or path
+    // (`https://host/safe`) permission into a host-wide tunnel grant.
+    tunnelGrant = tunnelGrantFor(configured, origin.host, origin.port) ?? ""
+    if (!tunnelGrant) {
+      const required = hostEntryFor(origin)
+      throw new BrowserEgressScopeError(
+        `the engagement target ${originKey(origin)} is authorized by the ` +
+          "operator's scope, but not in a form that can authorize an opaque " +
+          "browser CONNECT tunnel. HTTPS through the confined proxy is a " +
+          `tunnel to ${required} whose scheme and path are not visible to the ` +
+          "proxy, so a scheme-bound origin or path grant cannot control it. " +
+          `Add the scheme-agnostic grant "${required}" (or "${origin.host}") ` +
+          "to the operator's allowed targets, or run without a confined browser.",
+      )
+    }
+    allowedTargets = configured
+    scopeAuthorization = "operator-allowlist"
+  } else {
+    // Documented legacy behaviour for an unconfigured scope: the engagement
+    // target is the only stated intent, so its host:port is the entry. This
+    // is labelled as target-derived, never as an operator grant, and an
+    // override cannot widen a configured operator entry because that branch
+    // above never reaches here.
+    allowedTargets = dedupe([hostEntryFor(origin)])
+    scopeAuthorization = "unconfigured-target"
+  }
 
   return {
     engagementId: id,
@@ -163,14 +298,18 @@ export function resolveBrowserScope(
     origin: originKey(origin),
     mode: "allowlist",
     allowedTargets,
-    blockedTargets: dedupe(blocked),
+    blockedTargets: blocked,
     strict,
+    authorization: scopeAuthorization,
+    targetSource,
+    tunnelGrant,
   }
 }
 
 export interface ManagedBrowserOptions {
   engagementId: string
   target: string
+  targetSource?: "engagement" | "override"
   headless?: boolean
   /** Isolated journal for tests or per-run storage. */
   journalPath?: string
@@ -200,7 +339,9 @@ export interface ManagedBrowser {
 export async function openManagedBrowser(
   options: ManagedBrowserOptions,
 ): Promise<ManagedBrowser> {
-  const scope = resolveBrowserScope(options.engagementId, options.target)
+  const scope = resolveBrowserScope(options.engagementId, options.target, {
+    targetSource: options.targetSource,
+  })
   let session: ConfinedBrowserSession | null = null
   try {
     session = await startBrowserEgress({

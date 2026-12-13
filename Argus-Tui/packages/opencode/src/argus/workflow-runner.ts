@@ -555,6 +555,8 @@ export class WorkflowRunner {
       xssInjection?: XssDiscovery
       /** Every supplied role, so object-access checks can use real identities. */
       credentialRoles?: Record<string, CredentialEntry>
+      /** Whether `target` is the stored engagement target or a caller override. */
+      targetSource?: "engagement" | "override"
     },
   ): Promise<NormalizedFinding[]> {
     const threshold = options?.severityThreshold ?? Severity.HIGH
@@ -592,7 +594,11 @@ export class WorkflowRunner {
     // supports it, confined by the attested egress boundary; both layers get
     // the same entries. The session is stopped in the finally below on every
     // exit path (including a thrown verifier or a cancellation).
-    const managed = await openManagedBrowser({ engagementId, target })
+    const managed = await openManagedBrowser({
+      engagementId,
+      target,
+      targetSource: options?.targetSource ?? "engagement",
+    })
     const engine = managed.engine
     const updated: NormalizedFinding[] = []
     try {
@@ -913,6 +919,7 @@ export class WorkflowRunner {
                   {
               severityThreshold: options?.severityThreshold,
               credentialRoles,
+              targetSource: options?.targetUrl ? "override" : "engagement",
               xssInjection: (options as { xssInjection?: XssDiscovery } | undefined)?.xssInjection,
             },
     )
