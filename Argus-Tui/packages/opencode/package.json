@@ -16,7 +16,8 @@
     "build": "bun run script/build.ts",
     "dev": "bun run --conditions=browser ./src/index.ts",
     "dev:temporary": "bun run --conditions=browser ./src/temporary.ts",
-    "postinstall": "bash scripts/postinstall-playwright.sh"
+    "postinstall": "bash scripts/postinstall-playwright.sh",
+    "test:browser-egress": "bun test test/argus/browser-egress --timeout 180000"
   },
   "bin": {
     "argus": "./bin/argus"

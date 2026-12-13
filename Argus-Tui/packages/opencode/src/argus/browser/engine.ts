@@ -9,6 +9,12 @@ import {
 import { existsSync, mkdirSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
+import {
+  BrowserEgressAttestationError,
+  browserBoundaryEnforced,
+  type BrowserEgressAttestation,
+} from "./egress"
+import type { ConfinedBrowserSession } from "./egress-bridge"
 
 /**
  * Whether the operator requires strict egress for this run.
@@ -21,14 +27,13 @@ export function strictEgressEnabled(env: NodeJS.ProcessEnv = process.env): boole
 }
 
 /**
- * Whether Chromium's real network traffic is confined by an OS-level boundary
- * with a durable journal bridge. Playwright route interception is not one, so
- * this is false until such a boundary exists; the capability report says the
- * browser path is PARTIAL for the same reason.
+ * Whether Chromium's real network traffic is confined.
+ *
+ * This is answered by an attestation that was verified at launch, never by an
+ * environment variable. `ARGUS_BROWSER_EGRESS_ENFORCED` is deliberately not
+ * read: a variable can request strict mode, it cannot create a boundary.
  */
-export function browserBoundaryEnforced(env: NodeJS.ProcessEnv = process.env): boolean {
-  return (env.ARGUS_BROWSER_EGRESS_ENFORCED ?? "").trim().toLowerCase() === "1"
-}
+export { browserBoundaryEnforced }
 
 // ── Stealth: Realistic viewport size pool ──
 // Common desktop viewport sizes collected from real user analytics.
@@ -137,6 +142,12 @@ export interface PlaywrightEngineScopeOptions {
   allowedTargets?: string[]
   /** `enforce` (default) aborts out-of-scope requests; `warn` logs and allows. */
   mode?: "enforce" | "warn"
+  /**
+   * A verified confined-browser session from the Argus egress supervisor.
+   * Required when strict egress is enabled: without it there is no OS-level
+   * boundary and the engine refuses to launch.
+   */
+  confined?: ConfinedBrowserSession
 }
 
 export class PlaywrightEngine implements BrowserEngine {
@@ -151,9 +162,19 @@ export class PlaywrightEngine implements BrowserEngine {
   private navigationResponseHeaders = new WeakMap<Page, Record<string, string>>()
   /** Stores stealth options from the last createContext() call. */
   private _stealthOptions: { disableMouseSimulation?: boolean } = {}
+  /** The confined session this engine launched through, if any. */
+  private confined: ConfinedBrowserSession | null = null
+  /** Set only after the attestation and canary checks succeed at launch. */
+  private verifiedAttestation: BrowserEgressAttestation | null = null
 
   constructor(options?: PlaywrightEngineScopeOptions) {
     this.scope = new BrowserScope(options?.allowedTargets ?? [], options?.mode ?? "enforce")
+    this.confined = options?.confined ?? null
+  }
+
+  /** Whether this engine currently holds a verified egress attestation. */
+  get egressEnforced(): boolean {
+    return browserBoundaryEnforced(this.verifiedAttestation)
   }
 
   /** Requests refused by the scope guard, in order. */
@@ -163,6 +184,31 @@ export class PlaywrightEngine implements BrowserEngine {
 
   async launch(headless = true, userAgent?: string): Promise<void> {
     const { chromium } = await import("playwright")
+
+    // Strict mode refuses a browser it cannot confine. There is no fallback to
+    // an unattested launch: that downgrade is the failure this prevents.
+    if (strictEgressEnabled() && !this.confined) {
+      throw new BrowserEgressAttestationError(
+        "strict egress requires an attested confined browser; Playwright request " +
+          "routing is not an OS-level boundary and no supervisor attestation was supplied",
+      )
+    }
+
+    if (this.confined) {
+      // The session launches Chromium through the Argus launcher (Playwright's
+      // own pipe transport), proves the proxy path with the canary, then
+      // attests the running process. It throws rather than downgrade.
+      this.browser = await this.confined.launchBrowser(headless)
+      const attestation = this.confined.attestation
+      if (!attestation) {
+        throw new BrowserEgressAttestationError(
+          "the confined browser was not attested after launch",
+        )
+      }
+      await this.confined.verify()
+      this.verifiedAttestation = attestation
+      return
+    }
 
     // Gap 7.5: Comprehensive stealth/evasion to avoid WAF and bot detection:
     // --disable-blink-features=AutomationControlled: Hides navigator.webdriver
@@ -653,13 +699,13 @@ export class PlaywrightEngine implements BrowserEngine {
   async navigate(url: string): Promise<Page> {
     if (!this.context) throw new Error("No browser context")
 
-    // Strict mode refuses a path whose boundary is not ENFORCED. Browser
-    // routing is not an OS-level network boundary, so strict refuses it here
-    // rather than letting it proceed as if it were.
-    if (strictEgressEnabled() && !browserBoundaryEnforced()) {
+    // Strict mode refuses a path whose boundary is not attested for *this*
+    // engine. The check is the verified attestation, not an environment
+    // variable, and it also catches an attestation that expired mid-run.
+    if (strictEgressEnabled() && !this.egressEnforced) {
       const reason =
-        "strict egress: browser network confinement is unavailable " +
-        "(route interception is not an OS-level boundary and no durable journal bridge exists)"
+        "strict egress: browser network confinement is not attested for this run " +
+        "(route interception alone is not an OS-level boundary)"
       this.scope.recordViolation(url, reason, true)
       throw new BrowserScopeError(url, reason)
     }
@@ -749,6 +795,11 @@ export class PlaywrightEngine implements BrowserEngine {
       await this.browser.close().catch(() => {})
       this.browser = null
     }
+    if (this.confined) {
+      await this.confined.stop().catch(() => {})
+      this.confined = null
+    }
+    this.verifiedAttestation = null
     this.harPath = null
     this.allHarPaths = []
   }
