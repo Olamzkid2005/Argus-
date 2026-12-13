@@ -226,9 +226,9 @@ All tests below ran on this macOS host (Darwin 24.6.0) unless stated.
 * 25/50/100 concurrent Chromium processes are not measured.
 * HTTPS tunnels remain opaque; no path/method/body enforcement inside TLS.
 * The launchers now fork a watchdog that kills the browser when the
-  supervisor disappears (including SIGKILL). This was verified on macOS. The
-  same mechanism is generated for Linux but has not run on Linux here, so
-  Linux crash recovery is not claimed.
+  supervisor disappears (including SIGKILL). This was verified on macOS and
+  on Ubuntu 22.04 in CI, including a SIGKILL orphan test against the Linux
+  network-namespace launcher.
 * On Linux, `--no-sandbox` is used because Chromium sees UID 0 in the user
   namespace; network isolation does not depend on the renderer sandbox. Linux
   remains **not production-ready** (see section 12.3).
