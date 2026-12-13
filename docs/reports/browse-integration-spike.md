@@ -103,11 +103,18 @@ loadGlobal().pipe(
 )
 ```
 
-A decode error is **not** scoped to the offending entry: the **entire global config
-file is discarded** and defaults are used, with a single log line. The consequence on
-this machine was that adding Browse silently removed two unrelated, working MCP
-servers (`vision`, `rea`) and the `argus-local-qwen3-8b` provider from Argus. That is
-a pre-existing all-or-nothing failure mode; the Browse nesting merely triggered it.
+A decode error is **not** scoped to the offending entry: the entire configuration
+fails to load, so unrelated MCP servers and the `argus-local-qwen3-8b` provider
+become unavailable with it. That is a pre-existing all-or-nothing failure mode; the
+Browse nesting merely triggered it.
+
+> **Correction (config loader resilience follow-up).** The paragraph above originally
+> claimed the loader fell back to defaults and silently dropped the file. That is
+> wrong. `ConfigParse.schema` throws synchronously inside the loader's effect
+> generator, so a decode failure is a **defect**, and `Effect.orElseSucceed` only
+> recovers typed failures — it never runs here. The observable behaviour is a hard
+> `Service not found`/`ConfigInvalidError` failure of the whole load, not a silent
+> fallback. See `docs/reports/config-loader-resilience.md`.
 
 ### 2.6 The fix
 
