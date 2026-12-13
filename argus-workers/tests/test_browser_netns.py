@@ -35,6 +35,7 @@ def test_launcher_is_valid_python_and_forces_the_namespace():
             "--no-sandbox",
         ),
         unix_proxy_path="/tmp/argus/proxy.sock",
+        supervisor_pid=1234,
         unshare_path="/usr/bin/unshare",
     )
     compile(script, "argus-netns-launcher", "exec")
@@ -43,6 +44,7 @@ def test_launcher_is_valid_python_and_forces_the_namespace():
     assert facts["has_placeholder"] is True
     assert facts["strips_outer_proxy"] is True
     assert facts["has_identity"] is True
+    assert facts["has_watchdog"] is True
     assert facts["has_loopback_setup"] is True
     assert "/usr/bin/unshare" in script
     assert "/tmp/argus/proxy.sock" in script
@@ -57,6 +59,7 @@ def test_launcher_refuses_without_unshare(monkeypatch):
             identity_path="/tmp/identity.json",
             injected_args=("--proxy-server=http://127.0.0.1:{ARGUS_NETNS_PROXY_PORT}",),
             unix_proxy_path="/tmp/proxy.sock",
+            supervisor_pid=1234,
         )
 
 

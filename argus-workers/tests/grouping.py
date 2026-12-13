@@ -121,6 +121,7 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # cross-slot leakage is a security claim, and the tests run real proxies.
     "test_browser_slots.py": ("security", "workers", "integration"),
     "test_browser_netns.py": ("security", "workers", "integration"),
+    "test_browser_orphan.py": ("security", "workers", "integration"),
     # Masked scanners and their parsers: tool wrappers plus the scan pipeline
     # that consumes their output.
     "test_benchmark_false_negatives.py": ("scanning",),

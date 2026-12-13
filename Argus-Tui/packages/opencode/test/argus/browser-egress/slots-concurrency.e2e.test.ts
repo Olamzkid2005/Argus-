@@ -13,6 +13,7 @@
  */
 
 import { afterAll, describe, expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
 import { createServer, type Server } from "node:http"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -33,6 +34,47 @@ interface LocalServer {
   port: number
   hits: string[]
   close(): Promise<void>
+}
+
+/** All processes descended from the browser mains, with their resource use. */
+function browserTree(pids: number[]): {
+  count: number
+  rssKb: number
+  cpuPercent: number
+} {
+  const table = execFileSync("ps", ["-axo", "pid=,ppid=,rss=,pcpu="], {
+    encoding: "utf-8",
+  })
+  const children = new Map<number, number[]>()
+  const usage = new Map<number, { rss: number; cpu: number }>()
+  for (const line of table.trim().split("\n")) {
+    const [pidText, ppidText, rssText, cpuText] = line.trim().split(/\s+/)
+    const pid = Number(pidText)
+    const ppid = Number(ppidText)
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue
+    usage.set(pid, { rss: Number(rssText) || 0, cpu: Number(cpuText) || 0 })
+    const siblings = children.get(ppid) ?? []
+    siblings.push(pid)
+    children.set(ppid, siblings)
+  }
+  const seen = new Set<number>()
+  const queue = [...pids]
+  while (queue.length > 0) {
+    const pid = queue.pop()!
+    if (seen.has(pid)) continue
+    seen.add(pid)
+    queue.push(...(children.get(pid) ?? []))
+  }
+  let rssKb = 0
+  let cpuPercent = 0
+  for (const pid of seen) {
+    const item = usage.get(pid)
+    if (item) {
+      rssKb += item.rss
+      cpuPercent += item.cpu
+    }
+  }
+  return { count: seen.size, rssKb, cpuPercent }
 }
 
 function serve(label: string): Promise<LocalServer> {
@@ -143,6 +185,12 @@ describe.skipIf(!ENABLED)("concurrent confined browser slots", () => {
 
     const attestations = sessions.map((session) => session.attestation)
     for (const attestation of attestations) expect(attestation).not.toBeNull()
+    const measured = browserTree(attestations.map((item) => item!.browser_pid))
+    console.log(
+      `[concurrency] browser processes=${measured.count} ` +
+        `rss=${measured.rssKb}KiB cpu=${measured.cpuPercent.toFixed(1)}%`,
+    )
+    expect(measured.count).toBeGreaterThanOrEqual(SLOTS)
     expect(new Set(attestations.map((item) => item!.slot_id)).size).toBe(SLOTS)
     expect(new Set(attestations.map((item) => item!.proxy_instance_id)).size).toBe(SLOTS)
     expect(new Set(attestations.map((item) => new URL(item!.proxy_url).port)).size).toBe(

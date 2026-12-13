@@ -9,15 +9,27 @@ on:
     paths:
       - 'argus-workers/aee/**'
       - 'argus-workers/agent/execution_timeline.py'
+      - 'argus-workers/runtime/browser_egress.py'
+      - 'argus-workers/runtime/browser_linux.py'
+      - 'argus-workers/runtime/browser_egress_state.py'
+      - 'argus-workers/tests/test_browser_*.py'
       - 'argus-workers/tests/test_target_egress*.py'
       - 'argus-workers/tests/test_egress_crash_recovery.py'
+      - 'Argus-Tui/packages/opencode/src/argus/browser/**'
+      - 'Argus-Tui/packages/opencode/test/argus/browser-egress/**'
       - '.github/workflows/egress-linux.yml'
   pull_request:
     paths:
       - 'argus-workers/aee/**'
       - 'argus-workers/agent/execution_timeline.py'
+      - 'argus-workers/runtime/browser_egress.py'
+      - 'argus-workers/runtime/browser_linux.py'
+      - 'argus-workers/runtime/browser_egress_state.py'
+      - 'argus-workers/tests/test_browser_*.py'
       - 'argus-workers/tests/test_target_egress*.py'
       - 'argus-workers/tests/test_egress_crash_recovery.py'
+      - 'Argus-Tui/packages/opencode/src/argus/browser/**'
+      - 'Argus-Tui/packages/opencode/test/argus/browser-egress/**'
       - '.github/workflows/egress-linux.yml'
 
 permissions:
@@ -57,3 +69,58 @@ jobs:
             tests/test_target_egress_journal.py \
             tests/test_egress_crash_recovery.py \
             -v --tb=short --timeout=180
+
+  browser-netns:
+    name: Linux browser network namespace (real Chromium)
+    # 22.04 still permits unprivileged user namespaces without the AppArmor
+    # restriction introduced in 23.10. The sysctl step below also clears that
+    # restriction on newer images instead of skipping the test.
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: argus-workers
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Enable unprivileged user namespaces
+        run: |
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          unshare --user --map-root-user --net -- true
+
+      - name: Install Python dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libpq-dev
+          pip install -r requirements.txt -r requirements-dev.txt -q
+
+      - name: Exercise the real namespace probe and launcher
+        run: |
+          python -m pytest \
+            tests/test_browser_netns.py \
+            tests/test_browser_orphan.py \
+            tests/test_browser_egress_boundary.py \
+            tests/test_browser_slots.py \
+            -v --tb=short --timeout=300
+
+      - name: Install the TypeScript workspace
+        working-directory: Argus-Tui
+        run: bun install --frozen-lockfile
+
+      - name: Install real Chromium and system libraries
+        working-directory: Argus-Tui/packages/opencode
+        run: bunx playwright install --with-deps chromium
+
+      - name: Real Chromium inside the Linux network namespace
+        working-directory: Argus-Tui/packages/opencode
+        env:
+          ARGUS_PYTHON: python3
+        run: bun run test:browser-egress
