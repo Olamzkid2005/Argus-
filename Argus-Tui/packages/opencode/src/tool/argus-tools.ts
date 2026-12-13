@@ -1043,6 +1043,26 @@ function isFindingsExit(spec: RegistryToolSpec, status: unknown, stdout: string)
   return typeof status === "number" && stdout !== "" && spec.findingsExitCodes.includes(status)
 }
 
+/**
+ * The exit code `delegate_shim.py` uses when the scan succeeded but the run
+ * could not be attached to its engagement (BUG-004).
+ *
+ * It is *not* a tool failure — the findings are real and printed on stdout —
+ * but it is also not a clean success: the run's findings and evidence were not
+ * persisted. Reporting it as success carrying the stderr text keeps the scan
+ * valid while making the persistence failure visible to the operator and the
+ * model (`formatRegistryResult` renders `error` in the output). Exiting 0 here
+ * is what let a lost run look identical to a recorded one.
+ */
+const ENGAGEMENT_ATTACH_FAILED = 3
+
+function isEngagementAttachFailure(spec: RegistryToolSpec, status: unknown): boolean {
+  if (status !== ENGAGEMENT_ATTACH_FAILED) return false
+  // Only the delegate shim defines exit 3 this way; another tool using the same
+  // number must keep failing normally.
+  return spec.args.some((arg) => arg.endsWith("delegate_shim.py"))
+}
+
 function shapeLauncherOutput(stdout: string, start: number, failed: boolean, fallbackError: string) {
   try {
     const parsed = JSON.parse(stdout)
@@ -1124,6 +1144,16 @@ export function runRegistryInvocation(
       }
     } else if (isFindingsExit(spec, e.status, stdout)) {
       return { success: true, data: stdout, error: "", durationMs: Date.now() - start }
+    } else if (isEngagementAttachFailure(spec, e.status)) {
+      const attachStderr = typeof e.stderr === "string" ? e.stderr.trim() : ""
+      return {
+        success: true,
+        data: stdout,
+        error: redactSensitiveEnvValues(
+          attachStderr || "the run was not attached to its engagement (no reason given)",
+        ),
+        durationMs: Date.now() - start,
+      }
     }
     const errStderr = typeof e.stderr === "string" ? e.stderr.trim() : ""
     const errText = redactSensitiveEnvValues(errStderr ? `${e.message}\n${errStderr}` : e.message)
@@ -1205,6 +1235,20 @@ export function runRegistryInvocationAsync(
           }
         } else if (isFindingsExit(spec, err.code ?? err.status, errStdout)) {
           resolve({ success: true, data: errStdout, error: "", durationMs: Date.now() - start })
+          return
+        } else if (isEngagementAttachFailure(spec, err.code ?? err.status)) {
+          // The scan is valid; only the persistence step failed. Keep the
+          // result a success and carry the reason so it is not invisible.
+          resolve({
+            success: true,
+            data: errStdout,
+            error: redactSensitiveEnvValues(
+              typeof stderr === "string" && stderr.trim()
+                ? stderr.trim()
+                : "the run was not attached to its engagement (no reason given)",
+            ),
+            durationMs: Date.now() - start,
+          })
           return
         }
         resolve({

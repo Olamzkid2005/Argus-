@@ -301,6 +301,13 @@ function ansiToRgba(code: number): RGBA {
   return RGBA.fromInts(0, 0, 0)
 }
 
+/**
+ * Longest the interface waits for the async theme bootstrap before it renders
+ * with the built-in palettes. Bounds a renderer or filesystem call that never
+ * answers; the bootstrap still applies its result when it arrives.
+ */
+const READY_DEADLINE_MS = 2_000
+
 export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
   name: "Theme",
   init: (props: { mode: "dark" | "light" }) => {
@@ -333,7 +340,7 @@ export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
     })
 
     function init() {
-      void Promise.allSettled([
+      const bootstrap = Promise.allSettled([
         resolveSystemTheme(store.mode),
         getCustomThemes()
           .then((custom) => {
@@ -343,7 +350,14 @@ export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
           .catch(() => {
             setStore("active", "opencode")
           }),
-      ]).finally(() => {
+      ])
+      // `ready` gates every provider's children, so a terminal that never
+      // answers the palette query (or a config scan that never returns) would
+      // leave the whole interface blank forever. The built-in themes already
+      // exist at module load, so bound the wait: a late palette only changes
+      // the colours afterwards, through syncThemes().
+      const deadline = new Promise<void>((resolve) => setTimeout(resolve, READY_DEADLINE_MS))
+      void Promise.race([bootstrap, deadline]).finally(() => {
         setStore("ready", true)
       })
     }

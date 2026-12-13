@@ -1233,10 +1233,21 @@ def _read_policy_document(engagement_id: str) -> dict | None:
 
 
 def _load_recorded_scope(engagement_id: str) -> dict | None:
-    """Reuse the one authoritative scope lookup (no second implementation)."""
+    """Reuse the one authoritative scope lookup (no second implementation).
+
+    The resolved record is typed. A corrupt or unreadable one raises so the
+    caller's existing "unreadable authority denies" branch installs a deny-all
+    policy, instead of the policy layer retrying the environment sources the
+    scope resolver already refused.
+    """
     from tools.effective_scope import _load_recorded_scope as load_scope
 
-    return load_scope(engagement_id)
+    record = load_scope(engagement_id)
+    if record.denies:
+        raise PolicyValidationError(
+            record.error or f"the recorded engagement authorization is {record.status}"
+        )
+    return record.as_scope()
 
 
 def _legacy_policy_from_scope(scope: dict | None) -> EngagementPolicy:

@@ -732,3 +732,79 @@ describe("native child I/O and environment boundaries", () => {
     expect(result.data.split(delimiter)).toContain(join(findProjectRoot(), "argus-workers", "venv", "bin"))
   })
 })
+
+describe("engagement attach failure (BUG-004)", () => {
+  // Exit 3 from a delegate shim means "the scan succeeded, the persistence step
+  // did not". It must stay a success (the findings are real) while carrying the
+  // reason, because an exit 0 made a lost run look exactly like a recorded one.
+  const attachSpec = (code: string): RegistryToolSpec => ({
+    ...KATANA_LIKE,
+    command: process.execPath,
+    // A real repository path, so the availability gate is satisfied; the
+    // process under test is `execPath -e`, not the shim itself.
+    args: ["-e", code, "argus-workers/tools/scripts/delegate_shim.py"],
+  })
+
+  const withEngagementId = <T>(fn: () => T): T => {
+    const previous = process.env["ARGUS_ENGAGEMENT_ID"]
+    // An explicit id is honoured as-is, so the test never spawns the Python
+    // helper that creates a real engagement in the operator's store.
+    process.env["ARGUS_ENGAGEMENT_ID"] = "ENG-test-attach"
+    try {
+      return fn()
+    } finally {
+      if (previous === undefined) delete process.env["ARGUS_ENGAGEMENT_ID"]
+      else process.env["ARGUS_ENGAGEMENT_ID"] = previous
+    }
+  }
+
+  test("exit 3 keeps the result a success and surfaces the reason", () =>
+    withEngagementId(() => {
+      const code = [
+        'process.stdout.write(JSON.stringify([{ type: "AI_ENDPOINT_EXPOSURE" }]))',
+        'console.error("delegate_shim: could not attach the run to engagement ENG-x: disk full")',
+        "process.exit(3)",
+      ].join(";")
+
+      const result = runRegistryInvocation(attachSpec(code), { target: FIXTURE_TARGET })
+
+      expect(result.success).toBe(true)
+      expect(result.data).toContain("AI_ENDPOINT_EXPOSURE")
+      expect(result.error).toContain("could not attach the run")
+    }))
+
+  test("the same reason reaches the model through formatRegistryResult", () =>
+    withEngagementId(() => {
+      const code = [
+        'console.error("delegate_shim: could not attach the run to engagement ENG-x: disk full")',
+        "process.exit(3)",
+      ].join(";")
+
+      const result = runRegistryInvocation(attachSpec(code), { target: FIXTURE_TARGET })
+      const formatted = formatRegistryResult("ai-surface", result)
+
+      expect(formatted.output).toContain("completed with issues")
+      expect(formatted.output).toContain("disk full")
+      expect(formatted.metadata.success).toBe(true)
+    }))
+
+  test("the async path applies the same contract", () =>
+    withEngagementId(async () => {
+      const code = [
+        'process.stdout.write("[]")',
+        'console.error("delegate_shim: could not attach the run to engagement ENG-x: disk full")',
+        "process.exit(3)",
+      ].join(";")
+
+      const result = await runRegistryInvocationAsync(attachSpec(code), { target: FIXTURE_TARGET })
+
+      expect(result.success).toBe(true)
+      expect(result.error).toContain("could not attach the run")
+    }))
+
+  test("any other non-zero exit is still a failure", () =>
+    withEngagementId(() => {
+      const result = runRegistryInvocation(attachSpec("process.exit(2)"), { target: FIXTURE_TARGET })
+      expect(result.success).toBe(false)
+    }))
+})

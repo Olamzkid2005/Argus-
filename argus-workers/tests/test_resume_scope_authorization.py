@@ -13,6 +13,10 @@ import pytest
 
 from mcp_server import scope_validator_for_engagement
 from orchestrator_pkg.engagement import EngagementService
+from orchestrator_pkg.engagement.engagement_service import (
+    MISSING_SCOPE,
+    PersistedScope,
+)
 from tools.scope_validator import ScopeViolationError
 
 
@@ -22,10 +26,20 @@ def no_unscoped_override(monkeypatch):
 
 
 def _with_scope(monkeypatch, scope):
+    """Answer with the typed record, the authority every reader now uses.
+
+    A bare dict is coerced by the resolver; ``None``/``{}`` are "no scope
+    recorded". A corrupt record has its own tests in
+    ``test_persisted_scope_parser.py`` and ``test_scope_persisted_engagement.py``.
+    """
     monkeypatch.setattr(
         EngagementService,
-        "load_authorized_scope",
-        staticmethod(lambda _engagement_id: scope),
+        "load_authorized_scope_record",
+        staticmethod(
+            lambda _engagement_id: (
+                PersistedScope("valid", scope) if scope else MISSING_SCOPE
+            )
+        ),
     )
 
 

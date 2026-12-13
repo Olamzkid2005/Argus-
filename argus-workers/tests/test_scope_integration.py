@@ -760,11 +760,18 @@ class TestToolRunnerScope:
 
     @pytest.fixture
     def tool_runner(self):
-        """Create a ToolRunner with mocked DB connection and sandbox."""
+        """Create a ToolRunner with mocked DB connection and sandbox.
+
+        The engagement id is a real UUID because that is the only shape a
+        PostgreSQL engagement can have. A local ``ENG-...`` id is a known
+        absence (the run scope applies), so it would never consult the mocked
+        record and the test would stop exercising the engagement-scope branch.
+        """
         from tools.tool_runner import ToolRunner
+
         runner = ToolRunner(
             sandbox_dir="/tmp/test_sandbox",
-            engagement_id="eng-test",
+            engagement_id="8f1b8f0e-0f0e-4a1a-9f3e-2b6f9c1d4e77",
             connection_string="postgresql://mock:mock@localhost/test",
         )
         return runner

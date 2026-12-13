@@ -482,6 +482,145 @@ jobs:
           retention-days: 14
           path: argus-workers/graph-repository-results.xml
 
+  # ---------------------------------------------------------------------
+  # Persisted authorization and workflow integration (issue #36).
+  #
+  # These suites are `requires_db`, and every other Python job runs
+  # `-m "not requires_db"`, so without this job the persisted-scope
+  # enforcement and the autonomy workflows were never executed in CI. The job
+  # runs them against a dedicated, disposable database and fails if any test
+  # *skips* — a skip here means the database was not reachable and the
+  # authorization contract went unproven.
+  # ---------------------------------------------------------------------
+  persisted-scope-postgres:
+    name: Python Workers (persisted scope, PostgreSQL)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: argus-workers
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: argus_scope_test
+          POSTGRES_USER: argus
+          POSTGRES_PASSWORD: argus_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      # The only authorization input in this job is the engagement record the
+      # tests write. No ARGUS_ALLOW_UNSCOPED, ARGUS_SCOPE_MODE or allowlist is
+      # exported: a pass cannot come from the environment.
+      DATABASE_URL: postgresql://argus:argus_test@localhost:5432/argus_scope_test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install system dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libpq-dev
+
+      - name: Install test dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt -q
+
+      - name: Apply migrations
+        run: |
+          python - <<'PY'
+          import os
+
+          import psycopg2
+
+          from database.migrations.runner import run_migrations
+
+          applied = run_migrations()
+          print(f"Applied {len(applied)} migrations")
+
+          conn = psycopg2.connect(os.environ["DATABASE_URL"])
+          try:
+              with conn, conn.cursor() as cur:
+                  cur.execute(
+                      "SELECT column_name FROM information_schema.columns "
+                      "WHERE table_schema = 'public' AND table_name = 'engagements' "
+                      "AND column_name = 'authorized_scope'"
+                  )
+                  if cur.fetchone() is None:
+                      raise SystemExit(
+                          "engagements.authorized_scope is missing; the persisted-scope "
+                          "tests would have nothing to enforce"
+                      )
+          finally:
+              conn.close()
+          print("authorized_scope column present")
+          PY
+
+      - name: Confirm the job exports no authorization override
+        run: |
+          python - <<'PY'
+          import os
+
+          forbidden = (
+              "ARGUS_ALLOW_UNSCOPED",
+              "ARGUS_SCOPE_MODE",
+              "ARGUS_ALLOWED_TARGETS",
+              "ARGUS_BLOCKED_TARGETS",
+          )
+          present = [name for name in forbidden if os.environ.get(name)]
+          if present:
+              raise SystemExit(
+                  "this job must not authorize through the environment: " + ", ".join(present)
+              )
+          print("no environment authorization is set")
+          PY
+
+      - name: Run persisted-scope and autonomy workflow tests
+        run: |
+          python -m pytest tests/test_scope_persisted_engagement.py \
+            tests/test_autonomy_workflows_integration.py \
+            -v --timeout=300 --tb=short \
+            --junit-xml=persisted-scope-results.xml 2>&1 | tee /tmp/persisted-scope.txt
+          exit_code=${PIPESTATUS[0]}
+          tail -60 /tmp/persisted-scope.txt
+          if [ "$exit_code" -ne 0 ]; then
+            grep -E '^(FAILED|ERROR) ' /tmp/persisted-scope.txt | head -15 | while read -r line; do
+              echo "::error title=persisted-scope::${line}"
+            done
+          fi
+          exit $exit_code
+
+      - name: Confirm the persisted-scope tests did not skip
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("persisted-scope-results.xml").getroot()
+          suite = root.find("testsuite") if root.tag == "testsuites" else root
+          skipped = int(suite.get("skipped", "0"))
+          tests = int(suite.get("tests", "0"))
+          print(f"persisted-scope tests: {tests} run, {skipped} skipped")
+          if tests == 0:
+              raise SystemExit("no persisted-scope tests were collected")
+          if skipped:
+              raise SystemExit(
+                  f"{skipped} persisted-scope test(s) skipped — the database was not reachable"
+              )
+          PY
+
+      - name: Upload persisted-scope results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: persisted-scope-results-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: argus-workers/persisted-scope-results.xml
+
   collection-order-check:
     # Three independent random collection orders. They used to run sequentially
     # in one runner (--iterations 3), which made this job ~3x longer than every

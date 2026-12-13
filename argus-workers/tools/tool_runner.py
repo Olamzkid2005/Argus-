@@ -39,6 +39,12 @@ from tools.circuit_breaker import (
     ToolCircuitBreakerManager,
 )
 from tools.process_ownership import get_process_registry
+from tools.scope_config import (
+    MISSING_SCOPE,
+    SCOPE_UNAVAILABLE,
+    PersistedScope,
+    parse_persisted_scope,
+)
 from tools.tool_utils import env_for_declared_vars
 from tracing import ExecutionSpan, StructuredLogger
 from utils.error_hints import build_error_hint
@@ -121,6 +127,8 @@ class ToolRunner:
             engagement_id: Optional engagement ID for org-scoped metrics
         """
         self.engagement_id = engagement_id
+        #: Cached typed authorization answer for this job (see `_scope_authority`).
+        self._authority: PersistedScope | None = None
         if sandbox_dir:
             self.sandbox_dir = Path(sandbox_dir)
             self.sandbox_dir.mkdir(parents=True, exist_ok=True)
@@ -147,45 +155,86 @@ class ToolRunner:
             cooldown_seconds=self._cooldown_seconds,
         )
 
-    def _load_authorized_scope(self) -> dict | None:
-        """Load authorized scope for the current engagement, if known.
+    def _scope_authority(self) -> PersistedScope:
+        """Typed authorization answer for this engagement.
 
-        Checks the ``authorized_scope`` column first (added by migration 022),
-        then falls back to ``metadata._authorized_scope`` for backward compatibility
-        with pre-migration data.
+        ``valid`` is authoritative, ``missing`` may fall back to the published
+        run scope (the local/SQLite path), and ``invalid``/``unavailable`` deny:
+        a corrupt or unreadable record must never be read as "no restriction",
+        which is how ``ARGUS_ALLOW_UNSCOPED`` used to reopen it.
+
+        Cached per runner: the record is read once per job rather than once per
+        tool invocation, and every call site in this process sees one answer.
         """
+        if self._authority is not None:
+            return self._authority
         if not self.engagement_id or not self.connection_string:
-            return None
+            # No database-backed engagement: the published run scope is the only
+            # statement of authorization (local runs).
+            self._authority = MISSING_SCOPE
+            return self._authority
+
+        # A local engagement id (``ENG-...``, minted into the TUI's SQLite store)
+        # cannot name a PostgreSQL row. Querying it would raise
+        # ``invalid input syntax for type uuid``, which is a *known absence*, not
+        # an outage — the published run scope then applies exactly as before.
+        from utils.validation import is_uuid
+
+        if not is_uuid(self.engagement_id):
+            self._authority = MISSING_SCOPE
+            return self._authority
+
+        # Local mode has no PostgreSQL engagement by design; reading one would
+        # raise a local-mode error. That is the same known absence (the run
+        # scope applies), not an unreadable authority.
+        try:
+            from database.connection import local_mode_active
+
+            if local_mode_active():
+                self._authority = MISSING_SCOPE
+                return self._authority
+        except Exception:  # noqa: BLE001 - an unreadable flag is not a decision
+            pass
+
         try:
             repo = EngagementRepository(connection=self.connection_string)
             engagement = repo.find_by_id(self.engagement_id)
-            if not engagement:
-                return None
+        except Exception as exc:  # a failed read is an outage, not an absence
+            if getattr(exc, "pgcode", "") == "22P02":
+                self._authority = MISSING_SCOPE
+                return self._authority
+            self._authority = PersistedScope(SCOPE_UNAVAILABLE, error=str(exc))
+            return self._authority
+        if not engagement:
+            self._authority = MISSING_SCOPE
+            return self._authority
 
-            # Primary: authorized_scope column (migration 022)
-            scope = engagement.get("authorized_scope")
-            if scope:
-                if isinstance(scope, str):
-                    import json
-                    try:
-                        scope = json.loads(scope)
-                    except json.JSONDecodeError:
-                        scope = None
-                if scope:
-                    return scope
+        # Same precedence and the same parser as every other reader of this
+        # authority: column (migration 022), then the two legacy metadata keys.
+        # One parser means a recorded scope cannot be read one way by the gate
+        # and another way by the resolver.
+        metadata = engagement.get("metadata") or {}
+        for value in (
+            engagement.get("authorized_scope"),
+            metadata.get("authorized_scope"),
+            metadata.get("_authorized_scope"),
+        ):
+            record = parse_persisted_scope(value)
+            if record.valid or record.invalid:
+                self._authority = record
+                return record
+        self._authority = MISSING_SCOPE
+        return self._authority
 
-            # Fallback: metadata._authorized_scope (pre-migration)
-            metadata = engagement.get("metadata") or {}
-            scope = metadata.get("_authorized_scope")
-            if isinstance(scope, str):
-                import json
-                try:
-                    scope = json.loads(scope)
-                except json.JSONDecodeError:
-                    scope = None
-            return scope
-        except Exception:
-            return None
+    def _load_authorized_scope(self) -> dict | None:
+        """The authorized scope dict for this engagement, when it is valid.
+
+        Compatibility projection of :meth:`_scope_authority`; kept as the seam
+        the existing gate tests patch. A caller that can continue after ``None``
+        must check :meth:`_scope_authority` so corruption is denied rather than
+        treated as an absent scope.
+        """
+        return self._scope_authority().as_scope()
 
     def _scope_block_reason(self, target: str) -> str | None:
         """Why this target must not be scanned, or None when it is authorized.
@@ -208,6 +257,21 @@ class ToolRunner:
             ScopeViolationError,
             validate_target_scope,
         )
+
+        authority = self._scope_authority()
+        if authority.invalid:
+            return (
+                f"Target '{target}' rejected: the engagement's recorded "
+                f"authorized_scope is unusable ({authority.error}). Refusing every "
+                f"target until the record is corrected; no environment override "
+                f"can reopen it."
+            )
+        if authority.unavailable:
+            return (
+                f"Target '{target}' rejected: the engagement's authorization "
+                f"record could not be read ({authority.error or 'no reason given'}). "
+                f"Refusing every target rather than substituting another source."
+            )
 
         scope = self._load_authorized_scope()
         if scope:

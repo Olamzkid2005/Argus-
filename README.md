@@ -99,8 +99,9 @@ Official live engagement runs against `www.vulnbank.org`, with screenshots and
 backend evidence. Facts only — no credentials are recorded.
 
 - [live-testing/](live-testing/README.md) — run index
-  - **Run 1 (failed):** TUI fatal `TextNodeRenderable` crash at phase 5/18.
-  - **Run 2 (complete):** two parallel BOLA subagents plus upload/takeover — confirmed cross-account BOLA on balances, transactions and virtual cards, a merchant payment BOLA exposing card data, missing-auth bypass, exposed `.env`, `/debug/users`, SSRF to cloud metadata and an open Werkzeug console. No engagement, findings or evidence were stored; deface goal not reached.
+  - **Run 1 (failed):** TUI fatal `TextNodeRenderable` crash at phase 5/18. This is the **first persisted run**: engagement `ENG-mx6pa12j-29` kept a 108-finding report, with **0 verified findings and 0 evidence artifacts**.
+  - **Run 2 (complete):** two parallel BOLA subagents plus upload/takeover — cross-account BOLA on balances, transactions and virtual cards, a merchant payment BOLA exposing card data, missing-auth bypass, exposed `.env`, `/debug/users`, SSRF to cloud metadata and an open Werkzeug console. No engagement, findings or evidence were stored; deface goal not reached.
+- [First proven run record](live-testing/FIRST-PROVEN-RUN.md) — what the artifact store actually proves, with hashes, and what is not proven. Start here before citing any live-testing number.
 - [Run 2 report](live-testing/run-02-vulnbank-bola-subagents-2026-12-12.md) — full session notes and screenshots.
 - [docs/live-testing/](docs/live-testing/README.md) — session logs and recon artifacts.
 
