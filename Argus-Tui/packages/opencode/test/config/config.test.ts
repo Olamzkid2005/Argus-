@@ -1,5 +1,6 @@
 import { test, expect, describe, afterEach, beforeEach, spyOn } from "bun:test"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
+import { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
 import { Effect, Exit, Layer, Option } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { NodeFileSystem, NodePath } from "@effect/platform-node"
@@ -1990,60 +1991,66 @@ test("parseManagedPlist handles empty config", async () => {
   expect(config.$schema).toBe("https://opencode.ai/config.json")
 })
 
-// ── mcp.servers compatibility ──────────────────────────────────────────────────
+
+// ── MCP entry compatibility and per-entry isolation ──────────────────────────
 // External MCP tooling (for example the Browse server) writes servers one level
 // deeper, as mcp.servers.<name>. Argus keeps a flat mcp map, so the nested shape
-// has to be flattened on load or the whole global config is rejected and every
-// other server in the file is silently lost.
+// has to be flattened on load or the whole config is rejected and every other
+// server in the file is lost with it.
+//
+// One malformed MCP entry must never cost the rest of the document: entries are
+// validated individually and only the broken ones are skipped, while every other
+// part of the configuration keeps the strict behaviour.
 
+const localMcp = (command: string[] = ["/opt/server"]) => ({ type: "local" as const, command })
+const remoteMcp = (url = "https://mcp.example.com/mcp") => ({ type: "remote" as const, url })
 const browseLike = {
-  type: "local",
+  type: "local" as const,
   command: ["/opt/browse", "mcp"],
   cwd: "/tmp",
   pool: true,
   environment: { OPENCODE_BROWSER_RUNTIME: "auto-update" },
 }
 
-it.instance("flattens mcp.servers into the mcp map", () =>
-  withGlobalConfig({ config: { mcp: { servers: { browse: browseLike } } } }, () =>
+// 1. Valid direct MCP entries
+it.instance("loads valid direct local and remote MCP entries", () =>
+  withGlobalConfig({ config: { mcp: { vision: localMcp(["vision-server"]), api: remoteMcp() } } }, () =>
     Effect.gen(function* () {
       const config = yield* Config.use.get()
-      expect(config.mcp?.browse).toBeDefined()
-      expect(config.mcp?.browse).toMatchObject({ type: "local", command: ["/opt/browse", "mcp"] })
+      expect(Object.keys(config.mcp ?? {}).sort()).toEqual(["api", "vision"])
+      expect(config.mcp?.vision).toMatchObject({ type: "local", command: ["vision-server"] })
+      expect(config.mcp?.api).toMatchObject({ type: "remote", url: "https://mcp.example.com/mcp" })
+    }),
+  ),
+)
+
+// 2. Valid nested MCP entries
+it.instance("loads valid nested mcp.servers entries", () =>
+  withGlobalConfig({ config: { mcp: { servers: { browse: browseLike, vision: localMcp() } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {}).sort()).toEqual(["browse", "vision"])
+      expect(config.mcp?.browse).toMatchObject({ command: ["/opt/browse", "mcp"] })
       expect(Object.keys(config.mcp ?? {})).not.toContain("servers")
     }),
   ),
 )
 
-it.instance("keeps direct mcp entries alongside mcp.servers", () =>
-  withGlobalConfig(
-    {
-      config: {
-        mcp: {
-          vision: { type: "local", command: ["vision-server"] },
-          servers: { browse: browseLike },
-        },
-      },
-    },
-    () =>
-      Effect.gen(function* () {
-        const config = yield* Config.use.get()
-        expect(Object.keys(config.mcp ?? {}).sort()).toEqual(["browse", "vision"])
-        expect(config.mcp?.vision).toMatchObject({ type: "local", command: ["vision-server"] })
-      }),
+// 3. Mixed direct and nested entries
+it.instance("keeps direct entries alongside nested mcp.servers entries", () =>
+  withGlobalConfig({ config: { mcp: { vision: localMcp(["vision-server"]), servers: { browse: browseLike } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {}).sort()).toEqual(["browse", "vision"])
+      expect(config.mcp?.vision).toMatchObject({ command: ["vision-server"] })
+    }),
   ),
 )
 
-it.instance("direct mcp entry wins over an mcp.servers duplicate", () =>
+// 4. Direct-entry precedence
+it.instance("a direct MCP entry wins over a nested duplicate", () =>
   withGlobalConfig(
-    {
-      config: {
-        mcp: {
-          browse: { type: "local", command: ["/opt/argus-browse"] },
-          servers: { browse: browseLike },
-        },
-      },
-    },
+    { config: { mcp: { browse: localMcp(["/opt/argus-browse"]), servers: { browse: browseLike } } } },
     () =>
       Effect.gen(function* () {
         const config = yield* Config.use.get()
@@ -2052,25 +2059,270 @@ it.instance("direct mcp entry wins over an mcp.servers duplicate", () =>
   ),
 )
 
-it.instance("leaves a non-record mcp.servers value for the schema to report", () =>
-  withGlobalConfig({ config: { mcp: { servers: "nope" } } }, () =>
+// 5. A direct MCP server legitimately named "servers"
+it.instance("treats a direct server named servers as a server, not a wrapper", () =>
+  withGlobalConfig({ config: { mcp: { servers: localMcp(["/opt/named-servers"]) } } }, () =>
     Effect.gen(function* () {
-      // A malformed value must reach the schema as an error instead of being
-      // flattened into a bogus server entry named "servers".
-      const result = yield* Effect.exit(Config.use.get())
-      expect(Exit.isFailure(result)).toBe(true)
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {})).toEqual(["servers"])
+      expect(config.mcp?.servers).toMatchObject({ type: "local", command: ["/opt/named-servers"] })
     }),
   ),
 )
 
-it.instance("preserves mcp.servers in project config", () =>
+it.instance("treats a disabled entry named servers as a server, not a wrapper", () =>
+  withGlobalConfig({ config: { mcp: { servers: { enabled: false } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {})).toEqual(["servers"])
+      expect(config.mcp?.servers).toEqual({ enabled: false })
+    }),
+  ),
+)
+
+// 6. Server names that collide with Object.prototype members
+for (const name of ["constructor", "toString", "hasOwnProperty"]) {
+  it.instance(`loads an mcp.servers entry named ${name}`, () =>
+    withGlobalConfig({ config: { mcp: { servers: { [name]: localMcp([`/opt/${name}`]) } } } }, () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(Object.getOwnPropertyNames(config.mcp ?? {})).toContain(name)
+        expect(config.mcp?.[name]).toMatchObject({ type: "local", command: [`/opt/${name}`] })
+      }),
+    ),
+  )
+}
+
+it.instance("loads a direct MCP entry named toString", () =>
+  withGlobalConfig({ config: { mcp: { toString: localMcp(["/opt/ts"]) } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.getOwnPropertyNames(config.mcp ?? {})).toEqual(["toString"])
+    }),
+  ),
+)
+
+// 6b. A server named __proto__ must not rewrite the config object's prototype
+it.instance("a server named __proto__ does not pollute the prototype", () =>
+  // An object literal cannot express an own "__proto__" key, so build it the way a
+  // config file would: parsed JSON.
+  withGlobalConfig(
+    { config: { mcp: { servers: JSON.parse('{"__proto__":{"type":"local","command":["/opt/proto"]}}') } } },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        const mcp = config.mcp ?? {}
+        // JSONC parsing drops an own "__proto__" key (it becomes the parsed object's
+        // prototype instead), so no server is produced from it. What matters here is
+        // that the polluting object never reaches the loaded config: the mcp map keeps
+        // a clean prototype and gains no fields from it.
+        expect(Object.getPrototypeOf(mcp)).toBe(Object.prototype)
+        expect(Object.getOwnPropertyNames(mcp)).toEqual([])
+      }),
+  ),
+)
+
+// 7. Invalid direct entry alongside valid entries
+it.instance("skips an invalid direct MCP entry and keeps its siblings", () =>
+  withGlobalConfig({ config: { mcp: { good: localMcp(), bad: { type: "local" } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {})).toEqual(["good"])
+    }),
+  ),
+)
+
+// 8. Invalid nested entry alongside valid entries
+it.instance("skips an invalid nested MCP entry and keeps its siblings", () =>
+  withGlobalConfig({ config: { mcp: { servers: { bad: { type: "nonsense" }, good: localMcp() } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {})).toEqual(["good"])
+    }),
+  ),
+)
+
+// 9. Invalid local MCP configurations
+it.instance("skips local MCP entries with missing or wrongly typed fields", () =>
+  withGlobalConfig(
+    {
+      config: {
+        mcp: {
+          missingCommand: { type: "local" },
+          commandNotArray: { type: "local", command: "nope" },
+          keep: localMcp(),
+        },
+      },
+    },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(Object.keys(config.mcp ?? {})).toEqual(["keep"])
+      }),
+  ),
+)
+
+// 10. Invalid remote MCP configurations
+it.instance("skips remote MCP entries with missing or wrongly typed fields", () =>
+  withGlobalConfig(
+    { config: { mcp: { missingUrl: { type: "remote" }, urlNotString: { type: "remote", url: 42 }, keep: remoteMcp() } } },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(Object.keys(config.mcp ?? {})).toEqual(["keep"])
+      }),
+  ),
+)
+
+// 11. Malformed nested server container
+it.instance("skips a malformed mcp.servers container instead of failing the load", () =>
+  withGlobalConfig({ config: { model: "test/model", mcp: { servers: "nope" } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(config.model).toBe("test/model")
+      expect(config.mcp ?? {}).toEqual({})
+    }),
+  ),
+)
+
+it.instance("skips non-object values inside mcp.servers", () =>
+  withGlobalConfig({ config: { mcp: { servers: { broken: "not-a-server", good: localMcp() } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {})).toEqual(["good"])
+    }),
+  ),
+)
+
+// 12. Empty MCP configuration
+it.instance("accepts an empty mcp map", () =>
+  withGlobalConfig({ config: { model: "test/model", mcp: {} } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(config.mcp ?? {}).toEqual({})
+      expect(config.model).toBe("test/model")
+    }),
+  ),
+)
+
+// 13/14. Provider and model preservation when an MCP entry is invalid
+it.instance("keeps provider and model when a sibling MCP entry is invalid", () =>
+  withGlobalConfig(
+    {
+      config: {
+        model: "argus-local-qwen3-8b/qwen3-8b-nothink",
+        provider: {
+          "argus-local-qwen3-8b": {
+            name: "Local Qwen",
+            npm: "@ai-sdk/openai-compatible",
+            options: { baseURL: "http://127.0.0.1:11434/v1" },
+            models: { "qwen3-8b-nothink": { name: "qwen3-8b-nothink" } },
+          },
+        },
+        mcp: { vision: localMcp(), broken: { type: "local" } },
+      },
+    },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(config.model).toBe("argus-local-qwen3-8b/qwen3-8b-nothink")
+        expect(config.provider?.["argus-local-qwen3-8b"]?.options).toMatchObject({
+          baseURL: "http://127.0.0.1:11434/v1",
+        })
+        expect(Object.keys(config.mcp ?? {})).toEqual(["vision"])
+      }),
+  ),
+)
+
+// Disabled-entry semantics survive both shapes
+it.instance("preserves disabled MCP entries in both shapes", () =>
+  withGlobalConfig({ config: { mcp: { direct: { enabled: false }, servers: { nested: { enabled: false } } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(config.mcp?.direct).toEqual({ enabled: false })
+      expect(config.mcp?.nested).toEqual({ enabled: false })
+    }),
+  ),
+)
+
+// 15. Global configuration behaviour
+it.instance("does not lose unrelated global settings to an invalid MCP entry", () =>
+  withGlobalConfig(
+    { config: { username: "global-user", shell: "/bin/zsh", mcp: { broken: { type: "local" }, boot: localMcp() } } },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(config.username).toBe("global-user")
+        expect(config.shell).toBe("/bin/zsh")
+        expect(Object.keys(config.mcp ?? {})).toEqual(["boot"])
+      }),
+  ),
+)
+
+// 16. Project configuration behaviour
+it.instance("skips an invalid project MCP entry and keeps project settings", () =>
+  withConfigTree(
+    { global: { username: "global-user" }, project: { model: "project/model", mcp: { broken: { type: "remote" } } } },
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(config.model).toBe("project/model")
+      expect(config.username).toBe("global-user")
+      expect(config.mcp ?? {}).toEqual({})
+    }),
+  ),
+)
+
+it.instance("an invalid project MCP entry does not remove a valid global server", () =>
+  withConfigTree(
+    { global: { mcp: { vision: localMcp() } }, project: { mcp: { vision: { type: "local" } } } },
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      // The broken override is dropped, so the global definition survives the merge.
+      expect(config.mcp?.vision).toMatchObject({ type: "local", command: ["/opt/server"] })
+    }),
+  ),
+)
+
+// 17. Managed configuration behaviour
+it.instance("skips an invalid managed MCP entry and keeps managed settings", () =>
   Effect.gen(function* () {
-    const test = yield* TestInstance
-    yield* FSUtil.use.writeWithDirs(
-      path.join(test.directory, "opencode.json"),
-      JSON.stringify({ $schema: "https://opencode.ai/config.json", mcp: { servers: { browse: browseLike } } }),
-    )
+    yield* writeManagedSettingsEffect({
+      $schema: "https://opencode.ai/config.json",
+      model: "managed/model",
+      mcp: { broken: { type: "local" }, managed: localMcp(["/opt/managed"]) },
+    })
     const config = yield* Config.use.get()
-    expect(config.mcp?.browse).toMatchObject({ type: "local" })
+    expect(config.model).toBe("managed/model")
+    expect(Object.keys(config.mcp ?? {})).toEqual(["managed"])
   }),
 )
+
+// Non-MCP configuration must stay strict: per-entry isolation is an MCP-only concession.
+it.instance("still rejects a malformed provider while isolating MCP entries", () =>
+  withGlobalConfig(
+    { config: { mcp: { broken: { type: "local" }, good: localMcp() }, provider: { bad: { name: 42 } } } },
+    () =>
+      Effect.gen(function* () {
+        const result = yield* Effect.exit(Config.use.get())
+        expect(Exit.isFailure(result)).toBe(true)
+      }),
+  ),
+)
+
+// Diagnostics must be actionable without copying configuration values into logs.
+test("MCP rejection reasons never echo secrets", () => {
+  const cases: Array<Record<string, unknown>> = [
+    { type: "remote", headers: { Authorization: "Bearer sk-live-SECRET" } },
+    { type: "local", command: "Bearer sk-live-SECRET", environment: { API_KEY: "sk-live-SECRET" } },
+    { type: "remote", url: 42, oauth: { clientSecret: "sk-live-SECRET" } },
+  ]
+  for (const entry of cases) {
+    const reason = Config.describeMcpEntryError(ConfigMCPV1.Remote, entry)
+    expect(reason).toBeDefined()
+    expect(reason).not.toContain("SECRET")
+    expect(reason).not.toContain("sk-live")
+  }
+  // The reason still names the offending field, so it is actionable.
+  expect(Config.describeMcpEntryError(ConfigMCPV1.Remote, { type: "remote" })).toContain("url")
+  expect(Config.describeMcpEntryError(ConfigMCPV1.Local, { type: "local", command: "nope" })).toContain("command")
+})
