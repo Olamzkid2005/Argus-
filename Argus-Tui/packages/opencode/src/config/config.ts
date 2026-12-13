@@ -17,11 +17,12 @@ import { isRecord } from "@/util/record"
 import type { ConsoleState } from "@opencode-ai/core/v1/config/console-state"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { InstanceState } from "@/effect/instance-state"
-import { Context, Duration, Effect, Exit, Fiber, Layer, Option, Schema } from "effect"
+import { Cause, Context, Duration, Effect, Exit, Fiber, Layer, Option, Schema, SchemaIssue } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { containsPath, type InstanceContext } from "../project/instance-context"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
+import { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
 import { ConfigAgent } from "./agent"
@@ -54,13 +55,37 @@ function normalizeLoadedConfig(data: unknown, source: string) {
   if (!isRecord(data)) return data
   const copy = { ...data }
   normalizeMcpServers(copy, source)
-  const hadLegacy = "theme" in copy || "keybinds" in copy || "tui" in copy
-  if (!hadLegacy) return copy
-  delete copy.theme
-  delete copy.keybinds
-  delete copy.tui
+  const isolated = isolateMcpEntries(copy, source)
+  if (!isRecord(isolated)) return isolated
+  const hadLegacy = "theme" in isolated || "keybinds" in isolated || "tui" in isolated
+  if (!hadLegacy) return isolated
+  delete isolated.theme
+  delete isolated.keybinds
+  delete isolated.tui
   log.warn("tui keys in opencode config are deprecated; move them to tui.json", { path: source })
-  return copy
+  return isolated
+}
+
+/** Define an own enumerable property, so a server literally named "__proto__" is stored
+ * as data instead of silently rewriting the object's prototype. */
+function setOwn(target: Record<string, unknown>, name: string, value: unknown) {
+  Object.defineProperty(target, name, { value, enumerable: true, writable: true, configurable: true })
+}
+
+/**
+ * Whether a value under `mcp` is one server configuration rather than a map of them.
+ *
+ * `mcp.servers` is only a wrapper when it is *not* itself a server. A legitimate
+ * direct server may be called "servers", so the name alone cannot decide this.
+ */
+function looksLikeMcpServerSpec(value: Record<string, unknown>) {
+  // Own properties only: an inherited member (an object whose prototype carries
+  // `type`, as a `__proto__` key can produce while parsing) must not turn a map of
+  // servers into a single server.
+  if (Object.hasOwn(value, "type") && typeof value.type === "string") return true
+  // The other shape Argus accepts is the bare `{ enabled: boolean }` toggle.
+  const keys = Object.keys(value)
+  return keys.length === 1 && keys[0] === "enabled" && typeof value.enabled === "boolean"
 }
 
 /**
@@ -81,18 +106,21 @@ function normalizeMcpServers(copy: Record<string, unknown>, source: string) {
   const mcp = copy.mcp
   if (!isRecord(mcp)) return
   const nested = mcp.servers
-  if (!isRecord(nested)) return
+  // `mcp.servers` is a server in its own right unless it is a map of servers.
+  if (!isRecord(nested) || looksLikeMcpServerSpec(nested)) return
 
   const flat: Record<string, unknown> = { ...mcp }
   delete flat.servers
 
   const overridden: string[] = []
   for (const [name, entry] of Object.entries(nested)) {
-    if (name in flat) {
+    // Own-property check: `name in flat` also matches inherited members, which would
+    // silently drop a legitimate server called `constructor`, `toString`, and so on.
+    if (Object.hasOwn(flat, name)) {
       overridden.push(name)
       continue
     }
-    flat[name] = entry
+    setOwn(flat, name, entry)
   }
 
   copy.mcp = flat
@@ -100,6 +128,78 @@ function normalizeMcpServers(copy: Record<string, unknown>, source: string) {
     log.warn("mcp.servers entries ignored in favour of the direct mcp map", { path: source, servers: overridden })
   }
   log.info("flattened mcp.servers into the mcp map", { path: source, servers: Object.keys(nested) })
+}
+
+/**
+ * Describe why one MCP server entry failed validation, without echoing its contents.
+ *
+ * Effect's formatter embeds the received value in root-level messages, which would
+ * copy API keys, OAuth client secrets, header values and environment variables into
+ * logs. Only issue paths and value-free phrasings are reported.
+ */
+export function describeMcpEntryError(schema: Schema.Decoder<unknown>, value: unknown): string | undefined {
+  const decoded = Schema.decodeUnknownExit(schema)(value)
+  if (Exit.isSuccess(decoded)) return undefined
+
+  const error = Cause.squash(decoded.cause)
+  if (!Schema.isSchemaError(error)) return "failed validation"
+
+  const parts: string[] = []
+  for (const issue of SchemaIssue.makeFormatterStandardSchemaV1()(error.issue).issues) {
+    const at = issue.path?.map(String).join(".") ?? ""
+    if (issue.message === "Missing key") parts.push(at ? `missing required key "${at}"` : "missing required key")
+    else if (at) parts.push(`invalid value at "${at}"`)
+    // Root-level messages quote the received value, so they are deliberately dropped.
+  }
+  return parts.length ? Array.from(new Set(parts)).slice(0, 3).join("; ") : "invalid MCP server configuration"
+}
+
+/** Returns the reason an MCP entry is invalid, or undefined when it is usable. */
+function mcpEntryError(entry: unknown): string | undefined {
+  if (!isRecord(entry)) return "expected an object"
+  if (typeof entry.type === "string") {
+    if (entry.type === "local") return describeMcpEntryError(ConfigMCPV1.Local, entry)
+    if (entry.type === "remote") return describeMcpEntryError(ConfigMCPV1.Remote, entry)
+    return 'unknown type (expected "local" or "remote")'
+  }
+  return describeMcpEntryError(Schema.Struct({ enabled: Schema.Boolean }), entry)
+}
+
+/**
+ * Drop individual MCP entries that cannot be validated, keeping everything else.
+ *
+ * Without this, one malformed server fails the schema decode of the whole document,
+ * and `loadGlobal` answers any decode failure by discarding the entire file — so an
+ * unrelated broken MCP entry used to take the provider, the model and every other
+ * server with it. Only MCP entries are isolated here: every other part of the
+ * configuration is still validated strictly by `ConfigParse.schema`.
+ */
+function isolateMcpEntries(data: Record<string, unknown>, source: string) {
+  const mcp = data.mcp
+  if (!isRecord(mcp)) return data
+  const names = Object.keys(mcp)
+  if (!names.length) return data
+
+  const kept: Record<string, unknown> = {}
+  const rejected: Array<{ server: string; reason: string }> = []
+  for (const name of names) {
+    const entry = mcp[name]
+    const reason = mcpEntryError(entry)
+    if (reason === undefined) setOwn(kept, name, entry)
+    else rejected.push({ server: name, reason })
+  }
+  if (!rejected.length) return data
+
+  for (const item of rejected) {
+    log.error("skipped invalid MCP server entry", {
+      path: source,
+      server: item.server,
+      reason: item.reason,
+      skipped: true,
+      loaded: Object.keys(kept),
+    })
+  }
+  return { ...data, mcp: kept }
 }
 
 async function substituteWellKnownRemoteConfig(input: {
