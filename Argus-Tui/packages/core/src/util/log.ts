@@ -6,6 +6,7 @@ import { createWriteStream } from "fs"
 import * as Global from "../global"
 import { Schema } from "effect"
 import { Glob } from "./glob"
+import { isSensitiveKey, PLACEHOLDER, redactText, redactValue } from "./redaction"
 
 export const Level = Schema.Literals(["DEBUG", "INFO", "WARN", "ERROR"]).annotate({
   identifier: "LogLevel",
@@ -129,15 +130,26 @@ export function create(tags?: Record<string, any>) {
       .filter(([_, value]) => value !== undefined && value !== null)
       .map(([key, value]) => {
         const prefix = `${key}=`
-        if (value instanceof Error) return prefix + formatError(value)
-        if (typeof value === "object") return prefix + JSON.stringify(value)
+        // Structured extras are sanitized before serialization so a credential
+        // under a JSON key cannot escape the text rules.
+        if (value instanceof Error) return prefix + redactText(formatError(value))
+        if (typeof value === "object") return prefix + JSON.stringify(redactValue(value))
+        // Primitive extras are classified by key name too, so `{ DB_PASS: "..." }`
+        // cannot slip through just because the value has no object wrapper.
+        if (isSensitiveKey(key)) return prefix + PLACEHOLDER
         return prefix + value
       })
       .join(" ")
     const next = new Date()
     const diff = next.getTime() - last
     last = next.getTime()
-    return [next.toISOString().split(".")[0], "+" + diff + "ms", prefix, message].filter(Boolean).join(" ") + "\n"
+    // Diagnostic logs are files on disk and outlive the process. Redact the
+    // assembled line so a secret cannot survive in a stack trace or a
+    // serialized argument dump.
+    return (
+      redactText([next.toISOString().split(".")[0], "+" + diff + "ms", prefix, message].filter(Boolean).join(" ")) +
+      "\n"
+    )
   }
   const result: Logger = {
     debug(message?: any, extra?: Record<string, any>) {

@@ -166,6 +166,11 @@ function sanitize(data: { info: Session.Info; messages: SessionV1.WithParts[] })
       ...data.info,
       title: redact("session-title", data.info.id, data.info.title),
       directory: redact("session-directory", data.info.id, data.info.directory),
+      // A share URL is an access-bearing read token: keep the origin so the link
+      // can be recognised, but never include the live token in a bundle.
+      share: data.info.share
+        ? { url: redact("session-share-token", data.info.id, data.info.share.url) }
+        : data.info.share,
       summary: !data.info.summary
         ? data.info.summary
         : {
