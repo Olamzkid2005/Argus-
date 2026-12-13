@@ -301,13 +301,6 @@ function ansiToRgba(code: number): RGBA {
   return RGBA.fromInts(0, 0, 0)
 }
 
-/**
- * Longest the interface waits for the async theme bootstrap before it renders
- * with the built-in palettes. Bounds a renderer or filesystem call that never
- * answers; the bootstrap still applies its result when it arrives.
- */
-const READY_DEADLINE_MS = 2_000
-
 export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
   name: "Theme",
   init: (props: { mode: "dark" | "light" }) => {
@@ -330,7 +323,11 @@ export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
         draft.lock = lock
         const active = config.theme ?? kv.get("theme", "opencode")
         draft.active = typeof active === "string" ? active : "opencode"
-        draft.ready = false
+        // The built-in palettes exist at module load, so the interface is safe
+        // to paint now. A palette query or a config scan must never gate the
+        // first frame: on a loaded CI runner the timer that used to bound the
+        // wait could be starved, leaving every screen blank until it fired.
+        draft.ready = true
       }),
     )
 
@@ -340,7 +337,9 @@ export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
     })
 
     function init() {
-      const bootstrap = Promise.allSettled([
+      // The providers already render with the built-in palettes. A late palette
+      // or custom theme only changes the colours afterwards, through syncThemes().
+      void Promise.allSettled([
         resolveSystemTheme(store.mode),
         getCustomThemes()
           .then((custom) => {
@@ -351,15 +350,6 @@ export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
             setStore("active", "opencode")
           }),
       ])
-      // `ready` gates every provider's children, so a terminal that never
-      // answers the palette query (or a config scan that never returns) would
-      // leave the whole interface blank forever. The built-in themes already
-      // exist at module load, so bound the wait: a late palette only changes
-      // the colours afterwards, through syncThemes().
-      const deadline = new Promise<void>((resolve) => setTimeout(resolve, READY_DEADLINE_MS))
-      void Promise.race([bootstrap, deadline]).finally(() => {
-        setStore("ready", true)
-      })
     }
 
     onMount(init)
