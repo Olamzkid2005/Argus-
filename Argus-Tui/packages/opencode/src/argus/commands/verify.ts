@@ -1,5 +1,5 @@
 import { PlaywrightEngine } from "../browser/engine"
-import { scopeEntriesFor } from "../browser/scope-guard"
+import { openManagedBrowser } from "../browser/engagement-egress"
 import { BOLAVerifier } from "../browser/verifiers/bola"
 import {
   ObjectAccessPlanError,
@@ -58,11 +58,17 @@ export async function verifyCommand(
   credStore.clear()
 
   const targetUrl = options?.targetUrl ?? engagementTarget
-  // The browser run is authorized for this engagement's target origin only: the
-  // context carries a logged-in session, so a navigation built from
-  // target-controlled text (a finding's URL, a redirect) must not inherit it.
-  const engine =
-    options?.engineOverride ?? new PlaywrightEngine({ allowedTargets: scopeEntriesFor(targetUrl) })
+  // The browser run is authorized by the engagement's resolved scope (the
+  // operator's allowlist, not a caller- or model-supplied list). The confined
+  // session is bound to those same entries, so the proxy and the engine cannot
+  // disagree. When strict egress is requested and no boundary can be
+  // established, openManagedBrowser throws rather than running unconfined.
+  if (!engagementId) return `Finding ${findingId} has no engagement`
+  const managed = options?.engineOverride
+    ? null
+    : await openManagedBrowser({ engagementId, target: targetUrl })
+  const engine = options?.engineOverride ?? managed!.engine
+  try {
   const evidenceBaseDir = StoragePaths.engagementsDir
   // The collector reads the operator's validated evidence settings, so
   // capture_har / capture_threshold / retention apply to verification too.
@@ -213,4 +219,9 @@ export async function verifyCommand(
 
   await engine.close()
   return lines.join("\n")
+  } finally {
+    // Idempotent, and reached on success, a thrown verifier, a timeout and a
+    // cancellation: no supervisor outlives the run.
+    if (managed) await managed.stop()
+  }
 }

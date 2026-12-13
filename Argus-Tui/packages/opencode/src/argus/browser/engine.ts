@@ -157,6 +157,16 @@ export interface PlaywrightEngineScopeOptions {
    * boundary and the engine refuses to launch.
    */
   confined?: ConfinedBrowserSession
+  /**
+   * Who owns the confined session's lifetime.
+   *
+   * `"engine"` (default) stops the supervisor when the engine closes. The
+   * production wrapper uses `"external"`: verifiers close and relaunch the
+   * browser between steps, and the same attested session must survive that so
+   * the run does not silently become unconfined. The wrapper stops it in its
+   * own `finally`.
+   */
+  confinedLifetime?: "engine" | "external"
 }
 
 export class PlaywrightEngine implements BrowserEngine {
@@ -175,10 +185,12 @@ export class PlaywrightEngine implements BrowserEngine {
   private confined: ConfinedBrowserSession | null = null
   /** Set only after the attestation and canary checks succeed at launch. */
   private verifiedAttestation: BrowserEgressAttestation | null = null
+  private confinedLifetime: "engine" | "external"
 
   constructor(options?: PlaywrightEngineScopeOptions) {
     this.scope = new BrowserScope(options?.allowedTargets ?? [], options?.mode ?? "enforce")
     this.confined = options?.confined ?? null
+    this.confinedLifetime = options?.confinedLifetime ?? "engine"
   }
 
   /** Whether this engine currently holds a verified egress attestation. */
@@ -804,11 +816,12 @@ export class PlaywrightEngine implements BrowserEngine {
       await this.browser.close().catch(() => {})
       this.browser = null
     }
-    if (this.confined) {
+    if (this.confined && this.confinedLifetime === "engine") {
       await this.confined.stop().catch(() => {})
       this.confined = null
+      this.verifiedAttestation = null
     }
-    this.verifiedAttestation = null
+    if (!this.confined) this.verifiedAttestation = null
     this.harPath = null
     this.allHarPaths = []
   }
