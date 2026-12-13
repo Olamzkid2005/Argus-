@@ -26,12 +26,15 @@ import json
 import os
 import platform
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 ENFORCED = "ENFORCED"
 PARTIAL = "PARTIAL"
@@ -65,6 +68,12 @@ class BrowserEgressState:
     supervisor_pid: int = 0
     browser_pid: int = 0
     proxy_port: int = 0
+    #: Process creation tokens, so a reused PID is not mistaken for the session.
+    supervisor_start: str = ""
+    browser_start: str = ""
+    #: Per-run random health marker, so a reused port is not mistaken for the
+    #: proxy. It is a liveness capability, not an authorization secret.
+    proxy_marker: str = ""
     updated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def to_dict(self) -> dict[str, Any]:
@@ -80,6 +89,9 @@ class BrowserEgressState:
             "supervisor_pid": self.supervisor_pid,
             "browser_pid": self.browser_pid,
             "proxy_port": self.proxy_port,
+            "supervisor_start": self.supervisor_start,
+            "browser_start": self.browser_start,
+            "proxy_marker": self.proxy_marker,
             "updated_at": self.updated_at,
         }
 
@@ -95,6 +107,9 @@ class BrowserEgressState:
             "supervisor_pid",
             "browser_pid",
             "proxy_port",
+            "supervisor_start",
+            "browser_start",
+            "proxy_marker",
             "updated_at",
         }
         values = {name: payload[name] for name in known if name in payload}
@@ -207,6 +222,64 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+_HEALTH_PATH = "/__argus_egress__/health"
+
+
+def process_start_token(pid: int) -> str:
+    """A per-boot process identity, so a recycled PID is not a live session.
+
+    Returns "" when the host cannot answer (a missing token never demotes a
+    session on its own; the PID-alive check still applies).
+    """
+    if pid <= 0:
+        return ""
+    try:
+        if sys.platform.startswith("linux"):
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            fields = raw[raw.rfind(")") + 2 :].split()
+            return fields[19]
+        completed = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        return completed.stdout.strip()
+    except (OSError, IndexError, ValueError, subprocess.SubprocessError):
+        return ""
+
+
+def _proxy_identity(port: int, marker: str, timeout: float = 0.4) -> bool:
+    """Whether the listener on ``port`` is *this* run's egress proxy.
+
+    A bare TCP connect only proves something is listening; after a port reuse
+    that could be an unrelated local service. The proxy answers its health
+    endpoint with its per-run marker, so the check proves identity.
+    """
+    if port <= 0 or not marker:
+        return False
+    request = (
+        f"GET {_HEALTH_PATH}?marker={quote(marker)} HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
+            conn.settimeout(timeout)
+            conn.sendall(request.encode("ascii"))
+            chunks = b""
+            while len(chunks) < 4096:
+                part = conn.recv(1024)
+                if not part:
+                    break
+                chunks += part
+    except OSError:
+        return False
+    head, _, body = chunks.decode("latin-1", "replace").partition("\r\n\r\n")
+    status = head.splitlines()[0] if head.splitlines() else ""
+    return " 200 " in status and body.strip() == f"ok {marker}"
+
+
 def _proxy_listening(port: int, timeout: float = 0.2) -> bool:
     if port <= 0:
         return False
@@ -230,6 +303,9 @@ def _demote(record: BrowserEgressState, reason: str) -> BrowserEgressState:
         supervisor_pid=record.supervisor_pid,
         browser_pid=record.browser_pid,
         proxy_port=record.proxy_port,
+        supervisor_start=record.supervisor_start,
+        browser_start=record.browser_start,
+        proxy_marker=record.proxy_marker,
     )
 
 
@@ -245,10 +321,31 @@ def _evaluate(record: BrowserEgressState) -> BrowserEgressState:
         return record
     if record.supervisor_pid and not _pid_alive(record.supervisor_pid):
         return _demote(record, "the egress supervisor that attested this session is gone")
+    if record.supervisor_pid and record.supervisor_start:
+        current = process_start_token(record.supervisor_pid)
+        if current and current != record.supervisor_start:
+            return _demote(
+                record,
+                "the recorded egress supervisor PID now belongs to a different process",
+            )
     if record.status == ENFORCED:
         if record.browser_pid and not _pid_alive(record.browser_pid):
             return _demote(record, "the attested browser process has exited")
-        if record.proxy_port and not _proxy_listening(record.proxy_port):
+        if record.browser_pid and record.browser_start:
+            current = process_start_token(record.browser_pid)
+            if current and current != record.browser_start:
+                return _demote(
+                    record,
+                    "the recorded browser PID now belongs to a different process",
+                )
+        if record.proxy_port and record.proxy_marker:
+            if not _proxy_identity(record.proxy_port, record.proxy_marker):
+                return _demote(
+                    record,
+                    "the recorded egress proxy port is no longer served by this "
+                    "session's proxy",
+                )
+        elif record.proxy_port and not _proxy_listening(record.proxy_port):
             return _demote(record, "the attested egress proxy is no longer accepting connections")
     return record
 
@@ -272,6 +369,12 @@ def record_state(state: BrowserEgressState) -> None:
             record = BrowserEgressState.from_dict(
                 {**record.to_dict(), "run_id": f"pid-{os.getpid()}"}
             )
+        # Identity tokens are filled at write time so every writer records
+        # them, rather than each call site remembering to.
+        if record.supervisor_pid and not record.supervisor_start:
+            record = replace(record, supervisor_start=process_start_token(record.supervisor_pid))
+        if record.browser_pid and not record.browser_start:
+            record = replace(record, browser_start=process_start_token(record.browser_pid))
         _persist(record)
 
 
@@ -306,6 +409,9 @@ def end_session(
             supervisor_pid=existing.supervisor_pid if existing else 0,
             browser_pid=existing.browser_pid if existing else 0,
             proxy_port=0,
+            supervisor_start=existing.supervisor_start if existing else "",
+            browser_start=existing.browser_start if existing else "",
+            proxy_marker="",
         )
         _persist(record)
 

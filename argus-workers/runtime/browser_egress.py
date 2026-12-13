@@ -29,10 +29,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
 import platform
+import secrets
 import select
 import shutil
 import socket
@@ -322,6 +324,7 @@ class BrowserEgressProxy:
         finalize_provider: Any = None,
         resolver: Any = None,
         connector: Any = None,
+        marker: str = "",
         timeout: float = 15.0,
         on_event: Any = None,
     ) -> None:
@@ -330,6 +333,9 @@ class BrowserEgressProxy:
         self.recorder = recorder
         self.token = token
         self.run_id = run_id
+        #: Non-secret per-run identity for the liveness health check. Without
+        #: it a state report could mistake a reused port for this proxy.
+        self.marker = marker
         self.canary_nonce = canary_nonce
         self.attestation_provider = attestation_provider
         self.finalize_provider = finalize_provider
@@ -444,6 +450,16 @@ class BrowserEgressProxy:
 
             if method == "CONNECT":
                 self._handle_connect(conn, target, lowered)
+                return
+            # A marked health probe answers before the client-token check: the
+            # caller proves identity with the per-run marker instead of the
+            # proxy token, and the endpoint has no egress effect.
+            if (
+                self.marker
+                and target.startswith("/")
+                and target.split("?", 1)[0] == HEALTH_PATH
+                and self._serve_health(conn, target)
+            ):
                 return
             if not self._authorized_client(lowered):
                 self._respond(conn, 407, "proxy authentication required")
@@ -889,6 +905,25 @@ class BrowserEgressProxy:
             return
         self._respond(conn, 200, payload, content_type="application/json")
 
+    def _serve_health(self, conn: socket.socket, target: str) -> bool:
+        """Answer a marked health probe without disclosing the proxy token.
+
+        Only a caller that already knows this run's random marker gets a 200,
+        and the body echoes that marker. The endpoint has no egress effect; it
+        exists so the state report can tell this proxy from an unrelated local
+        service that inherited the port.
+        """
+        from urllib.parse import parse_qs, urlsplit
+
+        presented = (parse_qs(urlsplit(target).query).get("marker") or [""])[0]
+        if not presented:
+            return False
+        if not self.marker or not hmac.compare_digest(presented, self.marker):
+            self._respond(conn, 404, "not a proxy target")
+            return True
+        self._respond(conn, 200, f"ok {self.marker}")
+        return True
+
     def _serve_attestation(self, conn: socket.socket) -> None:
         provider = self.attestation_provider
         if provider is None:
@@ -1126,6 +1161,7 @@ class BrowserEgressSupervisor:
         self.run_id = str(run_id or uuid.uuid4())
         self.run_dir: Path | None = None
         self.profile_dir: Path | None = None
+        self.proxy_marker = secrets.token_hex(16)
         self.proxy: BrowserEgressProxy | None = None
         self.attestation: BrowserEgressAttestation | None = None
         self.checks: dict[str, bool] = {}
@@ -1224,6 +1260,7 @@ class BrowserEgressSupervisor:
                     phase=state.PHASE_FAILED,
                     detail={"platform": platform.system()},
                     supervisor_pid=os.getpid(),
+                    proxy_marker=self.proxy_marker,
                 )
             )
             raise BrowserEgressUnsupported(
@@ -1270,6 +1307,7 @@ class BrowserEgressSupervisor:
             canary_nonce=canary,
             resolver=self._resolver,
             connector=self._connector,
+            marker=self.proxy_marker,
         )
         self.proxy = proxy
         try:
@@ -1340,6 +1378,7 @@ class BrowserEgressSupervisor:
                     checks=dict(self.checks),
                     detail={"probe": probe_results},
                     supervisor_pid=os.getpid(),
+                    proxy_marker=self.proxy_marker,
                     proxy_port=proxy.port,
                 )
             )
@@ -1391,6 +1430,7 @@ class BrowserEgressSupervisor:
                 checks=dict(self.checks),
                 detail={"probe": probe_results, "proxy_port": proxy.port},
                 supervisor_pid=os.getpid(),
+                proxy_marker=self.proxy_marker,
                 proxy_port=proxy.port,
             )
         )
@@ -1487,6 +1527,7 @@ class BrowserEgressSupervisor:
                     phase=state.PHASE_FAILED,
                     checks=dict(checks),
                     supervisor_pid=os.getpid(),
+                    proxy_marker=self.proxy_marker,
                     proxy_port=self.proxy.port if self.proxy else 0,
                 )
             )
@@ -1514,6 +1555,7 @@ class BrowserEgressSupervisor:
                     "canary_hits": self.proxy.canary_hits,
                 },
                 supervisor_pid=os.getpid(),
+                proxy_marker=self.proxy_marker,
                 browser_pid=self.browser_pid,
                 proxy_port=self.proxy.port,
             )

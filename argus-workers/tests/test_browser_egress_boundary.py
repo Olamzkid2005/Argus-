@@ -990,3 +990,52 @@ def test_unlisted_methods_are_refused_before_any_request_is_forwarded(tmp_path, 
         proxy.close()
         target.shutdown()
         journal.close()
+
+
+def test_health_marker_identifies_this_runs_proxy(tmp_path):
+    """A reused port alone is not enough: the listener must answer as ours."""
+    proxy, _ = _proxy(tmp_path, allowed=["http://127.0.0.1:1"])
+    try:
+        marker = "b" * 32
+        proxy.marker = marker
+        assert state._proxy_identity(proxy.port, marker)
+        assert not state._proxy_identity(proxy.port, "0" * 32)
+    finally:
+        proxy.close()
+
+
+def test_state_demotes_a_session_whose_proxy_marker_does_not_match(tmp_path):
+    """A live listener on the recorded port that is not this proxy is not live enforcement."""
+    decoy = _serve(_Handler)
+    try:
+        record = state.BrowserEgressState(
+            status=state.ENFORCED,
+            phase=state.PHASE_ATTESTED,
+            run_id="decoy-port",
+            supervisor_pid=0,
+            proxy_port=decoy.server_address[1],
+            proxy_marker="a" * 32,
+        )
+        checked = state._evaluate(record)
+        assert checked.status == state.FAILED
+        assert checked.phase == state.PHASE_LOST
+        assert "proxy" in checked.reason
+    finally:
+        decoy.shutdown()
+        decoy.server_close()
+
+
+def test_state_demotes_a_session_whose_supervisor_pid_was_reused():
+    """A recycled PID must not keep an old session ENFORCED."""
+    import os
+
+    state.record_state(
+        state.BrowserEgressState(
+            status=state.ENFORCED,
+            phase=state.PHASE_ATTESTED,
+            run_id="reused-pid",
+            supervisor_pid=os.getpid(),
+            supervisor_start="a creation time this process does not have",
+        )
+    )
+    assert state.current_state().status == state.FAILED
