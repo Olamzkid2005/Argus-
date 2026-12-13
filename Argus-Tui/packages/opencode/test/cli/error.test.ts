@@ -105,3 +105,80 @@ describe("cli.error", () => {
     expect(FormatError(new UI.CancelledError())).toBe("")
   })
 })
+
+describe("cli.error configuration disclosure", () => {
+  const SECRET = "sk-live-SECRETVALUE"
+
+  const rawInvalid = (message: string, issues: Array<{ message: string; path: string[] }>) => ({
+    name: "ConfigInvalidError",
+    data: { path: "/tmp/opencode.json", message, issues },
+  })
+
+  test("raw ConfigInvalidError does not echo rejected values in issues", () => {
+    const error = rawInvalid("schema mismatch", [
+      { path: ["provider", "options", "apiKey"], message: `Expected string, got "${SECRET}"` },
+      { path: ["username"], message: "Missing key" },
+    ])
+    const formatted = FormatError(error)!
+    expect(formatted).not.toContain(SECRET)
+    expect(formatted).not.toContain("sk-live")
+    // Field paths and value-free messages survive.
+    expect(formatted).toContain("provider.options.apiKey")
+    expect(formatted).toContain("Expected string")
+    expect(formatted).toContain("username")
+    expect(formatted).toContain("Missing key")
+  })
+
+  test("raw ConfigInvalidError does not echo a whole rejected object", () => {
+    const error = rawInvalid("", [
+      {
+        path: [],
+        message: `Expected { readonly "port"?: number }, got {"apiKey":"${SECRET}","token":"abc"}`,
+      },
+    ])
+    const formatted = FormatError(error)!
+    expect(formatted).not.toContain(SECRET)
+    expect(formatted).not.toContain("apiKey")
+    // The expected shape is still useful and is kept.
+    expect(formatted).toContain("Expected")
+  })
+
+  test("raw ConfigInvalidError does not echo the top-level message value", () => {
+    const formatted = FormatError(
+      rawInvalid(`failed to substitute {"Authorization":"Bearer ${SECRET}"}`, []),
+    )!
+    expect(formatted).not.toContain(SECRET)
+    expect(formatted).not.toContain("Bearer")
+  })
+
+  test("ConfigJsonError does not echo document text", () => {
+    const formatted = FormatError({
+      name: "ConfigJsonError",
+      data: { path: "/tmp/opencode.json", message: `--- JSONC Input --- {"apiKey":"${SECRET}"}` },
+    })!
+    expect(formatted).not.toContain(SECRET)
+    expect(formatted).toContain("/tmp/opencode.json")
+  })
+
+  test("a nested cause chain is formatted safely", () => {
+    const wrapped = new Error("ConfigInvalidError", {
+      cause: { status: 400, body: rawInvalid("bad", [{ path: ["provider"], message: `got "${SECRET}"` }]) },
+    })
+    const formatted = FormatError(wrapped)!
+    expect(formatted).not.toContain(SECRET)
+    expect(formatted).toContain("provider")
+  })
+
+  test("typed ConfigLoadError never echoes values", () => {
+    const error = new ConfigLoadError.LoadError({
+      source: "/tmp/opencode.json",
+      stage: "schema",
+      message: "Expected string",
+      issues: [{ path: ["apiKey"], message: `Expected string, got "${SECRET}"` }],
+    })
+    const formatted = FormatError(error)!
+    expect(formatted).not.toContain(SECRET)
+    expect(formatted).toContain("apiKey")
+    expect(formatted).toContain("/tmp/opencode.json")
+  })
+})

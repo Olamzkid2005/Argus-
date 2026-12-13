@@ -2,6 +2,7 @@ export * as ConfigLoadError from "./error"
 
 import { Schema } from "effect"
 import { Redaction } from "@opencode-ai/core/util/redaction"
+import { ConfigRedact } from "@opencode-ai/core/v1/config/redact"
 import { InvalidError, JsonError } from "@opencode-ai/core/v1/config/error"
 
 /**
@@ -39,23 +40,11 @@ export class LoadError extends Schema.TaggedErrorClass<LoadError>()("ConfigLoadE
   cause: Schema.optional(Schema.Unknown),
 }) {}
 
-/**
- * Messages that are safe to keep verbatim because they name positions or keys rather
- * than values. Effect's formatter puts the received value into most messages
- * (`Expected array, got "nope"`) and into the root-level union failure (the whole
- * object), so everything outside this allowlist is replaced.
- */
-function safeIssueMessage(message: string): string {
-  if (message === "Missing key") return message
-  if (message.startsWith("Unrecognized key")) return message
-  return "invalid value"
-}
-
-/** Reduce one issue to `{ path, message }` where the message cannot contain user data. */
+/** Reduce one issue to `{ path, message }` where the message cannot contain user data.
+ * Delegates to the shared configuration redactor so the CLI, the desktop app and this
+ * typed error always agree on what may be shown. */
 export function sanitizeIssue(input: { message?: unknown; path?: unknown }): Issue {
-  const path = Array.isArray(input.path) ? input.path.map(String) : []
-  const raw = typeof input.message === "string" ? input.message : ""
-  return { path, message: Redaction.redactText(safeIssueMessage(raw)) }
+  return ConfigRedact.redactIssue(input) ?? { path: [], message: "invalid value" }
 }
 
 /** Turn a thrown configuration exception into a typed failure, or `undefined` if it
@@ -80,7 +69,9 @@ export function fromThrown(stage: Stage, source: string, thrown: unknown): LoadE
     return new LoadError({
       source: thrown.data.path || source,
       stage,
-      message: Redaction.redactText(message),
+      // `data.message` can embed values too (variable substitution reports them), so it
+      // goes through the same redactor as the issues.
+      message: ConfigRedact.redactMessage(message) || "configuration does not match the schema",
       issues,
       cause: thrown,
     })
