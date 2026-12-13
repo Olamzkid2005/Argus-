@@ -13,6 +13,7 @@ import fs from "fs"
 import os from "os"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
+import type { InstanceContext } from "../../../src/project/instance-context"
 import { MCP } from "../../../src/mcp/index"
 import { InstanceRef } from "../../../src/effect/instance-ref"
 
@@ -27,7 +28,9 @@ fs.writeFileSync(
 )
 ;(Global.Path as { config: string }).config = dir
 
-const ctx = { directory: dir, worktree: dir, project: { id: "probe" } }
+// Only the fields the MCP layer reads are needed here; the rest of InstanceContext
+// (project time, sandboxes) is irrelevant to a discovery probe.
+const ctx = { directory: dir, worktree: dir, project: { id: "probe" } } as unknown as InstanceContext
 
 const program = Effect.gen(function* () {
   const mcp = yield* MCP.Service
