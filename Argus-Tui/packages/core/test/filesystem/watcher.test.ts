@@ -227,12 +227,15 @@ describeWatcher("Watcher", () => {
           const branch = `watch-${Math.random().toString(36).slice(2)}`
           yield* ready(directory)
           yield* Effect.promise(() => $`git branch ${branch}`.cwd(directory).quiet())
-          expect(
-            yield* nextUpdate((event) => event.file === head, fs.writeFileString(head, `ref: refs/heads/${branch}\n`)),
-          ).toEqual({
-            file: head,
-            event: "change",
-          })
+          // macOS FSEvents may report the first write it sees as "create" when
+          // it joined after the file existed. The contract under test is that a
+          // HEAD write is published; both event kinds deliver that change.
+          const update = yield* nextUpdate(
+            (event) => event.file === head,
+            fs.writeFileString(head, `ref: refs/heads/${branch}\n`),
+          )
+          expect(update.file).toBe(head)
+          expect(["add", "change"]).toContain(update.event)
         }),
       { git: true },
     ),
