@@ -1,0 +1,19 @@
+name: debug-config-dialog
+on: workflow_dispatch
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - name: Install dependencies
+        working-directory: Argus-Tui
+        run: bun install
+      - name: Run only the config dialog tests
+        working-directory: Argus-Tui/packages/opencode
+        run: |
+          echo "TERM=$TERM CI=$CI TTY=$(tty || true)"
+          bun --version
+          bun test --timeout 60000 test/argus/unit/tui/config-dialog.test.tsx 2>&1 | tail -100
