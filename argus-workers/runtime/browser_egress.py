@@ -61,12 +61,10 @@ from runtime.egress_authority import (
 
 logger = logging.getLogger(__name__)
 
-#: Only these methods are carried by the proxy. Anything else (including
-#: extension protocols) is a destination this authority does not reason about.
+#: Only these methods are relayed by the proxy. Anything else (including
+#: TRACE, TRACK and extension methods) is refused and journaled before any
+#: upstream connection is attempted.
 ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"})
-
-#: Ports whose CONNECT tunnel is treated as ``https`` when authorizing.
-_HTTPS_PORTS = frozenset({443, 8443, 9443})
 
 #: Bounded header read: an unbounded request head is a memory attack.
 MAX_HEAD_BYTES = 64 * 1024
@@ -94,8 +92,11 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _scheme_for_port(port: int) -> str:
-    return "https" if int(port) in _HTTPS_PORTS else "http"
+#: A CONNECT tunnel carries an opaque byte stream: TLS on any port, plain
+#: HTTP, WebSocket or a non-HTTP protocol. Its scheme is therefore not inferred
+#: from the port; :meth:`EgressAuthority.evaluate` authorizes it as ``tcp`` and
+#: requires a scope entry that does not claim a scheme.
+TUNNEL_SCHEME = "tcp"
 
 
 def _host_for_url(host: str, port: int, scheme: str) -> str:
@@ -616,7 +617,7 @@ class BrowserEgressProxy:
             method="CONNECT",
             host=host,
             port=port,
-            scheme=_scheme_for_port(port),
+            scheme=TUNNEL_SCHEME,
             kind="connect",
         )
         if not decision_record.allowed:
@@ -654,6 +655,7 @@ class BrowserEgressProxy:
                     tool="browser",
                     engagement_id=self.engagement_id,
                     network_request_id=request_id,
+                    tunnel=kind == "connect",
                 )
             )
         except Exception as exc:  # noqa: BLE001 - a failed evaluation denies

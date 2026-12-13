@@ -752,3 +752,163 @@ def test_two_simultaneous_sessions_and_a_new_run_afterwards(tmp_path):
             browser.terminate()
             browser.wait(timeout=5)
         sentinel.shutdown()
+
+
+# --- CONNECT tunnel authorization -------------------------------------------
+
+
+class _FakeConnector:
+    """Records the dial and hands back a socketpair; no real network."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, int]] = []
+        self.remote: socket.socket | None = None
+
+    def __call__(self, address, timeout=None):  # noqa: ARG002 - connector protocol
+        self.calls.append((address[0], int(address[1])))
+        local, remote = socket.socketpair()
+        self.remote = remote
+        return local
+
+
+def _tunnel_proxy(tmp_path, *, allowed):
+    journal = SQLiteContinuityJournal(str(tmp_path / "tunnel.db"))
+    connector = _FakeConnector()
+    recorder = NetworkAuditRecorder(ENGAGEMENT, tool="browser", journal=journal)
+    authority = EgressAuthority(
+        ENGAGEMENT,
+        allowed_targets=allowed,
+        resolver=_resolver({"app.test": "93.184.216.34"}),
+    )
+    proxy = BrowserEgressProxy(
+        engagement_id=ENGAGEMENT,
+        authority=authority,
+        recorder=recorder,
+        token="t0ken",
+        run_id="run-tunnel",
+        canary_nonce="nonce-123",
+        resolver=_resolver({"app.test": "93.184.216.34"}),
+        connector=connector,
+    )
+    proxy.start()
+    return proxy, journal, connector
+
+
+def _connect(port, destination, *, token="t0ken"):
+    sock = socket.create_connection(("127.0.0.1", port), 5)
+    sock.settimeout(5)
+    sock.sendall(
+        (
+            f"CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n"
+            f"Proxy-Authorization: Bearer {token}\r\n\r\n"
+        ).encode()
+    )
+    return sock, sock.recv(200)
+
+
+def _tunnel_allowed(tmp_path, entry, destination):
+    proxy, journal, connector = _tunnel_proxy(tmp_path, allowed=[entry])
+    try:
+        sock, response = _connect(proxy.port, destination)
+        try:
+            assert response.startswith(b"HTTP/1.1 200"), (entry, response)
+            assert connector.calls, "an authorized tunnel was never dialled"
+            sock.sendall(b"tunnel-bytes")
+            assert connector.remote is not None
+            connector.remote.settimeout(5)
+            assert connector.remote.recv(64) == b"tunnel-bytes"
+        finally:
+            sock.close()
+        events = _network_events(journal)
+        return proxy, events
+    finally:
+        proxy.close()
+        journal.close()
+
+
+def _tunnel_denied(tmp_path, entry, destination):
+    proxy, journal, connector = _tunnel_proxy(tmp_path, allowed=[entry])
+    try:
+        sock, response = _connect(proxy.port, destination)
+        sock.close()
+        assert response.startswith(b"HTTP/1.1 403"), (entry, response)
+        assert connector.calls == [], "a denied tunnel still reached the target"
+        denials = [event for event in _network_events(journal) if event.phase == "denied"]
+        assert denials, "the denial was not journaled"
+        return denials
+    finally:
+        proxy.close()
+        journal.close()
+
+
+@pytest.mark.parametrize(
+    ("entry", "destination"),
+    [
+        ("app.test:443", "app.test:443"),
+        ("app.test:9443", "app.test:9443"),
+        ("app.test:8443", "app.test:8443"),
+        ("app.test", "app.test:1234"),
+    ],
+)
+def test_connect_with_a_scheme_agnostic_host_grant_is_authorized(
+    tmp_path, entry, destination
+):
+    """HTTPS/WSS on any port needs a grant that does not promise a scheme."""
+    proxy, events = _tunnel_allowed(tmp_path, entry, destination)
+    assert any(event.phase == "allowed" for event in events)
+    assert any(event.payload.get("scheme") == "tcp" for event in events)
+
+
+@pytest.mark.parametrize(
+    ("entry", "destination"),
+    [
+        ("https://app.test:443", "app.test:443"),
+        ("https://app.test:9443", "app.test:9443"),
+        ("http://app.test:8080", "app.test:8080"),
+        ("https://app.test:8443/path", "app.test:8443"),
+    ],
+)
+def test_scheme_bound_grants_do_not_authorize_a_tunnel(tmp_path, entry, destination):
+    """A CONNECT payload cannot be classified from its port.
+
+    An HTTP-only or HTTPS-only origin/path grant must not become authorization
+    for an opaque tunnel on that port, because the tunnel could carry any
+    protocol.
+    """
+    denials = _tunnel_denied(tmp_path, entry, destination)
+    assert any("scheme" in (event.payload.get("reason") or "") for event in denials)
+
+
+def test_connect_to_a_destination_without_a_usable_port_is_denied_and_journaled(tmp_path):
+    proxy, journal, connector = _tunnel_proxy(tmp_path, allowed=["app.test"])
+    try:
+        sock, response = _connect(proxy.port, "app.test")
+        sock.close()
+        assert response.startswith(b"HTTP/1.1 403")
+        assert connector.calls == []
+    finally:
+        proxy.close()
+    events = _network_events(journal)
+    denied = [event for event in events if event.phase in ("denied", "denied_unknown")]
+    assert denied, "an unparseable CONNECT destination was not journaled"
+    journal.close()
+
+
+def test_connect_requires_scheme_agnostic_grant_even_without_a_resolver(tmp_path):
+    """An allowed host entry is still a host entry when it cannot resolve."""
+    proxy, journal, connector = _tunnel_proxy(tmp_path, allowed=["unresolvable.test:443"])
+    original = proxy._resolver
+
+    def failing(host, port, *args, **kwargs):  # noqa: ARG001
+        raise socket.gaierror("not mapped")
+
+    proxy._resolver = failing
+    try:
+        sock, response = _connect(proxy.port, "unresolvable.test:443")
+        sock.close()
+        assert response.startswith(b"HTTP/1.1 403")
+        assert connector.calls == []
+    finally:
+        proxy._resolver = original
+        proxy.close()
+        journal.close()

@@ -171,6 +171,10 @@ class EgressRequest:
     engagement_id: str = ""
     invocation_id: str = ""
     network_request_id: str = ""
+    #: A CONNECT tunnel is opaque: neither its payload scheme nor its protocol
+    #: can be established from the destination port. The authority therefore
+    #: only accepts a scheme-agnostic (host) grant for it.
+    tunnel: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,13 +214,73 @@ class EgressAuthority:
         # flag) states it here; otherwise the process-wide setting applies.
         self.allow_internal_override = allow_internal
 
-    def _authorize_hostname(self, host: str, port: int, scheme: str):
+    def _tunnel_eligible(self) -> list[str] | None:
+        """The scope entries that may authorize an opaque tunnel.
+
+        A typed origin/path grant names one scheme, which a CONNECT tunnel
+        cannot promise to carry, so it is excluded. Host entries and explicit
+        operator globs state scheme-agnostic intent and remain.
+        """
+        entries = self.allowed_targets
+        if entries is None:
+            # No typed entries to filter: the grant (if any) came from the
+            # engagement record and cannot be shown to be scheme-agnostic.
+            return None
+        from tools.scope_validator import parse_scope_entry
+
+        eligible: list[str] = []
+        for entry in entries:
+            try:
+                permission = parse_scope_entry(entry)
+            except Exception:  # noqa: BLE001 - an unparseable entry authorizes nothing
+                continue
+            if permission is None or permission.kind == "host":
+                eligible.append(entry)
+        return eligible
+
+    def _scheme_bound_entries_for(self, host: str, port: int) -> list[str]:
+        """Entries that would match this tunnel destination but name a scheme."""
+        entries = self.allowed_targets or []
+        if not entries:
+            return []
+        from tools.scope_validator import _host_matches_permission, parse_scope_entry
+
+        matches: list[str] = []
+        for entry in entries:
+            try:
+                permission = parse_scope_entry(entry)
+            except Exception:  # noqa: BLE001 - an unparseable entry authorizes nothing
+                continue
+            if permission is None or permission.kind not in ("origin", "path"):
+                continue
+            if not _host_matches_permission(permission.hostname, host):
+                continue
+            if permission.port is not None and permission.port != int(port):
+                continue
+            matches.append(entry)
+        return matches
+
+    def _authorize_hostname(
+        self, host: str, port: int, scheme: str, *, tunnel: bool = False
+    ):
         target = _url_for(scheme, host, port) if scheme in ("http", "https") else f"{_host_for_url(host)}:{int(port)}"
+        allowed_targets = self.allowed_targets
+        if tunnel:
+            allowed_targets = self._tunnel_eligible()
+            if allowed_targets is None:
+                return authorize_target(
+                    target,
+                    self.engagement_id or None,
+                    mode=self.mode,
+                    allowed_targets=[],
+                    blocked_targets=self.blocked_targets,
+                    reject_internal=False,
+                )
         return authorize_target(
             target,
             self.engagement_id or None,
             mode=self.mode,
-            allowed_targets=self.allowed_targets,
+            allowed_targets=allowed_targets,
             blocked_targets=self.blocked_targets,
             # Address policy is applied below against the one snapshot. Asking
             # scope_validator to check internals here would resolve the name a
@@ -296,13 +360,19 @@ class EgressAuthority:
 
         # Hostname first, and before any DNS lookup: an out-of-scope name is
         # refused without ever being resolved.
-        hostname_decision = self._authorize_hostname(host, port, scheme)
+        hostname_decision = self._authorize_hostname(
+            host, port, scheme, tunnel=request.tunnel
+        )
         if not hostname_decision.authorized:
-            return EgressVerdict(
-                False,
-                hostname_decision.reason or "not in authorized scope",
-                "hostname",
-            )
+            reason = hostname_decision.reason or "not in authorized scope"
+            if request.tunnel and self._scheme_bound_entries_for(host, port):
+                # Explain the tunnel-specific rule instead of a bare denial.
+                reason = (
+                    "a scheme-bound scope entry cannot authorize an opaque "
+                    "CONNECT tunnel; a scheme-agnostic host entry "
+                    f"({host}:{int(port)}) is required"
+                )
+            return EgressVerdict(False, reason, "hostname")
         scope_rule = "hostname"
 
         addresses = tuple(request.addresses) or resolve_snapshot(
@@ -358,8 +428,13 @@ def connect_pinned(
         except OSError:
             continue
         try:
-            peer = normalize_address(str(sock.getpeername()[0]))
-        except OSError:
+            peer_name = sock.getpeername()
+            peer = normalize_address(
+                str(peer_name[0] if isinstance(peer_name, tuple) else peer_name)
+            )
+        except (OSError, IndexError, TypeError):
+            # A connector may hand back a non-IP socket (tests, local
+            # transports); the validated address is then the honest peer.
             peer = normalize_address(address)
         return sock, peer
     return None
