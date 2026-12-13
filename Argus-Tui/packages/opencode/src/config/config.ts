@@ -53,6 +53,7 @@ function mergeConfigConcatArrays(target: Info, source: Info): Info {
 function normalizeLoadedConfig(data: unknown, source: string) {
   if (!isRecord(data)) return data
   const copy = { ...data }
+  normalizeMcpServers(copy, source)
   const hadLegacy = "theme" in copy || "keybinds" in copy || "tui" in copy
   if (!hadLegacy) return copy
   delete copy.theme
@@ -60,6 +61,45 @@ function normalizeLoadedConfig(data: unknown, source: string) {
   delete copy.tui
   log.warn("tui keys in opencode config are deprecated; move them to tui.json", { path: source })
   return copy
+}
+
+/**
+ * Accept the `mcp.servers` wrapper that other MCP tooling writes.
+ *
+ * Argus stores MCP servers as a flat map under `mcp` (name -> server config). Some
+ * external tools (for example the Browse MCP server) write the same entries one
+ * level deeper, as `mcp.servers.<name>`. A file in that shape would otherwise fail
+ * schema validation as a server literally named "servers", and because a global
+ * config decode failure drops the whole file, every other server in the file would
+ * be lost with it.
+ *
+ * Flattening keeps both shapes working. Entries already declared directly under
+ * `mcp` win over nested duplicates so an explicit Argus config is never
+ * overridden by a tool's own section.
+ */
+function normalizeMcpServers(copy: Record<string, unknown>, source: string) {
+  const mcp = copy.mcp
+  if (!isRecord(mcp)) return
+  const nested = mcp.servers
+  if (!isRecord(nested)) return
+
+  const flat: Record<string, unknown> = { ...mcp }
+  delete flat.servers
+
+  const overridden: string[] = []
+  for (const [name, entry] of Object.entries(nested)) {
+    if (name in flat) {
+      overridden.push(name)
+      continue
+    }
+    flat[name] = entry
+  }
+
+  copy.mcp = flat
+  if (overridden.length) {
+    log.warn("mcp.servers entries ignored in favour of the direct mcp map", { path: source, servers: overridden })
+  }
+  log.info("flattened mcp.servers into the mcp map", { path: source, servers: Object.keys(nested) })
 }
 
 async function substituteWellKnownRemoteConfig(input: {

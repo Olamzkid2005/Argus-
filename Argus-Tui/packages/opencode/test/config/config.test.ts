@@ -1989,3 +1989,88 @@ test("parseManagedPlist handles empty config", async () => {
   )
   expect(config.$schema).toBe("https://opencode.ai/config.json")
 })
+
+// ── mcp.servers compatibility ──────────────────────────────────────────────────
+// External MCP tooling (for example the Browse server) writes servers one level
+// deeper, as mcp.servers.<name>. Argus keeps a flat mcp map, so the nested shape
+// has to be flattened on load or the whole global config is rejected and every
+// other server in the file is silently lost.
+
+const browseLike = {
+  type: "local",
+  command: ["/opt/browse", "mcp"],
+  cwd: "/tmp",
+  pool: true,
+  environment: { OPENCODE_BROWSER_RUNTIME: "auto-update" },
+}
+
+it.instance("flattens mcp.servers into the mcp map", () =>
+  withGlobalConfig({ config: { mcp: { servers: { browse: browseLike } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(config.mcp?.browse).toBeDefined()
+      expect(config.mcp?.browse).toMatchObject({ type: "local", command: ["/opt/browse", "mcp"] })
+      expect(Object.keys(config.mcp ?? {})).not.toContain("servers")
+    }),
+  ),
+)
+
+it.instance("keeps direct mcp entries alongside mcp.servers", () =>
+  withGlobalConfig(
+    {
+      config: {
+        mcp: {
+          vision: { type: "local", command: ["vision-server"] },
+          servers: { browse: browseLike },
+        },
+      },
+    },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(Object.keys(config.mcp ?? {}).sort()).toEqual(["browse", "vision"])
+        expect(config.mcp?.vision).toMatchObject({ type: "local", command: ["vision-server"] })
+      }),
+  ),
+)
+
+it.instance("direct mcp entry wins over an mcp.servers duplicate", () =>
+  withGlobalConfig(
+    {
+      config: {
+        mcp: {
+          browse: { type: "local", command: ["/opt/argus-browse"] },
+          servers: { browse: browseLike },
+        },
+      },
+    },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(config.mcp?.browse).toMatchObject({ command: ["/opt/argus-browse"] })
+      }),
+  ),
+)
+
+it.instance("leaves a non-record mcp.servers value for the schema to report", () =>
+  withGlobalConfig({ config: { mcp: { servers: "nope" } } }, () =>
+    Effect.gen(function* () {
+      // A malformed value must reach the schema as an error instead of being
+      // flattened into a bogus server entry named "servers".
+      const result = yield* Effect.exit(Config.use.get())
+      expect(Exit.isFailure(result)).toBe(true)
+    }),
+  ),
+)
+
+it.instance("preserves mcp.servers in project config", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* FSUtil.use.writeWithDirs(
+      path.join(test.directory, "opencode.json"),
+      JSON.stringify({ $schema: "https://opencode.ai/config.json", mcp: { servers: { browse: browseLike } } }),
+    )
+    const config = yield* Config.use.get()
+    expect(config.mcp?.browse).toMatchObject({ type: "local" })
+  }),
+)
