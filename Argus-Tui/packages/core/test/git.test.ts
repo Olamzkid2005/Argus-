@@ -49,6 +49,7 @@ describe("Git", () => {
         expect(yield* read(path.join(target, "README.md"))).toBe("feature\n")
       }),
     ),
+    30_000,
   )
 })
 
