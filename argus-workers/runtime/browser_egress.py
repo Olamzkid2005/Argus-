@@ -538,6 +538,17 @@ class BrowserEgressProxy:
             self._deny(conn, "", 0, "the proxy target could not be parsed", method)
             return
 
+        if method not in ALLOWED_METHODS:
+            self._deny(
+                conn,
+                host,
+                port,
+                f"HTTP method {method!r} is not relayed by the browser egress proxy",
+                method,
+                status=405,
+            )
+            return
+
         if host == CANARY_HOST and parts.path == CANARY_PATH:
             # The canary proves the browser used this proxy. It delivers the
             # run nonce and nothing else; it never dials a destination.
@@ -768,7 +779,14 @@ class BrowserEgressProxy:
             self.audit_failures += 1
 
     def _deny(
-        self, conn: socket.socket, host: str, port: int, reason: str, method: str
+        self,
+        conn: socket.socket,
+        host: str,
+        port: int,
+        reason: str,
+        method: str,
+        *,
+        status: int = 403,
     ) -> None:
         request_id = new_network_request_id()
         try:
@@ -808,7 +826,7 @@ class BrowserEgressProxy:
                     network_request_id=request_id,
                 )
             )
-        self._respond(conn, 403, reason)
+        self._respond(conn, status, reason)
 
     def _relay(self, client: socket.socket, upstream: socket.socket) -> None:
         sockets = [client, upstream]

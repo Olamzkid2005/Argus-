@@ -912,3 +912,81 @@ def test_connect_requires_scheme_agnostic_grant_even_without_a_resolver(tmp_path
         proxy._resolver = original
         proxy.close()
         journal.close()
+
+
+# --- HTTP method policy -----------------------------------------------------
+
+
+class _CaptureHandler(http.server.BaseHTTPRequestHandler):
+    hits: list[str] = []
+
+    def _record(self):
+        type(self).hits.append(self.command)
+        body = b"OK"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    # The stdlib dispatches on these exact names.
+    do_GET = _record  # noqa: N815
+    do_HEAD = _record  # noqa: N815
+    do_POST = _record  # noqa: N815
+    do_PUT = _record  # noqa: N815
+    do_DELETE = _record  # noqa: N815
+    do_OPTIONS = _record  # noqa: N815
+    do_PATCH = _record  # noqa: N815
+    do_TRACE = _record  # noqa: N815
+    do_TRACK = _record  # noqa: N815
+
+    def do_PROPFIND(self):  # noqa: N802, N815 - extension method
+        self._record()
+
+    def log_message(self, *_args):
+        pass
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])
+def test_allowed_methods_are_relayed(tmp_path, method):
+    target = _serve(_CaptureHandler)
+    port = target.server_address[1]
+    proxy, journal = _proxy(
+        tmp_path, allowed=[f"http://127.0.0.1:{port}"], allow_internal=True
+    )
+    _CaptureHandler.hits = []
+    try:
+        response = _request(
+            proxy.port,
+            f"{method} http://127.0.0.1:{port}/relayed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n",
+        )
+        assert response.startswith((b"HTTP/1.1 200", b"HTTP/1.0 200")), (method, response)
+        assert _CaptureHandler.hits == [method]
+    finally:
+        proxy.close()
+        target.shutdown()
+        journal.close()
+
+
+@pytest.mark.parametrize("method", ["TRACE", "TRACK", "PROPFIND", "FROBNICATE"])
+def test_unlisted_methods_are_refused_before_any_request_is_forwarded(tmp_path, method):
+    target = _serve(_CaptureHandler)
+    port = target.server_address[1]
+    proxy, journal = _proxy(
+        tmp_path, allowed=[f"http://127.0.0.1:{port}"], allow_internal=True
+    )
+    _CaptureHandler.hits = []
+    try:
+        response = _request(
+            proxy.port,
+            f"{method} http://127.0.0.1:{port}/refused HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n",
+        )
+        assert response.startswith(b"HTTP/1.1 405"), (method, response)
+        assert _CaptureHandler.hits == [], f"{method} reached the target server"
+        denials = [event for event in _network_events(journal) if event.phase == "denied"]
+        assert denials, f"{method} denial was not journaled"
+        assert denials[0].payload["decision"] == "deny"
+        assert method in (denials[0].payload.get("reason") or "")
+    finally:
+        proxy.close()
+        target.shutdown()
+        journal.close()
