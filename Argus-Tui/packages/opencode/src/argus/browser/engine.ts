@@ -167,6 +167,12 @@ export interface PlaywrightEngineScopeOptions {
    * own `finally`.
    */
   confinedLifetime?: "engine" | "external"
+  /**
+   * Development/test only. Never set by production code. It permits an
+   * unconfined browser for unit tests that do not exercise the network
+   * boundary, and it is refused when NODE_ENV is "production".
+   */
+  developmentUnconfined?: boolean
 }
 
 export class PlaywrightEngine implements BrowserEngine {
@@ -186,11 +192,18 @@ export class PlaywrightEngine implements BrowserEngine {
   /** Set only after the attestation and canary checks succeed at launch. */
   private verifiedAttestation: BrowserEgressAttestation | null = null
   private confinedLifetime: "engine" | "external"
+  private developmentUnconfined: boolean
 
   constructor(options?: PlaywrightEngineScopeOptions) {
     this.scope = new BrowserScope(options?.allowedTargets ?? [], options?.mode ?? "enforce")
     this.confined = options?.confined ?? null
     this.confinedLifetime = options?.confinedLifetime ?? "engine"
+    this.developmentUnconfined = options?.developmentUnconfined === true
+    if (this.developmentUnconfined && process.env.NODE_ENV === "production") {
+      throw new BrowserEgressAttestationError(
+        "an unconfined browser is development-only and is refused in production",
+      )
+    }
   }
 
   /** Whether this engine currently holds a verified egress attestation. */
@@ -206,12 +219,15 @@ export class PlaywrightEngine implements BrowserEngine {
   async launch(headless = true, userAgent?: string): Promise<void> {
     const { chromium } = await import("playwright")
 
-    // Strict mode refuses a browser it cannot confine. There is no fallback to
-    // an unattested launch: that downgrade is the failure this prevents.
-    if (strictEgressEnabled() && !this.confined) {
+    // Every production launch requires an attested confined session. There is
+    // no strict/non-strict switch here: request routing alone is not an OS
+    // boundary, and a missing supervisor is a refusal. The explicit
+    // development flag is the only unconfined path, and it is refused when
+    // NODE_ENV is "production".
+    if (!this.confined && !this.developmentUnconfined) {
       throw new BrowserEgressAttestationError(
-        "strict egress requires an attested confined browser; Playwright request " +
-          "routing is not an OS-level boundary and no supervisor attestation was supplied",
+        "browser launch requires an attested confined session; Playwright request " +
+          "routing is not an OS-level network boundary",
       )
     }
 

@@ -181,7 +181,7 @@ describe("PlaywrightEngine scope enforcement", () => {
   test("navigate() refuses an out-of-scope URL without issuing a request", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
     const { BrowserScopeError } = await import("../../../../src/argus/browser/scope-guard")
-    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"], developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
 
@@ -194,7 +194,7 @@ describe("PlaywrightEngine scope enforcement", () => {
 
   test("navigate() allows the engagement origin", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"], developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
 
@@ -206,7 +206,7 @@ describe("PlaywrightEngine scope enforcement", () => {
 
   test("with no configured entries nothing is authorized, not even the first navigation", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
 
@@ -220,7 +220,7 @@ describe("PlaywrightEngine scope enforcement", () => {
 
   test("the context guard aborts out-of-scope subresources before session headers are sent", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"], developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
     expect(state.routeHandler).not.toBeNull()
@@ -246,7 +246,7 @@ describe("PlaywrightEngine scope enforcement", () => {
 
   test("the guard continues in-scope requests and local data: URLs", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"], developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
 
@@ -260,7 +260,7 @@ describe("PlaywrightEngine scope enforcement", () => {
 
   test("the guard aborts an out-of-scope main-frame redirect hop", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"], developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
 
@@ -281,6 +281,7 @@ describe("PlaywrightEngine scope enforcement", () => {
     const engine = new PlaywrightEngine({
       allowedTargets: ["https://example.com"],
       mode: "warn",
+      developmentUnconfined: true,
     })
     await engine.launch()
     await engine.createContext()
@@ -297,7 +298,7 @@ describe("PlaywrightEngine scope enforcement", () => {
 describe("PlaywrightEngine transport coverage", () => {
   test("file: and other unsupported schemes are aborted, not continued", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"], developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
 
@@ -312,7 +313,7 @@ describe("PlaywrightEngine transport coverage", () => {
 
   test("service workers are blocked in the browser context", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"], developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
 
@@ -323,7 +324,7 @@ describe("PlaywrightEngine transport coverage", () => {
 
   test("an unauthorized WebSocket handshake is closed without connecting", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"], developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
 
@@ -346,7 +347,7 @@ describe("PlaywrightEngine transport coverage", () => {
 
   test("an authorized WebSocket handshake connects", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"], developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
 
@@ -369,7 +370,7 @@ describe("PlaywrightEngine transport coverage", () => {
 describe("strict egress", () => {
   test("strict mode refuses browser navigation without an OS-level boundary", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"] })
+    const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"], developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
 

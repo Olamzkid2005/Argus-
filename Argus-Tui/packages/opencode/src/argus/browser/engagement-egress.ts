@@ -19,11 +19,7 @@
  */
 
 import { PlaywrightEngine } from "./engine"
-import {
-  BrowserEgressUnsupportedError,
-  startBrowserEgress,
-  type ConfinedBrowserSession,
-} from "./egress-bridge"
+import { startBrowserEgress, type ConfinedBrowserSession } from "./egress-bridge"
 import { originKey, parseOrigin, type ParsedOrigin } from "./scope-guard"
 import { browserSlotLimiter } from "./slots"
 import { resolveStrictEgress } from "./strict-mode"
@@ -174,8 +170,8 @@ export interface ManagedBrowserOptions {
 
 export interface ManagedBrowser {
   engine: PlaywrightEngine
-  /** `null` only when the platform offers no boundary and the run is not strict. */
-  session: ConfinedBrowserSession | null
+  /** Always present: an engagement browser without a boundary is refused. */
+  session: ConfinedBrowserSession
   scope: ResolvedBrowserScope
   /** The capacity reservation this session holds while it is open. */
   slotId: string
@@ -186,10 +182,10 @@ export interface ManagedBrowser {
 /**
  * Open the browser for an engagement.
  *
- * A platform without a boundary falls back to the engine's request guard only
- * when strict mode is *off*; that fallback is never reported as confined. Once
- * a boundary was attempted, a failure is never downgraded: the caller sees the
- * attestation error and the run refuses.
+ * There is no platform fallback and no non-strict unconfined path. Every
+ * managed engagement browser must have a prepared, attested boundary; a
+ * missing supervisor, unsupported platform, failed probe or failed
+ * attestation is a refusal. Request routing alone is never accepted here.
  */
 export async function openManagedBrowser(
   options: ManagedBrowserOptions,
@@ -199,7 +195,7 @@ export async function openManagedBrowser(
     scope.engagementId,
     options.slotTimeoutMs ?? 60_000,
   )
-  let session: ConfinedBrowserSession | null = null
+  let session: ConfinedBrowserSession
   try {
     session = await startBrowserEgress({
       engagementId: scope.engagementId,
@@ -214,18 +210,8 @@ export async function openManagedBrowser(
       slotId: lease.slotId,
     })
   } catch (error) {
-    if (!(error instanceof BrowserEgressUnsupportedError) || scope.strict) {
-      lease.release()
-      throw error
-    }
-    // Non-strict runs keep working on platforms without a Chromium boundary,
-    // but only under the request guard; the capability report stays PARTIAL or
-    // UNSUPPORTED and this session is never called confined.
     lease.release()
-    console.warn(
-      `[argus] browser egress boundary unavailable: ${error.message}; ` +
-        "continuing unconfined because strict egress is not enabled",
-    )
+    throw error
   }
 
   let engine: PlaywrightEngine
@@ -233,14 +219,14 @@ export async function openManagedBrowser(
     engine = new PlaywrightEngine({
       allowedTargets: scope.allowedTargets,
       mode: "enforce",
-      confined: session ?? undefined,
+      confined: session,
       // Verifiers close and relaunch the browser between steps; the wrapper, not
       // the engine, stops the attested session.
       confinedLifetime: "external",
     })
   } catch (error) {
     // Do not leak a supervisor or a capacity reservation if engine setup fails.
-    if (session) await session.stop().catch(() => {})
+    await session.stop().catch(() => {})
     lease.release()
     throw error
   }
@@ -261,7 +247,7 @@ export async function openManagedBrowser(
       console.warn(`[argus] browser close failed: ${String(error)}`)
     }
     try {
-      if (session) await session.stop()
+      await session.stop()
     } catch (error) {
       console.warn(`[argus] confined session stop failed: ${String(error)}`)
     } finally {
