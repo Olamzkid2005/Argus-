@@ -1,5 +1,11 @@
 # Browser egress boundary: strict enforcement for Argus-managed Chromium
 
+> **V2 update:** per-slot isolation, 100-slot capacity and a Linux network
+> namespace backend are implemented on `feat/browser-egress-isolation-v2`.
+> See `docs/reports/browser-egress-isolation-v2.md`. The macOS statements
+> below remain accurate; the Linux and single-session limitations are
+> superseded by the V2 report.
+
 Branch: `feat/browser-egress-boundary`
 Base: `origin/master` = `5101d344410a4155a0ea660b83a517702dc0f761`
 Worktree: `.worktrees/browser-egress-boundary`
