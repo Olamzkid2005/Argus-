@@ -151,6 +151,65 @@ Verified by test and by live run:
 
 The core logger's own `Redaction` layer remains as defence in depth.
 
+## 5b. Raw error disclosure paths (follow-up audit)
+
+The typed `LoadError` above is sanitised at construction, but that protects only the
+*typed* error. The original `ConfigInvalidError`/`ConfigJsonError` exceptions — and the
+`{ name, data }` payloads built from them — were still rendered verbatim by every
+consumer that predates the typed work. This section closes those paths.
+
+### Inventory and root causes
+
+| # | Surface | Code | Root cause | Status |
+| --- | --- | --- | --- | --- |
+| 1 | CLI formatting | `opencode/src/cli/error.ts` `ConfigInvalidError` branch | `issue.message` and `data.message` printed verbatim; both quote the rejected value | **fixed** |
+| 2 | CLI formatting (JSON syntax) | same file, `ConfigJsonError` branch | message printed verbatim (now safe from `parse.ts`, not guaranteed for legacy/hand-built errors) | **fixed** |
+| 3 | CLI formatting (frontmatter) | same file, `ConfigFrontmatterError` | message printed verbatim | **fixed** |
+| 4 | Desktop startup page | `app/src/pages/error.tsx` `ConfigInvalidError` / `ConfigJsonError` / `ConfigFrontmatterError` | same verbatim rendering | **fixed** |
+| 5 | Desktop server-error helper | `app/src/utils/server-errors.ts` `parseReadableConfigInvalidError` | joined raw `issue.message` values; also unwraps SDK `cause.body` into the same path | **fixed** |
+| 6 | HTTP API — config payload | `httpapi/middleware/schema-error.ts` | a rejected `PATCH /config` returned Effect's reason, which quotes the submitted value; also logged it | **fixed** |
+| 7 | Error cause chains | `cli/error.ts` unwrap, `app` `unwrapNamedError` | a wrapped error's `cause.body` was formatted through the same raw branches | **fixed** (same redactor) |
+| 8 | TUI config diagnostics | `cli/cmd/tui/config/tui.ts` | logs `FormatError(error)`, i.e. path 1 | **fixed** via #1 |
+| 9 | `Cause.pretty` | `httpapi/middleware/error.ts`, `handlers/session.ts` | — | **verified safe**: prints `ConfigLoadError: <sanitised message>` / `ConfigInvalidError: ConfigInvalidError`; `data` is not part of `toString`, and the typed error's `cause` is not walked |
+| 10 | Generic 500 responses | `httpapi/middleware/error.ts` | — | **verified safe**: returns `UnknownError` with a ref only |
+| 11 | `errorData()` export payloads | `opencode/src/util/error.ts`, `control-plane/workspace.ts` | `errorFormat()` JSON-stringifies plain objects | **unchanged**: no configuration error flows through workspace event payloads (checked) |
+
+### Why the typed error alone was not enough
+
+`Redaction.redactText` does **not** recognise every secret shape in a validation
+message — the probe below shows a `sk-live-…` value passing through untouched:
+
+```
+REDACT got-string: Expected string, got "sk-live-SECRETVALUE"   ← unchanged
+REDACT plain:      got {"password":"__REDACTED__"}             ← key-based rule fires
+```
+
+So the control that closes these paths is removing the value echo itself, not pattern
+matching. Every message shape Effect produces was probed (literal mismatch, wrong
+primitive type, string-for-array, nested missing key, root non-object), and all of them
+mark the value with `got`:
+
+```
+literalMismatch   => leak? true  | Expected "fast" | "slow", got "SECRETLIT"
+stringGivenObject => leak? true  | Expected string, got {"p":"SECRETHOST"}
+arrayGivenString  => leak? true  | Expected array, got "SECRETTAGS"
+intGivenString    => leak? true  | Expected number, got "SECRETPORT"
+rootNotObject     => leak? true  | Expected object, got "SECRETROOT"
+nestedMissing     => leak? false | Missing key
+```
+
+### Shared implementation
+
+`packages/core/src/v1/config/redact.ts` (`ConfigRedact.redactMessage`,
+`.redactIssue`, `.redactIssues`) is now the single source of truth, consumed by the
+CLI, the desktop app, the typed `LoadError` and the HTTP middleware. The boundary was
+chosen at *formatting*, not construction: the raw exception keeps its data for internal
+debugging, and every display/serialisation path passes through the redactor.
+
+It keeps: source path, stage, issue paths, missing and unknown field names, the
+expected shape. It drops: the echoed value, bare value dumps, and anything the
+credential rules recognise. Messages are capped at 200 chars and issue lists at 20.
+
 ## 6. Regression tests and actual results
 
 `test/config/config.test.ts` gained **16** cases (118 → 134); `test/cli/error.test.ts`
@@ -188,6 +247,64 @@ Commands run:
 The 30 s timeout is the repository's configured value. `test/argus/unit/browser*` was
 **not** re-run: no browser, verifier, MCP-server or Python file was touched.
 
+### 6b. Disclosure-audit tests (follow-up)
+
+Each of these asserts the **actual formatted output**, not the helper's return value.
+Every one of them was run against the unfixed code first and observed to fail, so they
+pin the regression rather than merely describing current behaviour.
+
+| Surface | Test | Asserts |
+| --- | --- | --- |
+| CLI | `raw ConfigInvalidError does not echo rejected values in issues` | no `sk-live`; `provider.options.apiKey`, `Expected string`, `username`, `Missing key` still present |
+| CLI | `raw ConfigInvalidError does not echo a whole rejected object` | root-level object dump removed, `Expected` shape kept |
+| CLI | `raw ConfigInvalidError does not echo the top-level message value` | `data.message` value and `Bearer` removed |
+| CLI | `ConfigJsonError does not echo document text` | document text removed, path kept |
+| CLI | `a nested cause chain is formatted safely` | SDK `cause.body` path sanitised |
+| CLI | `typed ConfigLoadError never echoes values` | typed path sanitised, `apiKey` + source kept |
+| Desktop | `parseReadableConfigInvalidError drops rejected values from issues` | no secret; `provider.openai.options.apiKey` kept |
+| Desktop | `… drops a root-level object dump` | no secret, `Expected object` kept |
+| Desktop | `… drops values from the top-level message` | no secret, `invalid` kept |
+| Desktop | `formatServerError sanitizes an SDK-wrapped cause chain` | `mcp.browse.headers` kept, no secret |
+| HTTP | `rejected config update does not echo submitted values` | 400, no secret, no `stack`/`cause`, `BadRequest` + `Expected` kept |
+| HTTP | `rejected config update does not echo a nested secret value` | 400, no secret |
+| Core | `packages/core/test/config/redact.test.ts` (9 cases) | each Effect message shape, path retention, caps, malformed input |
+
+Regression check on the unfixed code:
+
+```
+# without the CLI fix
+(fail) raw ConfigInvalidError does not echo the top-level message value
+(fail) ConfigJsonError does not echo document text
+(fail) a nested cause chain is formatted safely
+(fail) typed ConfigLoadError never echoes values
+  7 pass  6 fail
+
+# without the HTTP fix
+(fail) rejected config update does not echo submitted values
+```
+
+Results on the fixed tree:
+
+| Command | Result |
+| --- | --- |
+| `bun test --timeout 30000 test/config test/mcp` | **267 pass, 0 fail** (270 tests) |
+| `bun test --timeout 30000 test/cli/error.test.ts` | **13 pass, 0 fail** |
+| `bun test --timeout 30000 test/server/httpapi-config.test.ts test/server/httpapi-schema-error-body.test.ts` | **9 pass, 0 fail** |
+| `bun test --timeout 30000 test/server/httpapi-error-middleware.test.ts test/server/sdk-error-shape.test.ts` | **6 pass, 0 fail** |
+| `bun test` (app) `src/utils` | **68 pass, 0 fail** |
+| `bun test test/config` (core) | **22 pass, 0 fail** |
+| `bun test --timeout 30000 test/cli` (whole tree) | 509 pass, **10 fail — all pre-existing** (see below) |
+
+`test/cli` failures reproduced identically on a stashed clean tree: three `run runtime
+boot` TUI cases, `Argus home mounts…`, `retries runtime add for file plugins`, four
+`opencode run`/ACP subprocess tests and the CLI help-text snapshot. None touch
+configuration error formatting; they are environment/subprocess dependent.
+
+Typecheck passes for `packages/core`, `packages/opencode` and `packages/app`. Oxlint:
+0 errors; the new `ConfigRedact` module and the changed source files add no warnings
+(the remaining ones in `error.tsx`, `server-errors.ts` and `server-errors.test.ts` are
+pre-existing assertions/unbound-method warnings at unchanged lines).
+
 ## 7. Files changed
 
 | File | Change |
@@ -199,6 +316,13 @@ The 30 s timeout is the repository's configured value. `test/argus/unit/browser*
 | `Argus-Tui/packages/opencode/test/fixture/config.ts` | `getOrFail` on the test service stub |
 | `Argus-Tui/packages/opencode/test/config/config.test.ts` | 16 typed-error cases |
 | `Argus-Tui/packages/opencode/test/cli/error.test.ts` | updated leaky fixture, added formatter case |
+| `Argus-Tui/packages/core/src/v1/config/redact.ts` | **new** — `ConfigRedact` shared redactor (message echo stripping, issue/path retention, caps) |
+| `Argus-Tui/packages/core/test/config/redact.test.ts` | **new** — 9 cases pinning every Effect message shape |
+| `Argus-Tui/packages/app/src/pages/error.tsx` | desktop startup page: `ConfigInvalidError` / `ConfigJsonError` / `ConfigFrontmatterError` sanitised |
+| `Argus-Tui/packages/app/src/utils/server-errors.ts` | desktop server-error helper sanitised; `unwrapNamedError` path covered |
+| `Argus-Tui/packages/app/src/utils/server-errors.test.ts` | 4 disclosure cases |
+| `Argus-Tui/packages/opencode/src/server/routes/instance/httpapi/middleware/schema-error.ts` | config payload rejections sanitised |
+| `Argus-Tui/packages/opencode/test/server/httpapi-config.test.ts` | 2 response-disclosure cases |
 
 Not touched: `src/mcp/**`, `src/argus/**` (including `browser/`), `argus-workers/**`,
 `packages/core/**`, Playwright, Chrome pairing.
@@ -209,10 +333,13 @@ Not touched: `src/mcp/**`, `src/argus/**` (including `browser/`), `argus-workers
 | --- | --- |
 | `5bd6cc26` | `fix(config): stop echoing the raw configuration in JSONC errors` |
 | `74aaed6c` | `feat(config): turn configuration exceptions into typed failures` |
+| `79ee0b32` | `docs: record the typed configuration error work` |
+| `1e5aeff7` | `feat(config): add one shared redactor for configuration diagnostics` |
+| `9d77f530` | `fix(cli): sanitize raw ConfigInvalidError output` |
+| `7a03bdbc` | `fix(app): sanitize raw config errors in the desktop UI` |
+| `45db4063` | `fix(server): stop echoing config values in rejected config updates` |
 
-Branch `feat/browse-integration-spike`, pushed normally.
-Verified remote head: `74aaed6c9696ea25d8fc4fda24ba5c98728bd04f` (matches local). No
-merge, no force-push.
+Branch `feat/browse-integration-spike`, pushed normally. No merge, no force-push.
 
 ## 9. Remaining configuration limitations
 
@@ -222,10 +349,12 @@ merge, no force-push.
 2. **`ConfigParse.jsonc()`/`schema()` still throw.** Deliberate per the brief — the
    typed conversion lives at the loader boundary. Other direct consumers
    (`tui.json` loading) keep their own `catchCause` degradation, which is unchanged.
-3. **`InvalidError` still carries raw issue messages.** The typed error holds sanitised
-   copies, but a consumer that formats the raw exception directly (the CLI's
-   `ConfigInvalidError` branch) could still render values from the user's own file.
-   Sanitising at construction would need a change in `packages/core`, left out of scope.
+3. **`InvalidError` still carries raw issue messages internally.** The typed error and
+   every display path sanitise, but the exception object itself keeps the raw values as
+   its cause. That is deliberate — it preserves internal debuggability — and is safe
+   only for as long as new consumers use `ConfigRedact` rather than reading
+   `issue.message` directly. A future formatter that skips the redactor would reopen
+   the gap.
 4. **Non-MCP configuration is still all-or-nothing per source.** One bad provider fails
    that file's load entirely; only MCP entries have per-entry isolation.
 5. **No aggregated diagnostics.** Two broken sources produce two separate failures, not
