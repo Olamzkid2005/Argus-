@@ -330,10 +330,15 @@ export class TargetValidator {
   }
 
   /**
-   * Validate a target before assessment execution.
-   * Checks: blocked list → allowed list → DNS reachability
+   * The operator's authorization decision for a target, with no network I/O.
+   *
+   * This is the single authorization rule: `validateTarget()` adds only a DNS
+   * reachability note on top of it, and other layers (the browser scope
+   * resolver) call it instead of re-deriving which modes and lists permit a
+   * target. A target allowed here must be allowed everywhere; a target denied
+   * here must never be admitted by a caller adding its own entries.
    */
-  async validateTarget(target: string): Promise<ValidationResult> {
+  authorizeTarget(target: string): ValidationResult {
     this.load()
 
     // Reject overly long targets (ReDoS protection, memory protection)
@@ -421,7 +426,18 @@ export class TargetValidator {
       }
     }
 
-    // 3. DNS reachability check (informational — does not block)
+    return { valid: true, message: "" }
+  }
+
+  /**
+   * Validate a target before assessment execution.
+   * Checks: blocked list → allowed list → DNS reachability
+   */
+  async validateTarget(target: string): Promise<ValidationResult> {
+    const authorization = this.authorizeTarget(target)
+    if (!authorization.valid) return authorization
+
+    // DNS reachability check (informational — does not block)
     const hostname = this.extractHostname(target)
     let dnsReachable = false
     // A literal address has nothing to resolve, and dns.resolve() rejects

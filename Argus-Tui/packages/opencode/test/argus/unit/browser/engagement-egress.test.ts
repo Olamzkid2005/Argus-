@@ -1,10 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
   BrowserEgressScopeError,
   hostEntryFor,
   resolveBrowserScope,
 } from "../../../../src/argus/browser/engagement-egress"
-import { resetTargetValidator } from "../../../../src/argus/shared/target-validator"
+import {
+  getTargetValidator,
+  resetTargetValidator,
+} from "../../../../src/argus/shared/target-validator"
+import { setConfigPaths } from "../../../../src/argus/config/paths"
 import { resetStrictEgress } from "../../../../src/argus/browser/strict-mode"
 
 const managed = [
@@ -17,6 +24,7 @@ const managed = [
 
 function clearEnv() {
   for (const key of managed) delete process.env[key]
+  setConfigPaths({})
   resetTargetValidator()
   resetStrictEgress()
 }
@@ -39,7 +47,7 @@ describe("authoritative browser scope", () => {
     expect(() => resolveBrowserScope("eng-1", "")).toThrow(/no target/)
   })
 
-  test("carries the operator allowlist and the target's port-scoped host entry", () => {
+  test("allowlist mode with a matching target succeeds", () => {
     process.env.ARGUS_SCOPE_MODE = "allowlist"
     process.env.ARGUS_ALLOWED_TARGETS = "app.example,*.api.example"
     process.env.ARGUS_BLOCKED_TARGETS = "admin.example"
@@ -52,12 +60,43 @@ describe("authoritative browser scope", () => {
     expect(scope.blockedTargets).toEqual(["admin.example"])
   })
 
-  test("an allowlist that does not authorize the target refuses the browser", () => {
+  test("allowlist mode with a nonmatching target fails", () => {
     process.env.ARGUS_SCOPE_MODE = "allowlist"
     process.env.ARGUS_ALLOWED_TARGETS = "other.example"
     expect(() => resolveBrowserScope("eng-1", "https://app.example")).toThrow(
       /not authorized by the operator's allowlist/,
     )
+  })
+
+  test("warn mode with a non-empty allowlist denies a nonmatching target", () => {
+    process.env.ARGUS_SCOPE_MODE = "warn"
+    process.env.ARGUS_ALLOWED_TARGETS = "other.example"
+    // The existing validator denies it, so the browser must too.
+    expect(getTargetValidator().authorizeTarget("https://app.example").valid).toBe(false)
+    expect(() => resolveBrowserScope("eng-1", "https://app.example")).toThrow(
+      /not authorized by the operator's allowlist/,
+    )
+    expect(resolveBrowserScope("eng-1", "https://other.example").origin).toBe(
+      "https://other.example:443",
+    )
+  })
+
+  test("open mode with a non-empty allowlist follows the validator", () => {
+    process.env.ARGUS_SCOPE_MODE = "open"
+    process.env.ARGUS_ALLOWED_TARGETS = "other.example"
+    expect(getTargetValidator().authorizeTarget("https://app.example").valid).toBe(false)
+    expect(() => resolveBrowserScope("eng-1", "https://app.example")).toThrow(
+      BrowserEgressScopeError,
+    )
+    expect(resolveBrowserScope("eng-1", "https://other.example").allowedTargets).toContain(
+      "other.example:443",
+    )
+  })
+
+  test("warn mode without an allowlist keeps the configured policy", () => {
+    process.env.ARGUS_SCOPE_MODE = "warn"
+    const scope = resolveBrowserScope("eng-1", "https://app.example")
+    expect(scope.allowedTargets).toEqual(["app.example:443"])
   })
 
   test("a configured but empty allowlist denies instead of opening up", () => {
@@ -66,6 +105,37 @@ describe("authoritative browser scope", () => {
     expect(() => resolveBrowserScope("eng-1", "https://app.example")).toThrow(
       BrowserEgressScopeError,
     )
+  })
+
+  test("a blocked target is rejected even when it matches the allowlist", () => {
+    process.env.ARGUS_SCOPE_MODE = "allowlist"
+    process.env.ARGUS_ALLOWED_TARGETS = "app.example"
+    process.env.ARGUS_BLOCKED_TARGETS = "app.example"
+    expect(() => resolveBrowserScope("eng-1", "https://app.example")).toThrow(
+      /blocked by the operator/,
+    )
+  })
+
+  test("a malformed configuration fails closed for the browser", () => {
+    const directory = mkdtempSync(join(tmpdir(), "argus-browser-scope-"))
+    const broken = join(directory, "argus.config.yaml")
+    writeFileSync(broken, "security: [unterminated\n", "utf-8")
+    setConfigPaths({ user: join(directory, "missing.yaml"), project: broken })
+    resetTargetValidator()
+    expect(() => resolveBrowserScope("eng-1", "https://app.example")).toThrow(
+      /denying every browser target/,
+    )
+  })
+
+  test("a denied target is never added to a resolved allowlist", () => {
+    process.env.ARGUS_SCOPE_MODE = "allowlist"
+    process.env.ARGUS_ALLOWED_TARGETS = "app.example"
+    const scope = resolveBrowserScope("eng-1", "https://app.example")
+    expect(() => resolveBrowserScope("eng-1", "https://evil.example")).toThrow(
+      BrowserEgressScopeError,
+    )
+    expect(scope.allowedTargets).not.toContain("evil.example:443")
+    expect(scope.allowedTargets).not.toContain("evil.example")
   })
 
   test("the strict decision is the shared one, including the flag store", () => {

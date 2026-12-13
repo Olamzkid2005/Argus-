@@ -127,23 +127,34 @@ export function resolveBrowserScope(
     )
   }
 
+  // The operator's own authorization rule, shared with validateTarget(): a
+  // blocked pattern always wins, an allowlist mode denies non-matches (an
+  // intentionally empty list denies everything), and warn/open still honour a
+  // configured non-empty allowlist. This runs *before* the target's host entry
+  // is added below, so adding an entry can never authorize a target the
+  // operator refused.
+  const authorization = validator.authorizeTarget(wanted)
+  if (!authorization.valid) {
+    const detail = authorization.message || authorization.reason || "denied"
+    if (authorization.reason === "blocked_target") {
+      throw new BrowserEgressScopeError(
+        `the engagement target ${originKey(origin)} is blocked by the operator: ${detail}`,
+      )
+    }
+    throw new BrowserEgressScopeError(
+      `the engagement target ${originKey(origin)} is not authorized by the ` +
+        `operator's allowlist: ${detail}`,
+    )
+  }
+
   const scope = config.scope
-  const mode = scope?.mode ?? "warn"
   const configured = scope?.allowed_targets ?? []
   const blocked = scope?.blocked_targets ?? []
 
-  if (validator.scopeConfigurationState === "configured" && mode === "allowlist") {
-    if (!validator.isScopeAuthorized(wanted)) {
-      throw new BrowserEgressScopeError(
-        `the engagement target ${originKey(origin)} is not authorized by the ` +
-          "operator's allowlist",
-      )
-    }
-  }
-
   const strict = resolveStrictEgress().enabled
-  // The target's own host:port entry is added only after the configured
-  // allowlist (when there is one) has authorized the target above.
+  // The target's own host:port entry is added only after the operator's
+  // authorization above. The same list goes to the supervisor and to the
+  // engine, so neither can be shown a narrower or wider scope.
   const allowedTargets = dedupe([hostEntryFor(origin), ...configured])
 
   return {
