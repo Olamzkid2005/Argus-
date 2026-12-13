@@ -313,7 +313,7 @@ Notes:
 - Commits:
   - `7aa2f3e9` — `fix(config): accept the nested mcp.servers shape`
   - `53dbf1da` — `test(mcp): cover discovery through the real MCP client`
-  - `<this report>` — `docs(report): record the OpenCode Browse integration spike`
+  - `dd4acdb1` — `docs(report): record the OpenCode Browse integration spike`
 - Pushed to `origin/feat/browse-integration-spike`; remote head matches local. No
   force-push, no merge. PR link:
   `https://github.com/Olamzkid2005/Argus-/pull/new/feat/browse-integration-spike`
