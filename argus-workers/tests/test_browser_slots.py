@@ -23,6 +23,7 @@ import pytest
 from agent.continuity_repository import NETWORK_REQUEST, SQLiteContinuityJournal
 from runtime.browser_egress import BrowserEgressProxy
 from runtime.browser_slots import (
+    BrowserSlot,
     BrowserSlotCapacityError,
     BrowserSlotManager,
     BrowserSlotPolicyError,
@@ -177,8 +178,10 @@ class _FakeSupervisor:
             run_id=self.run_id,
             engagement_id=self.policy.engagement_id,
             slot_id=self.slot_id,
+            proxy_instance_id=self.proxy_instance_id,
             policy_version=self.policy.version,
             scope_fingerprint=self.policy.version,
+            canary_nonce="nonce",
         )
         return self.launch
 
@@ -190,7 +193,14 @@ class _FakeSupervisor:
         self._mapping = mapping
 
     def finalize(self):
-        self.attestation = SimpleNamespace(slot_id=self.slot_id, run_id=self.run_id)
+        self.attestation = SimpleNamespace(
+            engagement_id=self.policy.engagement_id,
+            run_id=self.run_id,
+            slot_id=self.slot_id,
+            proxy_instance_id=self.proxy_instance_id,
+            policy_version=self.policy.version,
+            canary_nonce="nonce",
+        )
         return self.attestation
 
     def close(self):
@@ -285,6 +295,113 @@ def _open(manager, engagement, allowed, *, expires=""):
 
 
 # --- exact/wildcard hostname rules -----------------------------------------
+
+
+class _StaticSupervisor:
+    """A supervisor double whose launch/attestation identity is chosen by a test."""
+
+    def __init__(self, launch=None, attestation=None):
+        self.launch = launch
+        self.attestation = attestation
+        self.closed = False
+
+    def prepare(self):
+        return self.launch
+
+    def finalize(self):
+        return self.attestation
+
+    def close(self):
+        self.closed = True
+
+
+def _identity_fields(policy: SlotPolicy) -> dict[str, str]:
+    return {
+        "engagement_id": policy.engagement_id,
+        "run_id": "run-identity",
+        "slot_id": "slot-identity",
+        "proxy_instance_id": "proxy-identity",
+        "policy_version": policy.version,
+        "canary_nonce": "nonce-identity",
+    }
+
+
+def _identity_slot(policy, supervisor):
+    return BrowserSlot(
+        slot_id="slot-identity",
+        proxy_instance_id="proxy-identity",
+        run_id="run-identity",
+        policy=policy,
+        supervisor=supervisor,
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "engagement_id",
+        "run_id",
+        "slot_id",
+        "proxy_instance_id",
+        "policy_version",
+        "canary_nonce",
+    ],
+)
+def test_slot_prepare_refuses_a_missing_identity_field(field):
+    policy = SlotPolicy.build("eng-identity", allowed_targets=["app.test:443"])
+    fields = _identity_fields(policy)
+    fields.pop(field)
+    slot = _identity_slot(policy, _StaticSupervisor(SimpleNamespace(**fields)))
+    with pytest.raises(BrowserSlotPolicyError):
+        slot.prepare()
+    assert slot.status == "failed"
+    assert field in slot.failure_reason or "identity" in slot.failure_reason
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("engagement_id", "eng-other"),
+        ("run_id", "run-other"),
+        ("slot_id", "slot-other"),
+        ("proxy_instance_id", "proxy-other"),
+        ("policy_version", "policy-other"),
+    ],
+)
+def test_slot_prepare_refuses_a_mismatched_identity_field(field, value):
+    policy = SlotPolicy.build("eng-identity", allowed_targets=["app.test:443"])
+    fields = _identity_fields(policy)
+    fields[field] = value
+    slot = _identity_slot(policy, _StaticSupervisor(SimpleNamespace(**fields)))
+    with pytest.raises(BrowserSlotPolicyError):
+        slot.prepare()
+    assert slot.status == "failed"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "engagement_id",
+        "run_id",
+        "slot_id",
+        "proxy_instance_id",
+        "policy_version",
+        "canary_nonce",
+    ],
+)
+def test_slot_finalize_refuses_a_missing_identity_field(field):
+    policy = SlotPolicy.build("eng-identity", allowed_targets=["app.test:443"])
+    launch = SimpleNamespace(**_identity_fields(policy))
+    fields = _identity_fields(policy)
+    fields.pop(field)
+    slot = _identity_slot(
+        policy,
+        _StaticSupervisor(launch=launch, attestation=SimpleNamespace(**fields)),
+    )
+    slot.prepare()
+    with pytest.raises(BrowserSlotPolicyError):
+        slot.finalize()
+    assert slot.status == "failed"
 
 
 def test_exact_and_wildcard_rules_are_boundary_checks(tmp_path):

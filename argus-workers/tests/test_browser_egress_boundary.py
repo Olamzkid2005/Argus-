@@ -375,6 +375,20 @@ def test_journal_failure_refuses_an_in_scope_connection(tmp_path):
 # --- attestation and capability reporting -----------------------------------
 
 
+def _os_boundary_available() -> bool:
+    """Whether this host has a boundary the supervisor can actually prepare."""
+    import platform
+    import shutil
+
+    if platform.system() == "Darwin":
+        return bool(shutil.which("sandbox-exec"))
+    if platform.system() == "Linux":
+        from runtime import browser_linux
+
+        return browser_linux.netns_available()
+    return False
+
+
 def test_environment_variable_cannot_attest_enforcement(monkeypatch):
     monkeypatch.setenv("ARGUS_BROWSER_EGRESS_ENFORCED", "1")
     monkeypatch.setenv("ARGUS_STRICT_EGRESS", "1")
@@ -382,8 +396,10 @@ def test_environment_variable_cannot_attest_enforcement(monkeypatch):
     report = build_egress_report()
     capability = report.for_path("browser")
     assert capability is not None
+    # A supported host reports PARTIAL; one without a boundary reports
+    # UNSUPPORTED. Neither is enforcement, which is the property under test.
+    assert capability.status in ("PARTIAL", "UNSUPPORTED")
     assert capability.status != ENFORCED
-    assert capability.status == "PARTIAL"
     refusal = strict_refuses_path("browser")
     assert refusal and "strict egress requires ENFORCED" in refusal
 
@@ -418,6 +434,10 @@ def test_missing_engagement_fails_closed(tmp_path):
     assert state.current_state().status == "FAILED"
 
 
+@pytest.mark.skipif(
+    not _os_boundary_available(),
+    reason="no OS browser boundary is available on this host",
+)
 def test_offline_journal_makes_attestation_fail(tmp_path):
     supervisor = BrowserEgressSupervisor(
         ENGAGEMENT,

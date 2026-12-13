@@ -17,7 +17,7 @@
 
 /** The prepared boundary from the supervisor. Not proof of enforcement. */
 export interface BrowserEgressLaunch {
-  version: 1
+  version: 2
   run_id: string
   engagement_id: string
   scope_fingerprint: string
@@ -40,17 +40,17 @@ export interface BrowserEgressLaunch {
   expires_at: string
   journal_backend: string
   journal_path: string
-  /** Per-session isolation identity. Present on every V2 supervisor. */
-  slot_id?: string
-  proxy_instance_id?: string
-  policy_version?: string
-  policy_expires_at?: string
-  network_backend?: string
-  proxy_socket_path?: string
+  /** Mandatory V2 identity. A missing value means no V2 boundary. */
+  slot_id: string
+  proxy_instance_id: string
+  policy_version: string
+  policy_expires_at: string
+  network_backend: string
+  proxy_socket_path: string
 }
 
 export interface BrowserEgressAttestation {
-  version: 1
+  version: 2
   run_id: string
   engagement_id: string
   scope_fingerprint: string
@@ -75,12 +75,12 @@ export interface BrowserEgressAttestation {
   browser_pid: number
   /** The managed browser's argv as read from the OS at attestation time. */
   observed_command_line: string
-  /** Per-session isolation identity, re-checked against the live proxy. */
-  slot_id?: string
-  proxy_instance_id?: string
-  policy_version?: string
-  policy_expires_at?: string
-  network_backend?: string
+  /** Mandatory V2 identity, re-checked against the live proxy. */
+  slot_id: string
+  proxy_instance_id: string
+  policy_version: string
+  policy_expires_at: string
+  network_backend: string
 }
 
 import { execFile } from "node:child_process"
@@ -132,7 +132,19 @@ export function browserBoundaryEnforced(
   now = Date.now(),
 ): boolean {
   if (!attestation) return false
-  if (attestation.version !== 1) return false
+  if (attestation.version !== 2) return false
+  // Every V2 identity field is mandatory. A legacy or partial attestation
+  // cannot be upgraded by supplying some fields: all of them must be present.
+  for (const value of [
+    attestation.engagement_id,
+    attestation.run_id,
+    attestation.slot_id,
+    attestation.proxy_instance_id,
+    attestation.policy_version,
+    attestation.canary_nonce,
+  ]) {
+    if (typeof value !== "string" || value.trim() === "") return false
+  }
   const platform = (attestation.platform ?? "").toLowerCase()
   // Linux is accepted only with the network-namespace backend. A Linux
   // attestation that claims anything else did not prove a boundary.
@@ -140,15 +152,24 @@ export function browserBoundaryEnforced(
   if (platform !== "darwin" && !linuxNamespace) return false
   if (!attestation.mechanism) return false
   if (!attestation.checks || attestation.checks.attested !== true) return false
+  if (attestation.checks.policy_active !== true) return false
   if (attestation.checks.journal !== true) return false
   if (attestation.checks.os_boundary !== true) return false
   if (attestation.checks.browser_started !== true) return false
   if (attestation.checks.proxy_traffic !== true) return false
+  if (attestation.checks.identity !== true) return false
   if (!attestation.profile_dir || !attestation.seatbelt_profile_sha256) return false
   if (!isLoopbackUrl(attestation.proxy_url)) return false
   if (!Number.isInteger(attestation.browser_pid) || attestation.browser_pid <= 0) return false
   if (!attestation.canary_nonce) return false
   if (expired(attestation, now)) return false
+  // An authorization window that has closed authorizes nothing, even when the
+  // process it launched is still running. An empty value means no expiry was
+  // configured; a non-empty value must be a valid future timestamp.
+  if (attestation.policy_expires_at) {
+    const policyExpires = Date.parse(attestation.policy_expires_at)
+    if (!Number.isFinite(policyExpires) || policyExpires <= now) return false
+  }
   return true
 }
 
@@ -241,6 +262,7 @@ export async function verifyBrowserEgress(
     )
   }
   let live: {
+    version?: number
     run_id?: string
     engagement_id?: string
     canary_nonce?: string
@@ -248,12 +270,19 @@ export async function verifyBrowserEgress(
     slot_id?: string
     proxy_instance_id?: string
     policy_version?: string
+    policy_expires_at?: string
+    network_backend?: string
     live?: { browser_command_line?: string }
   }
   try {
     live = JSON.parse(await response.text())
   } catch {
     throw new BrowserEgressAttestationError("the proxy attestation is not valid JSON")
+  }
+  // Exact V2 identity equality, including missing values. A proxy response
+  // that omits an identity field cannot inherit the attestation's identity.
+  if (live.version !== 2) {
+    throw new BrowserEgressAttestationError("the live proxy is not a V2 boundary")
   }
   if (live.run_id !== record.run_id) {
     throw new BrowserEgressAttestationError("the proxy belongs to a different run")
@@ -266,19 +295,26 @@ export async function verifyBrowserEgress(
   if (live.canary_nonce !== record.canary_nonce) {
     throw new BrowserEgressAttestationError("the canary nonce does not match this run")
   }
-  // Slot identity is re-checked when both sides carry it. A proxy that answers
-  // for another slot is a boundary failure, not a cosmetic mismatch.
-  if (record.slot_id && live.slot_id && live.slot_id !== record.slot_id) {
+  if (!live.slot_id || live.slot_id !== record.slot_id) {
     throw new BrowserEgressAttestationError("the proxy belongs to a different browser slot")
   }
-  if (
-    record.proxy_instance_id &&
-    live.proxy_instance_id &&
-    live.proxy_instance_id !== record.proxy_instance_id
-  ) {
+  if (!live.proxy_instance_id || live.proxy_instance_id !== record.proxy_instance_id) {
     throw new BrowserEgressAttestationError("the proxy belongs to a different proxy instance")
   }
-  if (!live.checks || live.checks.attested !== true) {
+  if (!live.policy_version || live.policy_version !== record.policy_version) {
+    throw new BrowserEgressAttestationError("the proxy belongs to a different policy version")
+  }
+  if (live.policy_expires_at !== record.policy_expires_at) {
+    throw new BrowserEgressAttestationError("the proxy reports a different policy window")
+  }
+  if (!live.network_backend || live.network_backend !== record.network_backend) {
+    throw new BrowserEgressAttestationError("the proxy reports a different network backend")
+  }
+  if (
+    !live.checks ||
+    live.checks.attested !== true ||
+    live.checks.policy_active !== true
+  ) {
     throw new BrowserEgressAttestationError("the proxy does not report a verified boundary")
   }
   const observed = live.live?.browser_command_line ?? ""

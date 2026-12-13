@@ -18,6 +18,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import type { Browser, BrowserContext } from "playwright"
@@ -153,6 +154,9 @@ export async function startBrowserEgress(
       "browser egress requires an engagement to bind the boundary to",
     )
   }
+  // Every session has a slot identity even when the caller did not supply one.
+  // The supervisor must echo this exact value back; there is no optional path.
+  const effectiveSlotId = request.slotId?.trim() || `slot-${randomUUID()}`
   const workersDir = findWorkersDir(request.workersDir)
   if (!workersDir) {
     throw new BrowserEgressUnsupportedError(
@@ -186,7 +190,7 @@ export async function startBrowserEgress(
       run_root: request.runRoot,
       browser_path: request.browserPath,
       journal_path: request.journalPath,
-      slot_id: request.slotId,
+      slot_id: effectiveSlotId,
     }) + "\n",
   )
 
@@ -214,6 +218,14 @@ export async function startBrowserEgress(
   }
 
   const launchInfo = answer.launch
+  const rejectLaunch = (reason: string): never => {
+    child.stdin?.end()
+    child.kill("SIGTERM")
+    throw new BrowserEgressAttestationError(reason)
+  }
+  if (launchInfo.version !== 2) {
+    throw rejectLaunch("the supervisor did not return a V2 slot-bound launch")
+  }
   const platform = (launchInfo.platform ?? "").toLowerCase()
   const backend = launchInfo.network_backend ?? ""
   if (platform !== "darwin" && !(platform === "linux" && backend === "netns")) {
@@ -223,19 +235,20 @@ export async function startBrowserEgress(
       `browser egress is not supported on ${launchInfo.platform} (${backend || "no backend"})`,
     )
   }
-  if (request.slotId && launchInfo.slot_id && launchInfo.slot_id !== request.slotId) {
-    child.stdin?.end()
-    child.kill("SIGTERM")
-    throw new BrowserEgressAttestationError(
-      "the supervisor bound the boundary to a different browser slot",
-    )
+  if (!launchInfo.run_id || launchInfo.run_id.trim() === "") {
+    throw rejectLaunch("the launch is missing its run identity")
+  }
+  if (launchInfo.slot_id !== effectiveSlotId) {
+    throw rejectLaunch("the supervisor bound the boundary to a different browser slot")
+  }
+  if (!launchInfo.proxy_instance_id || launchInfo.proxy_instance_id.trim() === "") {
+    throw rejectLaunch("the launch is missing its proxy instance identity")
+  }
+  if (!launchInfo.policy_version || launchInfo.policy_version.trim() === "") {
+    throw rejectLaunch("the launch is missing its policy version")
   }
   if (launchInfo.engagement_id !== request.engagementId) {
-    child.stdin?.end()
-    child.kill("SIGTERM")
-    throw new BrowserEgressAttestationError(
-      "the supervisor bound the boundary to a different engagement",
-    )
+    throw rejectLaunch("the supervisor bound the boundary to a different engagement")
   }
 
   let stopped = false
@@ -299,6 +312,35 @@ export async function startBrowserEgress(
       )
     }
     const record = (await response.json()) as BrowserEgressAttestation
+    // The final attestation must bind the same run, engagement, slot, proxy,
+    // policy and canary as the launch descriptor. Missing or different values
+    // are a refusal, never a partial match.
+    if (record.version !== 2) {
+      throw new BrowserEgressAttestationError("the attestation is not a V2 record")
+    }
+    for (const [name, expected] of [
+      ["run_id", launchInfo.run_id],
+      ["engagement_id", launchInfo.engagement_id],
+      ["slot_id", launchInfo.slot_id],
+      ["proxy_instance_id", launchInfo.proxy_instance_id],
+      ["policy_version", launchInfo.policy_version],
+      ["network_backend", launchInfo.network_backend],
+      ["canary_nonce", launchInfo.canary_nonce],
+    ] as const) {
+      const actual = record[name]
+      if (typeof actual !== "string" || actual === "" || actual !== expected) {
+        throw new BrowserEgressAttestationError(
+          `the attestation ${name} does not match the launch descriptor`,
+        )
+      }
+    }
+    // An empty policy window means no expiry was configured; it is still
+    // compared exactly so a record cannot invent or drop one.
+    if (record.policy_expires_at !== launchInfo.policy_expires_at) {
+      throw new BrowserEgressAttestationError(
+        "the attestation policy_expires_at does not match the launch descriptor",
+      )
+    }
     if (!browserBoundaryEnforced(record)) {
       throw new BrowserEgressAttestationError(
         "the supervisor's attestation does not prove a boundary: " +

@@ -21,7 +21,8 @@ import {
 
 const WORKERS = findWorkersDir()
 const IS_MAC = process.platform === "darwin"
-const ENABLED = IS_MAC && Boolean(WORKERS)
+const IS_LINUX = process.platform === "linux"
+const ENABLED = (IS_MAC || IS_LINUX) && Boolean(WORKERS)
 const ENGAGEMENT = "eng-browser-egress-e2e"
 
 interface LocalServer {
@@ -140,7 +141,9 @@ describe.skipIf(!ENABLED)("confined browser egress (real Chromium)", () => {
     expect(attestation!.checks.journal).toBe(true)
     expect(attestation!.checks.browser_started).toBe(true)
     expect(attestation!.checks.proxy_traffic).toBe(true)
-    expect(attestation!.platform.toLowerCase()).toBe("darwin")
+    const platform = attestation!.platform.toLowerCase()
+    expect(["darwin", "linux"]).toContain(platform)
+    if (platform === "linux") expect(attestation!.network_backend).toBe("netns")
     expect(attestation!.profile_dir).toContain(runRoot)
     // The running process really uses the dedicated profile and forced proxy.
     expect(attestation!.observed_command_line).toContain(`--user-data-dir=${attestation!.profile_dir}`)

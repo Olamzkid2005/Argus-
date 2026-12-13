@@ -234,26 +234,32 @@ class BrowserSlot:
             # The launch must prove it used this slot's exact policy. A
             # supervisor that answered for another engagement is a defect,
             # not a usable boundary.
-            actual_engagement = str(getattr(launch, "engagement_id", "") or "")
-            actual_version = str(
-                getattr(launch, "policy_version", "")
-                or getattr(launch, "scope_fingerprint", "")
-                or ""
-            )
-            actual_slot = str(getattr(launch, "slot_id", "") or "")
-            if actual_engagement != self.policy.engagement_id:
+            # Every V2 identity field is mandatory and must match exactly. A
+            # missing value is a refusal, never "unknown, accept".
+            identity = {
+                "engagement": str(getattr(launch, "engagement_id", "") or ""),
+                "run": str(getattr(launch, "run_id", "") or ""),
+                "slot": str(getattr(launch, "slot_id", "") or ""),
+                "proxy": str(getattr(launch, "proxy_instance_id", "") or ""),
+                "policy": str(getattr(launch, "policy_version", "") or ""),
+                "canary": str(getattr(launch, "canary_nonce", "") or ""),
+            }
+            expected = {
+                "engagement": self.policy.engagement_id,
+                "run": self.run_id,
+                "slot": self.slot_id,
+                "proxy": self.proxy_instance_id,
+                "policy": self.policy_version,
+            }
+            mismatched = [name for name in expected if identity[name] != expected[name]]
+            if not identity["canary"]:
+                mismatched.append("canary")
+            if mismatched:
                 self.status = "failed"
-                self.failure_reason = "the supervisor bound a different engagement"
-                self._close_supervisor()
-                raise BrowserSlotPolicyError(self.failure_reason)
-            if actual_version and actual_version != self.policy_version:
-                self.status = "failed"
-                self.failure_reason = "the supervisor bound a different policy version"
-                self._close_supervisor()
-                raise BrowserSlotPolicyError(self.failure_reason)
-            if actual_slot and actual_slot != self.slot_id:
-                self.status = "failed"
-                self.failure_reason = "the supervisor bound a different slot"
+                self.failure_reason = (
+                    "the supervisor launch does not match the reserved identity: "
+                    + ", ".join(mismatched)
+                )
                 self._close_supervisor()
                 raise BrowserSlotPolicyError(self.failure_reason)
             self.status = "prepared"
@@ -268,9 +274,30 @@ class BrowserSlot:
                     f"browser slot {self.slot_id} is {self.status}, not prepared"
                 )
             attestation = self.supervisor.finalize()
-            actual_slot = str(getattr(attestation, "slot_id", "") or "")
-            if actual_slot and actual_slot != self.slot_id:
-                self._mark("failed", "the attestation named a different slot")
+            identity = {
+                "engagement": str(getattr(attestation, "engagement_id", "") or ""),
+                "run": str(getattr(attestation, "run_id", "") or ""),
+                "slot": str(getattr(attestation, "slot_id", "") or ""),
+                "proxy": str(getattr(attestation, "proxy_instance_id", "") or ""),
+                "policy": str(getattr(attestation, "policy_version", "") or ""),
+                "canary": str(getattr(attestation, "canary_nonce", "") or ""),
+            }
+            expected = {
+                "engagement": self.policy.engagement_id,
+                "run": self.run_id,
+                "slot": self.slot_id,
+                "proxy": self.proxy_instance_id,
+                "policy": self.policy_version,
+            }
+            mismatched = [name for name in expected if identity[name] != expected[name]]
+            if not identity["canary"]:
+                mismatched.append("canary")
+            if mismatched:
+                self._mark(
+                    "failed",
+                    "the attestation does not match the reserved identity: "
+                    + ", ".join(mismatched),
+                )
                 raise BrowserSlotPolicyError(self.failure_reason)
             self.attestation = attestation
             self.status = "attested"

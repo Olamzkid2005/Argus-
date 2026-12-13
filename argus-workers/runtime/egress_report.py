@@ -223,7 +223,7 @@ def _browser_capability() -> PathCapability:
                 "HTTPS tunnels are opaque: method, path and status are not visible inside CONNECT",
                 "enforcement is per launched browser process; an unconfined attached browser is not covered",
                 "Linux uses a user/network namespace; if unprivileged user namespaces are disabled the run refuses instead of degrading",
-                "on Linux Chromium runs with --no-sandbox inside the user namespace; the network namespace does not depend on it",
+                "Linux is not production-ready: Chromium runs with --no-sandbox, and the user/network namespace does not isolate the host filesystem, AF_UNIX sockets or process visibility",
             ),
             transports=("http_proxy",),
             detail={

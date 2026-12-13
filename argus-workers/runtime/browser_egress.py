@@ -78,6 +78,9 @@ FINALIZE_PATH = "/__argus_egress__/finalize"
 TOKEN_HEADER = "x-argus-egress-token"
 ENFORCEMENT_SOURCE = "browser_proxy"
 MECHANISM = "seatbelt + authorized proxy"
+#: Version 2 binds the exact run, slot, proxy instance and policy version. A
+#: version-1 record has no slot identity and must never satisfy V2 enforcement.
+ATTESTATION_VERSION = 2
 
 
 class BrowserEgressUnsupported(RuntimeError):
@@ -151,6 +154,8 @@ def build_launch_wrapper(
     profile_dir: Path,
     identity_path: Path,
     injected_args: tuple[str, ...],
+    *,
+    supervisor_pid: int,
 ) -> str:
     """The Argus launcher Playwright spawns instead of the raw browser.
 
@@ -164,6 +169,10 @@ def build_launch_wrapper(
     the recorded identity is the browser's, and the supervisor can later prove
     from the OS process table that the running browser is this launch.
     """
+    if int(supervisor_pid) <= 0:
+        raise BrowserEgressFailed(
+            "the browser launcher needs the supervisor PID for orphan recovery"
+        )
     payload = {
         "profile": str(profile_dir),
         "identity": str(identity_path),
@@ -171,10 +180,11 @@ def build_launch_wrapper(
         "sandbox_exec": _sandbox_exec(),
         "profile_path": str(profile_path),
         "injected": list(injected_args),
+        "supervisor_pid": int(supervisor_pid),
     }
     return (
         "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
+        "import json, os, signal, sys, time\n"
         f"cfg = {payload!r}\n"
         "args = []\n"
         "disabled = []\n"
@@ -197,8 +207,55 @@ def build_launch_wrapper(
         "    args.append('--disable-features=' + ','.join(merged))\n"
         "args.append('--user-data-dir=' + cfg['profile'])\n"
         "argv = [cfg['chrome']] + args\n"
+        "def _alive(pid):\n"
+        "    try:\n"
+        "        os.kill(pid, 0)\n"
+        "        return True\n"
+        "    except OSError:\n"
+        "        return False\n"
+        "def _signal(pid, sig):\n"
+        "    # Kill the browser's own process group so renderer/GPU children die\n"
+        "    # with it. If the launcher could not create the group, fall back to\n"
+        "    # the single process rather than signalling an unrelated group.\n"
+        "    try:\n"
+        "        if os.getpgid(pid) == pid:\n"
+        "            os.killpg(pid, sig)\n"
+        "        else:\n"
+        "            os.kill(pid, sig)\n"
+        "        return True\n"
+        "    except OSError:\n"
+        "        return False\n"
+        "def _watchdog(supervisor_pid, browser_pid):\n"
+        "    devnull = os.open(os.devnull, os.O_RDWR)\n"
+        "    for fd in (0, 1, 2):\n"
+        "        os.dup2(devnull, fd)\n"
+        "    if devnull > 2:\n"
+        "        os.close(devnull)\n"
+        "    try:\n"
+        "        os.setsid()\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    while _alive(supervisor_pid) and _alive(browser_pid):\n"
+        "        time.sleep(0.25)\n"
+        "    if _alive(browser_pid):\n"
+        "        for sig in (signal.SIGTERM, signal.SIGKILL):\n"
+        "            if not _signal(browser_pid, sig):\n"
+        "                return\n"
+        "            for _ in range(40):\n"
+        "                if not _alive(browser_pid):\n"
+        "                    return\n"
+        "                time.sleep(0.05)\n"
+        "browser_pid = os.getpid()\n"
+        "try:\n"
+        "    os.setsid()\n"
+        "except OSError:\n"
+        "    pass\n"
+        "watchdog_pid = os.fork()\n"
+        "if watchdog_pid == 0:\n"
+        "    _watchdog(cfg['supervisor_pid'], browser_pid)\n"
+        "    os._exit(0)\n"
         "with open(cfg['identity'], 'w') as handle:\n"
-        "    json.dump({'pid': os.getpid(), 'argv': argv, 'profile': cfg['profile']}, handle)\n"
+        "    json.dump({'pid': browser_pid, 'watchdog_pid': watchdog_pid, 'argv': argv, 'profile': cfg['profile']}, handle)\n"
         "os.execv(cfg['sandbox_exec'], [cfg['sandbox_exec'], '-f', cfg['profile_path'], '--'] + argv)\n"
     )
 
@@ -997,6 +1054,23 @@ def _constant_time_equals(left: str, right: str) -> bool:
     return hmac.compare_digest(left.encode(), right.encode())
 
 
+def _signal_process_tree(pid: int, sig: int) -> bool:
+    """Signal the browser's process group, or just the process.
+
+    A browser that owns its process group takes its renderer and GPU children
+    with it. A PID that is not a group leader must never make ``killpg`` reach
+    the supervisor's own group, so the single-process path is used then.
+    """
+    try:
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
 # --- Attestation ------------------------------------------------------------
 
 
@@ -1040,7 +1114,7 @@ class BrowserEgressLaunch:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": ATTESTATION_VERSION,
             "run_id": self.run_id,
             "engagement_id": self.engagement_id,
             "scope_fingerprint": self.scope_fingerprint,
@@ -1110,7 +1184,7 @@ class BrowserEgressAttestation:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": ATTESTATION_VERSION,
             "run_id": self.run_id,
             "engagement_id": self.engagement_id,
             "scope_fingerprint": self.scope_fingerprint,
@@ -1459,6 +1533,7 @@ class BrowserEgressSupervisor:
                     self.profile_dir,
                     identity_path,
                     injected,
+                    supervisor_pid=os.getpid(),
                 ),
                 encoding="utf-8",
             )
@@ -1498,6 +1573,7 @@ class BrowserEgressSupervisor:
                     identity_path=str(identity_path),
                     injected_args=injected,
                     unix_proxy_path=proxy.unix_path,
+                    supervisor_pid=os.getpid(),
                 ),
                 encoding="utf-8",
             )
@@ -1647,6 +1723,29 @@ class BrowserEgressSupervisor:
             checks["browser_started"] = recorded_ok and observed_ok
         checks["proxy_alive"] = self.proxy.alive and not self._revoked
         checks["proxy_traffic"] = self.proxy.canary_hits >= 1 and self.proxy.requests_seen >= 1
+        # V2 identity: exact equality across the launch, this supervisor and
+        # the live proxy. A missing value is a failure, never "unknown, allow".
+        expected_policy = scope_fingerprint(
+            self.allowed_targets, self.mode, self.blocked_targets
+        )
+        checks["identity"] = bool(
+            self.launch.engagement_id
+            and self.launch.run_id
+            and self.launch.slot_id
+            and self.launch.proxy_instance_id
+            and self.launch.policy_version
+            and self.launch.canary_nonce
+            and self.launch.engagement_id == self.engagement_id
+            and self.launch.run_id == self.run_id
+            and self.launch.slot_id == self.slot_id
+            and self.launch.proxy_instance_id == self.proxy_instance_id
+            and self.launch.policy_version == expected_policy
+            and self.proxy.slot_id == self.launch.slot_id
+            and self.proxy.proxy_instance_id == self.launch.proxy_instance_id
+            and self.proxy.policy_version == self.launch.policy_version
+            and self.proxy.engagement_id == self.launch.engagement_id
+            and self.proxy.run_id == self.launch.run_id
+        )
         # An expired policy authorizes nothing, even if the process that was
         # launched under it is still alive.
         checks["policy_active"] = not self._policy_expired() and not self._revoked
@@ -1662,6 +1761,7 @@ class BrowserEgressSupervisor:
                 "proxy_alive",
                 "proxy_traffic",
                 "policy_active",
+                "identity",
             )
         )
         self.checks = checks
@@ -1793,9 +1893,7 @@ class BrowserEgressSupervisor:
         import signal
 
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.kill(pid, sig)
-            except (OSError, ProcessLookupError):
+            if not _signal_process_tree(pid, sig):
                 return
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:

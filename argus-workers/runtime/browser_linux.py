@@ -19,10 +19,18 @@ seccomp policy, or a container without ``CAP_SYS_ADMIN``/user-namespace
 support), preparation fails closed with the prerequisite named. It never falls
 back to a browser with proxy flags only.
 
-Known limitation: Chromium sees UID 0 inside the user namespace, so it is
-launched with ``--no-sandbox``. Renderer sandboxing is therefore weaker on this
-path; the network boundary does not depend on it. This is documented in the
-V2 report and must not be presented as equivalent to the macOS boundary.
+Known limitation and security classification: Chromium sees UID 0 inside the
+user namespace, so the launcher passes ``--no-sandbox``. Chromium's own root
+check refuses to enable the namespace/seccomp renderer sandbox for UID 0. The
+setuid helper cannot help: inside the namespace it is not real root. A nested
+unprivileged user namespace would be the alternative, but this backend has not
+verified that path on a real Linux host, so it is not claimed. The network
+namespace still denies IP egress, but renderer compromise would expose the
+host filesystem (no mount namespace), host AF_UNIX sockets (which can proxy
+traffic to daemons such as Docker), and process visibility (no PID namespace).
+Therefore the Linux backend is **not production-ready** until renderer
+isolation and a mount/PID/AF_UNIX boundary are designed and verified on Linux.
+Do not describe it as equivalent to the macOS Seatbelt boundary.
 """
 
 from __future__ import annotations
@@ -188,6 +196,7 @@ import fcntl
 import json
 import os
 import select
+import signal
 import socket
 import struct
 import sys
@@ -231,6 +240,53 @@ def _loopback_up():
         fcntl.ioctl(sock.fileno(), 0x8914, struct.pack("16sH", b"lo", flags | 0x1 | 0x40))
     finally:
         sock.close()
+
+
+def _detach_stdio():
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    if devnull > 2:
+        os.close(devnull)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _signal(pid, sig):
+    # The browser owns a process group so its renderer/GPU children die with
+    # it. A non-leader PID falls back to a single-process signal.
+    try:
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
+def _watchdog(supervisor_pid, browser_pid):
+    _detach_stdio()
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    while _alive(supervisor_pid) and _alive(browser_pid):
+        time.sleep(0.25)
+    if _alive(browser_pid):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if not _signal(browser_pid, sig):
+                return
+            for _ in range(40):
+                if not _alive(browser_pid):
+                    return
+                time.sleep(0.05)
 
 
 def _pump(left, right):
@@ -287,6 +343,12 @@ def _relay(listener, unix_path, browser_pid):
 
 def main():
     args = _strip(sys.argv[1:])
+    # Own a session/process group so the watchdog can terminate every browser
+    # child, not only the main process. Ignored when the caller already did it.
+    try:
+        os.setsid()
+    except OSError:
+        pass
     if os.environ.get("ARGUS_NETNS_INSIDE") != "1":
         env = dict(os.environ)
         env["ARGUS_NETNS_INSIDE"] = "1"
@@ -303,9 +365,14 @@ def main():
     listener.listen(128)
     port = int(listener.getsockname()[1])
     browser_pid = os.getpid()
+    watchdog_pid = os.fork()
+    if watchdog_pid == 0:
+        _watchdog(CFG["supervisor_pid"], browser_pid)
+        os._exit(0)
     relay_pid = os.fork()
     if relay_pid == 0:
         try:
+            _detach_stdio()
             _relay(listener, CFG["unix_proxy"], browser_pid)
         finally:
             os._exit(0)
@@ -315,6 +382,7 @@ def main():
         json.dump(
             {
                 "pid": browser_pid,
+                "watchdog_pid": watchdog_pid,
                 "argv": argv,
                 "profile": CFG["profile"],
                 "relay_pid": relay_pid,
@@ -338,6 +406,7 @@ def build_netns_launcher(
     identity_path: str,
     injected_args: tuple[str, ...],
     unix_proxy_path: str,
+    supervisor_pid: int,
     unshare_path: str | None = None,
 ) -> str:
     """Return the generated launcher Playwright spawns on Linux.
@@ -351,6 +420,10 @@ def build_netns_launcher(
     unshare = unshare_path or unshare_executable()
     if not unshare:
         raise LinuxBoundaryUnavailable(unavailable_reason())
+    if int(supervisor_pid) <= 0:
+        raise LinuxBoundaryUnavailable(
+            "the Linux launcher needs the supervisor PID for orphan recovery"
+        )
     config = {
         "chrome": browser_path,
         "profile": profile_dir,
@@ -358,6 +431,7 @@ def build_netns_launcher(
         "unix_proxy": unix_proxy_path,
         "unshare": unshare,
         "injected": list(injected_args),
+        "supervisor_pid": int(supervisor_pid),
     }
     return _LAUNCHER.replace("__CFG__", repr(config))
 
@@ -369,6 +443,7 @@ def launcher_argument_scan(script: str) -> dict[str, Any]:
         "has_placeholder": "{ARGUS_NETNS_PROXY_PORT}" in script,
         "strips_outer_proxy": '--proxy-server=' in script,
         "has_identity": '"identity"' in script,
+        "has_watchdog": "_watchdog" in script and "watchdog_pid" in script,
         "has_loopback_setup": "0x8914" in script,
         "length": len(script),
     }
