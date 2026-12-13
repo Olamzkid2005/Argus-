@@ -401,6 +401,16 @@ class BrowserEgressProxy:
 
     # -- serving --
 
+    @property
+    def alive(self) -> bool:
+        """Whether the proxy is still accepting connections."""
+        return bool(
+            self.started
+            and not self._closed.is_set()
+            and self._thread is not None
+            and self._thread.is_alive()
+        )
+
     def _accept_loop(self) -> None:
         assert self._server is not None
         while not self._closed.is_set():
@@ -1077,6 +1087,7 @@ class BrowserEgressSupervisor:
         connector: Any = None,
         skip_probe: bool = False,
         journal_path: str | None = None,
+        run_id: str | None = None,
     ) -> None:
         self.engagement_id = engagement_id
         self.allowed_targets = list(allowed_targets or [])
@@ -1092,7 +1103,7 @@ class BrowserEgressSupervisor:
         self.launch: BrowserEgressLaunch | None = None
         self.browser_pid = 0
         self.cdp_url = ""
-        self.run_id = str(uuid.uuid4())
+        self.run_id = str(run_id or uuid.uuid4())
         self.run_dir: Path | None = None
         self.profile_dir: Path | None = None
         self.proxy: BrowserEgressProxy | None = None
@@ -1170,7 +1181,10 @@ class BrowserEgressSupervisor:
     def prepare(self) -> BrowserEgressAttestation:
         """Establish and verify the boundary, or fail closed."""
         if not self.engagement_id:
-            state.set_failed("the browser boundary needs an engagement to bind to")
+            state.set_failed(
+                "the browser boundary needs an engagement to bind to",
+                run_id=self.run_id,
+            )
             raise BrowserEgressFailed(
                 "the browser boundary needs an engagement to bind to"
             )
@@ -1186,6 +1200,10 @@ class BrowserEgressSupervisor:
                         "reach an Argus proxy"
                     ),
                     engagement_id=self.engagement_id,
+                    run_id=self.run_id,
+                    phase=state.PHASE_FAILED,
+                    detail={"platform": platform.system()},
+                    supervisor_pid=os.getpid(),
                 )
             )
             raise BrowserEgressUnsupported(
@@ -1196,7 +1214,9 @@ class BrowserEgressSupervisor:
         try:
             browser_path = self.browser_path or find_browser_executable()
         except BrowserEgressFailed as exc:
-            state.set_failed(str(exc), engagement_id=self.engagement_id)
+            state.set_failed(
+                str(exc), engagement_id=self.engagement_id, run_id=self.run_id
+            )
             raise
 
         run_dir = self._prepare_dirs()
@@ -1296,11 +1316,14 @@ class BrowserEgressSupervisor:
                     ),
                     engagement_id=self.engagement_id,
                     run_id=self.run_id,
+                    phase=state.PHASE_FAILED,
                     checks=dict(self.checks),
                     detail={"probe": probe_results},
+                    supervisor_pid=os.getpid(),
+                    proxy_port=proxy.port,
                 )
             )
-            self.close()
+            self.close(status=state.FAILED, reason="the boundary could not be established")
             raise BrowserEgressFailed(
                 "the browser boundary could not be established; strict browser "
                 "execution is refused"
@@ -1344,8 +1367,11 @@ class BrowserEgressSupervisor:
                 ),
                 engagement_id=self.engagement_id,
                 run_id=self.run_id,
+                phase=state.PHASE_PREPARED,
                 checks=dict(self.checks),
                 detail={"probe": probe_results, "proxy_port": proxy.port},
+                supervisor_pid=os.getpid(),
+                proxy_port=proxy.port,
             )
         )
         return launch
@@ -1387,13 +1413,20 @@ class BrowserEgressSupervisor:
             )
             self.browser_pid = pid if observed_ok else 0
             checks["browser_started"] = recorded_ok and observed_ok
+        checks["proxy_alive"] = self.proxy.alive
         checks["proxy_traffic"] = self.proxy.canary_hits >= 1 and self.proxy.requests_seen >= 1
         # Re-probe the journal at finalization: a sink that went away between
         # preparation and launch must not be attested as operational.
         checks["journal"] = self._journal_probe()
         checks["attested"] = all(
             checks.get(name, False)
-            for name in ("journal", "os_boundary", "browser_started", "proxy_traffic")
+            for name in (
+                "journal",
+                "os_boundary",
+                "browser_started",
+                "proxy_alive",
+                "proxy_traffic",
+            )
         )
         self.checks = checks
 
@@ -1431,7 +1464,10 @@ class BrowserEgressSupervisor:
                     ),
                     engagement_id=self.engagement_id,
                     run_id=self.run_id,
+                    phase=state.PHASE_FAILED,
                     checks=dict(checks),
+                    supervisor_pid=os.getpid(),
+                    proxy_port=self.proxy.port if self.proxy else 0,
                 )
             )
             raise BrowserEgressFailed(
@@ -1449,6 +1485,7 @@ class BrowserEgressSupervisor:
                 ),
                 engagement_id=self.engagement_id,
                 run_id=self.run_id,
+                phase=state.PHASE_ATTESTED,
                 checks=dict(checks),
                 detail={
                     "seatbelt_profile_sha256": self.launch.seatbelt_profile_sha256,
@@ -1456,6 +1493,9 @@ class BrowserEgressSupervisor:
                     "browser_pid": self.browser_pid,
                     "canary_hits": self.proxy.canary_hits,
                 },
+                supervisor_pid=os.getpid(),
+                browser_pid=self.browser_pid,
+                proxy_port=self.proxy.port,
             )
         )
         return attestation
@@ -1562,7 +1602,8 @@ class BrowserEgressSupervisor:
         """Attest the running browser, or raise (the proxy answers 409)."""
         return json.dumps(self.finalize().to_dict())
 
-    def close(self) -> None:
+    def close(self, *, status: str | None = None, reason: str = "") -> None:
+        """Idempotent shutdown: stop the browser, the proxy and the session record."""
         if self._closed:
             return
         self._closed = True
@@ -1570,6 +1611,18 @@ class BrowserEgressSupervisor:
         if self.proxy is not None:
             self.proxy.close()
             self.proxy = None
+        state.end_session(
+            self.run_id,
+            status=status
+            if status is not None
+            else (state.PARTIAL if self.attestation is None else None),
+            reason=reason
+            or (
+                "the attested browser session closed"
+                if self.attestation is not None
+                else "the prepared browser boundary was closed"
+            ),
+        )
 
 
 def _safe_slug(value: str) -> str:
@@ -1618,7 +1671,11 @@ def serve_stdio(stdin: Any = None, stdout: Any = None) -> int:
     try:
         launch = supervisor.prepare()
     except (BrowserEgressUnsupported, BrowserEgressFailed) as exc:
-        state.set_failed(str(exc), engagement_id=supervisor.engagement_id)
+        state.set_failed(
+            str(exc),
+            engagement_id=supervisor.engagement_id,
+            run_id=supervisor.run_id,
+        )
         stdout.write(
             json.dumps(
                 {"error": type(exc).__name__, "reason": str(exc), "launch": None}

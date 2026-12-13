@@ -11,6 +11,7 @@ from __future__ import annotations
 import http.server
 import socket
 import socketserver
+import subprocess
 import threading
 from pathlib import Path
 
@@ -29,9 +30,20 @@ from runtime.browser_egress import (
 )
 from runtime.egress_audit import NetworkAuditRecorder
 from runtime.egress_authority import EgressAuthority
-from runtime.egress_report import ENFORCED, build_egress_report, strict_refuses_path
+from runtime.egress_report import (
+    ENFORCED,
+    FAILED,
+    build_egress_report,
+    strict_refuses_path,
+)
 
 ENGAGEMENT = "eng-browser-boundary"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_state_registry(tmp_path, monkeypatch):
+    """Every test gets its own session registry; never the operator's."""
+    monkeypatch.setenv("ARGUS_BROWSER_EGRESS_STATE_DIR", str(tmp_path / "egress-state"))
 
 
 def _serve(handler):
@@ -490,4 +502,253 @@ def test_closed_proxy_leaves_no_egress_path(tmp_path):
         assert _Handler.hits == hits_before
     finally:
         supervisor.close()
+        sentinel.shutdown()
+
+
+# --- enforcement-state lifecycle --------------------------------------------
+
+
+def _fake_browser(profile_dir: str, proxy_url: str) -> subprocess.Popen[str]:
+    """A live process whose argv looks like the managed browser's.
+
+    The state registry verifies liveness; it does not re-verify the argv (that
+    is the attestation's job). This keeps the lifecycle tests browser-free while
+    still exercising real PIDs and real proxy sockets.
+    """
+    import sys
+
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(120)",
+            f"--user-data-dir={profile_dir}",
+            f"--proxy-server={proxy_url}",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _attest_supervisor(supervisor, sentinel, tmp_path):
+    """Prepare, prove the proxy path and finalize against a fake browser."""
+    import json
+
+    launch = supervisor.prepare()
+    browser = _fake_browser(launch.profile_dir, launch.proxy_url)
+    identity = {
+        "pid": browser.pid,
+        "argv": [
+            "fake-chromium",
+            f"--user-data-dir={launch.profile_dir}",
+            f"--proxy-server={launch.proxy_url}",
+        ],
+        "recorded_at": "now",
+    }
+    Path(launch.identity_path).write_text(json.dumps(identity), encoding="utf-8")
+    port = sentinel.server_address[1]
+    _request(
+        int(launch.proxy_url.rsplit(":", 1)[1]),
+        f"GET http://{CANARY_HOST}/__argus_canary__ HTTP/1.1\r\nHost: {CANARY_HOST}\r\n",
+        token=launch.proxy_token,
+    )
+    _request(
+        int(launch.proxy_url.rsplit(":", 1)[1]),
+        f"GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n",
+        token=launch.proxy_token,
+    )
+    attestation = supervisor.finalize()
+    assert attestation.checks["attested"] is True
+    return launch, browser, attestation
+
+
+@pytest.mark.skipif(
+    __import__("platform").system() != "Darwin",
+    reason="Seatbelt is a macOS mechanism",
+)
+def test_successful_attestation_then_normal_shutdown_is_not_enforced(tmp_path):
+    state.reset_state()
+    sentinel = _serve(_Handler)
+    supervisor = BrowserEgressSupervisor(
+        "eng-lifecycle",
+        allowed_targets=[f"http://127.0.0.1:{sentinel.server_address[1]}"],
+        run_root=tmp_path,
+        browser_path="/bin/true",
+        run_id="run-lifecycle-1",
+    )
+    browser = None
+    try:
+        _launch, browser, _attestation = _attest_supervisor(supervisor, sentinel, tmp_path)
+        assert state.current_state().status == ENFORCED
+        report = build_egress_report().for_path("browser")
+        assert report.status == ENFORCED
+        assert report.detail.get("active_sessions") == 1
+
+        supervisor.close()
+
+        assert state.current_state().status != ENFORCED
+        assert build_egress_report().for_path("browser").status != ENFORCED
+        assert state.sessions()[0]["phase"] == state.PHASE_ENDED
+    finally:
+        supervisor.close()
+        if browser is not None:
+            browser.terminate()
+            browser.wait(timeout=5)
+        sentinel.shutdown()
+
+
+@pytest.mark.skipif(
+    __import__("platform").system() != "Darwin",
+    reason="Seatbelt is a macOS mechanism",
+)
+def test_browser_crash_invalidates_the_enforced_state(tmp_path):
+    state.reset_state()
+    sentinel = _serve(_Handler)
+    supervisor = BrowserEgressSupervisor(
+        "eng-crash",
+        allowed_targets=[f"http://127.0.0.1:{sentinel.server_address[1]}"],
+        run_root=tmp_path,
+        browser_path="/bin/true",
+        run_id="run-crash-1",
+    )
+    browser = None
+    try:
+        _launch, browser, _attestation = _attest_supervisor(supervisor, sentinel, tmp_path)
+        assert state.current_state().status == ENFORCED
+        browser.kill()
+        browser.wait(timeout=5)
+        current = state.current_state()
+        assert current.status == FAILED
+        assert current.phase == state.PHASE_LOST
+        assert "browser" in current.reason
+        assert build_egress_report().for_path("browser").status == FAILED
+    finally:
+        supervisor.close()
+        sentinel.shutdown()
+
+
+@pytest.mark.skipif(
+    __import__("platform").system() != "Darwin",
+    reason="Seatbelt is a macOS mechanism",
+)
+def test_lost_supervisor_and_lost_proxy_invalidate_enforcement(tmp_path):
+    state.reset_state()
+    import subprocess
+    import sys
+
+    # A supervisor that is gone: its PID is recorded and then dies.
+    dead_supervisor = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_supervisor.wait(timeout=10)
+    listener = _serve(_Handler)
+    state.record_state(
+        state.BrowserEgressState(
+            status=ENFORCED,
+            mechanism="seatbelt + authorized proxy",
+            reason="test",
+            engagement_id="eng-lost",
+            run_id="run-lost",
+            phase=state.PHASE_ATTESTED,
+            supervisor_pid=dead_supervisor.pid,
+            browser_pid=__import__("os").getpid(),
+            proxy_port=listener.server_address[1],
+        )
+    )
+    assert state.current_state().status == FAILED
+    assert "supervisor" in state.current_state().reason
+
+    # A live supervisor whose proxy no longer accepts connections.
+    live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        state.record_state(
+            state.BrowserEgressState(
+                status=ENFORCED,
+                mechanism="seatbelt + authorized proxy",
+                reason="test",
+                engagement_id="eng-lost",
+                run_id="run-lost-proxy",
+                phase=state.PHASE_ATTESTED,
+                supervisor_pid=live.pid,
+                browser_pid=__import__("os").getpid(),
+                proxy_port=listener.server_address[1],
+            )
+        )
+        assert state.current_state().status == ENFORCED
+        listener.shutdown()
+        listener.server_close()
+        current = state.current_state()
+        assert current.status == FAILED
+        assert "proxy" in current.reason
+    finally:
+        live.terminate()
+        live.wait(timeout=5)
+
+
+@pytest.mark.skipif(
+    __import__("platform").system() != "Darwin",
+    reason="Seatbelt is a macOS mechanism",
+)
+def test_two_simultaneous_sessions_and_a_new_run_afterwards(tmp_path):
+    state.reset_state()
+    sentinel = _serve(_Handler)
+    target = f"http://127.0.0.1:{sentinel.server_address[1]}"
+    first = BrowserEgressSupervisor(
+        "eng-one",
+        allowed_targets=[target],
+        run_root=tmp_path / "one",
+        browser_path="/bin/true",
+        run_id="run-one",
+    )
+    second = BrowserEgressSupervisor(
+        "eng-two",
+        allowed_targets=[target],
+        run_root=tmp_path / "two",
+        browser_path="/bin/true",
+        run_id="run-two",
+    )
+    browsers = []
+    try:
+        _launch, b1, _ = _attest_supervisor(first, sentinel, tmp_path)
+        browsers.append(b1)
+        _launch, b2, _ = _attest_supervisor(second, sentinel, tmp_path)
+        browsers.append(b2)
+        current = state.current_state()
+        assert current.status == ENFORCED
+        assert current.detail["active_sessions"] == 2
+        assert {item["engagement_id"] for item in current.detail["sessions"]} == {
+            "eng-one",
+            "eng-two",
+        }
+
+        # Closing one run must not clear the other's enforcement.
+        first.close()
+        still = state.current_state()
+        assert still.status == ENFORCED
+        assert still.detail["active_sessions"] == 1
+        assert still.detail["sessions"][0]["run_id"] == "run-two"
+
+        second.close()
+        assert state.current_state().status != ENFORCED
+
+        # A new run after a previous successful run is enforced on its own.
+        third = BrowserEgressSupervisor(
+            "eng-three",
+            allowed_targets=[target],
+            run_root=tmp_path / "three",
+            browser_path="/bin/true",
+                run_id="run-three",
+        )
+        try:
+            _launch, b3, _ = _attest_supervisor(third, sentinel, tmp_path)
+            browsers.append(b3)
+            current = state.current_state()
+            assert current.status == ENFORCED
+            assert current.detail["sessions"][0]["run_id"] == "run-three"
+        finally:
+            third.close()
+    finally:
+        first.close()
+        second.close()
+        for browser in browsers:
+            browser.terminate()
+            browser.wait(timeout=5)
         sentinel.shutdown()

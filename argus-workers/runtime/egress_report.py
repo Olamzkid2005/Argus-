@@ -45,6 +45,8 @@ class PathCapability:
     limitations: tuple[str, ...] = ()
     reason: str = ""
     transports: tuple[str, ...] = ()
+    #: Extra facts for this path (for the browser: per-session lifecycle).
+    detail: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -56,6 +58,7 @@ class PathCapability:
             "limitations": list(self.limitations),
             "reason": self.reason,
             "transports": list(self.transports),
+            "detail": dict(self.detail),
         }
 
 
@@ -222,6 +225,12 @@ def _browser_capability() -> PathCapability:
                 "macOS only: the Linux seccomp filter blocks socket creation, which a proxy-routed browser cannot use",
             ),
             transports=("http_proxy",),
+            detail={
+                "active_sessions": current.detail.get("active_sessions", 0),
+                "sessions": current.detail.get("sessions", []),
+                "engagements": current.detail.get("additional_engagements", []),
+                "phase": current.phase,
+            },
         )
     if current.status == browser_state.FAILED:
         return PathCapability(
@@ -235,6 +244,7 @@ def _browser_capability() -> PathCapability:
                 "strict egress refuses browser execution in this state",
             ),
             transports=("http_proxy", "tcp", "dns", "udp"),
+            detail={"phase": current.phase, "run_id": current.run_id},
         )
     if current.status == browser_state.UNSUPPORTED:
         return PathCapability(
@@ -246,6 +256,7 @@ def _browser_capability() -> PathCapability:
             reason=current.reason
             or "this platform offers no Chromium-compatible OS network boundary",
             transports=("http_proxy", "tcp", "dns", "udp"),
+            detail={"phase": current.phase, "platform": platform.system()},
         )
     return PathCapability(
         "browser",
@@ -259,8 +270,15 @@ def _browser_capability() -> PathCapability:
             "route interception is not an OS-level network boundary: a resolution race can still reach another address",
             "durable journal bridge is required before browser execution can be ENFORCED",
             "an environment variable cannot attest enforcement; only a completed runtime attestation can",
+            "a session that has ended, crashed or lost its supervisor/proxy is no longer ENFORCED",
         ),
         transports=("http_proxy", "tcp", "dns", "udp"),
+        detail={
+            "phase": current.phase or "none",
+            "run_id": current.run_id,
+            "active_sessions": current.detail.get("active_sessions", 0),
+            "sessions": current.detail.get("sessions", []),
+        },
     )
 
 
