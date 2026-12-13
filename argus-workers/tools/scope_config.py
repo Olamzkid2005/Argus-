@@ -19,6 +19,7 @@ import ipaddress
 import json
 import os
 import re
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -27,6 +28,135 @@ ALLOWLIST_MODES = frozenset({"allowlist", "enforce"})
 
 #: A network block entry, e.g. ``10.0.0.0/24`` or ``2001:db8::/32``.
 _CIDR_ENTRY = re.compile(r"^\[?[0-9A-Fa-f:.]+\]?/\d{1,3}$")
+
+# ── the persisted authorization record ────────────────────────────────
+#
+# "No scope recorded" and "the recorded scope is unusable" are different
+# answers. Collapsing them into one ``None`` is what let a corrupt record fall
+# through to the environment allowlist / ``ARGUS_ALLOW_UNSCOPED`` and authorize
+# a target the engagement had already restricted. The four states below are the
+# only answers a reader may give, and only ``MISSING`` permits another source.
+
+SCOPE_MISSING = "missing"
+SCOPE_VALID = "valid"
+SCOPE_INVALID = "invalid"
+SCOPE_UNAVAILABLE = "unavailable"
+
+
+def _scope_payload(value: Any) -> tuple[dict | None, str]:
+    """Return ``(payload, error)`` for a raw persisted value.
+
+    ``None`` with an empty error means the value authorizes nothing (absent);
+    ``None`` with an error means it is non-empty but unusable (corrupt).
+    """
+    if value is None or value == "":
+        return None, ""
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "the recorded scope is not valid UTF-8"
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return None, "the recorded scope is not valid JSON"
+    if isinstance(value, dict):
+        if not value:
+            return None, ""
+        if "domains" not in value and "ipRanges" not in value:
+            # Non-empty content that names no scope key is not a scope we
+            # understand. Refusing it is fail-closed; the alternative is
+            # treating unknown content as "no restriction recorded".
+            return None, "the recorded scope object has no domains/ipRanges key"
+        domains = value.get("domains")
+        ip_ranges = value.get("ipRanges")
+        for entry in (domains, ip_ranges):
+            if entry is not None and not isinstance(entry, (list, tuple)):
+                return None, "a recorded scope entry is not a list"
+        if not (domains or ip_ranges):
+            return None, ""
+        return value, ""
+    if isinstance(value, list):
+        if not value:
+            # ``[]`` is the column default: no scope recorded.
+            return None, ""
+        # Migration 022 documents a legacy *list of allowed targets*.
+        domains = [item for item in value if isinstance(item, str) and item.strip()]
+        if not domains:
+            return None, "the recorded scope list contains no usable target"
+        return {"domains": domains, "ipRanges": []}, ""
+    return None, f"the recorded scope has unsupported type {type(value).__name__}"
+
+
+@dataclass(frozen=True)
+class PersistedScope:
+    """Typed answer to "what did the engagement record authorize?".
+
+    ``missing``
+        No record, or a record that authorizes nothing (``NULL``/``[]``/empty
+        object). Another source may legitimately apply.
+    ``valid``
+        A usable scope. This is the authoritative answer and it outranks every
+        environment source.
+    ``invalid``
+        A non-empty value that cannot be read as a scope. Corruption, not
+        absence: callers must deny. See :attr:`denies`.
+    ``unavailable``
+        The record could not be read at all (database outage). Deny as well.
+    """
+
+    status: str
+    scope: dict = field(default_factory=dict)
+    error: str = ""
+
+    @property
+    def missing(self) -> bool:
+        return self.status == SCOPE_MISSING
+
+    @property
+    def valid(self) -> bool:
+        return self.status == SCOPE_VALID
+
+    @property
+    def invalid(self) -> bool:
+        return self.status == SCOPE_INVALID
+
+    @property
+    def unavailable(self) -> bool:
+        return self.status == SCOPE_UNAVAILABLE
+
+    @property
+    def denies(self) -> bool:
+        """Whether this answer forbids every target regardless of overrides."""
+        return self.status in (SCOPE_INVALID, SCOPE_UNAVAILABLE)
+
+    def as_scope(self) -> dict | None:
+        """The scope for a ``valid`` answer, else ``None``.
+
+        Never returns a value for an invalid/unavailable record: a caller that
+        only wants an optional scope must deny when this is ``None`` *and*
+        :attr:`denies` is set.
+        """
+        return self.scope if self.status == SCOPE_VALID else None
+
+
+MISSING_SCOPE = PersistedScope(SCOPE_MISSING)
+
+
+def parse_persisted_scope(value: Any) -> PersistedScope:
+    """Classify one raw persisted ``authorized_scope`` value.
+
+    The single parser for the column and both legacy metadata keys, so every
+    reader reaches the same answer. An empty value is ``missing``; a non-empty
+    value that cannot be interpreted is ``invalid`` and must deny.
+    """
+    payload, error = _scope_payload(value)
+    if payload is not None:
+        return PersistedScope(SCOPE_VALID, payload)
+    if error:
+        return PersistedScope(SCOPE_INVALID, error=error)
+    return MISSING_SCOPE
 
 
 def normalize_scope(scope: Any) -> dict:

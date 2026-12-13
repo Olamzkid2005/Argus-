@@ -29,6 +29,7 @@ import { PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { Log } from "@opencode-ai/core/util/log"
 import { MessageV2 } from "./message-v2"
+import { reconcileInterruptedToolParts } from "./interrupted-parts"
 import type { InstanceContext } from "../project/instance-context"
 import { InstanceState } from "@/effect/instance-state"
 import { Snapshot } from "@/snapshot"
@@ -39,7 +40,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 import type { Provider } from "@/provider/provider"
 import { Permission } from "@/permission"
 import { Global } from "@opencode-ai/core/global"
-import { Effect, Layer, Option, Context, Schema, Types } from "effect"
+import { Cause, Effect, Layer, Option, Context, Schema, Types } from "effect"
 import { AbsolutePath, NonNegativeInt, optionalOmitUndefined } from "@opencode-ai/core/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -543,6 +544,22 @@ export const layer: Layer.Layer<
     const background = yield* BackgroundJob.Service
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
+
+    // BUG-005: a run killed mid-subagent left its tool parts as `running` in the
+    // store, with no owner and no way for the UI to tell them from live work.
+    // The process that started them is gone (they predate this layer), so mark
+    // them interrupted once before any session can be opened. Failure is logged
+    // and never blocks startup: a repair that cannot run must not stop the app.
+    yield* reconcileInterruptedToolParts().pipe(
+      Effect.tap((repaired) =>
+        Effect.sync(() => {
+          if (repaired.length > 0) log.info("interrupted tool parts repaired", { count: repaired.length })
+        }),
+      ),
+      Effect.catchCause((cause: Cause.Cause<never>) =>
+        Effect.sync(() => log.warn("interrupted tool part repair failed", { cause: Cause.squash(cause) })),
+      ),
+    )
 
     const locationForSession = Effect.fnUntraced(function* (sessionID: SessionID) {
       const row = yield* db

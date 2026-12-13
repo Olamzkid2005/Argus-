@@ -10,6 +10,19 @@ import logging
 
 from config.constants import HARD_TIMEOUT_SECONDS
 
+# The typed authority model lives with the other scope parsing so the column
+# and both legacy metadata keys have exactly one interpreter. Re-exported here
+# because every caller historically imported the parser from this module.
+from tools.scope_config import (  # noqa: F401 - re-exported for callers/tests
+    MISSING_SCOPE,
+    SCOPE_INVALID,
+    SCOPE_MISSING,
+    SCOPE_UNAVAILABLE,
+    SCOPE_VALID,
+    PersistedScope,
+    parse_persisted_scope,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -79,50 +92,102 @@ class EngagementService:
             return "failed"
 
     @staticmethod
-    def load_authorized_scope(engagement_id: str) -> dict | None:
-        """Load the authorized scope from the engagement record.
+    def load_authorized_scope_record(engagement_id: str) -> PersistedScope:
+        """Read the engagement's authorization record with its disposition.
 
-        The scope is stored inside the ``metadata`` JSONB column as
-        ``metadata->>'authorized_scope'`` (a JSON string of the form
-        ``{"domains": [...], "ipRanges": [...]}``).
+        This is the reader every scope decision must use: it distinguishes a
+        record that authorizes nothing (``missing``) from one that cannot be
+        read (``invalid``/``unavailable``). Only ``missing`` may fall through to
+        the environment allowlist; a corrupt or unreadable record must deny, or
+        ``ARGUS_ALLOW_UNSCOPED`` would silently replace a restriction the
+        engagement already recorded.
 
-        Returns the parsed scope dict or ``None`` if the engagement
-        has no explicit scope configured.
+        Precedence is the authoritative column (migration 022), then
+        ``metadata.authorized_scope``, then ``metadata._authorized_scope``. A
+        corrupt authoritative column is reported as ``invalid`` rather than
+        skipping ahead to a legacy key: the newer value is the one an operator
+        last set, so quietly honouring an older one would be a stale
+        authorization.
 
-        A local engagement id (``ENG-mx4emgog-27``, minted by the CLI and stored
-        in the TypeScript SQLite database) cannot name a PostgreSQL row, so the
-        query is not attempted: it was 61 failed round-trips per run, each one
-        logged as a scope-load failure. Returning ``None`` is the same answer a
-        missing row gives, and every caller already falls back to the published
-        run scope / environment allowlist — scope enforcement is unchanged.
+        A local engagement id (``ENG-mx4emgog-27``, minted by the CLI into the
+        TypeScript SQLite database) cannot name a PostgreSQL row, so no query is
+        attempted and the answer is ``missing`` — the local run scope then
+        applies exactly as before.
         """
+        import os
+
         from utils.validation import is_uuid
 
         if not is_uuid(engagement_id):
-            return None
+            return MISSING_SCOPE
+
+        # No PostgreSQL is configured: this deployment keeps its state in SQLite
+        # (local/offline runs) and therefore has no engagement record to read.
+        # That is a known absence — the published run scope applies — not an
+        # outage, which would deny every local run and every tool that asks the
+        # engagement policy.
+        if not os.getenv("DATABASE_URL"):
+            return MISSING_SCOPE
 
         from database.connection import db_cursor
+
+        # Local mode keeps its state in SQLite and has no PostgreSQL engagement
+        # by design. That is a known absence (the published run scope applies),
+        # not an outage: treating it as `unavailable` would deny every local run
+        # and deny the legacy engagement policy its scope-derived rules.
+        try:
+            from database.connection import local_mode_active
+
+            if local_mode_active():
+                return MISSING_SCOPE
+        except Exception:  # noqa: BLE001 - an unreadable flag is not a decision
+            pass
 
         try:
             with db_cursor() as cursor:
                 cursor.execute(
-                    "SELECT metadata->>'authorized_scope' FROM engagements WHERE id = %s",
+                    "SELECT authorized_scope, "
+                    "metadata->>'authorized_scope', "
+                    "metadata->>'_authorized_scope' "
+                    "FROM engagements WHERE id = %s",
                     (engagement_id,),
                 )
                 row = cursor.fetchone()
-                if row and row[0]:
-                    import json
-
-                    scope_str = row[0]
-                    if isinstance(scope_str, str):
-                        return json.loads(scope_str)
-                    return dict(scope_str)
-                return None
         except Exception as e:
             from database.connection import log_db_skip
 
             log_db_skip(logger, f"Failed to load authorized_scope for {engagement_id}", e)
-            return None
+            return PersistedScope(SCOPE_UNAVAILABLE, error=str(e))
+
+        if not row:
+            return MISSING_SCOPE
+
+        for value in row:
+            record = parse_persisted_scope(value)
+            if record.valid:
+                return record
+            if record.invalid:
+                # Corruption in a higher-precedence location stops here rather
+                # than falling through to a lower one.
+                logger.warning(
+                    "Engagement %s has an unusable authorized scope: %s",
+                    engagement_id,
+                    record.error,
+                )
+                return record
+        return MISSING_SCOPE
+
+    @staticmethod
+    def load_authorized_scope(engagement_id: str) -> dict | None:
+        """The scope dict, or ``None`` when there is no usable scope.
+
+        Compatibility projection of :meth:`load_authorized_scope_record` for
+        callers that treat ``None`` as "do not run". A corrupt or unreadable
+        record also returns ``None`` here — but a caller that can continue after
+        ``None`` (there are none left in the scope gate) must use the record API
+        instead, or it would turn corruption into "no restriction recorded".
+        """
+        return EngagementService.load_authorized_scope_record(engagement_id).as_scope()
 
     @staticmethod
     def store_scope_config(engagement_id: str, scope_config: dict, repo=None) -> None:

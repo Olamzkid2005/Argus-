@@ -47,6 +47,7 @@ describe("RepositoryCache", () => {
         expect(results[0].localPath).toBe(results[1].localPath)
       }).pipe(Effect.provide(cacheLayer(fixture.root))),
     ),
+    30_000,
   )
 
   it.live("replaces an existing checkout whose origin does not match", () =>

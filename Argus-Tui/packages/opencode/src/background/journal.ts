@@ -1,6 +1,9 @@
 import { Database } from "@opencode-ai/core/database/database"
-import { execFileSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import {
+  pidAlive,
+  processAlive,
+  processStartFingerprint,
+} from "@opencode-ai/core/util/process-identity"
 import { and, asc, eq, inArray, isNull, lt } from "drizzle-orm"
 import { Cause, Context, Effect, Layer, Schedule } from "effect"
 import { Identifier } from "@/id/id"
@@ -295,66 +298,11 @@ export function sanitizeMetadata(value: unknown): Record<string, unknown> | unde
 }
 
 /**
- * A pid is alive when signal 0 succeeds, or fails with EPERM (the process
- * exists but belongs to someone else). ESRCH means it is gone.
+ * Process identity is owned by the core module so the session store and the job
+ * journal use one implementation. Re-exported here because these names are part
+ * of this module's public API (tests and callers import them from the journal).
  */
-export function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM"
-  }
-}
-
-/**
- * Platform start fingerprint for a pid. A pid alone is not an identity: after
- * the owner dies the OS can reuse the number for an unrelated process. Pairing
- * the pid with its start time lets recovery tell the two apart.
- *
- * - Linux: `/proc/<pid>/stat` field 22 (starttime, clock ticks since boot).
- * - macOS: `ps -p <pid> -o lstart=` (second granularity).
- *
- * Returns undefined when the platform cannot report it.
- */
-export function processStartFingerprint(pid: number): string | undefined {
-  if (!Number.isInteger(pid) || pid <= 0) return undefined
-  try {
-    if (process.platform === "linux") {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
-      const end = stat.lastIndexOf(")")
-      const fields = stat
-        .slice(end + 2)
-        .trim()
-        .split(/\s+/)
-      const start = fields[19]
-      return start === undefined ? undefined : `linux:${start}`
-    }
-    if (process.platform === "darwin") {
-      const output = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim()
-      return output.length === 0 ? undefined : `darwin:${output}`
-    }
-  } catch {
-    return undefined
-  }
-  return undefined
-}
-
-/**
- * Liveness that also rejects a reused pid. A missing stored fingerprint (legacy
- * row) or an unreadable current one falls back to pid liveness — the safe
- * direction is leaving a possibly-live owner untouched, never replaying it.
- */
-export function processAlive(pid: number, start?: string): boolean {
-  if (!pidAlive(pid)) return false
-  if (start === undefined) return true
-  const current = processStartFingerprint(pid)
-  return current === undefined || current === start
-}
+export { pidAlive, processAlive, processStartFingerprint }
 
 const TERMINAL: JobStatus[] = ["completed", "failed", "cancelled"]
 
