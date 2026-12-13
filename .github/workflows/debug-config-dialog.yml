@@ -11,9 +11,11 @@ jobs:
       - name: Install dependencies
         working-directory: Argus-Tui
         run: bun install
-      - name: Run only the config dialog tests
+      - name: Run argus unit suite on linux
         working-directory: Argus-Tui/packages/opencode
         run: |
-          echo "TERM=$TERM CI=$CI TTY=$(tty || true)"
-          bun --version
-          bun test --timeout 60000 test/argus/unit/tui/config-dialog.test.tsx 2>&1 | tail -100
+          bun test --timeout 30000 test/argus/ > /tmp/unit.log 2>&1
+          code=$?
+          tail -5 /tmp/unit.log
+          grep -E '^\(fail\)' /tmp/unit.log | head -20 || true
+          exit $code
