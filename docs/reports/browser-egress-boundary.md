@@ -18,6 +18,7 @@ Worktree: `.worktrees/browser-egress-boundary`
 | `runtime/browser_egress_state.py` | Per-session lifecycle registry: prepared / attested / ended / failed, with supervisor, browser and proxy liveness checked on read. |
 | `runtime/strict_mode.py` | The one strict-egress decision (environment, then the `STRICT_EGRESS` flag), fail-closed when unreadable. |
 | `argus/browser/engagement-egress.ts` | Production scope resolution and the managed confined session used by the `verify` command and the workflow runner. |
+| `argus/shared/target-validator.ts` `authorizeTarget()` | The operator's authorization decision, extracted from `validateTarget()` so the browser resolver and target validation cannot disagree. |
 | `aee/target_egress.py` | Not adapted directly: its mechanism is pre-connected `AF_UNIX` socketpairs plus a Seccomp/Seatbelt deny-all, which Chromium cannot use. Its *Seatbelt profile style* and confined-probe technique were reused, and its `confinement_kind()` remains the platform capability source. |
 | `argus/browser/scope-guard.ts` | Unchanged. Still the request-level (Playwright) guard; now explicitly not presented as a network boundary. |
 | Browser verifiers (`bola`, `priv-esc`, `xss`, …) | Unchanged. No isolated-session or pre-navigation instrumentation was removed. |
@@ -342,11 +343,57 @@ to the same resolver, so the workers and the browser cannot disagree.
 
 | Suite | Result |
 |---|---|
-| Browser boundary Python (proxy authorization, CONNECT, methods, attestation, lifecycle) | 48 passed |
+| Browser boundary Python (proxy authorization, CONNECT, methods, attestation, lifecycle, identity) | 51 passed |
+| Browser scope resolver + caller-override integration (TS) | 15 passed |
 | Strict-mode Python | 21 passed |
-| Python egress/scope/policy regression (14 files) | 347 passed |
+| Python egress/scope/policy regression (14 files) | 350 passed |
 | Python tool runner / verification agent / grouping (4 files) | 67 passed |
 | Real-Chromium adversarial suite | 11 passed |
-| TS browser unit + verify/workflow/CLI + production integration (25 files) | 334 passed |
+| TS browser unit + verify/workflow/CLI + production integration (26 files) | 342 passed |
+| TS target-validator / scope-resolution / tool scope (5 files) | 104 passed |
 | MCP | 45 passed |
 | Typecheck / ruff / oxlint | clean / clean / 0 errors |
+
+### 12.7 The browser resolver uses the validator's authorization decision
+
+`resolveBrowserScope()` previously authorized the target only when the configured
+mode was `allowlist`. `TargetValidator.validateTarget()`, however, also rejects a
+nonmatching target when `allowed_targets` is non-empty in `warn` and `open` mode.
+The resolver could therefore add the engagement target's `host:port` entry for a
+target the validator would refuse.
+
+The static half of `validateTarget()` (length, scheme, fail-closed, blocked,
+allowlist) is now `TargetValidator.authorizeTarget()`, with no network I/O.
+`validateTarget()` calls it and adds the DNS reachability note; the browser
+resolver calls the same method before `hostEntryFor()` is computed. The rule is
+now one rule:
+
+* `fail_closed` denies every browser target;
+* a blocked pattern always wins, even when the target also matches the allowlist;
+* `allowlist` mode denies non-matches, and a configured-but-empty list denies all;
+* `warn` and `open` deny non-matches when a non-empty allowlist exists, matching
+  the existing validator behaviour (no validator semantics were changed);
+* an unconfigured scope keeps its legacy fail-open behaviour.
+
+A denied target never reaches the final entry list: the resolver throws before
+`hostEntryFor()` runs, so neither the supervisor nor the engine is given an
+entry for it. `verifyCommand` and `WorkflowRunner.verifyEngagement` both send
+their `targetUrl` override through this resolver, and tests prove an override
+outside the allowlist is refused before a browser session is opened.
+
+### 12.8 Session identity, not just PID and port liveness
+
+PID existence and a successful TCP connect to the recorded port can both survive
+reuse: a recycled PID or an unrelated service on the port would keep an old
+session `ENFORCED`. The registry now records:
+
+* `supervisor_start` / `browser_start`, the process creation time (Linux
+  `/proc/<pid>/stat`, macOS `ps -p <pid> -o lstart=`), compared on every read;
+* `proxy_marker`, a random per-run value the proxy returns from its health
+  endpoint only when the probe presents that marker.
+
+A mismatch demotes the session to `FAILED`/`lost` with a specific reason. The
+marker is a liveness capability, not an authorization secret: it never grants
+egress, and health has no egress effect. When a token is unavailable (older
+record, unsupported host) the existing PID/port checks still apply, so the check
+degrades to the previous evidence rather than claiming more.
