@@ -21,6 +21,7 @@ import { parse as YAML } from "yaml"
 import { resolve } from "dns/promises"
 import { isIP } from "net"
 import { projectConfigPath, userConfigPath } from "../config/paths"
+import { cidrMatches } from "./ip-cidr"
 
 /* ── Types ─────────────────────────────────────────────────────────── */
 
@@ -439,15 +440,18 @@ export class TargetValidator {
 
     // DNS reachability check (informational — does not block)
     const hostname = this.extractHostname(target)
+    const literal = hostname.startsWith("[") && hostname.endsWith("]")
+      ? hostname.slice(1, -1)
+      : hostname
     let dnsReachable = false
     // A literal address has nothing to resolve, and dns.resolve() rejects
     // literals — which reported a perfectly reachable loopback target as
     // "DNS resolution failed" on every IP-scoped run.
-    if (isIP(hostname)) {
+    if (isIP(literal)) {
       dnsReachable = true
     } else {
       try {
-        await resolve(hostname)
+        await resolve(literal)
         dnsReachable = true
       } catch {
         dnsReachable = false
@@ -542,7 +546,12 @@ export class TargetValidator {
    */
   private matchesTargetOrHost(target: string, pattern: string): boolean {
     if (this.matchesGlob(target, pattern)) return true
-    if (this.matchesGlob(this.extractHostname(target), pattern)) return true
+    const hostname = this.extractHostname(target)
+    if (this.matchesGlob(hostname, pattern)) return true
+    // CIDR entries are address ranges, not globs: a bare IPv4 literal is
+    // normalized to /32 by the TUI, and the workers match these with
+    // `_match_cidr`. Without this a CIDR grant could never be satisfied.
+    if (cidrMatches(pattern, hostname)) return true
     // A port-scoped host grant (`app.example:443`) is a distinct permission
     // kind in the workers' authority. Matching it against the host alone could
     // never satisfy it, and matching it against the whole URL could never
@@ -571,11 +580,17 @@ export class TargetValidator {
   }
 
   private extractHostname(target: string): string {
-    // Strip protocol
-    let hostname = target.replace(/^https?:\/\//, "").replace(/^ftp:\/\//, "")
-    // Strip path/port
-    hostname = hostname.split("/")[0].split(":")[0]
-    return hostname
+    // Strip the scheme, then read the authority before any path/query/fragment.
+    const authority = target
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .split(/[/?#]/, 1)[0]
+    // A bracketed IPv6 literal keeps its brackets; splitting on ":" would
+    // truncate it to "[".
+    if (authority.startsWith("[")) {
+      const end = authority.indexOf("]")
+      if (end !== -1) return authority.slice(0, end + 1).toLowerCase()
+    }
+    return authority.split(":")[0].replace(/\.$/, "").toLowerCase()
   }
 
   /**

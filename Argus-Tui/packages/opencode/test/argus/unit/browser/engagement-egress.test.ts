@@ -223,6 +223,38 @@ describe("authoritative browser scope", () => {
     expect(scope.authorization).toBe("unconfigured-target")
   })
 
+  test("an IPv6 host-and-port grant is passed through and authorizes its tunnel", () => {
+    process.env.ARGUS_SCOPE_MODE = "allowlist"
+    process.env.ARGUS_ALLOWED_TARGETS = "[2001:db8::1]:8443"
+    const scope = resolveBrowserScope("eng-1", "https://[2001:db8::1]:8443/")
+    expect(scope.origin).toBe("https://[2001:db8::1]:8443")
+    expect(scope.allowedTargets).toEqual(["[2001:db8::1]:8443"])
+    expect(scope.tunnelGrant).toBe("[2001:db8::1]:8443")
+    // The same host on another port is not covered by the port-scoped grant.
+    expect(() => resolveBrowserScope("eng-1", "https://[2001:db8::1]/")).toThrow(
+      /not authorized by the operator's allowlist/,
+    )
+  })
+
+  test("an IPv6 CIDR grant authorizes a tunnel inside its range", () => {
+    process.env.ARGUS_SCOPE_MODE = "allowlist"
+    process.env.ARGUS_ALLOWED_TARGETS = "2001:db8::/32"
+    const scope = resolveBrowserScope("eng-1", "https://[2001:db8::5]/")
+    expect(scope.allowedTargets).toEqual(["2001:db8::/32"])
+    expect(scope.tunnelGrant).toBe("2001:db8::/32")
+    expect(() => resolveBrowserScope("eng-1", "https://[2001:db9::5]/")).toThrow(
+      /not authorized by the operator's allowlist/,
+    )
+  })
+
+  test("an IPv4 CIDR grant is honored by the validator and the tunnel check", () => {
+    process.env.ARGUS_SCOPE_MODE = "allowlist"
+    process.env.ARGUS_ALLOWED_TARGETS = "127.0.0.0/8"
+    const scope = resolveBrowserScope("eng-1", "http://127.0.0.1:8899/")
+    expect(scope.tunnelGrant).toBe("127.0.0.0/8")
+    expect(scope.allowedTargets).toEqual(["127.0.0.0/8"])
+  })
+
   test("the strict decision is the shared one, including the flag store", () => {
     process.env.ARGUS_SCOPE_MODE = "warn"
     expect(resolveBrowserScope("eng-1", "http://app.example").strict).toBe(false)

@@ -126,6 +126,44 @@ describe("parseOrigin", () => {
   })
 })
 
+describe("IPv6 scope entries", () => {
+  test("bracketed host and host:port entries parse and match", async () => {
+    const { parseScopeRule, parseOrigin, ruleAuthorizes } = await import(
+      "../../../../src/argus/browser/scope-guard"
+    )
+    const host = parseScopeRule("[2001:DB8::1]")
+    expect(host).toEqual({
+      kind: "host",
+      entry: "[2001:DB8::1]",
+      host: "[2001:db8::1]",
+      port: null,
+    })
+    const hostPort = parseScopeRule("[2001:db8::1]:8443")
+    expect(hostPort).toEqual({
+      kind: "host",
+      entry: "[2001:db8::1]:8443",
+      host: "[2001:db8::1]",
+      port: 8443,
+    })
+    expect(ruleAuthorizes(hostPort!, parseOrigin("https://[2001:db8::1]:8443/"))).toBe(true)
+    expect(ruleAuthorizes(hostPort!, parseOrigin("https://[2001:db8::1]/"))).toBe(false)
+    expect(ruleAuthorizes(host!, parseOrigin("http://[2001:db8::1]:8080/"))).toBe(true)
+  })
+
+  test("malformed brackets are rejected instead of guessed", async () => {
+    const { parseScopeRule } = await import("../../../../src/argus/browser/scope-guard")
+    for (const bad of [
+      "[2001:db8::1",
+      "[2001:db8::1]x",
+      "[2001:db8::1]:",
+      "[2001:db8::1]:99999",
+      "*.[2001:db8::1]",
+    ]) {
+      expect(parseScopeRule(bad)).toBeNull()
+    }
+  })
+})
+
 describe("BrowserScope", () => {
   test("an origin entry does not authorize another scheme, port or sibling origin", async () => {
     const { BrowserScope } = await import("../../../../src/argus/browser/scope-guard")

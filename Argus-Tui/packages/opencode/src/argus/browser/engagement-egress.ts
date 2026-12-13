@@ -30,7 +30,7 @@ import {
   parseScopeRule,
   type ParsedOrigin,
 } from "./scope-guard"
-import { isIP } from "node:net"
+import { cidrMatches } from "../shared/ip-cidr"
 import { resolveStrictEgress } from "./strict-mode"
 import { getTargetValidator } from "../shared/target-validator"
 
@@ -103,26 +103,6 @@ export function hostEntryFor(origin: ParsedOrigin): string {
   return `${host}:${origin.port}`
 }
 
-function ipv4ToInt(address: string): number {
-  return address
-    .split(".")
-    .reduce((value, part) => ((value << 8) + Number(part)) >>> 0, 0)
-}
-
-/** CIDR entries are scheme-agnostic in the workers' authority. */
-function cidrMatches(entry: string, host: string): boolean {
-  const slash = entry.lastIndexOf("/")
-  if (slash === -1) return false
-  const network = entry.slice(0, slash).trim()
-  const bitsText = entry.slice(slash + 1).trim()
-  if (!/^\d+$/.test(bitsText)) return false
-  const bits = Number(bitsText)
-  if (bits < 0 || bits > 32) return false
-  if (isIP(network) !== 4 || isIP(host) !== 4) return false
-  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0
-  return (ipv4ToInt(host) & mask) === (ipv4ToInt(network) & mask)
-}
-
 /**
  * Whether one operator entry can authorize an opaque CONNECT tunnel to
  * `host:port`.
@@ -155,7 +135,11 @@ function ruleAuthorizesHost(
   host: string,
   port: number,
 ): boolean {
-  let hostMatches = ruleHost === host
+  // IPv6 literals are stored bracketed by the URL parser but may be written
+  // either way in a scope entry; compare the address, not the brackets.
+  const bare = (value: string) =>
+    value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value
+  let hostMatches = bare(ruleHost).toLowerCase() === bare(host).toLowerCase()
   if (!hostMatches && ruleHost.startsWith("*.")) {
     const suffix = ruleHost.slice(1)
     if (host.endsWith(suffix)) {
