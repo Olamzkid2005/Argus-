@@ -160,6 +160,13 @@ describe("JSON-shaped content", () => {
     expect(redactText('{"api_token":"synthetic-api-token"}')).toBe('{"api_token":"__REDACTED__"}')
   })
 
+  test("masks unquoted credential members in JavaScript-shaped output", () => {
+    expect(redactText('{"api_key": abc123}')).toBe('{"api_key": __REDACTED__}')
+    expect(redactText('{"password": synthetic, "user": operator}')).toBe(
+      '{"password": __REDACTED__, "user": operator}',
+    )
+  })
+
   test("masks nested credential objects", () => {
     expect(redactText('{"nested":{"credentials":{"password":"synthetic","username":"operator"}}}')).toBe(
       '{"nested":{"credentials":{"password":"__REDACTED__","username":"operator"}}}',

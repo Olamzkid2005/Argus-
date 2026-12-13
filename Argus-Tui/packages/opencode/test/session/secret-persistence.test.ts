@@ -156,7 +156,7 @@ function persist() {
   })
 }
 
-function rawColumn(id: string, column: "title" | "revert" | "share_url") {
+function rawColumn(id: string, column: "title" | "revert" | "share_url" | "summary_diffs") {
   return Effect.gen(function* () {
     const { db } = yield* Database.Service
     const rows = (yield* db.all(
@@ -366,6 +366,12 @@ describe("session secret redaction at persistence", () => {
         title: `Rotate the leaked token ${API_KEY}`,
         version: "0.0.0",
         time: { created: 1, updated: 2 },
+        summary: {
+          additions: 1,
+          deletions: 0,
+          files: 1,
+          diffs: [{ file: "deploy/.env", patch: REVERT_DIFF, additions: 1, deletions: 0 }],
+        },
         revert: { messageID: assistantID, snapshot: "import-snapshot-ref", diff: REVERT_DIFF },
       } as unknown as Session.Info
 
@@ -375,6 +381,8 @@ describe("session secret redaction at persistence", () => {
       expect(yield* rawColumn(importedID, "title")).toMatch(/__REDACTED/)
       expect(yield* rawColumn(importedID, "revert")).not.toContain(DB_PASSWORD)
       expect(yield* rawColumn(importedID, "revert")).toContain("import-snapshot-ref")
+      expect(yield* rawColumn(importedID, "summary_diffs")).not.toContain(DB_PASSWORD)
+      expect(yield* rawColumn(importedID, "summary_diffs")).toContain("deploy/.env")
 
       const message = importMessageData({ ...assistantInfo(), id: MessageID.make("msg_secret_import") })
       yield* db

@@ -75,7 +75,7 @@ const RULES: ReadonlyArray<Rule> = [
   // where the structure was serialized before redaction could see it.
   {
     kind: "structured-credential",
-    pattern: /((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,{}[]\s]+)/g,
+    pattern: /((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,{}\[\]\s]+)/g,
     replacement: (match, prefix, value) => {
       if (!isSensitiveKey(keyFromMember(prefix))) return match
       return prefix + maskValue(value)

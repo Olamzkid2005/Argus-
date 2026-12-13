@@ -26,6 +26,9 @@ export function importSessionRow(info: Session.Info) {
   return {
     ...Session.toRow(info),
     title: redactValue(info.title),
+    // A summary diff is Git patch text and can quote a credential from an
+    // edited file. It is a session persistence surface like the revert diff.
+    summary_diffs: info.summary?.diffs ? redactValue([...info.summary.diffs]) : undefined,
     metadata: info.metadata === undefined ? undefined : redactValue(info.metadata),
     revert: info.revert ? redactValue(info.revert) : null,
   }
