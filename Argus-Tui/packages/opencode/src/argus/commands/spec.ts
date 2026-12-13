@@ -91,10 +91,10 @@ export async function specCommand(
   const db = localDb && !process.env.DATABASE_URL ? ["--db", localDb] : []
   // Name the run's engagement when the operator did not. The catalogue is
   // still read per tenant — this only supplies the id, never a global read.
-  const tenant = tokens.includes("--engagement-id") ? [] : (() => {
-    const id = runEngagementId()
-    return id ? ["--engagement-id", id] : []
-  })()
+  const suppliedTenant = tokens.includes("--engagement-id")
+  const runTenant = suppliedTenant ? "" : runEngagementId()
+  const tenant = suppliedTenant || !runTenant ? [] : ["--engagement-id", runTenant]
+  const hasTenant = suppliedTenant || !!runTenant
   const argv = ["-m", "cli.main", "spec", action, "--json", ...local, ...db, ...tenant, ...tokens.slice(1)]
   try {
     const output = await execPython(python, argv)
@@ -129,8 +129,16 @@ export async function specCommand(
     }
     return lines.join("\n")
   } catch (error) {
-    // The CLI reports the useful reason (missing tenant, unavailable store)
-    // on its own; surface it instead of pretending the catalogue is empty.
-    return `SPEC unavailable: ${error instanceof Error ? error.message : String(error)}`
+    const message = error instanceof Error ? error.message : String(error)
+    // A fresh installation has no engagement yet, so the CLI cannot select a
+    // tenant. That is not a backend failure: tell the operator what to do.
+    if (!hasTenant && message.includes("tenant context")) {
+      return (
+        "No SPEC experiences yet: no engagement is active. " +
+        "Run /assess <target> first, or pass /spec list --engagement-id <id>."
+      )
+    }
+    // Other failures keep the CLI's own reason (unavailable store, bad id).
+    return `SPEC unavailable: ${message}`
   }
 }

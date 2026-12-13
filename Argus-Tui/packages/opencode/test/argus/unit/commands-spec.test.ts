@@ -90,14 +90,23 @@ describe("/spec command", () => {
     expect(output).toContain("reusable verified procedures: 2")
   })
 
-  it("surfaces the CLI's failure reason instead of pretending it is empty", async () => {
+  it("explains that no engagement exists instead of reporting a backend failure", async () => {
     setSpecExecutor(async () => {
       throw new Error("a tenant context is required")
     })
     const output = await specCommand("list", "/usr/bin/python3")
+    expect(output).toContain("No SPEC experiences yet")
+    expect(output).toContain("/assess")
+    expect(output).not.toContain("SPEC unavailable")
+  })
+
+  it("surfaces the CLI's failure reason when an engagement id was supplied", async () => {
+    setSpecExecutor(async () => {
+      throw new Error("a tenant context is required")
+    })
+    const output = await specCommand("list --engagement-id BAD", "/usr/bin/python3")
     expect(output).toContain("SPEC unavailable")
     expect(output).toContain("tenant")
-    expect(output).not.toContain("No experiences")
   })
 
   it("rejects unknown actions with usage", async () => {
