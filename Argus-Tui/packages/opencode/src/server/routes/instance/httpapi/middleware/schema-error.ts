@@ -2,6 +2,7 @@ import { Effect } from "effect"
 import { HttpServerResponse } from "effect/unstable/http"
 import { HttpApiMiddleware } from "effect/unstable/httpapi"
 import * as Log from "@opencode-ai/core/util/log"
+import { ConfigRedact } from "@opencode-ai/core/v1/config/redact"
 import { InvalidRequestError } from "../errors"
 
 const log = Log.create({ service: "server" })
@@ -26,7 +27,11 @@ export class SchemaErrorMiddleware extends HttpApiMiddleware.Service<SchemaError
 ) {}
 
 export const schemaErrorLayer = HttpApiMiddleware.layerSchemaErrorTransform(SchemaErrorMiddleware, (error, context) => {
-  const reason = truncateReason(error.cause.message)
+  // A rejected /config payload *is* configuration: Effect's reason quotes the received
+  // value, so echoing it would return (and log) the API keys and secrets the caller just
+  // submitted. Other endpoints keep the truncated reason so field paths stay visible.
+  const configPayload = context.endpoint.path.startsWith("/config")
+  const reason = configPayload ? ConfigRedact.redactMessage(error.cause.message) : truncateReason(error.cause.message)
   log.warn("schema rejection", { kind: error.kind, reason })
   if (context.endpoint.path.startsWith("/api/")) {
     return Effect.fail(
