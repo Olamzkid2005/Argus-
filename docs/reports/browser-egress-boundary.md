@@ -343,14 +343,14 @@ to the same resolver, so the workers and the browser cannot disagree.
 
 | Suite | Result |
 |---|---|
-| Browser boundary Python (proxy authorization, CONNECT, methods, attestation, lifecycle, identity) | 51 passed |
-| Browser scope resolver + caller-override integration (TS) | 15 passed |
+| Browser boundary Python (proxy authorization, CONNECT, methods, attestation, lifecycle, identity, grant limits) | 53 passed |
+| Browser scope resolver + caller-override integration (TS) | 20 + 4 passed |
 | Strict-mode Python | 21 passed |
-| Python egress/scope/policy regression (14 files) | 350 passed |
+| Python egress/scope/policy regression (14 files) | 352 passed |
 | Python tool runner / verification agent / grouping (4 files) | 67 passed |
-| Real-Chromium adversarial suite | 11 passed |
-| TS browser unit + verify/workflow/CLI + production integration (26 files) | 342 passed |
-| TS target-validator / scope-resolution / tool scope (5 files) | 104 passed |
+| Python generated-tool verification (all tools) | 543 passed, 52 skipped, 2 order-dependent failures in the full file; every pip-audit test passes in isolation |
+| Real-Chromium adversarial suite (including a host-grant session) | 12 passed |
+| TS browser unit + verify/workflow/CLI + production integration (29 files) | 428 passed |
 | MCP | 45 passed |
 | Typecheck / ruff / oxlint | clean / clean / 0 errors |
 
@@ -397,3 +397,83 @@ marker is a liveness capability, not an authorization secret: it never grants
 egress, and health has no egress effect. When a token is unavailable (older
 record, unsupported host) the existing PID/port checks still apply, so the check
 degrades to the previous evidence rather than claiming more.
+
+### 12.9 Grant types, CONNECT, and refusing to widen a narrow permission
+
+The previous correction made the resolver ask the operator's authorization
+decision before adding anything. It still added `host:port` for the engagement
+target, which could turn a narrow entry into a host-wide tunnel grant:
+
+| Operator entry | What it grants | Authorizes an opaque CONNECT tunnel? |
+|---|---|---|
+| `app.example` | host, any scheme, any port, any path | yes |
+| `app.example:443` | host, any scheme, only port 443 | yes, only 443 |
+| `*.app.example` | one label under `app.example`, any scheme/port | yes, matching one label |
+| `*example*` (explicit glob) | whatever the pattern matches | yes (the operator wrote a wildcard) |
+| `https://app.example` | HTTPS + host + 443 + any path | **no** — names one scheme |
+| `https://app.example/safe` | HTTPS + host + 443 + that path | **no** — names one scheme and path |
+
+The browser resolver now passes a configured allowlist through unchanged. It
+never adds `host:port` for the engagement target when the operator stated a
+list. Before a session starts it looks for a scheme-agnostic entry that matches
+the engagement target's host and port (mirroring the workers'
+`EgressAuthority._tunnel_eligible()`); if there is none, it refuses with an
+error that names the required entry:
+
+```
+the engagement target https://app.example:443 is authorized by the operator's
+scope, but not in a form that can authorize an opaque browser CONNECT tunnel.
+... Add the scheme-agnostic grant "app.example:443" (or "app.example") ...
+```
+
+**Why the browser cannot enforce a path over HTTPS.** Chromium sends HTTPS
+through the proxy as `CONNECT host:port`; TLS is end-to-end between Chromium and
+the server. The proxy sees ciphertext and cannot read the path, the method, or
+the scheme inside. A path-specific grant (`https://app.example/safe`) therefore
+cannot control a tunnel: the same TCP tunnel can carry `/admin`, another
+scheme, or WebSocket. Accepting it by guessing `https` from the port would grant
+more than the operator wrote. The correct outcomes are an explicit
+scheme-agnostic host grant, or no confined browsing for that target. This
+report does not claim path-level enforcement over encrypted HTTPS.
+
+A host grant keeps its restrictions: `app.example:443` does not cover 8443, a
+blocked pattern still wins, and one-label wildcards do not match deeper labels.
+The workers' CONNECT path independently enforces the same rules and journals a
+denial (existing tests cover origin/path entries, wrong ports and wrong labels).
+
+**Unconfigured scope is deliberately unchanged but labelled.** With no
+allowlist, the documented fail-open behaviour remains: the engagement target's
+`host:port` is the entry. The resolved scope records
+`authorization: "unconfigured-target"` and `targetSource: "engagement" |
+"override"`, so the target-derived entry is never presented as an operator
+grant. A caller override is still verified against `authorizeTarget()` first;
+it cannot widen a configured operator entry because the configured branch never
+consults the target for authorization.
+
+The TypeScript validator also learned to compare a port-scoped entry
+(`app.example:443`) against the target's `host:port` (including a scheme's
+default port), so the grant in the table above can actually match. This aligns
+it with the Python permission parser; it does not widen any host-only entry.
+
+### 12.10 Regression coverage for grant narrowing
+
+Resolver tests (TS): explicit host grant succeeds and the entry list is passed
+through with no synthetic `host:port`; a host-and-port grant authorizes only
+that port; an origin-only grant is refused with the scheme-agnostic message; a
+path grant is refused; an override cannot widen an origin grant; a blocked
+target is still denied; one-label wildcards keep their limit; the resolved list
+is never broader than the operator's; an unconfigured override is labelled
+target-derived.
+
+Integration tests (TS): `verifyCommand` and `WorkflowRunner.verifyEngagement`
+refuse an origin-only grant for the engagement target and refuse an override,
+before any browser session is started.
+
+Python tests: host grants authorize CONNECT (and the journal records
+`scheme: "tcp"`), a `host:port` grant does not authorize another port, a
+one-label wildcard does not authorize a deeper label, and origin/path grants are
+denied with a journaled denial and no connection to the target.
+
+Real Chromium: a host-level `127.0.0.1:port` operator grant launches through
+`openManagedBrowser`, is attested, and navigates with the operator's entry list
+unchanged.
