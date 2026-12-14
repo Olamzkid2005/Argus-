@@ -1,7 +1,8 @@
 # Argus — Feature Inventory
 
 Audit date: 2026-12-14. Baseline commit: `afc73e2f` (working tree had one untracked
-file, `HANDOVER-pr89.md`; no tracked changes were made by this audit).
+file, `HANDOVER-pr89.md`; no tracked changes were made by this audit). That
+untracked file was deleted on request on 2026-12-14.
 
 This inventory records what exists in the repository and where it is wired. It
 does not, by itself, prove that a capability works. `FEATURE-VALIDATION-MATRIX.md`

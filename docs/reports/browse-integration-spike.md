@@ -288,6 +288,8 @@ spike; the only target touched was `https://opencode.ai`.
 
 Not touched: `src/argus/browser/**`, Playwright dependencies and `argus-workers/**`.
 `HANDOVER-pr89.md` was already untracked before this work and is left alone.
+(Update 2026-12-14: that untracked file was deleted on request. Nothing was
+committed, so no tracked change came from it.)
 
 ## 9. Tests executed and results
 
