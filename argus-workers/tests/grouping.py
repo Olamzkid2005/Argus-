@@ -117,6 +117,11 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     # Strict-egress configuration is an authorization decision shared by the
     # workers and the browser; a disagreement is a safety regression.
     "test_strict_mode.py": ("security",),
+    # Browser egress confinement is one claim spread over several files. The
+    # pre-V2 boundary suite is security (proxy/authority enforcement and the
+    # attestation lifecycle), workers (the proxy is worker runtime) and
+    # integration (it runs real proxies and a real continuity journal).
+    "test_browser_egress_boundary.py": ("security", "workers", "integration"),
     # Per-slot browser isolation: the slot manager is a worker runtime,
     # cross-slot leakage is a security claim, and the tests run real proxies.
     "test_browser_slots.py": ("security", "workers", "integration"),

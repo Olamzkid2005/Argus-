@@ -697,6 +697,8 @@ export async function refreshRuntimeConfig(): Promise<void> {
   resetFeatureFlags()
   const { refreshTargetValidator } = await import("../shared/target-validator")
   refreshTargetValidator()
+  const { invalidateLiveBrowsers } = await import("../browser/engagement-egress")
+  await invalidateLiveBrowsers("the operator scope changed; live browser authorization was revoked")
   const { EngagementStore } = await import("../engagement/store")
   EngagementStore.syncEncryptionFromConfig()
 }

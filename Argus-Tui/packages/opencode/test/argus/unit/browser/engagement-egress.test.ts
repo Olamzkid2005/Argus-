@@ -69,11 +69,22 @@ describe("authoritative browser scope", () => {
   })
 
   test("the strict decision is the shared one, including the flag store", () => {
-    process.env.ARGUS_SCOPE_MODE = "warn"
-    expect(resolveBrowserScope("eng-1", "http://app.example").strict).toBe(false)
-    resetStrictEgress()
-    process.env.ARGUS_STRICT_EGRESS = "1"
-    expect(resolveBrowserScope("eng-1", "http://app.example").strict).toBe(true)
+    const previousMode = process.env.ARGUS_SCOPE_MODE
+    const previousStrict = process.env.ARGUS_STRICT_EGRESS
+    try {
+      process.env.ARGUS_SCOPE_MODE = "warn"
+      process.env.ARGUS_STRICT_EGRESS = "0"
+      resetStrictEgress()
+      expect(resolveBrowserScope("eng-1", "http://app.example").strict).toBe(false)
+      process.env.ARGUS_STRICT_EGRESS = "1"
+      expect(resolveBrowserScope("eng-1", "http://app.example").strict).toBe(true)
+    } finally {
+      if (previousMode === undefined) delete process.env.ARGUS_SCOPE_MODE
+      else process.env.ARGUS_SCOPE_MODE = previousMode
+      if (previousStrict === undefined) delete process.env.ARGUS_STRICT_EGRESS
+      else process.env.ARGUS_STRICT_EGRESS = previousStrict
+      resetStrictEgress()
+    }
   })
 
   test("IPv6 targets get a bracketed host entry", () => {

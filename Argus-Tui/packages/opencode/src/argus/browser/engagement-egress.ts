@@ -42,6 +42,8 @@ export interface ResolvedBrowserScope {
   /** Identical entries for the supervisor and the engine. */
   allowedTargets: string[]
   blockedTargets: string[]
+  /** Authorization window propagated to the supervisor; "" means none configured. */
+  policyExpiresAt: string
   strict: boolean
 }
 
@@ -128,6 +130,20 @@ export function resolveBrowserScope(
   const mode = scope?.mode ?? "warn"
   const configured = scope?.allowed_targets ?? []
   const blocked = scope?.blocked_targets ?? []
+  const policyExpiresAt = (scope?.expires_at ?? "").trim()
+  if (policyExpiresAt) {
+    const expires = Date.parse(policyExpiresAt)
+    if (!Number.isFinite(expires)) {
+      throw new BrowserEgressScopeError(
+        "the operator scope expiry is not a valid timestamp; refusing the browser",
+      )
+    }
+    if (expires <= Date.now()) {
+      throw new BrowserEgressScopeError(
+        "the operator scope authorization window has closed; refusing the browser",
+      )
+    }
+  }
 
   if (validator.scopeConfigurationState === "configured" && mode === "allowlist") {
     if (!validator.isScopeAuthorized(wanted)) {
@@ -150,6 +166,7 @@ export function resolveBrowserScope(
     mode: "allowlist",
     allowedTargets,
     blockedTargets: dedupe(blocked),
+    policyExpiresAt,
     strict,
   }
 }
@@ -164,6 +181,14 @@ export interface ManagedBrowserOptions {
   workersDir?: string
   pythonPath?: string
   timeoutMs?: number
+  /** Authorization expiry override for tests; production uses the resolved scope. */
+  policyExpiresAt?: string
+  /**
+   * Non-production test opt-in for the Linux network-namespace backend.
+   * Production engagement execution refuses it because renderer/filesystem
+   * containment is not established on Linux.
+   */
+  allowNetworkOnlyBackend?: boolean
   /** How long to wait for a free slot under the queue policy. */
   slotTimeoutMs?: number
 }
@@ -177,6 +202,57 @@ export interface ManagedBrowser {
   slotId: string
   /** Idempotent: closes the engine, stops the supervisor and frees the slot. */
   stop(): Promise<void>
+  /** Revoke the confined session before freeing capacity. */
+  revoke(reason?: string): Promise<void>
+}
+
+const liveBrowsers = new Map<string, Set<ManagedBrowser>>()
+
+function registerLive(browser: ManagedBrowser): void {
+  const engagementId = browser.scope.engagementId
+  const peers = liveBrowsers.get(engagementId) ?? new Set<ManagedBrowser>()
+  peers.add(browser)
+  liveBrowsers.set(engagementId, peers)
+}
+
+function unregisterLive(browser: ManagedBrowser): void {
+  const peers = liveBrowsers.get(browser.scope.engagementId)
+  if (!peers) return
+  peers.delete(browser)
+  if (peers.size === 0) liveBrowsers.delete(browser.scope.engagementId)
+}
+
+/**
+ * Invalidate live browsers whose resolved scope changed after a config refresh.
+ *
+ * Comparison uses the same resolver that opened the session. A session whose
+ * target is no longer authorized, or whose mode/allowed/blocked/expiry changed,
+ * is revoked through its supervisor before its capacity is released.
+ */
+export async function invalidateLiveBrowsers(reason = "the engagement browser policy changed"): Promise<number> {
+  let invalidated = 0
+  for (const peers of [...liveBrowsers.values()]) {
+    for (const browser of [...peers]) {
+      let next: ResolvedBrowserScope
+      try {
+        next = resolveBrowserScope(browser.scope.engagementId, browser.scope.target)
+      } catch {
+        await browser.revoke(reason).catch(() => {})
+        invalidated += 1
+        continue
+      }
+      const changed =
+        next.mode !== browser.scope.mode ||
+        next.policyExpiresAt !== browser.scope.policyExpiresAt ||
+        JSON.stringify(next.allowedTargets) !== JSON.stringify(browser.scope.allowedTargets) ||
+        JSON.stringify(next.blockedTargets) !== JSON.stringify(browser.scope.blockedTargets)
+      if (changed) {
+        await browser.revoke(reason).catch(() => {})
+        invalidated += 1
+      }
+    }
+  }
+  return invalidated
 }
 
 /**
@@ -190,6 +266,11 @@ export interface ManagedBrowser {
 export async function openManagedBrowser(
   options: ManagedBrowserOptions,
 ): Promise<ManagedBrowser> {
+  if (options.allowNetworkOnlyBackend && process.env.NODE_ENV === "production") {
+    throw new BrowserEgressScopeError(
+      "the network-only browser backend is a non-production test seam and is refused in production",
+    )
+  }
   const scope = resolveBrowserScope(options.engagementId, options.target)
   const lease = await browserSlotLimiter().acquire(
     scope.engagementId,
@@ -202,6 +283,8 @@ export async function openManagedBrowser(
       allowedTargets: scope.allowedTargets,
       blockedTargets: scope.blockedTargets,
       mode: scope.mode,
+      policyExpiresAt: options.policyExpiresAt ?? scope.policyExpiresAt,
+      allowNetworkOnly: options.allowNetworkOnlyBackend === true,
       journalPath: options.journalPath,
       runRoot: options.runRoot,
       workersDir: options.workersDir,
@@ -241,6 +324,7 @@ export async function openManagedBrowser(
   const stop = async () => {
     if (stopped) return
     stopped = true
+    await unregisterLive(managed)
     try {
       await engine.close()
     } catch (error) {
@@ -251,12 +335,34 @@ export async function openManagedBrowser(
     } catch (error) {
       console.warn(`[argus] confined session stop failed: ${String(error)}`)
     } finally {
-      // Capacity must be returned even when the supervisor refuses to stop.
+      // Capacity is only returned after the session's cleanup path has run.
+      // A supervisor that refuses to stop has already been killed by
+      // session.stop() after its own 5 s deadline.
       releaseSlot()
     }
   }
 
-  return { engine, session, scope, slotId: lease.slotId, stop }
+  const managed: ManagedBrowser = {
+    engine,
+    session,
+    scope,
+    slotId: lease.slotId,
+    stop,
+    async revoke(reason = "authorization was revoked") {
+      if (stopped) return
+      // Stopping the supervisor revokes the browser and proxy before stop()
+      // releases the reservation, so capacity cannot be freed for a session
+      // whose browser is still alive.
+      try {
+        await session.revoke(reason)
+      } catch (error) {
+        console.warn(`[argus] confined session revoke failed: ${String(error)}`)
+      }
+      await stop()
+    },
+  }
+  registerLive(managed)
+  return managed
 }
 
 /** Run `work` with a managed browser, stopping it on every exit path. */

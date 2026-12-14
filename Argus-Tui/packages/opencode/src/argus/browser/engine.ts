@@ -208,7 +208,9 @@ export class PlaywrightEngine implements BrowserEngine {
 
   /** Whether this engine currently holds a verified egress attestation. */
   get egressEnforced(): boolean {
-    return browserBoundaryEnforced(this.verifiedAttestation)
+    return browserBoundaryEnforced(this.verifiedAttestation, Date.now(), {
+      allowNetworkOnly: this.confined?.allowNetworkOnly === true,
+    })
   }
 
   /** Requests refused by the scope guard, in order. */
@@ -275,6 +277,13 @@ export class PlaywrightEngine implements BrowserEngine {
 
   async createContext(options?: BrowserEngineOptions): Promise<BrowserContext> {
     if (!this.browser) throw new Error("Browser not launched")
+    // A verifier step starts here. Re-check the live boundary so a policy
+    // expiry, revocation or dead proxy discovered after launch stops the next
+    // step instead of relying on the launch-time snapshot.
+    if (this.confined) {
+      await this.confined.verify()
+      this.verifiedAttestation = this.confined.attestation
+    }
     // Close the previous context before creating a new one to avoid context leaks.
     // Verifiers (bola.ts, priv-esc.ts) call createContext() multiple times per
     // access check — without this guard, each call leaks an orphaned context.
@@ -735,6 +744,13 @@ export class PlaywrightEngine implements BrowserEngine {
 
   async navigate(url: string): Promise<Page> {
     if (!this.context) throw new Error("No browser context")
+    // Re-derive the boundary from live facts before every navigation. The
+    // launch attestation is a snapshot; an expired or revoked window, a dead
+    // browser or a dead proxy must refuse the next navigation.
+    if (this.confined) {
+      await this.confined.verify()
+      this.verifiedAttestation = this.confined.attestation
+    }
 
     // Strict mode refuses a path whose boundary is not attested for *this*
     // engine. The check is the verified attestation, not an environment
@@ -832,12 +848,14 @@ export class PlaywrightEngine implements BrowserEngine {
       await this.browser.close().catch(() => {})
       this.browser = null
     }
+    // A closed engine cannot claim enforcement, even when the wrapper owns the
+    // confined session and will stop it. The session is kept for a relaunch
+    // only in the external-lifetime case.
+    this.verifiedAttestation = null
     if (this.confined && this.confinedLifetime === "engine") {
       await this.confined.stop().catch(() => {})
       this.confined = null
-      this.verifiedAttestation = null
     }
-    if (!this.confined) this.verifiedAttestation = null
     this.harPath = null
     this.allHarPaths = []
   }

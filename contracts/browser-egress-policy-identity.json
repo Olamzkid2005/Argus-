@@ -1,0 +1,317 @@
+{
+  "_comment": "Golden digests produced by runtime.browser_egress.policy_identity (Python). The TypeScript policyIdentity must reproduce every digest byte for byte; a divergence lets the driver reject a supervisor that bound the policy it was given, or accept a different one.",
+  "cases": [
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "https://Example.COM./app"
+        ],
+        [
+          "Blocked.Test."
+        ],
+        "2030-01-01T00:00:00Z"
+      ],
+      "digest": "e724759e0dc30211e9416813de60e025a80905b77bc770f732a07e5b16baa24c"
+    },
+    {
+      "in": [
+        "eng-1",
+        "enforce",
+        [
+          "https://example.com/app"
+        ],
+        [
+          "blocked.test"
+        ],
+        "2030-01-01T00:00:00+00:00"
+      ],
+      "digest": "e724759e0dc30211e9416813de60e025a80905b77bc770f732a07e5b16baa24c"
+    },
+    {
+      "in": [
+        "eng-1",
+        "deny_by_default",
+        [
+          "example.com:443"
+        ],
+        [
+          "blocked.test"
+        ],
+        "2030-01-01T00:00:00.000Z"
+      ],
+      "digest": "15cb583ae4086885b090cb824e2b0cec71f32d75d4168d35319796f6b1542019"
+    },
+    {
+      "in": [
+        "eng-1",
+        "ALLOWLIST",
+        [
+          "example.com:8443",
+          "app.test:443"
+        ],
+        [
+          "10.0.0.1"
+        ],
+        ""
+      ],
+      "digest": "3f841bda89174bbfb49e43e5ee8c2e01f0711349fbf42422345914b3e50a7333"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "[::ffff:127.0.0.1]:443"
+        ],
+        [
+          "::ffff:169.254.169.254"
+        ],
+        ""
+      ],
+      "digest": "27d91b49b1c5a6685e4b80feb63633c489eecba8bcea56cc65d980e347e88c09"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "::ffff:7f00:1"
+        ],
+        [
+          "[::ffff:7f00:1]"
+        ],
+        ""
+      ],
+      "digest": "9708f17356aaaff1ed4f3db4d68422c4caffd4f27127d9db1870cfab2c0750c8"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "[::ffff:0.0.0.0]"
+        ],
+        [
+          "::ffff:0:0"
+        ],
+        ""
+      ],
+      "digest": "b4fbaef41fd0e2c9725ed0ac70d7722b255f6a3118f7fc07524993b2d5c71d3f"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "[2001:DB8::1]:443"
+        ],
+        [
+          "0:0:0:0:0:0:0:1"
+        ],
+        ""
+      ],
+      "digest": "1b4642d74edaad7fc234cb238acec2583bd09f4bff00aa252c36f22904fef811"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "2001:0:0:1:0:0:0:1"
+        ],
+        [
+          "2001:db8:0:0:1:0:0:1"
+        ],
+        ""
+      ],
+      "digest": "f0713ce7684f69e6c288ddee1e3c7857bbe5c8eaf91763764c1214788905b1a4"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "::1.2.3.4"
+        ],
+        [
+          "64:ff9b::1.2.3.4"
+        ],
+        ""
+      ],
+      "digest": "e04de52aac1f82e13acf17626b63a808dc48e2efb498229d3fd0c203bd9a6248"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "b\u00fccher.example"
+        ],
+        [
+          "xn--bcher-kva.example"
+        ],
+        ""
+      ],
+      "digest": "9fea8f1d22da31e96db369ff9070438c89b6f65e150eecfc06b5c8b07bb82794"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "http://user:pass@example.com:8080/p?q=1"
+        ],
+        [
+          "HTTP://Example.COM/Path.Trailing."
+        ],
+        ""
+      ],
+      "digest": "6df4b05161a14f58b4ba7a459ec208aeb0a612dd075ff04b6d00cccf7d2bb444"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "*.internal.corp",
+          ".example.com",
+          "API.example.com."
+        ],
+        [
+          "*.example.com"
+        ],
+        ""
+      ],
+      "digest": "deef939947ee032d3606fb076e45f46b21c122b0d59b95c2c8fc2fbed2b622dc"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [],
+        [
+          "localhost",
+          "127.0.0.1",
+          "169.254.169.254"
+        ],
+        ""
+      ],
+      "digest": "6ee73b042d956ca152b681653dbc9fd8dc69a2c55a94cef2ab1d5b61493ef675"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "example.com",
+          "example.com:443",
+          "example.com:443"
+        ],
+        [
+          "a.test",
+          "A.test"
+        ],
+        ""
+      ],
+      "digest": "a9c3d1cd124ea144163618e130121c0d82b20a8aefb28c57b9f537ccf27fe02e"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "example.com:abc"
+        ],
+        [
+          "ex ample.com"
+        ],
+        "not-a-date"
+      ],
+      "digest": "ed44a7cb80e0dd3b83083cf2ddaa96ce6819a260c730411328c3a7c34ac842ca"
+    },
+    {
+      "in": [
+        "eng-2",
+        "allowlist",
+        [
+          "https://example.com"
+        ],
+        [
+          "evil.test"
+        ],
+        "2030-01-01T00:00:00Z"
+      ],
+      "digest": "c15dfbf5026263df8b7cc42b5b59b8264b7f888103d478a79ffa92e052d3939e"
+    },
+    {
+      "in": [
+        "",
+        "allowlist",
+        [],
+        [
+          ""
+        ],
+        ""
+      ],
+      "digest": "4482d5e520a7c675a858b10d06e2bca129aa4c396ab32bdd0de162ec140d65cb"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "example.com:443"
+        ],
+        [
+          "blocked.test"
+        ],
+        "2030-01-01T00:00:00Z"
+      ],
+      "digest": "15cb583ae4086885b090cb824e2b0cec71f32d75d4168d35319796f6b1542019"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "example.com:443"
+        ],
+        [
+          "blocked.test"
+        ],
+        "2031-01-01T00:00:00Z"
+      ],
+      "digest": "20f99a5cbf1ee7a07801002f041688b8171b5effdcab321ffa67ee7b602d3ac9"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "example.com:8443"
+        ],
+        [
+          "blocked.test"
+        ],
+        "2030-01-01T00:00:00Z"
+      ],
+      "digest": "1fbde6d3823d61fef752f6070d972c93987fcc395a1aa7d8897b40eca27b8700"
+    },
+    {
+      "in": [
+        "eng-1",
+        "allowlist",
+        [
+          "example.com:443"
+        ],
+        [
+          "other.test"
+        ],
+        "2030-01-01T00:00:00Z"
+      ],
+      "digest": "13bfa5582ec5fec7289df5b55a4bdd2b770a29647241038b886ff384eab7f980"
+    }
+  ]
+}

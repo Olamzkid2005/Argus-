@@ -79,8 +79,14 @@ export class BrowserSlotLimiter {
   constructor(options: BrowserSlotLimiterOptions = {}) {
     const env = options.env ?? process.env
     this.capacity = options.capacity ?? configuredCapacity(env)
-    if (!Number.isInteger(this.capacity) || this.capacity < 1) {
-      throw new BrowserSlotCapacityError("browser slot capacity must be a positive integer")
+    if (
+      !Number.isInteger(this.capacity) ||
+      this.capacity < 1 ||
+      this.capacity > MAX_BROWSER_SLOT_CAPACITY
+    ) {
+      throw new BrowserSlotCapacityError(
+        `browser slot capacity must be an integer from 1 to ${MAX_BROWSER_SLOT_CAPACITY}`,
+      )
     }
     this.overflow = (options.overflow as BrowserSlotOverflow) ?? configuredOverflow(env)
     if (this.overflow !== "queue" && this.overflow !== "reject") {
@@ -168,11 +174,6 @@ export class BrowserSlotLimiter {
     next.resolve(this.grant(next.engagementId))
   }
 
-  /** Revoke a live lease's reservation without waiting for its owner. */
-  revoke(slotId: string): void {
-    this.release(slotId)
-  }
-
   stats(): {
     capacity: number
     overflow: BrowserSlotOverflow
@@ -206,5 +207,10 @@ export function browserSlotLimiter(): BrowserSlotLimiter {
 
 /** Tests only: forget the process-wide limiter and its reservations. */
 export function resetBrowserSlotLimiter(): void {
+  if (process.env.NODE_ENV === "production") {
+    throw new BrowserSlotCapacityError(
+      "resetting the browser slot limiter is a test-only operation",
+    )
+  }
   shared = null
 }

@@ -11,7 +11,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -25,7 +25,14 @@ import { findWorkersDir } from "../../../src/argus/browser/egress-bridge"
 const workers = findWorkersDir()
 if (!workers) throw new Error("the argus-workers checkout was not found")
 const WORKERS: string = workers
-const PYTHON = process.env.ARGUS_PYTHON ?? join(WORKERS, ".venv", "bin", "python")
+// Resolve the interpreter the same way the bridge does. Hard-coding the venv
+// fails wherever there is none (a worktree, or CI, which installs into the
+// system interpreter).
+const PYTHON = (() => {
+  if (process.env.ARGUS_PYTHON) return process.env.ARGUS_PYTHON
+  const venv = join(WORKERS, ".venv", "bin", "python")
+  return existsSync(venv) ? venv : "python3"
+})()
 
 let dataDir: string
 let store: EngagementStore

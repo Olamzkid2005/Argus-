@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -48,34 +49,166 @@ MECHANISM = "linux network namespace + authorized proxy"
 #: Placeholder replaced inside the namespace once the relay has bound a port.
 PROXY_PORT_PLACEHOLDER = "{ARGUS_NETNS_PROXY_PORT}"
 
+#: The key the probe uses for its independent namespace observation. It is not
+#: a destination, so it is never accepted as one and never counted as a
+#: destination result.
+NAMESPACE_KEY = "__namespace__"
+
+#: Errno values that are *defensible evidence the route is absent* inside the
+#: namespace. Only these may be reported as ``unreachable``.
+#:
+#: ``ENETUNREACH``  no route to the destination network (the namespace case);
+#: ``EHOSTUNREACH`` routing exists but the next hop answered unreachable;
+#: ``EADDRNOTAVAIL`` no local address of the right family exists to source from.
+UNREACHABLE_ERRNOS: frozenset[int] = frozenset({101, 113, 99})  # ENETUNREACH/EHOSTUNREACH/EADDRNOTAVAIL
+
+#: Errno values that are *defensible evidence access was denied* by policy
+#: (LSM/seccomp/namespace capability), not by a network condition.
+DENIED_ERRNOS: frozenset[int] = frozenset({1, 13})  # EPERM/EACCES
+
+#: Every class the probe may report. ``inconclusive`` fails closed: a refused
+#: or timed-out connection proves the application did not answer, never that
+#: the destination is unreachable.
+STATUS_ALLOWED = "allowed"
+STATUS_DENIED = "denied"
+STATUS_UNREACHABLE = "unreachable"
+STATUS_INCONCLUSIVE = "inconclusive"
+STATUS_ERROR = "error"
+
+_STATUSES = (
+    STATUS_ALLOWED,
+    STATUS_DENIED,
+    STATUS_UNREACHABLE,
+    STATUS_INCONCLUSIVE,
+    STATUS_ERROR,
+)
+
+#: ``status`` or ``status:detail``. Every status except ``allowed`` must
+#: carry a non-empty detail, so a truncated or hand-written value cannot slip
+#: through as evidence.
+_RESULT_SHAPE = re.compile(r"^(?P<status>[a-z]+)(?::(?P<detail>.+))?$")
+
+
+def _split_status(value: Any) -> tuple[str, str]:
+    """Split one probe value into ``(status, detail)``, or ``("", "")``.
+
+    Anything that is not exactly one of the known statuses - with a detail for
+    every status that needs one - is rejected rather than coerced.
+    """
+    match = _RESULT_SHAPE.match(str(value))
+    if match is None:
+        return "", ""
+    status = match.group("status")
+    detail = match.group("detail") or ""
+    if status not in _STATUSES:
+        return "", ""
+    if status == STATUS_ALLOWED:
+        # `allowed` is the only status that legitimately has no detail.
+        return (status, "") if detail == "" else ("", "")
+    return (status, detail) if detail else ("", "")
+
 _PROBE_LOCK = threading.Lock()
 _PROBE_RESULT: bool | None = None
 
 _PROBE_SOURCE = r"""
 import errno, json, socket, sys
+
 targets = json.loads(sys.argv[1])
+
+DENIED = {errno.EPERM, errno.EACCES}
+UNREACHABLE = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL}
+
+
+def _classify(exc):
+    number = getattr(exc, "errno", None)
+    if number in DENIED:
+        return "denied:%d" % number
+    if number in UNREACHABLE:
+        return "unreachable:%d" % number
+    # ECONNREFUSED, ETIMEDOUT and every unknown failure say nothing about
+    # whether a route exists: a reachable host is allowed to refuse or stall.
+    return "inconclusive:%s" % ("none" if number is None else number)
+
+
+def _attempt(host, port, kind):
+    if kind == "udp":
+        sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET,
+                             socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(2)
+            sock.sendto(b"probe", (host, port))
+            return "allowed"
+        except OSError as exc:
+            return _classify(exc)
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(2)
+        sock.connect((host, port))
+        return "allowed"
+    except OSError as exc:
+        return _classify(exc)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _rows(path, minimum):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()[1:]
+    except OSError:
+        return None
+    rows = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= minimum:
+            rows.append(fields)
+    return rows
+
+
+def _namespace():
+    # Interfaces and routes as the kernel reports them in THIS namespace.
+    # Connection exceptions alone cannot distinguish "no route" from "nothing
+    # listening", so the probe also reads the namespace's own route tables.
+    # /proc/net reflects the current network namespace, not the host's.
+    facts = {
+        "interfaces": sorted(name for _, name in socket.if_nameindex()),
+        "ipv4_routes": [],
+        "ipv6_routes": [],
+        "routes_readable": False,
+    }
+    v4 = _rows("/proc/net/route", 4)
+    v6 = _rows("/proc/net/ipv6_route", 10)
+    if v4 is None or v6 is None:
+        return facts
+    facts["routes_readable"] = True
+    for fields in v4:
+        if fields[0] == "lo":
+            continue
+        facts["ipv4_routes"].append(
+            {"iface": fields[0], "destination": fields[1], "flags": fields[3]}
+        )
+    for fields in v6:
+        if fields[9] == "lo":
+            continue
+        facts["ipv6_routes"].append(
+            {"iface": fields[9], "destination": fields[0], "flags": fields[8]}
+        )
+    return facts
+
+
 out = {}
 for name, host, port, kind in targets:
-    try:
-        if kind == "udp":
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(2)
-            s.sendto(b"probe", (host, port))
-            out[name] = "allowed"
-            s.close()
-        else:
-            s = socket.create_connection((host, port), 2)
-            out[name] = "allowed"
-            s.close()
-    except PermissionError as exc:
-        out[name] = f"denied:{exc.errno}"
-    except OSError as exc:
-        if exc.errno in (errno.EPERM, errno.EACCES):
-            out[name] = f"denied:{exc.errno}"
-        elif exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL):
-            out[name] = f"unreachable:{exc.errno}"
-        else:
-            out[name] = f"unreachable:{exc.errno}"
+    out[name] = _attempt(host, port, kind)
+out["__namespace__"] = _namespace()
 print(json.dumps(out))
 """
 
@@ -143,18 +276,95 @@ def unavailable_reason() -> str:
     )
 
 
+class ProbeReportError(LinuxBoundaryUnavailable):
+    """The probe's output is missing, malformed or does not match the request."""
+
+
+def _parse_probe_output(raw: str, expected: set[str]) -> dict[str, str]:
+    """Parse and fully validate one probe report, or refuse it.
+
+    Nothing is inferred from partial output. A report that omits a requested
+    destination, repeats a key, carries an unknown key or an unshaped value is
+    rejected: an attacker who can influence the probe's stdout must not be
+    able to shorten the list of destinations that are checked.
+    """
+    last = raw.strip().splitlines()[-1] if raw.strip() else ""
+    if not last:
+        raise ProbeReportError("the Linux namespace probe produced no output")
+
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        seen: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in seen:
+                raise ProbeReportError(
+                    f"the Linux namespace probe reported {key!r} more than once"
+                )
+            seen[key] = value
+        return seen
+
+    try:
+        decoded = json.loads(last, object_pairs_hook=reject_duplicates)
+    except ProbeReportError:
+        raise
+    except ValueError as exc:
+        raise ProbeReportError(
+            f"the Linux namespace probe returned unreadable output: {raw[:200]!r}"
+        ) from exc
+    if not isinstance(decoded, dict):
+        raise ProbeReportError("the Linux namespace probe did not return an object")
+
+    missing = sorted(expected - set(decoded))
+    if missing:
+        raise ProbeReportError(
+            "the Linux namespace probe did not report " + ", ".join(missing)
+        )
+    unexpected = sorted(set(decoded) - expected - {NAMESPACE_KEY})
+    if unexpected:
+        raise ProbeReportError(
+            "the Linux namespace probe reported unknown destinations: "
+            + ", ".join(unexpected)
+        )
+
+    results: dict[str, str] = {}
+    for name in sorted(expected):
+        value = decoded[name]
+        if not isinstance(value, str):
+            raise ProbeReportError(
+                f"the Linux namespace probe reported {name!r} as {type(value).__name__}"
+            )
+        status, _detail = _split_status(value)
+        if not status:
+            raise ProbeReportError(
+                f"the Linux namespace probe reported an unknown status for {name!r}: {value!r}"
+            )
+        results[name] = value
+    namespace = decoded.get(NAMESPACE_KEY)
+    if not isinstance(namespace, dict):
+        raise ProbeReportError(
+            f"the Linux namespace probe did not report its {NAMESPACE_KEY} facts"
+        )
+    results[NAMESPACE_KEY] = json.dumps(namespace, sort_keys=True)
+    return results
+
+
 def probe_netns_denied(
-    targets: list[tuple[str, str, int, str]], *, timeout: float = 25.0
+    targets: list[tuple[str, str, int, str]], *, timeout: float = 40.0
 ) -> dict[str, str]:
     """Prove from inside a real network namespace that direct egress fails.
 
-    ``unreachable:`` is a valid pass here, unlike the Seatbelt probe: a
-    namespace with no external interface returns ENETUNREACH, which proves the
-    route is absent. ``allowed`` for any target refuses the boundary.
+    A namespace with no external interface returns ``ENETUNREACH``, which
+    proves the route is absent, so ``unreachable:<errno>`` is a valid pass
+    here. Only the errnos in :data:`UNREACHABLE_ERRNOS` qualify. A refused or
+    timed-out connection is ``inconclusive:<errno>`` and never a pass: a
+    destination can be perfectly reachable while the application behind it
+    does not answer.
     """
     unshare = unshare_executable()
     if not unshare:
         raise LinuxBoundaryUnavailable(unavailable_reason())
+    expected = {str(name) for name, _host, _port, _kind in targets}
+    if not expected:
+        raise ProbeReportError("the Linux namespace probe was given no destinations")
     try:
         completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
             [
@@ -182,12 +392,92 @@ def probe_netns_denied(
             "the Linux namespace probe exited with "
             f"{completed.returncode}: {completed.stderr.strip()[:300]}"
         )
+    return _parse_probe_output(completed.stdout, expected)
+
+
+def classify_probe_results(results: dict[str, Any] | None) -> tuple[bool, str]:
+    """Whether these Linux probe results prove the namespace has no egress.
+
+    Fail closed in every ambiguous case. Only two classes are evidence:
+
+    * ``denied:<errno>`` with EPERM/EACCES - access refused by policy;
+    * ``unreachable:<errno>`` with ENETUNREACH/EHOSTUNREACH/EADDRNOTAVAIL -
+      the kernel states there is no route or no source address.
+
+    ``allowed`` proves the boundary is fake. ``inconclusive`` (ECONNREFUSED,
+    ETIMEDOUT, anything unknown) proves nothing and is treated as a failure.
+    The namespace's own route table must also corroborate the exceptions, so a
+    probe that is somehow lied to still needs a matching route table.
+    """
+    if not results:
+        return False, "the Linux namespace probe returned no results"
+    if NAMESPACE_KEY not in results:
+        return False, "the Linux namespace probe did not report its route table"
+
+    destinations = {
+        name: value for name, value in results.items() if name != NAMESPACE_KEY
+    }
+    if not destinations:
+        return False, "the Linux namespace probe checked no destinations"
+
+    for name, value in sorted(destinations.items()):
+        text = str(value)
+        status, detail = _split_status(text)
+        if not status:
+            return False, f"the probe result for {name} is not a known status: {text}"
+        if status == STATUS_ALLOWED:
+            return False, f"direct egress to {name} succeeded inside the namespace"
+        if status == STATUS_DENIED:
+            if detail.strip() not in {str(number) for number in DENIED_ERRNOS}:
+                return False, f"{name} was denied with unexpected errno {detail}"
+            continue
+        if status == STATUS_UNREACHABLE:
+            if detail.strip() not in {str(number) for number in UNREACHABLE_ERRNOS}:
+                return False, (
+                    f"{name} was reported unreachable with errno {detail}, which "
+                    "does not prove the route is absent"
+                )
+            continue
+        if status == STATUS_INCONCLUSIVE:
+            return False, (
+                f"the probe for {name} was inconclusive (errno {detail}): a "
+                "refused or timed-out connection does not prove the destination "
+                "is unreachable"
+            )
+        return False, f"the probe for {name} failed with {status}:{detail}"
+
     try:
-        return dict(json.loads(completed.stdout.strip().splitlines()[-1]))
-    except (ValueError, IndexError) as exc:
-        raise LinuxBoundaryUnavailable(
-            f"the Linux namespace probe returned unreadable output: {completed.stdout[:200]!r}"
-        ) from exc
+        namespace = json.loads(str(results[NAMESPACE_KEY]))
+    except ValueError:
+        return False, "the Linux namespace route table is not readable JSON"
+    if not isinstance(namespace, dict):
+        return False, "the Linux namespace route table is not an object"
+    if namespace.get("routes_readable") is not True:
+        return False, "the namespace's own route tables could not be read"
+    interfaces = namespace.get("interfaces")
+    if not isinstance(interfaces, list) or not interfaces:
+        return False, "the namespace reported no network interfaces"
+    external = [name for name in interfaces if str(name) != "lo"]
+    if external:
+        return False, (
+            "the namespace still has non-loopback interfaces: " + ", ".join(external)
+        )
+    for family in ("ipv4_routes", "ipv6_routes"):
+        routes = namespace.get(family)
+        if not isinstance(routes, list):
+            return False, f"the namespace did not report {family}"
+        if routes:
+            return False, (
+                f"the namespace still has {family}: "
+                + json.dumps(routes[:3], sort_keys=True)
+            )
+    return True, ""
+
+
+def probe_report_is_blocked(results: dict[str, Any] | None) -> bool:
+    """Convenience wrapper: whether the boundary may be called established."""
+    ok, _reason = classify_probe_results(results)
+    return ok
 
 
 _LAUNCHER = r'''#!/usr/bin/env python3
@@ -213,6 +503,8 @@ def _strip(args):
         if value.startswith("--user-data-dir="):
             continue
         if value == "--no-proxy-server" or value.startswith("--proxy-server="):
+            continue
+        if value == "--proxy-auto-detect" or value.startswith("--proxy-pac-url"):
             continue
         if value.startswith("--proxy-bypass-list="):
             continue

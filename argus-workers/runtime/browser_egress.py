@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import platform
+import re
 import select
 import shutil
 import socket
@@ -60,6 +61,19 @@ from runtime.egress_authority import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def redact_text(value: Any) -> str:
+    """Bounded, journal-safe text for a denial reason.
+
+    The browser path never journals URLs, headers or bodies. A reason can
+    still embed caller-supplied request text, so it is passed through the same
+    redactor used for exception text before it reaches evidence or a response.
+    """
+    from runtime.egress_audit import redact_exception_text
+
+    text = redact_exception_text(str(value))["error_message"]
+    return " ".join(text.split())[:1000]
 
 #: Only these methods are relayed by the proxy. Anything else (including
 #: TRACE, TRACK and extension methods) is refused and journaled before any
@@ -192,6 +206,8 @@ def build_launch_wrapper(
         "    if value.startswith('--user-data-dir='):\n"
         "        continue\n"
         "    if value == '--no-proxy-server' or value.startswith('--proxy-server='):\n"
+        "        continue\n"
+        "    if value == '--proxy-auto-detect' or value.startswith('--proxy-pac-url'):\n"
         "        continue\n"
         "    if value.startswith('--proxy-bypass-list='):\n"
         "        continue\n"
@@ -389,6 +405,7 @@ class BrowserEgressProxy:
         slot_id: str = "",
         proxy_instance_id: str = "",
         policy_version: str = "",
+        policy_gate: Any = None,
     ) -> None:
         self.engagement_id = engagement_id
         self.authority = authority
@@ -399,6 +416,10 @@ class BrowserEgressProxy:
         self.slot_id = slot_id or ""
         self.proxy_instance_id = proxy_instance_id or ""
         self.policy_version = policy_version or ""
+        #: `() -> (active, reason)`. Consulted for every request, so an expired
+        #: or revoked authorization stops new requests immediately instead of
+        #: surviving until the supervisor is torn down.
+        self.policy_gate = policy_gate
         self.attestation_provider = attestation_provider
         self.finalize_provider = finalize_provider
         self.timeout = float(timeout)
@@ -623,7 +644,8 @@ class BrowserEgressProxy:
         if lowered.startswith("bearer "):
             presented = authorization.split(None, 1)[1].strip()
         elif lowered.startswith("basic "):
-            encoded = authorization.split(None, 1)[1].strip()
+            parts = authorization.split(None, 1)
+            encoded = parts[1].strip() if len(parts) > 1 else ""
             try:
                 decoded = base64.b64decode(encoded).decode("utf-8", "replace")
             except (ValueError, base64.binascii.Error):  # type: ignore[attr-defined]
@@ -661,7 +683,7 @@ class BrowserEgressProxy:
             return
 
         if not target.lower().startswith(("http://", "https://")):
-            self._deny(conn, "", 0, f"unsupported proxy target {target[:80]!r}", method)
+            self._deny(conn, "", 0, "unsupported proxy target form", method)
             return
         try:
             from urllib.parse import urlsplit
@@ -791,6 +813,14 @@ class BrowserEgressProxy:
         request_id = new_network_request_id()
         verdict_reason = ""
         verdict = None
+        gate_verdict = None
+        if self.policy_gate is not None:
+            try:
+                active, why = self.policy_gate()
+            except Exception as exc:  # noqa: BLE001 - an unreadable gate denies
+                active, why = False, f"the policy state could not be read: {type(exc).__name__}"
+            if not active:
+                gate_verdict = why or "the authorization is no longer active"
         try:
             verdict = self.authority.evaluate(
                 EgressRequest(
@@ -810,8 +840,13 @@ class BrowserEgressProxy:
             verdict_reason = f"authorization could not be evaluated: {type(exc).__name__}"
             verdict = None
 
-        allowed = bool(verdict and verdict.allowed)
-        reason = verdict.reason if verdict is not None else verdict_reason
+        if gate_verdict is not None:
+            allowed = False
+            reason = gate_verdict
+            verdict = None
+        else:
+            allowed = bool(verdict and verdict.allowed)
+            reason = verdict.reason if verdict is not None else verdict_reason
 
         # Journal the attempt and the decision before any connection is made.
         try:
@@ -928,12 +963,13 @@ class BrowserEgressProxy:
         status: int = 403,
     ) -> None:
         request_id = new_network_request_id()
+        safe_reason = redact_text(reason)
         try:
             if host and 1 <= int(port) <= 65535:
                 self.recorder.decision(
                     request_id,
                     allowed=False,
-                    reason=reason,
+                    reason=safe_reason,
                     host=host,
                     port=int(port),
                     enforcement_source=ENFORCEMENT_SOURCE,
@@ -946,8 +982,8 @@ class BrowserEgressProxy:
                 self.recorder.denied_unknown(
                     request_id,
                     raw_destination=f"{method} {host or '?'}:{port or '?'}",
-                    exc=ValueError(reason),
-                    reason=reason,
+                    exc=ValueError(safe_reason),
+                    reason=safe_reason,
                     enforcement_source=ENFORCEMENT_SOURCE,
                     required=True,
                 )
@@ -961,20 +997,31 @@ class BrowserEgressProxy:
                     host=host,
                     port=port,
                     allowed=False,
-                    reason=reason,
+                    reason=safe_reason,
                     network_request_id=request_id,
                     slot_id=self.slot_id,
                     proxy_instance_id=self.proxy_instance_id,
                     policy_version=self.policy_version,
                 )
             )
-        self._respond(conn, status, reason)
+        self._respond(conn, status, "the browser egress proxy refused this destination")
+
+    def _gate_active(self) -> bool:
+        if self.policy_gate is None:
+            return True
+        try:
+            active, _why = self.policy_gate()
+        except Exception:  # noqa: BLE001 - an unreadable gate closes tunnels too
+            return False
+        return bool(active)
 
     def _relay(self, client: socket.socket, upstream: socket.socket) -> None:
         sockets = [client, upstream]
         for item in sockets:
             item.settimeout(None)
         while not self._closed.is_set():
+            if not self._gate_active():
+                return
             try:
                 readable, _, _ = select.select(sockets, [], [], 1.0)
             except (OSError, ValueError):
@@ -1181,6 +1228,10 @@ class BrowserEgressAttestation:
     policy_version: str = ""
     policy_expires_at: str = ""
     network_backend: str = ""
+    #: ``network+renderer`` or ``network-only``. States what the attestation
+    #: actually proved, so a Linux network namespace is never presented as a
+    #: full renderer/filesystem boundary.
+    boundary_class: str = "network-only"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1212,6 +1263,7 @@ class BrowserEgressAttestation:
             "policy_version": self.policy_version,
             "policy_expires_at": self.policy_expires_at,
             "network_backend": self.network_backend,
+            "boundary_class": self.boundary_class,
         }
 
 
@@ -1258,8 +1310,142 @@ def find_browser_executable() -> str:
     )
 
 
+_PROBE_RESULT = re.compile(r"^(?P<status>[a-z]+)(?::(?P<detail>.*))?$")
+
+
+def _probe_status(value: Any) -> str:
+    """The class of one probe result (`allowed`, `denied`, ...), or "" ."""
+    match = _PROBE_RESULT.match(str(value))
+    return match.group("status") if match else ""
+
+
+def _probe_detail(value: Any) -> str:
+    """The errno-shaped detail of one probe result, or "" ."""
+    match = _PROBE_RESULT.match(str(value))
+    return (match.group("detail") or "") if match else ""
+
+
+def _canonical_policy_entry(value: str) -> str:
+    text = value.strip().lower()
+    if "://" in text:
+        try:
+            from urllib.parse import urlsplit
+
+            parts = urlsplit(text)
+            host = normalize_host(parts.hostname or "")
+            if host:
+                host_text = f"[{host}]" if ":" in host else host
+                authority = host_text
+                try:
+                    port = parts.port
+                except ValueError:
+                    port = None
+                if port is not None:
+                    authority = f"{authority}:{port}"
+                path = parts.path.rstrip(".") if parts.path != "/" else parts.path
+                rebuilt = f"{parts.scheme}://{authority}{path}"
+                if parts.query:
+                    rebuilt += f"?{parts.query}"
+                return rebuilt.rstrip(".") if not parts.query and not path else rebuilt
+        except ValueError:
+            pass
+    if text.startswith("["):
+        close = text.find("]")
+        if close != -1:
+            host = normalize_host(text[1:close])
+            rest = text[close + 1 :]
+            port = rest[1:] if rest.startswith(":") and rest[1:].isdigit() else ""
+            host_text = f"[{host}]" if ":" in host else host
+            return f"{host_text}:{port}" if port else host_text
+    if text.count(":") == 1:
+        host, _, port = text.rpartition(":")
+        if port.isdigit():
+            return f"{host.rstrip('.')}:{port}"
+    if text.count(":") > 1:
+        return normalize_host(text)
+    return text.rstrip(".")
+
+
+def _canonical_expiry(value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return (
+        parsed.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    )
+
+
+def policy_identity(
+    engagement_id: str,
+    mode: str,
+    allowed_targets: list[str] | tuple[str, ...] | None,
+    blocked_targets: list[str] | tuple[str, ...] | None,
+    expires_at: str = "",
+) -> str:
+    """The single canonical V2 policy identity for the whole system.
+
+    One implementation, one digest. Every component that binds authorization
+    to a policy - the slot manager, the supervisor, the proxy, the launch
+    descriptor, the attestation, the durable evidence journal and the
+    TypeScript live check - must derive its version from here. Independent
+    hashes over different inputs were how a slot could be prepared under one
+    policy and attested under another.
+
+    Inputs that change an actual decision are included: the engagement (a
+    policy is never portable across engagements), the normalized mode, the
+    canonical target and block lists (order-insensitive, case-folded, stripped
+    of surrounding whitespace and trailing dots), and the authorization
+    expiry. Collections are sorted so two spellings of the same rule set yield
+    one identity.
+    """
+
+    def canonical(entries: list[str] | tuple[str, ...] | None) -> list[str]:
+        values: set[str] = set()
+        for entry in entries or ():
+            text = str(entry).strip()
+            if not text:
+                continue
+            values.add(_canonical_policy_entry(text))
+        return sorted(values)
+
+    # Normalize here as well as in SlotPolicy and the supervisor. This function
+    # is the one canonical identity, and the TypeScript half folds the same
+    # aliases; if only the callers normalized, a new caller passing the
+    # engagement's raw mode would silently produce a different digest.
+    normalized_mode = str(mode or "allowlist").strip().lower() or "allowlist"
+    if normalized_mode in ("enforce", "deny_by_default"):
+        normalized_mode = "allowlist"
+
+    material = json.dumps(
+        {
+            "v": 2,
+            "engagement_id": str(engagement_id or "").strip(),
+            "mode": normalized_mode,
+            "allowed": canonical(allowed_targets),
+            "blocked": canonical(blocked_targets),
+            "expires_at": _canonical_expiry(expires_at),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
 def scope_fingerprint(allowed_targets: list[str] | None, mode: str, blocked: list[str] | None) -> str:
-    """A stable digest of the authorization rules the boundary is bound to."""
+    """Retained helper: the rule-set digest without engagement or expiry.
+
+    Not a policy identity. It answers "are these the same rules?" for
+    diagnostics; use :func:`policy_identity` whenever a policy version is
+    needed, because a slot's authorization also depends on the engagement it
+    belongs to and on when the window closes.
+    """
     material = json.dumps(
         {
             "mode": mode,
@@ -1269,6 +1455,71 @@ def scope_fingerprint(allowed_targets: list[str] | None, mode: str, blocked: lis
         sort_keys=True,
     )
     return hashlib.sha256(material.encode()).hexdigest()
+
+
+def _proc_cmdline(pid: int) -> list[str]:
+    """The exact argv on Linux, where ``cmdline`` is NUL separated."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except (OSError, ValueError):
+        return []
+    if not raw:
+        return []
+    parts = raw.rstrip(b"\x00").split(b"\x00")
+    return [part.decode("utf-8", "surrogateescape") for part in parts]
+
+
+#: ``sysctl`` MIB for macOS ``KERN_PROCARGS2``: ``(CTL_KERN, KERN_PROCARGS2, pid)``.
+_CTL_KERN = 1
+_KERN_PROCARGS2 = 49
+_MAX_ARGV_BYTES = 1 << 20
+
+
+def _darwin_argv(pid: int) -> list[str]:
+    """The exact argv on macOS, via ``KERN_PROCARGS2``.
+
+    The block is ``argc`` (native int), the executable path, then NUL padding,
+    then ``argc`` NUL-terminated arguments. Reading it is the only way to keep
+    an argument's embedded spaces intact, which is why the flattened ``ps``
+    rendering is not used for a decision.
+    """
+    if sys.platform != "darwin":
+        return []
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+    except (OSError, AttributeError):
+        return []
+    mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, int(pid))
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+        return []
+    if not 0 < size.value <= _MAX_ARGV_BYTES:
+        return []
+    buffer = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) != 0:
+        return []
+    raw = buffer.raw[: size.value]
+    if len(raw) < 4:
+        return []
+    argc = int.from_bytes(raw[:4], sys.byteorder)
+    if argc < 1 or argc > 65536:
+        return []
+    rest = raw[4:]
+    # Skip the executable path and the NUL padding that follows it.
+    end = rest.find(b"\x00")
+    if end == -1:
+        return []
+    rest = rest[end:].lstrip(b"\x00")
+    argv: list[str] = []
+    for _ in range(argc):
+        end = rest.find(b"\x00")
+        if end == -1:
+            return []
+        argv.append(rest[:end].decode("utf-8", "surrogateescape"))
+        rest = rest[end + 1 :]
+    return argv
 
 
 class BrowserEgressSupervisor:
@@ -1296,7 +1547,14 @@ class BrowserEgressSupervisor:
         self.engagement_id = engagement_id
         self.allowed_targets = list(allowed_targets or [])
         self.blocked_targets = list(blocked_targets or [])
-        self.mode = mode
+        normalized_mode = str(mode or "allowlist").strip().lower()
+        if normalized_mode in ("enforce", "deny_by_default"):
+            normalized_mode = "allowlist"
+        if normalized_mode != "allowlist":
+            raise BrowserEgressFailed(
+                f"unsupported browser egress mode {mode!r}; the supervisor enforces allowlist only"
+            )
+        self.mode = normalized_mode
         # Every supervisor is its own slot: a unique identity is generated when
         # the caller does not name one, never shared with another session.
         self.slot_id = slot_id or f"slot-{uuid.uuid4().hex}"
@@ -1320,13 +1578,31 @@ class BrowserEgressSupervisor:
         self.proxy: BrowserEgressProxy | None = None
         self.attestation: BrowserEgressAttestation | None = None
         self.checks: dict[str, bool] = {}
+        #: Why the OS probe did not establish the boundary, when it did not.
+        self.probe_reason = ""
+        #: Facts from the probe, kept for the failure record.
+        self.probe_results: dict[str, Any] = {}
+        #: What the boundary actually contains. ``network+renderer`` means the
+        #: OS denies egress *and* the renderer is sandboxed away from host files,
+        #: host AF_UNIX sockets and host processes (macOS Seatbelt).
+        #: ``network-only`` means only the network path is confined; on Linux
+        #: Chromium runs with ``--no-sandbox`` and keeps the host mount, PID and
+        #: AF_UNIX view. A ``network-only`` session is never reported as
+        #: equivalent to a full boundary.
+        self.boundary_class = "network-only"
         self._closed = False
+        self.policy_version = ""
+        self._policy_stale = ""
+        self._binding_checked = 0.0
+        self._watch_stop = threading.Event()
+        self._watch_thread: threading.Thread | None = None
 
     # -- preparation --
 
     def _prepare_dirs(self) -> Path:
         self.run_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        run_dir = self.run_root / f"{_safe_slug(self.engagement_id)}-{self.run_id[:8]}"
+        digest = hashlib.sha256(self.run_id.encode()).hexdigest()[:16]
+        run_dir = self.run_root / f"{_safe_slug(self.engagement_id)}-{digest}"
         run_dir.mkdir(mode=0o700, exist_ok=False)
         profile = run_dir / "profile"
         profile.mkdir(mode=0o700)
@@ -1399,6 +1675,34 @@ class BrowserEgressSupervisor:
             raise BrowserEgressFailed(
                 "the browser boundary needs an engagement to bind to"
             )
+        if not self.allowed_targets:
+            state.set_failed(
+                "the browser boundary needs an explicit allowlist to enforce",
+                engagement_id=self.engagement_id,
+                run_id=self.run_id,
+                slot_id=self.slot_id,
+                proxy_instance_id=self.proxy_instance_id,
+            )
+            raise BrowserEgressFailed(
+                "the browser boundary needs an explicit allowlist to enforce"
+            )
+        if self._policy_expired():
+            state.record_state(
+                state.BrowserEgressState(
+                    status=state.FAILED,
+                    mechanism=self.mechanism,
+                    reason="the authorization window for this engagement has already closed",
+                    engagement_id=self.engagement_id,
+                    run_id=self.run_id,
+                    phase=state.PHASE_FAILED,
+                    slot_id=self.slot_id,
+                    proxy_instance_id=self.proxy_instance_id,
+                    policy_expires_at=self.policy_expires_at,
+                )
+            )
+            raise BrowserEgressFailed(
+                "the authorization window for this engagement has already closed"
+            )
         system = platform.system()
         backend = ""
         if system == "Darwin":
@@ -1468,9 +1772,36 @@ class BrowserEgressSupervisor:
 
             self._journal = SQLiteContinuityJournal(self.journal_path)
 
-        policy_version = scope_fingerprint(
-            self.allowed_targets, self.mode, self.blocked_targets
+        policy_version = policy_identity(
+            self.engagement_id,
+            self.mode,
+            self.allowed_targets,
+            self.blocked_targets,
+            self.policy_expires_at,
         )
+        self.policy_version = policy_version
+        try:
+            state.register_policy_binding(
+                self.engagement_id,
+                version=policy_version,
+                expires_at=self.policy_expires_at,
+                scope_fingerprint=scope_fingerprint(
+                    self.allowed_targets, self.mode, self.blocked_targets
+                ),
+                run_id=self.run_id,
+            )
+        except (OSError, ValueError) as exc:
+            state.set_failed(
+                f"the browser policy binding could not be recorded: {exc}",
+                engagement_id=self.engagement_id,
+                run_id=self.run_id,
+                slot_id=self.slot_id,
+                proxy_instance_id=self.proxy_instance_id,
+            )
+            raise BrowserEgressFailed(
+                f"the browser policy binding could not be recorded: {exc}"
+            ) from exc
+        self._start_policy_watch()
         recorder = NetworkAuditRecorder(
             self.engagement_id,
             tool="browser",
@@ -1501,6 +1832,13 @@ class BrowserEgressSupervisor:
             slot_id=self.slot_id,
             proxy_instance_id=self.proxy_instance_id,
             policy_version=policy_version,
+            policy_gate=self._policy_gate,
+        )
+        # Record what this backend can actually prove before anything is
+        # advertised. A Linux user/network namespace confines egress but not the
+        # renderer, so it is deliberately classified below a Seatbelt boundary.
+        self.boundary_class = (
+            "network+renderer" if backend == "seatbelt" else "network-only"
         )
         self.proxy = proxy
         try:
@@ -1543,13 +1881,21 @@ class BrowserEgressSupervisor:
                         profile_path, self._probe_targets()
                     )
                     # "denied:<errno>" is a sandbox refusal (EPERM/EACCES);
-                    # "unreachable:<errno>" is not evidence the boundary works.
+                    # "unreachable:<errno>" is not evidence the boundary works
+                    # on macOS, where a route exists but the sandbox refused.
                     self.checks["os_boundary"] = bool(probe_results) and all(
-                        str(value).startswith("denied:")
+                        _probe_status(value) == "denied"
+                        and _probe_detail(value) in {"1", "13"}
                         for value in probe_results.values()
                     )
-                except BrowserEgressFailed:
+                    if not self.checks["os_boundary"]:
+                        self.probe_reason = (
+                            "the macOS sandbox probe did not report an EPERM/EACCES "
+                            "refusal for every destination"
+                        )
+                except BrowserEgressFailed as exc:
                     self.checks["os_boundary"] = False
+                    self.probe_reason = str(exc)
         else:
             from runtime import browser_linux
 
@@ -1582,37 +1928,38 @@ class BrowserEgressSupervisor:
                     probe_results = browser_linux.probe_netns_denied(
                         self._probe_targets()
                     )
-                    # A namespace with no external interface returns
-                    # ENETUNREACH, which is proof that the route is absent.
-                    self.checks["os_boundary"] = bool(probe_results) and all(
-                        str(value).startswith(("denied:", "unreachable:"))
-                        for value in probe_results.values()
+                    # Only `denied:` with EPERM/EACCES and `unreachable:` with
+                    # an errno that proves the route is absent count. A refused
+                    # or timed-out connection is inconclusive and fails closed.
+                    self.checks["os_boundary"], self.probe_reason = (
+                        browser_linux.classify_probe_results(probe_results)
                     )
-                except browser_linux.LinuxBoundaryUnavailable:
+                except browser_linux.LinuxBoundaryUnavailable as exc:
                     self.checks["os_boundary"] = False
+                    self.probe_reason = str(exc)
         wrapper_path.chmod(0o700)
         digest = hashlib.sha256(profile_text.encode()).hexdigest()
+        self.probe_results = dict(probe_results)
 
         self.checks["journal"] = bool(self.checks.get("journal"))
         boundary_ready = bool(self.checks.get("journal")) and bool(
             self.checks.get("os_boundary")
         )
         if not boundary_ready:
+            failed = ", ".join(name for name, ok in self.checks.items() if not ok)
+            reason = f"the browser boundary could not be established: {failed}"
+            if self.probe_reason:
+                reason = f"{reason} ({self.probe_reason})"
             state.record_state(
                 state.BrowserEgressState(
                     status=state.FAILED,
                     mechanism=self.mechanism,
-                    reason=(
-                        "the browser boundary could not be established: "
-                        + ", ".join(
-                            name for name, ok in self.checks.items() if not ok
-                        )
-                    ),
+                    reason=reason,
                     engagement_id=self.engagement_id,
                     run_id=self.run_id,
                     phase=state.PHASE_FAILED,
                     checks=dict(self.checks),
-                    detail={"probe": probe_results},
+                    detail={"probe": probe_results, "probe_reason": self.probe_reason},
                     supervisor_pid=os.getpid(),
                     proxy_port=proxy.port,
                     slot_id=self.slot_id,
@@ -1621,10 +1968,13 @@ class BrowserEgressSupervisor:
                     policy_expires_at=self.policy_expires_at,
                 )
             )
-            self.close(status=state.FAILED, reason="the boundary could not be established")
+            self.close(
+                status=state.FAILED,
+                reason=reason,
+            )
             raise BrowserEgressFailed(
                 "the browser boundary could not be established; strict browser "
-                "execution is refused"
+                f"execution is refused ({self.probe_reason or failed})"
             )
 
         launch = BrowserEgressLaunch(
@@ -1707,26 +2057,28 @@ class BrowserEgressSupervisor:
         else:
             pid = int(identity.get("pid") or 0)
             argv = [str(value) for value in identity.get("argv") or []]
-            recorded_ok = (
-                pid > 0
-                and any(a == f"--user-data-dir={self.profile_dir}" for a in argv)
-                and any(a.startswith("--proxy-server=") for a in argv)
-                and not any(a == "--no-proxy-server" for a in argv)
-            )
-            command_line = self._command_line_for(pid)
-            observed_ok = bool(command_line) and (
-                f"--user-data-dir={self.profile_dir}" in command_line
-                and "--proxy-server=" in command_line
-                and "--no-proxy-server" not in command_line
-            )
+            # The recorded vector is checked structurally as well, so a
+            # launcher that wrote an unrelated argv cannot pass on PID alone.
+            recorded_ok = pid > 0 and self._argv_matches(argv)
+            observed = self._observed_argv(pid)
+            command_line = " ".join(observed)
+            # Exact argument equality against the live process, not a substring
+            # of a rendered command line. `_argv_matches` requires the dedicated
+            # profile path, exactly one forced proxy on the recorded backend,
+            # and no proxy-disabling or bypass-widening flag.
+            observed_ok = bool(observed) and self._argv_matches(observed)
             self.browser_pid = pid if observed_ok else 0
             checks["browser_started"] = recorded_ok and observed_ok
         checks["proxy_alive"] = self.proxy.alive and not self._revoked
         checks["proxy_traffic"] = self.proxy.canary_hits >= 1 and self.proxy.requests_seen >= 1
         # V2 identity: exact equality across the launch, this supervisor and
         # the live proxy. A missing value is a failure, never "unknown, allow".
-        expected_policy = scope_fingerprint(
-            self.allowed_targets, self.mode, self.blocked_targets
+        expected_policy = policy_identity(
+            self.engagement_id,
+            self.mode,
+            self.allowed_targets,
+            self.blocked_targets,
+            self.policy_expires_at,
         )
         checks["identity"] = bool(
             self.launch.engagement_id
@@ -1793,6 +2145,7 @@ class BrowserEgressSupervisor:
             policy_version=self.launch.policy_version,
             policy_expires_at=self.launch.policy_expires_at,
             network_backend=self.launch.network_backend,
+            boundary_class=self.boundary_class,
         )
         if not checks["attested"]:
             state.record_state(
@@ -1841,6 +2194,14 @@ class BrowserEgressSupervisor:
                     "proxy_instance_id": self.proxy_instance_id,
                     "policy_version": self.launch.policy_version,
                     "network_backend": self.launch.network_backend,
+                    # What this attestation actually proved. The network
+                    # namespace denies IP egress, but it does not confine the
+                    # renderer's view of the host filesystem, its AF_UNIX
+                    # sockets or its process table, so a Linux session is a
+                    # network boundary only. The capability report reads this
+                    # field and refuses to advertise equivalence with Seatbelt.
+                    "boundary_class": self.boundary_class,
+                    "renderer_isolation": self.boundary_class == "network+renderer",
                 },
                 supervisor_pid=os.getpid(),
                 browser_pid=self.browser_pid,
@@ -1863,6 +2224,14 @@ class BrowserEgressSupervisor:
         return data if isinstance(data, dict) else None
 
     def _command_line_for(self, pid: int) -> str:
+        """The process's display command line, for recording only.
+
+        Never used to make a security decision: ``ps`` renders a flattened
+        string, so a substring match can be satisfied by a value that only
+        looks like the flag (for example a ``--user-data-dir=.../profile``
+        path that is a prefix of another run's path, or a URL query). Every
+        decision uses :meth:`_observed_argv` instead.
+        """
         if pid <= 0:
             return ""
         try:
@@ -1877,6 +2246,103 @@ class BrowserEgressSupervisor:
             return ""
         return completed.stdout.strip()
 
+    def _observed_argv(self, pid: int) -> list[str]:
+        """The process's argument vector as separate values.
+
+        The vector must come from a source that preserves argument boundaries.
+        A rendered ``ps`` command line does not: this run injects
+        ``--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1``, whose
+        spaces would split one argument into five and make every real macOS
+        browser fail attestation, and a flattened string is equally unable to
+        distinguish ``--proxy-server x`` from ``--proxy-server=x``. So the
+        exact vector is read from the kernel: ``/proc/<pid>/cmdline`` on Linux
+        and ``KERN_PROCARGS2`` on macOS. ``ps`` is only a last resort for an
+        operating system that offers neither.
+
+        A process whose arguments cannot be read yields an empty list, which
+        every caller treats as a failure rather than as a match. PID reuse is
+        handled by the caller, which compares the whole vector (including the
+        dedicated profile path and the forced proxy) against what this run
+        recorded; a recycled PID running an unrelated process cannot produce
+        that vector.
+        """
+        if pid <= 0:
+            return []
+        exact = _proc_cmdline(pid) or _darwin_argv(pid)
+        if exact:
+            return exact
+        try:
+            completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
+                ["ps", "-p", str(pid), "-o", "command=", "-ww"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        text = completed.stdout.strip()
+        return text.split() if text else []
+
+    def _argv_matches(self, argv: list[str]) -> bool:
+        """Whether an observed argument vector is exactly this run's browser.
+
+        Exact values, not substrings: the profile directory must be equal to
+        the dedicated one, the proxy must be the recorded endpoint, and no
+        argument may disable or replace the proxy.
+        """
+        if not argv or self.launch is None or self.profile_dir is None:
+            return False
+        profile = f"--user-data-dir={self.profile_dir}"
+        if profile not in argv:
+            return False
+        if "--no-proxy-server" in argv:
+            return False
+        if any(
+            item == "--proxy-auto-detect" or item.startswith("--proxy-pac-url")
+            for item in argv
+        ):
+            return False
+        proxies = [item for item in argv if item.startswith("--proxy-server=")]
+        if len(proxies) != 1:
+            return False
+        for item in argv:
+            if item.startswith("--user-data-dir=") and item != profile:
+                return False
+            if item == "--user-data-dir" or item == "--proxy-server":
+                return False
+            # Only the exact loopback-preserving bypass is acceptable. A prefix
+            # such as `<-loopback>,*` would widen direct egress.
+            if (
+                item == "--proxy-bypass-list"
+                or item.startswith("--proxy-bypass-list=")
+            ) and item != "--proxy-bypass-list=<-loopback>":
+                return False
+            if item == "--host-resolver-rules":
+                return False
+            if item.startswith("--host-resolver-rules="):
+                injected_rules = [
+                    injected
+                    for injected in self.launch.injected_args
+                    if injected.startswith("--host-resolver-rules=")
+                ]
+                if item not in injected_rules:
+                    return False
+        backend = self.launch.network_backend or ""
+        proxy_arg = proxies[0]
+        if backend == "netns":
+            # Inside the Linux namespace the browser talks to the relay on the
+            # namespace's own loopback, on the port the launcher chose.
+            if not re.match(r"^--proxy-server=http://127\.0\.0\.1:\d+$", proxy_arg):
+                return False
+        elif backend == "seatbelt":
+            expected = f"--proxy-server={self.launch.proxy_url}"
+            if proxy_arg != expected:
+                return False
+        else:
+            return False
+        return True
+
     def _stop_browser(self) -> None:
         """Stop the browser this run launched, if it is still the same process.
 
@@ -1887,8 +2353,11 @@ class BrowserEgressSupervisor:
         pid = int((identity or {}).get("pid") or self.browser_pid or 0)
         if pid <= 0 or self.profile_dir is None:
             return
-        command_line = self._command_line_for(pid)
-        if f"--user-data-dir={self.profile_dir}" not in command_line:
+        # Exact argument equality, not a substring: signalling a recycled PID
+        # that merely mentions this profile path would kill an unrelated
+        # process. A PID that no longer carries this run's exact vector is left
+        # alone and treated as already gone.
+        if not self._argv_matches(self._observed_argv(pid)):
             return
         import signal
 
@@ -1897,7 +2366,7 @@ class BrowserEgressSupervisor:
                 return
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
-                if not self._command_line_for(pid):
+                if not self._observed_argv(pid):
                     return
                 time.sleep(0.05)
 
@@ -1914,14 +2383,145 @@ class BrowserEgressSupervisor:
         if not self.policy_expires_at:
             return False
         try:
-            from datetime import datetime
-
-            expires = datetime.fromisoformat(self.policy_expires_at)
+            expires = datetime.fromisoformat(self.policy_expires_at.replace("Z", "+00:00"))
         except ValueError:
+            # An unparseable expiry cannot be shown to be in the future, so it
+            # authorizes nothing.
             return True
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=UTC)
         return expires <= _now()
+
+    def _refresh_policy_binding(self) -> bool:
+        """Whether the durable binding still names this session's version.
+
+        A policy change written by another Argus process is observed here. The
+        read is throttled, but every request and every tunnel wakeup consults
+        the resulting flag, so an old version cannot keep authorizing traffic.
+        """
+        now = time.monotonic()
+        if now - self._binding_checked < 0.5:
+            return not self._policy_stale
+        self._binding_checked = now
+        binding = state.policy_binding(self.engagement_id)
+        version = str((binding or {}).get("version") or "")
+        if version and self.policy_version and version != self.policy_version:
+            self._policy_stale = (
+                "the engagement's browser policy changed; this session's "
+                "authorization is no longer current"
+            )
+        return not self._policy_stale
+
+    def _start_policy_watch(self) -> None:
+        if self._watch_thread is not None:
+            return
+        self._watch_thread = threading.Thread(
+            target=self._policy_watch_loop,
+            name="argus-browser-policy-watch",
+            daemon=True,
+        )
+        self._watch_thread.start()
+
+    def _policy_watch_loop(self) -> None:
+        while not self._watch_stop.wait(0.5):
+            if self._revoked or self._closed:
+                return
+            if not self._refresh_policy_binding():
+                self.revoke(self._policy_stale)
+                return
+
+    def _stop_policy_watch(self) -> None:
+        self._watch_stop.set()
+        thread = self._watch_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        self._watch_thread = None
+
+    def _policy_gate(self) -> tuple[bool, str]:
+        """Whether this session may still authorize a *new* request.
+
+        Consulted by the proxy for every request. A closed window, a revoked
+        session or a superseded policy version stops new requests at once; it
+        does not wait for teardown.
+        """
+        if self._revoked:
+            return False, "the session's authorization was revoked"
+        if self._closed:
+            return False, "the browser egress session is closed"
+        if not self._refresh_policy_binding():
+            return False, self._policy_stale
+        if self._policy_expired():
+            return False, (
+                "the authorization window for this engagement has closed "
+                f"({self.policy_expires_at})"
+            )
+        return True, ""
+
+    def _live_checks(self) -> dict[str, bool]:
+        """Re-derive the enforcement checks from current facts.
+
+        The attestation taken at launch is a snapshot. The live endpoint must
+        not replay it: an expired window, a revoked session, a dead proxy or a
+        dead browser has to be visible to whoever re-verifies, or a stale
+        answer would keep authorizing a session that no longer exists.
+        """
+        recorded = dict(self.attestation.checks if self.attestation else {})
+        active, _why = self._policy_gate()
+
+        identity = self._read_identity()
+        browser_ok = False
+        if identity is not None and self.profile_dir is not None:
+            pid = int(identity.get("pid") or 0)
+            observed = self._observed_argv(pid)
+            browser_ok = self._argv_matches(observed) and pid == self.browser_pid
+
+        expected_policy = policy_identity(
+            self.engagement_id,
+            self.mode,
+            self.allowed_targets,
+            self.blocked_targets,
+            self.policy_expires_at,
+        )
+        identity_ok = bool(
+            self.launch is not None
+            and self.proxy is not None
+            and self.launch.engagement_id == self.engagement_id
+            and self.launch.run_id == self.run_id
+            and self.launch.slot_id == self.slot_id
+            and self.launch.proxy_instance_id == self.proxy_instance_id
+            and self.launch.policy_version == expected_policy
+            and self.proxy.slot_id == self.slot_id
+            and self.proxy.proxy_instance_id == self.proxy_instance_id
+            and self.proxy.policy_version == expected_policy
+            and self.proxy.engagement_id == self.engagement_id
+            and self.proxy.run_id == self.run_id
+        )
+        checks = dict(recorded)
+        checks["identity"] = identity_ok
+        checks["policy_active"] = active
+        checks["proxy_alive"] = bool(
+            self.proxy is not None and self.proxy.alive and not self._revoked
+        )
+        checks["proxy_traffic"] = bool(
+            self.proxy is not None
+            and self.proxy.canary_hits >= 1
+            and self.proxy.requests_seen >= 1
+        )
+        checks["browser_started"] = bool(recorded.get("browser_started")) and browser_ok
+        checks["journal"] = self._journal_probe()
+        checks["attested"] = all(
+            checks.get(name, False)
+            for name in (
+                "journal",
+                "os_boundary",
+                "browser_started",
+                "proxy_alive",
+                "proxy_traffic",
+                "policy_active",
+                "identity",
+            )
+        )
+        return checks
 
     def revoke(self, reason: str = "authorization was revoked") -> None:
         """Invalidate this slot immediately: stop the browser and its proxy.
@@ -1933,6 +2533,7 @@ class BrowserEgressSupervisor:
         if self._revoked:
             return
         self._revoked = True
+        self._stop_policy_watch()
         self._stop_browser()
         if self.proxy is not None:
             self.proxy.close()
@@ -1995,17 +2596,29 @@ class BrowserEgressSupervisor:
     # -- reporting --
 
     def attestation_payload(self) -> str:
-        """The body the live proxy returns, re-derived from current facts."""
+        """The body the live proxy returns, re-derived from current facts.
+
+        The checks are recomputed here, not replayed from the launch snapshot,
+        so an expired policy, a revoked session, a dead proxy or a dead browser
+        is visible to whoever re-verifies. The ``live`` block carries the
+        current observations the TypeScript side compares against the process
+        table.
+        """
         if self.attestation is None or self.proxy is None:
             raise BrowserEgressFailed("no attestation is available")
         payload = self.attestation.to_dict()
+        live_checks = self._live_checks()
+        payload["checks"] = live_checks
+        observed_argv = self._observed_argv(self.browser_pid)
         payload["live"] = {
-            "browser_command_line": self.attestation.observed_command_line
-            or self.browser_command_line(),
+            "browser_command_line": " ".join(observed_argv),
+            "browser_argv": observed_argv,
+            "browser_pid": self.browser_pid,
             "requests_seen": self.proxy.requests_seen,
             "canary_hits": self.proxy.canary_hits,
             "audit_failures": self.proxy.audit_failures,
             "proxy_started": self.proxy.started,
+            "policy_expires_at": self.policy_expires_at,
         }
         return json.dumps(payload)
 
@@ -2018,6 +2631,7 @@ class BrowserEgressSupervisor:
         if self._closed or self._revoked:
             return
         self._closed = True
+        self._stop_policy_watch()
         self._stop_browser()
         if self.proxy is not None:
             self.proxy.close()
@@ -2118,9 +2732,19 @@ def serve_stdio(stdin: Any = None, stdout: Any = None) -> int:
     try:
         # Liveness is the parent's stdin: when the driver exits or closes the
         # pipe, the proxy stops and the sandbox denies the browser's egress.
+        # A `{"revoke": "..."}` line invalidates authorization immediately,
+        # before process teardown, so a policy change cannot leave a live
+        # authorized browser behind.
         while True:
             chunk = stdin.readline()
             if not chunk:
+                break
+            try:
+                command = json.loads(chunk)
+            except ValueError:
+                continue
+            if isinstance(command, dict) and "revoke" in command:
+                supervisor.revoke(str(command.get("revoke") or "authorization was revoked"))
                 break
     finally:
         supervisor.close()

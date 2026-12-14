@@ -21,12 +21,18 @@ proxies stop accepting connections before a new slot is allocated.
 Capacity is configurable with ``ARGUS_BROWSER_SLOT_CAPACITY`` (default 100).
 The limit is a real concurrency limit: when it is reached, ``queue`` waits for
 a slot to close and ``reject`` raises immediately. Both are fail-closed.
+
+Scope of that capacity, stated exactly: this manager bounds the slots inside
+**one Python process**. It is not a machine-wide or cluster-wide lease and it
+is not shared with the TypeScript :class:`BrowserSlotLimiter`, which bounds the
+sessions inside one Argus TUI process. The two are independent guards over
+different populations - do not describe either as a global 100-slot limit. The
+production engagement path is guarded by the TypeScript limiter; this manager
+guards the Python slot API and its tests.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import os
 import resource
@@ -107,11 +113,14 @@ class SlotPolicy:
         blocked = tuple(
             str(item).strip() for item in (blocked_targets or ()) if str(item).strip()
         )
+        normalized_mode = str(mode or "allowlist").strip().lower() or "allowlist"
+        if normalized_mode in ("enforce", "deny_by_default"):
+            normalized_mode = "allowlist"
         policy = cls(
             engagement_id=str(engagement_id or "").strip(),
             allowed_targets=allowed,
             blocked_targets=blocked,
-            mode=str(mode or "allowlist").strip() or "allowlist",
+            mode=normalized_mode,
             expires_at=str(expires_at or "").strip(),
         )
         policy.validate()
@@ -119,18 +128,23 @@ class SlotPolicy:
 
     @property
     def version(self) -> str:
-        """Stable digest of the exact rules this slot is bound to."""
-        material = json.dumps(
-            {
-                "engagement_id": self.engagement_id,
-                "mode": self.mode,
-                "allowed": list(self.allowed_targets),
-                "blocked": list(self.blocked_targets),
-                "expires_at": self.expires_at,
-            },
-            sort_keys=True,
+        """Stable digest of the exact rules this slot is bound to.
+
+        Delegates to :func:`runtime.browser_egress.policy_identity`, which is
+        the one canonical implementation. The supervisor derives the version
+        it reports in the launch descriptor, the attestation, the live proxy
+        response and the evidence journal from the same function, so a slot
+        prepared under one policy cannot be attested under another.
+        """
+        from runtime.browser_egress import policy_identity
+
+        return policy_identity(
+            self.engagement_id,
+            self.mode,
+            self.allowed_targets,
+            self.blocked_targets,
+            self.expires_at,
         )
-        return hashlib.sha256(material.encode()).hexdigest()
 
     def validate(self) -> None:
         if not self.engagement_id:
@@ -216,7 +230,7 @@ class BrowserSlot:
                 f"{self.failure_reason or 'no authorization remains'}"
             )
         if self.policy.expired(self._clock()):
-            self._mark("revoked", "the slot policy expired")
+            self.revoke("the slot policy expired")
             raise BrowserSlotRevokedError(
                 f"browser slot {self.slot_id} expired; its authorization is no longer valid"
             )
@@ -493,7 +507,7 @@ class BrowserSlotManager:
             while slot_id in self._slots:
                 slot_id = f"slot-{uuid.uuid4().hex}"
             proxy_instance_id = f"proxy-{uuid.uuid4().hex}"
-            run_id = f"slot-{slot_id[5:17]}-{uuid.uuid4().hex[:12]}-{int(time.time())}"
+            run_id = str(uuid.uuid4())
             bound = self._policy_versions.get(policy.engagement_id)
             if bound is not None and bound != policy.version:
                 raise BrowserSlotPolicyError(
@@ -660,6 +674,7 @@ class BrowserSlotManager:
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
+    import json
 
     parser = argparse.ArgumentParser(
         prog="python -m runtime.browser_slots",

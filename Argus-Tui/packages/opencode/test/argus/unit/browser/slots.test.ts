@@ -59,7 +59,8 @@ describe("browser slot capacity", () => {
     first.release()
     const second = await slots.acquire("eng-b")
     expect(slots.stats().active).toBe(1)
-    expect(() => slots.revoke(first.slotId)).not.toThrow()
+    // A second release of an already-released lease must not free the new one.
+    first.release()
     expect(slots.stats().active).toBe(1)
     second.release()
     expect(slots.stats().active).toBe(0)

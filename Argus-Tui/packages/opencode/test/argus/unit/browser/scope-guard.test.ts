@@ -194,14 +194,24 @@ describe("PlaywrightEngine scope enforcement", () => {
 
   test("navigate() allows the engagement origin", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
+    const previous = process.env.ARGUS_STRICT_EGRESS
+    // This test exercises the request-scope decision on the explicit
+    // development-unconfined engine. Strict mode would (correctly) refuse that
+    // engine, so pin the operator switch instead of inheriting the host's.
+    process.env.ARGUS_STRICT_EGRESS = "0"
     const engine = new PlaywrightEngine({ allowedTargets: ["https://example.com"], developmentUnconfined: true })
-    await engine.launch()
-    await engine.createContext()
+    try {
+      await engine.launch()
+      await engine.createContext()
 
-    await engine.navigate("https://example.com/dashboard")
+      await engine.navigate("https://example.com/dashboard")
 
-    expect(state.goto).toEqual(["https://example.com/dashboard"])
-    await engine.close()
+      expect(state.goto).toEqual(["https://example.com/dashboard"])
+    } finally {
+      if (previous === undefined) delete process.env.ARGUS_STRICT_EGRESS
+      else process.env.ARGUS_STRICT_EGRESS = previous
+      await engine.close()
+    }
   })
 
   test("with no configured entries nothing is authorized, not even the first navigation", async () => {

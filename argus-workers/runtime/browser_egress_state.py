@@ -166,6 +166,72 @@ _lock = threading.Lock()
 _current = _reset_default()
 
 
+def _policy_dir() -> Path:
+    return state_dir() / "policies"
+
+
+def _policy_path(engagement_id: str) -> Path:
+    safe = "".join(
+        char if char.isalnum() or char in "-_" else "-" for char in engagement_id
+    )[:120]
+    return _policy_dir() / f"{safe or 'engagement'}.json"
+
+
+def register_policy_binding(
+    engagement_id: str,
+    *,
+    version: str,
+    expires_at: str = "",
+    scope_fingerprint: str = "",
+    run_id: str = "",
+) -> None:
+    """Record the policy version currently authorized for this engagement.
+
+    One durable binding per engagement, written atomically. A supervisor that
+    is still running under an older version polls this file and revokes itself,
+    so a policy change cannot leave an old browser authorized indefinitely.
+    Another engagement writes a different file and is unaffected.
+    """
+    if not engagement_id or not version:
+        raise ValueError("a policy binding needs an engagement and a version")
+    directory = _policy_dir()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = json.dumps(
+        {
+            "engagement_id": engagement_id,
+            "version": version,
+            "expires_at": expires_at,
+            "scope_fingerprint": scope_fingerprint,
+            "run_id": run_id,
+            "updated_at": datetime.now(UTC).isoformat(),
+        },
+        sort_keys=True,
+    )
+    handle, temp_name = tempfile.mkstemp(dir=directory, prefix=".policy-", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, _policy_path(engagement_id))
+    except BaseException:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
+def policy_binding(engagement_id: str) -> dict[str, Any] | None:
+    """The current durable policy binding for one engagement, or None."""
+    if not engagement_id:
+        return None
+    try:
+        payload = json.loads(_policy_path(engagement_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def _session_path(run_id: str) -> Path:
     safe = "".join(char if char.isalnum() or char in "-_." else "-" for char in run_id)[:120]
     return state_dir() / f"{safe or 'session'}.json"
@@ -266,6 +332,15 @@ def _evaluate(record: BrowserEgressState) -> BrowserEgressState:
         return record
     if record.status == UNSUPPORTED:
         return record
+    if record.policy_expires_at:
+        try:
+            expires = datetime.fromisoformat(record.policy_expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            return _demote(record, "the session's policy window could not be read")
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=UTC)
+        if expires <= datetime.now(UTC):
+            return _demote(record, "the session's authorization window has closed")
     if record.supervisor_pid and not _pid_alive(record.supervisor_pid):
         return _demote(record, "the egress supervisor that attested this session is gone")
     if record.status == ENFORCED:
@@ -386,12 +461,21 @@ def _aggregate(records: list[BrowserEgressState]) -> BrowserEgressState:
     attested = [item for item in active if item.phase == PHASE_ATTESTED]
     if attested:
         lead = attested[0]
+        full_boundary = all(
+            str(item.detail.get("boundary_class") or "network-only")
+            == "network+renderer"
+            for item in attested
+        )
         return BrowserEgressState(
-            status=ENFORCED,
+            status=ENFORCED if full_boundary else PARTIAL,
             mechanism=lead.mechanism or "browser_egress",
             reason=(
                 "dedicated confined Chromium with a forced, authorized and "
                 "journalled proxy; direct egress denied by the OS"
+                if full_boundary
+                else "the browser's network egress is confined, but renderer "
+                "and filesystem containment is not established on this backend; "
+                "not production-ready"
             ),
             engagement_id=lead.engagement_id if len(attested) == 1 else "",
             run_id=lead.run_id,
@@ -399,6 +483,15 @@ def _aggregate(records: list[BrowserEgressState]) -> BrowserEgressState:
             checks=dict(lead.checks),
             detail={
                 **dict(lead.detail),
+                "boundary_class": (
+                    "network+renderer"
+                    if all(
+                        str(item.detail.get("boundary_class") or "network-only")
+                        == "network+renderer"
+                        for item in attested
+                    )
+                    else "network-only"
+                ),
                 "active_sessions": len(attested),
                 "sessions": [summary(item) for item in attested],
                 "additional_engagements": sorted(

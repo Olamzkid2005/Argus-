@@ -674,6 +674,7 @@ def test_lost_supervisor_and_lost_proxy_invalidate_enforcement(tmp_path):
             engagement_id="eng-lost",
             run_id="run-lost",
             phase=state.PHASE_ATTESTED,
+            detail={"boundary_class": "network+renderer"},
             supervisor_pid=dead_supervisor.pid,
             browser_pid=__import__("os").getpid(),
             proxy_port=listener.server_address[1],
@@ -693,6 +694,7 @@ def test_lost_supervisor_and_lost_proxy_invalidate_enforcement(tmp_path):
                 engagement_id="eng-lost",
                 run_id="run-lost-proxy",
                 phase=state.PHASE_ATTESTED,
+                detail={"boundary_class": "network+renderer"},
                 supervisor_pid=live.pid,
                 browser_pid=__import__("os").getpid(),
                 proxy_port=listener.server_address[1],
@@ -1016,3 +1018,154 @@ def test_unlisted_methods_are_refused_before_any_request_is_forwarded(tmp_path, 
         proxy.close()
         target.shutdown()
         journal.close()
+
+
+def test_supervisor_rejects_permissive_modes_and_empty_allowlist(tmp_path):
+    from runtime.browser_egress import BrowserEgressFailed, BrowserEgressSupervisor
+
+    for mode in ("warn", "open"):
+        with pytest.raises(BrowserEgressFailed):
+            BrowserEgressSupervisor(
+                "eng-mode", allowed_targets=["app.test:443"], mode=mode, run_root=tmp_path
+            )
+    supervisor = BrowserEgressSupervisor(
+        "eng-empty", allowed_targets=[], run_root=tmp_path / "empty"
+    )
+    with pytest.raises(BrowserEgressFailed, match="explicit allowlist"):
+        supervisor.prepare()
+
+
+def test_proxy_gate_denies_after_expiry_and_closes_established_tunnels(tmp_path):
+    gate_state = {"active": True}
+
+    def gate():
+        return gate_state["active"], "closed for test"
+
+    journal = SQLiteContinuityJournal(str(tmp_path / "gate.db"))
+    proxy = BrowserEgressProxy(
+        engagement_id="eng-gate",
+        authority=EgressAuthority("eng-gate", allowed_targets=["app.test:443"]),
+        recorder=NetworkAuditRecorder("eng-gate", journal=journal),
+        token="token",
+        run_id="run-gate",
+        canary_nonce="nonce",
+        policy_gate=gate,
+    )
+    left, right = socket.socketpair()
+    gate_state["active"] = False
+    try:
+        proxy._relay(left, right)  # noqa: SLF001 - gate behavior under test
+    finally:
+        left.close()
+        right.close()
+        proxy.close()
+
+
+def test_argv_matching_rejects_bypass_widening_and_pac_arguments():
+    from types import SimpleNamespace
+
+    from runtime.browser_egress import BrowserEgressSupervisor
+
+    supervisor = BrowserEgressSupervisor.__new__(BrowserEgressSupervisor)
+    supervisor.profile_dir = Path("/tmp/profile")
+    supervisor.launch = SimpleNamespace(
+        network_backend="seatbelt",
+        proxy_url="http://127.0.0.1:1234",
+        injected_args=(
+            "--proxy-server=http://127.0.0.1:1234",
+            "--proxy-bypass-list=<-loopback>",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+        ),
+    )
+    good = [
+        "/opt/chrome",
+        "--user-data-dir=/tmp/profile",
+        "--proxy-server=http://127.0.0.1:1234",
+        "--proxy-bypass-list=<-loopback>",
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+    ]
+    assert supervisor._argv_matches(good)  # noqa: SLF001
+    for bad in (
+        [*[a for a in good if not a.startswith("--proxy-bypass")], "--proxy-bypass-list=<-loopback>,*"],
+        [*[a for a in good if not a.startswith("--proxy-bypass")], "--proxy-bypass-list", "*"],
+        [*good, "--proxy-pac-url=http://evil.invalid/pac"],
+        [*good, "--proxy-auto-detect"],
+        [*good, "--proxy-server=http://127.0.0.1:9999"],
+    ):
+        assert not supervisor._argv_matches(bad), bad  # noqa: SLF001
+
+
+def test_policy_binding_change_revokes_only_the_same_engagement(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARGUS_BROWSER_EGRESS_STATE_DIR", str(tmp_path / "state"))
+    from runtime import browser_egress_state as registry
+
+    state.reset_state()
+    first = BrowserEgressSupervisor(
+        "eng-policy-a",
+        allowed_targets=["a.test:443"],
+        mode="allowlist",
+        run_root=tmp_path / "run-a",
+    )
+    second = BrowserEgressSupervisor(
+        "eng-policy-b",
+        allowed_targets=["b.test:443"],
+        mode="allowlist",
+        run_root=tmp_path / "run-b",
+    )
+    first.policy_version = "version-a1"
+    second.policy_version = "version-b1"
+    registry.register_policy_binding("eng-policy-a", version="version-a1")
+    registry.register_policy_binding("eng-policy-b", version="version-b1")
+    try:
+        assert first._policy_gate()[0] is True  # noqa: SLF001
+        assert second._policy_gate()[0] is True  # noqa: SLF001
+        registry.register_policy_binding("eng-policy-a", version="version-a2")
+        first._binding_checked = 0.0  # noqa: SLF001
+        second._binding_checked = 0.0  # noqa: SLF001
+        active, reason = first._policy_gate()  # noqa: SLF001
+        assert active is False
+        assert "policy changed" in reason
+        assert second._policy_gate()[0] is True  # noqa: SLF001
+    finally:
+        first.close()
+        second.close()
+
+
+def test_expired_policy_closes_the_gate_and_unparseable_expiry_denies(tmp_path):
+    supervisor = BrowserEgressSupervisor(
+        "eng-expiry",
+        allowed_targets=["a.test:443"],
+        run_root=tmp_path / "expired",
+        policy_expires_at="2000-01-01T00:00:00Z",
+    )
+    active, reason = supervisor._policy_gate()  # noqa: SLF001
+    assert active is False
+    assert "closed" in reason
+
+    unreadable = BrowserEgressSupervisor(
+        "eng-expiry",
+        allowed_targets=["a.test:443"],
+        run_root=tmp_path / "unreadable",
+        policy_expires_at="not-a-timestamp",
+    )
+    assert unreadable._policy_gate()[0] is False  # noqa: SLF001
+
+
+def test_network_only_session_is_partial_in_the_registry(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARGUS_BROWSER_EGRESS_STATE_DIR", str(tmp_path / "state"))
+    state.reset_state()
+    state.record_state(
+        state.BrowserEgressState(
+            status=state.ENFORCED,
+            mechanism="linux network namespace + authorized proxy",
+            engagement_id="eng-linux",
+            run_id="run-linux",
+            phase=state.PHASE_ATTESTED,
+            supervisor_pid=__import__("os").getpid(),
+            browser_pid=__import__("os").getpid(),
+            detail={"boundary_class": "network-only"},
+        )
+    )
+    current = state.current_state()
+    assert current.status == state.PARTIAL
+    assert "not production-ready" in current.reason

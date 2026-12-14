@@ -123,6 +123,7 @@ describe.skipIf(!ENABLED)("confined browser egress (real Chromium)", () => {
 
     session = await startBrowserEgress({
       engagementId: ENGAGEMENT,
+      allowNetworkOnly: true,
       allowedTargets: [`http://127.0.0.1:${target.port}`],
       runRoot,
       journalPath,
@@ -143,7 +144,9 @@ describe.skipIf(!ENABLED)("confined browser egress (real Chromium)", () => {
   test("the attestation describes a real, running boundary", async () => {
     const attestation = session.attestation
     expect(attestation).not.toBeNull()
-    expect(browserBoundaryEnforced(attestation)).toBe(true)
+    // The Linux network namespace confines egress only; the explicit
+    // non-production opt-in is required to call that a verified boundary.
+    expect(browserBoundaryEnforced(attestation, Date.now(), { allowNetworkOnly: true })).toBe(true)
     expect(attestation!.checks.os_boundary).toBe(true)
     expect(attestation!.checks.journal).toBe(true)
     expect(attestation!.checks.browser_started).toBe(true)
@@ -472,6 +475,7 @@ describe.skipIf(!ENABLED)("confined browser egress (real Chromium)", () => {
     // Its own session: killing the shared browser would end the suite.
     const own = await startBrowserEgress({
       engagementId: "eng-browser-egress-crash",
+      allowNetworkOnly: true,
       allowedTargets: [`http://127.0.0.1:${target.port}`],
       runRoot,
       workersDir: WORKERS ?? undefined,
@@ -504,6 +508,7 @@ describe.skipIf(!ENABLED)("confined browser egress (real Chromium)", () => {
   test("the engine launches strict, navigates, and refuses once stopped", async () => {
     const own = await startBrowserEgress({
       engagementId: "eng-browser-egress-engine",
+      allowNetworkOnly: true,
       allowedTargets: [`http://127.0.0.1:${target.port}`],
       runRoot,
       workersDir: WORKERS ?? undefined,

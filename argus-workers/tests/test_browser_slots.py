@@ -775,3 +775,114 @@ def test_one_hundred_real_proxies_stay_isolated(tmp_path):
         server_a.shutdown()
         server_b.shutdown()
     assert manager.stats()["active"] == 0
+
+
+def test_policy_identity_is_canonical_and_binds_every_decision_input():
+    from runtime.browser_egress import policy_identity, scope_fingerprint
+
+    base = policy_identity(
+        "eng-1",
+        "allowlist",
+        ["Example.COM.:443", "app.test:8443"],
+        ["blocked.test"],
+        "2030-01-01T00:00:00Z",
+    )
+    reordered = policy_identity(
+        "eng-1",
+        "ALLOWLIST",
+        ["app.test:8443", "example.com:443"],
+        ["BLOCKED.TEST."],
+        "2030-01-01T00:00:00+00:00",
+    )
+    assert base == reordered
+    for changed in (
+        policy_identity("eng-2", "allowlist", ["example.com:443"], ["blocked.test"], "2030-01-01T00:00:00Z"),
+        policy_identity("eng-1", "allowlist", ["other.test:443"], ["blocked.test"], "2030-01-01T00:00:00Z"),
+        policy_identity("eng-1", "allowlist", ["example.com:443"], ["other.test"], "2030-01-01T00:00:00Z"),
+        policy_identity("eng-1", "allowlist", ["example.com:8443"], ["blocked.test"], "2030-01-01T00:00:00Z"),
+        policy_identity("eng-1", "allowlist", ["example.com:443"], ["blocked.test"], "2031-01-01T00:00:00Z"),
+    ):
+        assert changed != base
+    assert base != scope_fingerprint(["example.com:443"], "allowlist", ["blocked.test"])
+
+
+def test_policy_identity_matches_the_shared_cross_language_goldens():
+    """The TypeScript half asserts this same file.
+
+    A digest only protects anything while both implementations produce it. The
+    golden file pins the special cases that hand-written hostnames missed -
+    most importantly IPv4-mapped IPv6, which the WHATWG URL parser spells
+    ``::ffff:7f00:1`` and ``ipaddress`` spells ``::ffff:127.0.0.1``.
+    """
+    import json
+    from pathlib import Path
+
+    from runtime.browser_egress import policy_identity
+
+    contract = Path(__file__).resolve().parents[2] / "contracts" / "browser-egress-policy-identity.json"
+    cases = json.loads(contract.read_text(encoding="utf-8"))["cases"]
+    assert len(cases) > 10
+    for case in cases:
+        engagement, mode, allowed, blocked, expires = case["in"]
+        assert policy_identity(engagement, mode, allowed, blocked, expires) == case["digest"], case["in"]
+
+
+def test_policy_identity_normalizes_mode_aliases_itself():
+    """Not every caller pre-normalizes, so the canonical function must.
+
+    `SlotPolicy` and the supervisor fold ``enforce``/``deny_by_default`` into
+    ``allowlist`` before calling this. The TypeScript half folds the same
+    aliases inside the function. If Python only folded in its callers, a new
+    caller passing the engagement's raw mode would hash a different policy
+    than the driver expects.
+    """
+    from runtime.browser_egress import policy_identity
+
+    canonical = policy_identity("eng-mode", "allowlist", ["app.test:443"], [], "")
+    for alias in ("enforce", "  ENFORCE ", "deny_by_default", "Deny_By_Default"):
+        assert policy_identity("eng-mode", alias, ["app.test:443"], [], "") == canonical, alias
+
+
+def test_policy_identity_folds_one_ipv4_mapped_address_to_one_version():
+    """Every spelling of an IPv4-mapped address must be one policy version."""
+    from runtime.browser_egress import policy_identity
+
+    spellings = [
+        ["[::ffff:127.0.0.1]:443"],
+        ["[::ffff:7f00:1]:443"],
+        ["[0:0:0:0:0:ffff:7f00:1]:443"],
+        ["[::ffff:127.0.0.1]:443", "[::ffff:7f00:1]:443"],
+    ]
+    digests = {policy_identity("eng-1", "allowlist", s, [], "") for s in spellings}
+    assert len(digests) == 1, digests
+
+
+def test_slot_policy_modes_normalize_to_allowlist():
+    for mode in ("enforce", "deny_by_default", "ALLOWLIST"):
+        policy = SlotPolicy.build("eng-mode", allowed_targets=["app.test:443"], mode=mode)
+        assert policy.mode == "allowlist"
+    with pytest.raises(BrowserSlotPolicyError):
+        SlotPolicy.build("eng-mode", allowed_targets=["app.test:443"], mode="open")
+
+
+def test_default_supervisor_factory_forwards_the_exact_policy(tmp_path):
+    from runtime.browser_slots import _default_supervisor_factory
+
+    policy = SlotPolicy.build(
+        "eng-default",
+        allowed_targets=["app.test:443"],
+        blocked_targets=["blocked.test"],
+        mode="enforce",
+        expires_at="2030-01-01T00:00:00Z",
+    )
+    supervisor = _default_supervisor_factory(policy, "run-default", "slot-default", "proxy-default")
+    try:
+        assert supervisor.engagement_id == "eng-default"
+        assert supervisor.allowed_targets == ["app.test:443"]
+        assert supervisor.blocked_targets == ["blocked.test"]
+        assert supervisor.mode == "allowlist"
+        assert supervisor.policy_expires_at == "2030-01-01T00:00:00Z"
+        assert supervisor.slot_id == "slot-default"
+        assert supervisor.proxy_instance_id == "proxy-default"
+    finally:
+        supervisor.close()

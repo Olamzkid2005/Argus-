@@ -130,6 +130,7 @@ describe.skipIf(!ENABLED)("concurrent confined browser slots", () => {
       sessions.push(
         await startBrowserEgress({
           engagementId: `eng-concurrent-${index}`,
+          allowNetworkOnly: true,
           allowedTargets: [`http://127.0.0.1:${servers[index].port}`],
           runRoot,
           journalPath: join(runRoot, `journal-${index}.db`),

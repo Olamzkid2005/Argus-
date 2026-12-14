@@ -29,6 +29,7 @@ import {
   type BrowserEgressAttestation,
   type BrowserEgressLaunch,
 } from "./egress"
+import { policyIdentity } from "./policy-identity"
 
 export interface BrowserEgressRequest {
   /** Engagement the boundary is bound to. Required: an unbound boundary is refused. */
@@ -48,6 +49,15 @@ export interface BrowserEgressRequest {
   journalPath?: string
   /** Slot reserved by the capacity limiter; bound into the supervisor. */
   slotId?: string
+  /** Authorization expiry propagated to the supervisor. */
+  policyExpiresAt?: string
+  /**
+   * Explicit non-production opt-in for the Linux network-namespace backend.
+   * Linux confines the network path but not the renderer or host filesystem,
+   * so production engagement execution is refused without this. It is never
+   * read from the environment and is refused when NODE_ENV is production.
+   */
+  allowNetworkOnly?: boolean
   timeoutMs?: number
 }
 
@@ -56,6 +66,8 @@ export interface ConfinedBrowserSession {
   readonly launch: BrowserEgressLaunch
   /** Set only after a running browser has been attested. */
   readonly attestation: BrowserEgressAttestation | null
+  /** Explicit non-production opt-in for a network-only (Linux) boundary. */
+  readonly allowNetworkOnly: boolean
   /**
    * Launch Chromium through the Argus launcher using Playwright's own
    * transport, prove the proxy path with the canary, then attest and verify.
@@ -64,6 +76,8 @@ export interface ConfinedBrowserSession {
   launchBrowser(headless: boolean): Promise<Browser>
   /** Live re-verification; throws when any condition no longer holds. */
   verify(): Promise<void>
+  /** Invalidate authorization immediately; the supervisor stops the browser/proxy. */
+  revoke(reason?: string): Promise<void>
   stop(): Promise<void>
 }
 
@@ -191,6 +205,7 @@ export async function startBrowserEgress(
       browser_path: request.browserPath,
       journal_path: request.journalPath,
       slot_id: effectiveSlotId,
+      policy_expires_at: request.policyExpiresAt ?? "",
     }) + "\n",
   )
 
@@ -235,6 +250,24 @@ export async function startBrowserEgress(
       `browser egress is not supported on ${launchInfo.platform} (${backend || "no backend"})`,
     )
   }
+  if (platform === "linux" && backend === "netns" && request.allowNetworkOnly !== true) {
+    child.stdin?.end()
+    child.kill("SIGTERM")
+    throw new BrowserEgressUnsupportedError(
+      "Linux browser confinement is network-only: Chromium runs with --no-sandbox and " +
+        "host filesystem, AF_UNIX sockets and processes remain visible. Production " +
+        "engagement execution on this backend is refused until renderer and filesystem " +
+        "containment is established.",
+    )
+  }
+  const allowNetworkOnly = request.allowNetworkOnly === true
+  if (request.allowNetworkOnly === true && process.env.NODE_ENV === "production") {
+    child.stdin?.end()
+    child.kill("SIGTERM")
+    throw new BrowserEgressUnsupportedError(
+      "the network-only backend opt-in is a non-production test seam and is refused in production",
+    )
+  }
   if (!launchInfo.run_id || launchInfo.run_id.trim() === "") {
     throw rejectLaunch("the launch is missing its run identity")
   }
@@ -249,6 +282,24 @@ export async function startBrowserEgress(
   }
   if (launchInfo.engagement_id !== request.engagementId) {
     throw rejectLaunch("the supervisor bound the boundary to a different engagement")
+  }
+  const expectedPolicy = policyIdentity(
+    request.engagementId,
+    request.mode ?? "allowlist",
+    request.allowedTargets ?? [],
+    request.blockedTargets ?? [],
+    request.policyExpiresAt ?? "",
+  )
+  if (launchInfo.policy_version !== expectedPolicy) {
+    throw rejectLaunch(
+      "the supervisor bound the boundary to a different policy than this driver resolved",
+    )
+  }
+  if (!launchInfo.scope_fingerprint || launchInfo.scope_fingerprint.trim() === "") {
+    throw rejectLaunch("the launch is missing its scope fingerprint")
+  }
+  if (launchInfo.policy_expires_at !== (request.policyExpiresAt ?? "")) {
+    throw rejectLaunch("the supervisor changed the policy expiry this driver resolved")
   }
 
   let stopped = false
@@ -341,19 +392,20 @@ export async function startBrowserEgress(
         "the attestation policy_expires_at does not match the launch descriptor",
       )
     }
-    if (!browserBoundaryEnforced(record)) {
+    if (!browserBoundaryEnforced(record, Date.now(), { allowNetworkOnly })) {
       throw new BrowserEgressAttestationError(
         "the supervisor's attestation does not prove a boundary: " +
           JSON.stringify({
             checks: record.checks,
             platform: record.platform,
+            boundary_class: record.boundary_class,
             pid: record.browser_pid,
             expires_at: record.expires_at,
             proxy_url: record.proxy_url,
           }),
       )
     }
-    await verifyBrowserEgress(record)
+    await verifyBrowserEgress(record, {}, { allowNetworkOnly })
     return record
   }
 
@@ -400,6 +452,7 @@ export async function startBrowserEgress(
     get attestation() {
       return attestation
     },
+    allowNetworkOnly,
     launchBrowser,
     async verify() {
       if (stopped) {
@@ -410,7 +463,37 @@ export async function startBrowserEgress(
           "no managed browser has been attested for this session",
         )
       }
-      await verifyBrowserEgress(attestation)
+      await verifyBrowserEgress(attestation, {}, { allowNetworkOnly })
+    },
+    async revoke(reason = "authorization was revoked") {
+      if (stopped) return
+      try {
+        child.stdin?.write(JSON.stringify({ revoke: reason }) + "\n")
+      } catch {
+        // The supervisor process may already be gone; stop() below is the
+        // fallback that kills it. Revocation must not be reported as done.
+      }
+      await new Promise<void>((resolveRevoke) => {
+        const timer = setTimeout(resolveRevoke, 5_000)
+        exited.then(() => {
+          clearTimeout(timer)
+          resolveRevoke()
+        })
+      })
+      if (!stopped) {
+        stopped = true
+        try {
+          child.stdin?.end()
+        } catch {
+          // Already closed.
+        }
+        const code = await Promise.race([
+          exited,
+          new Promise<number>((resolveTimeout) => setTimeout(() => resolveTimeout(-1), 5_000)),
+        ])
+        if (code === -1) child.kill("SIGKILL")
+      }
+      attestation = null
     },
     stop,
   }

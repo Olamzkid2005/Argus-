@@ -69,6 +69,12 @@ export interface ScopeConfig {
   /** If true, requires user confirmation before running assessment on a new target */
   require_confirmation?: boolean
   /**
+   * ISO-8601 authorization expiry for the browser scope. Empty means no
+   * expiry was configured. A present value must be a valid timestamp with a
+   * timezone; the managed browser refuses an unparseable or past window.
+   */
+  expires_at?: string
+  /**
    * Resolver provenance. An empty allowlist is safe only when this lifecycle is
    * understood: unconfigured retains legacy compatibility, configured follows
    * mode (including an intentionally empty allowlist), fail_closed denies all.
@@ -137,6 +143,7 @@ const DEFAULT_CONFIG: SecurityConfig = {
 export const SCOPE_MODE_ENV_VAR = "ARGUS_SCOPE_MODE"
 export const ALLOWED_TARGETS_ENV_VAR = "ARGUS_ALLOWED_TARGETS"
 export const BLOCKED_TARGETS_ENV_VAR = "ARGUS_BLOCKED_TARGETS"
+export const SCOPE_EXPIRES_AT_ENV_VAR = "ARGUS_SCOPE_EXPIRES_AT"
 /**
  * Git-host policy forwarded to the Python worker. The worker reads its own
  * argus_config.yaml, which the TS config never writes, so without this
@@ -226,6 +233,7 @@ export class TargetValidator {
       allowed_targets?: string[]
       blocked_targets?: string[]
       require_confirmation?: boolean
+      expires_at?: string
       git_policy?: string
       git_hosts?: string[]
     } = {}
@@ -244,6 +252,7 @@ export class TargetValidator {
               allowed_targets?: string[]
               blocked_targets?: string[]
               require_confirmation?: boolean
+              expires_at?: string
               git_host_policy?: string
               allowed_git_hosts?: string[]
             }
@@ -265,6 +274,7 @@ export class TargetValidator {
           ...(sec.scope?.require_confirmation !== undefined
             ? { require_confirmation: sec.scope.require_confirmation }
             : {}),
+          ...(sec.scope?.expires_at !== undefined ? { expires_at: String(sec.scope.expires_at) } : {}),
           ...(gitPolicy !== undefined ? { git_policy: gitPolicy } : {}),
           ...(gitHosts !== undefined ? { git_hosts: gitHosts } : {}),
         }
@@ -295,6 +305,7 @@ export class TargetValidator {
           allowed_targets: merged.allowed_targets ?? [],
           blocked_targets: merged.blocked_targets ?? [],
           require_confirmation: merged.require_confirmation ?? false,
+          expires_at: merged.expires_at ?? "",
           configuration_state: this.configurationState,
         },
         git_host_policy: {
@@ -311,8 +322,12 @@ export class TargetValidator {
     const envMode = process.env[SCOPE_MODE_ENV_VAR]?.trim()
     const envTargets = envAllowedTargets()
     const envBlocked = envBlockedTargets()
-    if (!failClosed && (envMode || envTargets !== undefined || envBlocked !== undefined)) {
-      if (envMode || envTargets !== undefined || envBlocked !== undefined) this.configurationState = "configured"
+    const envExpires = process.env[SCOPE_EXPIRES_AT_ENV_VAR]?.trim()
+    if (
+      !failClosed &&
+      (envMode || envTargets !== undefined || envBlocked !== undefined || envExpires !== undefined)
+    ) {
+      this.configurationState = "configured"
       if (this.config.scope) this.config.scope.configuration_state = this.configurationState
       this.config = {
         ...this.config,
@@ -321,6 +336,7 @@ export class TargetValidator {
           ...(envMode ? { mode: envMode } : {}),
           ...(envTargets !== undefined ? { allowed_targets: envTargets } : {}),
           ...(envBlocked !== undefined ? { blocked_targets: envBlocked } : {}),
+          ...(envExpires !== undefined ? { expires_at: envExpires } : {}),
         },
       }
     }
