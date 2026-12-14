@@ -19,11 +19,7 @@
  */
 
 import { PlaywrightEngine } from "./engine"
-import {
-  BrowserEgressUnsupportedError,
-  startBrowserEgress,
-  type ConfinedBrowserSession,
-} from "./egress-bridge"
+import { startBrowserEgress, type ConfinedBrowserSession } from "./egress-bridge"
 import {
   originKey,
   parseOrigin,
@@ -31,6 +27,7 @@ import {
   type ParsedOrigin,
 } from "./scope-guard"
 import { cidrMatches } from "../shared/ip-cidr"
+import { browserSlotLimiter } from "./slots"
 import { resolveStrictEgress } from "./strict-mode"
 import { getTargetValidator } from "../shared/target-validator"
 
@@ -51,6 +48,8 @@ export interface ResolvedBrowserScope {
   /** Identical entries for the supervisor and the engine. */
   allowedTargets: string[]
   blockedTargets: string[]
+  /** Authorization window propagated to the supervisor; "" means none configured. */
+  policyExpiresAt: string
   strict: boolean
   /**
    * Where the entry list came from. `operator-allowlist` passes the operator's
@@ -217,6 +216,23 @@ export function resolveBrowserScope(
     )
   }
 
+  // The authorization window is part of the grant: an expired policy refuses
+  // the browser even when the allowlist would still match.
+  const policyExpiresAt = (config.scope?.expires_at ?? "").trim()
+  if (policyExpiresAt) {
+    const expires = Date.parse(policyExpiresAt)
+    if (!Number.isFinite(expires)) {
+      throw new BrowserEgressScopeError(
+        "the operator scope expiry is not a valid timestamp; refusing the browser",
+      )
+    }
+    if (expires <= Date.now()) {
+      throw new BrowserEgressScopeError(
+        "the operator scope authorization window has closed; refusing the browser",
+      )
+    }
+  }
+
   // The operator's own authorization rule, shared with validateTarget(): a
   // blocked pattern always wins, an allowlist mode denies non-matches (an
   // intentionally empty list denies everything), and warn/open still honour a
@@ -283,6 +299,7 @@ export function resolveBrowserScope(
     mode: "allowlist",
     allowedTargets,
     blockedTargets: blocked,
+    policyExpiresAt,
     strict,
     authorization: scopeAuthorization,
     targetSource,
@@ -301,83 +318,190 @@ export interface ManagedBrowserOptions {
   workersDir?: string
   pythonPath?: string
   timeoutMs?: number
+  /** Authorization expiry override for tests; production uses the resolved scope. */
+  policyExpiresAt?: string
+  /**
+   * Non-production test opt-in for the Linux network-namespace backend.
+   * Production engagement execution refuses it because renderer/filesystem
+   * containment is not established on Linux.
+   */
+  allowNetworkOnlyBackend?: boolean
+  /** How long to wait for a free slot under the queue policy. */
+  slotTimeoutMs?: number
 }
 
 export interface ManagedBrowser {
   engine: PlaywrightEngine
-  /** `null` only when the platform offers no boundary and the run is not strict. */
-  session: ConfinedBrowserSession | null
+  /** Always present: an engagement browser without a boundary is refused. */
+  session: ConfinedBrowserSession
   scope: ResolvedBrowserScope
-  /** Idempotent: closes the engine and stops the supervisor. */
+  /** The capacity reservation this session holds while it is open. */
+  slotId: string
+  /** Idempotent: closes the engine, stops the supervisor and frees the slot. */
   stop(): Promise<void>
+  /** Revoke the confined session before freeing capacity. */
+  revoke(reason?: string): Promise<void>
+}
+
+const liveBrowsers = new Map<string, Set<ManagedBrowser>>()
+
+function registerLive(browser: ManagedBrowser): void {
+  const engagementId = browser.scope.engagementId
+  const peers = liveBrowsers.get(engagementId) ?? new Set<ManagedBrowser>()
+  peers.add(browser)
+  liveBrowsers.set(engagementId, peers)
+}
+
+function unregisterLive(browser: ManagedBrowser): void {
+  const peers = liveBrowsers.get(browser.scope.engagementId)
+  if (!peers) return
+  peers.delete(browser)
+  if (peers.size === 0) liveBrowsers.delete(browser.scope.engagementId)
+}
+
+/**
+ * Invalidate live browsers whose resolved scope changed after a config refresh.
+ *
+ * Comparison uses the same resolver that opened the session. A session whose
+ * target is no longer authorized, or whose mode/allowed/blocked/expiry changed,
+ * is revoked through its supervisor before its capacity is released.
+ */
+export async function invalidateLiveBrowsers(reason = "the engagement browser policy changed"): Promise<number> {
+  let invalidated = 0
+  for (const peers of [...liveBrowsers.values()]) {
+    for (const browser of [...peers]) {
+      let next: ResolvedBrowserScope
+      try {
+        next = resolveBrowserScope(browser.scope.engagementId, browser.scope.target)
+      } catch {
+        await browser.revoke(reason).catch(() => {})
+        invalidated += 1
+        continue
+      }
+      const changed =
+        next.mode !== browser.scope.mode ||
+        next.policyExpiresAt !== browser.scope.policyExpiresAt ||
+        JSON.stringify(next.allowedTargets) !== JSON.stringify(browser.scope.allowedTargets) ||
+        JSON.stringify(next.blockedTargets) !== JSON.stringify(browser.scope.blockedTargets)
+      if (changed) {
+        await browser.revoke(reason).catch(() => {})
+        invalidated += 1
+      }
+    }
+  }
+  return invalidated
 }
 
 /**
  * Open the browser for an engagement.
  *
- * A platform without a boundary falls back to the engine's request guard only
- * when strict mode is *off*; that fallback is never reported as confined. Once
- * a boundary was attempted, a failure is never downgraded: the caller sees the
- * attestation error and the run refuses.
+ * There is no platform fallback and no non-strict unconfined path. Every
+ * managed engagement browser must have a prepared, attested boundary; a
+ * missing supervisor, unsupported platform, failed probe or failed
+ * attestation is a refusal. Request routing alone is never accepted here.
  */
 export async function openManagedBrowser(
   options: ManagedBrowserOptions,
 ): Promise<ManagedBrowser> {
+  if (options.allowNetworkOnlyBackend && process.env.NODE_ENV === "production") {
+    throw new BrowserEgressScopeError(
+      "the network-only browser backend is a non-production test seam and is refused in production",
+    )
+  }
   const scope = resolveBrowserScope(options.engagementId, options.target, {
     targetSource: options.targetSource,
   })
-  let session: ConfinedBrowserSession | null = null
+  const lease = await browserSlotLimiter().acquire(
+    scope.engagementId,
+    options.slotTimeoutMs ?? 60_000,
+  )
+  let session: ConfinedBrowserSession
   try {
     session = await startBrowserEgress({
       engagementId: scope.engagementId,
       allowedTargets: scope.allowedTargets,
       blockedTargets: scope.blockedTargets,
       mode: scope.mode,
+      policyExpiresAt: options.policyExpiresAt ?? scope.policyExpiresAt,
+      allowNetworkOnly: options.allowNetworkOnlyBackend === true,
       journalPath: options.journalPath,
       runRoot: options.runRoot,
       workersDir: options.workersDir,
       pythonPath: options.pythonPath,
       timeoutMs: options.timeoutMs,
+      slotId: lease.slotId,
     })
   } catch (error) {
-    if (!(error instanceof BrowserEgressUnsupportedError) || scope.strict) throw error
-    // Non-strict runs keep working on platforms without a Chromium boundary,
-    // but only under the request guard; the capability report stays PARTIAL or
-    // UNSUPPORTED and this session is never called confined.
-    console.warn(
-      `[argus] browser egress boundary unavailable: ${error.message}; ` +
-        "continuing unconfined because strict egress is not enabled",
-    )
+    lease.release()
+    throw error
   }
 
-  const engine = new PlaywrightEngine({
-    allowedTargets: scope.allowedTargets,
-    mode: "enforce",
-    confined: session ?? undefined,
-    // Verifiers close and relaunch the browser between steps; the wrapper, not
-    // the engine, stops the attested session.
-    confinedLifetime: "external",
-  })
+  let engine: PlaywrightEngine
+  try {
+    engine = new PlaywrightEngine({
+      allowedTargets: scope.allowedTargets,
+      mode: "enforce",
+      confined: session,
+      // Verifiers close and relaunch the browser between steps; the wrapper, not
+      // the engine, stops the attested session.
+      confinedLifetime: "external",
+    })
+  } catch (error) {
+    // Do not leak a supervisor or a capacity reservation if engine setup fails.
+    await session.stop().catch(() => {})
+    lease.release()
+    throw error
+  }
 
   let stopped = false
+  let released = false
+  const releaseSlot = () => {
+    if (released) return
+    released = true
+    lease.release()
+  }
   const stop = async () => {
     if (stopped) return
     stopped = true
+    await unregisterLive(managed)
     try {
       await engine.close()
     } catch (error) {
       console.warn(`[argus] browser close failed: ${String(error)}`)
     }
-    if (session) {
-      try {
-        await session.stop()
-      } catch (error) {
-        console.warn(`[argus] confined session stop failed: ${String(error)}`)
-      }
+    try {
+      await session.stop()
+    } catch (error) {
+      console.warn(`[argus] confined session stop failed: ${String(error)}`)
+    } finally {
+      // Capacity is only returned after the session's cleanup path has run.
+      // A supervisor that refuses to stop has already been killed by
+      // session.stop() after its own 5 s deadline.
+      releaseSlot()
     }
   }
 
-  return { engine, session, scope, stop }
+  const managed: ManagedBrowser = {
+    engine,
+    session,
+    scope,
+    slotId: lease.slotId,
+    stop,
+    async revoke(reason = "authorization was revoked") {
+      if (stopped) return
+      // Stopping the supervisor revokes the browser and proxy before stop()
+      // releases the reservation, so capacity cannot be freed for a session
+      // whose browser is still alive.
+      try {
+        await session.revoke(reason)
+      } catch (error) {
+        console.warn(`[argus] confined session revoke failed: ${String(error)}`)
+      }
+      await stop()
+    },
+  }
+  registerLive(managed)
+  return managed
 }
 
 /** Run `work` with a managed browser, stopping it on every exit path. */

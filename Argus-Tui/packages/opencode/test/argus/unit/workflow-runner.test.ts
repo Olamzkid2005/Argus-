@@ -223,6 +223,13 @@ describe("formatFindingsSummary", () => {
         bridge: mockBridge as any,
         confidenceEngine: mockConfidenceEngine as any,
         credStore: mockCredStore as any,
+        // Verification plans in this suite fail before any browser method is
+        // used. The seam keeps the tests browser-free while production still
+        // requires a confined managed browser.
+        openManagedBrowser: (async () => ({
+          engine: {} as any,
+          stop: async () => {},
+        })) as any,
       },
     }
   }

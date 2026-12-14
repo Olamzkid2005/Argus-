@@ -448,3 +448,35 @@ def test_invocation_is_not_counted_as_a_network_request(tmp_path):
         event["event_type"] == "tool_invocation" for event in timeline.events
     )
     journal.close()
+
+
+def test_idna_spellings_of_one_name_authorize_each_other():
+    """A Unicode grant must match the punycode form a browser actually sends.
+
+    ``parse_target`` lowercased and stripped the trailing dot but did not
+    apply IDNA, while the request path normalizes with ``encode("idna")``. A
+    scope entry written by a human (``bücher.example``) therefore parsed to
+    the Unicode string, failed ``_valid_hostname``, fell through to glob
+    matching and authorized nothing - a silent deny, and an asymmetry with
+    the reverse spelling, which did work.
+    """
+    from runtime.egress_authority import EgressAuthority, EgressRequest
+
+    def resolver(_host, _port, *_args, **_kwargs):
+        return [(2, 1, 6, "", ("93.184.216.34", 0))]
+
+    def allowed(grants, host):
+        authority = EgressAuthority(
+            allowed_targets=grants, blocked_targets=[], resolver=resolver
+        )
+        return authority.evaluate(
+            EgressRequest(host=host, port=443, scheme="https", protocol="tcp")
+        ).allowed
+
+    assert allowed(["bücher.example"], "xn--bcher-kva.example") is True
+    assert allowed(["xn--bcher-kva.example"], "bücher.example") is True
+    assert allowed(["bücher.example"], "bücher.example") is True
+    assert allowed(["https://bücher.example"], "xn--bcher-kva.example") is True
+    # Folding spellings must not widen scope to a sibling or a suffix match.
+    assert allowed(["bücher.example"], "evil.example") is False
+    assert allowed(["example.com"], "evilexample.com") is False

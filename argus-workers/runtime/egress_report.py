@@ -211,6 +211,49 @@ def _browser_capability() -> PathCapability:
     from runtime import browser_egress_state as browser_state
 
     current = browser_state.current_state()
+    boundary_class = str(current.detail.get("boundary_class") or "network-only")
+    if (
+        current.status == PARTIAL
+        and current.phase == browser_state.PHASE_ATTESTED
+    ) or (current.status == ENFORCED and boundary_class != "network+renderer"):
+        # The network path is genuinely confined, but the renderer is not. A
+        # user/network namespace with ``--no-sandbox`` leaves the host mount,
+        # PID and AF_UNIX view reachable from a compromised renderer, which is
+        # an alternate route out (a Docker or D-Bus socket is a host service).
+        # Reporting ENFORCED here would claim a guarantee this backend has not
+        # established, so the path is PARTIAL and the missing property is named.
+        return PathCapability(
+            "browser",
+            PARTIAL,
+            mechanism=current.mechanism or "linux network namespace + authorized proxy",
+            visibility="connection",
+            tested=True,
+            reason=(
+                "the browser's network egress is confined, but renderer and "
+                "filesystem containment is not established on this backend "
+                f"(boundary class: {boundary_class}); not production-ready"
+            ),
+            limitations=(
+                "HTTPS tunnels are opaque: method, path and status are not visible inside CONNECT",
+                "enforcement is per launched browser process; an unconfined attached browser is not covered",
+                "Linux uses a user/network namespace; if unprivileged user namespaces are disabled the run refuses instead of degrading",
+                "Linux is not production-ready: Chromium runs with --no-sandbox, and the user/network namespace does not isolate the host filesystem, AF_UNIX sockets or process visibility",
+                "a renderer compromise could reach a host service over an inherited AF_UNIX socket, which is an alternate egress route the network namespace does not close",
+            ),
+            transports=("http_proxy",),
+            detail={
+                "active_sessions": current.detail.get("active_sessions", 0),
+                "sessions": current.detail.get("sessions", []),
+                "engagements": current.detail.get("additional_engagements", []),
+                "phase": current.phase,
+                "slot_id": current.slot_id,
+                "proxy_instance_id": current.proxy_instance_id,
+                "policy_version": current.policy_version,
+                "boundary_class": boundary_class,
+                "network_boundary": ENFORCED,
+                "renderer_boundary": UNSUPPORTED,
+            },
+        )
     if current.status == ENFORCED:
         return PathCapability(
             "browser",
@@ -222,7 +265,6 @@ def _browser_capability() -> PathCapability:
             limitations=(
                 "HTTPS tunnels are opaque: method, path and status are not visible inside CONNECT",
                 "enforcement is per launched browser process; an unconfined attached browser is not covered",
-                "macOS only: the Linux seccomp filter blocks socket creation, which a proxy-routed browser cannot use",
             ),
             transports=("http_proxy",),
             detail={
@@ -230,6 +272,10 @@ def _browser_capability() -> PathCapability:
                 "sessions": current.detail.get("sessions", []),
                 "engagements": current.detail.get("additional_engagements", []),
                 "phase": current.phase,
+                "slot_id": current.slot_id,
+                "proxy_instance_id": current.proxy_instance_id,
+                "policy_version": current.policy_version,
+                "boundary_class": boundary_class or "network+renderer",
             },
         )
     if current.status == browser_state.FAILED:

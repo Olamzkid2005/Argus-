@@ -18,6 +18,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import type { Browser, BrowserContext } from "playwright"
@@ -28,6 +29,7 @@ import {
   type BrowserEgressAttestation,
   type BrowserEgressLaunch,
 } from "./egress"
+import { policyIdentity } from "./policy-identity"
 
 export interface BrowserEgressRequest {
   /** Engagement the boundary is bound to. Required: an unbound boundary is refused. */
@@ -45,6 +47,17 @@ export interface BrowserEgressRequest {
   pythonPath?: string
   /** Isolated continuity-journal database (tests, per-run journals). */
   journalPath?: string
+  /** Slot reserved by the capacity limiter; bound into the supervisor. */
+  slotId?: string
+  /** Authorization expiry propagated to the supervisor. */
+  policyExpiresAt?: string
+  /**
+   * Explicit non-production opt-in for the Linux network-namespace backend.
+   * Linux confines the network path but not the renderer or host filesystem,
+   * so production engagement execution is refused without this. It is never
+   * read from the environment and is refused when NODE_ENV is production.
+   */
+  allowNetworkOnly?: boolean
   timeoutMs?: number
 }
 
@@ -53,6 +66,8 @@ export interface ConfinedBrowserSession {
   readonly launch: BrowserEgressLaunch
   /** Set only after a running browser has been attested. */
   readonly attestation: BrowserEgressAttestation | null
+  /** Explicit non-production opt-in for a network-only (Linux) boundary. */
+  readonly allowNetworkOnly: boolean
   /**
    * Launch Chromium through the Argus launcher using Playwright's own
    * transport, prove the proxy path with the canary, then attest and verify.
@@ -61,6 +76,8 @@ export interface ConfinedBrowserSession {
   launchBrowser(headless: boolean): Promise<Browser>
   /** Live re-verification; throws when any condition no longer holds. */
   verify(): Promise<void>
+  /** Invalidate authorization immediately; the supervisor stops the browser/proxy. */
+  revoke(reason?: string): Promise<void>
   stop(): Promise<void>
 }
 
@@ -151,6 +168,9 @@ export async function startBrowserEgress(
       "browser egress requires an engagement to bind the boundary to",
     )
   }
+  // Every session has a slot identity even when the caller did not supply one.
+  // The supervisor must echo this exact value back; there is no optional path.
+  const effectiveSlotId = request.slotId?.trim() || `slot-${randomUUID()}`
   const workersDir = findWorkersDir(request.workersDir)
   if (!workersDir) {
     throw new BrowserEgressUnsupportedError(
@@ -184,6 +204,8 @@ export async function startBrowserEgress(
       run_root: request.runRoot,
       browser_path: request.browserPath,
       journal_path: request.journalPath,
+      slot_id: effectiveSlotId,
+      policy_expires_at: request.policyExpiresAt ?? "",
     }) + "\n",
   )
 
@@ -211,19 +233,73 @@ export async function startBrowserEgress(
   }
 
   const launchInfo = answer.launch
-  if ((launchInfo.platform ?? "").toLowerCase() !== "darwin") {
+  const rejectLaunch = (reason: string): never => {
+    child.stdin?.end()
+    child.kill("SIGTERM")
+    throw new BrowserEgressAttestationError(reason)
+  }
+  if (launchInfo.version !== 2) {
+    throw rejectLaunch("the supervisor did not return a V2 slot-bound launch")
+  }
+  const platform = (launchInfo.platform ?? "").toLowerCase()
+  const backend = launchInfo.network_backend ?? ""
+  if (platform !== "darwin" && !(platform === "linux" && backend === "netns")) {
     child.stdin?.end()
     child.kill("SIGTERM")
     throw new BrowserEgressUnsupportedError(
-      `browser egress is not supported on ${launchInfo.platform}`,
+      `browser egress is not supported on ${launchInfo.platform} (${backend || "no backend"})`,
     )
   }
-  if (launchInfo.engagement_id !== request.engagementId) {
+  if (platform === "linux" && backend === "netns" && request.allowNetworkOnly !== true) {
     child.stdin?.end()
     child.kill("SIGTERM")
-    throw new BrowserEgressAttestationError(
-      "the supervisor bound the boundary to a different engagement",
+    throw new BrowserEgressUnsupportedError(
+      "Linux browser confinement is network-only: Chromium runs with --no-sandbox and " +
+        "host filesystem, AF_UNIX sockets and processes remain visible. Production " +
+        "engagement execution on this backend is refused until renderer and filesystem " +
+        "containment is established.",
     )
+  }
+  const allowNetworkOnly = request.allowNetworkOnly === true
+  if (request.allowNetworkOnly === true && process.env.NODE_ENV === "production") {
+    child.stdin?.end()
+    child.kill("SIGTERM")
+    throw new BrowserEgressUnsupportedError(
+      "the network-only backend opt-in is a non-production test seam and is refused in production",
+    )
+  }
+  if (!launchInfo.run_id || launchInfo.run_id.trim() === "") {
+    throw rejectLaunch("the launch is missing its run identity")
+  }
+  if (launchInfo.slot_id !== effectiveSlotId) {
+    throw rejectLaunch("the supervisor bound the boundary to a different browser slot")
+  }
+  if (!launchInfo.proxy_instance_id || launchInfo.proxy_instance_id.trim() === "") {
+    throw rejectLaunch("the launch is missing its proxy instance identity")
+  }
+  if (!launchInfo.policy_version || launchInfo.policy_version.trim() === "") {
+    throw rejectLaunch("the launch is missing its policy version")
+  }
+  if (launchInfo.engagement_id !== request.engagementId) {
+    throw rejectLaunch("the supervisor bound the boundary to a different engagement")
+  }
+  const expectedPolicy = policyIdentity(
+    request.engagementId,
+    request.mode ?? "allowlist",
+    request.allowedTargets ?? [],
+    request.blockedTargets ?? [],
+    request.policyExpiresAt ?? "",
+  )
+  if (launchInfo.policy_version !== expectedPolicy) {
+    throw rejectLaunch(
+      "the supervisor bound the boundary to a different policy than this driver resolved",
+    )
+  }
+  if (!launchInfo.scope_fingerprint || launchInfo.scope_fingerprint.trim() === "") {
+    throw rejectLaunch("the launch is missing its scope fingerprint")
+  }
+  if (launchInfo.policy_expires_at !== (request.policyExpiresAt ?? "")) {
+    throw rejectLaunch("the supervisor changed the policy expiry this driver resolved")
   }
 
   let stopped = false
@@ -287,19 +363,49 @@ export async function startBrowserEgress(
       )
     }
     const record = (await response.json()) as BrowserEgressAttestation
-    if (!browserBoundaryEnforced(record)) {
+    // The final attestation must bind the same run, engagement, slot, proxy,
+    // policy and canary as the launch descriptor. Missing or different values
+    // are a refusal, never a partial match.
+    if (record.version !== 2) {
+      throw new BrowserEgressAttestationError("the attestation is not a V2 record")
+    }
+    for (const [name, expected] of [
+      ["run_id", launchInfo.run_id],
+      ["engagement_id", launchInfo.engagement_id],
+      ["slot_id", launchInfo.slot_id],
+      ["proxy_instance_id", launchInfo.proxy_instance_id],
+      ["policy_version", launchInfo.policy_version],
+      ["network_backend", launchInfo.network_backend],
+      ["canary_nonce", launchInfo.canary_nonce],
+    ] as const) {
+      const actual = record[name]
+      if (typeof actual !== "string" || actual === "" || actual !== expected) {
+        throw new BrowserEgressAttestationError(
+          `the attestation ${name} does not match the launch descriptor`,
+        )
+      }
+    }
+    // An empty policy window means no expiry was configured; it is still
+    // compared exactly so a record cannot invent or drop one.
+    if (record.policy_expires_at !== launchInfo.policy_expires_at) {
+      throw new BrowserEgressAttestationError(
+        "the attestation policy_expires_at does not match the launch descriptor",
+      )
+    }
+    if (!browserBoundaryEnforced(record, Date.now(), { allowNetworkOnly })) {
       throw new BrowserEgressAttestationError(
         "the supervisor's attestation does not prove a boundary: " +
           JSON.stringify({
             checks: record.checks,
             platform: record.platform,
+            boundary_class: record.boundary_class,
             pid: record.browser_pid,
             expires_at: record.expires_at,
             proxy_url: record.proxy_url,
           }),
       )
     }
-    await verifyBrowserEgress(record)
+    await verifyBrowserEgress(record, {}, { allowNetworkOnly })
     return record
   }
 
@@ -346,6 +452,7 @@ export async function startBrowserEgress(
     get attestation() {
       return attestation
     },
+    allowNetworkOnly,
     launchBrowser,
     async verify() {
       if (stopped) {
@@ -356,7 +463,37 @@ export async function startBrowserEgress(
           "no managed browser has been attested for this session",
         )
       }
-      await verifyBrowserEgress(attestation)
+      await verifyBrowserEgress(attestation, {}, { allowNetworkOnly })
+    },
+    async revoke(reason = "authorization was revoked") {
+      if (stopped) return
+      try {
+        child.stdin?.write(JSON.stringify({ revoke: reason }) + "\n")
+      } catch {
+        // The supervisor process may already be gone; stop() below is the
+        // fallback that kills it. Revocation must not be reported as done.
+      }
+      await new Promise<void>((resolveRevoke) => {
+        const timer = setTimeout(resolveRevoke, 5_000)
+        exited.then(() => {
+          clearTimeout(timer)
+          resolveRevoke()
+        })
+      })
+      if (!stopped) {
+        stopped = true
+        try {
+          child.stdin?.end()
+        } catch {
+          // Already closed.
+        }
+        const code = await Promise.race([
+          exited,
+          new Promise<number>((resolveTimeout) => setTimeout(() => resolveTimeout(-1), 5_000)),
+        ])
+        if (code === -1) child.kill("SIGKILL")
+      }
+      attestation = null
     },
     stop,
   }

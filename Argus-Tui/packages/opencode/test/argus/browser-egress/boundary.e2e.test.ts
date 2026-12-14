@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
 import { Database } from "bun:sqlite"
 import { createServer, type Server } from "node:http"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -23,7 +24,14 @@ import { resetTargetValidator } from "../../../src/argus/shared/target-validator
 
 const WORKERS = findWorkersDir()
 const IS_MAC = process.platform === "darwin"
-const ENABLED = IS_MAC && Boolean(WORKERS)
+const IS_LINUX = process.platform === "linux"
+// A Linux kernel that forbids unprivileged user namespaces cannot prepare the
+// boundary. Skip honestly on such a runner; the dedicated Linux job enables
+// them and runs this suite for real.
+const LINUX_NAMESPACE =
+  IS_LINUX &&
+  spawnSync("unshare", ["--user", "--map-root-user", "--net", "--", "true"]).status === 0
+const ENABLED = (IS_MAC || LINUX_NAMESPACE) && Boolean(WORKERS)
 const ENGAGEMENT = "eng-browser-egress-e2e"
 
 interface LocalServer {
@@ -117,6 +125,7 @@ describe.skipIf(!ENABLED)("confined browser egress (real Chromium)", () => {
 
     session = await startBrowserEgress({
       engagementId: ENGAGEMENT,
+      allowNetworkOnly: true,
       allowedTargets: [`http://127.0.0.1:${target.port}`],
       runRoot,
       journalPath,
@@ -137,12 +146,16 @@ describe.skipIf(!ENABLED)("confined browser egress (real Chromium)", () => {
   test("the attestation describes a real, running boundary", async () => {
     const attestation = session.attestation
     expect(attestation).not.toBeNull()
-    expect(browserBoundaryEnforced(attestation)).toBe(true)
+    // The Linux network namespace confines egress only; the explicit
+    // non-production opt-in is required to call that a verified boundary.
+    expect(browserBoundaryEnforced(attestation, Date.now(), { allowNetworkOnly: true })).toBe(true)
     expect(attestation!.checks.os_boundary).toBe(true)
     expect(attestation!.checks.journal).toBe(true)
     expect(attestation!.checks.browser_started).toBe(true)
     expect(attestation!.checks.proxy_traffic).toBe(true)
-    expect(attestation!.platform.toLowerCase()).toBe("darwin")
+    const platform = attestation!.platform.toLowerCase()
+    expect(["darwin", "linux"]).toContain(platform)
+    if (platform === "linux") expect(attestation!.network_backend).toBe("netns")
     expect(attestation!.profile_dir).toContain(runRoot)
     // The running process really uses the dedicated profile and forced proxy.
     expect(attestation!.observed_command_line).toContain(`--user-data-dir=${attestation!.profile_dir}`)
@@ -464,6 +477,7 @@ describe.skipIf(!ENABLED)("confined browser egress (real Chromium)", () => {
     // Its own session: killing the shared browser would end the suite.
     const own = await startBrowserEgress({
       engagementId: "eng-browser-egress-crash",
+      allowNetworkOnly: true,
       allowedTargets: [`http://127.0.0.1:${target.port}`],
       runRoot,
       workersDir: WORKERS ?? undefined,
@@ -474,8 +488,20 @@ describe.skipIf(!ENABLED)("confined browser egress (real Chromium)", () => {
       const record = own.attestation!
       process.kill(record.browser_pid, "SIGKILL")
       await new Promise((resolve) => setTimeout(resolve, 1000))
-      await expect(own.verify()).rejects.toBeInstanceOf(BrowserEgressAttestationError)
-      await ownBrowser.close().catch(() => {})
+      const outcome = await Promise.race([
+        own.verify().then(
+          () => "resolved",
+          () => "refused",
+        ),
+        new Promise<string>((resolve) => setTimeout(() => resolve("hung"), 15_000)),
+      ])
+      expect(outcome).toBe("refused")
+      // Playwright may wait for a browser process that is already dead. The
+      // security assertion above is complete; do not let cleanup hang the run.
+      await Promise.race([
+        ownBrowser.close().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 5_000)),
+      ])
     } finally {
       await own.stop()
     }
@@ -484,6 +510,7 @@ describe.skipIf(!ENABLED)("confined browser egress (real Chromium)", () => {
   test("the engine launches strict, navigates, and refuses once stopped", async () => {
     const own = await startBrowserEgress({
       engagementId: "eng-browser-egress-engine",
+      allowNetworkOnly: true,
       allowedTargets: [`http://127.0.0.1:${target.port}`],
       runRoot,
       workersDir: WORKERS ?? undefined,

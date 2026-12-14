@@ -535,6 +535,8 @@ export class WorkflowRunner {
       bridge?: WorkersBridge
       confidenceEngine?: ConfidenceEngine
       credStore?: CredentialStore
+      /** Test seam: production always uses the confined managed browser. */
+      openManagedBrowser?: typeof openManagedBrowser
     },
   ) {}
 
@@ -594,7 +596,7 @@ export class WorkflowRunner {
     // supports it, confined by the attested egress boundary; both layers get
     // the same entries. The session is stopped in the finally below on every
     // exit path (including a thrown verifier or a cancellation).
-    const managed = await openManagedBrowser({
+    const managed = await (this.deps?.openManagedBrowser ?? openManagedBrowser)({
       engagementId,
       target,
       targetSource: options?.targetSource ?? "engagement",

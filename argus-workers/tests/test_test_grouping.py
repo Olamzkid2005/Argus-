@@ -100,3 +100,16 @@ def test_no_group_is_the_whole_suite() -> None:
 
 def test_this_module_runs_in_every_group() -> None:
     assert set(classify(__file__, TESTS_ROOT)) == set(GROUPS)
+
+
+def test_browser_egress_boundary_is_pinned_to_security_and_workers() -> None:
+    """The pre-V2 browser boundary suite cannot drift onto an import fallback.
+
+    It exercises real proxies, the authority and the attestation lifecycle, so
+    a developer running ``make test-security`` or ``make test-workers`` must
+    get it. Pinned explicitly because the import fallback used to file it
+    under ``agent`` alone.
+    """
+    groups = classify(TESTS_ROOT / "test_browser_egress_boundary.py", TESTS_ROOT)
+    assert "security" in groups
+    assert "workers" in groups

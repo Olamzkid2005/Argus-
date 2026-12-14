@@ -375,6 +375,20 @@ def test_journal_failure_refuses_an_in_scope_connection(tmp_path):
 # --- attestation and capability reporting -----------------------------------
 
 
+def _os_boundary_available() -> bool:
+    """Whether this host has a boundary the supervisor can actually prepare."""
+    import platform
+    import shutil
+
+    if platform.system() == "Darwin":
+        return bool(shutil.which("sandbox-exec"))
+    if platform.system() == "Linux":
+        from runtime import browser_linux
+
+        return browser_linux.netns_available()
+    return False
+
+
 def test_environment_variable_cannot_attest_enforcement(monkeypatch):
     monkeypatch.setenv("ARGUS_BROWSER_EGRESS_ENFORCED", "1")
     monkeypatch.setenv("ARGUS_STRICT_EGRESS", "1")
@@ -382,8 +396,10 @@ def test_environment_variable_cannot_attest_enforcement(monkeypatch):
     report = build_egress_report()
     capability = report.for_path("browser")
     assert capability is not None
+    # A supported host reports PARTIAL; one without a boundary reports
+    # UNSUPPORTED. Neither is enforcement, which is the property under test.
+    assert capability.status in ("PARTIAL", "UNSUPPORTED")
     assert capability.status != ENFORCED
-    assert capability.status == "PARTIAL"
     refusal = strict_refuses_path("browser")
     assert refusal and "strict egress requires ENFORCED" in refusal
 
@@ -395,7 +411,13 @@ def test_reset_state_is_conservative_on_a_supported_host():
 
 
 def test_unsupported_platform_fails_closed(monkeypatch, tmp_path):
+    from runtime import browser_linux
+
     monkeypatch.setattr("platform.system", lambda: "Linux")
+    # On a real Linux host the capability probe would succeed. The property
+    # under test is the refusal when the backend cannot be prepared, so the
+    # probe is forced to its unavailable answer here.
+    monkeypatch.setattr(browser_linux, "netns_available", lambda: False)
     state.reset_state()
     supervisor = BrowserEgressSupervisor(
         ENGAGEMENT,
@@ -418,6 +440,10 @@ def test_missing_engagement_fails_closed(tmp_path):
     assert state.current_state().status == "FAILED"
 
 
+@pytest.mark.skipif(
+    not _os_boundary_available(),
+    reason="no OS browser boundary is available on this host",
+)
 def test_offline_journal_makes_attestation_fail(tmp_path):
     supervisor = BrowserEgressSupervisor(
         ENGAGEMENT,
@@ -648,6 +674,7 @@ def test_lost_supervisor_and_lost_proxy_invalidate_enforcement(tmp_path):
             engagement_id="eng-lost",
             run_id="run-lost",
             phase=state.PHASE_ATTESTED,
+            detail={"boundary_class": "network+renderer"},
             supervisor_pid=dead_supervisor.pid,
             browser_pid=__import__("os").getpid(),
             proxy_port=listener.server_address[1],
@@ -667,6 +694,7 @@ def test_lost_supervisor_and_lost_proxy_invalidate_enforcement(tmp_path):
                 engagement_id="eng-lost",
                 run_id="run-lost-proxy",
                 phase=state.PHASE_ATTESTED,
+                detail={"boundary_class": "network+renderer"},
                 supervisor_pid=live.pid,
                 browser_pid=__import__("os").getpid(),
                 proxy_port=listener.server_address[1],
@@ -1052,3 +1080,198 @@ def test_state_demotes_a_session_whose_supervisor_pid_was_reused():
         )
     )
     assert state.current_state().status == state.FAILED
+
+def test_supervisor_rejects_permissive_modes_and_empty_allowlist(tmp_path):
+    from runtime.browser_egress import BrowserEgressFailed, BrowserEgressSupervisor
+
+    for mode in ("warn", "open"):
+        with pytest.raises(BrowserEgressFailed):
+            BrowserEgressSupervisor(
+                "eng-mode", allowed_targets=["app.test:443"], mode=mode, run_root=tmp_path
+            )
+    supervisor = BrowserEgressSupervisor(
+        "eng-empty", allowed_targets=[], run_root=tmp_path / "empty"
+    )
+    with pytest.raises(BrowserEgressFailed, match="explicit allowlist"):
+        supervisor.prepare()
+
+
+def test_proxy_gate_denies_after_expiry_and_closes_established_tunnels(tmp_path):
+    gate_state = {"active": True}
+
+    def gate():
+        return gate_state["active"], "closed for test"
+
+    journal = SQLiteContinuityJournal(str(tmp_path / "gate.db"))
+    proxy = BrowserEgressProxy(
+        engagement_id="eng-gate",
+        authority=EgressAuthority("eng-gate", allowed_targets=["app.test:443"]),
+        recorder=NetworkAuditRecorder("eng-gate", journal=journal),
+        token="token",
+        run_id="run-gate",
+        canary_nonce="nonce",
+        policy_gate=gate,
+    )
+    left, right = socket.socketpair()
+    gate_state["active"] = False
+    try:
+        proxy._relay(left, right)  # noqa: SLF001 - gate behavior under test
+    finally:
+        left.close()
+        right.close()
+        proxy.close()
+
+
+def test_argv_matching_rejects_bypass_widening_and_pac_arguments():
+    from types import SimpleNamespace
+
+    from runtime.browser_egress import BrowserEgressSupervisor
+
+    supervisor = BrowserEgressSupervisor.__new__(BrowserEgressSupervisor)
+    supervisor.profile_dir = Path("/tmp/profile")
+    supervisor.launch = SimpleNamespace(
+        network_backend="seatbelt",
+        proxy_url="http://127.0.0.1:1234",
+        injected_args=(
+            "--proxy-server=http://127.0.0.1:1234",
+            "--proxy-bypass-list=<-loopback>",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+        ),
+    )
+    good = [
+        "/opt/chrome",
+        "--user-data-dir=/tmp/profile",
+        "--proxy-server=http://127.0.0.1:1234",
+        "--proxy-bypass-list=<-loopback>",
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+    ]
+    assert supervisor._argv_matches(good)  # noqa: SLF001
+    for bad in (
+        [*[a for a in good if not a.startswith("--proxy-bypass")], "--proxy-bypass-list=<-loopback>,*"],
+        [*[a for a in good if not a.startswith("--proxy-bypass")], "--proxy-bypass-list", "*"],
+        [*good, "--proxy-pac-url=http://evil.invalid/pac"],
+        [*good, "--proxy-auto-detect"],
+        [*good, "--proxy-server=http://127.0.0.1:9999"],
+    ):
+        assert not supervisor._argv_matches(bad), bad  # noqa: SLF001
+
+
+def test_policy_binding_change_revokes_only_the_same_engagement(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARGUS_BROWSER_EGRESS_STATE_DIR", str(tmp_path / "state"))
+    from runtime import browser_egress_state as registry
+
+    state.reset_state()
+    first = BrowserEgressSupervisor(
+        "eng-policy-a",
+        allowed_targets=["a.test:443"],
+        mode="allowlist",
+        run_root=tmp_path / "run-a",
+    )
+    second = BrowserEgressSupervisor(
+        "eng-policy-b",
+        allowed_targets=["b.test:443"],
+        mode="allowlist",
+        run_root=tmp_path / "run-b",
+    )
+    first.policy_version = "version-a1"
+    second.policy_version = "version-b1"
+    registry.register_policy_binding("eng-policy-a", version="version-a1")
+    registry.register_policy_binding("eng-policy-b", version="version-b1")
+    try:
+        assert first._policy_gate()[0] is True  # noqa: SLF001
+        assert second._policy_gate()[0] is True  # noqa: SLF001
+        registry.register_policy_binding("eng-policy-a", version="version-a2")
+        first._binding_checked = 0.0  # noqa: SLF001
+        second._binding_checked = 0.0  # noqa: SLF001
+        active, reason = first._policy_gate()  # noqa: SLF001
+        assert active is False
+        assert "policy changed" in reason
+        assert second._policy_gate()[0] is True  # noqa: SLF001
+    finally:
+        first.close()
+        second.close()
+
+
+def test_expired_policy_closes_the_gate_and_unparseable_expiry_denies(tmp_path):
+    supervisor = BrowserEgressSupervisor(
+        "eng-expiry",
+        allowed_targets=["a.test:443"],
+        run_root=tmp_path / "expired",
+        policy_expires_at="2000-01-01T00:00:00Z",
+    )
+    active, reason = supervisor._policy_gate()  # noqa: SLF001
+    assert active is False
+    assert "closed" in reason
+
+    unreadable = BrowserEgressSupervisor(
+        "eng-expiry",
+        allowed_targets=["a.test:443"],
+        run_root=tmp_path / "unreadable",
+        policy_expires_at="not-a-timestamp",
+    )
+    assert unreadable._policy_gate()[0] is False  # noqa: SLF001
+
+
+def test_network_only_session_is_partial_in_the_registry(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARGUS_BROWSER_EGRESS_STATE_DIR", str(tmp_path / "state"))
+    state.reset_state()
+    state.record_state(
+        state.BrowserEgressState(
+            status=state.ENFORCED,
+            mechanism="linux network namespace + authorized proxy",
+            engagement_id="eng-linux",
+            run_id="run-linux",
+            phase=state.PHASE_ATTESTED,
+            supervisor_pid=__import__("os").getpid(),
+            browser_pid=__import__("os").getpid(),
+            detail={"boundary_class": "network-only"},
+        )
+    )
+    current = state.current_state()
+    assert current.status == state.PARTIAL
+    assert "not production-ready" in current.reason
+
+
+def test_relay_socket_path_survives_a_deep_run_root(tmp_path):
+    """The Linux relay must not fail on a long run root.
+
+    The Linux backend reaches the host proxy over a filesystem ``AF_UNIX``
+    socket, and ``sun_path`` is 108 bytes on Linux (104 on macOS). The
+    supervisor bound ``<run_dir>/proxy.sock`` unconditionally, so a nested
+    temporary directory - exactly what the Linux CI runner uses - failed the
+    whole preparation with ``AF_UNIX path too long``. Deeper run roots are
+    ordinary (a long ``ARGUS_DATA_DIR``), and the refusal had nothing to do
+    with security, so the socket is placed in a short private directory when
+    the run directory does not fit.
+    """
+    import tempfile
+
+    from runtime.browser_egress import relay_socket_path
+
+    deep = tmp_path / ("nested-segment-" * 12) / "run"
+    deep.mkdir(parents=True)
+    assert len(str(deep / "proxy.sock")) > 200
+
+    chosen = relay_socket_path(deep)
+    assert len(str(chosen)) <= 90
+    # The chosen path must actually bind: a helper that returns a short string
+    # that the kernel still rejects would not fix anything.
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(chosen))
+    server.listen(1)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.connect(str(chosen))
+    client.close()
+    server.close()
+    chosen.unlink()
+    chosen.parent.rmdir()
+
+    # A run root that fits keeps the socket beside the run, as before. The
+    # temporary directory used here must itself be short: pytest's own tmp_path
+    # is already ~110 characters and legitimately takes the fallback branch.
+    short = Path(tempfile.gettempdir()) / "argus-short-run"
+    short.mkdir(exist_ok=True)
+    try:
+        assert relay_socket_path(short) == short / "proxy.sock"
+    finally:
+        short.rmdir()

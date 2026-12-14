@@ -1,5 +1,32 @@
 # Browser egress boundary: strict enforcement for Argus-managed Chromium
 
+> **V2 supersession notice (read this first).** This document records the V1
+> boundary (`feat/browser-egress-boundary`). Where it disagrees with the code
+> on `feat/browser-egress-isolation-v2`, the V2 report
+> (`docs/reports/browser-egress-isolation-v2.md`) and the code win. The
+> following V1 claims are **superseded**, and each is marked in place below:
+>
+> * Linux is **not** `UNSUPPORTED` any more: V2 has a user/network-namespace
+>   backend. It confines IP egress but not the renderer (Chromium runs
+>   `--no-sandbox`; no mount, PID or AF_UNIX isolation), so the capability
+>   report returns `PARTIAL`, Linux is **not production-ready**, and
+>   production engagement execution on Linux is refused unless the explicit
+>   non-production `allowNetworkOnly` test seam is used.
+> * `ENFORCED` is **not** macOS-only. macOS Seatbelt is still the only backend
+>   that can claim `network+renderer`, which is why Linux stays `PARTIAL`; the
+>   boundary classes, not the platform name, decide.
+> * There is **no** "non-strict run keeps the request guard only" fallback any
+>   more. Every managed launch needs an attested session; only the explicit
+>   `developmentUnconfined` unit-test option can skip confinement, and it is
+>   refused under `NODE_ENV=production`.
+> * A SIGKILLed supervisor no longer orphans the browser indefinitely: both
+>   launchers fork a watchdog that kills the browser's process group.
+> * The confined probe is no longer "EPERM only" as a universal rule: that is
+>   the macOS Seatbelt expectation. The Linux probe reports
+>   `denied`/`unreachable:<errno>` evidence and treats `inconclusive`
+>   (ECONNREFUSED/ETIMEDOUT) as a failure.
+> * The test counts in §7 and §12.6 are V1 local macOS records and are stale.
+
 Branch: `feat/browser-egress-boundary`
 Base: `origin/master` = `5101d344410a4155a0ea660b83a517702dc0f761`
 Worktree: `.worktrees/browser-egress-boundary`
@@ -56,6 +83,12 @@ Playwright (Bun)  ──spawns──▶  Argus launcher (per run, generated)
 
 Three properties make this enforcement rather than interception:
 
+> **V2 note.** This section describes the macOS (Seatbelt) backend, which is
+> unchanged. On Linux the OS boundary is a user + network namespace instead:
+> the browser has only its own loopback, and its proxy traffic reaches the host
+> proxy through a filesystem `AF_UNIX` relay. The forced-proxy and attestation
+> properties below are identical on both backends.
+
 1. **OS boundary.** The Seatbelt profile denies every network operation except the loopback
    proxy port; Unix-socket IPC and loopback *listening* are allowed because they are not egress.
    The profile is inherited by every Chromium child process. This is proven, not assumed: at
@@ -100,7 +133,7 @@ requires, and records, all of:
 |---|---|---|
 | 1 | Expected Argus-managed process | launcher `{pid, argv}` **and** live `ps` command line agree |
 | 2 | Dedicated profile | both name `--user-data-dir=<per-run profile>`; mode `0700`; run marker file |
-| 3 | OS boundary active | confined probe: 9 direct egress attempts all `EPERM` |
+| 3 | OS boundary active | confined probe: 9 direct egress attempts all `EPERM` (macOS Seatbelt expectation; the Linux probe instead requires `denied:EPERM/EACCES` or `unreachable:ENETUNREACH/EHOSTUNREACH/EADDRNOTAVAIL` for every destination and fails on `inconclusive`) |
 | 4 | Traffic forced through boundary | canary nonce delivered only by the proxy; `proxy_traffic` requires `canary_hits ≥ 1` and `requests_seen ≥ 1` |
 | 5 | Bound to engagement and scope | `engagement_id` and a SHA-256 of the normalized rules are in the attestation; the driver refuses a mismatch |
 | 6 | Authorization via existing policy | every proxied destination goes through `EgressAuthority` |
@@ -115,15 +148,22 @@ when the verified attestation is absent or expired.
 
 ## 5. Platform behaviour
 
+**SUPERSEDED for Linux (V2).** The table below is the V1 record. Linux is not
+`UNSUPPORTED` in the current code; macOS remains the only backend that can
+claim a renderer-isolating boundary.
+
 | Platform | Status | Reason |
 |---|---|---|
-| macOS | `ENFORCED` (when attested) | `sandbox-exec` applies a network-only Seatbelt profile inherited by all Chromium children. |
-| Linux | `UNSUPPORTED` | The existing Seccomp filter denies `socket(2)` outright. A browser that cannot create a socket cannot reach an Argus proxy; BPF cannot filter `connect()` addresses. Strict mode fails closed rather than downgrading. |
-| Others | `UNSUPPORTED` | No confinement mechanism. |
+| macOS | `ENFORCED` (when attested) | `sandbox-exec` applies a network-only Seatbelt profile inherited by all Chromium children. **Still accurate.** |
+| Linux | ~~`UNSUPPORTED`~~ → **superseded** | ~~The existing Seccomp filter denies `socket(2)` outright. A browser that cannot create a socket cannot reach an Argus proxy; BPF cannot filter `connect()` addresses.~~ V2 adds a user + network namespace backend: the browser has no external interface and reaches the host proxy through a filesystem `AF_UNIX` relay, so IP egress is confined. The renderer is **not** isolated (`--no-sandbox`, no mount/PID/AF_UNIX boundary), so the capability report is `PARTIAL`, Linux is **not production-ready**, and production engagement execution on Linux is refused unless the non-production `allowNetworkOnly` test seam is used. See the V2 report §2.3, §12.3, §13.8. |
+| Others | `UNSUPPORTED` | No confinement mechanism. **Still accurate.** |
 
-Capability states are unchanged in vocabulary; the browser entry is now derived from the
-runtime registry (`runtime/browser_egress_state.py`) rather than hard-coded, and cannot be
-`ENFORCED` unless a completed attestation set it.
+Capability states are unchanged in vocabulary; the browser entry is derived from the
+runtime registry (`runtime/browser_egress_state.py`) rather than hard-coded, and cannot
+be `ENFORCED` unless a completed attestation set it. V2 adds the `boundary_class`
+field to that decision: only `network+renderer` (macOS Seatbelt) may back
+`ENFORCED`, so a Linux session is reported `PARTIAL` even when its network
+boundary is genuinely attested.
 
 ## 6. Browse integration
 
@@ -140,9 +180,17 @@ policy this branch establishes for it:
 
 ## 7. Adversarial test results
 
+> **Stale counts — superseded.** Everything numeric in this section is a V1
+> local macOS record. `test_browser_egress_boundary.py` has grown since (the
+> V2 remediation added permissive-mode refusal, the proxy expiry gate, exact
+> argv matching and slot tests), and the current numbers are in the V2 report
+> §7 and §13.9. The behaviour described below still holds and is still tested;
+> only the counts are historical.
+
 Run with local controlled servers only (no external targets).
 
-Python (`argus-workers/tests/test_browser_egress_boundary.py`, 23 tests): profile shape; real
+Python (`argus-workers/tests/test_browser_egress_boundary.py`, 23 test functions at the V1
+revision — the file has since grown): profile shape; real
 Seatbelt probe of 5-9 direct destinations; in-scope allow with journal lifecycle; out-of-scope
 denial with sentinel hit count unchanged; token required; direct IP/private/loopback/metadata/IPv6
 denials; DoH/alternative resolver destinations denied; DNS-rebinding answer (authorized name →
@@ -153,7 +201,10 @@ fails attestation; prepared launch is not `ENFORCED`; finalize without a browser
 closed proxy leaves no egress path.
 
 JS/real Chromium (`Argus-Tui/packages/opencode/test/argus/browser-egress/boundary.e2e.test.ts`,
-11 tests, `bun run test:browser-egress`): attestation is real and the process argv matches;
+11 tests, `bun run test:browser-egress`; the directory also holds the macOS-only
+`slots-concurrency.e2e.test.ts`, so the same command is 12 tests on macOS and 11 + 1
+skip on Linux when the Linux backend is accepted — see V2 §13.9 for the current
+Linux blocker): attestation is real and the process argv matches;
 in-scope navigation loads through the proxy; out-of-scope top-level navigation gets the proxy's
 403 and the sentinel receives **0** connections with a durable denial; fetch/XHR/img/script/
 stylesheet/iframe likewise (0 hits + journal denial); direct IP, `[::1]`, private, AWS/Alibaba
@@ -163,7 +214,7 @@ blocked; redirect hop blocked; service worker (registered + controller establish
 event) blocked; a SIGKILLed browser invalidates the attestation; the engine launches strict,
 navigates in scope, and refuses once stopped.
 
-Observed results (this machine, macOS):
+Observed results (this machine, macOS — **historical V1 numbers, not current**):
 
 | Suite | Result |
 |---|---|
@@ -192,9 +243,9 @@ run together; it is not produced by the browser suite and is pre-existing.
 | Direct IP, `127.0.0.1`, `10/8`, `169.254.169.254`, `100.100.100.200`, `[::1]` | Proxy 403 where routed; direct sockets EPERM under Seatbelt; journal denial |
 | DNS rebinding (authorized name → loopback) | Denied from the single validated snapshot |
 | DNS-over-HTTPS / alternative resolvers | Proxy 403; direct DNS EPERM |
-| UDP DNS, QUIC, STUN | EPERM in the confined probe |
+| UDP DNS, QUIC, STUN | EPERM in the confined probe (macOS Seatbelt; the Linux probe reports `denied`/`unreachable` and fails on `inconclusive`) |
 | Service worker fetch | Blocked; journal denial |
-| Proxy/broker unavailable | No direct path; confined probe still EPERM; strict refuses |
+| Proxy/broker unavailable | No direct path; confined probe still denies direct egress (EPERM on macOS); strict refuses |
 | Audit journal unavailable | In-scope connection refused; attestation FAILED |
 | Browser crash | Attestation no longer verifies |
 | Env spoof (`ARGUS_BROWSER_EGRESS_ENFORCED=1`) | Report stays `PARTIAL`; engine refuses |
@@ -202,44 +253,74 @@ run together; it is not produced by the browser suite and is pre-existing.
 
 ## 9. Remaining limitations
 
-* **macOS only.** Linux strict browser egress is `UNSUPPORTED` (Seccomp socket deny cannot coexist
-  with a proxy-routed browser). This is a stated limitation, not a downgrade.
+* ~~**macOS only.**~~ **SUPERSEDED (V2).** ~~Linux strict browser egress is `UNSUPPORTED` (Seccomp
+  socket deny cannot coexist with a proxy-routed browser).~~ Linux now has a user/network-namespace
+  backend; it confines IP egress but not the renderer (`--no-sandbox`, no mount/PID/AF_UNIX
+  isolation), so it is reported `PARTIAL` and is **not production-ready**. Production engagement
+  execution on Linux is refused unless the non-production `allowNetworkOnly` test seam is used.
 * **HTTPS tunnels are opaque.** Method, path and status inside `CONNECT` are not visible; only
-  destination authorization and connection-level facts are journaled.
+  destination authorization and connection-level facts are journaled. **Still accurate** (the V2
+  report says the same: `CONNECT` stays opaque and no TLS interception is claimed).
 * **Per-process guarantee.** Enforcement covers the browser launched through the wrapper. An
-  attached user Chrome is not covered and is refused in strict mode.
-* **SIGKILL of the supervisor** can orphan the browser. stdin close/SIGTERM/SIGINT/SIGHUP clean up
-  (the supervisor kills the browser after re-checking that the PID still uses the profile); only
-  an uncatchable kill leaves an orphan, which the Seatbelt profile still confines until it exits.
+  attached user Chrome is not covered and is refused in strict mode. **Still accurate.**
+* ~~**SIGKILL of the supervisor** can orphan the browser.~~ **SUPERSEDED (V2).** ~~stdin
+  close/SIGTERM/SIGINT/SIGHUP clean up ... only an uncatchable kill leaves an orphan, which the
+  Seatbelt profile still confines until it exits.~~ Both launchers now put the browser in its own
+  process group and fork a watchdog before `exec`; when the supervisor disappears by any means,
+  including SIGKILL, the watchdog sends SIGTERM then SIGKILL to that group, so renderer and GPU
+  children cannot outlive it. Verified on macOS and on the Linux network-namespace launcher
+  (V2 report §12.4).
 * **Chrome background traffic** (e.g. `clients2.google.com`) is denied and journaled as denials;
-  it is not suppressed, so the journal is noisy rather than silent.
-* **No network-namespace isolation.** The boundary is Seatbelt + forced proxy, not a separate
-  network namespace; that is sufficient to deny the browser egress, and was chosen because it
-  needs no elevated privileges.
+  it is not suppressed, so the journal is noisy rather than silent. **Still accurate.**
+* ~~**No network-namespace isolation.**~~ **SUPERSEDED (V2).** ~~The boundary is Seatbelt +
+  forced proxy, not a separate network namespace; that is sufficient to deny the browser egress,
+  and was chosen because it needs no elevated privileges.~~ The Linux backend is now a user +
+  network namespace with a filesystem `AF_UNIX` relay to the host proxy. macOS still uses Seatbelt;
+  that is a platform difference, not a macOS-only product.
 * **CONNECT needs a scheme-agnostic grant.** An `https://host:port` origin entry does not
   authorize a CONNECT tunnel (its payload cannot be classified); the production resolver adds a
   port-scoped host entry for the engagement target precisely for this. Operators who configure
-  only origin entries will see browser tunnels denied and must add a host entry.
+  only origin entries will see browser tunnels denied and must add a host entry. **Still
+  accurate** (V2 authorizes CONNECT as `tcp` with `tunnel = True` against host entries).
 * **Strict mode is fail-closed.** An unrecognized `ARGUS_STRICT_EGRESS` value or an unreadable
-  feature-flag store resolves to strict, not permissive.
-* **Non-strict fallback is explicit.** On a platform without a Chromium boundary, a non-strict
-  run keeps the request guard only; that state is never called confined and the report stays
-  `PARTIAL`/`UNSUPPORTED`.
+  feature-flag store resolves to strict, not permissive. **Still accurate** (V2 makes
+  `runtime/strict_mode.py` the single resolver for Python and TypeScript).
+* ~~**Non-strict fallback is explicit.**~~ **SUPERSEDED (V2).** ~~On a platform without a Chromium
+  boundary, a non-strict run keeps the request guard only; that state is never called confined and
+  the report stays `PARTIAL`/`UNSUPPORTED`.~~ The fallback no longer exists: every managed launch
+  needs an attested session, a supervisor start/launch/attestation error stops the lease and is
+  rethrown, and the only way to skip confinement is the explicit `developmentUnconfined`
+  unit-test option, which is refused when `NODE_ENV=production` (V2 report §12.1).
 
 ## 10. Conditions required before reporting `ENFORCED`
 
+> **V2 qualification.** Item 1 is no longer the only platform path, and item 3
+> is the macOS expectation. The current rule is stated in
+> `src/argus/browser/egress.ts::browserBoundaryEnforced()`: the platform must
+> be macOS, or Linux with `network_backend === "netns"`, and the
+> `boundary_class` must equal `network+renderer`. Only macOS Seatbelt produces
+> that class today, so a Linux session's IP egress may be genuinely confined and
+> still fail this check: it is reported `PARTIAL`, never `ENFORCED`, and the
+> driver refuses to finalise it (V2 report §13.8).
+
 All of the following must hold simultaneously, for the current process and run:
 
-1. macOS with a working `sandbox-exec`;
+1. macOS with a working `sandbox-exec` (or, in V2, Linux with the
+   network-namespace backend — which cannot reach `ENFORCED`; see the
+   qualification above);
 2. an engagement id and a normalized scope (fingerprint recorded);
-3. the confined probe returns `EPERM` for every direct egress attempt (IPv4/IPv6/UDP/QUIC/STUN);
+3. on macOS, the confined probe returns `EPERM` for every direct egress attempt
+   (IPv4/IPv6/UDP/QUIC/STUN); on Linux, every destination must be
+   `denied:EPERM/EACCES` or `unreachable:ENETUNREACH/EHOSTUNREACH/EADDRNOTAVAIL`,
+   with the namespace's own route table showing no non-loopback route, and
+   `inconclusive` fails preparation;
 4. the journal accepts an `attempted` + `denied` record at prepare **and** at finalize;
 5. a browser launched by this run's wrapper is alive, and its recorded PID/argv and live `ps`
    line both name the dedicated profile and the forced proxy;
 6. the attestation proxy has carried the browser's canary request and at least one proxied
    request;
 7. the TS driver's live re-verification (run id, engagement, nonce, checks, command line, expiry)
-   passes.
+   passes — in V2 every check is mandatory and a missing key is a refusal.
 
 If any condition fails, the supervisor reports `FAILED` and strict mode refuses browser
 execution. There is no path from an environment variable to `ENFORCED`.
@@ -254,9 +335,15 @@ a real server and a real confined browser, and checks that the verifier's engine
 that a relaunch after the verifier's own `close()` stays attested, that another origin is
 unreachable, and that the capability report is no longer `ENFORCED` afterwards.
 
-Remaining before production: add a Linux network-namespace or equivalent story if Linux strict
-browser work is required, and decide how long per-run browser directories are retained (they
+~~Remaining before production: add a Linux network-namespace or equivalent story if Linux strict
+browser work is required~~, and decide how long per-run browser directories are retained (they
 contain only the launcher, profile marker and Seatbelt profile; no credentials are written).
+
+> **V2 correction.** The Linux network-namespace story now exists (V2 report §2.3), so that
+> half of the sentence is done. It does **not** make Linux production-ready: the renderer is
+> not isolated, the capability report is `PARTIAL`, and production engagement execution on
+> Linux is refused unless the non-production `allowNetworkOnly` test seam is used. The
+> directory-retention question is still open.
 
 ## 12. Production hardening (this revision)
 
@@ -281,8 +368,13 @@ Two production call sites built a bare `PlaywrightEngine`: `commands/verify.ts` 
   for success, a thrown verifier, a timeout and a cancellation. The engine treats the session
   as externally owned, so the verifier's own `close()`/relaunch cycle keeps the same attested
   session instead of silently launching unconfined;
-* a run on a platform that reports no boundary continues under the request guard only when
-  strict mode is off; a boundary that was attempted and failed to attest is never downgraded.
+* ~~a run on a platform that reports no boundary continues under the request guard only when
+  strict mode is off; a boundary that was attempted and failed to attest is never downgraded.~~
+  **SUPERSEDED (V2):** the request-guard-only fallback is gone. `openManagedBrowser()` no longer
+  catches `BrowserEgressUnsupportedError`, every supervisor start/launch/attestation error stops
+  the lease and is rethrown, and `PlaywrightEngine.launch()` requires a confined session. The only
+  exception is the explicit `developmentUnconfined` unit-test option, refused when
+  `NODE_ENV=production` (V2 report §12.1).
 
 The production integration test (`test/argus/integration/browser-egress-production.test.ts`)
 runs `verifyCommand` with a real store and server and asserts the above, including that the
@@ -340,6 +432,11 @@ fails closed when the helper cannot answer. `egress_authority.strict_egress_enab
 to the same resolver, so the workers and the browser cannot disagree.
 
 ### 12.6 New test results
+
+> **Stale — superseded.** These are V1 local macOS counts. `test_browser_egress_boundary.py`,
+> `test_browser_slots.py`, `test_browser_netns.py` and `test_test_grouping.py` have all changed
+> since, and `bun run test:browser-egress` now reports 12 tests on macOS (11 boundary + 1
+> macOS-only concurrency) and 11 + 1 skip on Linux. Current numbers: V2 report §7 and §13.9.
 
 | Suite | Result |
 |---|---|

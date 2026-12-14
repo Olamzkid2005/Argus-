@@ -92,6 +92,10 @@ jobs:
     name: unit (linux)
     needs: [typecheck]
     runs-on: ubuntu-latest
+    # A test that hangs (or a runner that is recycled) must fail in minutes
+    # with the log tail attached, not burn until an external shutdown leaves
+    # no evidence. Run 49157970585 was killed with no junit and no summary.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -123,7 +127,18 @@ jobs:
       - name: Run argus unit tests
         working-directory: Argus-Tui/packages/opencode
         run: |
-          bun test --timeout 30000 test/argus/ \
+          # Only the real-browser suites are excluded. They launch Chromium
+          # with 30-180 s per-test budgets and need the Linux network
+          # namespace, so they run in egress-linux.yml; including them in this
+          # --timeout 30000 job is what let the 2026-12-13 run stall for
+          # minutes with no junit and no summary before the runner was shut
+          # down. Every other integration and e2e test that used to run here
+          # still runs here (the terminal e2e self-skips on a CI runner).
+          shopt -s extglob
+          timeout --signal=TERM 900 bun test --timeout 30000 \
+            test/argus/unit test/argus/regression test/argus/smoke.test.ts \
+            test/argus/integration/!(browser-egress-production).test.ts \
+            test/argus/e2e \
             --reporter=junit --reporter-outfile=.artifacts/unit/junit.xml \
             2>&1 | tee /tmp/unit-output.txt
           exit_code=${PIPESTATUS[0]}
@@ -166,7 +181,9 @@ jobs:
           name: unit-linux-${{ github.run_attempt }}
           if-no-files-found: ignore
           retention-days: 7
-          path: Argus-Tui/packages/opencode/.artifacts/unit/junit.xml
+          path: |
+            Argus-Tui/packages/opencode/.artifacts/unit/junit.xml
+            /tmp/unit-output.txt
 
   argus-workers-lint:
     name: Python Workers (ruff)
