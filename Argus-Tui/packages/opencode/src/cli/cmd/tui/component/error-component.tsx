@@ -15,11 +15,12 @@ export function ErrorComponent(props: {
   const term = useTerminalDimensions()
 
   // A fatal render error is the only clue we get for a TUI that dies mid-run;
-  // always put it in the log file (dev.log / rotated dev.log.1) too, not just on screen.
+  // always put it in the log file and in a crash report, not just on screen.
   Log.Default.error("tui fatal render error", {
     error: props.error?.message ?? String(props.error),
     stack: props.error?.stack?.slice(0, 8000),
   })
+  void Log.dumpCrash(props.error, { kind: "render" })
 
   useKeyboard((evt) => {
     if (evt.ctrl && evt.name === "c") {

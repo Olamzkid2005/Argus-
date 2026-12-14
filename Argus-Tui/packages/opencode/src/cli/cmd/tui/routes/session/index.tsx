@@ -257,6 +257,12 @@ export function Session() {
     void (async () => {
       const previousWorkspace = untrack(() => project.workspace.current())
       const result = await sdk.client.session.get({ sessionID }, { throwOnError: true })
+      Log.Default.debug("session opened", {
+        session: sessionID,
+        parent: result.data?.parentID,
+        agent: result.data?.agent,
+        workspace: result.data?.workspaceID,
+      })
       if (!result.data) {
         toast.show({
           message: `Session not found: ${sessionID}`,

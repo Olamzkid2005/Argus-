@@ -64,6 +64,51 @@ let write = (msg: any) => {
   return msg.length
 }
 
+/**
+ * Everything that is actually written is also kept in a small in-memory ring.
+ * When the TUI dies from a native error or a renderer crash there is no stack
+ * to catch, so the only post-mortem we can offer is the tail of what the app
+ * was doing right before it vanished (see `dumpCrash`).
+ */
+const recentLimit = 400
+const recent: string[] = []
+
+function remember(line: string) {
+  recent.push(line)
+  if (recent.length > recentLimit) recent.splice(0, recent.length - recentLimit)
+}
+
+/** Lines currently buffered in memory, oldest first. */
+export function tail(limit = recentLimit) {
+  return recent.slice(-limit)
+}
+
+let outstanding = 0
+const drainers = new Set<() => void>()
+
+function pending(done: () => void) {
+  outstanding++
+  let settled = false
+  return () => {
+    if (settled) return
+    settled = true
+    outstanding--
+    if (outstanding === 0) {
+      for (const resolve of drainers) resolve()
+      drainers.clear()
+    }
+    done()
+  }
+}
+
+/** Wait until every line handed to the disk logger has been written. */
+export async function flush() {
+  if (outstanding === 0) return
+  await new Promise<void>((resolve) => {
+    drainers.add(resolve)
+  })
+}
+
 export async function init(options: Options) {
   if (options.level) level = options.level
   void cleanup(Global.Path.log)
@@ -81,13 +126,74 @@ export async function init(options: Options) {
   if (options.dev && runID) process.env[initializedRunID] = runID
   const stream = createWriteStream(logpath, { flags: "a" })
   write = async (msg: any) => {
-    return new Promise((resolve, reject) => {
-      stream.write(msg, (err) => {
-        if (err) reject(err)
-        else resolve(msg.length)
-      })
+    const text = String(msg)
+    return new Promise((resolve) => {
+      const settle = pending(() => resolve(text.length))
+      try {
+        stream.write(text, () => settle())
+      } catch {
+        // A logger that throws into its caller can take down whatever was being
+        // logged (an exit handler, a render error). Writing diagnostics must
+        // never be able to do that.
+        settle()
+      }
     })
   }
+  process.env[logpathEnv] = logpath
+  emit(
+    "INFO",
+    `${stamp()} +0ms service=default log=session file=${logpath} level=${level} pid=${process.pid} ` +
+      `cwd=${process.cwd()} argv=${JSON.stringify(process.argv.slice(2))}`,
+  )
+}
+
+const logpathEnv = "OPENCODE_LOG_FILE"
+
+function stamp() {
+  return new Date().toISOString().split(".")[0]
+}
+
+function emit(level: Level, line: string) {
+  remember(line)
+  void write(level.padEnd(5) + " " + line + (line.endsWith("\n") ? "" : "\n"))
+}
+
+/**
+ * Write a crash report next to the normal log: the error, its stack and the
+ * last few hundred log lines. This is what a silent TUI death leaves behind.
+ */
+export async function dumpCrash(error: unknown, extra?: Record<string, any>) {
+  const dir = Global.Path.log
+  const file = path.join(dir, `crash-${stamp().replace(/:/g, "")}.log`)
+  const name = error instanceof Error ? error.name : typeof error
+  const message = error instanceof Error ? error.message : String(error)
+  const stack = error instanceof Error ? (error.stack ?? "") : ""
+  const header = [
+    `# Argus crash report ${stamp()}`,
+    `pid=${process.pid} cwd=${process.cwd()} argv=${JSON.stringify(process.argv.slice(2))}`,
+    `log=${logpath} level=${level}`,
+    extra ? `extra=${JSON.stringify(redactValue(extra))}` : undefined,
+    "",
+    `## ${name}: ${redactText(message)}`,
+    redactText(stack),
+    "",
+    `## last ${recent.length} log lines`,
+    ...recent.map((line) => redactText(line).trimEnd()),
+    "",
+  ]
+  await fs.writeFile(file, header.filter((line) => line !== undefined).join("\n")).catch(() => {})
+  await pruneCrash(dir)
+  emit("ERROR", `${stamp()} +0ms service=default crash=report file=${file} error=${redactText(message)}`)
+  return file
+}
+
+async function pruneCrash(dir: string) {
+  const files = await Glob.scan("crash-*.log", { cwd: dir, absolute: false, include: "file" }).catch(() => [])
+  const sorted = files.filter((file) => path.basename(file) === file).sort()
+  if (sorted.length <= keep) return
+  await Promise.all(
+    sorted.slice(0, sorted.length - keep).map((file) => fs.unlink(path.join(dir, file)).catch(() => {})),
+  )
 }
 
 async function rotate(file: string) {
@@ -155,31 +261,20 @@ export function create(tags?: Record<string, any>) {
     // Diagnostic logs are files on disk and outlive the process. Redact the
     // assembled line so a secret cannot survive in a stack trace or a
     // serialized argument dump.
-    return (
-      redactText([next.toISOString().split(".")[0], "+" + diff + "ms", prefix, message].filter(Boolean).join(" ")) +
-      "\n"
-    )
+    return redactText([next.toISOString().split(".")[0], "+" + diff + "ms", prefix, message].filter(Boolean).join(" "))
   }
   const result: Logger = {
     debug(message?: any, extra?: Record<string, any>) {
-      if (shouldLog("DEBUG")) {
-        write("DEBUG " + build(message, extra))
-      }
+      if (shouldLog("DEBUG")) emit("DEBUG", build(message, extra))
     },
     info(message?: any, extra?: Record<string, any>) {
-      if (shouldLog("INFO")) {
-        write("INFO  " + build(message, extra))
-      }
+      if (shouldLog("INFO")) emit("INFO", build(message, extra))
     },
     error(message?: any, extra?: Record<string, any>) {
-      if (shouldLog("ERROR")) {
-        write("ERROR " + build(message, extra))
-      }
+      if (shouldLog("ERROR")) emit("ERROR", build(message, extra))
     },
     warn(message?: any, extra?: Record<string, any>) {
-      if (shouldLog("WARN")) {
-        write("WARN  " + build(message, extra))
-      }
+      if (shouldLog("WARN")) emit("WARN", build(message, extra))
     },
     tag(key: string, value: string) {
       if (tags) tags[key] = value

@@ -81,6 +81,7 @@ import { createTuiApi } from "@/cli/cmd/tui/plugin/api"
 import type { RouteMap } from "@/cli/cmd/tui/plugin/api"
 import { createTuiAttention } from "@/cli/cmd/tui/attention"
 import { FormatError, FormatUnknownError } from "@/cli/error"
+import * as Log from "@opencode-ai/core/util/log"
 import { CommandPaletteDialog } from "./component/command-palette"
 import {
   COMMAND_PALETTE_COMMAND,
@@ -355,6 +356,9 @@ function createTuiLifecycle(input: {
   const exit = createExit(async (reason, message) => {
     exiting = true
     await cleanup()
+    // Everything buffered in the disk logger has to reach the file before the
+    // process goes away; a crash is usually explained by the lines just before it.
+    await Log.flush().catch(() => {})
     if (!input.renderer.isDestroyed) {
       input.renderer.setTerminalTitle("")
       input.renderer.destroy()
@@ -387,6 +391,8 @@ function createTuiLifecycle(input: {
     async fail(error) {
       exiting = true
       await cleanup().catch(() => {})
+      await Log.dumpCrash(error, { kind: "tui-mount" }).catch(() => {})
+      await Log.flush().catch(() => {})
       if (!input.renderer.isDestroyed) input.renderer.destroy()
       completeExit()
       throw error

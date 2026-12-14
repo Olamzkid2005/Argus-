@@ -4,6 +4,7 @@ import { accessSync, constants } from "fs"
 import { join } from "path"
 import type { ToolDefinition, ToolResult, MCPError, DriftReport, CacheMode } from "./types"
 import { LLMUnavailableError } from "./types"
+import * as Log from "@opencode-ai/core/util/log"
 import { WorkerSupervisor } from "./supervisor"
 import { ToolListingCache, toolListingKey } from "./tool-listing-cache"
 import { PROJECT_ROOT } from "../shared/path"
@@ -426,6 +427,7 @@ export class WorkersBridge {
       env: { ...process.env, ...scopeEnvironment(this.target) },
     })
     this.process = child
+    Log.Default.info("worker started", { pid: child.pid, python: this.pythonPath, target: this.target })
     // The worker imports the whole tool stack before it answers anything; a
     // probe during that window says "starting", never "dead".
     this._activity = "starting"
@@ -473,11 +475,24 @@ export class WorkersBridge {
       }
     })
 
-    child.on("exit", (code) => this.handleChildExit(child, code, stderrBuffer))
+    child.on("exit", (code, signal) => {
+      Log.Default.info("worker exited", { pid: child.pid, code, signal })
+      this.handleChildExit(child, code, stderrBuffer)
+    })
 
     const stderrBuffer: string[] = []
+    // The assessment engine is a Python child: planner decisions, approval
+    // gates, tool traces and tracebacks all come out of its stderr. This used
+    // to be buffered and printed only if the worker died, so a healthy run left
+    // nothing behind. Stream it into the log as it arrives, and keep the tail
+    // for the exit message.
     child.stderr?.on("data", (data: Buffer) => {
-      stderrBuffer.push(data.toString())
+      const text = data.toString()
+      stderrBuffer.push(text)
+      if (stderrBuffer.length > 400) stderrBuffer.splice(0, stderrBuffer.length - 400)
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim()) Log.Default.info("worker", { stream: "stderr", line })
+      }
     })
 
     await this.waitForReady()

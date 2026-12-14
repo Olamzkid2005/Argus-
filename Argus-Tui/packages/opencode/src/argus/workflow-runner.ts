@@ -12,6 +12,7 @@ import { WorkflowRegistry } from "./workflows/registry"
 import { ToolRegistry } from "./workflows/tool-registry"
 import { WorkflowPlanner, MAX_REPLANS, LLM_MAX_REPLANS } from "./planner/planner"
 import { InProcessExecutor } from "./planner/executor"
+import * as Log from "@opencode-ai/core/util/log"
 import { WorkersBridge } from "./bridge/mcp-client"
 import { EngagementStore } from "./engagement/store"
 import type { IEngagementStore } from "./engagement/types"
@@ -1821,6 +1822,14 @@ export class WorkflowRunner {
         const maxAttempts = autonomousRun ? 2 : 1
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           try {
+            Log.Default.info("phase started", {
+              engagement: engagementId,
+              phase: phase.phaseId,
+              name: phaseName,
+              target: phase.target,
+              attempt,
+              capabilities: phase.requiredCapabilities?.length ?? 0,
+            })
             result = await executor.execute(phase)
             break
           } catch (execErr) {
@@ -1857,9 +1866,21 @@ export class WorkflowRunner {
           }
         }
         if (!result) {
+          Log.Default.warn("phase skipped", { engagement: engagementId, phase: phase.phaseId, name: phaseName })
           i++
           continue
         }
+
+        Log.Default.info("phase finished", {
+          engagement: engagementId,
+          phase: phase.phaseId,
+          name: phaseName,
+          status: result.status,
+          findings: result.findings?.length ?? 0,
+          artifacts: result.artifacts?.length ?? 0,
+          duration: result.durationMs ?? 0,
+          errors: result.errors?.length ?? 0,
+        })
 
         // The executor records Blitz fallbacks on the phase result. Surface them
         // at run level even when the observer channel was unavailable.

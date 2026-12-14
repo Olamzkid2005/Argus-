@@ -114,6 +114,10 @@ export const TuiThreadCommand = cmd({
       }),
   handler: async (args) => {
     const { TuiConfig } = await import("./config/tui")
+    // Argus writes planner/approval/browser diagnostics with console.* and
+    // stderr; inside the TUI those must land in the log file, not on the screen.
+    const { installLogCapture } = await import("./util/log-capture")
+    const releaseLogCapture = installLogCapture()
     // Keep ENABLE_PROCESSED_INPUT cleared even if other code flips it.
     // (Important when running under `bun run` wrappers on Windows.)
     const unguard = win32InstallCtrlCGuard()
@@ -156,6 +160,7 @@ export const TuiThreadCommand = cmd({
           colno: e.colno,
           error: e.error,
         })
+        void Log.dumpCrash(e.error ?? new Error(e.message ?? "worker error"), { kind: "tui-worker" })
       }
 
       const client = Rpc.client<typeof rpc>(worker)
@@ -164,6 +169,7 @@ export const TuiThreadCommand = cmd({
           error: errorMessage(e),
           stack: e instanceof Error ? e.stack : undefined,
         })
+        void Log.dumpCrash(e, { kind: "tui-process" }).finally(() => void Log.flush())
       }
       const reload = () => {
         client.call("reload", undefined).catch((err) => {

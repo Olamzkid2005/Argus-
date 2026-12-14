@@ -110,3 +110,68 @@ it.live("a new run keeps the previous run's dev log as dev.log.1", () =>
     expect(yield* Effect.promise(() => fs.readFile(path.join(dir, "dev.log"), "utf8"))).toBe("")
   }),
 )
+
+it.live("flush waits for buffered lines to reach the file", () =>
+  Effect.gen(function* () {
+    const log = Global.Path.log
+    const runID = process.env.OPENCODE_RUN_ID
+    const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        Global.Path.log = log
+        if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+        else process.env.OPENCODE_RUN_ID = runID
+        if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+        else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+      }),
+    )
+
+    const dir = yield* tmpdirScoped()
+    Global.Path.log = dir
+    process.env.OPENCODE_RUN_ID = "flush-run"
+    delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    yield* Effect.promise(() => Log.init({ print: false, dev: true, level: "DEBUG" }))
+
+    Log.Default.info("last line before dying", { marker: "flush" })
+    yield* Effect.promise(() => Log.flush())
+
+    expect(yield* Effect.promise(() => fs.readFile(path.join(dir, "dev.log"), "utf8"))).toContain(
+      "last line before dying",
+    )
+  }),
+)
+
+it.live("a crash report carries the error, the stack and the recent log tail", () =>
+  Effect.gen(function* () {
+    const log = Global.Path.log
+    const runID = process.env.OPENCODE_RUN_ID
+    const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        Global.Path.log = log
+        if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+        else process.env.OPENCODE_RUN_ID = runID
+        if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+        else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+      }),
+    )
+
+    const dir = yield* tmpdirScoped()
+    Global.Path.log = dir
+    process.env.OPENCODE_RUN_ID = "crash-run"
+    delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    yield* Effect.promise(() => Log.init({ print: false, dev: true, level: "DEBUG" }))
+
+    Log.Default.info("session opened", { session: "ses_child", parent: "ses_parent" })
+    const file = yield* Effect.promise(() => Log.dumpCrash(new TypeError("undefined is not an object"), { kind: "render" }))
+    yield* Effect.promise(() => Log.flush())
+
+    const text = yield* Effect.promise(() => fs.readFile(file!, "utf8"))
+    expect(text).toContain("Argus crash report")
+    expect(text).toContain("TypeError: undefined is not an object")
+    expect(text).toContain('"kind":"render"')
+    expect(text).toContain("session opened")
+    expect(text).toContain("ses_child")
+    expect(path.basename(file!)).toStartWith("crash-")
+  }),
+)

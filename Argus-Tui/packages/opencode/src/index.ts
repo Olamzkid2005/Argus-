@@ -45,17 +45,18 @@ import { isRecord } from "@/util/record"
 
 const processMetadata = ensureProcessMetadata("main")
 
-process.on("unhandledRejection", (e) => {
-  Log.Default.error("rejection", {
+// A fatal error is the last thing this process will ever write: log the stack
+// and leave a crash report with the recent log tail, then flush it to disk.
+function fatal(kind: string, e: unknown) {
+  Log.Default.error(kind, {
     e: errorMessage(e),
+    stack: e instanceof Error ? e.stack : undefined,
   })
-})
+  void Log.dumpCrash(e, { kind }).finally(() => void Log.flush())
+}
 
-process.on("uncaughtException", (e) => {
-  Log.Default.error("exception", {
-    e: errorMessage(e),
-  })
-})
+process.on("unhandledRejection", (e) => fatal("rejection", e))
+process.on("uncaughtException", (e) => fatal("exception", e))
 
 const args = hideBin(process.argv)
 
@@ -100,6 +101,9 @@ const cli = yargs(args)
       dev: Installation.isLocal(),
       level: (() => {
         if (opts.logLevel) return opts.logLevel as Log.Level
+        // Operators need to raise verbosity without a source checkout.
+        const env = (process.env["ARGUS_LOG_LEVEL"] ?? process.env["OPENCODE_LOG_LEVEL"] ?? "").toUpperCase()
+        if (env === "DEBUG" || env === "INFO" || env === "WARN" || env === "ERROR") return env as Log.Level
         if (Installation.isLocal()) return "DEBUG"
         return "INFO"
       })(),

@@ -14,6 +14,7 @@ import { Effect, Exit, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
+import * as Log from "@opencode-ai/core/util/log"
 
 export interface TaskPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
@@ -189,6 +190,17 @@ export const TaskTool = Tool.define(
         metadata,
       })
 
+      // The parent transcript only shows a one-line chip for a subagent, so the
+      // log is the only place the spawn itself is auditable.
+      Log.Default.info("subagent started", {
+        parent_session: ctx.sessionID,
+        child_session: nextSession.id,
+        agent: next.name,
+        background: runInBackground,
+        model: `${model.providerID}/${model.modelID}`,
+        description: params.description,
+      })
+
       const ops = ctx.extra?.promptOps as TaskPromptOps
       if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
 
@@ -291,7 +303,16 @@ export const TaskTool = Tool.define(
         }),
         () =>
           Effect.gen(function* () {
+            const started = Date.now()
             const text = yield* runTask()
+            Log.Default.info("subagent finished", {
+              parent_session: ctx.sessionID,
+              child_session: nextSession.id,
+              agent: next.name,
+              status: "completed",
+              duration: Date.now() - started,
+              chars: text.length,
+            })
             return {
               title: params.description,
               metadata,

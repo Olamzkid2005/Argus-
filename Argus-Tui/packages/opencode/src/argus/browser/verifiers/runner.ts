@@ -1,4 +1,5 @@
 import type { VerificationScenario, VerifierResult } from "../types"
+import * as Log from "@opencode-ai/core/util/log"
 import { Confidence, ProofStatus } from "../../shared/types"
 import type { CleanupOutcome, VerifierErrorDetail } from "../../shared/types"
 import { proofStatusFor } from "../proof"
@@ -38,6 +39,8 @@ function errorDetail(step: StepName, error: unknown): VerifierErrorDetail {
 
 export class VerificationRunner {
   async run(scenario: VerificationScenario): Promise<VerifierResult> {
+    Log.Default.info("browser verifier started", { verifier: scenario.name })
+    const startedAt = Date.now()
     // The failing step is part of the result: "could not run" and "ran and
     // found nothing" are different claims, and only the step tells them apart.
     let step: StepName = "setup"
@@ -57,6 +60,13 @@ export class VerificationRunner {
         `Verifier ${scenario.name} collectEvidence`,
       )
 
+      Log.Default.info("browser verifier finished", {
+        verifier: scenario.name,
+        status: "ran",
+        passed: result.passed,
+        confidence: result.confidence,
+        duration: Date.now() - startedAt,
+      })
       outcome = {
         ...result,
         evidence: [evidence],
@@ -68,6 +78,13 @@ export class VerificationRunner {
       return outcome
     } catch (error) {
       const detail = errorDetail(step, error)
+      Log.Default.warn("browser verifier finished", {
+        verifier: scenario.name,
+        status: "failed",
+        step: detail.step,
+        error: detail.message,
+        duration: Date.now() - startedAt,
+      })
       outcome = {
         passed: false,
         proofStatus: ProofStatus.INCONCLUSIVE,
