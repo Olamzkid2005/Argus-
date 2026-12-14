@@ -84,13 +84,13 @@ describe("PlaywrightEngine", () => {
 
   test("constructor creates instance", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     expect(engine).toBeDefined()
   })
 
   test("launch() and close() lifecycle", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     expect((engine as any).browser).toBeDefined()
     await engine.close()
@@ -100,7 +100,7 @@ describe("PlaywrightEngine", () => {
 
   test("launch() uses stealth arguments to avoid bot detection", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     const chromium = (await import("playwright")).chromium as any
     const launchArgs = chromium._lastLaunchArgs
@@ -112,13 +112,13 @@ describe("PlaywrightEngine", () => {
 
   test("createContext() requires launch first", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await expect(engine.createContext()).rejects.toThrow("Browser not launched")
   })
 
   test("createContext() creates context after launch", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     const ctx = await engine.createContext()
     expect(ctx).toBeDefined()
@@ -127,7 +127,7 @@ describe("PlaywrightEngine", () => {
 
   test("createContext() sets stealth-friendly defaults when no options provided", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
     
@@ -155,7 +155,7 @@ describe("PlaywrightEngine", () => {
 
   test("createContext() accepts custom viewport, userAgent, locale, timezone", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     
     await engine.createContext({
@@ -176,7 +176,7 @@ describe("PlaywrightEngine", () => {
 
   test("createContext() enables HAR capture when harDir is provided", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     
     await engine.createContext({ harDir: tempHarDir, captureHar: true })
@@ -194,7 +194,7 @@ describe("PlaywrightEngine", () => {
 
   test("createContext() creates HAR directory when it doesn't exist", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     
     // harDir doesn't exist yet
@@ -210,7 +210,7 @@ describe("PlaywrightEngine", () => {
 
   test("createContext() does not record HAR when captureHar is not enabled", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
 
     await engine.createContext({ harDir: tempHarDir })
@@ -222,7 +222,7 @@ describe("PlaywrightEngine", () => {
 
   test("createContext() does not record video when captureVideo is not enabled", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
 
     await engine.createContext({ videoDir: tempHarDir })
@@ -233,7 +233,7 @@ describe("PlaywrightEngine", () => {
 
   test("createContext() records video only when captureVideo is enabled", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
 
     await engine.createContext({ videoDir: tempHarDir, captureVideo: true })
@@ -246,7 +246,7 @@ describe("PlaywrightEngine", () => {
 
   test("getHarPath() returns null when HAR not enabled", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     await engine.createContext()
     
@@ -257,7 +257,7 @@ describe("PlaywrightEngine", () => {
 
   test("getHarPath() returns HAR path when HAR is enabled", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     await engine.createContext({ harDir: tempHarDir, captureHar: true })
     
@@ -271,7 +271,7 @@ describe("PlaywrightEngine", () => {
 
   test("observe() returns observation with correct shape", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     const ctx = await engine.createContext()
     const page = await ctx.newPage()
@@ -291,7 +291,7 @@ describe("PlaywrightEngine", () => {
 
   test("observe() accepts custom statusCode", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     const ctx = await engine.createContext()
     const page = await ctx.newPage()
@@ -304,7 +304,7 @@ describe("PlaywrightEngine", () => {
 
   test("captureScreenshot() returns Buffer", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.launch()
     const ctx = await engine.createContext()
     const page = await ctx.newPage()
@@ -316,20 +316,20 @@ describe("PlaywrightEngine", () => {
 
   test("navigate() throws when no context exists", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await expect(engine.navigate("https://example.com")).rejects.toThrow("No browser context")
   })
 
   test("close() is safe to call multiple times", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     await engine.close()  // No error when not launched
     await engine.close()  // Second close is also safe
   })
 
   test("full lifecycle: launch → createContext with HAR → navigate → observe → close", async () => {
     const { PlaywrightEngine } = await import("../../../../src/argus/browser/engine")
-    const engine = new PlaywrightEngine()
+    const engine = new PlaywrightEngine({ developmentUnconfined: true })
     
     await engine.launch()
     await engine.createContext({ harDir: tempHarDir, captureHar: true })

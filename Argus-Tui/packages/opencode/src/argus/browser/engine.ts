@@ -9,26 +9,40 @@ import {
 import { existsSync, mkdirSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
+import {
+  BrowserEgressAttestationError,
+  browserBoundaryEnforced,
+  type BrowserEgressAttestation,
+} from "./egress"
+import type { ConfinedBrowserSession } from "./egress-bridge"
+import { resolveStrictEgress, strictEgressFromEnvironment } from "./strict-mode"
 
 /**
  * Whether the operator requires strict egress for this run.
  *
- * Read from the environment only: an agent or a page cannot turn it off.
+ * The decision is the Python workers' decision (one flag store, one answer),
+ * with the environment variable honoured first exactly as Python does it. A
+ * page or an agent cannot turn it off; an unreadable configuration resolves to
+ * strict so an unconfined browser is never launched by accident.
+ *
+ * An explicit `env` argument is a test seam: it is parsed and nothing beyond
+ * the environment is consulted.
  */
 export function strictEgressEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const value = (env.ARGUS_STRICT_EGRESS ?? "").trim().toLowerCase()
-  return ["1", "true", "yes", "on"].includes(value)
+  if (env !== process.env) {
+    return strictEgressFromEnvironment(env)?.enabled ?? false
+  }
+  return resolveStrictEgress().enabled
 }
 
 /**
- * Whether Chromium's real network traffic is confined by an OS-level boundary
- * with a durable journal bridge. Playwright route interception is not one, so
- * this is false until such a boundary exists; the capability report says the
- * browser path is PARTIAL for the same reason.
+ * Whether Chromium's real network traffic is confined.
+ *
+ * This is answered by an attestation that was verified at launch, never by an
+ * environment variable. `ARGUS_BROWSER_EGRESS_ENFORCED` is deliberately not
+ * read: a variable can request strict mode, it cannot create a boundary.
  */
-export function browserBoundaryEnforced(env: NodeJS.ProcessEnv = process.env): boolean {
-  return (env.ARGUS_BROWSER_EGRESS_ENFORCED ?? "").trim().toLowerCase() === "1"
-}
+export { browserBoundaryEnforced }
 
 // ── Stealth: Realistic viewport size pool ──
 // Common desktop viewport sizes collected from real user analytics.
@@ -137,6 +151,28 @@ export interface PlaywrightEngineScopeOptions {
   allowedTargets?: string[]
   /** `enforce` (default) aborts out-of-scope requests; `warn` logs and allows. */
   mode?: "enforce" | "warn"
+  /**
+   * A verified confined-browser session from the Argus egress supervisor.
+   * Required when strict egress is enabled: without it there is no OS-level
+   * boundary and the engine refuses to launch.
+   */
+  confined?: ConfinedBrowserSession
+  /**
+   * Who owns the confined session's lifetime.
+   *
+   * `"engine"` (default) stops the supervisor when the engine closes. The
+   * production wrapper uses `"external"`: verifiers close and relaunch the
+   * browser between steps, and the same attested session must survive that so
+   * the run does not silently become unconfined. The wrapper stops it in its
+   * own `finally`.
+   */
+  confinedLifetime?: "engine" | "external"
+  /**
+   * Development/test only. Never set by production code. It permits an
+   * unconfined browser for unit tests that do not exercise the network
+   * boundary, and it is refused when NODE_ENV is "production".
+   */
+  developmentUnconfined?: boolean
 }
 
 export class PlaywrightEngine implements BrowserEngine {
@@ -151,9 +187,30 @@ export class PlaywrightEngine implements BrowserEngine {
   private navigationResponseHeaders = new WeakMap<Page, Record<string, string>>()
   /** Stores stealth options from the last createContext() call. */
   private _stealthOptions: { disableMouseSimulation?: boolean } = {}
+  /** The confined session this engine launched through, if any. */
+  private confined: ConfinedBrowserSession | null = null
+  /** Set only after the attestation and canary checks succeed at launch. */
+  private verifiedAttestation: BrowserEgressAttestation | null = null
+  private confinedLifetime: "engine" | "external"
+  private developmentUnconfined: boolean
 
   constructor(options?: PlaywrightEngineScopeOptions) {
     this.scope = new BrowserScope(options?.allowedTargets ?? [], options?.mode ?? "enforce")
+    this.confined = options?.confined ?? null
+    this.confinedLifetime = options?.confinedLifetime ?? "engine"
+    this.developmentUnconfined = options?.developmentUnconfined === true
+    if (this.developmentUnconfined && process.env.NODE_ENV === "production") {
+      throw new BrowserEgressAttestationError(
+        "an unconfined browser is development-only and is refused in production",
+      )
+    }
+  }
+
+  /** Whether this engine currently holds a verified egress attestation. */
+  get egressEnforced(): boolean {
+    return browserBoundaryEnforced(this.verifiedAttestation, Date.now(), {
+      allowNetworkOnly: this.confined?.allowNetworkOnly === true,
+    })
   }
 
   /** Requests refused by the scope guard, in order. */
@@ -163,6 +220,34 @@ export class PlaywrightEngine implements BrowserEngine {
 
   async launch(headless = true, userAgent?: string): Promise<void> {
     const { chromium } = await import("playwright")
+
+    // Every production launch requires an attested confined session. There is
+    // no strict/non-strict switch here: request routing alone is not an OS
+    // boundary, and a missing supervisor is a refusal. The explicit
+    // development flag is the only unconfined path, and it is refused when
+    // NODE_ENV is "production".
+    if (!this.confined && !this.developmentUnconfined) {
+      throw new BrowserEgressAttestationError(
+        "browser launch requires an attested confined session; Playwright request " +
+          "routing is not an OS-level network boundary",
+      )
+    }
+
+    if (this.confined) {
+      // The session launches Chromium through the Argus launcher (Playwright's
+      // own pipe transport), proves the proxy path with the canary, then
+      // attests the running process. It throws rather than downgrade.
+      this.browser = await this.confined.launchBrowser(headless)
+      const attestation = this.confined.attestation
+      if (!attestation) {
+        throw new BrowserEgressAttestationError(
+          "the confined browser was not attested after launch",
+        )
+      }
+      await this.confined.verify()
+      this.verifiedAttestation = attestation
+      return
+    }
 
     // Gap 7.5: Comprehensive stealth/evasion to avoid WAF and bot detection:
     // --disable-blink-features=AutomationControlled: Hides navigator.webdriver
@@ -192,6 +277,13 @@ export class PlaywrightEngine implements BrowserEngine {
 
   async createContext(options?: BrowserEngineOptions): Promise<BrowserContext> {
     if (!this.browser) throw new Error("Browser not launched")
+    // A verifier step starts here. Re-check the live boundary so a policy
+    // expiry, revocation or dead proxy discovered after launch stops the next
+    // step instead of relying on the launch-time snapshot.
+    if (this.confined) {
+      await this.confined.verify()
+      this.verifiedAttestation = this.confined.attestation
+    }
     // Close the previous context before creating a new one to avoid context leaks.
     // Verifiers (bola.ts, priv-esc.ts) call createContext() multiple times per
     // access check — without this guard, each call leaks an orphaned context.
@@ -652,14 +744,21 @@ export class PlaywrightEngine implements BrowserEngine {
 
   async navigate(url: string): Promise<Page> {
     if (!this.context) throw new Error("No browser context")
+    // Re-derive the boundary from live facts before every navigation. The
+    // launch attestation is a snapshot; an expired or revoked window, a dead
+    // browser or a dead proxy must refuse the next navigation.
+    if (this.confined) {
+      await this.confined.verify()
+      this.verifiedAttestation = this.confined.attestation
+    }
 
-    // Strict mode refuses a path whose boundary is not ENFORCED. Browser
-    // routing is not an OS-level network boundary, so strict refuses it here
-    // rather than letting it proceed as if it were.
-    if (strictEgressEnabled() && !browserBoundaryEnforced()) {
+    // Strict mode refuses a path whose boundary is not attested for *this*
+    // engine. The check is the verified attestation, not an environment
+    // variable, and it also catches an attestation that expired mid-run.
+    if (strictEgressEnabled() && !this.egressEnforced) {
       const reason =
-        "strict egress: browser network confinement is unavailable " +
-        "(route interception is not an OS-level boundary and no durable journal bridge exists)"
+        "strict egress: browser network confinement is not attested for this run " +
+        "(route interception alone is not an OS-level boundary)"
       this.scope.recordViolation(url, reason, true)
       throw new BrowserScopeError(url, reason)
     }
@@ -748,6 +847,14 @@ export class PlaywrightEngine implements BrowserEngine {
     if (this.browser) {
       await this.browser.close().catch(() => {})
       this.browser = null
+    }
+    // A closed engine cannot claim enforcement, even when the wrapper owns the
+    // confined session and will stop it. The session is kept for a relaunch
+    // only in the external-lifetime case.
+    this.verifiedAttestation = null
+    if (this.confined && this.confinedLifetime === "engine") {
+      await this.confined.stop().catch(() => {})
+      this.confined = null
     }
     this.harPath = null
     this.allHarPaths = []

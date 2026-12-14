@@ -1,3 +1,5 @@
+import { ConfigRedact } from "@opencode-ai/core/v1/config/redact"
+
 export type ConfigInvalidError = {
   name: "ConfigInvalidError"
   data: {
@@ -56,12 +58,13 @@ function isProviderModelNotFoundErrorLike(error: unknown): error is ProviderMode
 
 export function parseReadableConfigInvalidError(errorInput: ConfigInvalidError, translator?: Translator) {
   const file = errorInput.data.path && errorInput.data.path !== "config" ? errorInput.data.path : "config"
-  const detail = errorInput.data.message?.trim() ?? ""
-  const issues = (errorInput.data.issues ?? [])
+  // Raw InvalidError payloads quote the rejected value, so both the message and the
+  // issues go through the shared config redactor before reaching the UI.
+  const detail = ConfigRedact.redactMessage(errorInput.data.message)
+  const issues = ConfigRedact.redactIssues(errorInput.data.issues)
     .map((issue) => {
-      const msg = issue.message.trim()
-      if (!issue.path.length) return msg
-      return `${issue.path.join(".")}: ${msg}`
+      if (!issue.path.length) return issue.message
+      return `${issue.path.join(".")}: ${issue.message}`
     })
     .filter(Boolean)
   const msg = issues.length ? issues.join("\n") : detail

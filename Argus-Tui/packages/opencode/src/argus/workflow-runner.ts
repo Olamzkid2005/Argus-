@@ -63,7 +63,7 @@ import {
 } from "./engagement/checkpoint"
 import type { WorkerBudgetStatus } from "./bridge/mcp-client"
 import { VerificationRunner } from "./browser/verifiers/runner"
-import { PlaywrightEngine } from "./browser/engine"
+import { openManagedBrowser } from "./browser/engagement-egress"
 import { scopeEntriesFor } from "./browser/scope-guard"
 import { verificationResultFrom } from "./browser/proof"
 import { verificationContractFor } from "./browser/contracts"
@@ -535,6 +535,8 @@ export class WorkflowRunner {
       bridge?: WorkersBridge
       confidenceEngine?: ConfidenceEngine
       credStore?: CredentialStore
+      /** Test seam: production always uses the confined managed browser. */
+      openManagedBrowser?: typeof openManagedBrowser
     },
   ) {}
 
@@ -555,6 +557,8 @@ export class WorkflowRunner {
       xssInjection?: XssDiscovery
       /** Every supplied role, so object-access checks can use real identities. */
       credentialRoles?: Record<string, CredentialEntry>
+      /** Whether `target` is the stored engagement target or a caller override. */
+      targetSource?: "engagement" | "override"
     },
   ): Promise<NormalizedFinding[]> {
     const threshold = options?.severityThreshold ?? Severity.HIGH
@@ -587,10 +591,19 @@ export class WorkflowRunner {
 
     const runner = new VerificationRunner()
     const evidenceCollector = new EvidenceCollector(StoragePaths.evidenceDir, ConfigLoader.loadEvidenceConfig())
-    // Verification reuses the run's authenticated browser, so the engine is
-    // authorized for the engagement target's origin only (Stage 3.2 item 2).
-    const engine = new PlaywrightEngine({ allowedTargets: scopeEntriesFor(target) })
+    // Verification reuses the run's authenticated browser. The engine is
+    // authorized by the engagement's resolved scope and, where the platform
+    // supports it, confined by the attested egress boundary; both layers get
+    // the same entries. The session is stopped in the finally below on every
+    // exit path (including a thrown verifier or a cancellation).
+    const managed = await (this.deps?.openManagedBrowser ?? openManagedBrowser)({
+      engagementId,
+      target,
+      targetSource: options?.targetSource ?? "engagement",
+    })
+    const engine = managed.engine
     const updated: NormalizedFinding[] = []
+    try {
     let verifierPassed = 0
     let verifierFailed = 0
     let verifierCurrent = 0
@@ -821,14 +834,17 @@ export class WorkflowRunner {
       total: toVerify.length,
     })
 
-    try {
-      await engine.close()
-    } catch (closeErr) {
-      // Blocker 21: Log engine close failures so they're observable
-      console.warn(`[workflow-runner] Engine close error: ${(closeErr as Error).message}`)
-    }
+      try {
+        await engine.close()
+      } catch (closeErr) {
+        // Blocker 21: Log engine close failures so they're observable
+        console.warn(`[workflow-runner] Engine close error: ${(closeErr as Error).message}`)
+      }
 
-    return updated
+      return updated
+    } finally {
+      await managed.stop()
+    }
   }
 
   /**
@@ -905,6 +921,7 @@ export class WorkflowRunner {
                   {
               severityThreshold: options?.severityThreshold,
               credentialRoles,
+              targetSource: options?.targetUrl ? "override" : "engagement",
               xssInjection: (options as { xssInjection?: XssDiscovery } | undefined)?.xssInjection,
             },
     )

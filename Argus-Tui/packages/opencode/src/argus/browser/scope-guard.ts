@@ -171,13 +171,34 @@ export function parseScopeRule(entry: string): ScopeRule | null {
     return { kind: "glob", entry: text, pattern: globToRegExp(text) }
   }
 
-  const parts = body.split(":")
-  if (parts.length > 2) return null
-  const hostPart = (parts[0] ?? "").replace(/\.$/, "").toLowerCase()
+  // A bracketed IPv6 literal is a host, not a colon-separated host/port:
+  // `[2001:db8::1]` and `[2001:db8::1]:8443` must survive the split. This
+  // mirrors the Python parser, which handles brackets explicitly.
+  let hostPartRaw: string
+  let portPart: string | undefined
+  if (body.startsWith("[")) {
+    const end = body.indexOf("]")
+    if (end === -1) return null
+    hostPartRaw = body.slice(0, end + 1)
+    const remainder = body.slice(end + 1)
+    if (remainder) {
+      if (!remainder.startsWith(":")) return null
+      portPart = remainder.slice(1)
+      if (portPart === "") return null
+    }
+    // `*.[2001:db8::1]` is not a DNS wildcard and is not a usable grant.
+    if (wildcardHost) return null
+  } else {
+    const parts = body.split(":")
+    if (parts.length > 2) return null
+    hostPartRaw = parts[0] ?? ""
+    portPart = parts[1]
+  }
+
+  const hostPart = hostPartRaw.replace(/\.$/, "").toLowerCase()
   if (!hostPart || !HOST_PATTERN.test(hostPart)) return null
   const host = wildcardHost ? `*.${hostPart}` : hostPart
 
-  const portPart = parts[1]
   if (portPart !== undefined) {
     if (!/^\d+$/.test(portPart)) return null
     const port = Number(portPart)

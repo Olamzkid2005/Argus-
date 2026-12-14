@@ -170,7 +170,10 @@ describe("verifyCommand", () => {
     }])
 
     const { verifyCommand } = await import("../../../../src/argus/commands/verify")
-    const output = await verifyCommand(findingId, { storeOverride: store })
+    const output = await verifyCommand(findingId, {
+      storeOverride: store,
+      engineOverride: mockEngine as any,
+    })
 
     expect(output).toContain("No matching verifier found")
   })
@@ -229,7 +232,10 @@ describe("verifyCommand", () => {
     }])
 
     const { verifyCommand } = await import("../../../../src/argus/commands/verify")
-    const output = await verifyCommand(findingId, { storeOverride: store })
+    const output = await verifyCommand(findingId, {
+      storeOverride: store,
+      engineOverride: mockEngine as any,
+    })
 
     expect(output).toContain(findingId)
     expect(output).toContain("unknown-scanner")
@@ -253,7 +259,10 @@ describe("verifyCommand", () => {
     }])
 
     const { verifyCommand } = await import("../../../../src/argus/commands/verify")
-    const output = await verifyCommand(findingId, { storeOverride: store })
+    const output = await verifyCommand(findingId, {
+      storeOverride: store,
+      engineOverride: mockEngine as any,
+    })
 
     expect(output).toContain(findingId)
     expect(output).toContain("unknown-scanner")

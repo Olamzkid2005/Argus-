@@ -6,18 +6,57 @@ on:
     branches:
       - master
       - feat/proxy-egress-security-hardening
+      - feat/browser-egress-isolation-v2
     paths:
       - 'argus-workers/aee/**'
+      - 'argus-workers/agent/continuity_repository.py'
       - 'argus-workers/agent/execution_timeline.py'
+      - 'argus-workers/runtime/browser_egress.py'
+      - 'argus-workers/runtime/browser_linux.py'
+      - 'argus-workers/runtime/browser_egress_state.py'
+      - 'argus-workers/runtime/browser_slots.py'
+      - 'argus-workers/runtime/egress_authority.py'
+      - 'argus-workers/runtime/egress_audit.py'
+      - 'argus-workers/runtime/egress_report.py'
+      - 'argus-workers/runtime/strict_mode.py'
+      - 'argus-workers/tests/test_browser_*.py'
+      - 'argus-workers/tests/test_strict_mode.py'
       - 'argus-workers/tests/test_target_egress*.py'
       - 'argus-workers/tests/test_egress_crash_recovery.py'
+      - 'Argus-Tui/packages/opencode/src/argus/browser/**'
+      - 'Argus-Tui/packages/opencode/src/argus/commands/verify.ts'
+      - 'Argus-Tui/packages/opencode/src/argus/workflow-runner.ts'
+      - 'Argus-Tui/packages/opencode/src/argus/shared/target-validator.ts'
+      - 'Argus-Tui/packages/opencode/test/argus/browser-egress/**'
+      - 'Argus-Tui/packages/opencode/test/argus/unit/browser/**'
+      - 'Argus-Tui/packages/opencode/test/argus/integration/browser-egress-production.test.ts'
+      - 'Argus-Tui/packages/opencode/package.json'
       - '.github/workflows/egress-linux.yml'
   pull_request:
     paths:
       - 'argus-workers/aee/**'
+      - 'argus-workers/agent/continuity_repository.py'
       - 'argus-workers/agent/execution_timeline.py'
+      - 'argus-workers/runtime/browser_egress.py'
+      - 'argus-workers/runtime/browser_linux.py'
+      - 'argus-workers/runtime/browser_egress_state.py'
+      - 'argus-workers/runtime/browser_slots.py'
+      - 'argus-workers/runtime/egress_authority.py'
+      - 'argus-workers/runtime/egress_audit.py'
+      - 'argus-workers/runtime/egress_report.py'
+      - 'argus-workers/runtime/strict_mode.py'
+      - 'argus-workers/tests/test_browser_*.py'
+      - 'argus-workers/tests/test_strict_mode.py'
       - 'argus-workers/tests/test_target_egress*.py'
       - 'argus-workers/tests/test_egress_crash_recovery.py'
+      - 'Argus-Tui/packages/opencode/src/argus/browser/**'
+      - 'Argus-Tui/packages/opencode/src/argus/commands/verify.ts'
+      - 'Argus-Tui/packages/opencode/src/argus/workflow-runner.ts'
+      - 'Argus-Tui/packages/opencode/src/argus/shared/target-validator.ts'
+      - 'Argus-Tui/packages/opencode/test/argus/browser-egress/**'
+      - 'Argus-Tui/packages/opencode/test/argus/unit/browser/**'
+      - 'Argus-Tui/packages/opencode/test/argus/integration/browser-egress-production.test.ts'
+      - 'Argus-Tui/packages/opencode/package.json'
       - '.github/workflows/egress-linux.yml'
 
 permissions:
@@ -57,3 +96,81 @@ jobs:
             tests/test_target_egress_journal.py \
             tests/test_egress_crash_recovery.py \
             -v --tb=short --timeout=180
+
+  browser-netns:
+    name: Linux browser network namespace (real Chromium)
+    # 22.04 still permits unprivileged user namespaces without the AppArmor
+    # restriction introduced in 23.10. The sysctl step below also clears that
+    # restriction on newer images instead of skipping the test.
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: argus-workers
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # Pinned to the version the workspace declares (packageManager) so a
+          # new Bun release cannot change test or bundler behaviour silently.
+          bun-version: 1.3.14
+
+      - name: Enable unprivileged user namespaces
+        run: |
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          unshare --user --map-root-user --net -- true
+
+      - name: Install Python dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libpq-dev
+          pip install -r requirements.txt -r requirements-dev.txt -q
+
+      - name: Exercise the real namespace probe and launcher
+        run: |
+          python -m pytest \
+            tests/test_browser_netns.py \
+            tests/test_browser_orphan.py \
+            tests/test_browser_egress_boundary.py \
+            tests/test_browser_slots.py \
+            -v --tb=short --timeout=300
+
+      - name: Install the TypeScript workspace
+        working-directory: Argus-Tui
+        run: bun install --frozen-lockfile
+
+      - name: Install real Chromium and system libraries
+        working-directory: Argus-Tui/packages/opencode
+        run: bunx playwright install --with-deps chromium
+
+      # Host-independent browser unit suites plus the real-Chromium boundary
+      # suite. This runs on Linux only: on this runner the namespace probe is
+      # real, so the suites must not take a macOS-only short cut. The
+      # real-Chromium tests below use the same 30 s per-test budget as the
+      # local runner; a browser test that needs longer is a defect, not a
+      # reason to widen the timeout silently.
+      - name: TypeScript browser unit and boundary suites
+        if: runner.os == 'Linux'
+        working-directory: Argus-Tui/packages/opencode
+        env:
+          ARGUS_PYTHON: python3
+        run: |
+          # The production entry point (verifyCommand -> managed confined
+          # browser) launches real Chromium, so it belongs to the job that has
+          # a working Linux network namespace. It is listed in this file's
+          # path filters, and a filter that never runs the file it watches is
+          # a silent gap.
+          bun test test/argus/unit/browser test/argus/browser-egress \
+            test/argus/integration/browser-egress-production.test.ts \
+            --timeout 30000
+
+      - name: Real Chromium inside the Linux network namespace
+        working-directory: Argus-Tui/packages/opencode
+        env:
+          ARGUS_PYTHON: python3
+        run: bun run test:browser-egress

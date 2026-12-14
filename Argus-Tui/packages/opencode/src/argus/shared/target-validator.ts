@@ -21,6 +21,7 @@ import { parse as YAML } from "yaml"
 import { resolve } from "dns/promises"
 import { isIP } from "net"
 import { projectConfigPath, userConfigPath } from "../config/paths"
+import { cidrMatches } from "./ip-cidr"
 
 /* ── Types ─────────────────────────────────────────────────────────── */
 
@@ -68,6 +69,12 @@ export interface ScopeConfig {
   blocked_targets?: string[]
   /** If true, requires user confirmation before running assessment on a new target */
   require_confirmation?: boolean
+  /**
+   * ISO-8601 authorization expiry for the browser scope. Empty means no
+   * expiry was configured. A present value must be a valid timestamp with a
+   * timezone; the managed browser refuses an unparseable or past window.
+   */
+  expires_at?: string
   /**
    * Resolver provenance. An empty allowlist is safe only when this lifecycle is
    * understood: unconfigured retains legacy compatibility, configured follows
@@ -137,6 +144,7 @@ const DEFAULT_CONFIG: SecurityConfig = {
 export const SCOPE_MODE_ENV_VAR = "ARGUS_SCOPE_MODE"
 export const ALLOWED_TARGETS_ENV_VAR = "ARGUS_ALLOWED_TARGETS"
 export const BLOCKED_TARGETS_ENV_VAR = "ARGUS_BLOCKED_TARGETS"
+export const SCOPE_EXPIRES_AT_ENV_VAR = "ARGUS_SCOPE_EXPIRES_AT"
 /**
  * Git-host policy forwarded to the Python worker. The worker reads its own
  * argus_config.yaml, which the TS config never writes, so without this
@@ -226,6 +234,7 @@ export class TargetValidator {
       allowed_targets?: string[]
       blocked_targets?: string[]
       require_confirmation?: boolean
+      expires_at?: string
       git_policy?: string
       git_hosts?: string[]
     } = {}
@@ -244,6 +253,7 @@ export class TargetValidator {
               allowed_targets?: string[]
               blocked_targets?: string[]
               require_confirmation?: boolean
+              expires_at?: string
               git_host_policy?: string
               allowed_git_hosts?: string[]
             }
@@ -265,6 +275,7 @@ export class TargetValidator {
           ...(sec.scope?.require_confirmation !== undefined
             ? { require_confirmation: sec.scope.require_confirmation }
             : {}),
+          ...(sec.scope?.expires_at !== undefined ? { expires_at: String(sec.scope.expires_at) } : {}),
           ...(gitPolicy !== undefined ? { git_policy: gitPolicy } : {}),
           ...(gitHosts !== undefined ? { git_hosts: gitHosts } : {}),
         }
@@ -295,6 +306,7 @@ export class TargetValidator {
           allowed_targets: merged.allowed_targets ?? [],
           blocked_targets: merged.blocked_targets ?? [],
           require_confirmation: merged.require_confirmation ?? false,
+          expires_at: merged.expires_at ?? "",
           configuration_state: this.configurationState,
         },
         git_host_policy: {
@@ -311,8 +323,12 @@ export class TargetValidator {
     const envMode = process.env[SCOPE_MODE_ENV_VAR]?.trim()
     const envTargets = envAllowedTargets()
     const envBlocked = envBlockedTargets()
-    if (!failClosed && (envMode || envTargets !== undefined || envBlocked !== undefined)) {
-      if (envMode || envTargets !== undefined || envBlocked !== undefined) this.configurationState = "configured"
+    const envExpires = process.env[SCOPE_EXPIRES_AT_ENV_VAR]?.trim()
+    if (
+      !failClosed &&
+      (envMode || envTargets !== undefined || envBlocked !== undefined || envExpires !== undefined)
+    ) {
+      this.configurationState = "configured"
       if (this.config.scope) this.config.scope.configuration_state = this.configurationState
       this.config = {
         ...this.config,
@@ -321,6 +337,7 @@ export class TargetValidator {
           ...(envMode ? { mode: envMode } : {}),
           ...(envTargets !== undefined ? { allowed_targets: envTargets } : {}),
           ...(envBlocked !== undefined ? { blocked_targets: envBlocked } : {}),
+          ...(envExpires !== undefined ? { expires_at: envExpires } : {}),
         },
       }
     }
@@ -330,10 +347,15 @@ export class TargetValidator {
   }
 
   /**
-   * Validate a target before assessment execution.
-   * Checks: blocked list → allowed list → DNS reachability
+   * The operator's authorization decision for a target, with no network I/O.
+   *
+   * This is the single authorization rule: `validateTarget()` adds only a DNS
+   * reachability note on top of it, and other layers (the browser scope
+   * resolver) call it instead of re-deriving which modes and lists permit a
+   * target. A target allowed here must be allowed everywhere; a target denied
+   * here must never be admitted by a caller adding its own entries.
    */
-  async validateTarget(target: string): Promise<ValidationResult> {
+  authorizeTarget(target: string): ValidationResult {
     this.load()
 
     // Reject overly long targets (ReDoS protection, memory protection)
@@ -421,17 +443,31 @@ export class TargetValidator {
       }
     }
 
-    // 3. DNS reachability check (informational — does not block)
+    return { valid: true, message: "" }
+  }
+
+  /**
+   * Validate a target before assessment execution.
+   * Checks: blocked list → allowed list → DNS reachability
+   */
+  async validateTarget(target: string): Promise<ValidationResult> {
+    const authorization = this.authorizeTarget(target)
+    if (!authorization.valid) return authorization
+
+    // DNS reachability check (informational — does not block)
     const hostname = this.extractHostname(target)
+    const literal = hostname.startsWith("[") && hostname.endsWith("]")
+      ? hostname.slice(1, -1)
+      : hostname
     let dnsReachable = false
     // A literal address has nothing to resolve, and dns.resolve() rejects
     // literals — which reported a perfectly reachable loopback target as
     // "DNS resolution failed" on every IP-scoped run.
-    if (isIP(hostname)) {
+    if (isIP(literal)) {
       dnsReachable = true
     } else {
       try {
-        await resolve(hostname)
+        await resolve(literal)
         dnsReachable = true
       } catch {
         dnsReachable = false
@@ -526,15 +562,51 @@ export class TargetValidator {
    */
   private matchesTargetOrHost(target: string, pattern: string): boolean {
     if (this.matchesGlob(target, pattern)) return true
-    return this.matchesGlob(this.extractHostname(target), pattern)
+    const hostname = this.extractHostname(target)
+    if (this.matchesGlob(hostname, pattern)) return true
+    // CIDR entries are address ranges, not globs: a bare IPv4 literal is
+    // normalized to /32 by the TUI, and the workers match these with
+    // `_match_cidr`. Without this a CIDR grant could never be satisfied.
+    if (cidrMatches(pattern, hostname)) return true
+    // A port-scoped host grant (`app.example:443`) is a distinct permission
+    // kind in the workers' authority. Matching it against the host alone could
+    // never satisfy it, and matching it against the whole URL could never
+    // match either, so compare it with the target's host:port explicitly
+    // (including a scheme's default port).
+    const hostPort = this.extractHostPort(target)
+    return hostPort !== null && this.matchesGlob(hostPort, pattern)
+  }
+
+  /** The target's lowercase `host:port`, with the scheme's default port. */
+  private extractHostPort(target: string): string | null {
+    const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(target)?.[1]?.toLowerCase()
+    const authority = target
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .split(/[/?#]/, 1)[0]
+    if (!authority) return null
+    const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(authority)
+    if (bracketed) {
+      const port = bracketed[2] ? Number(bracketed[2]) : scheme === "https" ? 443 : 80
+      return `[${bracketed[1].toLowerCase()}]:${port}`
+    }
+    const [rawHost, rawPort] = authority.split(":")
+    if (!rawHost) return null
+    const port = rawPort && /^\d+$/.test(rawPort) ? Number(rawPort) : scheme === "https" ? 443 : 80
+    return `${rawHost.replace(/\.$/, "").toLowerCase()}:${port}`
   }
 
   private extractHostname(target: string): string {
-    // Strip protocol
-    let hostname = target.replace(/^https?:\/\//, "").replace(/^ftp:\/\//, "")
-    // Strip path/port
-    hostname = hostname.split("/")[0].split(":")[0]
-    return hostname
+    // Strip the scheme, then read the authority before any path/query/fragment.
+    const authority = target
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .split(/[/?#]/, 1)[0]
+    // A bracketed IPv6 literal keeps its brackets; splitting on ":" would
+    // truncate it to "[".
+    if (authority.startsWith("[")) {
+      const end = authority.indexOf("]")
+      if (end !== -1) return authority.slice(0, end + 1).toLowerCase()
+    }
+    return authority.split(":")[0].replace(/\.$/, "").toLowerCase()
   }
 
   /**

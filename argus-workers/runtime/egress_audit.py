@@ -174,12 +174,20 @@ class NetworkAuditRecorder:
         action_id: str = "",
         tool: str = "",
         journal: ContinuityJournal | None = None,
+        slot_id: str = "",
+        proxy_instance_id: str = "",
+        policy_version: str = "",
     ) -> None:
         self.engagement_id = engagement_id or ""
         self.session_id = session_id or ""
         self.action_id = action_id or ""
         self.tool = tool or ""
         self._journal = journal
+        # Attribution for a per-slot browser boundary. Empty for paths that do
+        # not have a slot; it is never invented to make a record look richer.
+        self.slot_id = slot_id or ""
+        self.proxy_instance_id = proxy_instance_id or ""
+        self.policy_version = policy_version or ""
 
     @property
     def journal(self) -> ContinuityJournal:
@@ -202,6 +210,16 @@ class NetworkAuditRecorder:
             "network_request_id": network_request_id,
             **{key: _bounded(value) for key, value in payload.items()},
         }
+        # A record from a browser slot must be attributable to that slot and to
+        # the exact proxy policy that made the decision. These are added here
+        # so every lifecycle event carries them, not just the decision.
+        for key, value in (
+            ("slot_id", self.slot_id),
+            ("proxy_instance_id", self.proxy_instance_id),
+            ("policy_version", self.policy_version),
+        ):
+            if value:
+                body.setdefault(key, value)
         if self.action_id:
             body.setdefault("action_id", self.action_id)
         try:

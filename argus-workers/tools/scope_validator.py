@@ -738,7 +738,7 @@ def parse_target(
             raise TargetParseError(f"missing URL scheme: {text[:80]!r}")
         if parsed.username or parsed.password:
             raise TargetParseError("targets carrying credentials are not authorized")
-        host = (parsed.hostname or "").rstrip(".").lower()
+        host = _ascii_host((parsed.hostname or "").rstrip(".").lower())
         try:
             explicit_port = parsed.port
         except ValueError as exc:
@@ -777,7 +777,7 @@ def parse_target(
         port_text = remainder[1:] if remainder else ""
     else:
         host, _, port_text = text.partition(":")
-        host = host.rstrip(".").lower()
+        host = _ascii_host(host.rstrip(".").lower())
     if not _valid_hostname(host):
         raise TargetParseError(f"invalid host {host!r} in {text[:80]!r}")
     if port_text:
@@ -812,7 +812,7 @@ def parse_scope_entry(entry: str) -> TargetPermission | None:
     if not text:
         return None
     if text.startswith("*.") and "://" not in text:
-        host = text[2:].rstrip(".").lower()
+        host = _ascii_host(text[2:].rstrip(".").lower())
         if not host or "*" in host or "?" in host:
             return None
         return TargetPermission(
@@ -853,14 +853,42 @@ def parse_scope_entry(entry: str) -> TargetPermission | None:
     )
 
 
+def _ascii_host(host: str) -> str:
+    """One spelling per name: lowercased, no trailing dot, IDNA (punycode).
+
+    ``parse_target()`` deliberately lowercases and strips the trailing dot but
+    does not apply IDNA, while :func:`runtime.egress_authority.normalize_host`
+    does. Without this, a scope entry written in Unicode never matched the
+    punycode form a browser actually requests (``bücher.example`` against
+    ``xn--bcher-kva.example``), so the grant authorized nothing. Comparing two
+    spellings of one name differently is the same class of bug as a suffix
+    match, so both sides are folded here, at the single comparison point.
+    """
+    text = (host or "").strip().rstrip(".").lower()
+    if not text:
+        return ""
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if ":" in text:
+        # An IPv6 literal is already canonical enough for equality, and IDNA
+        # would reject it.
+        return text
+    try:
+        return text.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return text
+
+
 def _host_matches_permission(permission_host: str, hostname: str) -> bool:
     """Exact host, or exactly one DNS label for a ``*.example.com`` entry."""
-    if permission_host == hostname:
+    wanted = _ascii_host(permission_host)
+    target = _ascii_host(hostname)
+    if wanted == target:
         return True
-    if permission_host.startswith("*."):
-        suffix = permission_host[1:]
-        if hostname.endswith(suffix):
-            prefix = hostname[: -len(suffix)]
+    if wanted.startswith("*."):
+        suffix = wanted[1:]
+        if target.endswith(suffix):
+            prefix = target[: -len(suffix)]
             return bool(prefix) and "." not in prefix
     return False
 

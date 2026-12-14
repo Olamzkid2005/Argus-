@@ -110,4 +110,70 @@ describe("config HttpApi", () => {
       })
     }),
   )
+
+  it.live(
+    "rejected config update does not echo submitted values",
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirEffect({ config: { formatter: false, lsp: false } })
+      const secret = "sk-live-SECRETVALUE"
+
+      // `provider.x` must be a provider object; sending a string makes the payload
+      // invalid *at the secret itself*, so Effect's reason would quote it.
+      const response = yield* Effect.promise(() =>
+        Promise.resolve(
+          app().request("/config", {
+            method: "PATCH",
+            headers: {
+              "content-type": "application/json",
+              "x-opencode-directory": tmp.path,
+            },
+            body: JSON.stringify({ provider: { x: secret } }),
+          }),
+        ),
+      )
+
+      const body = yield* Effect.promise(() => response.text())
+      expect(response.status).toBe(400)
+      expect(body).not.toContain(secret)
+      expect(body).not.toContain("sk-live")
+      // Still a well-formed, useful rejection.
+      const parsed = JSON.parse(body)
+      expect(parsed).toMatchObject({ name: "BadRequest" })
+      expect(parsed.data.message).toEqual(expect.any(String))
+      expect(parsed.data.message.length).toBeGreaterThan(0)
+      expect(parsed.data.message).toContain("Expected")
+      // No stack traces or raw exception payloads.
+      expect(body).not.toContain("at ")
+      expect(parsed.data).not.toHaveProperty("stack")
+      expect(parsed.data).not.toHaveProperty("cause")
+    }),
+  )
+
+  it.live(
+    "rejected config update does not echo a nested secret value",
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirEffect({ config: { formatter: false, lsp: false } })
+      const secret = "sk-live-NESTED-SECRET"
+
+      const response = yield* Effect.promise(() =>
+        Promise.resolve(
+          app().request("/config", {
+            method: "PATCH",
+            headers: {
+              "content-type": "application/json",
+              "x-opencode-directory": tmp.path,
+            },
+            body: JSON.stringify({
+              provider: { x: { name: "y", options: { apiKey: secret }, models: "not-a-map" } },
+            }),
+          }),
+        ),
+      )
+
+      const body = yield* Effect.promise(() => response.text())
+      expect(response.status).toBe(400)
+      expect(body).not.toContain(secret)
+      expect(body).not.toContain("sk-live")
+    }),
+  )
 })
