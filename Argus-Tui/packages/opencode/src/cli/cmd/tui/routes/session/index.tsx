@@ -68,6 +68,7 @@ import { LANGUAGE_EXTENSIONS } from "@/lsp/language"
 import parsers from "../../../../../../parsers-config.ts"
 import * as Clipboard from "../../util/clipboard"
 import { errorMessage } from "@/util/error"
+import * as Log from "@opencode-ai/core/util/log"
 import { Toast, useToast } from "../../ui/toast"
 import { useKV } from "../../context/kv.tsx"
 import * as Editor from "../../util/editor"
@@ -1266,28 +1267,33 @@ export function Session() {
                 <Show when={session()?.parentID}>
                   <SubagentFooter />
                 </Show>
-                <Show when={visible()}>
-                  <TuiPluginRuntime.Slot
-                    name="session_prompt"
-                    mode="replace"
-                    session_id={route.sessionID}
+                {/*
+                  The prompt must stay mounted and be hidden through its own
+                  `visible` prop. Opening a subagent session flips `visible()`
+                  to false (child sessions have no prompt), and unmounting here
+                  destroyed a focused TextareaRenderable mid-navigation, which
+                  killed the whole TUI when the subagent row was clicked.
+                */}
+                <TuiPluginRuntime.Slot
+                  name="session_prompt"
+                  mode="replace"
+                  session_id={route.sessionID}
+                  visible={visible()}
+                  disabled={disabled()}
+                  on_submit={toBottom}
+                  ref={bind}
+                >
+                  <Prompt
                     visible={visible()}
-                    disabled={disabled()}
-                    on_submit={toBottom}
                     ref={bind}
-                  >
-                    <Prompt
-                      visible={visible()}
-                      ref={bind}
-                      disabled={disabled()}
-                      onSubmit={() => {
-                        toBottom()
-                      }}
-                      sessionID={route.sessionID}
-                      right={<TuiPluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
-                    />
-                  </TuiPluginRuntime.Slot>
-                </Show>
+                    disabled={disabled()}
+                    onSubmit={() => {
+                      toBottom()
+                    }}
+                    sessionID={route.sessionID}
+                    right={<TuiPluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
+                  />
+                </TuiPluginRuntime.Slot>
               </box>
             </Show>
             <Toast />
@@ -2186,8 +2192,13 @@ function Task(props: ToolProps<typeof TaskTool>) {
   const dialog = useDialog()
 
   onMount(() => {
-    if (props.metadata.sessionId && !sync.data.message[props.metadata.sessionId]?.length)
-      void sync.session.sync(props.metadata.sessionId)
+    const sessionID = props.metadata.sessionId
+    if (!sessionID || sync.data.message[sessionID]?.length) return
+    // Prefetching a subagent must never surface as an unhandled rejection: a
+    // child session that is still being created can 404 here.
+    void sync.session.sync(sessionID).catch((error) => {
+      Log.Default.warn("subagent prefetch failed", { sessionID, error: errorMessage(error) })
+    })
   })
 
   const messages = createMemo(() => sync.data.message[props.metadata.sessionId ?? ""] ?? [])

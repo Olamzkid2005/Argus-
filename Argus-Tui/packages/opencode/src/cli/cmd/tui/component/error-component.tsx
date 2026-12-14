@@ -2,6 +2,7 @@ import { TextAttributes } from "@opentui/core"
 import { useKeyboard, useTerminalDimensions } from "@opentui/solid"
 import * as Clipboard from "@tui/util/clipboard"
 import { createSignal } from "solid-js"
+import * as Log from "@opencode-ai/core/util/log"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { getScrollAcceleration } from "../util/scroll"
 
@@ -12,6 +13,13 @@ export function ErrorComponent(props: {
   mode?: "dark" | "light"
 }) {
   const term = useTerminalDimensions()
+
+  // A fatal render error is the only clue we get for a TUI that dies mid-run;
+  // always put it in the log file (dev.log / rotated dev.log.1) too, not just on screen.
+  Log.Default.error("tui fatal render error", {
+    error: props.error?.message ?? String(props.error),
+    stack: props.error?.stack?.slice(0, 8000),
+  })
 
   useKeyboard((evt) => {
     if (evt.ctrl && evt.name === "c") {

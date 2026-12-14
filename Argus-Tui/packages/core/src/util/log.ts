@@ -74,7 +74,10 @@ export async function init(options: Options) {
   )
   const runID = process.env.OPENCODE_RUN_ID
   const shouldTruncate = !options.dev || !runID || process.env[initializedRunID] !== runID
-  if (shouldTruncate) await fs.truncate(logpath).catch(() => {})
+  // Rotate rather than truncate: the log of a run that died (crash, SIGKILL,
+  // renderer failure) is the only post-mortem evidence we get, and truncating
+  // it on the next launch destroyed that evidence.
+  if (shouldTruncate) await rotate(logpath).catch(() => {})
   if (options.dev && runID) process.env[initializedRunID] = runID
   const stream = createWriteStream(logpath, { flags: "a" })
   write = async (msg: any) => {
@@ -85,6 +88,12 @@ export async function init(options: Options) {
       })
     })
   }
+}
+
+async function rotate(file: string) {
+  const previous = file + ".1"
+  await fs.rename(file, previous).catch(() => {})
+  await fs.truncate(file).catch(() => {})
 }
 
 async function cleanup(dir: string) {
