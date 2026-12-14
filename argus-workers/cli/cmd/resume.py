@@ -81,7 +81,14 @@ def cmd_resume(args: argparse.Namespace) -> int:
     orch.finding_repo = finding_repo
 
     try:
-        # Run remaining phases using shared helper
+        from assessment_outcome import decide_outcome, llm_degradation, reset_llm_degradation
+
+        reset_llm_degradation()
+        missing_tools = local_mode._run_startup_health_check() or []
+
+        # Run remaining phases using shared helper. The authorization gate
+        # revalidates the saved scope reference before any phase runs
+        # (Phase 12 / DEF-005: resume cannot silently widen the scope).
         exit_code, phase_results = local_mode._run_phases(
             orch, target,
             engagement_id=engagement_id,
@@ -93,13 +100,32 @@ def cmd_resume(args: argparse.Namespace) -> int:
             cp_mgr=cp_mgr,
             llm_refine=getattr(args, "llm_refine", False),
             trace_id=trace_id,
+            eng_repo=eng_repo,
+            verify_scope_reference=True,
         )
 
         if exit_code != 0:
             return exit_code
 
-        # Output results
-        local_mode._output_results(engagement_id, target, finding_repo, args.output)
+        findings, _total = finding_repo.get_findings_by_engagement(
+            engagement_id, limit=1000
+        )
+        outcome = decide_outcome(
+            phase_results=phase_results,
+            findings=findings,
+            llm=llm_degradation(),
+            missing_tools=missing_tools,
+        )
+
+        # Output results with the computed outcome and verification split
+        local_mode._output_results(
+            engagement_id, target, finding_repo, args.output, outcome=outcome
+        )
+        local_mode._record_outcome(eng_repo, engagement_id, outcome)
+        try:
+            eng_repo.update_by_id(engagement_id, {"status": outcome.status.value.lower()})
+        except Exception:
+            logger.debug("Could not update engagement status", exc_info=True)
 
         # Clean up checkpoints
         try:
@@ -110,8 +136,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         # Store coverage report
         local_mode._store_coverage_report(orch, eng_repo, engagement_id)
 
-        logger.info("Resume complete")
-        return 0
+        logger.info("Resume complete (outcome=%s)", outcome.status.value)
+        return outcome.exit_code
 
     finally:
         cp_mgr.close()

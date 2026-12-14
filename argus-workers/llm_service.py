@@ -337,6 +337,15 @@ class LLMService:
         """Single fallback response for all callers."""
         from utils.logging_utils import ScanLogger
 
+        # Phase 12 / DEF-001: a fallback is placeholder output, not analysis.
+        # Record it so the run outcome cannot report full success.
+        try:
+            from assessment_outcome import record_llm_failure
+
+            record_llm_failure(reason)
+        except Exception:  # noqa: BLE001 — accounting must not fail a call
+            logger.debug("Could not record LLM fallback", exc_info=True)
+
         slog = ScanLogger("llm_service")
         slog.warn("Fallback: %s", reason)
         logger.warning(

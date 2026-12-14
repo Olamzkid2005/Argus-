@@ -100,6 +100,104 @@ def _get_orchestrator(
     return orch
 
 
+def _engagement_metadata(eng_repo: Any, engagement_id: str) -> dict:
+    """Read engagement metadata as a dict; ``{}`` when unavailable."""
+    try:
+        row = eng_repo.find_by_id(engagement_id)
+    except Exception:
+        return {}
+    if not row:
+        return {}
+    metadata = row.get("metadata")
+    if isinstance(metadata, dict):
+        return dict(metadata)
+    if isinstance(metadata, str) and metadata.strip():
+        try:
+            parsed = json.loads(metadata)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _authorization_gate(
+    target: str,
+    engagement_id: str,
+    eng_repo: Any | None,
+    *,
+    verify_reference: bool = False,
+) -> int | None:
+    """Resolve the run authorization with the same authority as ``argus scope``.
+
+    Phase 12 / DEF-005: the scope command and the assessment path must reach
+    one decision. This gate resolves the effective scope, checks the target
+    with ``authorize_target`` (the boundary ``scope --check`` uses), stores the
+    resolved fingerprint, and on resume compares it with the saved reference.
+
+    Returns ``None`` when execution may proceed, otherwise the refusal exit
+    code (2). Fail-closed: an unavailable authority, a corrupt record or a
+    deny-all policy refuses the run.
+    """
+    from tools.effective_scope import compare_scope_reference, resolve_effective_scope
+    from tools.scope_validator import authorize_target
+
+    try:
+        effective = resolve_effective_scope(engagement_id)
+    except Exception as exc:  # noqa: BLE001 — an unreadable authority is a denial
+        logger.error("Assessment refused: could not resolve authorization: %s", exc)
+        return 2
+
+    if effective.denied:
+        logger.error(
+            "Assessment refused: authorization denies every target "
+            "(policy=%s source=%s%s). Run 'argus scope --local' to see the decision.",
+            effective.policy,
+            effective.source,
+            f", error={effective.error}" if effective.error else "",
+        )
+        return 2
+
+    if verify_reference and eng_repo is not None:
+        saved = _engagement_metadata(eng_repo, engagement_id).get("authorization_reference")
+        same, reason = compare_scope_reference(saved, effective)
+        if not same:
+            logger.error("Resume refused: %s", reason)
+            return 2
+
+    try:
+        decision = authorize_target(target, engagement_id)
+    except Exception as exc:  # noqa: BLE001 — a thrown decision is a refusal
+        logger.error("Assessment refused: target authorization raised: %s", exc)
+        return 2
+    if not decision.authorized:
+        logger.error(
+            "Assessment refused: target %s is not authorized (%s).",
+            target,
+            decision.reason,
+        )
+        return 2
+
+    if eng_repo is not None:
+        try:
+            metadata = _engagement_metadata(eng_repo, engagement_id)
+            metadata["authorization_reference"] = effective.reference()
+            metadata["authorized_scope"] = effective.scope
+            eng_repo.update_by_id(engagement_id, {"metadata": metadata})
+        except Exception:
+            logger.debug("Could not persist authorization reference", exc_info=True)
+    return None
+
+
+def _record_outcome(eng_repo: Any, engagement_id: str, outcome: Any) -> None:
+    """Persist the run outcome and its limitations on the engagement."""
+    try:
+        metadata = _engagement_metadata(eng_repo, engagement_id)
+        metadata["outcome"] = outcome.to_dict()
+        eng_repo.update_by_id(engagement_id, {"metadata": metadata})
+    except Exception:
+        logger.debug("Could not persist outcome metadata", exc_info=True)
+
+
 def _run_phases(
     orch: Any,
     target: str,
@@ -113,6 +211,8 @@ def _run_phases(
     cp_mgr: Any | None = None,
     llm_refine: bool = False,
     trace_id: str | None = None,
+    eng_repo: Any | None = None,
+    verify_scope_reference: bool = False,
 ) -> tuple[int, list[dict]]:
     """Run assessment phases with coverage gating, checkpointing, and LLM refiner.
 
@@ -145,6 +245,20 @@ def _run_phases(
     phase_results = phase_results or []
     _llm_next_caps: list[str] | None = None
     _llm_refiner_available = False
+
+    refusal = _authorization_gate(
+        target,
+        engagement_id,
+        eng_repo,
+        verify_reference=verify_scope_reference,
+    )
+    if refusal is not None:
+        phase_results.append({
+            "phase": "authorization",
+            "findings_count": 0,
+            "status": "denied",
+        })
+        return refusal, phase_results
 
     try:
         from reporting.llm_refiner import llm_replan_from_findings as _llm_refiner
@@ -527,18 +641,47 @@ def _auto_verify_findings(
         logger.debug("Auto-verify failed: %s", e)
 
 
-def _output_results(engagement_id: str, target: str, finding_repo: Any, output_path: str | None) -> None:
-    """Fetch findings and print/save results."""
+def _output_results(
+    engagement_id: str,
+    target: str,
+    finding_repo: Any,
+    output_path: str | None,
+    *,
+    outcome: Any | None = None,
+) -> None:
+    """Fetch findings and print/save results with an honest verification split.
+
+    Phase 12 / DEF-001, DEF-003: the output carries the computed outcome and
+    separates verified findings from candidate observations. ``findings`` stays
+    for existing readers, but every row now carries ``verification_state`` and
+    the candidates are also listed separately.
+    """
+    from assessment_outcome import classify_findings, decide_outcome
+
     findings, total = finding_repo.get_findings_by_engagement(engagement_id, limit=1000)
     summary = finding_repo.get_summary_by_engagement(engagement_id)
+    classification = classify_findings(findings)
+    if outcome is None:
+        outcome = decide_outcome(findings=findings)
 
+    annotated = classification["verified"] + classification["rejected"] + classification["candidates"]
     output = {
         "engagement_id": engagement_id,
         "target": target,
-        "status": "completed",
+        "status": outcome.status.value,
+        "outcome": outcome.to_dict(),
         "total_findings": total,
         "summary": summary,
-        "findings": findings,
+        "verified_findings": classification["verified"],
+        "candidates": classification["candidates"],
+        "rejected_findings": classification["rejected"],
+        "verification_counts": classification["counts"],
+        "limitations": outcome.limitations,
+        "coverage": {
+            "unsupported_finding_types": classification["unsupported_types"],
+            "unverified_candidates": classification["counts"]["candidates"],
+        },
+        "findings": annotated,
     }
 
     if output_path:
@@ -606,6 +749,7 @@ def _run_startup_health_check() -> None:
     This is a best-effort warning only — it does not block execution.
     Uses a shorter timeout (5s) than the full health command (10s).
     """
+    missing: list[str] = []
     try:
         from tool_core.health_checker import ToolHealthChecker
 
@@ -628,3 +772,4 @@ def _run_startup_health_check() -> None:
         pass  # Health checker module not available
     except Exception:
         logger.debug("Startup health check failed", exc_info=True)
+    return missing

@@ -32,7 +32,10 @@ def cmd_assess(args: argparse.Namespace) -> int:
     logger.info("Starting assessment %s against %s", engagement_id[:8], target)
     logger.info("Storage: %s", "in-memory (ephemeral)" if db_path == ":memory:" else db_path)
 
-    local_mode._run_startup_health_check()
+    missing_tools = local_mode._run_startup_health_check() or []
+    from assessment_outcome import decide_outcome, llm_degradation, reset_llm_degradation
+
+    reset_llm_degradation()
 
     # Step 1: Create engagement record
     eng_repo, finding_repo = local_mode._setup_local_mode(db_path)
@@ -78,17 +81,39 @@ def cmd_assess(args: argparse.Namespace) -> int:
             cp_mgr=cp_mgr,
             llm_refine=getattr(args, "llm_refine", False),
             trace_id=trace_id,
+            eng_repo=eng_repo,
         )
 
         # Reflect the outcome in the engagement row: `argus list` shows the
         # status, and a run that never wrote it stayed "created" forever.
         if exit_code != 0:
-            _set_status(eng_repo, eng_id, "failed")
+            refused = exit_code == 2
+            outcome = decide_outcome(
+                authorized=not refused,
+                phase_results=phase_results,
+                llm=llm_degradation(),
+                missing_tools=missing_tools,
+            )
+            local_mode._record_outcome(eng_repo, eng_id, outcome)
+            _set_status(eng_repo, eng_id, outcome.status.value.lower())
             return exit_code
 
-        # Output results
-        local_mode._output_results(eng_id, target, finding_repo, args.output)
-        _set_status(eng_repo, eng_id, "completed")
+        # Phase 12 / DEF-001, DEF-019: the outcome is computed from what
+        # actually happened, not from the process reaching the end.
+        findings, _total = finding_repo.get_findings_by_engagement(eng_id, limit=1000)
+        outcome = decide_outcome(
+            phase_results=phase_results,
+            findings=findings,
+            llm=llm_degradation(),
+            missing_tools=missing_tools,
+        )
+
+        # Output results with the computed outcome and verification split
+        local_mode._output_results(
+            eng_id, target, finding_repo, args.output, outcome=outcome
+        )
+        local_mode._record_outcome(eng_repo, eng_id, outcome)
+        _set_status(eng_repo, eng_id, outcome.status.value.lower())
 
         # Clean up checkpoints
         if cp_mgr is not None:
@@ -100,7 +125,17 @@ def cmd_assess(args: argparse.Namespace) -> int:
         # Store coverage report
         local_mode._store_coverage_report(orch, eng_repo, eng_id)
 
-        logger.info("Assessment complete")
+        details = "; ".join(item.get("detail", "") for item in outcome.limitations)
+        if outcome.status.value in ("DEGRADED", "FAILED", "INTERRUPTED"):
+            logger.error("Assessment outcome: %s — %s", outcome.status.value, details)
+            return outcome.exit_code
+        if outcome.status.value == "COMPLETED_WITH_GAPS":
+            logger.warning(
+                "Assessment outcome: COMPLETED_WITH_GAPS — %s", details
+            )
+        else:
+            logger.info("Assessment outcome: COMPLETED")
+        logger.info("Assessment complete (outcome=%s)", outcome.status.value)
         return 0
 
     finally:
