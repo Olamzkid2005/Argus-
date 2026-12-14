@@ -49,10 +49,24 @@ function readOpenCodeProviders(): Record<string, OpenCodeAuthEntry> {
  */
 function findOpenCodeApiKey(): string | undefined {
   const providers = readOpenCodeProviders()
-  for (const [_id, entry] of Object.entries(providers)) {
+  // Prefer the provider the planner is actually configured to use (e.g. the
+  // "refuseless/" prefix of ARGUS_PLANNER_MODEL) before falling back to the
+  // first registry entry. Taking the first entry blindly tested an unrelated
+  // provider's key against the wrong endpoint.
+  const plannerProvider = process.env.ARGUS_PLANNER_MODEL?.split("/")[0]
+  const ordered = plannerProvider && providers[plannerProvider]
+    ? [plannerProvider, ...Object.keys(providers)]
+    : Object.keys(providers)
+  const keyOf = (entry: OpenCodeAuthEntry | undefined) => {
+    if (!entry) return undefined
     if (entry.type === "api" && entry.key) return entry.key
     if (entry.type === "oauth" && entry.access) return entry.access
     if (entry.type === "wellknown" && (entry.key || entry.token)) return entry.key ?? entry.token
+    return undefined
+  }
+  for (const id of ordered) {
+    const key = keyOf(providers[id])
+    if (key) return key
   }
   return undefined
 }
@@ -1003,12 +1017,17 @@ function maskKey(key: string): string {
 /** Match an API key to its likely provider based on known prefixes */
 function matchKeyToProvider(key: string): string | null {
   if (key.startsWith("sk-ant-")) return "anthropic"
+  if (key.startsWith("sk-or-")) return "openrouter"
   if (key.startsWith("sk-") && !key.startsWith("sk-ant-")) return "openai"
   return null
 }
 
 /** Known endpoint URLs for common providers used in connectivity pings */
 const PROVIDER_ENDPOINTS: Record<string, string> = {
+  // The custom Refuseless endpoint works with the operator key in this build, so
+  // try it first: a non-401 from an earlier public provider otherwise stops the
+  // probe before a valid key is ever checked.
+  refuseless: "https://api.refuseless.com/v1/models",
   openai: "https://api.openai.com/v1/models",
   anthropic: "https://api.anthropic.com/v1/messages",
   google: "https://generativelanguage.googleapis.com/v1beta/models",
