@@ -39,6 +39,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -507,10 +508,20 @@ class BrowserEgressProxy:
                 pass
             self._unix_server = None
         if self.unix_path:
+            path = Path(self.unix_path)
             try:
-                Path(self.unix_path).unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
             except OSError:
                 pass
+            # `relay_socket_path` may have had to place the socket in a short
+            # private directory; remove that directory once its socket is gone
+            # rather than leaving one empty directory per run in the temporary
+            # directory. The run directory itself is the caller's to remove.
+            if path.parent.name.startswith("argus-egress-"):
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
@@ -1457,6 +1468,38 @@ def scope_fingerprint(allowed_targets: list[str] | None, mode: str, blocked: lis
     return hashlib.sha256(material.encode()).hexdigest()
 
 
+#: ``sun_path`` is 108 bytes on Linux and 104 on macOS, including the NUL.
+#: Leave headroom for the file name appended by the caller.
+_MAX_UNIX_SOCKET_PATH = 90
+
+
+def relay_socket_path(run_dir: Path, *, suffix: str = "proxy.sock") -> Path:
+    """A Unix socket path that fits ``sun_path``, next to the run when it can.
+
+    The Linux backend reaches the host proxy over a filesystem ``AF_UNIX``
+    socket, so the path has to be short. A run root is not under this
+    function's control - a long ``ARGUS_DATA_DIR``, or a nested temporary
+    directory in a test, is ordinary - and the old code bound
+    ``<run_dir>/proxy.sock`` unconditionally, which failed preparation with
+    ``AF_UNIX path too long`` only on Linux (the macOS limit is smaller still,
+    but its run roots happened to be short). The failure was a hard refusal of
+    the whole boundary for a reason that has nothing to do with security.
+
+    The socket name is not evidence and carries no identity: what matters is
+    that it lives in a directory only this run can write. So the run directory
+    is used when the full path fits, and a short private directory under the
+    system temporary directory is used when it does not. Callers remove the
+    socket directory on close alongside the run directory.
+    """
+    candidate = Path(run_dir) / suffix
+    if len(str(candidate)) <= _MAX_UNIX_SOCKET_PATH:
+        return candidate
+    digest = hashlib.sha256(str(run_dir).encode("utf-8")).hexdigest()[:16]
+    short = Path(tempfile.gettempdir()) / f"argus-egress-{digest}"
+    short.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return short / suffix
+
+
 def _proc_cmdline(pid: int) -> list[str]:
     """The exact argv on Linux, where ``cmdline`` is NUL separated."""
     try:
@@ -1843,7 +1886,7 @@ class BrowserEgressSupervisor:
         self.proxy = proxy
         try:
             proxy.start(
-                unix_path=(run_dir / "proxy.sock") if backend == "netns" else None
+                unix_path=relay_socket_path(run_dir) if backend == "netns" else None
             )
         except OSError as exc:
             state.set_failed(

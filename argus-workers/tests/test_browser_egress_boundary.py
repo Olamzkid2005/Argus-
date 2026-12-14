@@ -1169,3 +1169,48 @@ def test_network_only_session_is_partial_in_the_registry(tmp_path, monkeypatch):
     current = state.current_state()
     assert current.status == state.PARTIAL
     assert "not production-ready" in current.reason
+
+
+def test_relay_socket_path_survives_a_deep_run_root(tmp_path):
+    """The Linux relay must not fail on a long run root.
+
+    The Linux backend reaches the host proxy over a filesystem ``AF_UNIX``
+    socket, and ``sun_path`` is 108 bytes on Linux (104 on macOS). The
+    supervisor bound ``<run_dir>/proxy.sock`` unconditionally, so a nested
+    temporary directory - exactly what the Linux CI runner uses - failed the
+    whole preparation with ``AF_UNIX path too long``. Deeper run roots are
+    ordinary (a long ``ARGUS_DATA_DIR``), and the refusal had nothing to do
+    with security, so the socket is placed in a short private directory when
+    the run directory does not fit.
+    """
+    import tempfile
+
+    from runtime.browser_egress import relay_socket_path
+
+    deep = tmp_path / ("nested-segment-" * 12) / "run"
+    deep.mkdir(parents=True)
+    assert len(str(deep / "proxy.sock")) > 200
+
+    chosen = relay_socket_path(deep)
+    assert len(str(chosen)) <= 90
+    # The chosen path must actually bind: a helper that returns a short string
+    # that the kernel still rejects would not fix anything.
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(chosen))
+    server.listen(1)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.connect(str(chosen))
+    client.close()
+    server.close()
+    chosen.unlink()
+    chosen.parent.rmdir()
+
+    # A run root that fits keeps the socket beside the run, as before. The
+    # temporary directory used here must itself be short: pytest's own tmp_path
+    # is already ~110 characters and legitimately takes the fallback branch.
+    short = Path(tempfile.gettempdir()) / "argus-short-run"
+    short.mkdir(exist_ok=True)
+    try:
+        assert relay_socket_path(short) == short / "proxy.sock"
+    finally:
+        short.rmdir()
