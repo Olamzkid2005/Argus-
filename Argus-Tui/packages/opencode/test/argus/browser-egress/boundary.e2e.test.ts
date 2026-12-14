@@ -551,6 +551,11 @@ describe.skipIf(!ENABLED)("host-level operator grant (real Chromium)", () => {
         journalPath: join(base, "journal.db"),
         workersDir: WORKERS ?? undefined,
         timeoutMs: 90_000,
+        // Production refuses the network-only Linux backend. This suite runs
+        // on the Linux runner to exercise the real namespace, which is the
+        // documented non-production test seam; the scope resolution under test
+        // is the same on both platforms.
+        allowNetworkOnlyBackend: IS_LINUX,
       })
       // The operator's entry is used as written: no synthesized host entry.
       expect(managed.scope.authorization).toBe("operator-allowlist")
