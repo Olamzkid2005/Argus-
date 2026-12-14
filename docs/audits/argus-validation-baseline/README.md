@@ -1,14 +1,16 @@
 # Argus Validation Baseline
 
 Audit date: 2026-12-14
-Baseline commit: `afc73e2f`
+Baseline commit: `afc73e2f`; follow-up checks at `5eadea0a`
 Method: repository discovery, implementation tracing, controlled local
 execution, existing test suites, and a defensive security review.
 
-Working-tree note: an uncommitted change to
-`Argus-Tui/packages/opencode/src/argus/commands/doctor.ts` appeared during the
-audit window. This audit did not make, use or revert that change. The only new
-files from this audit are in this directory.
+Working-tree note: an operator change to
+`Argus-Tui/packages/opencode/src/argus/commands/doctor.ts` (planner-provider key
+selection and the Refuseless endpoint) was in the tree during the follow-up
+checks and is committed with this report. The audit did not make it, and did not
+change or revert it; the follow-up `argus doctor` run used it. The only files
+this audit created are in this directory.
 
 This directory records what Argus actually does on this host, not what its
 documentation says it does. No application code, tests or configuration were

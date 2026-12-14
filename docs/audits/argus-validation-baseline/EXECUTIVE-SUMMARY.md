@@ -90,3 +90,37 @@ finding has proof or is labelled a candidate, every untested objective is a
 coverage gap, and the authorization used is the authorization shown by the
 scope command. This is smaller than a new capability and it unlocks every later
 claim about autonomy and intelligence.
+
+## Update — same audit window, HEAD `5eadea0a`
+
+The baseline commit was amended by a docs commit while the audit ran. Re-running
+against it found both new evidence and new defects, added to the register and
+integration audit.
+
+New positives:
+
+- Rule-driven dynamic replanning is **not** merely structural: a deterministic
+  Acme run inserted and executed three follow-up phases with provenance and a
+  post-replan checkpoint.
+- Resume works at the plan level: after an interruption, the run restored the
+  plan and executed the three pending phases.
+- The TS report now prints a “Degraded coverage” section when a phase is partial.
+- `argus doctor` is green (15 passed, 0 warnings) on this host when the
+  repository `.env` is loaded. Without it, 13 pass and 2 configuration warnings
+  appear (Redis and config validation).
+
+New negatives (DEF-015…DEF-019):
+
+- The verification phase invokes `finding_verifier` without `--finding-type`, so
+  it always fails and no finding is verified (0/63).
+- An interrupted run prints “Assessment complete” then fails to persist
+  (`Cannot use a closed database`); the bundle records 86 reported vs 58
+  persisted and `consistent: false`.
+- `--deterministic` still waits on a 20 s LLM phase-complete timeout per phase.
+- A `COMPLETED` engagement can hold 63/63 `PENDING` findings, 0 evidence and an
+  unproven goal.
+- Two suites are host-environment dependent.
+- Python `LLMClient` has no key and still gets HTTP 403 on every call.
+
+The readiness table and the five priority fixes are unchanged; DEF-015 (broken
+verification) belongs with them.

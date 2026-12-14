@@ -119,7 +119,7 @@ The suite is **not green**. The failures fall into five groups:
 
 | Check | Result |
 |---|---|
-| `argus doctor` (TS CLI) | **12 passed**, 3 warnings, 0 failed |
+| `argus doctor` (TS CLI) | **12 passed**, 3 warnings, 0 failed (baseline at `afc73e2f`; see §8) |
 | `argus health` (Python CLI) | 58 healthy, 10 degraded, 8 unavailable of 76 probed |
 | `argus assess --local` (Acme fixture) | Exit 0; 27 findings; 0 evidence; 0 verified |
 | `argus report` (Markdown) | Rendered all 27 findings |
@@ -192,7 +192,44 @@ largest group (21 tests) is Zword: 8 are non-hermetic against the host binary
 and 13 cannot reach an `engagements` table in the test database. The next group
 (4 tests) is the real-HTTP provenance rule rejecting fixtures that do not stamp
 it. Three Stage-4 tests fail because a local-file eslint target is refused by
-the egress policy. The rest are a web-scanner audit count mismatch, three
-goal-semantics expectations, and three verification-contract setup errors.
+the egress policy. The rest are one web-scanner audit count mismatch and three
+verification-contract setup errors; the three goal-semantics failures are part
+of the real-HTTP group above.
 
 None of these failures were suppressed, skipped or edited.
+
+## 8. Follow-up verification run (HEAD `5eadea0a`)
+
+The documentation commit was checked out during the same audit window. These
+commands were re-run against it to confirm the baseline still applies. No test
+was edited. Every result below is an actual summary line.
+
+| Command (cwd) | Result |
+|---|---|
+| `pytest tests/test_spec_experience.py test_spec_cross_engagement.py test_spec_tenant_isolation.py test_spec_staleness.py test_spec_matching.py test_spec_verification_provenance.py test_spec_identity.py test_spec_intent.py test_spec_multi_step_procedure.py` | **101 passed**, 34 s |
+| `pytest tests/test_spec_agent_integration.py test_spec_production_integration.py test_spec_cli.py test_spec_postgres_store.py` | **25 passed**, 16 s |
+| `pytest tests/test_spec_postgres_live.py` (pgserver, real migration 055) | **12 passed**, 10 s, 0 skip |
+| `pytest tests/test_graph_repository.py test_graph_claims.py test_graph_ingestion.py test_graph_planner.py test_asset_graph.py test_asset_graph_builder.py` | **172 passed**, 14 s |
+| `pytest tests/test_mcp_replan.py tests/test_continuity_lifecycle.py test_agent_continuity_journal.py test_agent_continuity_memory.py test_agent_continuity_context.py test_continuity_contracts.py test_skill_guidance.py` | **138 passed**, 18 s |
+| `pytest tests/test_swarm* test_aee_swarm.py` | **85 passed**, 7 s |
+| `pytest tests/test_verification_contract*.py test_verification_persistence.py test_finding_promoter.py test_proof_status.py test_fix_gate.py test_evidence_collector.py test_finding_model_evidence.py test_orchestrator_verification.py test_verification_agent.py test_finding_verifier.py` | **228 passed**, 14 s |
+| `pytest tests/test_report.py test_html_report.py test_pdf_report.py test_report_repository.py test_report_generation_service.py test_executive_report_generator.py test_compliance_reporting.py test_cve_finder.py test_cve_cache.py test_cve_enrichment.py test_intelligence_engine.py test_attack_path_generator.py test_attack_chain_detector.py` | **268 passed**, 7 s |
+| `pytest tests/test_scope_config.py … test_rollout_scope.py` (15 scope/policy modules) | **348 passed, 6 failed** — all 6 in `test_run_scope_publication.py`, caused by inherited `ARGUS_ALLOW_UNSCOPED=1` (DEF-018); rerun `env -u ARGUS_ALLOW_UNSCOPED pytest test_run_scope_publication.py` → **28 passed** (6 failed, **22 passed** with the variable set) |
+| `pytest tests/test_mcp_bridge_e2e.py test_mcp_server_e2e.py test_fixture_e2e_smoke.py test_hypothesis_e2e_integration.py test_autonomy_workflows_integration.py` | **49 passed**, 39 s (simulated E2E) |
+| `pytest tests/test_bola_workflow_*.py test_workflows_base.py test_blitz_orchestration.py` | **70 passed**, 63 s |
+| `pytest tests/test_full_scan_pipeline_e2e.py` | **16 passed**, 4 s (mocked pipeline) |
+| `bun test test/argus/unit/planner test/argus/unit/workflow-runner.test.ts test/argus/unit/engagement/replan-crash-window.test.ts test/argus/unit/engagement/replan-llm-crash-window.test.ts test/argus/unit/engagement/resume-replan-attribution.test.ts` | **439 passed**, 48 s |
+| `bun test test/argus/browser-egress` (real Chromium) | **13 passed**, 66 s |
+| `bun test test/argus/unit/evidence test/argus/unit/skills test/argus/unit/verify-command.test.ts test/argus/unit/reporting test/argus/integration/evidence-flow.test.ts test/argus/integration/evidence-authentication.test.ts` | **344 passed, 3 failed** — all 3 in `commands-spec.test.ts`, host-env dependent (DEF-018); `HOME=/tmp/argus-emptyhome env -u DATABASE_URL bun test commands-spec.test.ts` → **12 passed** |
+
+Command-level checks: `argus doctor` (TS) **15 passed, 0 warnings, 0 failed**
+with the repo `.env` loaded (13 passed, 2 warnings without it);
+`argus health` (Python) **58 healthy / 10 degraded / 8 unavailable**;
+`argus assess --local` on Acme → exit 0, 28 findings, **0 evidence, 0 verified**;
+`LLMClient().is_available()` → **False** (no DB-stored key) and every actual call
+returned **HTTP 403**.
+
+The TS deterministic run is the new behavioural evidence: 3 rule-driven replan
+phases inserted and executed, then an interruption, then a resume that ran the
+pending phases and completed the engagement with 63 PENDING findings and 0
+evidence (INTEGRATION-AUDIT Scenario 8). It did not reproduce a green end state.

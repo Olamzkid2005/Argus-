@@ -128,3 +128,17 @@ reports success too easily. Fix the meaning of a completed run before adding
 new intelligence or autonomy features. Once a run cannot claim success without
 proof, the existing graph, SPEC and planner work can be evaluated on its merits
 instead of on a misleading green result.
+
+## 9. Update after the follow-up run (`5eadea0a`)
+
+The concrete run sharpened the picture in §2 and §5. Two mechanisms that were
+listed as unverified are real: rule-driven replanning inserted and executed
+three phases, and resume executed the pending phases after an interruption.
+That is genuine orchestration.
+
+It also exposed why “completed” still cannot be trusted: the verification phase
+is mis-invoked and can never verify a finding, the interruption path loses final
+persistence and contradicts its own report, and a `COMPLETED` engagement ended
+with 0/63 verified, 0 evidence and 0/1 goal proven (DEF-015…DEF-019). The
+priority order in §7 stands, with DEF-015 added to item 2: verification must
+actually run before its output can be counted.

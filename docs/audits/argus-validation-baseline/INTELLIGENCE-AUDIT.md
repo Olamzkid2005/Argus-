@@ -30,8 +30,12 @@ deterministic plan rather than aborting the run.
 - The configured LLM returned **HTTP 403 on every call**. The LLM service
   logged "All downstream analysis will be placeholder data" and continued.
   The assessment still exited 0 and marked the engagement `completed`.
-- No adaptive replan was triggered or observed. No contradictory observation
-  was introduced during the run.
+- No adaptive replan was triggered or observed in the Python run. No
+  contradictory observation was introduced during that run.
+- UPDATE (`5eadea0a`): the TS deterministic run **did** replan from its own
+  findings — three rule-driven phases were inserted and executed with
+  provenance and a persisted post-replan checkpoint. LLM-driven replanning was
+  unavailable and indistinguishable from the deterministic fallback.
 - The planner did not flag the seeded vulnerabilities it failed to find. The
   Acme portal has eight known weaknesses; the run found header/cookie/
   disclosure classes but **no SQL injection, IDOR, reflected XSS, open
@@ -49,13 +53,16 @@ deterministic plan rather than aborting the run.
 | Context construction | Implemented (recon context, hypotheses, memory, pre-gate) |
 | Tool selection | Deterministic phase tasks ran; LLM selection fell back |
 | Decision quality | Not established; 6 of 8 seeded weaknesses missed |
-| Dynamic replanning | Implemented, unverified end to end |
+| Dynamic replanning | Rule-driven insertion **executed** end to end; LLM-driven unproven |
 | Contradictory observations | Memory invalidation tests exist; no live drill |
 | Repetition prevention | Pre-gate and dedup tests exist; live run not instrumented |
 | Failure signalling | **Weak**: LLM failure was hidden behind a successful exit |
 
 **Status: PARTIALLY VERIFIED** (structure and execution), with decision quality
-**IMPLEMENTED — UNVERIFIED** and failure signalling **BROKEN**.
+**IMPLEMENTED — UNVERIFIED** and failure signalling **BROKEN**. UPDATE: the
+rule-driven replan result upgrades the dynamic-replan row to observed; the TS
+verification phase then failed (`finding_verifier` invoked without
+`--finding-type`, DEF-015), leaving 0/63 verified.
 
 ## 2. Graph intelligence
 
@@ -146,6 +153,9 @@ the SPEC hooks were not reached. No `<spec_recall>` block was produced.
   the service is available.
 - No A/B measurement of decision quality was possible: the LLM endpoint
   returned 403, so both arms would run the same deterministic fallback.
+- UPDATE (`5eadea0a`): the SPEC PostgreSQL live suite (migration 055 + real
+  `_PostgresSpecStore`) passed 12/12 with no skip. This proves the real storage
+  and authority path beyond SQLite; it does not connect SPEC to the CLI run.
 
 ### 3.3 Answers to the required questions
 
@@ -167,7 +177,8 @@ CLI assessment never used it.
 1. LLM failure is not surfaced: a run whose analysis is placeholder data still
    reports success (DEF-001).
 2. Missed seeded vulnerabilities are not reported as coverage gaps (DEF-002).
-3. SPEC recall does not run in the deterministic local CLI path (DEF-003).
-4. Graph planning is not exercised by the default CLI assessment (DEF-004).
+3. SPEC recall does not run in the deterministic local CLI path (DEF-004).
+4. Graph planning is not exercised by the default CLI assessment; this is a
+   coverage gap, not a separate defect.
 5. No recorded A/B result shows SPEC improves outcomes; the capability claim
    should be treated as unproven until one exists.

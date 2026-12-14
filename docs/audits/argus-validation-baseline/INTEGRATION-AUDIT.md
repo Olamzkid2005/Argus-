@@ -94,12 +94,16 @@ the test suite (see `INTELLIGENCE-AUDIT.md`). No improvement claim is made.
 **Expected.** Kill an engagement, restart Argus, resume without corrupting
 state or duplicating findings.
 
-**Actual: NOT EXECUTED.** Resume is covered by unit and integration tests in
-both languages, but no manual kill/restart was performed in this audit. The
-controlled run completed too quickly to interrupt at a useful point, and
-injecting a kill would have required changing test behaviour.
+**Actual: EXECUTED (update, HEAD `5eadea0a`).** A deterministic TS run was
+terminated with SIGTERM at a phase boundary; it marked the engagement
+`INTERRUPTED` and printed `Cannot use a closed database` while failing to write
+the final results. `argus resume ENG-mxnqsuj4-1` then restored the plan, kept
+the replan counters and executed the three pending phases (`ai_testing`,
+`verification`, `reporting`), ending `COMPLETED`. Verification degraded (DEF-015)
+and the interruption lost final persistence (DEF-016).
 
-**Status: BLOCKED** for end-to-end evidence; **PARTIALLY VERIFIED** by tests.
+**Status: PARTIALLY VERIFIED** end to end — recovery executes the right pending
+work, but the interruption/persistence handling is defective.
 
 ## Scenario 5 — Verification failure
 
@@ -152,6 +156,47 @@ in this environment (`verify-package … requires encryption-free env`).
 
 **Status: BLOCKED** end to end; **PARTIALLY VERIFIED** by tests.
 
+## Scenario 8 — Deterministic TS run, interruption, recovery, verification (update)
+
+**Setup.** Acme portal on `http://127.0.0.1:8080`; isolated `HOME` and
+`ARGUS_DATA_DIR`; explicit `ARGUS_SCOPE_MODE=allowlist`,
+`ARGUS_ALLOWED_TARGETS=127.0.0.1,localhost`, `ARGUS_ALLOW_INTERNAL_TARGETS=1`,
+`REDIS_URL`.
+
+**Command.**
+
+```bash
+bun run src/argus/main.ts assess http://127.0.0.1:8080 \
+  --deterministic --no-cache --autonomous --verbose
+```
+
+**Expected.** A deterministic run, dynamic replan only from observed findings,
+verification of the candidates, evidence, and an honest outcome.
+
+**Actual.**
+
+- The run created an engagement, executed recon/vuln_scan, and **inserted and
+  executed three rule-driven replan phases** (`content_discovery`,
+  `api_probing`, `session_hijack_attempt`) with provenance and a post-replan
+  checkpoint. This is the first end-to-end observation of replan execution.
+- `--deterministic` still performed an LLM phase-complete call per phase and
+  waited 20 s for it to time out (DEF-017).
+- The run was SIGTERM'd at a phase boundary after printing
+  `Assessment complete — 86 total finding(s)`. It then printed
+  `Cannot use a closed database` / `Failed to persist results`, and the
+  engagement became `INTERRUPTED`. The bundle records 86 reported vs 58
+  persisted (DEF-016).
+- `resume` executed the three pending phases and marked the engagement
+  `COMPLETED`. The `verification` phase failed to invoke `finding_verifier`
+  correctly (`--finding-type` missing) and degraded (DEF-015).
+- Final state: 63/63 findings `PENDING`, **0 evidence packages, 0 artifacts,
+  0/63 verified, 0/1 goal proven**, one degraded-coverage entry in the report.
+  The report does now carry a “Degraded coverage” section — an improvement over
+  Scenario 1.
+
+**Status: PARTIALLY VERIFIED** — replan and resume execution work; verification,
+evidence and completion semantics do not.
+
 ## Integration suite execution
 
 - TypeScript `test/argus/unit` + `test/argus/integration`: **2,445 passed,
@@ -165,7 +210,10 @@ in this environment (`verify-package … requires encryption-free env`).
 
 ## Conclusion
 
-Only Scenario 1 (basic assessment) and most of Scenario 6 (browser boundary)
-ran end to end. Scenario 1 demonstrates that a run can complete while producing
-unverified, evidence-free findings and while its analysis engine is unavailable.
-That is the most important integration finding in this audit.
+Scenarios 1, 6 and 8 ran end to end. Scenario 1 demonstrates that a run can
+complete while producing unverified, evidence-free findings and while its
+analysis engine is unavailable. Scenario 8 adds the first observed replan
+execution and a successful pending-phase resume, and also exposes the broken
+verification invocation, the interrupted-run persistence failure and the
+`COMPLETED`-with-zero-proof state. Those remain the most important integration
+findings in this audit.

@@ -114,10 +114,10 @@ assessment result, not the size of the code change.
 |---|---|
 | Component | `README.md`, tool registry documentation |
 | Severity | **Low** |
-| Reproduction | Compare README ("74 YAML definitions", "82 ToolDefinitions") with the tree (85 YAML, 93 registry entries). |
+| Reproduction | Compare README ("74 YAML definitions", "82 ToolDefinitions") with the tree (85 YAML, 93 `tool_definitions.TOOLS` entries, 89 TS definition entries). |
 | Expected | Documentation matches the repository. |
-| Actual | Counts differ. The two CLI surfaces also differ (`findings`/`config` exist only in the TS CLI). |
-| Evidence | `ls tools/definitions/*.yaml \| wc -l` = 85; `len(TOOLS)` = 93. |
+| Actual | Counts differ. The two CLI surfaces also differ (`findings`/`config` exist only in the TS CLI), and the Python and TS tool inventories differ (93 vs 89). |
+| Evidence | Update (HEAD `5eadea0a`): `ls tools/definitions/*.yaml \| wc -l` = 85; `len(tool_definitions.TOOLS)` = 93; `grep -c "name:" Argus-Tui/.../tool-definitions.yaml` = 89. A raw `MCPServer.get_tools()` before its declared-registry merge returns only the 85 YAML tools. |
 | Recommended correction | Generate the counts and command tables, or state the surface each command belongs to. |
 | Complexity | S |
 
@@ -186,3 +186,68 @@ assessment result, not the size of the code change.
 | Evidence | pytest run started by this audit; see the test report. |
 | Recommended correction | Keep the documented requirements in the inventory; publish a skip reason for every skipped test in CI artefacts. |
 | Complexity | S |
+
+## DEF-015 — The CLI verification phase calls `finding_verifier` without its required argument
+
+| Field | Value |
+|---|---|
+| Component | `Argus-Tui/.../planner/executor.ts` tool-argument construction; `tools/definitions/finding_verifier.yaml`; `tools/run_finding_verifier.py` |
+| Severity | **High** (the only verification step in a normal assessment can never run) |
+| Reproduction | Resume or complete an engagement that reaches the `verification` phase (`argus resume ENG-mxnqsuj4-1` after an interrupted Acme run). |
+| Expected | The verifier receives the finding and its type (the wrapper requires `--target` and `--finding-type`) and re-tests the candidate. |
+| Actual | The phase dispatches `finding_verifier` with only the target. The wrapper exits with `error: the following arguments are required: --finding-type`. The phase is marked PARTIAL, the run is marked degraded, and **0 of 63 findings are verified**. |
+| Evidence | `/tmp/audit-ts-resume.log` lines 56–59, 72–77; `engagement.db` `audit_log` `RUN_DEGRADED`; all 63 findings remain `PENDING`, `evidence_packages` = 0. |
+| Recommended correction | Have the verification phase select candidate findings and pass `--finding-type`/`--endpoint`/`--payload` per finding (or make the definition a phase-level driver that iterates them), and fail the phase rather than silently degrading when no candidate is adapted. |
+| Complexity | M |
+
+## DEF-016 — An interrupted CLI run loses its final persistence and the report disagrees with the store
+
+| Field | Value |
+|---|---|
+| Component | `Argus-Tui/.../workflow-runner.ts` teardown, `EngagementStore`, `commands/assess.ts` audit bundle |
+| Severity | **High** (the persisted result and the published report can differ) |
+| Reproduction | Run `argus assess http://127.0.0.1:8080 --deterministic --autonomous`; send SIGTERM at the phase boundary immediately after the last phase. |
+| Expected | Either the run finishes and persists once, or the interruption keeps a consistent checkpoint and reports the partial state. |
+| Actual | The run prints `✓ Assessment complete — 86 total finding(s)`, then `✗ Error: Cannot use a closed database`, `✗ Failed to persist results`, `✓ Assessment failed`, and the engagement becomes `INTERRUPTED`. The audit bundle records **86 reported vs 58 persisted**, 39 missing from the database, 11 unexpected in it, 42 evidence mismatches, `consistent: false`; the report is generated from the 58-row partial store. |
+| Evidence | `/tmp/audit-ts-assess2.log` lines 924–931; `audit-bundle.json.findings.reconciliation` (`reported: 86`, `persisted: 58`, `consistent: false`). |
+| Recommended correction | Let assessCommand own the store lifetime until report + bundle are written, or re-open the store for the report; make SIGTERM wait for the current phase boundary rather than closing the DB mid-teardown; surface the reconciliation failure in the report, not only the bundle. |
+| Complexity | M |
+
+## DEF-017 — `--deterministic` still invokes LLM phase-complete analysis and waits 20 s per phase
+
+| Field | Value |
+|---|---|
+| Component | `mcp_server.handle_phase_complete`, `commands/assess.ts` |
+| Severity | **Medium** (deterministic mode is not LLM-free; a dead provider adds ~20 s per phase) |
+| Reproduction | Run the deterministic command above with the provider unreachable. |
+| Expected | Deterministic mode uses the deterministic progression without an LLM round-trip, or states that phase-complete analysis is still LLM-assisted. |
+| Actual | Every phase logs `LLM analysis: …` and, once per phase, `Phase-complete analysis exceeded 20s — using the deterministic progression`; the audit log records `PHASE_COMPLETE_FALLBACK` alongside `PHASE_COMPLETE_LLM`. |
+| Evidence | `/tmp/audit-ts-assess2.log` lines 176, 227, 246, 334, 391, 406; worker log lines 732, 761–843; audit event `PHASE_COMPLETE_FALLBACK`. |
+| Recommended correction | Skip `phaseComplete` in deterministic mode (or gate it behind a flag), and do not label a fallback as LLM analysis. |
+| Complexity | S |
+
+## DEF-018 — Two suites depend on host environment: scope tests fail under the shipped `.env`; the `/spec` test fails with a real `~/.argus`
+
+| Field | Value |
+|---|---|
+| Component | `tests/test_run_scope_publication.py`; `Argus-Tui/.../test/argus/unit/commands-spec.test.ts` |
+| Severity | **Low** (test reliability; a green suite is not reproducible) |
+| Reproduction | With the repo `.env` exported (`ARGUS_ALLOW_UNSCOPED=1`): `pytest tests/test_run_scope_publication.py` → **6 failed, 22 passed**. With `DATABASE_URL` exported or `~/.argus/run-engagement.json` present: `bun test test/argus/unit/commands-spec.test.ts` → **3 failed** (1 without `DATABASE_URL`). |
+| Expected | The suites pin the environment they assert against. |
+| Actual | `run_scope_publication` expects no unscoped allowance but inherits `ARGUS_ALLOW_UNSCOPED=1`; `commands-spec.test.ts` deletes `DATABASE_URL` only at module load, restores it in `afterEach`, and never clears `HOME`/`~/.argus`, so later cases see a different local/tenant context. |
+| Evidence | 6 failures with `env | grep ARGUS_ALLOW_UNSCOPED` set; `env -u ARGUS_ALLOW_UNSCOPED` → 28 passed. `HOME=/tmp/argus-emptyhome env -u DATABASE_URL bun test …` → 12 passed; default run → 3 failed. |
+| Recommended correction | Add both variables to the conftest restore/clear set; in the TS test, restore the deleted value after *all* cases (not after each) or delete it in `beforeEach`, and set `HOME`/`ARGUS_DATA_DIR` to a temp dir. |
+| Complexity | S |
+
+## DEF-019 — A `COMPLETED` TS engagement can still have zero evidence, zero verified findings and an unproven goal
+
+| Field | Value |
+|---|---|
+| Component | TS `verification` phase, `workflow-runner` completion, goal conclusion, evidence collector |
+| Severity | **High** (extends DEF-003 to the TS path and to the `COMPLETED` state) |
+| Reproduction | After DEF-015's resume, the engagement status becomes `COMPLETED`. |
+| Expected | `COMPLETED` means verification ran (or states it did not) and findings carry proof/evidence; an open goal is visible as open. |
+| Actual | Status `COMPLETED`; 63/63 findings `PENDING`; `evidence_packages` = 0; `artifacts` = 0; intelligence reports `0/0 verified`, `0/1 goal(s) proven`; the only signal is one degraded step in the report. |
+| Evidence | `argus.db` engagement row `COMPLETED`; `engagement.db` findings/statuses; `audit-bundle.json.intel` (`verificationsConfirmed: 0`, `goalsProven: 0`). |
+| Recommended correction | Make the run outcome reflect goal proof (e.g. `COMPLETED_WITH_GAPS`), and do not call a phase sequence complete when its verification distinct from the report's degraded-coverage note failed to analyse any finding. |
+| Complexity | S–M |
