@@ -2097,9 +2097,16 @@ export class WorkflowRunner {
             })),
           }) : null
 
-          // Log fallback (degraded) status from the Python side (blocker 16)
+          // Log fallback (degraded) status from the Python side (blocker 16).
+          // Phase 12.1 / DEF-016: the event must also reach the run-level
+          // degradation collector, or the completion gate cannot see that
+          // critical analysis was placeholder output and reports COMPLETED.
           if (phaseCompleteResult?.fallback) {
             emit(`⚠ LLM unavailable for phase analysis — using fallback phase progression`)
+            recordDegradation(
+              "llm",
+              `phase ${phaseName} complete feedback used fallback (LLM unavailable): ${phaseCompleteResult.reasoning.slice(0, 200)}`,
+            )
             store.appendAuditLog(engagementId, "PHASE_COMPLETE_FALLBACK",
               `Phase ${phaseName} complete feedback used fallback (LLM unavailable): ${phaseCompleteResult.reasoning.slice(0, 200)}`)
           }
@@ -2414,7 +2421,14 @@ export class WorkflowRunner {
         emit(`⚠ Evidence prune skipped: ${(pruneErr as Error).message}`)
       }
 
-      await bridge.disconnect()
+      try {
+        await bridge.disconnect()
+      } catch (disconnectErr) {
+        // The worker is gone; the result must still be returned and must not
+        // read as a clean completion.
+        emit(`✗ Worker disconnect failed: ${(disconnectErr as Error).message}`)
+        executionError = executionError ?? (disconnectErr as Error)
+      }
 
       // A run whose findings could not be saved is not a success — surface it
       // so an unattended driver sees a non-zero exit instead of a clean result

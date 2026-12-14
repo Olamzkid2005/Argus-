@@ -11,6 +11,7 @@ import { mergeFinding } from "../engagement/finding-identity"
 import { ReportGenerator, persistedReportOptions } from "../reporting/generator"
 import { canResume } from "../engagement/recovery"
 import { decideRunOutcome } from "../engagement/completion-gate"
+import { goalConclusionForFinding, verificationAccounting } from "../engagement/goal-conclusion"
 import {
   buildCheckpoint,
   validateCheckpoint,
@@ -481,6 +482,11 @@ export async function resumeCommand(
   // Execute phases with replan support
   const allFindings: NormalizedFinding[] = [...existingFindings]
   let executionError: Error | null = null
+  // Phase 12.1 / DEF-016: teardown keeps its own failure record. A write that
+  // fails must be visible in the result and must never stop the worker from
+  // being disconnected.
+  let persistenceFailed = false
+  const persistenceErrors: string[] = []
 
   // Same reporting contract as `runAssessment`: a resumed run that lost coverage
   // says so instead of reading as clean. Without this, `argus resume` printed a
@@ -655,46 +661,104 @@ export async function resumeCommand(
     }
   } catch (error) {
     executionError = error as Error
-    store.appendAuditLog(engagementId, "RESUME_ERROR",
-      `Resume error: ${(error as Error).message}`)
-  } finally {
+    emit(`✗ Resume error: ${(error as Error).message}`)
+    // The store may be the thing that failed. Recording the error is
+    // best-effort; it must not replace the original failure or skip teardown.
     try {
-      persistResumeCheckpoint(new Date().toISOString())
-    } catch (checkpointErr) {
-      // No false success: a run whose checkpoint could not be written is a
-      // failure, because the next restart would have no trustworthy record.
-      executionError = executionError ?? (checkpointErr as Error)
-      store.appendAuditLog(engagementId, "CHECKPOINT_SAVE_FAILED",
-        `Could not persist resume checkpoint: ${(checkpointErr as Error).message}`)
+      store.appendAuditLog(engagementId, "RESUME_ERROR",
+        `Resume error: ${(error as Error).message}`)
+    } catch {
+      // Store unavailable — the result below still reports the error.
     }
-    // Same completion gate as a fresh run (Phase 12 / DEF-019): a resumed run
-    // with unverified findings, an unproven goal or failed/partial phases is
-    // not COMPLETED.
-    const outcome = decideRunOutcome({
-      executionError: executionError !== null,
+  } finally {
+    // Every teardown write goes through one guard. A closed or unavailable
+    // database used to throw here before `bridge.disconnect()`, leaving the MCP
+    // worker alive and the CLI hung (Phase 12.1 / DEF-016).
+    const recordPersistenceFailure = (label: string, err: unknown) => {
+      persistenceFailed = true
+      const detail = `${label}: ${(err as Error).message}`
+      persistenceErrors.push(detail)
+      emit(`✗ Could not persist ${detail}`)
+      try {
+        store.appendAuditLog(engagementId, "PERSISTENCE_FAILED", detail)
+      } catch {
+        // The store itself is unavailable; the result below still reports it.
+      }
+    }
+    const persist = (label: string, write: () => void) => {
+      try {
+        write()
+      } catch (err) {
+        recordPersistenceFailure(label, err)
+      }
+    }
+
+    // A failed final checkpoint is a persistence failure, because the next
+    // restart would have no trustworthy record of this run.
+    persist("final checkpoint", () => persistResumeCheckpoint(new Date().toISOString()))
+
+    // Same completion gate as a fresh run, using the same durable evidence: the
+    // stored findings carry verification results, and the goal ledger is
+    // derived from the same proof predicate the fresh run used. A resumed run
+    // therefore cannot reach a cleaner status than a fresh run with the same
+    // facts.
+    const accounting = verificationAccounting(allFindings)
+    const goalsProven = allFindings.filter((f) => goalConclusionForFinding(f) !== null).length
+    // The fresh run always records the assessment goal plus one goal per proven
+    // finding, so the resumed ledger is reconstructed with the same shape.
+    const goalsCreated = 1 + goalsProven
+    const computeOutcome = () => decideRunOutcome({
+      executionError: executionError !== null || persistenceFailed,
       phaseStatuses: Array.from(allPhaseRecords.values()).map((p) => ({ name: p.name, status: p.status })),
       degradations,
       findings: allFindings,
+      verification: accounting,
+      goalsCreated,
+      goalsProven,
     })
-    store.updateStatus(engagementId, outcome.status)
-    store.appendAuditLog(
+
+    let outcome = computeOutcome()
+    persist("final status", () => store.updateStatus(engagementId, outcome.status))
+    persist("outcome audit", () => store.appendAuditLog(
       engagementId,
       "RUN_OUTCOME",
       `${outcome.status}${outcome.gaps.length > 0 ? `: ${outcome.gaps.join("; ")}` : ""}`,
-    )
-    store.saveFindings(engagementId, allFindings)
-    store.appendAuditLog(engagementId, "RESUME_COMPLETE",
+    ))
+    persist("findings", () => store.saveFindings(engagementId, allFindings))
+
+    // A write that failed after the status was computed invalidates that
+    // status. Recompute as FAILED and try to record the truthful result; if the
+    // store is gone, the returned message still reports it.
+    if (persistenceFailed) {
+      outcome = computeOutcome()
+      persist("failed status", () => store.updateStatus(engagementId, outcome.status))
+      persist("failure audit", () => store.appendAuditLog(
+        engagementId,
+        "RUN_OUTCOME",
+        `FAILED: persistence failed — ${persistenceErrors.join("; ")}`,
+      ))
+    }
+    persist("completion audit", () => store.appendAuditLog(engagementId, "RESUME_COMPLETE",
       executionError
         ? `Resume failed: ${executionError.message}`
-        : `Resume completed — ${allFindings.length - existingFindings.length} new finding(s)`)
+        : persistenceFailed
+          ? `Resume failed: required persistence failed — ${persistenceErrors.join("; ")}`
+          : `Resume completed — ${allFindings.length - existingFindings.length} new finding(s)`))
     emit({ type: "scan_complete", totalFindings: allFindings.length })
     for (const line of degradationSummaryLines(
       degradations,
-      executionError ? "Resume failed" : "Resume completed",
+      executionError || persistenceFailed ? "Resume failed" : "Resume completed",
     )) {
       emit(line)
     }
-    await bridge.disconnect()
+
+    // Unconditional, and last: nothing above may prevent the worker teardown.
+    try {
+      await bridge.disconnect()
+    } catch (disconnectErr) {
+      if (!executionError) executionError = disconnectErr as Error
+      emit(`✗ Worker disconnect failed: ${(disconnectErr as Error).message}`)
+    }
   }
 
   // The caller prints this string, so the degradation list rides along with the
@@ -708,7 +772,7 @@ export async function resumeCommand(
   // Generate report from the persisted store, not the in-memory accumulation
   // (same reconciliation rule as `assess`: raw outputs must never inflate
   // confirmed counts). Goals re-render when Phase 2 persists the ledger.
-  if (!executionError) {
+  if (!executionError && !persistenceFailed) {
     const reportGen = new ReportGenerator()
     const report = reportGen.generateFromEngagement(
       engagementId,
@@ -727,5 +791,8 @@ export async function resumeCommand(
     }
   }
 
-  return `Resume completed with errors: ${executionError.message}${degradationBlock}`
+  const failure = executionError
+    ? executionError.message
+    : `required persistence failed — ${persistenceErrors.join("; ")}`
+  return `Resume failed: ${failure}${degradationBlock}`
 }

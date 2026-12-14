@@ -198,4 +198,51 @@ describe("self-healing autonomous loop", () => {
     expect(store.savePhase).toHaveBeenCalledWith("ENG-heal", expect.objectContaining({ id: "recon", status: "FAILED" }))
     expect(execute.mock.calls.map((c: any[]) => c[0].phaseId)).toEqual(["recon", "recon", "scan"])
   })
+
+  // Phase 12.1 / DEF-016: a real bridge fallback must reach the completion
+  // gate. Supplying an "llm:" string to the gate directly proved nothing.
+  test("a real phaseComplete fallback marks the run DEGRADED", async () => {
+    const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
+    const execute = mock(async (phase: any) => okResult(phase.phaseId))
+    const { store, deps } = makeDeps({ toolsFor: () => [{ name: "t" }], execute })
+    deps.bridge = {
+      ...deps.bridge,
+      phaseComplete: mock(() => Promise.resolve({
+        stop: false,
+        next_capabilities: [],
+        reasoning: "provider returned 403 — placeholder analysis used",
+        fallback: true,
+      })),
+    } as any
+
+    const result = await new WorkflowRunner(deps).run({ target: "https://example.com", useLLM: true })
+
+    const statuses = store.updateStatus.mock.calls.map((c: any[]) => c[1])
+    expect(statuses[statuses.length - 1]).toBe("DEGRADED")
+    expect(store.appendAuditLog).toHaveBeenCalledWith(
+      "ENG-heal",
+      "RUN_OUTCOME",
+      expect.stringContaining("DEGRADED"),
+    )
+    expect(store.appendAuditLog).toHaveBeenCalledWith(
+      "ENG-heal",
+      "RUN_DEGRADED",
+      expect.stringContaining("llm:"),
+    )
+    expect(result.degradations?.some((d) => d.startsWith("llm:"))).toBe(true)
+  })
+
+  test("deterministic mode does not create a false LLM degradation", async () => {
+    const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
+    const execute = mock(async (phase: any) => okResult(phase.phaseId))
+    const { store, deps } = makeDeps({ toolsFor: () => [{ name: "t" }], execute })
+    const phaseComplete = mock(() => Promise.resolve({ stop: false, next_capabilities: [], reasoning: "", fallback: true }))
+    deps.bridge = { ...deps.bridge, phaseComplete } as any
+
+    await new WorkflowRunner(deps).run({ target: "https://example.com", useLLM: false })
+
+    expect(phaseComplete).not.toHaveBeenCalled()
+    const statuses = store.updateStatus.mock.calls.map((c: any[]) => c[1])
+    expect(statuses[statuses.length - 1]).toBe("COMPLETED")
+  })
 })

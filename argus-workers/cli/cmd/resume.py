@@ -67,6 +67,20 @@ def cmd_resume(args: argparse.Namespace) -> int:
     output_format = plan.partial_results.get("format", "json")
     phase_results: list[dict] = plan.partial_results.get("phase_results", [])
 
+    # The full phase contract of the original run: phases completed before the
+    # interruption plus the remaining plan. A resumed run must account for both
+    # (Phase 12.1 / DEF-019), not only the phases it happened to execute now.
+    expected_phases: list[str] = []
+    for row in phase_results:
+        name = str(row.get("phase") or "")
+        if name and name != "authorization" and name not in expected_phases:
+            expected_phases.append(name)
+    for name in plan.remaining_phases:
+        if name not in expected_phases:
+            expected_phases.append(name)
+    if "report" not in expected_phases:
+        expected_phases.append("report")
+
     logger.info("Resuming engagement %s from phase '%s'", engagement_id[:8], plan.next_phase)
     logger.info("Remaining phases: %s", ", ".join(plan.remaining_phases))
     logger.info("Last checkpoint: %s", plan.checkpoint_timestamp)
@@ -102,39 +116,54 @@ def cmd_resume(args: argparse.Namespace) -> int:
             trace_id=trace_id,
             eng_repo=eng_repo,
             verify_scope_reference=True,
+            expected_phases=expected_phases,
         )
 
+        # Phase 12.1 / DEF-016: a refused or failed resume is finalised like a
+        # successful one — its outcome and status are persisted (when possible)
+        # and the exit code comes from that outcome. Returning early left the
+        # engagement showing its pre-interruption status forever.
         if exit_code != 0:
-            return exit_code
+            refused = exit_code == 2
+            outcome = decide_outcome(
+                authorized=not refused,
+                execution_failed=not refused,
+                phase_results=phase_results,
+                expected_phases=expected_phases,
+                llm=llm_degradation(),
+                missing_tools=missing_tools,
+            )
+            outcome = local_mode._finalize_outcome(eng_repo, engagement_id, outcome)
+            details = "; ".join(item.get("detail", "") for item in outcome.limitations)
+            logger.error("Resume outcome: %s — %s", outcome.status.value, details)
+            return outcome.exit_code
 
         findings, _total = finding_repo.get_findings_by_engagement(
             engagement_id, limit=1000
         )
         outcome = decide_outcome(
             phase_results=phase_results,
+            expected_phases=expected_phases,
             findings=findings,
             llm=llm_degradation(),
             missing_tools=missing_tools,
         )
 
-        # Output results with the computed outcome and verification split
+        coverage_ok = local_mode._store_coverage_report(orch, eng_repo, engagement_id)
+        outcome = local_mode._finalize_outcome(
+            eng_repo, engagement_id, outcome, coverage_ok=coverage_ok
+        )
+
+        # Output results with the final outcome and verification split
         local_mode._output_results(
             engagement_id, target, finding_repo, args.output, outcome=outcome
         )
-        local_mode._record_outcome(eng_repo, engagement_id, outcome)
-        try:
-            eng_repo.update_by_id(engagement_id, {"status": outcome.status.value.lower()})
-        except Exception:
-            logger.debug("Could not update engagement status", exc_info=True)
 
         # Clean up checkpoints
         try:
             cp_mgr.delete_checkpoints(engagement_id)
         except Exception:
-            pass
-
-        # Store coverage report
-        local_mode._store_coverage_report(orch, eng_repo, engagement_id)
+            logger.debug("Checkpoint cleanup failed", exc_info=True)
 
         logger.info("Resume complete (outcome=%s)", outcome.status.value)
         return outcome.exit_code
@@ -145,5 +174,3 @@ def cmd_resume(args: argparse.Namespace) -> int:
             os.environ["DATABASE_URL"] = old_db_url
         if "ARGUS_LOCAL_MODE" in os.environ:
             del os.environ["ARGUS_LOCAL_MODE"]
-
-

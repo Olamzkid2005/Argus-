@@ -188,14 +188,73 @@ def _authorization_gate(
     return None
 
 
-def _record_outcome(eng_repo: Any, engagement_id: str, outcome: Any) -> None:
-    """Persist the run outcome and its limitations on the engagement."""
+def _record_outcome(eng_repo: Any, engagement_id: str, outcome: Any) -> bool:
+    """Persist the run outcome and its limitations on the engagement.
+
+    Returns ``False`` when the write failed. Phase 12.1 / DEF-016: a caller may
+    no longer return a successful exit code while this metadata was never
+    durably recorded.
+    """
     try:
         metadata = _engagement_metadata(eng_repo, engagement_id)
         metadata["outcome"] = outcome.to_dict()
         eng_repo.update_by_id(engagement_id, {"metadata": metadata})
     except Exception:
-        logger.debug("Could not persist outcome metadata", exc_info=True)
+        logger.error("Could not persist outcome metadata", exc_info=True)
+        return False
+    return True
+
+
+def _set_status(eng_repo: Any, engagement_id: str, status: str) -> bool:
+    """Persist the final engagement status; ``False`` when the write failed."""
+    try:
+        eng_repo.update_by_id(engagement_id, {"status": status})
+    except Exception:
+        logger.error(
+            "Could not mark engagement %s as %s", engagement_id, status, exc_info=True
+        )
+        return False
+    return True
+
+
+def _finalize_outcome(
+    eng_repo: Any,
+    engagement_id: str,
+    outcome: Any,
+    *,
+    coverage_ok: bool = True,
+) -> Any:
+    """Persist the outcome and status, and report a failure as a failure.
+
+    Phase 12.1 / DEF-016: the returned outcome is what the process must exit
+    with. If any required write failed, the original status is kept only as a
+    limitation for diagnosis and the returned outcome is ``FAILED`` (exit 4).
+    """
+    from assessment_outcome import decide_outcome
+
+    recorded_ok = _record_outcome(eng_repo, engagement_id, outcome)
+    status_ok = _set_status(eng_repo, engagement_id, outcome.status.value.lower())
+    if recorded_ok and status_ok and coverage_ok:
+        return outcome
+
+    failed = decide_outcome(persistence_ok=False)
+    # Keep the original run result for diagnosis. The process result is still
+    # the persistence failure, never the clean status that was not written.
+    failed.limitations.append({
+        "kind": "original_outcome",
+        "detail": f"The run computed {outcome.status.value} before persistence failed",
+    })
+    # Best effort: a store that just failed may recover enough to record why.
+    _record_outcome(eng_repo, engagement_id, failed)
+    _set_status(eng_repo, engagement_id, failed.status.value.lower())
+    logger.error(
+        "Required persistence failed (outcome write=%s, status write=%s, coverage write=%s); "
+        "reporting FAILED",
+        recorded_ok,
+        status_ok,
+        coverage_ok,
+    )
+    return failed
 
 
 def _run_phases(
@@ -213,6 +272,7 @@ def _run_phases(
     trace_id: str | None = None,
     eng_repo: Any | None = None,
     verify_scope_reference: bool = False,
+    expected_phases: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[int, list[dict]]:
     """Run assessment phases with coverage gating, checkpointing, and LLM refiner.
 
@@ -237,14 +297,30 @@ def _run_phases(
         cp_mgr: Optional checkpoint manager for crash recovery.
         llm_refine: Whether to run LLM-driven replanning after recon and scan.
         trace_id: Optional trace ID for observability.
+        expected_phases: The full phase contract this workflow must account for
+            (including phases completed before a resume). Every phase ends as
+            completed, partial, failed or an explicit skipped row with a reason.
 
     Returns:
         Tuple of ``(exit_code, phase_results)`` where ``exit_code`` is 0 on
-        success and 1 if the recon phase failed (critical blocker).
+        success, 1 if the recon phase failed (critical blocker), and 2 when
+        authorization refused the run.
     """
     phase_results = phase_results or []
     _llm_next_caps: list[str] | None = None
     _llm_refiner_available = False
+
+    expected_order: list[str] = []
+    for name in list(expected_phases or []):
+        if name not in expected_order:
+            expected_order.append(name)
+    for row in phase_results:
+        name = str(row.get("phase") or "")
+        if name and name not in expected_order:
+            expected_order.append(name)
+    for name in phases:
+        if name not in expected_order:
+            expected_order.append(name)
 
     refusal = _authorization_gate(
         target,
@@ -266,10 +342,25 @@ def _run_phases(
     except ImportError:
         pass
 
+    # A deliberate coverage-gate stop is not a silent omission: every phase it
+    # prevents is recorded as skipped with the reason. The report phase still
+    # runs, because the operator needs the results that were collected.
+    coverage_stop_reason: str | None = None
+
     for phase_name in phases:
+        if coverage_stop_reason is not None and phase_name != "report":
+            phase_results.append({
+                "phase": phase_name,
+                "findings_count": 0,
+                "status": "skipped",
+                "reason": coverage_stop_reason,
+            })
+            logger.info("Phase %s: skipped (%s)", phase_name, coverage_stop_reason)
+            continue
+
         # ── Coverage gate: check if we should continue ──────────
         # Always run report phase regardless of previous results
-        if phase_results and phase_name != "report":
+        if phase_results and phase_name != "report" and coverage_stop_reason is None:
             try:
                 planner = getattr(orch, "_adaptive_planner", None)
                 adaptive_plan = getattr(orch, "_adaptive_plan", None)
@@ -283,12 +374,21 @@ def _run_phases(
                         total_expected=len(phases),
                     )
                     if not should_continue:
+                        coverage_stop_reason = (
+                            "coverage gate: no findings from previous phase(s)"
+                        )
                         logger.info(
                             "Coverage gate: stopping before %s "
                             "(no findings from previous phase(s))",
                             phase_name,
                         )
-                        break
+                        phase_results.append({
+                            "phase": phase_name,
+                            "findings_count": 0,
+                            "status": "skipped",
+                            "reason": coverage_stop_reason,
+                        })
+                        continue
             except Exception:
                 logger.debug("Coverage gate check failed", exc_info=True)
 
@@ -421,6 +521,20 @@ def _run_phases(
                 logger.error("Cannot continue — recon phase failed")
                 return 1, phase_results
             continue
+
+    # An expected phase that never appeared in ``phases`` (for example a resumed
+    # run whose checkpoint lists fewer phases than the approved plan) is still
+    # accounted for, with an explicit reason.
+    recorded = {str(row.get("phase") or "") for row in phase_results}
+    for name in expected_order:
+        if name in recorded:
+            continue
+        phase_results.append({
+            "phase": name,
+            "findings_count": 0,
+            "status": "skipped",
+            "reason": "not executed: not present in this run's phase schedule",
+        })
 
     return 0, phase_results
 
@@ -692,8 +806,11 @@ def _output_results(
         print(json.dumps(output, indent=2, default=str))
 
 
-def _store_coverage_report(orch: Any, eng_repo: Any, engagement_id: str) -> None:
-    """Capture and store adaptive plan coverage report in engagement metadata."""
+def _store_coverage_report(orch: Any, eng_repo: Any, engagement_id: str) -> bool:
+    """Capture and store adaptive plan coverage report in engagement metadata.
+
+    Returns ``False`` when a coverage report existed but could not be written.
+    """
     try:
         if (
             hasattr(orch, "_adaptive_plan")
@@ -737,8 +854,11 @@ def _store_coverage_report(orch: Any, eng_repo: Any, engagement_id: str) -> None
                     coverage.get("failed_count", 0),
                     exec_pct * 100,
                 )
+            return True
+        return True
     except Exception:
-        logger.debug("Could not capture coverage report", exc_info=True)
+        logger.error("Could not capture coverage report", exc_info=True)
+        return False
 
 
 

@@ -109,4 +109,104 @@ describe("decideRunOutcome", () => {
     })
     expect(outcome.status).toBe("COMPLETED")
   })
+
+  // Phase 12.1 / DEF-019: partial goal proof is a gap. The old gate only
+  // noticed a goal gap when zero goals were proven.
+  test("3 goals created and 3 proven is COMPLETED", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "verify", status: "COMPLETED" }],
+      findings: [finding("CONFIRMED")],
+      verification: { attempted: 3, confirmed: 3 },
+      goalsCreated: 3,
+      goalsProven: 3,
+    })
+    expect(outcome.status).toBe("COMPLETED")
+  })
+
+  test("3 goals created and 2 proven is COMPLETED_WITH_GAPS", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "verify", status: "COMPLETED" }],
+      findings: [finding("CONFIRMED")],
+      verification: { attempted: 3, confirmed: 2 },
+      goalsCreated: 3,
+      goalsProven: 2,
+    })
+    expect(outcome.status).toBe("COMPLETED_WITH_GAPS")
+    expect(outcome.gaps.some((g) => g.includes("1 of 3 goal(s) not proven"))).toBe(true)
+  })
+
+  test("3 goals created and 0 proven is COMPLETED_WITH_GAPS", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "verify", status: "COMPLETED" }],
+      findings: [finding("PENDING")],
+      verification: { attempted: 3, confirmed: 0 },
+      goalsCreated: 3,
+      goalsProven: 0,
+    })
+    expect(outcome.status).toBe("COMPLETED_WITH_GAPS")
+    expect(outcome.gaps.some((g) => g.includes("3 of 3 goal(s) not proven"))).toBe(true)
+  })
+
+  test("0 goals created with findings is an incomplete ledger", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "verify", status: "COMPLETED" }],
+      findings: [finding("CONFIRMED")],
+      verification: { attempted: 1, confirmed: 1 },
+      goalsCreated: 0,
+      goalsProven: 0,
+    })
+    expect(outcome.status).toBe("COMPLETED_WITH_GAPS")
+    expect(outcome.gaps.some((g) => g.includes("goal ledger incomplete"))).toBe(true)
+  })
+
+  test("no findings and no goals is COMPLETED", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "recon", status: "COMPLETED" }],
+      findings: [],
+      verification: { attempted: 0, confirmed: 0 },
+      goalsCreated: 0,
+      goalsProven: 0,
+    })
+    expect(outcome.status).toBe("COMPLETED")
+  })
+
+  test("missing goal evidence is a gap, not zero", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "verify", status: "COMPLETED" }],
+      findings: [finding("CONFIRMED")],
+      verification: { attempted: 1, confirmed: 1 },
+    })
+    expect(outcome.status).toBe("COMPLETED_WITH_GAPS")
+    expect(outcome.gaps.some((g) => g.includes("goal evidence unavailable"))).toBe(true)
+  })
+
+  test("missing verification evidence is a gap, not zero", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "verify", status: "COMPLETED" }],
+      findings: [finding("CONFIRMED")],
+      goalsCreated: 1,
+      goalsProven: 1,
+    })
+    expect(outcome.status).toBe("COMPLETED_WITH_GAPS")
+    expect(outcome.gaps.some((g) => g.includes("verification evidence unavailable"))).toBe(true)
+  })
+
+  test("a non-critical optional degradation is a gap, not DEGRADED", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "recon", status: "COMPLETED" }],
+      findings: [],
+      verification: { attempted: 0, confirmed: 0 },
+      degradations: ["blitz: phase recon ran without subagents"],
+    })
+    expect(outcome.status).toBe("COMPLETED_WITH_GAPS")
+  })
+
+  test("a persistence error is FAILED even when phases look complete", () => {
+    const outcome = decideRunOutcome({
+      persistenceError: true,
+      phaseStatuses: [{ name: "recon", status: "COMPLETED" }],
+      findings: [],
+    })
+    expect(outcome.status).toBe("FAILED")
+  })
 })

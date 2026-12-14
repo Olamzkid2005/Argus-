@@ -22,9 +22,18 @@ Outcomes:
 ``INTERRUPTED``
     Execution stopped before completion.
 
-Exit codes: ``COMPLETED`` and ``COMPLETED_WITH_GAPS`` return 0, ``DEGRADED``
-returns 2, ``FAILED`` returns 1. A zero exit code therefore never claims more
-than the persisted outcome.
+Exit codes (Phase 12.1 contract):
+
+=========== ==========================================================
+0           ``COMPLETED`` or ``COMPLETED_WITH_GAPS``
+1           ``FAILED`` (general execution failure)
+2           ``DEGRADED``
+3           authorization refused (a distinct, auditable failure)
+4           required persistence failed
+130         ``INTERRUPTED``
+=========== ==========================================================
+
+A zero exit code therefore never claims more than the persisted outcome.
 """
 
 from __future__ import annotations
@@ -51,6 +60,17 @@ EXIT_CODES: dict[Outcome, int] = {
     Outcome.FAILED: 1,
     Outcome.INTERRUPTED: 130,
 }
+
+#: Authorization refusal is not a generic failure and must be distinguishable.
+AUTHORIZATION_REFUSED_EXIT_CODE = 3
+#: Required durable state (outcome, status, findings, coverage) was not written.
+PERSISTENCE_FAILED_EXIT_CODE = 4
+
+#: The phases every CLI assessment must account for. A resumed run derives its
+#: own list from the checkpoint; both are compared in :func:`decide_outcome`.
+CLI_ASSESSMENT_PHASES: tuple[str, ...] = ("recon", "scan", "analyze", "report")
+#: Phase statuses that carry a definite, understood result.
+KNOWN_PHASE_STATUSES = frozenset({"completed", "partial", "failed", "skipped", "denied"})
 
 VERIFIED_STATUSES = frozenset({"CONFIRMED", "VERIFIED", "FINALIZED"})
 REJECTED_STATUSES = frozenset({"REJECTED", "DISMISSED"})
@@ -225,6 +245,11 @@ class AssessmentOutcome:
 
     @property
     def exit_code(self) -> int:
+        kinds = {str(item.get("kind")) for item in self.limitations}
+        if self.status is Outcome.FAILED and "persistence_failed" in kinds:
+            return PERSISTENCE_FAILED_EXIT_CODE
+        if self.status is Outcome.FAILED and "authorization_denied" in kinds:
+            return AUTHORIZATION_REFUSED_EXIT_CODE
         return EXIT_CODES[self.status]
 
     @property
@@ -244,27 +269,45 @@ def _limitation(kind: str, detail: str, **extra: Any) -> dict:
     return entry
 
 
+def _phase_status_map(phase_results: list[dict]) -> dict[str, str]:
+    """Last recorded status per phase name (a resumed run may repeat a phase)."""
+    statuses: dict[str, str] = {}
+    for row in phase_results:
+        name = str(row.get("phase") or "").strip()
+        if not name:
+            continue
+        statuses[name] = str(row.get("status") or "").strip().lower()
+    return statuses
+
+
 def decide_outcome(
     *,
     phase_results: list[dict] | None = None,
+    expected_phases: list[str] | tuple[str, ...] | None = None,
     findings: list[dict] | None = None,
     llm: dict | None = None,
     missing_tools: list[str] | None = None,
     authorized: bool = True,
     persistence_ok: bool = True,
     interrupted: bool = False,
+    execution_failed: bool = False,
     extra_limitations: list[dict] | None = None,
 ) -> AssessmentOutcome:
     """Compute the run outcome from observed facts, fail-closed.
 
     Args:
         phase_results: Phase rows with ``phase`` and ``status``.
+        expected_phases: Phases this workflow must account for. A phase that is
+            absent, or whose status is unknown, is a coverage gap — never a
+            silent success.
         findings: Persisted finding rows.
         llm: Snapshot from :func:`llm_degradation`.
         missing_tools: Tool names that were unavailable (health check).
         authorized: False when the authorization gate refused the run.
         persistence_ok: False when results could not be persisted.
         interrupted: True when execution stopped before completion.
+        execution_failed: True when the run could not produce a valid result
+            (for example the recon phase failed).
         extra_limitations: Additional limitation records.
     """
     phase_results = list(phase_results or [])
@@ -313,6 +356,18 @@ def decide_outcome(
             reasons=["persistence failed"],
         )
 
+    if execution_failed:
+        limitations.append(_limitation(
+            "execution_failed",
+            "The assessment could not continue because a required phase failed.",
+        ))
+        return AssessmentOutcome(
+            status=Outcome.FAILED,
+            limitations=limitations,
+            counts=counts,
+            reasons=["execution failed"],
+        )
+
     degraded = False
     gaps = False
 
@@ -329,6 +384,35 @@ def decide_outcome(
             non_retryable=llm.get("non_retryable", 0),
         ))
         reasons.append("llm degraded")
+
+    # Coverage contract: compare what the workflow required with what the run
+    # actually recorded. A coverage-gate stop records explicit ``skipped`` rows;
+    # this check also catches a phase list that was cut short before it could
+    # record anything.
+    if expected_phases:
+        observed = _phase_status_map(phase_results)
+        missing = [name for name in expected_phases if name not in observed]
+        if missing:
+            gaps = True
+            limitations.append(_limitation(
+                "coverage_gap",
+                f"Required phase(s) have no result: {', '.join(missing)}.",
+                phases=missing,
+            ))
+            reasons.append("required phases missing")
+        unknown = [
+            name for name in expected_phases
+            if name in observed and observed[name] not in KNOWN_PHASE_STATUSES
+        ]
+        if unknown:
+            gaps = True
+            detail = ", ".join(f"{name}={observed[name] or 'unknown'}" for name in unknown)
+            limitations.append(_limitation(
+                "unknown_phase_status",
+                f"Phase status could not be interpreted: {detail}.",
+                phases=unknown,
+            ))
+            reasons.append("unknown phase status")
 
     failed_phases = [p for p in phase_results if str(p.get("status", "")).lower() == "failed"]
     partial_phases = [

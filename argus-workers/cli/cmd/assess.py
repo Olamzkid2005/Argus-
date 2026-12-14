@@ -12,14 +12,13 @@ import cli._local_mode as local_mode
 logger = logging.getLogger("cli.cmd")
 
 
-def _set_status(eng_repo, engagement_id: str, status: str) -> None:
-    """Record the assessment outcome, without failing the run over it."""
-    try:
-        eng_repo.update_by_id(engagement_id, {"status": status})
-    except Exception:
-        logger.debug(
-            "Could not mark engagement %s as %s", engagement_id, status, exc_info=True
-        )
+def _set_status(eng_repo, engagement_id: str, status: str) -> bool:
+    """Compatibility alias for the shared status writer.
+
+    Phase 12.1 moved the write into :func:`cli._local_mode._set_status` so the
+    assess and resume paths share one persistence contract.
+    """
+    return local_mode._set_status(eng_repo, engagement_id, status)
 
 
 def cmd_assess(args: argparse.Namespace) -> int:
@@ -33,7 +32,12 @@ def cmd_assess(args: argparse.Namespace) -> int:
     logger.info("Storage: %s", "in-memory (ephemeral)" if db_path == ":memory:" else db_path)
 
     missing_tools = local_mode._run_startup_health_check() or []
-    from assessment_outcome import decide_outcome, llm_degradation, reset_llm_degradation
+    from assessment_outcome import (
+        CLI_ASSESSMENT_PHASES,
+        decide_outcome,
+        llm_degradation,
+        reset_llm_degradation,
+    )
 
     reset_llm_degradation()
 
@@ -70,50 +74,61 @@ def cmd_assess(args: argparse.Namespace) -> int:
             logger.debug("Checkpoint manager not available", exc_info=True)
 
     try:
-        # Run assessment phases using shared helper
+        # Run assessment phases using shared helper. The expected phase contract
+        # travels with the run so a coverage-gate stop or a missing phase cannot
+        # produce a clean completion (Phase 12.1 / DEF-019).
         exit_code, phase_results = local_mode._run_phases(
             orch, target,
             engagement_id=eng_id,
             finding_repo=finding_repo,
             aggressiveness=args.aggressiveness or "moderate",
             output_format=args.format or "json",
-            phases=("recon", "scan", "analyze", "report"),
+            phases=CLI_ASSESSMENT_PHASES,
             cp_mgr=cp_mgr,
             llm_refine=getattr(args, "llm_refine", False),
             trace_id=trace_id,
             eng_repo=eng_repo,
+            expected_phases=CLI_ASSESSMENT_PHASES,
         )
 
-        # Reflect the outcome in the engagement row: `argus list` shows the
-        # status, and a run that never wrote it stayed "created" forever.
+        # Every path is finalised through the same persistence contract. A run
+        # that could not write its outcome or status exits non-zero (Phase 12.1
+        # / DEF-016) instead of claiming success over a store that refused it.
         if exit_code != 0:
             refused = exit_code == 2
             outcome = decide_outcome(
                 authorized=not refused,
+                execution_failed=not refused,
                 phase_results=phase_results,
+                expected_phases=CLI_ASSESSMENT_PHASES,
                 llm=llm_degradation(),
                 missing_tools=missing_tools,
             )
-            local_mode._record_outcome(eng_repo, eng_id, outcome)
-            _set_status(eng_repo, eng_id, outcome.status.value.lower())
-            return exit_code
+            outcome = local_mode._finalize_outcome(eng_repo, eng_id, outcome)
+            details = "; ".join(item.get("detail", "") for item in outcome.limitations)
+            logger.error("Assessment outcome: %s — %s", outcome.status.value, details)
+            return outcome.exit_code
 
-        # Phase 12 / DEF-001, DEF-019: the outcome is computed from what
-        # actually happened, not from the process reaching the end.
         findings, _total = finding_repo.get_findings_by_engagement(eng_id, limit=1000)
         outcome = decide_outcome(
             phase_results=phase_results,
+            expected_phases=CLI_ASSESSMENT_PHASES,
             findings=findings,
             llm=llm_degradation(),
             missing_tools=missing_tools,
         )
 
-        # Output results with the computed outcome and verification split
+        # Store coverage report first: a failed coverage write is a persistence
+        # failure, and the final outcome must reflect it.
+        coverage_ok = local_mode._store_coverage_report(orch, eng_repo, eng_id)
+        outcome = local_mode._finalize_outcome(
+            eng_repo, eng_id, outcome, coverage_ok=coverage_ok
+        )
+
+        # Output results with the final outcome and verification split
         local_mode._output_results(
             eng_id, target, finding_repo, args.output, outcome=outcome
         )
-        local_mode._record_outcome(eng_repo, eng_id, outcome)
-        _set_status(eng_repo, eng_id, outcome.status.value.lower())
 
         # Clean up checkpoints
         if cp_mgr is not None:
@@ -121,9 +136,6 @@ def cmd_assess(args: argparse.Namespace) -> int:
                 cp_mgr.delete_checkpoints(eng_id)
             except Exception:
                 logger.debug("Checkpoint cleanup failed", exc_info=True)
-
-        # Store coverage report
-        local_mode._store_coverage_report(orch, eng_repo, eng_id)
 
         details = "; ".join(item.get("detail", "") for item in outcome.limitations)
         if outcome.status.value in ("DEGRADED", "FAILED", "INTERRUPTED"):
@@ -136,12 +148,10 @@ def cmd_assess(args: argparse.Namespace) -> int:
         else:
             logger.info("Assessment outcome: COMPLETED")
         logger.info("Assessment complete (outcome=%s)", outcome.status.value)
-        return 0
+        return outcome.exit_code
 
     finally:
         if old_db_url is not None:
             os.environ["DATABASE_URL"] = old_db_url
         if "ARGUS_LOCAL_MODE" in os.environ:
             del os.environ["ARGUS_LOCAL_MODE"]
-
-
