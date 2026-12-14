@@ -359,17 +359,17 @@ _SCOPE_ENV_BASELINE = {
 
 @pytest.fixture(autouse=True)
 def _isolate_scope_environment(monkeypatch):
-    """Give every test the scope environment it would have without a ``.env``.
+    """Give every test a clean scope environment, independent of the shell.
 
     A test that wants an allowlist or an unscoped run sets it with
-    ``monkeypatch``, exactly as before; this only removes what an import-time
-    ``load_dotenv()`` added behind the test's back.
+    ``monkeypatch``, exactly as before. Phase 12 / DEF-018: the baseline was
+    captured at conftest import, so a pytest process started with the repo
+    ``.env`` exported (``ARGUS_ALLOW_UNSCOPED=1``) still handed that allowance
+    to every test. Clear the variables unconditionally so the result does not
+    depend on the caller's environment.
     """
-    for key, baseline in _SCOPE_ENV_BASELINE.items():
-        if baseline is None:
-            monkeypatch.delenv(key, raising=False)
-        else:
-            monkeypatch.setenv(key, baseline)
+    for key in ("ARGUS_ALLOW_UNSCOPED", "ARGUS_SCOPE_MODE", "ARGUS_ALLOWED_TARGETS"):
+        monkeypatch.delenv(key, raising=False)
 
 
 # --- Real PostgreSQL fixtures for durability tests --------------------------

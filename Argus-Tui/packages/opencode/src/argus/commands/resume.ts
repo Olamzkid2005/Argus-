@@ -10,6 +10,7 @@ import { ConfidenceEngine } from "../engagement/confidence"
 import { mergeFinding } from "../engagement/finding-identity"
 import { ReportGenerator, persistedReportOptions } from "../reporting/generator"
 import { canResume } from "../engagement/recovery"
+import { decideRunOutcome } from "../engagement/completion-gate"
 import {
   buildCheckpoint,
   validateCheckpoint,
@@ -657,21 +658,30 @@ export async function resumeCommand(
     store.appendAuditLog(engagementId, "RESUME_ERROR",
       `Resume error: ${(error as Error).message}`)
   } finally {
-    const allPhasesCompleted = Array.from(allPhaseRecords.values()).every((p) => p.status === "COMPLETED" || p.status === "PARTIAL")
-    // Stage 6.2 item 4: explicit terminal state. A resumed run that finished
-    // with failed/partial phases is PARTIAL, not COMPLETED.
-    const finalStatus = executionError ? "FAILED" : allPhasesCompleted ? "COMPLETED" : "PARTIAL"
-    store.updateStatus(engagementId, finalStatus)
     try {
       persistResumeCheckpoint(new Date().toISOString())
     } catch (checkpointErr) {
       // No false success: a run whose checkpoint could not be written is a
       // failure, because the next restart would have no trustworthy record.
       executionError = executionError ?? (checkpointErr as Error)
-      store.updateStatus(engagementId, "FAILED")
       store.appendAuditLog(engagementId, "CHECKPOINT_SAVE_FAILED",
         `Could not persist resume checkpoint: ${(checkpointErr as Error).message}`)
     }
+    // Same completion gate as a fresh run (Phase 12 / DEF-019): a resumed run
+    // with unverified findings, an unproven goal or failed/partial phases is
+    // not COMPLETED.
+    const outcome = decideRunOutcome({
+      executionError: executionError !== null,
+      phaseStatuses: Array.from(allPhaseRecords.values()).map((p) => ({ name: p.name, status: p.status })),
+      degradations,
+      findings: allFindings,
+    })
+    store.updateStatus(engagementId, outcome.status)
+    store.appendAuditLog(
+      engagementId,
+      "RUN_OUTCOME",
+      `${outcome.status}${outcome.gaps.length > 0 ? `: ${outcome.gaps.join("; ")}` : ""}`,
+    )
     store.saveFindings(engagementId, allFindings)
     store.appendAuditLog(engagementId, "RESUME_COMPLETE",
       executionError

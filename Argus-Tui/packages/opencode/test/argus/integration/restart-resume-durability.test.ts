@@ -184,7 +184,9 @@ describe("restart resumes with collected findings", () => {
     expect(after.every((f) => (f.tool ?? "").length > 0)).toBe(true)
 
     expect(restarted.getPhases(engagement.id).find((p) => p.id === "phase-scan")?.status).toBe("COMPLETED")
-    expect(restarted.getEngagement(engagement.id)!.status).toBe("COMPLETED")
+    // Phase 12 completion gate: the seeded PENDING finding remains unverified,
+    // so the run is complete with explicit gaps, not a clean COMPLETED.
+    expect(restarted.getEngagement(engagement.id)!.status).toBe("COMPLETED_WITH_GAPS")
   })
 
   test("resuming twice does not duplicate what was already stored", () => {

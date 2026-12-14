@@ -4,6 +4,13 @@ Audit date: 2026-12-14. Every defect below was observed in this audit or in the
 cited test run. No fix was applied. Severity is the impact on trust in the
 assessment result, not the size of the code change.
 
+**Phase 12 update (branch `phase-12/trustworthy-assessment`):** the baseline
+records below are unchanged. Phase 12 fixed or partly fixed DEF-001, DEF-003,
+DEF-005, DEF-008, DEF-015, DEF-017, DEF-018 and DEF-019, and partly addressed
+DEF-002, DEF-007 and DEF-016. DEF-004, DEF-006, DEF-009 to DEF-014 remain open.
+See `docs/audits/phase-12-trustworthy-assessment-remediation.md` for the exact
+status, files and test results.
+
 ## DEF-001 — A failed LLM call is reported as a completed assessment
 
 | Field | Value |

@@ -19,6 +19,7 @@ import { CredentialStore, type CredentialEntry } from "./engagement/credentials"
 import { ConfidenceEngine } from "./engagement/confidence"
 import { selectVerificationCandidates } from "./engagement/verification-candidates"
 import { goalConclusionForFinding, verificationAccounting } from "./engagement/goal-conclusion"
+import { decideRunOutcome } from "./engagement/completion-gate"
 import { mergeFinding } from "./engagement/finding-identity"
 import { resolveFeatureFlags, Feature } from "./config/feature-flags"
 import { ConfigLoader } from "./config/loader"
@@ -2071,8 +2072,18 @@ export class WorkflowRunner {
         // Collect LLM suggestions for the planner's replan() method below.
         let llmSuggestedCapabilities: string[] | undefined
         let llmReasoningText: string | undefined
+        // Phase 12 / DEF-017: deterministic runs never ask the LLM worker to
+        // analyse phase completion. The call used to run every phase and wait
+        // for a 20 s provider timeout before the deterministic fallback.
+        if (!useLLM) {
+          store.appendAuditLog(
+            engagementId,
+            "PHASE_COMPLETE_SKIPPED",
+            `Phase ${phaseName}: deterministic mode — no LLM phase analysis requested`,
+          )
+        }
         try {
-          const phaseCompleteResult = await bridge.phaseComplete({
+          const phaseCompleteResult = useLLM ? await bridge.phaseComplete({
             engagement_id: engagementId,
             phase: phaseName,
             target,
@@ -2084,16 +2095,16 @@ export class WorkflowRunner {
               endpoint: f.url ?? f.description?.match(/(https?:\/\/[^\s]+)/)?.[1] ?? "",
               confidence: f.confidence,
             })),
-          })
+          }) : null
 
           // Log fallback (degraded) status from the Python side (blocker 16)
-          if (phaseCompleteResult.fallback) {
+          if (phaseCompleteResult?.fallback) {
             emit(`⚠ LLM unavailable for phase analysis — using fallback phase progression`)
             store.appendAuditLog(engagementId, "PHASE_COMPLETE_FALLBACK",
               `Phase ${phaseName} complete feedback used fallback (LLM unavailable): ${phaseCompleteResult.reasoning.slice(0, 200)}`)
           }
 
-          if (!phaseCompleteResult.stop && phaseCompleteResult.next_capabilities.length > 0) {
+          if (phaseCompleteResult && !phaseCompleteResult.stop && phaseCompleteResult.next_capabilities.length > 0) {
             store.appendAuditLog(engagementId, "PHASE_COMPLETE_LLM",
               `Phase ${phaseName} complete — LLM suggests ${phaseCompleteResult.next_capabilities.join(", ")}: ${phaseCompleteResult.reasoning.slice(0, 200)}`)
             emit(`⠋ LLM analysis: phase ${phaseName} complete — suggested next: ${phaseCompleteResult.next_capabilities.join(", ")}`)
@@ -2325,20 +2336,33 @@ export class WorkflowRunner {
       }
 
       let persistError: Error | null = null
+      let runOutcome: string = "FAILED"
       try {
         const records = Array.from(phaseRecords.values())
-        const allCompleted = records.every((p) => p.status === "COMPLETED" || p.status === "PARTIAL")
-        // Stage 6.2 item 4: explicit terminal states. A cooperative stop is
-        // INTERRUPTED (resumable), never PAUSED and never COMPLETED; a run whose
-        // phases are all terminal but not all successful is PARTIAL.
-        const finalStatus = executionError
-          ? "FAILED"
-          : stopped
-            ? "INTERRUPTED"
-            : allCompleted
-              ? "COMPLETED"
-              : "PARTIAL"
-        store.updateStatus(engagementId, finalStatus)
+        // Phase 12 / DEF-019: the completion gate ties the final status to
+        // what the run established. Every phase reaching its end no longer
+        // makes a run COMPLETED while findings are still unverified, the goal
+        // is unproven or analysis degraded.
+        const outcome = decideRunOutcome({
+          executionError: executionError !== null,
+          stopped,
+          phaseStatuses: records.map((r) => ({ name: r.name, status: r.status })),
+          degradations,
+          findings: allFindings,
+          verification: {
+            attempted: intel.verificationsAttempted,
+            confirmed: intel.verificationsConfirmed,
+          },
+          goalsCreated: intel.goalsCreated,
+          goalsProven: intel.goalsProven,
+        })
+        runOutcome = outcome.status
+        store.updateStatus(engagementId, outcome.status)
+        store.appendAuditLog(
+          engagementId,
+          "RUN_OUTCOME",
+          `${outcome.status}${outcome.gaps.length > 0 ? `: ${outcome.gaps.join("; ")}` : ""}`,
+        )
         lastWorkerBudget = (await saveRunCheckpoint({
           store,
           engagement: store.getEngagement(engagementId)!,
@@ -2359,6 +2383,19 @@ export class WorkflowRunner {
       } catch (err) {
         persistError = err as Error
         emit(`✗ Failed to persist results: ${persistError.message}`)
+        // Failed persistence is an explicit failed outcome, never a success
+        // that hides missing rows (Phase 12 / DEF-016).
+        try {
+          store.updateStatus(engagementId, "FAILED")
+          store.appendAuditLog(
+            engagementId,
+            "RUN_OUTCOME",
+            `FAILED: persistence failed — ${persistError.message}`,
+          )
+        } catch {
+          // Store unavailable — the result below still reports the failure.
+        }
+        runOutcome = "FAILED"
       }
 
       // Auto-prune evidence at end of assessment (blocker 61)
@@ -2420,7 +2457,7 @@ export class WorkflowRunner {
         `${intel.chainPlansFetched} chain(s) fetched (${intel.chainPlansApplied} applied), ` +
         `${intel.verificationsConfirmed}/${intel.verificationsAttempted} verified, ` +
         `${intel.goalsProven}/${intel.goalsCreated} goal(s) proven`)
-      emit(`✓ Assessment ${executionError ? "failed" : stopped ? "stopped" : "complete"}`)
+      emit(`✓ Assessment ${executionError ? "failed" : stopped ? "stopped" : "complete"} (outcome: ${runOutcome})`)
     }
 
     // ── 8. Collate and return results ──

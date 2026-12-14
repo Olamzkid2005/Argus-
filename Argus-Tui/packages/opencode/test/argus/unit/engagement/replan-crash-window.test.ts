@@ -295,7 +295,9 @@ describe("replan crash window (hard process termination)", () => {
       expect(reopened.getLatestCheckpoint(engagement.id)!.plan.phases.filter((phase) => phase.replanCycle))
         .toHaveLength(1)
       expect(reopened.getLatestCheckpoint(engagement.id)!.replanUsage).toEqual({ rule: 1, llm: 0 })
-      expect(reopened.getEngagement(engagement.id)!.status).toBe("COMPLETED")
+      // Phase 12 completion gate: the seeded PENDING finding stays unverified,
+      // so the run is complete with explicit gaps, not a clean COMPLETED.
+      expect(reopened.getEngagement(engagement.id)!.status).toBe("COMPLETED_WITH_GAPS")
     } finally {
       reopened.close()
     }

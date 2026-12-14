@@ -1,4 +1,7 @@
-import { describe, it, expect, afterEach } from "bun:test"
+import { describe, it, expect, afterEach, afterAll, beforeEach } from "bun:test"
+import { mkdtempSync, rmSync } from "fs"
+import { tmpdir } from "os"
+import { join } from "path"
 
 import { setSpecExecutor, specCommand } from "../../../src/argus/commands/spec"
 
@@ -12,14 +15,37 @@ function fakeExecutor(output: string, calls: Call[]) {
 }
 
 // The command adds --local (and the run's engagement) from the process
-// environment. Pin it so the assertion does not depend on the machine: no
-// DATABASE_URL, no recorded engagement.
-const ENV_KEYS = ["DATABASE_URL", "ARGUS_ENGAGEMENT_ID", "ARGUS_DATA_DIR", "ARGUS_RUN_DB", "ARGUS_LOCAL_DB"]
+// environment. Phase 12 / DEF-018: pin the environment per test instead of
+// once at module load, because restoring a repo-exported DATABASE_URL or a
+// real ~/.argus/run-engagement.json after the first case made later cases
+// depend on the host.
+const ENV_KEYS = [
+  "DATABASE_URL",
+  "ARGUS_ENGAGEMENT_ID",
+  "ARGUS_DATA_DIR",
+  "ARGUS_RUN_DB",
+  "ARGUS_LOCAL_DB",
+  "HOME",
+]
 const savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]))
-for (const key of ENV_KEYS) delete process.env[key]
+let emptyDataDir = ""
+
+beforeEach(() => {
+  for (const key of ENV_KEYS) delete process.env[key]
+  emptyDataDir = mkdtempSync(join(tmpdir(), "argus-spec-test-"))
+  process.env.ARGUS_DATA_DIR = emptyDataDir
+  process.env.HOME = emptyDataDir
+})
 
 afterEach(() => {
   setSpecExecutor(undefined)
+  if (emptyDataDir) {
+    rmSync(emptyDataDir, { recursive: true, force: true })
+    emptyDataDir = ""
+  }
+})
+
+afterAll(() => {
   for (const key of ENV_KEYS) {
     if (savedEnv[key] === undefined) delete process.env[key]
     else process.env[key] = savedEnv[key]

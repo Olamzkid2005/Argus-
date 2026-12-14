@@ -197,15 +197,56 @@ describe("ApprovalService", () => {
       }
     })
 
-    test("auto-approves when stdout is not a TTY", async () => {
+    test("refuses when stdout is not a TTY and no approval policy is set", async () => {
+      // Phase 12 / DEF-008: non-interactive execution is not authorization.
       const origIsTTY = (process.stdout as any).isTTY
+      const origAuto = process.env.ARGUS_AUTO_APPROVE
+      delete process.env.ARGUS_AUTO_APPROVE
       ;(process.stdout as any).isTTY = false
       const service = new ApprovalService()
       try {
         const result = await service.confirmDestructiveTool("sqlmap", "SQLMap SQL Injection Scanner", "https://example.com")
-        expect(result.approved).toBe(true)
+        expect(result.approved).toBe(false)
+        expect(service.decisions[0]).toMatchObject({ approved: false, source: "non-tty-refused" })
+        expect(service.decisions[0]?.reason).toMatch(/no explicit approval policy/)
       } finally {
         ;(process.stdout as any).isTTY = origIsTTY
+        if (origAuto !== undefined) process.env.ARGUS_AUTO_APPROVE = origAuto
+      }
+    })
+
+    test("non-TTY phase gate refuses without an explicit policy, recording the decision", async () => {
+      const origIsTTY = (process.stdout as any).isTTY
+      const origAuto = process.env.ARGUS_AUTO_APPROVE
+      const origWrite = process.stderr.write
+      delete process.env.ARGUS_AUTO_APPROVE
+      ;(process.stdout as any).isTTY = false
+      process.stderr.write = (() => true) as any
+      try {
+        const service = new ApprovalService()
+        service.setEngagement("ENG-test")
+        const gate = {
+          name: "custom_confirm",
+          label: "Custom Confirm",
+          require_confirmation: true,
+          destructive: false,
+          auth_testing: false,
+          privilege_escalation: false,
+        }
+        service.registerGate(gate)
+        const result = await service.requestApproval(gate, "phase-1", "https://example.com")
+        expect(result.approved).toBe(false)
+        expect(service.decisions[0]).toMatchObject({
+          approved: false,
+          source: "non-tty-refused",
+          engagement: "ENG-test",
+          phase: "phase-1",
+          target: "https://example.com",
+        })
+      } finally {
+        ;(process.stdout as any).isTTY = origIsTTY
+        process.stderr.write = origWrite
+        if (origAuto !== undefined) process.env.ARGUS_AUTO_APPROVE = origAuto
       }
     })
 

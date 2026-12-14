@@ -780,6 +780,13 @@ export class InProcessExecutor implements PhaseExecutor {
     this.rateLimiter.reset()
     this.throttleTracker.reset()
 
+    // Phase 12 / DEF-008: bind the engagement so every approval decision
+    // records which engagement it authorized.
+    const approvalEngagement = (phase.config as { engagementId?: unknown } | undefined)?.engagementId
+    if (typeof approvalEngagement === "string") {
+      this.approvalService.setEngagement(approvalEngagement)
+    }
+
     // Approval gate check runs BEFORE phase dispatch (including hybrid).
     // Gates resolve at execution time, not just from the initial workflow's
     // gate list: a dynamically inserted replan phase names its gate
@@ -2234,6 +2241,22 @@ export class InProcessExecutor implements PhaseExecutor {
           // Only log safe fields to avoid leaking credentials from config
           const safeArgs = { target: toolArgs.target, capability: toolArgs.capability }
           console.log(`[executor]    Args:`, JSON.stringify(safeArgs))
+        }
+
+        // Phase 12 / DEF-015: finding_verifier requires finding-specific
+        // arguments (--finding-type, endpoint, payload). A phase-level dispatch
+        // only knows the target, so the wrapper exited with "the following
+        // arguments are required: --finding-type" and marked the verification
+        // phase PARTIAL. Candidate verification runs through the workflow
+        // runner's MCP verification stage (mcpVerifyFindings), which passes
+        // the finding type, endpoint and payload per candidate. Do not call
+        // the raw tool with an argument set that can never succeed.
+        if (tool.name === "finding_verifier" && typeof (toolArgs as Record<string, unknown>).finding_type !== "string") {
+          const reason =
+            "finding_verifier needs candidate finding data (--finding-type/--endpoint/--payload); " +
+            "the verification stage runs it per candidate"
+          if (execOptions.verbose) console.log(`[executor]  ⏭ ${reason}`)
+          return { findings: [], errors: [], failFast: false, skippedReason: reason }
         }
 
         // Cross-tool rate limiting: check before executing (blocker 44)

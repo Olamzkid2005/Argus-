@@ -9,6 +9,10 @@ export type EngagementStatus =
   | "INTERRUPTED"
   /** Every phase is terminal, but at least one failed, was skipped or partial. */
   | "PARTIAL"
+  /** Completed, but explicit limitations remain (unverified candidates, unproven goal, partial phases, degraded steps). */
+  | "COMPLETED_WITH_GAPS"
+  /** A critical analysis dependency failed (LLM fallback, failed verification stage). */
+  | "DEGRADED"
   | "COMPLETED"
   | "FAILED"
 export type PhaseStatus = "PENDING" | "RUNNING" | "COMPLETED" | "PARTIAL" | "FAILED" | "SKIPPED"

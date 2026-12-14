@@ -13,6 +13,7 @@ export type ApprovalSource =
   | "deny-destructive-env"
   | "non-tty-skip-destructive"
   | "non-tty-approve"
+  | "non-tty-refused"
   | "tui-skip-destructive"
   | "tui-approve"
   | "interactive"
@@ -30,6 +31,8 @@ export interface ApprovalDecision {
   reason: string
   source: ApprovalSource
   at: string
+  /** Engagement the decision belongs to, when the executor has bound one. */
+  engagement?: string
 }
 
 /**
@@ -72,14 +75,25 @@ export class ApprovalService {
    */
   readonly decisions: ApprovalDecision[] = []
 
+  /** Engagement id recorded on every decision once the executor binds one. */
+  private engagementId?: string
+
   constructor() {
     this.registerDefaultGates()
+  }
+
+  setEngagement(engagementId: string | undefined): void {
+    this.engagementId = engagementId || undefined
   }
 
   /** Record one decision and echo it to stderr as an auditable line. */
   private record(decision: Omit<ApprovalDecision, "at">): ApprovalResult {
     const at = new Date().toISOString()
-    this.decisions.push({ ...decision, at })
+    this.decisions.push({
+      ...decision,
+      at,
+      ...(this.engagementId ? { engagement: this.engagementId } : {}),
+    })
     process.stderr.write(
       `[approval] ${decision.kind}=${decision.gate} approved=${decision.approved} ` +
       `source=${decision.source}${decision.phase ? ` phase=${decision.phase}` : ""} — ${decision.reason}\n`,
@@ -212,13 +226,26 @@ export class ApprovalService {
           source: tui ? "tui-skip-destructive" : "non-tty-skip-destructive",
         })
       }
-      const timestamp = new Date().toISOString()
-      process.stderr.write(` (${where} — auto-approved at ${timestamp})\n\n`)
+      if (tui) {
+        // The TUI operator is present and owns the run; keep the TUI policy.
+        const timestamp = new Date().toISOString()
+        process.stderr.write(` (TUI — approved at ${timestamp})\n\n`)
+        return this.record({
+          ...base,
+          approved: true,
+          reason: `Auto-approved (TUI) at ${timestamp}`,
+          source: "tui-approve",
+        })
+      }
+      // Phase 12 / DEF-008: non-interactive execution is not authorization.
+      // Without an explicit policy (ARGUS_AUTO_APPROVE=1) the gate fails
+      // closed; a missing prompt answer is not a "yes".
+      process.stderr.write(" (non-TTY — refused: no approval policy; set ARGUS_AUTO_APPROVE=1 or run interactively)\n\n")
       return this.record({
         ...base,
-        approved: true,
-        reason: `Auto-approved (${where}) at ${timestamp}`,
-        source: tui ? "tui-approve" : "non-tty-approve",
+        approved: false,
+        reason: "non-TTY — no explicit approval policy; set ARGUS_AUTO_APPROVE=1 or run interactively",
+        source: "non-tty-refused",
       })
     }
 
@@ -279,15 +306,24 @@ export class ApprovalService {
       })
     }
 
-    // No attendant, or the TUI owns stdin: auto-approve (phase was already
-    // approved, this is just an extra safety prompt).
+    // The TUI operator is present and owns the run; keep the TUI policy.
+    // Non-interactive runs fail closed without an explicit policy
+    // (Phase 12 / DEF-008).
     const tui = terminalOwnedByTui()
     if (!process.stdout.isTTY || tui) {
+      if (tui) {
+        return this.record({
+          ...base,
+          approved: true,
+          reason: "Auto-approved (TUI): phase was already approved",
+          source: "tui-approve",
+        })
+      }
       return this.record({
         ...base,
-        approved: true,
-        reason: `Auto-approved (${tui ? "TUI" : "non-TTY"}): phase was already approved`,
-        source: tui ? "tui-approve" : "non-tty-approve",
+        approved: false,
+        reason: "non-TTY — destructive tool has no explicit approval policy; set ARGUS_AUTO_APPROVE=1 or run interactively",
+        source: "non-tty-refused",
       })
     }
 

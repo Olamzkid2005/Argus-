@@ -193,7 +193,9 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
       const final = reopened.getLatestCheckpoint(engagement.id)!
       expect(final.replanUsage).toEqual({ rule: 0, llm: 1 })
       expect(final.limits).toMatchObject({ maxReplans: 0, llmMaxReplans: 1 })
-      expect(reopened.getEngagement(engagement.id)!.status).toBe("COMPLETED")
+      // Phase 12 completion gate: unverified PENDING findings make this
+      // COMPLETED_WITH_GAPS instead of a clean COMPLETED.
+      expect(reopened.getEngagement(engagement.id)!.status).toBe("COMPLETED_WITH_GAPS")
     } finally {
       reopened.close()
     }
@@ -279,7 +281,7 @@ describe("replan crash window (LLM allowance, hard process termination)", () => 
       expectExecuted(resumeOutcome(executedOut), [insertedId])
       expect(llmInsertedPhases(reopened.getLatestCheckpoint(engagement.id)!)).toHaveLength(1)
       expect(reopened.getLatestCheckpoint(engagement.id)!.replanUsage).toEqual({ rule: 0, llm: 1 })
-      expect(reopened.getEngagement(engagement.id)!.status).toBe("COMPLETED")
+      expect(reopened.getEngagement(engagement.id)!.status).toBe("COMPLETED_WITH_GAPS")
     } finally {
       reopened.close()
     }
