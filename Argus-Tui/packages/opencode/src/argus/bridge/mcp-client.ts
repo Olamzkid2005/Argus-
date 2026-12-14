@@ -9,6 +9,7 @@ import { WorkerSupervisor } from "./supervisor"
 import { ToolListingCache, toolListingKey } from "./tool-listing-cache"
 import { PROJECT_ROOT } from "../shared/path"
 import { scopeEnvironment } from "../shared/target-validator"
+import { splitStderrLines, stderrLevel } from "../shared/stderr-lines"
 
 interface PendingRequest {
   resolve: (value: unknown) => void
@@ -475,24 +476,38 @@ export class WorkersBridge {
       }
     })
 
-    child.on("exit", (code, signal) => {
-      Log.Default.info("worker exited", { pid: child.pid, code, signal })
-      this.handleChildExit(child, code, stderrBuffer)
-    })
-
     const stderrBuffer: string[] = []
     // The assessment engine is a Python child: planner decisions, approval
     // gates, tool traces and tracebacks all come out of its stderr. This used
     // to be buffered and printed only if the worker died, so a healthy run left
     // nothing behind. Stream it into the log as it arrives, and keep the tail
     // for the exit message.
+    let stderrCarry = ""
+    const logStderr = (line: string) => {
+      const level = stderrLevel(line)
+      if (level === "error") Log.Default.error("worker", { stream: "stderr", line })
+      else if (level === "warn") Log.Default.warn("worker", { stream: "stderr", line })
+      else Log.Default.info("worker", { stream: "stderr", line })
+    }
     child.stderr?.on("data", (data: Buffer) => {
       const text = data.toString()
       stderrBuffer.push(text)
       if (stderrBuffer.length > 400) stderrBuffer.splice(0, stderrBuffer.length - 400)
-      for (const line of text.split(/\r?\n/)) {
-        if (line.trim()) Log.Default.info("worker", { stream: "stderr", line })
+      // Chunks split lines, so only complete lines are logged now.
+      const split = splitStderrLines(stderrCarry, text)
+      stderrCarry = split.carry
+      for (const line of split.lines) logStderr(line)
+    })
+
+    child.on("exit", (code, signal) => {
+      // A final unterminated line still belongs in the log before the worker
+      // is declared gone.
+      if (stderrCarry.trim()) {
+        logStderr(stderrCarry)
+        stderrCarry = ""
       }
+      Log.Default.info("worker exited", { pid: child.pid, code, signal })
+      this.handleChildExit(child, code, stderrBuffer)
     })
 
     await this.waitForReady()

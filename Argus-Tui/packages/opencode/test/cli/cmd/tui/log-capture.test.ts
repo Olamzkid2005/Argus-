@@ -69,6 +69,62 @@ describe("log capture", () => {
     })
   })
 
+  test("mirroring stderr invokes the caller's callback exactly once", async () => {
+    await withLogFile(async () => {
+      const original = process.stderr.write
+      const mirrored: string[] = []
+      process.stderr.write = ((chunk: any, encoding?: any, callback?: any) => {
+        mirrored.push(String(chunk))
+        const done = typeof encoding === "function" ? encoding : callback
+        if (typeof done === "function") done()
+        return true
+      }) as typeof process.stderr.write
+      let callbacks = 0
+      const release = installLogCapture({ mirrorStderr: true })
+      try {
+        process.stderr.write("mirrored line\n", () => callbacks++)
+      } finally {
+        release()
+        process.stderr.write = original
+      }
+      expect(mirrored.join("")).toContain("mirrored line")
+      expect(callbacks).toBe(1)
+    })
+  })
+
+  test("print mode output is not swallowed by the capture layer", async () => {
+    const previous = Global.Path.log
+    await using tmp = await tmpdir()
+    Global.Path.log = tmp.path
+    await Log.init({ print: true, level: "DEBUG" })
+    expect(Log.printMode()).toBe(true)
+    const release = installLogCapture()
+    const captureWrite = process.stderr.write
+    let captured = false
+    process.stderr.write = ((..._args: any[]) => {
+      captured = true
+      return true
+    }) as typeof process.stderr.write
+    try {
+      // The logger must write through its saved binding, not through the
+      // capture hook that now owns process.stderr.
+      Log.Default.info("print mode line")
+    } finally {
+      process.stderr.write = captureWrite
+      release()
+      Global.Path.log = previous
+    }
+    expect(captured).toBe(false)
+  })
+
+  test("release restores the original stderr write", () => {
+    const before = process.stderr.write
+    const release = installLogCapture()
+    expect(process.stderr.write).not.toBe(before)
+    release()
+    expect(process.stderr.write).toBe(before)
+  })
+
   test("capture does not leak console output to the terminal", async () => {
     await withLogFile(async () => {
       const original = process.stdout.write.bind(process.stdout)

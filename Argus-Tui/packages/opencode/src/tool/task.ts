@@ -10,7 +10,7 @@ import { Agent } from "../agent/agent"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
-import { Effect, Exit, Schema, Scope } from "effect"
+import { Cause, Effect, Exit, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
@@ -200,6 +200,7 @@ export const TaskTool = Tool.define(
         model: `${model.providerID}/${model.modelID}`,
         description: params.description,
       })
+      const subagentStartedAt = Date.now()
 
       const ops = ctx.extra?.promptOps as TaskPromptOps
       if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
@@ -223,6 +224,27 @@ export const TaskTool = Tool.define(
         })
         return result.parts.findLast((item) => item.type === "text")?.text ?? ""
       })
+
+      /**
+       * Every execution mode funnels through here — foreground, resumed
+       * background, background start, cancellation — so each spawned subagent
+       * gets exactly one terminal event. A "subagent started" with no matching
+       * finish is then a real signal that the process died mid-run.
+       */
+      const logged = (effect: Effect.Effect<string>) =>
+        Effect.onExit(effect, (exit) =>
+          Effect.sync(() => {
+            const status = Exit.isSuccess(exit) ? "completed" : Exit.hasInterrupts(exit) ? "cancelled" : "failed"
+            Log.Default.info("subagent finished", {
+              parent_session: ctx.sessionID,
+              child_session: nextSession.id,
+              agent: next.name,
+              status,
+              duration: Date.now() - subagentStartedAt,
+              ...(status === "completed" ? {} : { error: Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined }),
+            })
+          }),
+        )
 
       const inject = Effect.fn("TaskTool.injectBackgroundResult")(function* (
         state: "completed" | "error",
@@ -249,7 +271,7 @@ export const TaskTool = Tool.define(
           .pipe(Effect.ignore, Effect.forkIn(scope, { startImmediately: true }))
       })
 
-      if (yield* background.extend({ id: nextSession.id, run: runTask() })) {
+      if (yield* background.extend({ id: nextSession.id, run: logged(runTask()) })) {
         return {
           title: params.description,
           metadata: {
@@ -268,7 +290,7 @@ export const TaskTool = Tool.define(
           title: params.description,
           metadata,
           parentId: ctx.sessionID,
-          run: runTask(),
+          run: logged(runTask()),
         })
         yield* background.wait({ id: info.id }).pipe(
           Effect.flatMap((result) => {
@@ -303,16 +325,7 @@ export const TaskTool = Tool.define(
         }),
         () =>
           Effect.gen(function* () {
-            const started = Date.now()
-            const text = yield* runTask()
-            Log.Default.info("subagent finished", {
-              parent_session: ctx.sessionID,
-              child_session: nextSession.id,
-              agent: next.name,
-              status: "completed",
-              duration: Date.now() - started,
-              chars: text.length,
-            })
+            const text = yield* logged(runTask())
             return {
               title: params.description,
               metadata,

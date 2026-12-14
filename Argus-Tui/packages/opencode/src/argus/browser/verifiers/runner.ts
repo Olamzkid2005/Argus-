@@ -47,6 +47,9 @@ export class VerificationRunner {
     // Kept outside the try so the teardown outcome can be attached to whichever
     // result is returned — including a failed one — before the caller sees it.
     let outcome: VerifierResult | undefined
+    // The failing step is recorded so the completion event can name it without
+    // guessing from the result.
+    let failure: VerifierErrorDetail | undefined
     try {
       await withTimeout(scenario.setup(), STEP_TIMEOUT_MS, `Verifier ${scenario.name} setup`)
       step = "execute"
@@ -60,13 +63,6 @@ export class VerificationRunner {
         `Verifier ${scenario.name} collectEvidence`,
       )
 
-      Log.Default.info("browser verifier finished", {
-        verifier: scenario.name,
-        status: "ran",
-        passed: result.passed,
-        confidence: result.confidence,
-        duration: Date.now() - startedAt,
-      })
       outcome = {
         ...result,
         evidence: [evidence],
@@ -78,13 +74,7 @@ export class VerificationRunner {
       return outcome
     } catch (error) {
       const detail = errorDetail(step, error)
-      Log.Default.warn("browser verifier finished", {
-        verifier: scenario.name,
-        status: "failed",
-        step: detail.step,
-        error: detail.message,
-        duration: Date.now() - startedAt,
-      })
+      failure = detail
       outcome = {
         passed: false,
         proofStatus: ProofStatus.INCONCLUSIVE,
@@ -107,6 +97,12 @@ export class VerificationRunner {
       } catch (error) {
         const detail = errorDetail("cleanup", error)
         cleanup = { ok: false, detail: `cleanup failed: ${detail.message}` }
+        // Cleanup failure is its own diagnostic: a verifier that leaked a
+        // browser or a temp HAR is not the same as one that could not run.
+        Log.Default.warn("browser verifier cleanup failed", {
+          verifier: scenario.name,
+          error: detail.message,
+        })
       }
       if (outcome) {
         outcome.cleanup = cleanup
@@ -119,6 +115,21 @@ export class VerificationRunner {
           },
         ]
       }
+      // Completion is logged after teardown, so a run whose cleanup failed is
+      // never reported as a clean pass. The duration includes cleanup too.
+      const extra = {
+        verifier: scenario.name,
+        status: failure ? "failed" : "ran",
+        step: failure?.step,
+        passed: outcome?.passed ?? false,
+        confidence: outcome?.confidence,
+        cleanup: cleanup.ok ? "ok" : "failed",
+        cleanup_detail: cleanup.detail,
+        duration: Date.now() - startedAt,
+        error: failure?.message,
+      }
+      if (failure || !cleanup.ok) Log.Default.warn("browser verifier finished", extra)
+      else Log.Default.info("browser verifier finished", extra)
     }
   }
 }

@@ -6,7 +6,7 @@ import { createWriteStream } from "fs"
 import * as Global from "../global"
 import { Schema } from "effect"
 import { Glob } from "./glob"
-import { isSensitiveKey, PLACEHOLDER, redactText, redactValue } from "./redaction"
+import { isSensitiveKey, PLACEHOLDER, redactArgv, redactText, redactValue } from "./redaction"
 
 export const Level = Schema.Literals(["DEBUG", "INFO", "WARN", "ERROR"]).annotate({
   identifier: "LogLevel",
@@ -49,18 +49,49 @@ const loggers = new Map<string, Logger>()
 
 export const Default = create({ service: "default" })
 
+/**
+ * Minimal writable surface the disk sink needs. A test seam for write
+ * failures; production always passes a real `fs.WriteStream`.
+ */
+export interface Sink {
+  write(text: string, callback: (error?: Error | null) => void): unknown
+  on(event: string, listener: (...args: any[]) => void): unknown
+}
+
 export interface Options {
   print: boolean
   dev?: boolean
   level?: Level
+  /** Replace the log file stream (used to inject synchronous write failures). */
+  sink?: Sink
 }
 
 let logpath = ""
 export function file() {
   return logpath
 }
-let write = (msg: any) => {
-  process.stderr.write(msg)
+
+/**
+ * Bound before anything else can wrap stderr. `--print-logs` and the degraded
+ * fallback write here directly, so the TUI capture layer (which replaces
+ * `process.stderr.write`) can never swallow the logger's own output.
+ */
+const stderrWrite = process.stderr.write.bind(process.stderr)
+
+let printing = false
+/** True when the logger echoes to stderr instead of writing a file. */
+export function printMode() {
+  return printing
+}
+
+let degraded = false
+/** True once disk logging became unavailable (write error, closed stream). */
+export function isDegraded() {
+  return degraded
+}
+
+let write: (msg: any) => Promise<number> | number = (msg: any) => {
+  stderrWrite(msg)
   return msg.length
 }
 
@@ -111,8 +142,21 @@ export async function flush() {
 
 export async function init(options: Options) {
   if (options.level) level = options.level
+  // A fresh sink starts healthy: the previous stream's failure says nothing
+  // about this one.
+  degraded = false
   void cleanup(Global.Path.log)
-  if (options.print) return
+  if (options.print) {
+    // Echo only. Writing through `stderrWrite` (the pre-capture binding) keeps
+    // the output visible even while the TUI owns process.stderr.
+    printing = true
+    write = (msg: any) => {
+      stderrWrite(msg)
+      return msg.length
+    }
+    return
+  }
+  printing = false
   logpath = path.join(
     Global.Path.log,
     options.dev ? "dev.log" : new Date().toISOString().split(".")[0].replace(/:/g, "") + ".log",
@@ -124,30 +168,53 @@ export async function init(options: Options) {
   // it on the next launch destroyed that evidence.
   if (shouldTruncate) await rotate(logpath).catch(() => {})
   if (options.dev && runID) process.env[initializedRunID] = runID
-  const stream = createWriteStream(logpath, { flags: "a" })
+  const stream: Sink = options.sink ?? createWriteStream(logpath, { flags: "a" })
+
+  // Disk logging is best effort. A full disk, a revoked directory or a closed
+  // stream must not throw into the caller (an exit handler, a render error) and
+  // must not leave `flush()` waiting on writes that will never settle.
+  const fail = () => {
+    if (degraded) return
+    degraded = true
+    for (const resolve of drainers) resolve()
+    drainers.clear()
+  }
+  stream.on("error", () => fail())
+  stream.on("close", () => fail())
+
   write = async (msg: any) => {
     const text = String(msg)
+    if (degraded) {
+      stderrWrite(text)
+      return text.length
+    }
     return new Promise((resolve) => {
       const settle = pending(() => resolve(text.length))
       try {
-        stream.write(text, () => settle())
+        // The callback error is the only notice a failed write gives on some
+        // platforms. Ignoring it left `flush()` waiting on a write that never
+        // reached disk and the app believing logging still worked.
+        stream.write(text, (error?: Error | null) => {
+          if (error) fail()
+          settle()
+        })
       } catch {
-        // A logger that throws into its caller can take down whatever was being
-        // logged (an exit handler, a render error). Writing diagnostics must
-        // never be able to do that.
+        fail()
         settle()
       }
     })
   }
   process.env[logpathEnv] = logpath
+  process.env[argusLogpathEnv] = logpath
   emit(
     "INFO",
     `${stamp()} +0ms service=default log=session file=${logpath} level=${level} pid=${process.pid} ` +
-      `cwd=${process.cwd()} argv=${JSON.stringify(process.argv.slice(2))}`,
+      `cwd=${process.cwd()} argv=${JSON.stringify(redactArgv(process.argv.slice(2)))}`,
   )
 }
 
 const logpathEnv = "OPENCODE_LOG_FILE"
+const argusLogpathEnv = "ARGUS_LOG_FILE"
 
 function stamp() {
   return new Date().toISOString().split(".")[0]
@@ -164,13 +231,15 @@ function emit(level: Level, line: string) {
  */
 export async function dumpCrash(error: unknown, extra?: Record<string, any>) {
   const dir = Global.Path.log
-  const file = path.join(dir, `crash-${stamp().replace(/:/g, "")}.log`)
+  // Millisecond precision plus the pid: two panes can die at once and must not
+  // overwrite each other's report.
+  const file = path.join(dir, `crash-${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}.log`)
   const name = error instanceof Error ? error.name : typeof error
   const message = error instanceof Error ? error.message : String(error)
   const stack = error instanceof Error ? (error.stack ?? "") : ""
   const header = [
     `# Argus crash report ${stamp()}`,
-    `pid=${process.pid} cwd=${process.cwd()} argv=${JSON.stringify(process.argv.slice(2))}`,
+    `pid=${process.pid} cwd=${process.cwd()} argv=${JSON.stringify(redactArgv(process.argv.slice(2)))}`,
     `log=${logpath} level=${level}`,
     extra ? `extra=${JSON.stringify(redactValue(extra))}` : undefined,
     "",

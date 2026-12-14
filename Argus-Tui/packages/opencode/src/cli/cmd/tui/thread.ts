@@ -267,6 +267,13 @@ export const TuiThreadCommand = cmd({
         await stop()
       }
     } finally {
+      // The last diagnostics (worker shutdown, exit reason) are written after
+      // the renderer is gone, so the flush has to come last. Releasing the
+      // capture restores the real stderr and console for any shutdown output
+      // that follows.
+      Log.Default.info("tui session closed")
+      await Log.flush().catch(() => {})
+      releaseLogCapture()
       unguard?.()
     }
     process.exit(0)

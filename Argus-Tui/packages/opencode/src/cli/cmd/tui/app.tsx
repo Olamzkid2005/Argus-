@@ -378,10 +378,15 @@ function createTuiLifecycle(input: {
 
   input.renderer.once("destroy", () => {
     if (exiting) return
-    void cleanup().finally(() => {
-      win32FlushInputBuffer()
-      completeExit()
-    })
+    // This path bypasses exit(), so it must flush on its own: the renderer can
+    // be destroyed directly (a fatal render error), and the lines that explain
+    // it are still buffered at that point.
+    void cleanup()
+      .then(() => Log.flush().catch(() => {}))
+      .finally(() => {
+        win32FlushInputBuffer()
+        completeExit()
+      })
   })
   process.on("SIGHUP", onSighup)
 

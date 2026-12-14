@@ -11,6 +11,7 @@
  *   - a cooperative stop flag checked by the runner at each phase boundary.
  */
 
+import * as Log from "@opencode-ai/core/util/log"
 import { runAssessment, type AssessmentDeps, type AssessmentRequest } from "../assessment/service"
 import type { WorkflowRunResult } from "../workflow-runner"
 import { navigateTo } from "./navigator"
@@ -43,35 +44,21 @@ function makeTrace(): (line: string) => void {
 }
 
 /**
- * Keep stray stderr output off the TUI's screen.
+ * Stray stderr used to be redirected here, into a private
+ * `<data dir>/tui-stderr.log`, by replacing `process.stderr.write` at module
+ * load. That made two systems own the same channel: it silently overwrote the
+ * TUI log capture, so planner and approval output stopped reaching the central
+ * log, and it wrote raw text that never passed through redaction.
  *
- * The renderer owns the terminal, so a plain `process.stderr.write` — the
- * planner's missing-signal warnings, an approval prompt, a tool's own logging —
- * is painted straight over the panels and leaves fragments of text across the
- * scan dashboard. In the TUI those lines are diagnostics, not UI: append them to
- * `<data dir>/tui-stderr.log` and let the renderer keep the terminal.
+ * The channel now has exactly one owner (`cli/cmd/tui/util/log-capture.ts`),
+ * which records every stderr line in the normal log file. This module states
+ * the invariant once per process so a reintroduced override shows up in the
+ * log next to the lines it swallows.
  */
-function redirectStderrForTui(): void {
-  if (process.env.ARGUS_MODE !== "1") return
-  const { appendFileSync } = require("node:fs") as typeof import("node:fs")
-  const { join } = require("node:path") as typeof import("node:path")
-  const { homedir } = require("node:os") as typeof import("node:os")
-  const dir = process.env["ARGUS_DATA_DIR"] || join(homedir(), ".argus")
-  const file = join(dir, "tui-stderr.log")
-  const write = (chunk: unknown, ...rest: unknown[]) => {
-    try {
-      appendFileSync(file, String(chunk))
-    } catch {
-      // Diagnostics must never break the run.
-    }
-    const callback = rest.find((entry) => typeof entry === "function")
-    if (typeof callback === "function") (callback as () => void)()
-    return true
-  }
-  ;(process.stderr as unknown as { write: typeof write }).write = write
+const assessmentLog = Log.create({ service: "argus.assessment" })
+if (process.env.ARGUS_MODE === "1") {
+  assessmentLog.debug("stderr is owned by the TUI log capture", { sink: "dev.log" })
 }
-
-redirectStderrForTui()
 
 export interface TuiAssessmentOutcome {
   result: WorkflowRunResult

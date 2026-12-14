@@ -104,8 +104,11 @@ export function installLogCapture(options?: { mirrorStderr?: boolean }) {
   installed = true
   const mirror = options?.mirrorStderr ?? process.env["ARGUS_MIRROR_STDERR"] === "1"
 
+  // Keep the original function itself so release() restores the exact
+  // reference it replaced, not a bound copy of it.
+  const originalStderrWrite = process.stderr.write
   const previous = {
-    write: process.stderr.write.bind(process.stderr),
+    write: originalStderrWrite.bind(process.stderr),
     log: console.log.bind(console),
     info: console.info.bind(console),
     debug: console.debug.bind(console),
@@ -149,9 +152,15 @@ export function installLogCapture(options?: { mirrorStderr?: boolean }) {
       captureLine("stderr", text, record)
     } catch {}
     if (mirror) {
+      // The callback belongs to the caller's write. Hand it to the real stream so
+      // it fires exactly once, from the write that actually happened.
       try {
         previous.write(chunk, encoding as any, callback as any)
-      } catch {}
+        return true
+      } catch {
+        if (typeof done === "function") queueMicrotask(() => done())
+        return false
+      }
     }
     if (typeof done === "function") queueMicrotask(() => done())
     return true
@@ -159,7 +168,7 @@ export function installLogCapture(options?: { mirrorStderr?: boolean }) {
 
   return () => {
     installed = false
-    process.stderr.write = previous.write as typeof process.stderr.write
+    process.stderr.write = originalStderrWrite
     console.log = previous.log
     console.info = previous.info
     console.debug = previous.debug

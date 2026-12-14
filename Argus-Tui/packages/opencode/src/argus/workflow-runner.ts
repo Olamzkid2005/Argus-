@@ -1820,6 +1820,10 @@ export class WorkflowRunner {
         // the outer catch turns into a FAILED engagement (unchanged).
         let result: Awaited<ReturnType<InProcessExecutor["execute"]>> | undefined
         const maxAttempts = autonomousRun ? 2 : 1
+        // Every attempt ends in exactly one terminal event (finished, failed,
+        // cancelled, skipped). A "phase started" line with no terminal partner
+        // must mean the process died, never that the outcome was mishandled.
+        const failures: string[] = []
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           try {
             Log.Default.info("phase started", {
@@ -1834,8 +1838,32 @@ export class WorkflowRunner {
             break
           } catch (execErr) {
             const message = (execErr as Error).message
+            failures.push(message)
+            if (options.shouldStop?.()) {
+              Log.Default.warn("phase cancelled", {
+                engagement: engagementId,
+                phase: phase.phaseId,
+                name: phaseName,
+                attempt,
+                attempts: maxAttempts,
+                error: message,
+              })
+              throw execErr
+            }
+            const willRetry = autonomousRun && attempt < maxAttempts
+            // Logged for both paths: an interactive run rethrows, and without
+            // this the only trace of the failure would be the outer catch.
+            Log.Default.warn("phase failed", {
+              engagement: engagementId,
+              phase: phase.phaseId,
+              name: phaseName,
+              attempt,
+              attempts: maxAttempts,
+              retry: willRetry,
+              error: message,
+            })
             if (!autonomousRun) throw execErr
-            if (attempt < maxAttempts) {
+            if (willRetry) {
               emit(
                 `⚠ Phase ${phaseName} failed (${message}) — retrying (attempt ${attempt + 1}/${maxAttempts})`,
               )
@@ -1866,7 +1894,16 @@ export class WorkflowRunner {
           }
         }
         if (!result) {
-          Log.Default.warn("phase skipped", { engagement: engagementId, phase: phase.phaseId, name: phaseName })
+          // The reason and the attempt count travel with the skip: "phase
+          // skipped" alone cannot answer why, which is the question the log
+          // exists to answer.
+          Log.Default.warn("phase skipped", {
+            engagement: engagementId,
+            phase: phase.phaseId,
+            name: phaseName,
+            attempts: failures.length,
+            reason: failures.at(-1),
+          })
           i++
           continue
         }

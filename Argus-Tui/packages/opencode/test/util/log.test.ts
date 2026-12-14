@@ -107,7 +107,11 @@ it.live("a new run keeps the previous run's dev log as dev.log.1", () =>
     expect(yield* Effect.promise(() => fs.readFile(path.join(dir, "dev.log.1"), "utf8"))).toContain(
       "ERROR fatal render error",
     )
-    expect(yield* Effect.promise(() => fs.readFile(path.join(dir, "dev.log"), "utf8"))).toBe("")
+    // The new run writes its own header asynchronously; the assertion is that
+    // none of the previous run's content survived, not that the file is empty.
+    expect(yield* Effect.promise(() => fs.readFile(path.join(dir, "dev.log"), "utf8"))).not.toContain(
+      "ERROR fatal render error",
+    )
   }),
 )
 
@@ -138,6 +142,116 @@ it.live("flush waits for buffered lines to reach the file", () =>
     expect(yield* Effect.promise(() => fs.readFile(path.join(dir, "dev.log"), "utf8"))).toContain(
       "last line before dying",
     )
+  }),
+)
+
+it.live("the session header redacts sensitive process arguments", () =>
+  Effect.gen(function* () {
+    const log = Global.Path.log
+    const runID = process.env.OPENCODE_RUN_ID
+    const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    const argv = process.argv
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        Global.Path.log = log
+        process.argv = argv
+        if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+        else process.env.OPENCODE_RUN_ID = runID
+        if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+        else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+      }),
+    )
+
+    const dir = yield* tmpdirScoped()
+    Global.Path.log = dir
+    process.env.OPENCODE_RUN_ID = "argv-run"
+    delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    // Both forms a shell accepts, plus a token that only the text rules catch.
+    process.argv = [...argv, "--password", "hunter2-secret", "--api-key=sk-live-abcdef123456", "--token", "bearer-value"]
+    yield* Effect.promise(() => Log.init({ print: false, dev: true }))
+    yield* Effect.promise(() => Log.flush())
+
+    const text = yield* Effect.promise(() => fs.readFile(path.join(dir, "dev.log"), "utf8"))
+    expect(text).toContain("argv=")
+    // The flag stays readable; its value does not reach the file.
+    expect(text).toContain("--password")
+    expect(text).not.toContain("hunter2-secret")
+    expect(text).not.toContain("sk-live-abcdef123456")
+    expect(text).not.toContain("bearer-value")
+  }),
+)
+
+it.live("a crash report redacts sensitive process arguments", () =>
+  Effect.gen(function* () {
+    const log = Global.Path.log
+    const runID = process.env.OPENCODE_RUN_ID
+    const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    const argv = process.argv
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        Global.Path.log = log
+        process.argv = argv
+        if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+        else process.env.OPENCODE_RUN_ID = runID
+        if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+        else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+      }),
+    )
+
+    const dir = yield* tmpdirScoped()
+    Global.Path.log = dir
+    process.env.OPENCODE_RUN_ID = "crash-argv-run"
+    delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    process.argv = [...argv, "--password", "crash-hunter2", "--api-key=sk-crash-abcdef123456"]
+    yield* Effect.promise(() => Log.init({ print: false, dev: true }))
+    const file = yield* Effect.promise(() => Log.dumpCrash(new Error("boom")))
+    yield* Effect.promise(() => Log.flush())
+
+    const text = yield* Effect.promise(() => fs.readFile(file!, "utf8"))
+    expect(text).not.toContain("crash-hunter2")
+    expect(text).not.toContain("sk-crash-abcdef123456")
+    expect(text).toContain("--password")
+  }),
+)
+
+it.live("a failed disk write degrades logging instead of hanging flush", () =>
+  Effect.gen(function* () {
+    const log = Global.Path.log
+    const runID = process.env.OPENCODE_RUN_ID
+    const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        Global.Path.log = log
+        if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+        else process.env.OPENCODE_RUN_ID = runID
+        if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+        else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+      }),
+    )
+
+    const dir = yield* tmpdirScoped()
+    Global.Path.log = dir
+    process.env.OPENCODE_RUN_ID = "degraded-run"
+    delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    // A write that fails asynchronously: the callback gets an error and the
+    // stream emits nothing else, which is what a full disk looks like.
+    const sink: Log.Sink = {
+      write(_text, callback) {
+        queueMicrotask(() => callback(new Error("ENOSPC: no space left on device")))
+        return true
+      },
+      on() {
+        return undefined
+      },
+    }
+    yield* Effect.promise(() => Log.init({ print: false, dev: true, sink }))
+
+    Log.Default.info("logging must survive a dead disk")
+    // The failure arrives in the write callback, one microtask later.
+    yield* Effect.sleep("10 millis")
+    expect(Log.isDegraded()).toBe(true)
+    // Must settle, not wait for a write that will never land.
+    yield* Effect.promise(() => Log.flush())
   }),
 )
 

@@ -94,6 +94,9 @@ export const rpc = {
 
     await InstanceRuntime.disposeAllInstances()
     if (server) await server.stop(true)
+    // The parent terminates this worker as soon as the call returns, so the
+    // worker's own buffered lines must reach disk before that happens.
+    await Log.flush().catch(() => {})
   },
 }
 
