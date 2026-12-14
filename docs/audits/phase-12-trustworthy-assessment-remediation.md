@@ -144,3 +144,95 @@ teardown (DEF-016) and Python suite health (DEF-014) remain open.
 Phase 13 should finish the persistence lifecycle (DEF-016 + Scenario G), prove
 per-candidate verification end-to-end (Scenarios C/D), then add the explicit
 app-logic coverage phase (DEF-002) and port-level scope semantics (DEF-006).
+
+---
+
+# Phase 12.1 — Outcome integrity, recovery and completion-gate remediation
+
+Date: 2026-12-14. Branch: `phase-12/trustworthy-assessment`. Base: `master` at
+`c67024c5` (unchanged). Code commit: `ad310b18`.
+
+This phase closes the implementation gaps found in the Phase 12 review. It does
+not add detection features and does not change scope authority.
+
+## 9.1 Defect-by-defect status
+
+| Review item | Status | Root cause and fix | Regression proof |
+|---|---|---|---|
+| P0 resume teardown (DEF-016) | **FIXED** | `finally` wrote the checkpoint, status, audit log and findings one after another; the first throw skipped `bridge.disconnect()`, and the catch-block audit write could throw too. Every teardown write now goes through one guarded helper, a failed write is a persistence failure, the outcome is recomputed as `FAILED`, and disconnect runs last in its own `try/catch`. Original execution errors are kept. | `test/argus/integration/resume-teardown.test.ts`: 8 tests (normal, checkpoint, status, findings, audit, closed DB, original error, multiple failures). Each asserts the disconnect count. |
+| P0 closed-database teardown (DEF-016 Scenario G) | **FIXED** | The engagement database can close during a phase; the old code threw out of the loop. The loop error is now recorded, all final writes are guarded, and teardown still runs. The existing real-process crash-window suite (`replan-crash-window`, `replan-llm-crash-window`) covers kill-then-resume in new processes. | `resume-teardown.test.ts` closed-DB case; `test/argus/unit/engagement` 213 pass (includes both crash-window suites). |
+| P1 partial goal proof (DEF-019) | **FIXED** | The gate only added a goal gap when zero goals were proven. It now compares proven with created and reports `X of Y goal(s) not proven`; zero created with findings is an incomplete ledger. Missing goal or verification evidence is a gap, not a zero. | `completion-gate.test.ts`: 3/3, 3/2, 3/0, 0/0, no findings/no goals, missing goal evidence, missing verification evidence, persistence error. 18 gate tests pass. |
+| P1 resume uses fresh-run evidence | **PARTIALLY FIXED** | Resume now derives verification and goal counts from the persisted findings with the same predicates as the fresh run (`verificationAccounting`, `goalConclusionForFinding`), so it cannot substitute zero. A real restart with previously verified findings and proven goals was not exercised end to end; that integration proof is still missing. | Gate-level and teardown tests only. No test proves a verified finding plus proven goal survives a real process restart without double counting. |
+| P1 real LLM fallback reaches the gate | **FIXED** | The runner logged `phaseCompleteResult.fallback` but never added it to `degradations`. It now records `llm: ...`, which the gate classifies as critical. Deterministic mode still skips `phaseComplete` and records no LLM degradation. | `workflow-runner-self-healing.test.ts`: real mocked bridge fallback gives `DEGRADED`, `RUN_OUTCOME` audit and an `llm:` degradation; deterministic mode gives `COMPLETED` and never calls `phaseComplete`. |
+| P1 Python phase coverage (DEF-019) | **FIXED (CLI)** | The coverage gate `break` left later phases unrecorded. `_run_phases` now takes `expected_phases`, records every blocked phase as `skipped` with a reason, still runs `report`, and accounts for expected phases absent from a resumed schedule. `decide_outcome` checks expected phases, missing phases and unknown statuses. A zero-finding stop becomes `COMPLETED_WITH_GAPS`. | `tests/test_phase121_outcome_integrity.py`: missing report, missing scan, skipped phase, unknown status, coverage-gate stop runs report, resumed schedule. |
+| P1 Python persistence failures (DEF-016) | **FIXED** | `_record_outcome` and the new `_set_status` returned nothing and only debug-logged. Both now return a boolean; `_finalize_outcome` turns any failed outcome/status/coverage write into `FAILED` with a `persistence_failed` limitation and exit code 4, keeping the original outcome as `original_outcome`. `_store_coverage_report` returns a boolean. | `test_phase121_outcome_integrity.py`: metadata success/failure, status failure, coverage failure, closed store, exit codes. |
+| P1 Python resume finalisation | **FIXED (unit)** | `cmd_resume` returned immediately on a non-zero run. Both paths now compute the outcome, persist it through `_finalize_outcome`, write the final status and return the outcome exit code. Refusal is a distinct failure (`authorization_denied`, exit 3). Changed/corrupt/deny-all/out-of-scope checks remain in `_authorization_gate`. | Existing `test_phase12_outcome_contract.py` gate tests; new refusal finalisation and resume phase-failure tests. Not exercised through a full `cmd_resume` process. |
+| P2 Python exit-code contract | **FIXED** | `assess` could return the raw `_run_phases` code. Both commands now return the computed outcome code. Documented contract: 0 clean/gaps, 1 failed, 2 degraded, 3 authorization refused, 4 persistence failed, 130 interrupted. | Parametrised exit-code table test. |
+| Cross-runtime semantics | **DOCUMENTED** | See 9.2. | Same gate/decision code in both runtimes. |
+| DEF-014 Python suite health | **NOT FIXED** | Pre-existing failures. The full suite was started in this pass but did not finish (see 9.3). | Baseline remains 29 failed / 3 errors from Phase 12. |
+| DEF-002, DEF-006, DEF-007 | **NOT FIXED** | Outside this remediation scope (no app-logic engine, no port-level scope change, no full health mapping). | — |
+
+## 9.2 Cross-runtime outcome contract
+
+Both runtimes use the same meanings:
+
+- `COMPLETED` — every expected phase reached a terminal success, no
+  unverified candidate remains, verification/goal evidence is present and all
+  required writes succeeded.
+- `COMPLETED_WITH_GAPS` — the run finished, but explicit limitations remain
+  (skipped/partial phases, candidates, unproven or unavailable goal evidence,
+  unsupported finding types). Exit 0 in Python, a non-clean status in TS.
+- `DEGRADED` — a critical analysis dependency fell back (LLM or verification)
+  or a phase failed. Python exit 2.
+- `FAILED` — no valid result: authorization refused, execution failed, or a
+  required persistence write failed. Python exit 1 (3 for refusal, 4 for
+  persistence).
+- `INTERRUPTED` — an operator stop before completion. Python exit 130.
+- `PARTIAL` — TypeScript only: at least one phase is not terminal.
+
+No runtime treats skipped required work, unverified candidates, missing
+verification or goal evidence, or failed required persistence as clean
+completion. There are no status aliases.
+
+## 9.3 Commands executed and actual results
+
+Python (`argus-workers/`):
+
+- `pytest tests/test_phase121_outcome_integrity.py tests/test_phase12_outcome_contract.py -q` → **32 passed**.
+- `pytest tests/test_phase121_outcome_integrity.py tests/test_phase12_outcome_contract.py tests/test_cli.py tests/test_resume_scope_authorization.py tests/test_checkpoint_manager.py tests/test_sqlite_checkpoint.py tests/test_coverage_cli.py tests/test_review_failclosed.py tests/test_effective_scope.py -q` → **185 passed**.
+- Full suite `pytest tests -q` was started; the terminal broker failed and killed it at **73%**. No summary exists, so no full-suite result is claimed. Baseline remains the Phase 12 audit result: 9,894 passed / 29 failed / 3 errors / 102 skipped / 14 xfailed.
+
+TypeScript (`Argus-Tui/packages/opencode/`):
+
+- `bun run typecheck` → **exit 0**.
+- `bun test --timeout 30000 test/argus/unit/engagement/completion-gate.test.ts test/argus/unit/workflow-runner-self-healing.test.ts test/argus/integration/resume-teardown.test.ts test/argus/integration/restart-resume-durability.test.ts test/argus/integration/resume-flow.test.ts test/argus/unit/z-mocked/resume.test.ts test/argus/unit/workflows test/argus/unit/planner/executor.test.ts` → **289 pass, 1 skip, 0 fail**.
+- `bun test --timeout 30000 test/argus/unit/engagement test/argus/unit/workflows/approval.test.ts test/argus/unit/commands-spec.test.ts` → **213 pass, 0 fail**.
+- `bun test --timeout 30000 test/argus/integration/resume-teardown.test.ts` → **8 pass, 0 fail**.
+- Full suite `bun test test` was started; the terminal broker failed and killed it mid-run. No summary exists, so no full-suite result is claimed. Baseline remains 2,445 pass / 2 skip from Phase 12.
+
+## 9.4 Remaining limitations
+
+- Resume evidence equivalence is implemented but not proven across a real
+  process restart with verified findings and proven goals; double counting is
+  prevented by finding identity, not by a dedicated restart test.
+- The Python resume tests exercise `_authorization_gate` and
+  `_finalize_outcome`, not a full `cmd_resume` process against a real SQLite
+  database.
+- Python final findings are written by the repository/orchestrator during the
+  run; the CLI finaliser checks outcome, status and coverage writes, not a
+  separate final findings write.
+- Full Python and TypeScript suites did not complete in this pass, so DEF-014
+  and any new cross-suite regressions are unknown.
+- Live Acme/LLM end-to-end runs remain blocked by the provider HTTP 403 on this
+  host. No integration scenario was claimed from a mocked-only test.
+
+## 9.5 Git state and merge recommendation
+
+- Branch: `phase-12/trustworthy-assessment`.
+- Base: `c67024c5` (`master`, unchanged).
+- Final code commit: `ad310b18`; this documentation is a follow-up commit.
+- Working tree: clean after the documentation commit (`argus-workers/venv` is a
+  symlink and remains untracked).
+- Merge recommendation: **READY FOR REVIEW** — the P0 teardown defect and the
+  P1 outcome/coverage/persistence defects have direct regression tests, but the
+  full suites and the real-restart evidence proof are still outstanding.

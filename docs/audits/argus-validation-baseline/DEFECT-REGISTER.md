@@ -11,6 +11,18 @@ DEF-002, DEF-007 and DEF-016. DEF-004, DEF-006, DEF-009 to DEF-014 remain open.
 See `docs/audits/phase-12-trustworthy-assessment-remediation.md` for the exact
 status, files and test results.
 
+**Phase 12.1 update (same branch):** DEF-016 is fixed for the TypeScript resume
+path — teardown always disconnects the worker, a failed checkpoint/status/
+audit/findings/coverage write is an explicit failure, and the closed-database
+and interrupted-run/resume cases have integration tests. DEF-019 is fixed for
+one-goal partial proof and for missing completion evidence. Python expected
+phases are now explicit, a coverage-gate stop or missing phase cannot produce
+`COMPLETED`, persistence failures change the exit code, and resume failures are
+finalised. Real TypeScript LLM fallbacks now reach the completion gate.
+DEF-014 (pre-existing full-suite failures) is reported, not fixed. DEF-002,
+DEF-006 and DEF-007 remain open. See section 9 of the remediation report for
+the exact commands and results.
+
 ## DEF-001 — A failed LLM call is reported as a completed assessment
 
 | Field | Value |
