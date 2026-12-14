@@ -1,0 +1,188 @@
+# Argus — Defect Register
+
+Audit date: 2026-12-14. Every defect below was observed in this audit or in the
+cited test run. No fix was applied. Severity is the impact on trust in the
+assessment result, not the size of the code change.
+
+## DEF-001 — A failed LLM call is reported as a completed assessment
+
+| Field | Value |
+|---|---|
+| Component | `llm_service.py`, `llm_client.py`, `orchestrator_pkg/orchestrator.py`, `cli/_local_mode.py` |
+| Severity | **Critical** |
+| Reproduction | Run `argus assess --local` with the configured LLM endpoint returning 403. |
+| Expected | The run fails, or completes with an explicit `degraded` result and a visible limitation in the report. |
+| Actual | Exit code 0; engagement status `completed`; log says "All downstream analysis will be placeholder data" and "LLM report generation failed — using fallback report". |
+| Evidence | `/tmp/argus-assess-acme.log`; engagement `69edc437-af18-4a76-9499-2553803af44f`; 27 findings, 0 verified. |
+| Recommended correction | Treat a non-retryable LLM failure as a run-level degraded outcome. Persist it on the engagement and report, and never print a success summary that hides it. |
+| Complexity | M |
+
+## DEF-002 — Seeded weaknesses are missed and not reported as coverage gaps
+
+| Field | Value |
+|---|---|
+| Component | `orchestrator_pkg/scan.py`, detection phases, `security_coverage/*` |
+| Severity | **High** |
+| Reproduction | Assess the Acme fixture (8 known weaknesses) with `argus assess --local`. |
+| Expected | Detect the weaknesses, or report each untested class as a coverage gap. |
+| Actual | No SQLi, IDOR, reflected XSS, open redirect, CORS or exposed `/.env` finding. No coverage-gap statement for them. |
+| Evidence | 27-finding JSON at `/tmp/argus-audit-acme.json`; fixture documented in `scenarios/acme-portal/README.md`. |
+| Recommended correction | Make app-logic checks an explicit phase with activation criteria; emit "not tested" coverage records for every applicable objective that did not run. |
+| Complexity | L |
+
+## DEF-003 — Completed assessment produces no evidence and no verified findings
+
+| Field | Value |
+|---|---|
+| Component | Python CLI assessment, verification and evidence pipeline |
+| Severity | **High** |
+| Reproduction | Same run as DEF-001. |
+| Expected | Findings carry proof status and evidence, or are clearly marked as unverified candidates in a separate section. |
+| Actual | 27/27 findings `UNVERIFIED`, `proof_status` absent, 0 evidence references, no evidence package. The report still lists them as findings. |
+| Evidence | `/tmp/argus-audit-acme.json`; `/tmp/argus-acme-report.md`; SQLite findings table. |
+| Recommended correction | Separate candidate observations from findings in the output. Run the verifier for supported types and persist evidence references; withhold unsupported types from the report's findings section. |
+| Complexity | L |
+
+## DEF-004 — SPEC recall/learning is not connected to the deterministic CLI path
+
+| Field | Value |
+|---|---|
+| Component | `spec/service.py`, `agent/react_agent.py`, `cli/_local_mode.py`, `orchestrator_pkg/orchestrator.py` |
+| Severity | **Medium** |
+| Reproduction | Run `argus assess --local` with `ARGUS_FF_SPEC_SELF_LEARNING=1`; no `<spec_recall>` is produced and no outcome is submitted. |
+| Expected | The flag enables recall and learning for the assessment path that the CLI actually uses. |
+| Actual | SPEC is attached only to ReActAgent in `mcp_server._agentic_plan` / `_replan`. The deterministic orchestrator path never calls it. |
+| Evidence | `react_agent.py:1996-2038`, `mcp_server.py` `_spec_attached`, the Acme run log. `argus spec recall … --engagement-id 69edc437… --local` also reports "engagement … has no owning tenant; cross-engagement SPEC recall is refused". |
+| Recommended correction | Either document SPEC as agent-path-only, or attach recall/outcome submission to the orchestrator phase boundary. |
+| Complexity | M |
+
+## DEF-005 — The scope command and the assessment path disagree on authorization
+
+| Field | Value |
+|---|---|
+| Component | `tools/effective_scope.py`, `cli/_local_mode.py`, `orchestrator_pkg/orchestrator.py` |
+| Severity | **High** |
+| Reproduction | From `scenarios/acme-portal`, run `argus scope --check http://127.0.0.1:8080 --local`; then run `argus assess --local ... http://127.0.0.1:8080` with `ARGUS_ALLOW_INTERNAL_TARGETS=1`. |
+| Expected | Both commands resolve the same authority. A deny-all scope must stop the assessment. |
+| Actual | `scope` reports `deny_all` and "OUT OF SCOPE"; `assess` runs because `_run_phases` places the target in `job["scope"]` and the orchestrator applies it. The scenario's `argus.config.yaml` allowlist is not read by the Python CLI. |
+| Evidence | `argus scope --check` output; successful Acme assessment; `orchestrator.py:417-435`. |
+| Recommended correction | Resolve the run scope through `resolve_effective_scope` (or the same parser) before dispatch. Reject a job scope that widens the resolved authority. |
+| Complexity | M |
+
+## DEF-006 — Host-level scope lets a web assessment reach unrelated local services
+
+| Field | Value |
+|---|---|
+| Component | `tools/scope_validator.py`, recon/scan pipeline |
+| Severity | **Medium** |
+| Reproduction | Assess `http://127.0.0.1:8080`; the run produces findings on `127.0.0.1:5432` and `127.0.0.1:6379`. |
+| Expected | A URL target authorizes that service, or port expansion is an explicit, reported decision. |
+| Actual | Ports of the same host are treated as in scope and scanned without a visible scope decision. |
+| Evidence | Findings "Postgres default logins", "Redis default logins", "Postgresql unauthenticated access". |
+| Recommended correction | Make host-vs-port scope explicit. Report every expanded destination in the authorisation journal. |
+| Complexity | M |
+
+## DEF-007 — Missing tools do not degrade the reported coverage
+
+| Field | Value |
+|---|---|
+| Component | `tools/health_checker.py`, `tool_definitions.py`, scan phases |
+| Severity | **Medium** |
+| Reproduction | Run `argus health`; 8 tools are unavailable and 10 degraded. Then run an assessment. |
+| Expected | The report names phases/tools that could not run and the objectives they left untested. |
+| Actual | Health reports the gap, but the assessment report does not connect missing tools to coverage. |
+| Evidence | `argus health`: 58 healthy, 10 degraded, 8 unavailable (76 total). Missing: `attack-graph`, `compliance-check`, `credential_replay`, `intelligence-engine`, `post_processing`, `report-generator`, `ai_surface_detected`, `internal_probe`. |
+| Recommended correction | Feed tool availability into the coverage engine and the report's limitations section. |
+| Complexity | M |
+
+## DEF-008 — Non-TTY runs auto-approve actions
+
+| Field | Value |
+|---|---|
+| Component | `workflows/approval.ts`, workflow runner |
+| Severity | **Medium** |
+| Reproduction | Run the TS integration/assessment flow without a TTY. |
+| Expected | Approval policy either requires an explicit pre-authorization or refuses. |
+| Actual | Log: `[approval] tool=masscan approved=true source=non-tty-approve — Auto-approved (non-TTY): phase was already approved`. |
+| Evidence | TS integration log from this audit. |
+| Recommended correction | Make non-TTY approval an explicit, recorded operator decision scoped to the engagement and phase, not an inferred default. |
+| Complexity | S–M |
+
+## DEF-009 — Documentation and tool counts are stale
+
+| Field | Value |
+|---|---|
+| Component | `README.md`, tool registry documentation |
+| Severity | **Low** |
+| Reproduction | Compare README ("74 YAML definitions", "82 ToolDefinitions") with the tree (85 YAML, 93 registry entries). |
+| Expected | Documentation matches the repository. |
+| Actual | Counts differ. The two CLI surfaces also differ (`findings`/`config` exist only in the TS CLI). |
+| Evidence | `ls tools/definitions/*.yaml \| wc -l` = 85; `len(TOOLS)` = 93. |
+| Recommended correction | Generate the counts and command tables, or state the surface each command belongs to. |
+| Complexity | S |
+
+## DEF-010 — Evidence verification test is skipped in the default environment
+
+| Field | Value |
+|---|---|
+| Component | `test/argus/unit/commands/evidence` |
+| Severity | **Low** |
+| Reproduction | Run `bun test test/argus/unit test/argus/integration`. |
+| Expected | Package creation and verification run. |
+| Actual | `(skip) … creates and verifies a valid package successfully (requires encryption-free env)`. |
+| Evidence | TS run: 2,445 pass, 2 skip, 0 fail. |
+| Recommended correction | Provide a deterministic encryption-free fixture so the end-to-end package check runs in the default suite. |
+| Complexity | S |
+
+## DEF-012 — A parsed finding is stored with endpoint `UNKNOWN`
+
+| Field | Value |
+|---|---|
+| Component | nikto parser / finding normalization (`tool_core/parser`, `reporting/normalizer.ts`) |
+| Severity | **Low** |
+| Reproduction | Run the Acme assessment and inspect finding `37c66b44-07db-4006-95b9-ba34be6f2fdf`. |
+| Expected | The finding carries `http://127.0.0.1:8080/`; its own evidence message starts with `/:`. |
+| Actual | `endpoint` is `UNKNOWN`, so the report cannot place the finding on an asset. |
+| Evidence | `/tmp/argus-audit-acme.json` entry 27. |
+| Recommended correction | Fix the nikto field mapping and reject an `UNKNOWN` endpoint at persistence, or keep it as a parser warning rather than a finding. |
+| Complexity | S |
+
+## DEF-013 — Cross-tool duplicates are persisted
+
+| Field | Value |
+|---|---|
+| Component | `finding_persistence_service.py`, `engagement/finding-identity.ts` |
+| Severity | **Low** |
+| Reproduction | The same assessment stores two identical “Discovered endpoint” rows for `/static/portal.css` and two for `/`. |
+| Expected | One finding per distinct asset/weakness, or an explicit per-source grouping. |
+| Actual | The dedup key includes `source_tool`, so katana and gospider rows coexist. |
+| Evidence | 27-finding JSON: duplicate `DISCOVERED_ENDPOINT`/`CRAWLED_ENDPOINT` rows. |
+| Recommended correction | Deduplicate discovery-class findings across tools while keeping provenance as a list. |
+| Complexity | S |
+
+## DEF-014 — The full Python suite is not green on the audit host
+
+| Field | Value |
+|---|---|
+| Component | `argus-workers/tests` |
+| Severity | **High** (it removes regression confidence for the whole backend) |
+| Reproduction | `cd argus-workers && ./venv/bin/python -m pytest tests -q --tb=short --timeout=120 -p no:cacheprovider` |
+| Expected | A green suite, or failures isolated to documented infrastructure. |
+| Actual | **9,894 passed, 29 failed, 3 errors, 102 skipped, 14 xfailed** in 26 min 20 s; exit 1. |
+| Evidence | `/tmp/argus-audit-pytest-full3.log`; breakdown in `TEST-COVERAGE-REPORT.md` §3a. |
+| Cause groups | 21 Zword tests (8 non-hermetic against the host `~/.local/bin/zword`; 13 cannot read `engagements` in the test DB); 4 real-HTTP provenance rejections of old fixtures; 3 Stage-4 local-file eslint refusals; 1 web-scanner audit count; 3 verification-contract setup errors (`relation "engagements" does not exist`). |
+| Recommended correction | Make the Zword tests isolate the binary search path; provide the migrated `engagements` table to DB-backed tests (or skip explicitly with a reason); update provenance fixtures to stamp `real_http`; decide whether a local-file analyzer target is authorized (code path or test expectation); make the web-scanner audit assertion count the intended requests. |
+| Complexity | M |
+
+## DEF-011 — Full Python suite has environment-dependent skips
+
+| Field | Value |
+|---|---|
+| Component | `argus-workers/tests` |
+| Severity | **Low** |
+| Reproduction | Run the full Python suite on this host. |
+| Expected | Skips are limited to genuinely unavailable external infrastructure and are visible in the summary. |
+| Actual | Skips are present; the final count is in `TEST-COVERAGE-REPORT.md`. Some modules are documented as "needs PostgreSQL/Redis/Docker". |
+| Evidence | pytest run started by this audit; see the test report. |
+| Recommended correction | Keep the documented requirements in the inventory; publish a skip reason for every skipped test in CI artefacts. |
+| Complexity | S |
