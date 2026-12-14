@@ -1,6 +1,9 @@
 import { test, expect, describe, afterEach, beforeEach, spyOn } from "bun:test"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
-import { Effect, Exit, Layer, Option } from "effect"
+import { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
+import { ConfigErrorV1 } from "@opencode-ai/core/v1/config/error"
+import { ConfigLoadError } from "@/config/error"
+import { Cause, Effect, Exit, Layer, Option } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { NodeFileSystem, NodePath } from "@effect/platform-node"
 import { Config } from "@/config/config"
@@ -1989,3 +1992,566 @@ test("parseManagedPlist handles empty config", async () => {
   )
   expect(config.$schema).toBe("https://opencode.ai/config.json")
 })
+
+
+// ── MCP entry compatibility and per-entry isolation ──────────────────────────
+// External MCP tooling (for example the Browse server) writes servers one level
+// deeper, as mcp.servers.<name>. Argus keeps a flat mcp map, so the nested shape
+// has to be flattened on load or the whole config is rejected and every other
+// server in the file is lost with it.
+//
+// One malformed MCP entry must never cost the rest of the document: entries are
+// validated individually and only the broken ones are skipped, while every other
+// part of the configuration keeps the strict behaviour.
+
+const localMcp = (command: string[] = ["/opt/server"]) => ({ type: "local" as const, command })
+const remoteMcp = (url = "https://mcp.example.com/mcp") => ({ type: "remote" as const, url })
+const browseLike = {
+  type: "local" as const,
+  command: ["/opt/browse", "mcp"],
+  cwd: "/tmp",
+  pool: true,
+  environment: { OPENCODE_BROWSER_RUNTIME: "auto-update" },
+}
+
+// 1. Valid direct MCP entries
+it.instance("loads valid direct local and remote MCP entries", () =>
+  withGlobalConfig({ config: { mcp: { vision: localMcp(["vision-server"]), api: remoteMcp() } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {}).sort()).toEqual(["api", "vision"])
+      expect(config.mcp?.vision).toMatchObject({ type: "local", command: ["vision-server"] })
+      expect(config.mcp?.api).toMatchObject({ type: "remote", url: "https://mcp.example.com/mcp" })
+    }),
+  ),
+)
+
+// 2. Valid nested MCP entries
+it.instance("loads valid nested mcp.servers entries", () =>
+  withGlobalConfig({ config: { mcp: { servers: { browse: browseLike, vision: localMcp() } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {}).sort()).toEqual(["browse", "vision"])
+      expect(config.mcp?.browse).toMatchObject({ command: ["/opt/browse", "mcp"] })
+      expect(Object.keys(config.mcp ?? {})).not.toContain("servers")
+    }),
+  ),
+)
+
+// 3. Mixed direct and nested entries
+it.instance("keeps direct entries alongside nested mcp.servers entries", () =>
+  withGlobalConfig({ config: { mcp: { vision: localMcp(["vision-server"]), servers: { browse: browseLike } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {}).sort()).toEqual(["browse", "vision"])
+      expect(config.mcp?.vision).toMatchObject({ command: ["vision-server"] })
+    }),
+  ),
+)
+
+// 4. Direct-entry precedence
+it.instance("a direct MCP entry wins over a nested duplicate", () =>
+  withGlobalConfig(
+    { config: { mcp: { browse: localMcp(["/opt/argus-browse"]), servers: { browse: browseLike } } } },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(config.mcp?.browse).toMatchObject({ command: ["/opt/argus-browse"] })
+      }),
+  ),
+)
+
+// 5. A direct MCP server legitimately named "servers"
+it.instance("treats a direct server named servers as a server, not a wrapper", () =>
+  withGlobalConfig({ config: { mcp: { servers: localMcp(["/opt/named-servers"]) } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {})).toEqual(["servers"])
+      expect(config.mcp?.servers).toMatchObject({ type: "local", command: ["/opt/named-servers"] })
+    }),
+  ),
+)
+
+it.instance("treats a disabled entry named servers as a server, not a wrapper", () =>
+  withGlobalConfig({ config: { mcp: { servers: { enabled: false } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {})).toEqual(["servers"])
+      expect(config.mcp?.servers).toEqual({ enabled: false })
+    }),
+  ),
+)
+
+// 6. Server names that collide with Object.prototype members
+for (const name of ["constructor", "toString", "hasOwnProperty"]) {
+  it.instance(`loads an mcp.servers entry named ${name}`, () =>
+    withGlobalConfig({ config: { mcp: { servers: { [name]: localMcp([`/opt/${name}`]) } } } }, () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(Object.getOwnPropertyNames(config.mcp ?? {})).toContain(name)
+        expect(config.mcp?.[name]).toMatchObject({ type: "local", command: [`/opt/${name}`] })
+      }),
+    ),
+  )
+}
+
+it.instance("loads a direct MCP entry named toString", () =>
+  withGlobalConfig({ config: { mcp: { toString: localMcp(["/opt/ts"]) } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.getOwnPropertyNames(config.mcp ?? {})).toEqual(["toString"])
+    }),
+  ),
+)
+
+// 6b. A server named __proto__ must not rewrite the config object's prototype
+it.instance("a server named __proto__ does not pollute the prototype", () =>
+  // An object literal cannot express an own "__proto__" key, so build it the way a
+  // config file would: parsed JSON.
+  withGlobalConfig(
+    { config: { mcp: { servers: JSON.parse('{"__proto__":{"type":"local","command":["/opt/proto"]}}') } } },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        const mcp = config.mcp ?? {}
+        // JSONC parsing drops an own "__proto__" key (it becomes the parsed object's
+        // prototype instead), so no server is produced from it. What matters here is
+        // that the polluting object never reaches the loaded config: the mcp map keeps
+        // a clean prototype and gains no fields from it.
+        expect(Object.getPrototypeOf(mcp)).toBe(Object.prototype)
+        expect(Object.getOwnPropertyNames(mcp)).toEqual([])
+      }),
+  ),
+)
+
+// 7. Invalid direct entry alongside valid entries
+it.instance("skips an invalid direct MCP entry and keeps its siblings", () =>
+  withGlobalConfig({ config: { mcp: { good: localMcp(), bad: { type: "local" } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {})).toEqual(["good"])
+    }),
+  ),
+)
+
+// 8. Invalid nested entry alongside valid entries
+it.instance("skips an invalid nested MCP entry and keeps its siblings", () =>
+  withGlobalConfig({ config: { mcp: { servers: { bad: { type: "nonsense" }, good: localMcp() } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {})).toEqual(["good"])
+    }),
+  ),
+)
+
+// 9. Invalid local MCP configurations
+it.instance("skips local MCP entries with missing or wrongly typed fields", () =>
+  withGlobalConfig(
+    {
+      config: {
+        mcp: {
+          missingCommand: { type: "local" },
+          commandNotArray: { type: "local", command: "nope" },
+          keep: localMcp(),
+        },
+      },
+    },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(Object.keys(config.mcp ?? {})).toEqual(["keep"])
+      }),
+  ),
+)
+
+// 10. Invalid remote MCP configurations
+it.instance("skips remote MCP entries with missing or wrongly typed fields", () =>
+  withGlobalConfig(
+    { config: { mcp: { missingUrl: { type: "remote" }, urlNotString: { type: "remote", url: 42 }, keep: remoteMcp() } } },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(Object.keys(config.mcp ?? {})).toEqual(["keep"])
+      }),
+  ),
+)
+
+// 11. Malformed nested server container
+it.instance("skips a malformed mcp.servers container instead of failing the load", () =>
+  withGlobalConfig({ config: { model: "test/model", mcp: { servers: "nope" } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(config.model).toBe("test/model")
+      expect(config.mcp ?? {}).toEqual({})
+    }),
+  ),
+)
+
+it.instance("skips non-object values inside mcp.servers", () =>
+  withGlobalConfig({ config: { mcp: { servers: { broken: "not-a-server", good: localMcp() } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(Object.keys(config.mcp ?? {})).toEqual(["good"])
+    }),
+  ),
+)
+
+// 12. Empty MCP configuration
+it.instance("accepts an empty mcp map", () =>
+  withGlobalConfig({ config: { model: "test/model", mcp: {} } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(config.mcp ?? {}).toEqual({})
+      expect(config.model).toBe("test/model")
+    }),
+  ),
+)
+
+// 13/14. Provider and model preservation when an MCP entry is invalid
+it.instance("keeps provider and model when a sibling MCP entry is invalid", () =>
+  withGlobalConfig(
+    {
+      config: {
+        model: "argus-local-qwen3-8b/qwen3-8b-nothink",
+        provider: {
+          "argus-local-qwen3-8b": {
+            name: "Local Qwen",
+            npm: "@ai-sdk/openai-compatible",
+            options: { baseURL: "http://127.0.0.1:11434/v1" },
+            models: { "qwen3-8b-nothink": { name: "qwen3-8b-nothink" } },
+          },
+        },
+        mcp: { vision: localMcp(), broken: { type: "local" } },
+      },
+    },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(config.model).toBe("argus-local-qwen3-8b/qwen3-8b-nothink")
+        expect(config.provider?.["argus-local-qwen3-8b"]?.options).toMatchObject({
+          baseURL: "http://127.0.0.1:11434/v1",
+        })
+        expect(Object.keys(config.mcp ?? {})).toEqual(["vision"])
+      }),
+  ),
+)
+
+// Disabled-entry semantics survive both shapes
+it.instance("preserves disabled MCP entries in both shapes", () =>
+  withGlobalConfig({ config: { mcp: { direct: { enabled: false }, servers: { nested: { enabled: false } } } } }, () =>
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(config.mcp?.direct).toEqual({ enabled: false })
+      expect(config.mcp?.nested).toEqual({ enabled: false })
+    }),
+  ),
+)
+
+// 15. Global configuration behaviour
+it.instance("does not lose unrelated global settings to an invalid MCP entry", () =>
+  withGlobalConfig(
+    { config: { username: "global-user", shell: "/bin/zsh", mcp: { broken: { type: "local" }, boot: localMcp() } } },
+    () =>
+      Effect.gen(function* () {
+        const config = yield* Config.use.get()
+        expect(config.username).toBe("global-user")
+        expect(config.shell).toBe("/bin/zsh")
+        expect(Object.keys(config.mcp ?? {})).toEqual(["boot"])
+      }),
+  ),
+)
+
+// 16. Project configuration behaviour
+it.instance("skips an invalid project MCP entry and keeps project settings", () =>
+  withConfigTree(
+    { global: { username: "global-user" }, project: { model: "project/model", mcp: { broken: { type: "remote" } } } },
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      expect(config.model).toBe("project/model")
+      expect(config.username).toBe("global-user")
+      expect(config.mcp ?? {}).toEqual({})
+    }),
+  ),
+)
+
+it.instance("an invalid project MCP entry does not remove a valid global server", () =>
+  withConfigTree(
+    { global: { mcp: { vision: localMcp() } }, project: { mcp: { vision: { type: "local" } } } },
+    Effect.gen(function* () {
+      const config = yield* Config.use.get()
+      // The broken override is dropped, so the global definition survives the merge.
+      expect(config.mcp?.vision).toMatchObject({ type: "local", command: ["/opt/server"] })
+    }),
+  ),
+)
+
+// 17. Managed configuration behaviour
+it.instance("skips an invalid managed MCP entry and keeps managed settings", () =>
+  Effect.gen(function* () {
+    yield* writeManagedSettingsEffect({
+      $schema: "https://opencode.ai/config.json",
+      model: "managed/model",
+      mcp: { broken: { type: "local" }, managed: localMcp(["/opt/managed"]) },
+    })
+    const config = yield* Config.use.get()
+    expect(config.model).toBe("managed/model")
+    expect(Object.keys(config.mcp ?? {})).toEqual(["managed"])
+  }),
+)
+
+// Non-MCP configuration must stay strict: per-entry isolation is an MCP-only concession.
+it.instance("still rejects a malformed provider while isolating MCP entries", () =>
+  withGlobalConfig(
+    { config: { mcp: { broken: { type: "local" }, good: localMcp() }, provider: { bad: { name: 42 } } } },
+    () =>
+      Effect.gen(function* () {
+        const result = yield* Effect.exit(Config.use.get())
+        expect(Exit.isFailure(result)).toBe(true)
+      }),
+  ),
+)
+
+// Diagnostics must be actionable without copying configuration values into logs.
+test("MCP rejection reasons never echo secrets", () => {
+  const cases: Array<Record<string, unknown>> = [
+    { type: "remote", headers: { Authorization: "Bearer sk-live-SECRET" } },
+    { type: "local", command: "Bearer sk-live-SECRET", environment: { API_KEY: "sk-live-SECRET" } },
+    { type: "remote", url: 42, oauth: { clientSecret: "sk-live-SECRET" } },
+  ]
+  for (const entry of cases) {
+    const reason = Config.describeMcpEntryError(ConfigMCPV1.Remote, entry)
+    expect(reason).toBeDefined()
+    expect(reason).not.toContain("SECRET")
+    expect(reason).not.toContain("sk-live")
+  }
+  // The reason still names the offending field, so it is actionable.
+  expect(Config.describeMcpEntryError(ConfigMCPV1.Remote, { type: "remote" })).toContain("url")
+  expect(Config.describeMcpEntryError(ConfigMCPV1.Local, { type: "local", command: "nope" })).toContain("command")
+})
+
+
+// ── Typed configuration errors ───────────────────────────────────────────────
+// ConfigParse.jsonc()/schema() throw, so inside the loader those exceptions used to
+// become defects: unattributable to a stage and indistinguishable from bugs. They are
+// now recognised configuration failures in the typed channel, while everything else
+// stays a defect and no invalid configuration is ever replaced by an empty one.
+
+const withRawGlobal = <A, E, R>(text: string, effect: () => Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    yield* FSUtil.use.writeWithDirs(path.join(dir, "opencode.json"), text)
+    return yield* withGlobalConfigDir(dir, effect())
+  })
+
+/** Assert the load fails and hand back the typed error plus its cause. */
+const requireLoadFailure = () =>
+  Effect.gen(function* () {
+    const exit = yield* Effect.exit(Config.use.getOrFail())
+    if (Exit.isSuccess(exit)) throw new Error("expected the configuration load to fail")
+    return { cause: exit.cause, error: Option.getOrThrow(Cause.findErrorOption(exit.cause)) }
+  })
+
+/** The text a diagnostic could expose: message, summary and serialized issues. */
+const diagnosticText = (error: InstanceType<typeof ConfigLoadError.LoadError>) =>
+  [error.message, ConfigLoadError.describe(error), JSON.stringify(error.issues)].join("\n")
+
+/** Run an effect that is typed as infallible (it dies instead) and keep its real cause. */
+const exitCause = <A, R>(effect: Effect.Effect<A, unknown, R>) =>
+  Effect.map(Effect.exit(effect), (exit) => exit as Exit.Exit<A, unknown>)
+
+// 1. Malformed JSONC produces a typed failure at the loader boundary
+it.instance("reports malformed JSONC as a typed failure", () =>
+  withRawGlobal('{ "model": }', () =>
+    Effect.gen(function* () {
+      const { cause, error } = yield* requireLoadFailure()
+      expect(Cause.hasFails(cause)).toBe(true)
+      expect(Cause.hasDies(cause)).toBe(false)
+      expect(error).toBeInstanceOf(ConfigLoadError.LoadError)
+      expect(error.stage).toBe("jsonc")
+      expect(error.source).toMatch(/opencode\.json$/)
+    }),
+  ),
+)
+
+// 2. Invalid top-level schema
+it.instance("reports invalid top-level schema as a typed failure", () =>
+  withGlobalConfig({ config: { username: 42 } as never }, () =>
+    Effect.gen(function* () {
+      const { cause, error } = yield* requireLoadFailure()
+      expect(Cause.hasFails(cause)).toBe(true)
+      expect(Cause.hasDies(cause)).toBe(false)
+      expect(error.stage).toBe("schema")
+      expect(error.issues.length).toBeGreaterThan(0)
+    }),
+  ),
+)
+
+// 3. Invalid provider
+it.instance("reports an invalid provider as a typed failure", () =>
+  withGlobalConfig({ config: { provider: { broken: { name: 42 } } } as never }, () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      expect(error.stage).toBe("schema")
+      expect(error.issues.some((issue) => issue.path.includes("provider"))).toBe(true)
+    }),
+  ),
+)
+
+// 4. Invalid model
+it.instance("reports an invalid model as a typed failure", () =>
+  withGlobalConfig({ config: { model: 42 } as never }, () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      expect(error.issues.some((issue) => issue.path.includes("model"))).toBe(true)
+    }),
+  ),
+)
+
+// 5. Invalid project configuration stays rejected
+it.instance("reports invalid project configuration as a typed failure", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    yield* FSUtil.use.writeWithDirs(
+      path.join(directory, "opencode.json"),
+      JSON.stringify({ $schema: "https://opencode.ai/config.json", username: 42 }),
+    )
+    const { cause, error } = yield* withInstanceDir(directory, requireLoadFailure())
+    expect(Cause.hasFails(cause)).toBe(true)
+    expect(error.source).toContain("opencode.json")
+  }),
+)
+
+// 6. Invalid managed configuration
+it.instance("reports invalid managed configuration as a typed failure", () =>
+  Effect.gen(function* () {
+    yield* writeManagedSettingsEffect({ $schema: "https://opencode.ai/config.json", username: 42 })
+    const { error } = yield* withGlobalConfig({ config: { username: "ok" } }, requireLoadFailure)
+    expect(error.stage).toBe("schema")
+    expect(error.source).toContain(managedConfigDir)
+  }),
+)
+
+// 7. Invalid environment-provided configuration
+it.instance("reports invalid OPENCODE_CONFIG_CONTENT as a typed failure", () =>
+  withProcessEnv(
+    "OPENCODE_CONFIG_CONTENT",
+    JSON.stringify({ username: 42 }),
+    withGlobalConfig({ config: { username: "ok" } }, () =>
+      Effect.gen(function* () {
+        const { error } = yield* requireLoadFailure()
+        expect(error.source).toBe("OPENCODE_CONFIG_CONTENT")
+      }),
+    ),
+  ),
+)
+
+// 8. Causes and sources are preserved
+it.instance("preserves the original schema error as the cause", () =>
+  withGlobalConfig({ config: { username: 42 } as never }, () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      expect(ConfigErrorV1.InvalidError.isInstance(error.cause)).toBe(true)
+      expect(error.source).toMatch(/opencode\.json$/)
+    }),
+  ),
+)
+
+it.instance("preserves the original JSONC error as the cause", () =>
+  withRawGlobal("{ not json", () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      expect(ConfigErrorV1.JsonError.isInstance(error.cause)).toBe(true)
+    }),
+  ),
+)
+
+// 9. Global recovery must not silently discard strict validation errors
+it.instance("does not replace an invalid global configuration with an empty one", () =>
+  withGlobalConfig({ config: { model: "kept/model", username: 42 } as never }, () =>
+    Effect.gen(function* () {
+      // The previous `orElseSucceed(() => ({}))` would have resolved here with `{}`.
+      const exit = yield* Effect.exit(Config.use.getOrFail())
+      if (!Exit.isFailure(exit)) throw new Error("expected the configuration load to fail")
+      expect(Option.isNone(Cause.findErrorOption(exit.cause))).toBe(false)
+    }),
+  ),
+)
+
+it.instance("get() still fails fatally but the defect carries the typed error", () =>
+  withGlobalConfig({ config: { username: 42 } as never }, () =>
+    Effect.gen(function* () {
+      const exit = yield* exitCause(Config.use.get())
+      if (!Exit.isFailure(exit)) throw new Error("expected the configuration load to fail")
+      expect(Cause.hasDies(exit.cause)).toBe(true)
+      const defect = Cause.squash(exit.cause)
+      expect(defect).toBeInstanceOf(ConfigLoadError.LoadError)
+      expect((defect as InstanceType<typeof ConfigLoadError.LoadError>).stage).toBe("schema")
+    }),
+  ),
+)
+
+// 10. Unexpected defects stay defects
+test("only recognised configuration errors become typed failures", () => {
+  expect(ConfigLoadError.fromThrown("schema", "/tmp/x.json", new TypeError("boom"))).toBeUndefined()
+  expect(ConfigLoadError.fromThrown("schema", "/tmp/x.json", undefined)).toBeUndefined()
+})
+
+it.instance("updateGlobal reports a bad file safely instead of dying on a bare throw", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    yield* FSUtil.use.writeWithDirs(path.join(directory, "opencode.json"), '{ "username": }')
+    const exit = yield* withGlobalConfigDir(directory, exitCause(Config.use.updateGlobal({})))
+    if (!Exit.isFailure(exit)) throw new Error("expected updateGlobal to fail on a malformed file")
+    // The direct-validation path keeps its infallible signature, so it dies, but the
+    // defect is the typed error rather than a bare exception.
+    expect(Cause.squash(exit.cause)).toBeInstanceOf(ConfigLoadError.LoadError)
+  }),
+)
+
+// 11. Secret-safe diagnostics
+it.instance("JSONC parse diagnostics never echo the configuration text", () =>
+  withRawGlobal('{ "provider": { "x": { "apiKey": "sk-live-SECRET" } ', () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      const text = diagnosticText(error)
+      expect(text).not.toContain("sk-live")
+      expect(text).not.toContain("SECRET")
+      expect(text).not.toContain("apiKey")
+      // Still actionable: it says where the syntax error is.
+      expect(error.message).toMatch(/line \d+, column \d+/)
+    }),
+  ),
+)
+
+it.instance("schema diagnostics never echo configuration values", () =>
+  withGlobalConfig({ config: { username: { nested: "sk-live-SECRET" } } as never }, () =>
+    Effect.gen(function* () {
+      const { error } = yield* requireLoadFailure()
+      const text = diagnosticText(error)
+      expect(text).not.toContain("sk-live")
+      expect(text).not.toContain("SECRET")
+      expect(error.issues.some((issue) => issue.path.includes("username"))).toBe(true)
+    }),
+  ),
+)
+
+// 12. Global caching after failure, then invalidation and reload
+it.instance("reloads the global configuration after a failure is fixed", () =>
+  Effect.gen(function* () {
+    const globalDir = yield* tmpdirScoped()
+    yield* FSUtil.use.writeWithDirs(path.join(globalDir, "opencode.json"), JSON.stringify({ username: 42 }))
+    yield* withGlobalConfigDir(
+      globalDir,
+      Effect.gen(function* () {
+        const before = yield* requireLoadFailure()
+        expect(before.error.stage).toBe("schema")
+
+        // Fix the file, then invalidate: the cached failure must not stick.
+        yield* FSUtil.use.writeWithDirs(path.join(globalDir, "opencode.json"), JSON.stringify({ username: "fixed" }))
+        yield* Config.use.invalidate()
+        const after = yield* Config.use.get()
+        expect(after.username).toBe("fixed")
+      }),
+    )
+  }),
+)

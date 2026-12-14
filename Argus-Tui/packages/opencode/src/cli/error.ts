@@ -1,3 +1,4 @@
+import { ConfigRedact } from "@opencode-ai/core/v1/config/redact"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { errorFormat } from "@/util/error"
 import { isRecord } from "@/util/record"
@@ -20,16 +21,9 @@ function stringField(input: Record<string, unknown>, key: string): string | unde
 }
 
 function configIssues(input: Record<string, unknown>): ConfigIssue[] {
-  return Array.isArray(input.issues)
-    ? input.issues.filter((issue): issue is ConfigIssue => {
-        if (!isRecord(issue)) return false
-        return (
-          typeof issue.message === "string" &&
-          Array.isArray(issue.path) &&
-          issue.path.every((x) => typeof x === "string")
-        )
-      })
-    : []
+  // Sanitised through the shared config redactor: raw InvalidError issues quote the
+  // rejected value, and this is one of the surfaces that renders them.
+  return ConfigRedact.redactIssues(input.issues)
 }
 
 export function FormatError(input: unknown): string | undefined {
@@ -75,10 +69,26 @@ export function FormatError(input: unknown): string | undefined {
     return `Failed to initialize provider "${stringField(providerInit, "providerID")}". Check credentials and configuration.`
   }
 
+  // ConfigLoadError: { source: string, stage: string, message: string, issues: ConfigIssue[] }
+  // The typed configuration failure raised by the loader. Its message and issues are
+  // already value-free, so they are safe to show.
+  const configLoad = configData(input, "ConfigLoadError")
+  if (configLoad) {
+    const source = stringField(configLoad, "source")
+    const stage = stringField(configLoad, "stage")
+    const message = stringField(configLoad, "message")
+    const issues = configIssues(configLoad)
+    return [
+      `Configuration is invalid${source ? ` at ${source}` : ""}${stage ? ` (${stage})` : ""}` +
+        (message && !issues.length ? `: ${message}` : ""),
+      ...issues.map((issue) => "↳ " + (issue.path.join(".") ? `${issue.path.join(".")}: ` : "") + issue.message),
+    ].join("\n")
+  }
+
   // ConfigJsonError: { path: string, message?: string }
   const configJson = configData(input, "ConfigJsonError")
   if (configJson) {
-    const message = stringField(configJson, "message")
+    const message = ConfigRedact.redactMessage(stringField(configJson, "message"))
     return `Config file at ${stringField(configJson, "path")} is not valid JSON(C)` + (message ? `: ${message}` : "")
   }
 
@@ -91,14 +101,14 @@ export function FormatError(input: unknown): string | undefined {
   // ConfigFrontmatterError: { message: string }
   const configFrontmatter = configData(input, "ConfigFrontmatterError")
   if (configFrontmatter) {
-    return stringField(configFrontmatter, "message") ?? ""
+    return ConfigRedact.redactMessage(stringField(configFrontmatter, "message"))
   }
 
   // ConfigInvalidError: { path?: string, message?: string, issues?: Array<{ message: string, path: string[] }> }
   const configInvalid = configData(input, "ConfigInvalidError")
   if (configInvalid) {
     const path = stringField(configInvalid, "path")
-    const message = stringField(configInvalid, "message")
+    const message = ConfigRedact.redactMessage(stringField(configInvalid, "message"))
     const issues = configIssues(configInvalid)
     return [
       `Configuration is invalid${path && path !== "config" ? ` at ${path}` : ""}` + (message ? `: ${message}` : ""),
