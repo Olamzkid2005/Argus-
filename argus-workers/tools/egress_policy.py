@@ -182,6 +182,13 @@ def log_infrastructure_destinations() -> list[str]:
     return logged
 
 
+def _is_local_path(value: str) -> bool:
+    """Whether *value* is a filesystem path rather than a network destination."""
+    if "://" in value:
+        return False
+    return value.startswith(("/", "./", "../", "~"))
+
+
 def _consider_destination(
     value: str,
     targets: list[str],
@@ -190,6 +197,13 @@ def _consider_destination(
     malformed: list[str],
 ) -> None:
     if not value or value.startswith("-"):
+        return
+    if _is_local_path(value):
+        # A local path names no host, so it can never be out-of-scope egress.
+        # Without this, every local analyzer is refused: eslint's delegate takes
+        # ``--target <dir>``, which the URL parser rejects as a scheme-less value
+        # with a path (``test_stage4_real_boundary`` runs exactly that argv). File
+        # access stays bounded by the sandbox, which is a separate control.
         return
     try:
         parsed = parse_target(value, require_http_scheme=False)
