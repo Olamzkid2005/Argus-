@@ -521,21 +521,26 @@ class PostgresEngagementResumeService:
     ) -> None:
         """Mark the engagement running in one transaction.
 
-        ``SELECT ... FOR UPDATE`` serializes concurrent resumes and checks the
-        state again after the lock is held. Any failure rolls back the whole
-        update, leaving the pre-resume row untouched.
+        ``SELECT ... FOR UPDATE`` serializes concurrent resumes. While the row
+        lock is held the authorization state is re-read and revalidated; a
+        scope, policy or target change between preparation and persistence is
+        refused instead of resuming on a stale authorization snapshot. Any
+        failure rolls back the whole update, leaving the pre-resume row
+        untouched.
         """
         from psycopg2.extras import Json
 
         from database.connection import db_cursor
 
-        merged = dict(metadata)
-        merged["authorization_reference"] = state.authorization.get("reference")
-        merged["authorized_scope"] = state.authorized_scope
-        merged["recovery"] = state.recovery_metadata
+        del metadata  # authoritative metadata is re-read under the lock
         with db_cursor() as cursor:
             cursor.execute(
-                "SELECT status FROM engagements WHERE id = %s FOR UPDATE",
+                """
+                SELECT status, target, target_url, metadata
+                  FROM engagements
+                 WHERE id = %s
+                   FOR UPDATE
+                """,
                 (engagement_id,),
             )
             row = cursor.fetchone()
@@ -550,6 +555,37 @@ class PostgresEngagementResumeService:
                     f"engagement became terminal ({current_status}) before resume",
                     code="already_terminal",
                 )
+
+            locked_metadata = _json_dict(row[3])
+            locked_target = str(
+                row[2]
+                or row[1]
+                or locked_metadata.get("_target_url")
+                or locked_metadata.get("target_url")
+                or ""
+            ).strip()
+            fresh_scope, fresh_authorization = self._revalidate_authorization(
+                engagement_id=engagement_id,
+                target=locked_target,
+                metadata=locked_metadata,
+            )
+            if effective_fingerprint(fresh_authorization) != effective_fingerprint(
+                state.authorization
+            ):
+                raise ResumeRefused(
+                    "authorization changed while the engagement resume was being prepared",
+                    code="authorization_changed",
+                )
+            if locked_target != state.target:
+                raise ResumeRefused(
+                    "engagement target changed while the resume was being prepared",
+                    code="authorization_changed",
+                )
+
+            merged = dict(locked_metadata)
+            merged["authorization_reference"] = fresh_authorization.get("reference")
+            merged["authorized_scope"] = fresh_scope
+            merged["recovery"] = state.recovery_metadata
             cursor.execute(
                 """
                 UPDATE engagements
@@ -569,6 +605,8 @@ class PostgresEngagementResumeService:
                     f"engagement {engagement_id} could not be marked running",
                     code="persistence_failed",
                 )
+            state.authorized_scope = fresh_scope
+            state.authorization = fresh_authorization
 
     def resume(self, engagement_id: str) -> PostgresResumeState:
         """Validate, restore and atomically mark one engagement running."""

@@ -342,6 +342,78 @@ def test_resume_refuses_expired_engagement_policy(pg):
     assert row["resumed_at"] is None
 
 
+def test_resume_revalidates_scope_under_row_lock(pg):
+    from database.repositories.engagement_repository import EngagementRepository
+    from runtime.engagement_resume import (
+        PostgresEngagementResumeService,
+        ResumeRefused,
+    )
+
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+
+    class _ScopeRaceService(PostgresEngagementResumeService):
+        def _prepare(self, eid):
+            state, metadata = super()._prepare(eid)
+            # Scope changes after preparation resolved authorization but before
+            # the row lock is acquired in _persist_resume.
+            EngagementRepository().update_by_id(
+                eid,
+                {
+                    "authorized_scope": {
+                        "domains": ["other.example.com"],
+                        "ipRanges": [],
+                    }
+                },
+            )
+            return state, metadata
+
+    with pytest.raises(ResumeRefused) as refused:
+        _ScopeRaceService().resume(engagement_id)
+    assert refused.value.code == "authorization_changed"
+
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["status"] == "paused"
+    assert row["resumed_at"] is None
+    assert "recovery" not in (row["metadata"] or {})
+
+
+def test_resume_revalidates_policy_under_row_lock(pg):
+    from database.repositories.engagement_repository import EngagementRepository
+    from runtime.engagement_policy import POLICY_SCHEMA_VERSION, clear_policy_cache
+    from runtime.engagement_resume import (
+        PostgresEngagementResumeService,
+        ResumeRefused,
+    )
+
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+
+    class _PolicyRaceService(PostgresEngagementResumeService):
+        def _prepare(self, eid):
+            state, metadata = super()._prepare(eid)
+            row = EngagementRepository().find_by_id(eid)
+            changed = dict(row.get("metadata") or {})
+            changed["engagement_policy"] = {
+                "schema_version": POLICY_SCHEMA_VERSION,
+                "targets": {"authorized_domains": ["app.example.com"]},
+                "expires_at": "2020-01-01T00:00:00+00:00",
+            }
+            EngagementRepository().update_by_id(eid, {"metadata": changed})
+            clear_policy_cache()
+            return state, metadata
+
+    with pytest.raises(ResumeRefused) as refused:
+        _PolicyRaceService().resume(engagement_id)
+    assert refused.value.code == "policy_denied"
+
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["status"] == "paused"
+    assert row["resumed_at"] is None
+
+
 def test_resume_persistence_failure_is_atomic(pg, monkeypatch):
     import database.connection as connection
     from database.repositories.engagement_repository import EngagementRepository
