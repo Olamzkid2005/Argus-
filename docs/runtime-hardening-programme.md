@@ -66,3 +66,36 @@ This document records the implemented behavior and verification evidence for the
 No PostgreSQL migration was needed for P1.1: state uses existing
 `engagements.metadata`, `engagements.resumed_at`, `checkpoints`, `findings` and
 `verification_results` from migrations 001, 022, 043, 044 and 048.
+
+## P1.2 — AsyncToolRunner policy enforcement
+
+- `tool_core/async_runner.py` now calls the authoritative
+  `runtime.engagement_policy.evaluate_execution_gate(..., use_cache=False)`
+  immediately before spawning a subprocess on both `run()` and
+  `run_streaming()`.
+- Missing engagement identity, policy evaluation errors, policy denials,
+  expired policies and missing high-impact approval records fail closed with no
+  subprocess spawned.
+- Policy expiry caps the subprocess timeout; cancellation kills and reaps the
+  child process and never records success.
+- Regression tests: `tests/test_async_tool_runner_policy.py` (12 passed);
+  combined runner suites `tests/test_async_tool_runner_policy.py
+  tests/test_tool_core_sandbox.py tests/test_scope_integration.py
+  tests/test_tool_availability_resolution.py` (89 passed).
+
+## P1.3 — Checkpoint failure handling
+
+- Added `runtime/checkpoint_integrity.py` with schema versioning, canonical
+  SHA-256 payload checksums, explicit states (`valid`, `missing`, `corrupted`,
+  `incomplete`, `version_incompatible`, `evidence_unavailable`) and explicit
+  exceptions.
+- SQLite and PostgreSQL checkpoint managers now write version 2 checksummed
+  rows, validate the newest rows and fall back to the last-known-good valid
+  checkpoint; persistence failures roll back and raise explicitly.
+- Migration `057_checkpoint_integrity.sql` adds `schema_version` and `checksum`
+  to PostgreSQL `checkpoints` (legacy version 1 rows stay readable).
+- Regression tests: `tests/test_checkpoint_failure_handling.py` (10 passed);
+  combined checkpoint/resume suites `tests/test_checkpoint_failure_handling.py
+  tests/test_checkpoint_manager.py tests/test_sqlite_checkpoint.py
+  tests/test_postgres_engagement_resume.py` (53 passed), including real
+  PostgreSQL fallback after a tampered newest row.
