@@ -21,7 +21,6 @@ Usage::
 
 from __future__ import annotations
 
-import json
 import logging
 import sqlite3
 import threading
@@ -55,18 +54,32 @@ def _now_iso() -> str:
 
 
 def _ensure_tables(conn: sqlite3.Connection) -> None:
-    """Create checkpoints table if it doesn't exist."""
+    """Create checkpoints table and upgrade legacy tables in place."""
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS checkpoints (
             id TEXT PRIMARY KEY,
             engagement_id TEXT NOT NULL,
             phase TEXT NOT NULL,
             data TEXT NOT NULL DEFAULT '{}',
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            checksum TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_checkpoints_engagement
             ON checkpoints(engagement_id, created_at DESC);
     """)
+    columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(checkpoints)").fetchall()
+    }
+    if "schema_version" not in columns:
+        conn.execute(
+            "ALTER TABLE checkpoints ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1"
+        )
+    if "checksum" not in columns:
+        conn.execute(
+            "ALTER TABLE checkpoints ADD COLUMN checksum TEXT NOT NULL DEFAULT ''"
+        )
+    conn.commit()
 
 
 class SQLiteCheckpointManager:
@@ -103,48 +116,144 @@ class SQLiteCheckpointManager:
         Returns:
             Checkpoint ID.
         """
+        from runtime.checkpoint_integrity import (
+            CHECKPOINT_SCHEMA_VERSION,
+            CheckpointPersistenceError,
+            serialize_checkpoint,
+        )
+
+        if not str(engagement_id or "").strip():
+            raise ValueError("engagement_id is required for a checkpoint")
+        if not str(phase or "").strip():
+            raise ValueError("phase is required for a checkpoint")
+        data_text, checksum = serialize_checkpoint(data)
         cp_id = str(uuid.uuid4())
         now = _now_iso()
         with self._lock:
-            self._conn.execute(
-                """INSERT INTO checkpoints (id, engagement_id, phase, data, created_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (cp_id, engagement_id, phase, json.dumps(data, default=str), now),
-            )
-            self._conn.commit()
+            if self._closed:
+                raise CheckpointPersistenceError(
+                    "checkpoint store is closed; checkpoint was not persisted"
+                )
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        """INSERT INTO checkpoints
+                           (id, engagement_id, phase, data, created_at,
+                            schema_version, checksum)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            cp_id,
+                            engagement_id,
+                            phase,
+                            data_text,
+                            now,
+                            CHECKPOINT_SCHEMA_VERSION,
+                            checksum,
+                        ),
+                    )
+            except sqlite3.Error as exc:
+                raise CheckpointPersistenceError(
+                    f"Failed to save checkpoint for {engagement_id}/{phase}: {exc}"
+                ) from exc
             logger.debug("Saved checkpoint %s for %s/%s", cp_id[:8], engagement_id[:8], phase)
         return cp_id
 
-    def load_latest_checkpoint(self, engagement_id: str) -> dict | None:
-        """Load the most recent checkpoint for an engagement.
+    def load_checkpoint_status(
+        self, engagement_id: str, *, evidence_checker=None
+    ):
+        """Validate rows newest-first and classify the recovery outcome.
 
-        Args:
-            engagement_id: Engagement UUID.
-
-        Returns:
-            Checkpoint dict with keys: ``id``, ``engagement_id``, ``phase``,
-            ``data`` (parsed JSON), ``created_at``. Returns None if no
-            checkpoint exists.
+        If the newest row is invalid but an older valid row exists, the older
+        row (last-known-good) is returned and the invalid row is listed in
+        ``skipped``.
         """
+        from runtime.checkpoint_integrity import (
+            CheckpointLoadResult,
+            CheckpointState,
+            validate_checkpoint_payload,
+        )
+
         with self._lock:
-            cursor = self._conn.execute(
-                """SELECT id, engagement_id, phase, data, created_at
-                   FROM checkpoints
-                   WHERE engagement_id = ?
-                   ORDER BY created_at DESC
-                   LIMIT 1""",
-                (engagement_id,),
+            try:
+                rows = self._conn.execute(
+                    """SELECT id, engagement_id, phase, data, created_at,
+                              schema_version, checksum
+                       FROM checkpoints
+                       WHERE engagement_id = ?
+                       ORDER BY created_at DESC, rowid DESC""",
+                    (engagement_id,),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                return CheckpointLoadResult(
+                    CheckpointState.CORRUPTED,
+                    error=f"checkpoint store could not be read: {exc}",
+                )
+
+        if not rows:
+            return CheckpointLoadResult(CheckpointState.MISSING)
+
+        skipped: list[str] = []
+        first_invalid = None
+        for row in rows:
+            validation = validate_checkpoint_payload(
+                engagement_id=row[1],
+                phase=row[2],
+                data=row[3],
+                schema_version=row[5] if len(row) > 5 else 1,
+                checksum=row[6] if len(row) > 6 else "",
+                evidence_checker=evidence_checker,
+                checkpoint_id=row[0],
+                created_at=row[4],
             )
-            row = cursor.fetchone()
-            if row is None:
-                return None
-            return {
-                "id": row[0],
-                "engagement_id": row[1],
-                "phase": row[2],
-                "data": json.loads(row[3]) if isinstance(row[3], str) else row[3],
-                "created_at": row[4],
-            }
+            if validation.valid:
+                if skipped:
+                    logger.warning(
+                        "Ignored %d invalid checkpoint row(s) for %s; restored last-known-good %s",
+                        len(skipped), engagement_id[:8], validation.checkpoint["id"][:8],
+                    )
+                return CheckpointLoadResult(
+                    CheckpointState.VALID,
+                    checkpoint=validation.checkpoint,
+                    skipped=skipped,
+                )
+            skipped.append(f"{row[0]}: {validation.error}")
+            if first_invalid is None:
+                first_invalid = validation
+
+        return CheckpointLoadResult(
+            first_invalid.state if first_invalid else CheckpointState.CORRUPTED,
+            error=first_invalid.error if first_invalid else "no valid checkpoint found",
+            skipped=skipped,
+        )
+
+    def load_latest_checkpoint(self, engagement_id: str) -> dict | None:
+        """Load the newest *valid* checkpoint for an engagement.
+
+        Missing rows return None. Corrupted, truncated, incomplete or
+        version-incompatible rows are skipped when an older valid row exists;
+        when none is valid, ``CheckpointIntegrityError`` is raised instead of
+        pretending recovery succeeded.
+        """
+        from runtime.checkpoint_integrity import (
+            CheckpointIntegrityError,
+            CheckpointState,
+        )
+
+        result = self.load_checkpoint_status(engagement_id)
+        if result.state == CheckpointState.VALID:
+            return result.checkpoint
+        if result.state == CheckpointState.MISSING:
+            return None
+        raise CheckpointIntegrityError(
+            result.error or "checkpoint could not be restored",
+            state=result.state.value,
+        )
+
+    def restore_checkpoint(self, engagement_id: str, *, evidence_checker=None):
+        """Return the validated checkpoint or classify why recovery failed."""
+        return self.load_checkpoint_status(
+            engagement_id, evidence_checker=evidence_checker
+        )
 
     def get_resume_plan(self, engagement_id: str) -> ResumePlan | None:
         """Determine what to resume from the latest checkpoint.
