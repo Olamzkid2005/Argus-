@@ -561,11 +561,12 @@ def _run_scan(orch, monkeypatch, parser_findings=None):
 
 
 def test_orchestrator_runtime_uses_graph_hint_and_spec_to_drive_execution(
-    spec_service, monkeypatch
+    spec_service, monkeypatch, tmp_path
 ):
     from orchestrator_pkg.orchestrator import Orchestrator
     from runtime.engagement_policy import clear_policy_cache
 
+    monkeypatch.setenv("ARGUS_ADAPTIVE_ARTIFACT_DIR", str(tmp_path))
     monkeypatch.setattr(
         "runtime.engagement_policy._read_policy_document",
         lambda _engagement_id: {
