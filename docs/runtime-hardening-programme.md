@@ -159,3 +159,21 @@ No PostgreSQL migration was needed for P1.1: state uses existing
 - Regression tests: `tests/test_automatic_context_compaction.py` (10 passed);
   combined with `tests/test_context_budget.py`,
   `tests/test_agent_continuity_compaction.py` and `tests/test_react_agent.py`: 128 passed.
+
+## P2.3 — Verification-triggered replanning
+
+- `orchestrator_pkg/planning/verification_replanning.py` connects verification
+  outcomes to the adaptive planner. Failed, inconclusive and contradictory
+  outcomes preserve the original verification result and evidence references,
+  record the failed assumption and task state, and generate a revised
+  `WorkflowPlan` using alternative tools from the planner's phase definitions
+  (or an injected tool catalog). Confirmed outcomes update objective completion
+  and prioritize remaining objective tasks. Revised plans execute only through
+  `AdaptivePlanExecutor`, which rechecks scope and engagement policy immediately
+  before every task; policy/scope denial stops execution.
+- Bounded stopping is enforced for replan attempts, repeated failed approaches,
+  repeated verification failures, token budgets, timeouts and missing/invalid
+  alternatives; evidence-recording failure also stops safely. Blocked decisions
+  report an explicit blocker and never claim success.
+- Regression tests: `tests/test_verification_replanning.py` (14 passed);
+  combined with `tests/test_adaptive_planner_execution.py`: 27 passed.

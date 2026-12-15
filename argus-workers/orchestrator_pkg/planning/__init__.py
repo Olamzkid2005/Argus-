@@ -26,8 +26,18 @@ from .adaptive_planner import (
     ToolTask,
     WorkflowPlan,
 )
+from .verification_replanning import (
+    ReplanDecision,
+    VerificationEvent,
+    VerificationReplanController,
+    classify_verification,
+)
 
 __all__ = [
+    "ReplanDecision",
+    "VerificationEvent",
+    "VerificationReplanController",
+    "classify_verification",
     "AdaptiveExecutionResult",
     "AdaptivePlanExecutor",
     "AdaptiveTaskOutcome",
