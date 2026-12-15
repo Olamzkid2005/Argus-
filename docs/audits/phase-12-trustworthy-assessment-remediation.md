@@ -427,3 +427,238 @@ Full suites:
   TypeScript suites did not complete in this pass (DEF-014 remains open) and
   the cross-process fixtures use test-double workers/LLM providers rather than
   live scanners.
+
+---
+
+# Phase 12.4 — Resume finalization and crash-safe degradation persistence
+
+Date: 2026-12-15. Branch: `phase-12.4/completion-finalization`.
+Base: Phase 12.3 HEAD `f4fd0916` on `phase-12.3/resume-integrity`.
+`master` at `c67024c5` is unchanged.
+
+Independent review of Phase 12.3 found one P1 defect and one P2 durability gap.
+This phase closes exactly those two, without adding scanners, agents, detection
+classes, host/port behaviour or scope enforcement.
+
+## 12.1 Findings closed
+
+### P1 — a resume with no remaining phase never finalized
+
+`resume.ts` short-circuited when every plan phase was already terminal: it set
+`alreadyCompleted`, disconnected the worker and returned
+"All phases already completed". It never restored the checkpoint degradation
+ledger, never populated the phase records the completion gate reads, never
+computed the outcome and never persisted it. A run that crashed after its last
+phase but before the final status write therefore stayed `INTERRUPTED` while
+`argus resume` reported success.
+
+### P2 — degradation entries could be lost between checkpoints
+
+The structured ledger was written only at phase boundaries. Entries recorded
+after one checkpoint and before the next were in-memory only: a hard
+termination lost them, and the restarted run read a clean history. Python's
+failed/denied/skipped/early-return phase paths recorded an entry without
+persisting a checkpoint that contained it at all.
+
+## 12.2 Correction
+
+### One shared finalizer (P1)
+
+`resumeCommand` now builds the phase records and restores the checkpoint ledger
+before branching, so both paths share the same facts:
+
+- the phase-record construction (exact id, then name fallback) and
+  `restoreLedgerFromCheckpoint()` run for every resume, including one with no
+  remaining phase;
+- the checkpoint writer (`writeResumeCheckpoint`) and the planner-degradation
+  restoration (`recordPlanDegradations`) are extracted and used by both paths;
+- the `alreadyCompleted` branch persists the final checkpoint plus findings,
+  disconnects exactly once, and then runs the *same* teardown as an ordinary
+  resume: `decideRunOutcome` over the restored ledger, the goal ledger and
+  verification accounting, followed by the status/audit writes and the
+  late-failure recomputation.
+
+Outcomes for a run with all phases terminal:
+
+| Input | Persisted status |
+|---|---|
+| All phases complete, all goals proven, no degradation | `COMPLETED` |
+| All phases complete, capability omission / non-critical gap / legacy checkpoint with no ledger | `COMPLETED_WITH_GAPS` |
+| All phases complete, restored critical LLM or verification degradation | `DEGRADED` |
+| Terminal `PARTIAL` phase | `COMPLETED_WITH_GAPS` |
+| Disconnect failure | `FAILED` |
+| Required status or audit persistence failure | `FAILED` |
+
+Any phase that needs re-execution still takes the ordinary path; the shared
+finalizer does not change it.
+
+### Immediate ledger durability (P2)
+
+- **TypeScript** (`workflow-runner.ts`): `recordDegradation` now flushes the
+  ledger through the existing checkpoint writer *before* it emits or audits
+  anything. The flush records the phase that is still executing the way the
+  previous checkpoint did (not started), so a restart retries it instead of
+  treating it as an ambiguous interrupted state-changing action. A first-phase
+  entry, recorded before any checkpoint exists, travels with that phase's
+  checkpoint. A failed required flush goes through the existing persistence
+  contract: `PERSISTENCE_FAILED` is audited, the final outcome is `FAILED`, and
+  the original degradation reason stays in the ledger and the audit log. The
+  persistence state (`persistenceFailed`, `persistenceErrors`, `persistError`,
+  `recordPersistenceFailure`) moved to run scope so the flush and the teardown
+  share one contract.
+- **Python** (`cli/_local_mode.py`): `_persist_phase_checkpoint` (backed by
+  `_checkpoint_payload`) writes the current phase results and ledger, and is
+  called on every failure boundary — authorization refusal, coverage-gate
+  skip, the in-loop skip, the executor exception (before the recon early return
+  or the `continue`), a returned `failed`/`denied`/`skipped`/`partial` status,
+  and the terminal expected-phase accounting rows. `required=True` on those
+  boundaries records a write failure in an optional `persistence_failures` sink;
+  `cmd_assess`/`cmd_resume` turn that sink into `persistence_ok=False` plus a
+  `degradation_ledger_persistence_failed` limitation via
+  `_mark_persistence_failure`, so the run exits as a persistence failure
+  (`FAILED`, exit 4) without replacing the original exception reason.
+
+Checkpoint writes stay append-only through the existing store interfaces;
+ledger ids are unchanged, so dedup, original reasons and canonical criticality
+are preserved (the existing dedup/non-downgrade tests still pass).
+
+## 12.3 Files changed
+
+TypeScript (`Argus-Tui/packages/opencode/`):
+- `src/argus/commands/resume.ts`: shared finalizer, hoisted phase records and
+  ledger restore, extracted checkpoint writer and plan-degradation restoration,
+  `finalStatus` in the completed-path message.
+- `src/argus/workflow-runner.ts`: run-scoped persistence state and
+  `flushDegradationLedger`, called by `recordDegradation`.
+- `test/argus/integration/resume-finalization.test.ts` (new).
+- `test/argus/integration/degradation-crash-window.test.ts` (new).
+- `test/argus/integration/fixtures/degradation-crash-window-child.ts` (new).
+
+Python (`argus-workers/`):
+- `cli/_local_mode.py`: `_checkpoint_payload`, `_persist_phase_checkpoint`,
+  `_mark_persistence_failure`, the `persistence_failures` sink, and the
+  failure-boundary checkpoint calls.
+- `cli/cmd/assess.py`, `cli/cmd/resume.py`: pass the sink and apply
+  `persistence_ok` / the persistence-failure limitation.
+- `tests/test_phase124_completion_finalization.py` (new).
+- `tests/fixtures/crash_window_child.py` (new).
+
+## 12.4 Tests
+
+`resume-finalization.test.ts` seeds an `INTERRUPTED` engagement whose saved
+phases are already terminal, then reads the status back through a second store
+over the same database file (durability, not memory). Cases: clean `COMPLETED`;
+never left `INTERRUPTED`; persisted critical LLM fallback → `DEGRADED` with its
+original reason; capability omission → `COMPLETED_WITH_GAPS`; terminal `PARTIAL`
+→ `COMPLETED_WITH_GAPS`; legacy checkpoint with no ledger →
+`COMPLETED_WITH_GAPS` plus the persisted missing-ledger entry; disconnect
+failure → `FAILED`; final status write failure → never `COMPLETED`, `FAILED`
+recorded; `RUN_OUTCOME` audit write failure → `FAILED`. It also asserts the
+executor is never called for a plan with no remaining phase.
+
+`degradation-crash-window.test.ts` uses separate Bun processes over real SQLite.
+The first process is terminated through the store's `RUN_DEGRADED` audit line —
+immediately after the entry is recorded and flushed, before the next
+phase-boundary checkpoint — for (a) an LLM fallback recorded after the phase
+checkpoint and (b) a verification degradation before the next checkpoint. The
+second process resumes and the test asserts the restored entry keeps the exact
+id, category, `critical` criticality, `affectsFinalConfidence` and original
+reason, and that the outcome is `DEGRADED`. A third, in-process test fails the
+checkpoint write that carries an LLM entry and asserts the run finalizes
+`FAILED`, audits `PERSISTENCE_FAILED` with the write error, and keeps the
+original HTTP 403 degradation reason.
+
+`test_phase124_completion_finalization.py` uses real separate processes and real
+SQLite through the real CLI: a phase exception (scan), an exception in recon
+that returns early, and a phase that returns `failed`. The first process is
+terminated by the checkpoint wrapper right after the ledger-carrying checkpoint
+is written; the second resumes and the test asserts the restored `phase-failed`
+entry (exact id, `critical`, original reason) and the `DEGRADED` outcome. It
+also covers a required ledger write failure surfacing through
+`persistence_failures`, a non-critical omission staying `COMPLETED_WITH_GAPS`
+after restore, and deterministic `phase-failed` dedup.
+
+Both languages' restart tests were checked against a disabled flush: the TS
+LLM/verification windows and the Python exception window fail without the fix
+and pass with it (verified by temporarily short-circuiting the flush; the
+temporary change was reverted).
+
+## 12.5 Commands executed and actual results
+
+Working tree: `.worktrees/phase-12.4-completion-finalization`. Python used the
+existing venv at `/Users/mac/Documents/Argus-/argus-workers/.venv` because the
+worktree has no venv of its own; TypeScript used the main worktree's
+`node_modules` through a symlink (both disclosed below).
+
+New focused tests:
+
+- `bun test test/argus/integration/resume-finalization.test.ts --timeout 60000` → **9 pass, 0 fail**, 37 expects.
+- `bun test test/argus/integration/degradation-crash-window.test.ts --timeout 120000` → **3 pass, 0 fail**, 30 expects.
+- `pytest tests/test_phase124_completion_finalization.py -q -p no:randomly` → **6 passed**, exit 0.
+
+Phase 12.1–12.3 focused regression (TypeScript, one command):
+
+- `bun test test/argus/integration/resume-finalization.test.ts test/argus/integration/resume-setup-cleanup.test.ts test/argus/integration/resume-teardown.test.ts test/argus/integration/resume-outcome-consistency.test.ts test/argus/integration/resume-flow.test.ts test/argus/integration/resume-readonly-retry.test.ts test/argus/integration/restart-resume-durability.test.ts test/argus/integration/degradation-restart.test.ts test/argus/integration/evidence-restart.test.ts test/argus/integration/legacy-schema-migration.test.ts test/argus/unit/engagement/completion-gate.test.ts test/argus/unit/engagement/degradation-ledger.test.ts test/argus/unit/engagement/goal-conclusion.test.ts test/argus/unit/engagement/replan-crash-window.test.ts test/argus/unit/engagement/replan-llm-crash-window.test.ts test/argus/unit/workflow-runner-self-healing.test.ts test/argus/unit/workflows/approval.test.ts test/argus/unit/commands-spec.test.ts test/argus/integration/degradation-crash-window.test.ts --timeout 120000` → **186 pass, 0 fail**, 672 expects, 19 files.
+
+Phase 12.1–12.3 focused regression (Python, one command):
+
+- `pytest tests/test_phase121_outcome_integrity.py tests/test_phase122_outcome_consistency.py tests/test_phase123_resume_integrity.py tests/test_phase12_outcome_contract.py -q -p no:randomly` → **44 passed**, exit 0.
+
+Typecheck:
+
+- `bun run typecheck` (`tsgo --noEmit`) → **exit 0**.
+
+Full Python suite (`pytest tests/ -q --tb=short`, excluding the same heavyweight
+files the Makefile excludes, `-p no:randomly`) → **9 failed, 8712 passed, 390
+skipped, 14 xfailed** in 1530.75 s, exit 1. All 9 failures reproduce on the
+untouched Phase 12.3 base worktree at `f4fd0916` with the same command on those
+files (`test_zword_backend.py`, `test_zword_resolution.py`,
+`test_test_tooling.py` → 9 failed, 64 passed): they are pre-existing
+binary/availability and test-inventory failures, not Phase 12.4 regressions.
+
+Full TypeScript suite (`bun test --timeout 60000`) was started in the
+background and stopped at **58 min 07 s** with **430 of 435 test files**
+processed (per-file headers in the log), observing **5626 pass, 30 fail** and no
+final summary; termination reason: time bound, not a pass/fail verdict. The
+failures are outside this phase (WorkersBridge signal forwarding, TUI/terminal
+rendering, shell completion/queue, image attachment, `cf-ai-gateway` provider
+transform, `HttpApi`, non-interactive subprocess and bare-terminal e2e). Sampled
+files reproduce the same failures on the untouched `master` worktree
+(`mcp-client.test.ts`, `session/llm.test.ts`, `cli/run/run-process.test.ts`, and
+the image/httpapi/cf-ai-gateway files → the same failing cases). No full-suite
+pass count is claimed for TypeScript.
+
+## 12.6 Remaining limitations
+
+- No live scanner worker, LLM provider or browser exists on this host. The
+  crash-window tests use real separate processes and real SQLite but
+  test-double workers/executors/providers (each fixture says so in its header).
+  They prove persistence, classification and restart semantics — not live tool
+  accuracy.
+- The TypeScript full suite did not complete (stopped at a time bound); the
+  Python full suite completed with 9 pre-existing failures. DEF-014
+  (pre-existing full-suite failures) remains open.
+- `resume.ts` records plan-dropped capability entries before the finalizer; they
+  are re-derived from the checkpoint plan on the next resume, so a crash between
+  recording and the final checkpoint loses no information (they are not a lost
+  crash window, unlike phase failures).
+- DEF-002 (app-logic coverage), DEF-006 (port/host scope), DEF-007 (full
+  tool-health mapping) are unchanged, as required by this phase's non-goals.
+
+## 12.7 Git state and merge recommendation
+
+- Branch: `phase-12.4/completion-finalization`, created from Phase 12.3 HEAD
+  `f4fd0916969b2bd7a382d0e6ba7b3a53f1c15e85`.
+- Base: `master` at `c67024c59b3a7bf353d172df21e8c835361a5518` (unchanged).
+- Implementation and tests are committed separately from this documentation.
+- Working tree: clean after the commits (`git status --porcelain
+  --untracked-files=all` is empty). Environment artifacts only: this worktree
+  has no `argus-workers/venv`; the TypeScript suite ran through two gitignored
+  symlinks created for it — `Argus-Tui/node_modules` and
+  `Argus-Tui/packages/opencode/node_modules` — both pointing at the main
+  worktree's installed modules. They are ignored by `Argus-Tui/.gitignore` and
+  are not part of either commit.
+- Merge recommendation: **READY FOR REVIEW**. Both review findings are closed
+  and proven by focused real-process/real-store tests, typecheck passes, and the
+  Phase 12.1–12.3 focused regressions pass. It is not `READY FOR MERGE`: the
+  TypeScript full suite did not finish and DEF-014 remains open.

@@ -53,6 +53,29 @@ remediation report for exact commands and limits. Full Python and TypeScript
 suites were attempted but did not complete; DEF-014 remains open, and DEF-002,
 DEF-006 and DEF-007 are unchanged.
 
+**Phase 12.4 update (branch `phase-12.4/completion-finalization`):** two issues
+found by independent review of Phase 12.3 are closed. **P1:** a resume whose
+saved phases were all terminal used to skip outcome calculation entirely, so an
+engagement that crashed after its last phase but before the final write stayed
+`INTERRUPTED` while `argus resume` reported success, and its saved degradation
+ledger never reached the completion gate. It now shares one finalizer with an
+ordinary resume: phase records are populated from the saved rows, the
+checkpoint ledger is restored, the worker is disconnected once, and the status
+is recomputed through the completion gate and persisted (`COMPLETED`,
+`COMPLETED_WITH_GAPS`, `DEGRADED`, or `FAILED` on a disconnect/persistence
+failure). **P2:** degradation entries recorded after a phase checkpoint — and
+Python's failed/denied/skipped/early-return paths, which recorded an entry with
+no checkpoint at all — are now flushed through the existing checkpoint writer
+before execution continues; a failed required write is surfaced as `FAILED`
+through the persistence contract without replacing the original error. Both are
+covered by separate-process, real-SQLite restart tests (Python phase exception,
+Python early return, Python terminal failed status, TypeScript LLM fallback,
+TypeScript verification degradation, and a required ledger write failure), plus
+a focused no-remaining-phase finalization suite asserting the persisted status.
+DEF-016 and DEF-019 stay fixed and unchanged in scope; DEF-002, DEF-006, DEF-007
+and DEF-014 are untouched. See section 12 of the remediation report for exact
+commands and results.
+
 ## DEF-001 — A failed LLM call is reported as a completed assessment
 
 | Field | Value |
