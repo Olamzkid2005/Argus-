@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -365,3 +366,180 @@ def test_adaptive_executor_uses_feedback_and_records_outcomes_with_policy_checks
         backend="sqlite",
         db_path=feedback.db_path,
     ) == 2
+
+
+def test_orchestrator_production_executor_uses_metrics_feedback(
+    feedback, tmp_path, monkeypatch
+):
+    from orchestrator_pkg.orchestrator import Orchestrator
+
+    monkeypatch.setenv("ARGUS_ADAPTIVE_ARTIFACT_DIR", str(tmp_path))
+    eng = _engagement()
+    for _ in range(3):
+        feedback.record_task_outcome(eng, "reliable", "completed", duration_s=0.1)
+        feedback.record_task_outcome(eng, "flaky", "failed", duration_s=1.0)
+    calls = []
+
+    class Runner:
+        def run(self, tool_name, args, timeout=5):
+            calls.append(tool_name)
+            return {"status": "success", "stdout": "ok", "exit_code": 0}
+
+    plan = WorkflowPlan(
+        phases=[
+            TestingPhase(
+                name="scan",
+                description="scan",
+                activation_reason="test",
+                order=10,
+                tools=[
+                    ToolTask(
+                        tool_name="flaky",
+                        description="flaky",
+                        priority=1,
+                        timeout=5,
+                        args_template=["{target}"],
+                    ),
+                    ToolTask(
+                        tool_name="reliable",
+                        description="reliable",
+                        priority=2,
+                        timeout=5,
+                        args_template=["{target}"],
+                    ),
+                ],
+            )
+        ],
+        target_url="https://example.test",
+        total_phases=1,
+        activated_phases=1,
+    )
+    orch = object.__new__(Orchestrator)
+    orch.engagement_id = eng
+    orch.allowed_targets = ["https://example.test"]
+    orch.tool_runner = Runner()
+    orch.parser = MagicMock()
+    orch.parser.parse.return_value = []
+    orch.normalizer = MagicMock()
+    orch.metrics_feedback = feedback
+    orch._adaptive_planner = AdaptiveWorkflowPlanner([])
+    orch._adaptive_plan = plan
+    orch._normalize_finding = lambda raw, _tool: raw
+
+    result = Orchestrator.execute_adaptive_plan(
+        orch,
+        plan=plan,
+        policy_gate=lambda tool, target, eid: True,
+        scope_check=lambda target: True,
+    )
+    assert result.status == "completed"
+    assert calls == ["reliable", "flaky"]
+    assert feedback.tool_metrics(eng, "reliable").executions == 4
+    assert feedback.tool_metrics(eng, "flaky").executions == 4
+
+
+def test_verification_replanning_uses_metrics_choice_and_executor(
+    feedback,
+):
+    from orchestrator_pkg.planning.verification_replanning import (
+        VerificationReplanController,
+    )
+
+    eng = _engagement()
+    for _ in range(3):
+        feedback.record_task_outcome(eng, "secondary", "failed", duration_s=1.0)
+        feedback.record_task_outcome(eng, "third", "completed", duration_s=0.1)
+
+    def task(name, priority=100):
+        return ToolTask(
+            tool_name=name,
+            description=name,
+            priority=priority,
+            timeout=5,
+            args_template=["{target}"],
+        )
+
+    plan = WorkflowPlan(
+        phases=[
+            TestingPhase(
+                name="one",
+                description="one",
+                activation_reason="test",
+                order=10,
+                tools=[task("primary")],
+            )
+        ],
+        target_url="https://example.test",
+        total_phases=1,
+        activated_phases=1,
+    )
+    controller = VerificationReplanController(
+        AdaptiveWorkflowPlanner([]),
+        plan,
+        engagement_id=eng,
+        target="https://example.test",
+        tool_catalog={"one": [task("primary"), task("secondary"), task("third")]},
+        metrics_feedback=feedback,
+        policy_gate=lambda tool, target, eid: True,
+        scope_check=lambda target: True,
+    )
+    decision = controller.process(
+        {"status": "FAILED", "finding_id": "f-1"},
+        phase_name="one",
+        task=task("primary"),
+    )
+    assert decision.action == "replan"
+    revised_tools = [t.tool_name for t in decision.revised_plan.phases[0].tools]
+    assert revised_tools[0] == "third"
+    calls = []
+
+    class Runner:
+        def run(self, tool_name, args, timeout=5):
+            calls.append(tool_name)
+            return {"status": "success", "stdout": "ok", "exit_code": 0}
+
+    execution = controller.execute_revised_plan(decision, Runner())
+    assert execution.status == "completed"
+    assert calls[0] == "third"
+    assert feedback.tool_metrics(eng, "third").executions == 4
+
+
+def test_orchestrator_verification_records_metrics_outcome(feedback):
+    from orchestrator_pkg.orchestrator import Orchestrator
+
+    eng = _engagement()
+    orch = object.__new__(Orchestrator)
+    orch.engagement_id = eng
+    orch.ws_publisher = MagicMock()
+    orch.trace_id = None
+    orch.metrics_feedback = feedback
+
+    async def _verified(finding, engagement_id=""):
+        return {
+            "id": finding.get("id"),
+            "type": "xss",
+            "endpoint": finding.get("endpoint", ""),
+            "verification": {"verified": True},
+        }
+
+    with patch("tools.finding_verifier.verify_finding", side_effect=_verified):
+        result = Orchestrator.run_verification(
+            orch,
+            {
+                "findings": [
+                    {
+                        "id": "f-1",
+                        "severity": "CRITICAL",
+                        "type": "XSS",
+                        "endpoint": "https://example.test/search",
+                    }
+                ],
+                "threshold": 3,
+                "max_to_verify": 10,
+                "phase": "scan",
+            },
+        )
+    assert result["findings_verified"] == 1
+    snap = feedback.snapshot(eng)
+    assert snap["counters"][VERIFICATION_TOTAL] == 1
+    assert snap["counters"][VERIFICATION_VERIFIED] == 1

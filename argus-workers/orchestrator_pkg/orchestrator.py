@@ -190,6 +190,15 @@ class Orchestrator:
                 "Engagement intelligence initialization failed (non-fatal): %s",
                 intel_err,
             )
+        try:
+            from metrics.feedback import MetricsFeedback
+
+            self.metrics_feedback = MetricsFeedback()
+        except Exception as metrics_err:  # noqa: BLE001 - telemetry is optional
+            logger.debug(
+                "Metrics feedback unavailable (non-fatal): %s", metrics_err
+            )
+            self.metrics_feedback = None
 
     def _initialize_intelligence_runtime(
         self,
@@ -1075,6 +1084,7 @@ class Orchestrator:
         max_replans: int = 3,
         policy_gate=None,
         scope_check=None,
+        metrics_feedback=None,
     ):
         """Execute an adaptive plan using the real ToolRunner policy boundary.
 
@@ -1155,6 +1165,11 @@ class Orchestrator:
                 os.replace(tmp, path)
             return [f"artifact:{path}"]
 
+        feedback = (
+            metrics_feedback
+            if metrics_feedback is not None
+            else getattr(self, "metrics_feedback", None)
+        )
         executor = AdaptivePlanExecutor(
             planner,
             runner if runner is not None else self.tool_runner,
@@ -1166,6 +1181,7 @@ class Orchestrator:
             scope_check=scope_check,
             findings_parser=_parse,
             evidence_recorder=_record_evidence,
+            metrics_feedback=feedback,
         )
         execution = executor.run(active_plan)
         intelligence = getattr(self, "_intelligence_runtime", None)
@@ -2418,6 +2434,15 @@ class Orchestrator:
                     "Intelligence report snapshot failed (non-fatal): %s",
                     intel_err,
                 )
+        feedback = getattr(self, "metrics_feedback", None)
+        if feedback is not None:
+            try:
+                snapshot = feedback.snapshot(self.engagement_id)
+                if intelligence_snapshot is None:
+                    intelligence_snapshot = {}
+                intelligence_snapshot["metrics_snapshot"] = snapshot
+            except Exception as metrics_err:  # noqa: BLE001
+                logger.debug("Metrics snapshot for report skipped: %s", metrics_err)
         if intelligence_snapshot is not None:
             report_data = report_svc.generate(
                 job, intelligence=intelligence_snapshot
@@ -2607,6 +2632,7 @@ class Orchestrator:
         if not target:
             target = str(getattr(active_plan, "target_url", "") or "")
 
+        feedback = getattr(self, "metrics_feedback", None)
         controller = VerificationReplanController(
             planner,
             active_plan,
@@ -2614,6 +2640,7 @@ class Orchestrator:
             target=target,
             max_replans=int(job.get("verification_max_replans", 3)),
             tool_catalog=catalog,
+            metrics_feedback=feedback,
         )
         decisions: list[dict] = []
         executions: list[dict] = []
@@ -2665,6 +2692,12 @@ class Orchestrator:
             decisions.append(decision.to_dict())
             if decision.action != "replan" or decision.revised_plan is None:
                 continue
+            if feedback is not None:
+                try:
+                    feedback.record_replan(self.engagement_id)
+                except Exception:  # noqa: BLE001 - telemetry is non-fatal
+                    logger.debug("Could not record verification replan metric")
+
             try:
                 execution = self.execute_adaptive_plan(
                     plan=decision.revised_plan,
@@ -3021,6 +3054,39 @@ class Orchestrator:
                 logger.debug(
                     "Verification intelligence recording skipped: %s", intel_err
                 )
+        feedback = getattr(self, "metrics_feedback", None)
+        if feedback is not None:
+            for candidate in to_verify:
+                try:
+                    verification = candidate.get("verification")
+                    verified = candidate.get("_verified") is True or (
+                        isinstance(verification, dict)
+                        and verification.get("verified") is True
+                    )
+                    raw_status = str(
+                        candidate.get("verification_status")
+                        or candidate.get("status")
+                        or ""
+                    ).lower()
+                    if verified or raw_status in {
+                        "confirmed",
+                        "verified",
+                        "reproduced",
+                        "success",
+                    }:
+                        outcome = "verified"
+                    elif raw_status in {
+                        "rejected",
+                        "failed",
+                        "not_reproduced",
+                        "false_positive",
+                    }:
+                        outcome = "not_reproduced"
+                    else:
+                        outcome = "inconclusive"
+                    feedback.record_verification(self.engagement_id, outcome)
+                except Exception:  # noqa: BLE001 - telemetry is non-fatal
+                    logger.debug("Could not record verification outcome metric")
 
         logger.info(
             "Verification: %d/%d HTTP-verified, %d pending Playwright (threshold=%d, max=%d)",

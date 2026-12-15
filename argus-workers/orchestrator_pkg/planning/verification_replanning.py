@@ -179,6 +179,7 @@ class VerificationReplanController:
         planner_notifier: Callable[[VerificationEvent, WorkflowPlan | None], Any] | None = None,
         policy_gate: Callable[[str, str, str], bool] | None = None,
         scope_check: Callable[[str], bool] | None = None,
+        metrics_feedback: Any | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.planner = planner
@@ -197,6 +198,7 @@ class VerificationReplanController:
         self.planner_notifier = planner_notifier
         self.policy_gate = policy_gate
         self.scope_check = scope_check
+        self.metrics_feedback = metrics_feedback
         self._clock = clock or time.monotonic
         self._started = self._clock()
 
@@ -278,6 +280,31 @@ class VerificationReplanController:
             alternatives.append(task)
         if not alternatives:
             return None, "no valid alternative approach available"
+
+        # Metrics are advice only: choose the historically stronger candidate
+        # when available, but keep every alternative in the plan and let the
+        # executor's unchanged policy/scope gates authorize each task.
+        if self.metrics_feedback is not None and len(alternatives) > 1:
+            try:
+                chosen = self.metrics_feedback.choose_tool(
+                    [task.tool_name for task in alternatives],
+                    self.engagement_id,
+                )
+                if chosen:
+                    indexed = list(enumerate(alternatives))
+                    ordered = sorted(
+                        indexed,
+                        key=lambda item: (
+                            0 if item[1].tool_name == chosen else 1,
+                            item[1].priority,
+                            item[0],
+                        ),
+                    )
+                    alternatives = [task for _index, task in ordered]
+                    for position, task in enumerate(alternatives):
+                        task.priority = position
+            except Exception as exc:  # noqa: BLE001 - advice never blocks a replan
+                logger.debug("Metrics tool selection skipped: %s", exc)
 
         replan_number = self.replan_count + 1
         new_phase = TestingPhase(
@@ -614,6 +641,7 @@ class VerificationReplanController:
             budget=budget,
             findings_parser=findings_parser,
             evidence_recorder=evidence_recorder,
+            metrics_feedback=self.metrics_feedback,
         )
         result = executor.run(decision.revised_plan)
         self.mark_plan_attempted(decision)

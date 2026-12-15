@@ -49,6 +49,7 @@ class ReportGenerationService:
             "spec_coverage",
             "graph_intelligence",
             "intelligence_plan",
+            "metrics_snapshot",
         ):
             if key in intelligence:
                 report_data[key] = intelligence[key]

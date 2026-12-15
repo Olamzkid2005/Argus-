@@ -342,18 +342,22 @@ class TestRunVerification:
             "targets": {"authorized_domains": ["app.example.com"]},
         }
         monkeypatch = pytest.MonkeyPatch()
+        import importlib
+
+        policy_module = importlib.import_module("runtime.engagement_policy")
+        scope_module = importlib.import_module("tools.scope_validator")
         monkeypatch.setattr(
-            "runtime.engagement_policy._read_policy_document",
+            policy_module,
+            "_read_policy_document",
             lambda _engagement_id: doc,
         )
         monkeypatch.setattr(
-            "tools.scope_validator.build_execution_scope_validator",
+            scope_module,
+            "build_execution_scope_validator",
             lambda _engagement_id: SimpleNamespace(validate_target=lambda _t: None),
         )
         monkeypatch.setenv("ARGUS_ADAPTIVE_ARTIFACT_DIR", str(tmp_path))
-        from runtime.engagement_policy import clear_policy_cache
-
-        clear_policy_cache()
+        policy_module.clear_policy_cache()
         return orch, monkeypatch
 
     def test_failed_verification_executes_revised_plan_automatically(self, tmp_path):
