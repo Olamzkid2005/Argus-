@@ -228,6 +228,7 @@ def validate_record(
     record: dict[str, Any],
     *,
     engagement_id: str,
+    finding_id: str | None = None,
     tenant_id: str = "",
     proof_status: str,
     contract_id: str,
@@ -265,6 +266,16 @@ def validate_record(
             "the verification record belongs to a different engagement than "
             "the submission claims"
         )
+
+    if finding_id is not None:
+        record_finding = _value(record, "finding_id")
+        if not record_finding:
+            return "the verification record names no finding"
+        if record_finding != str(finding_id or "").strip():
+            return (
+                "the verification record belongs to a different finding than "
+                "the submission claims"
+            )
 
     record_status = _value(record, "proof_status").lower()
     if record_status != str(proof_status or "").strip().lower():
@@ -383,13 +394,13 @@ def validate_record(
     for artifact in _sequence(record.get("artifacts")):
         if isinstance(artifact, dict) and artifact.get("path"):
             persisted_refs.add(str(artifact["path"]))
+    if not persisted_refs:
+        return "the persisted verification captured no evidence reference"
     for ref in evidence_refs or []:
         if str(ref) not in persisted_refs:
             return (
                 f"evidence reference {ref!r} does not belong to the persisted "
                 "verification"
             )
-    if not persisted_refs:
-        return "the persisted verification captured no evidence reference"
 
     return None

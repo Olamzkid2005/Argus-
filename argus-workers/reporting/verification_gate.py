@@ -227,11 +227,18 @@ def _evaluate_record(
     engagement_id: str,
     evidence: dict,
     finding_refs: list[str],
-    evidence_ts: datetime | None,
     now: datetime,
     max_verification_age_days: int | None,
 ) -> tuple[list[str], list[str]]:
-    """Validate an authoritative verification result against the finding."""
+    """Validate an authoritative verification result against the finding.
+
+    Reuse the strict proof contract in ``spec.verification_authority`` so the
+    report gate and SPEC apply the same record-level checks: identity,
+    reproduction, completion, support, contract/verifier provenance, real-HTTP
+    attestation, authorization context, evidence ownership and timestamp.
+    """
+    from spec.verification_authority import validate_record
+
     reasons: list[str] = []
     if not isinstance(record, dict):
         return ["verification result is not a record"], []
@@ -242,44 +249,47 @@ def _evaluate_record(
         return reasons, invalid_refs
 
     record_engagement = str(record.get("engagement_id") or "").strip()
-    if engagement_id and record_engagement and record_engagement != engagement_id:
+    if not record_engagement:
+        reasons.append("verification result names no engagement")
+    elif not engagement_id or record_engagement != str(engagement_id).strip():
         reasons.append("verification result belongs to another engagement")
     record_finding = str(record.get("finding_id") or "").strip()
-    if finding_id and record_finding and record_finding != finding_id:
+    if not record_finding:
+        reasons.append("verification result names no finding")
+    elif not finding_id or record_finding != str(finding_id).strip():
         reasons.append("verification result belongs to another finding")
 
-    proof = _norm(record.get("proof_status") or record.get("verification_status"))
-    if proof != _norm(REPRODUCED_PROOF_STATUS) and proof not in CONFIRMED_CLAIMS:
-        reasons.append(
-            f"verification outcome is {proof.lower() or 'missing'}, not a reproduced finding"
-        )
-    if record.get("reproduced") is False:
-        reasons.append("verification did not reproduce the finding")
-    if record.get("completed") is False:
-        reasons.append("verification did not complete")
-    if record.get("supported") is False:
-        reasons.append("verification is not supported for this finding type")
-    if record.get("error"):
-        reasons.append("verification reported an error")
-    if record.get("blocked_reason"):
-        reasons.append("verification was blocked")
+    submitted_proof = str(evidence.get("proof_status") or "").strip().lower()
+    if not submitted_proof:
+        submitted_proof = REPRODUCED_PROOF_STATUS
+    record_error = validate_record(
+        record,
+        engagement_id=engagement_id,
+        finding_id=finding_id,
+        proof_status=submitted_proof,
+        contract_id=str(
+            evidence.get("verification_contract_id")
+            or evidence.get("contract_id")
+            or ""
+        ).strip(),
+        contract_version=str(
+            evidence.get("verification_contract_version")
+            or evidence.get("contract_version")
+            or ""
+        ).strip(),
+        verifier_id=str(evidence.get("verifier_id") or "").strip(),
+        verifier_version=str(evidence.get("verifier_version") or "").strip(),
+        evidence_refs=list(finding_refs),
+        verification_timestamp=str(
+            evidence.get("verification_timestamp") or ""
+        ).strip(),
+    )
+    if record_error:
+        reasons.append(record_error)
 
-    evidence_proof = _norm(evidence.get("proof_status"))
-    if proof in CONFIRMED_CLAIMS:
-        proof = _norm(REPRODUCED_PROOF_STATUS)
-    if evidence_proof and proof and evidence_proof != proof:
-        reasons.append("conflicting verification outcomes between finding and result")
-
-    if refs:
-        valid_record_refs = [ref for ref in refs if _valid_ref(ref)]
-        if finding_refs and not (set(valid_record_refs) & set(finding_refs)):
-            reasons.append(
-                "verification result does not reference the finding's evidence"
-            )
-    elif not finding_refs:
-        reasons.append("verification result contains no evidence reference")
-
-    record_ts = _record_timestamp(record) or evidence_ts
+    # The record's own timestamp must establish freshness; the finding's
+    # timestamp cannot compensate for a missing verification timestamp.
+    record_ts = _record_timestamp(record)
     if record_ts is None:
         reasons.append("verification result has no timestamp")
     else:
@@ -464,7 +474,6 @@ def evaluate_finding_verification(
                     engagement_id=engagement_id,
                     evidence=evidence,
                     finding_refs=refs,
-                    evidence_ts=evidence_ts,
                     now=current,
                     max_verification_age_days=max_verification_age_days,
                 )

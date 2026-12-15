@@ -51,15 +51,35 @@ def _verified_finding(**overrides) -> dict:
     return finding
 
 
+def _record_evidence(**overrides) -> dict:
+    package = {
+        "proof_status": "reproduced",
+        "contract_id": "stored-xss-execution",
+        "contract_version": "1.0.0",
+        "verifier_id": "xss.StoredXSSVerifier",
+        "verifier_version": "1.0.0",
+        "real_http": True,
+        "reproduced": True,
+    }
+    package.update(overrides)
+    return package
+
+
 def _record_for(finding_id: str, evidence_refs: list[str], **overrides) -> dict:
     record = {
         "finding_id": finding_id,
         "engagement_id": "eng-1",
+        "contract_id": "stored-xss-execution",
+        "contract_version": "1.0.0",
+        "verifier_id": "xss.StoredXSSVerifier",
+        "verifier_version": "1.0.0",
         "proof_status": "reproduced",
         "reproduced": True,
         "completed": True,
         "supported": True,
         "evidence_refs": list(evidence_refs),
+        "evidence": _record_evidence(),
+        "authorization_context": {"authorized": True},
         "created_at": "2026-12-12T00:00:00Z",
     }
     record.update(overrides)
@@ -195,16 +215,9 @@ def test_associated_verification_result_is_validated():
     def lookup(**kwargs):
         assert kwargs["finding_id"] == "finding-9"
         assert kwargs["verification_result_id"] == "vr-1"
-        return {
-            "finding_id": "finding-9",
-            "engagement_id": "eng-1",
-            "proof_status": "reproduced",
-            "reproduced": True,
-            "completed": True,
-            "supported": True,
-            "evidence_refs": ["evidence/proof-response.txt"],
-            "created_at": "2026-12-12T00:00:00Z",
-        }
+        return _record_for(
+            "finding-9", ["evidence/proof-response.txt"], engagement_id="eng-1"
+        )
 
     result = evaluate_finding_verification(
         finding,
@@ -249,6 +262,128 @@ def test_verification_result_for_another_finding_or_engagement_is_rejected():
     assert any("another engagement" in reason for reason in reasons)
     assert any("another finding" in reason for reason in reasons)
     assert result["verification_gate"]["passed"] is False
+
+
+def test_authoritative_record_requires_reproduction_and_proof_identity():
+    finding = _verified_finding(id="finding-proof-1")
+    missing_reproduction = _record_for(
+        "finding-proof-1", ["evidence/proof-response.txt"], reproduced=None
+    )
+    result = evaluate_finding_verification(
+        finding,
+        engagement_id="eng-1",
+        verification_lookup=lambda **kwargs: missing_reproduction,
+        evidence_checker=lambda refs: [],
+        now=NOW,
+    )
+    assert result["verification_state"] == "unverified"
+    assert any(
+        "reproduction" in reason
+        for reason in result["verification_gate"]["reasons"]
+    )
+
+    missing_auth = _record_for(
+        "finding-proof-1",
+        ["evidence/proof-response.txt"],
+        authorization_context={},
+    )
+    result = evaluate_finding_verification(
+        finding,
+        engagement_id="eng-1",
+        verification_lookup=lambda **kwargs: missing_auth,
+        evidence_checker=lambda refs: [],
+        now=NOW,
+    )
+    assert result["verification_state"] == "unverified"
+    assert any(
+        "authorization context" in reason
+        for reason in result["verification_gate"]["reasons"]
+    )
+
+    mismatched_contract = _record_for(
+        "finding-proof-1",
+        ["evidence/proof-response.txt"],
+        contract_id="reflected-xss-execution",
+        evidence=_record_evidence(contract_id="reflected-xss-execution"),
+    )
+    result = evaluate_finding_verification(
+        finding,
+        engagement_id="eng-1",
+        verification_lookup=lambda **kwargs: mismatched_contract,
+        evidence_checker=lambda refs: [],
+        now=NOW,
+    )
+    assert result["verification_state"] == "unverified"
+    assert any(
+        "contract_id" in reason for reason in result["verification_gate"]["reasons"]
+    )
+
+
+def test_authoritative_record_requires_own_evidence_and_identities():
+    finding = _verified_finding(id="finding-proof-2")
+    no_record_refs = _record_for("finding-proof-2", [])
+    result = evaluate_finding_verification(
+        finding,
+        engagement_id="eng-1",
+        verification_lookup=lambda **kwargs: no_record_refs,
+        evidence_checker=lambda refs: [],
+        now=NOW,
+    )
+    assert result["verification_state"] == "unverified"
+    assert any(
+        "no evidence reference" in reason
+        for reason in result["verification_gate"]["reasons"]
+    )
+
+    missing_finding = _record_for(
+        "finding-proof-2", ["evidence/proof-response.txt"]
+    )
+    missing_finding["finding_id"] = None
+    result = evaluate_finding_verification(
+        finding,
+        engagement_id="eng-1",
+        verification_lookup=lambda **kwargs: missing_finding,
+        evidence_checker=lambda refs: [],
+        now=NOW,
+    )
+    assert result["verification_state"] == "unverified"
+    assert any(
+        "names no finding" in reason
+        for reason in result["verification_gate"]["reasons"]
+    )
+
+    missing_engagement = _record_for(
+        "finding-proof-2", ["evidence/proof-response.txt"]
+    )
+    missing_engagement["engagement_id"] = None
+    result = evaluate_finding_verification(
+        finding,
+        engagement_id="eng-1",
+        verification_lookup=lambda **kwargs: missing_engagement,
+        evidence_checker=lambda refs: [],
+        now=NOW,
+    )
+    assert result["verification_state"] == "unverified"
+    assert any(
+        "names no engagement" in reason
+        for reason in result["verification_gate"]["reasons"]
+    )
+
+    no_record_timestamp = _record_for(
+        "finding-proof-2", ["evidence/proof-response.txt"]
+    )
+    no_record_timestamp["created_at"] = None
+    result = evaluate_finding_verification(
+        finding,
+        engagement_id="eng-1",
+        verification_lookup=lambda **kwargs: no_record_timestamp,
+        evidence_checker=lambda refs: [],
+        now=NOW,
+    )
+    assert result["verification_state"] == "unverified"
+    assert any(
+        "timestamp" in reason for reason in result["verification_gate"]["reasons"]
+    )
 
 
 def test_partially_verified_finding_is_not_promoted():
