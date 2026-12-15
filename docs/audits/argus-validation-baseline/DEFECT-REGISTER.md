@@ -35,6 +35,24 @@ keeps exit code 3. The real-restart test found that SQLite dropped
 `verificationResult` and `evidence`; both are now persisted and migrated. See
 section 10 of the remediation report for exact tests and remaining limits.
 
+**Phase 12.3 update (branch `phase-12.3/resume-integrity`):** degradation
+history is now durable and structured across real process restarts in both
+Python and TypeScript. Python replaces the fresh-run assumption with explicit
+start/restore ledger semantics, records critical LLM fallback and verification
+degradation, non-critical capability/tool omissions and phase failures/skips,
+persists the ledger in checkpoints after auto-verify, and restores it on resume.
+TypeScript restores and persists the ledger with stable ids, canonical
+criticality and non-downgrade dedupe; a missing or corrupt ledger becomes an
+explicit non-critical evidence limitation, never a clean result. The TypeScript
+resume lifecycle now has one outer cleanup guard covering connect through
+finalization, with one disconnect on every path and `FAILED` recorded when the
+store is available. A real pre-Phase-12.2 SQLite migration test proves additive
+columns, unchanged legacy rows, proof persistence on a legacy finding and safe
+repeated migration. Scenarios A–E have direct tests; see section 11 of the
+remediation report for exact commands and limits. Full Python and TypeScript
+suites were attempted but did not complete; DEF-014 remains open, and DEF-002,
+DEF-006 and DEF-007 are unchanged.
+
 ## DEF-001 — A failed LLM call is reported as a completed assessment
 
 | Field | Value |

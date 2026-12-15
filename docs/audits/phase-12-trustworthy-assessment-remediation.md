@@ -313,3 +313,117 @@ unknown.
   remains open), the real-restart fixture uses a test-double worker/executor
   (no live scanner), and resume setup writes before the guarded teardown are
   still unguarded.
+
+---
+
+# Phase 12.3 — Resume integrity and durable degradation history
+
+Date: 2026-12-15. Branch: `phase-12.3/resume-integrity`, created from the
+reviewed Phase 12.2 HEAD `8b00aa2ba6361dbb1b243e1bcd4564fdbe59681c`. Base
+`master` remains `c67024c59b3a7bf353d172df21e8c835361a5518` (unchanged). Phase
+12/12.1/12.2 history above is kept intact.
+
+## 11.1 Defect-by-defect status
+
+| Review item | Status | Root cause and fix | Regression proof |
+|---|---|---|---|
+| P0 Python fresh-run assumption after restart | **FIXED** | `reset_llm_degradation()` cleared all historical degradation signal at the start of `cmd_resume`. `assessment_outcome.py` now keeps a durable structured ledger with deterministic `deg-<sha256>` ids, explicit canonical categories/criticality (`llm` and `verification` critical; capability omission, missing tools, skipped/partial phases and ledger issues non-critical), explicit `start_degradation_ledger()` / `restore_degradation_ledger()`, and record functions for LLM fallback, verification degradation, tool unavailability, capability omission and failed/denied/skipped/partial phases. The ledger is saved in Python checkpoints after auto-verify and adaptive-plan omission recording. `cmd_assess` starts a fresh ledger scoped to the new engagement; `cmd_resume` restores the checkpoint ledger and adds current missing tools without deleting history. `decide_outcome(degradation_ledger=...)` uses the stored reason and criticality; a restored LLM snapshot is rebuilt from the LLM ledger entries so fresh and resumed outcomes are identical. `reset_llm_degradation()` remains as a legacy clearing entry point for existing tests. | `tests/test_phase123_resume_integrity.py`: cross-process LLM fallback (A), verification degradation (B), capability omission (C), checkpoint contains ledger, dedupe/criticality/reason preservation, fresh-vs-resumed outcome equality, missing/corrupt state limitations. `tests/test_phase122_outcome_consistency.py`, `test_phase121_outcome_integrity.py`, `test_phase12_outcome_contract.py` still pass. |
+| P0 Python verification degradation not recorded | **FIXED** | `_auto_verify_findings` now records a critical `verification` entry when the verifier raises for a candidate (and when verification is unavailable/fails), retaining the exception text. `_run_phases` moves the completed-phase checkpoint write after auto-verify, adaptive-plan capability-omission recording and hypothesis post-processing, so a hard crash after the phase cannot lose those entries. Adaptive-plan coverage gaps become `capability-missing` entries with the original reason. | Scenario B child process: after a hard crash and real SQLite reopen, the checkpoint has one critical verification entry and the resumed engagement is `DEGRADED` (exit 2) with `verification_degraded`. Scenario C: capability omission remains `COMPLETED_WITH_GAPS`, exit 0, with the exact capability reason. |
+| P0 TypeScript durable degradation history | **FIXED** | New `src/argus/engagement/degradation-ledger.ts` defines structured entries with deterministic ids, canonical classification, dedupe without critical downgrade/escalation, restoration that salvages valid entries, and explicit non-critical `degradation-ledger-missing` / `degradation-ledger-corrupt` limitation entries for absent or corrupt state. `checkpoint.ts` persists `degradationLedger` (default `[]` for new checkpoints so non-ledger fixtures stay clean). `workflow-runner.ts` records structured entries for planner omissions, pre-flight/phase failures, blitz, LLM fallback, verification-stage failure and partial/skipped phases, and writes the ledger at phase boundaries. `completion-gate.ts` classifies criticality from the structured ledger first. `commands/resume.ts` restores and audits the ledger, passes it to the gate, and persists it at replan and final boundaries. | `test/argus/integration/degradation-restart.test.ts` (A/B/C across real SQLite and separate Bun processes), `test/argus/unit/engagement/degradation-ledger.test.ts` (missing/corrupt/dedupe/no downgrade or escalation/reason preservation), and new `resume-outcome-consistency.test.ts` cases for legacy missing and corrupt ledgers. |
+| P0 TypeScript resume cleanup guard | **FIXED** | `commands/resume.ts` now has one outer `try/catch/finally` and one authoritative `disconnectOnce()` covering connect (including partial connect failure), worker tool discovery, executor construction/`loadGates`, store reads/writes, `RESUME_START`, `RUNNING` status transition, phase-record persistence, execution, finalization and the `startIndex === -1` path. Original execution errors are kept ahead of cleanup/persistence errors; the engagement is persisted `FAILED` when the store is available; the already-completed path reports disconnect failure rather than claiming success. | `test/argus/integration/resume-setup-cleanup.test.ts` (11 tests): every setup failure point disconnects exactly once, keeps the original error visible, and records `FAILED`; already-completed disconnect failure reports failure. Existing `resume-teardown.test.ts`, `resume-flow.test.ts`, `resume-readonly-retry.test.ts`, `resume-outcome-consistency.test.ts` pass. |
+| P2 old-schema SQLite migration | **FIXED / PROVEN** | Added a realistic raw pre-Phase-12.2 SQLite fixture (root engagements row with `storage_version=2`; per-engagement `findings` without `verification_result`/`evidence`; `phases` without `continuity_id`). Opening it through the real `EngagementStore` runs the additive column migrations; existing row IDs and fields remain unchanged. A legacy finding is updated with verification proof and evidence, closed and reopened: migration runs again safely and the proof survives. | `test/argus/integration/legacy-schema-migration.test.ts`: columns added, rows/IDs/fields unchanged, legacy finding accepts proof, close/reopen retains proof, repeated migration safe. |
+
+### Scenarios A–E
+
+- **A — LLM fallback survives restart:** proven in Python and TypeScript with separate processes and real SQLite; resumed outcome is `DEGRADED` with `llm_unavailable`/`llm: ...` and the original HTTP 403 reason, not `COMPLETED`.
+- **B — verification degradation survives restart:** proven in Python and TypeScript; the pre-crash checkpoint carries the critical verification entry and the resumed outcome is `DEGRADED`.
+- **C — capability omission stays `COMPLETED_WITH_GAPS`:** proven in Python and TypeScript; one non-critical `capability-missing` entry keeps the original reason and the outcome is `COMPLETED_WITH_GAPS` (Python exit 0), never `DEGRADED` or `COMPLETED`.
+- **D — resume setup failure disconnects once:** proven by the 11 TypeScript setup-cleanup tests and existing teardown tests; every failure path disconnects exactly once and reports the original failure.
+- **E — legacy DB upgrade:** proven by the real old-schema SQLite migration test above.
+
+## 11.2 Files changed
+
+Python (`argus-workers/`):
+- `assessment_outcome.py`: durable structured degradation ledger, canonical
+  classification, restore/missing/corrupt evidence limitations, record APIs,
+  ledger-aware `decide_outcome`.
+- `cli/_local_mode.py`: records capability omissions, phase failures/skips/
+  denials/partial status and verification degradation; persists the ledger in
+  checkpoints after post-phase processing.
+- `cli/cmd/assess.py`: starts a fresh engagement-scoped ledger and records
+  missing startup tools.
+- `cli/cmd/resume.py`: restores the checkpoint ledger (missing/corrupt becomes
+  a limitation), adds current missing tools, and passes the ledger to both
+  outcome decisions.
+- `tests/test_phase123_resume_integrity.py` (new), `tests/fixtures/degradation_restart_child.py` (new).
+
+TypeScript (`Argus-Tui/packages/opencode/`):
+- `src/argus/engagement/degradation-ledger.ts` (new).
+- `src/argus/engagement/checkpoint.ts` (optional durable ledger field; new
+  checkpoints default to `[]`).
+- `src/argus/engagement/completion-gate.ts` (structured criticality and gaps).
+- `src/argus/workflow-runner.ts` (structured recording and phase-boundary
+  checkpoint persistence, including verification-stage failure).
+- `src/argus/commands/resume.ts` (ledger restore/persistence and the single
+  outer cleanup guard).
+- `test/argus/integration/degradation-restart.test.ts` (new),
+  `test/argus/integration/fixtures/degradation-restart-child.ts` (new),
+  `test/argus/integration/resume-setup-cleanup.test.ts` (new),
+  `test/argus/integration/legacy-schema-migration.test.ts` (new),
+  `test/argus/unit/engagement/degradation-ledger.test.ts` (new),
+  `test/argus/integration/resume-outcome-consistency.test.ts` (missing/corrupt
+  ledger limitation cases).
+
+## 11.3 Commands executed and actual results
+
+Python (`argus-workers/`, venv via the existing untracked symlink):
+
+- `venv/bin/python -m pytest tests/test_phase123_resume_integrity.py -q -p no:cacheprovider --timeout=120` → **7 passed**.
+- `venv/bin/python -m pytest tests/test_phase12_outcome_contract.py tests/test_phase121_outcome_integrity.py tests/test_phase122_outcome_consistency.py tests/test_checkpoint_manager.py tests/test_sqlite_checkpoint.py tests/test_source_validation_integrity.py tests/test_phase123_resume_integrity.py -q -p no:cacheprovider --timeout=120` → **118 passed**.
+- `venv/bin/python -m pytest tests/test_resume_scope_authorization.py tests/test_cli.py tests/test_cli_integration.py tests/test_lifecycle_cli.py tests/test_sqlite_backend.py tests/test_finding_repository.py tests/test_phase122_outcome_consistency.py tests/test_phase121_outcome_integrity.py tests/test_phase12_outcome_contract.py -q -p no:cacheprovider --timeout=120` → **187 passed, 1 skipped** (the existing destructive `.env` test), exit 0.
+
+TypeScript (`Argus-Tui/packages/opencode/`):
+
+- `bun run typecheck` → **exit 0**.
+- `bun test --timeout 60000 test/argus/unit/engagement test/argus/unit/workflow-runner-self-healing.test.ts test/argus/unit/workflow-runner.test.ts test/argus/integration/resume-setup-cleanup.test.ts test/argus/integration/degradation-restart.test.ts test/argus/integration/legacy-schema-migration.test.ts test/argus/integration/resume-outcome-consistency.test.ts test/argus/integration/resume-teardown.test.ts test/argus/integration/resume-flow.test.ts test/argus/integration/resume-readonly-retry.test.ts test/argus/integration/restart-resume-durability.test.ts test/argus/integration/evidence-restart.test.ts test/argus/unit/z-mocked/resume.test.ts` → **354 pass, 1 skip, 0 fail**, 1,076 expects across 25 files, exit 0.
+- The focused 4-file degradation/ledger/migration/setup run also passed: **20 pass, 0 fail**, 146 expects.
+
+Full suites:
+
+- Python full suite `venv/bin/python -m pytest -q -p no:cacheprovider --timeout=120` was started in the background with a 1,200 s bound; after about 5.5 minutes it was stopped at about 5% progress (the log showed three pre-existing `F` markers before the stop). No final summary was produced; exit `-15` (stopped), not a pass or fail count.
+- TypeScript full suite `bun test --timeout 60000` was started in the background with a 1,200 s bound; after about 5.5 minutes it had logged **110 pass, 0 fail, 1 skip** and was still running when stopped. No final summary was produced; exit `-15` (stopped).
+- No full-suite summary exists, so no full-suite pass count is claimed here. The focused suites above are the regression evidence for this phase; DEF-014 remains open.
+
+## 11.4 Remaining limitations
+
+- No live scanner worker or LLM provider is available on this host. The
+  cross-process tests use real SQLite, real CLI/runner/resume code and separate
+  processes, but the scanner/executor/LLM provider are test doubles. This proves
+  persistence, classification and restart semantics, not live tool accuracy.
+- Full Python and TypeScript suites remain incomplete in this pass; known
+  pre-existing Python failures (DEF-014) and any regressions outside the
+  focused 25-file TypeScript set are not proven clean.
+- Python verification degradation is recorded when the verifier is unavailable
+  or raises; no live successful verification target was available.
+- DEF-002 (app-logic coverage), DEF-006 (port/host scope), DEF-007 (full
+  tool-health mapping) and DEF-014 remain open and unchanged in scope.
+- The migration proof is for SQLite (the required local store); PostgreSQL
+  migrations were not exercised.
+
+## 11.5 Git state and merge recommendation
+
+- Branch: `phase-12.3/resume-integrity`, created from the reviewed Phase 12.2
+  HEAD `8b00aa2ba6361dbb1b243e1bcd4564fdbe59681c`.
+- Base: `master` at `c67024c59b3a7bf353d172df21e8c835361a5518` (unchanged).
+- Code and test commit: `5c52c609`.
+- This documentation is a follow-up commit on the same branch; the branch was
+  pushed after the final checks.
+- Working tree: clean after the commits, except the untracked
+  `argus-workers/venv` symlink.
+- Merge recommendation: **READY FOR REVIEW** — durable degradation history
+  across restarts and the resume cleanup lifecycle are proven by focused
+  real-process/real-store tests, and typecheck plus focused Python/TypeScript
+  suites pass. It is not `READY FOR MERGE` because the full Python and
+  TypeScript suites did not complete in this pass (DEF-014 remains open) and
+  the cross-process fixtures use test-double workers/LLM providers rather than
+  live scanners.
