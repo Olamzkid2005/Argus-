@@ -23,6 +23,29 @@ class ProtocolError(ValueError):
     """A protocol/contract violation; no durable state may change."""
 
 
+class WorkerTransportError(ProtocolError):
+    """The worker transport failed (broken channel, malformed/truncated reply)."""
+
+    def __init__(
+        self, message: str, *, stderr: str = "", exit_code: int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.stderr = stderr
+        self.exit_code = exit_code
+
+
+class WorkerCrashedError(WorkerTransportError):
+    """The worker process exited before it could answer the request."""
+
+
+class WorkerTimeoutError(TimeoutError):
+    """The worker did not answer before the request timeout."""
+
+    def __init__(self, message: str, *, stderr: str = "") -> None:
+        super().__init__(message)
+        self.stderr = stderr
+
+
 class ResultRejected(ProtocolError):
     """The worker explicitly returned ``accepted=false``."""
 

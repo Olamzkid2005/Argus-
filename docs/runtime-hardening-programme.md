@@ -99,3 +99,19 @@ No PostgreSQL migration was needed for P1.1: state uses existing
   tests/test_checkpoint_manager.py tests/test_sqlite_checkpoint.py
   tests/test_postgres_engagement_resume.py` (53 passed), including real
   PostgreSQL fallback after a tampered newest row.
+
+## P1.4 — Worker-crash integration test
+
+- `control_plane/worker_bridge.py` captures bounded stderr diagnostics and
+  raises typed `WorkerCrashedError` / `WorkerTimeoutError` / `WorkerTransportError`
+  failures for exited workers, timeouts, malformed replies and broken channels.
+- `ControlPlaneDispatcher` marks a crashed/timed-out worker unhealthy, records
+  the failure on the task, fails explore/bootstrap without fabricating a
+  conclusion, and `PostgresControlPlaneStore` allows a released bootstrap
+  reservation to be retried without duplicating the completed task.
+- Regression tests: `tests/test_worker_crash_integration.py` (4 passed) use
+  real child processes and a real PostgreSQL control plane: malformed reply,
+  broken channel, timeout and a SIGKILL mid-bootstrap with diagnostics,
+  healthy fencing, retry on a restarted process and duplicate-prevention.
+  `tests/test_worker_crash_integration.py tests/test_control_plane_bridge.py`
+  passed (14 tests).
