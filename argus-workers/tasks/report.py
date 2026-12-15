@@ -614,6 +614,11 @@ def generate_compliance_report(
             )
 
             findings = [dict(row) for row in cursor.fetchall()]
+            from reporting.verification_gate import gate_report_findings
+
+            # Report-time verification gate: unproven claims are not published
+            # as confirmed in compliance reports (P0.2).
+            findings = gate_report_findings(findings, engagement_id=engagement_id)
 
             # Generate compliance report
             generator = ComplianceReportGenerator()
@@ -766,6 +771,10 @@ def generate_full_report(
                 (engagement_id,),
             )
             findings = [dict(row) for row in cursor.fetchall()]
+            from reporting.verification_gate import gate_report_findings
+
+            # Report-time verification gate for the full HTML audit report.
+            findings = gate_report_findings(findings, engagement_id=engagement_id)
 
             # 3a. Generate SBOM from dependency findings (gated)
             # Gap 12.2: Only generate SBOM when dependency/SBOM-related findings

@@ -305,6 +305,16 @@ def cmd_report(args: argparse.Namespace) -> int:
             logger.error("Compliance report generation failed: %s", e)
             return 1
 
+    # Report-time verification gate: every format below receives gated rows,
+    # so no export path can present an unproven claim as confirmed (P0.2).
+    from reporting.verification_gate import gate_report_findings
+    from reporting.verification_gate import (
+        verification_summary as _verification_summary,
+    )
+
+    findings = gate_report_findings(findings, engagement_id=args.engagement_id)
+    verification_counts = _verification_summary(findings)
+
     fmt = (args.format or "json").lower()
 
     if fmt in ("html", "pdf"):
@@ -322,6 +332,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                 severity_breakdown=severity_breakdown,
                 executive_summary=summary.get("executive_summary", "") if summary else "",
                 threat_footprint=footprint,
+                engagement_id=args.engagement_id,
             )
         else:  # pdf
             from reporting.pdf_report import render_pdf_report
@@ -333,6 +344,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                 severity_breakdown=severity_breakdown,
                 executive_summary=summary.get("executive_summary", "") if summary else "",
                 threat_footprint=footprint,
+                engagement_id=args.engagement_id,
             )
 
         from reporting.exporter import save_report
@@ -354,6 +366,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             "engagement_id": args.engagement_id,
             "generated_at": time.time(),
             "total_findings": total,
+            "verification_summary": verification_counts,
             "summary": summary,
             "findings": findings,
         }
@@ -379,10 +392,17 @@ def cmd_report(args: argparse.Namespace) -> int:
                 title = f.get("title") or f.get("finding_type") or "Unknown"
                 endpoint = f.get("endpoint") or "N/A"
                 desc = f.get("description") or ""
+                state = str(f.get("reported_status") or "unverified").upper()
                 md_lines.append(f"### {i}. [{sev}] {title}")
+                md_lines.append(f"**Verification:** {state}")
                 md_lines.append(f"**Endpoint:** {endpoint}")
                 if desc:
                     md_lines.append(f"**Description:** {desc}")
+                refs = f.get("verification_evidence_refs") or []
+                if refs:
+                    md_lines.append(
+                        "**Evidence references:** " + ", ".join(str(r) for r in refs)
+                    )
                 md_lines.append("")
 
             content = "\n".join(md_lines)

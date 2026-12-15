@@ -104,6 +104,7 @@ class TestingPhase:
     tools: list[ToolTask] = field(default_factory=list)
     triggers: list[str] = field(default_factory=list)
     depends_on: list[str] = field(default_factory=list)
+    objective_id: str = ""
 
 
 @dataclass
@@ -655,12 +656,14 @@ class AdaptiveWorkflowPlanner:
                 # Call tools_fn with the original recon_context stored on plan
                 tools = phase_def.tools_fn(self._last_recon_context) if self._last_recon_context else []
 
+                valid_triggers = [t for t in phase_def.triggers if t in def_map]
                 triggered = TestingPhase(
                     name=trigger_name,
                     description=f"Follow-up from {completed_phase_name} (triggered by findings)",
                     activation_reason=f"triggered by findings in '{completed_phase_name}'",
                     order=(completed.order + 5) if completed is not None else 5,
                     tools=tools,
+                    triggers=valid_triggers,
                     depends_on=[completed_phase_name],
                 )
                 new_phases.append(triggered)

@@ -248,11 +248,10 @@ class LLMClient:
 
             if not _known_prefix:
                 logger.warning(
-                    "LLM API key prefix '%s...' does not match any known provider pattern "
+                    "LLM API key prefix does not match any known provider pattern "
                     "(sk-or-, sk-proj-, sk-, AIzaSy, AQ., sk-ant-). "
                     "Set LLM_PROVIDER and LLM_API_URL explicitly if the auto-detected "
                     "provider '%s' is incorrect.",
-                    self.api_key[:8],
                     self.provider,
                 )
         elif not self.api_key:

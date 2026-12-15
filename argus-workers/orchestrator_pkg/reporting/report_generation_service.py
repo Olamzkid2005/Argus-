@@ -39,12 +39,32 @@ class ReportGenerationService:
     # Public API
     # ------------------------------------------------------------------
 
-    def generate(self, job: dict) -> dict:
+    @staticmethod
+    def _merge_intelligence(
+        report_data: dict, intelligence: dict | None
+    ) -> dict:
+        if not isinstance(intelligence, dict):
+            return report_data
+        for key in (
+            "spec_coverage",
+            "graph_intelligence",
+            "intelligence_plan",
+            "metrics_snapshot",
+        ):
+            if key in intelligence:
+                report_data[key] = intelligence[key]
+        return report_data
+
+    def generate(
+        self, job: dict, *, intelligence: dict | None = None
+    ) -> dict:
         """Generate and persist the LLM report + SBOM.
 
         Args:
             job: The reporting job dict (expects keys ``scored_findings``,
                  ``synthesis``, ``target``, ``type``, ``repo_url``).
+            intelligence: Optional SPEC coverage and graph context blocks
+                produced by the engagement intelligence runtime.
 
         Returns:
             The report_data dict (may be empty if generation failed).
@@ -61,21 +81,32 @@ class ReportGenerationService:
                 "LLM client not available — skipping report generation for %s",
                 self.engagement_id,
             )
-            return {"goal_status": goal_status}
+            return self._merge_intelligence(
+                {"goal_status": goal_status}, intelligence
+            )
 
         report_data: dict = {"goal_status": goal_status}
+        report_data = self._merge_intelligence(report_data, intelligence)
         try:
             from database.repositories.report_repository import ReportRepository
             from llm_report_generator import LLMReportGenerator
             from llm_service import LLMService
+            from reporting.verification_gate import (
+                gate_report_findings,
+                verification_summary,
+            )
             from tasks.utils import load_recon_context
 
             recon_ctx = load_recon_context(self.engagement_id)
-            scored_findings = job.get("scored_findings", [])
+            scored_findings = gate_report_findings(
+                job.get("scored_findings", []),
+                engagement_id=self.engagement_id,
+            )
             synthesis = job.get("synthesis", {})
             llm_svc = LLMService(self.llm_client)
             generator = LLMReportGenerator(llm_svc)
             engagement_info = {
+                "engagement_id": self.engagement_id,
                 "target_url": job.get("target", ""),
                 "scan_type": job.get("type", ""),
             }
@@ -86,8 +117,10 @@ class ReportGenerationService:
                 recon_context=recon_ctx,
             )
             # generate_report returns its own dict; the goal status is ours and
-            # must survive it (D5).
+            # must survive it (D5). The intelligence blocks must survive too.
+            report_data = self._merge_intelligence(report_data, intelligence)
             report_data["goal_status"] = goal_status
+            report_data["verification_summary"] = verification_summary(scored_findings)
 
             # ── SBOM generation (non-fatal) ──
             sbom_json = self._generate_sbom(job)

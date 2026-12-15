@@ -130,6 +130,20 @@ class LLMService:
         """Check if the underlying LLM client is available for use."""
         return self._client is not None and self._client.is_available()
 
+    def _sanitise(self, text: object) -> str:
+        """Remove the configured API key and known secret patterns from text."""
+        value = str(text or "")
+        key = getattr(self._client, "api_key", None)
+        if isinstance(key, str) and len(key) >= 4:
+            value = value.replace(key, "[REDACTED]")
+        try:
+            from utils.logging_utils import redact_string
+
+            value = redact_string(value)
+        except Exception:  # noqa: BLE001 - redaction must not break a call
+            pass
+        return value
+
     def chat_json(
         self,
         system_prompt: str,
@@ -211,7 +225,7 @@ class LLMService:
                 if parsed is None:
                     logger.warning(
                         "LLM returned non-JSON response (%.200r...), using fallback",
-                        response_text,
+                        self._sanitise(response_text)[:200],
                     )
                     return self._fallback(
                         "JSON parse error: no JSON object recovered"
@@ -239,17 +253,19 @@ class LLMService:
                     )
                 return parsed
             except ValueError as e:
+                reason = self._sanitise(e)
                 logger.warning(
                     "LLM returned non-JSON response (%.200r...), using fallback: %s",
-                    response_text,
-                    e,
+                    self._sanitise(response_text)[:200],
+                    reason,
                 )
-                return self._fallback(f"JSON parse error: {e}")
+                return self._fallback(f"JSON parse error: {reason}")
 
         except Exception as e:
-            slog.llm_result("Failed: %s", e)
-            logger.warning("LLM call failed: %s", e)
-            return self._fallback(str(e))
+            reason = self._sanitise(e)
+            slog.llm_result("Failed: %s", reason)
+            logger.warning("LLM call failed: %s", reason)
+            return self._fallback(reason)
 
     @staticmethod
     def _extract_json(response_text: str) -> dict | list | None:
@@ -336,6 +352,8 @@ class LLMService:
     def _fallback(self, reason: str) -> dict:
         """Single fallback response for all callers."""
         from utils.logging_utils import ScanLogger
+
+        reason = self._sanitise(reason)
 
         # Phase 12 / DEF-001: a fallback is placeholder output, not analysis.
         # Record it so the run outcome cannot report full success.

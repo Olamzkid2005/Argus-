@@ -485,6 +485,13 @@ class ReActAgent:
         self.engagement_state = engagement_state
         # Fallback history list when EngagementState is not provided
         self.history: list[dict] = []
+        # Automatic context compaction state (P2.2). Optional state injected by
+        # the orchestrator (scope, SPEC, graphs) is preserved verbatim.
+        self._context_compaction_manager = None
+        self._compacted_context_summary: str = ""
+        self._last_compaction_error: str = ""
+        self._compaction_state: dict[str, Any] = {}
+        self._task_objective: str = ""
         self._phase = phase
         self._mode = mode
         self._candidate_list = None
@@ -941,6 +948,112 @@ class ReActAgent:
         result += "\n".join(parts)
         return result
 
+    def _build_context_compaction_state(self, task: str) -> dict[str, Any]:
+        """Structured state that automatic compaction must preserve."""
+        state = dict(self._compaction_state or {})
+        state.setdefault("objective", task or self._task_objective)
+        if not state.get("authorized_scope") and self.engagement_id:
+            try:
+                from tools.effective_scope import resolve_effective_scope
+
+                state["authorized_scope"] = resolve_effective_scope(
+                    self.engagement_id
+                ).reference()
+            except Exception:
+                state.setdefault("authorized_scope", {})
+        else:
+            state.setdefault("authorized_scope", {})
+        state.setdefault("policy_constraints", {})
+        state.setdefault("current_task", task or self._task_objective)
+        state.setdefault("current_state", self._phase)
+        findings = state.get("findings")
+        if findings is None:
+            findings = []
+            engagement_state = self.engagement_state
+            raw_findings = getattr(engagement_state, "findings", None)
+            if isinstance(raw_findings, list):
+                findings = [
+                    f for f in raw_findings if isinstance(f, dict)
+                ]
+            state["findings"] = findings
+        state.setdefault("decisions", [])
+        state.setdefault("evidence_refs", [])
+        state.setdefault("failed_approaches", [])
+        state.setdefault("successful_approaches", [])
+        state.setdefault("spec", {})
+        state.setdefault("asset_graph", {})
+        state.setdefault("investigation_graph", {})
+        state.setdefault("outstanding_questions", [])
+        state.setdefault("dependencies", [])
+        return state
+
+    def _maybe_compact_context(self, task: str) -> bool:
+        """Compact automatically before the usable context limit is reached.
+
+        Returns True when a compaction pass ran. Persistence failures are
+        recorded and logged (never reported as successful); the caller keeps
+        using the existing bounded context path.
+        """
+        if not self.engagement_id:
+            return False
+        from agent.context_compaction import ContextCompactionManager
+
+        if self._context_compaction_manager is None:
+            self._context_compaction_manager = ContextCompactionManager(
+                self.engagement_id,
+                max_context_tokens=LLM_AGENT_CONTEXT_MAX_TOKENS,
+            )
+        manager = self._context_compaction_manager
+        engagement_state = getattr(self, "engagement_state", None)
+        observations = getattr(engagement_state, "observations", None)
+        if (
+            _ff_enabled("ENGAGEMENT_STATE", default=False)
+            and engagement_state is not None
+            and isinstance(observations, list)
+        ):
+            # Canonical observations are the source of truth whenever the
+            # flag is enabled. The first compaction replaces ``history`` with a
+            # one-entry summary, so falling back to ``history`` here would make
+            # every later compaction ignore newly recorded observations.
+            entries = list(observations)
+        else:
+            entries = list(self.history)
+            if not entries and engagement_state is not None and isinstance(
+                observations, list
+            ):
+                entries = list(observations)
+        if not manager.should_compact(entries, extra_text=self.continuity_context):
+            return False
+        state = self._build_context_compaction_state(task)
+        state["tool_results"] = entries[-10:]
+        try:
+            outcome = manager.compact(entries, state)
+        except Exception as exc:  # noqa: BLE001 - keep the run alive, visibly
+            self._last_compaction_error = str(exc)
+            logger.error(
+                "Automatic context compaction failed for engagement %s: %s",
+                self.engagement_id,
+                exc,
+            )
+            return False
+        self._last_compaction_error = ""
+        self._compacted_context_summary = outcome.summary_text
+        # Replace the verbose turn history with the structured summary. The
+        # summary already carries bounded tool-result references and state.
+        self.history = [
+            {
+                "role": "system",
+                "content": outcome.summary_text,
+                "data": {
+                    "compacted": True,
+                    "compaction_count": outcome.context.compaction_count,
+                    "covered_message_count": outcome.context.covered_message_count,
+                },
+                "timestamp": time.time(),
+            }
+        ]
+        return True
+
     def get_context(self, max_tokens: int | None = None) -> str:
         """
         Build observation history string from tool results.
@@ -973,10 +1086,19 @@ class ReActAgent:
             and self.engagement_state is not None
             and hasattr(self.engagement_state, "get_context")
         ):
+            compacted = self._compacted_context_summary
+            if compacted:
+                compacted_tokens = estimate_tokens(compacted)
+                remaining = max(0, effective - compacted_tokens)
+                detail = self._engagement_state_context(remaining, budget)
+                return f"{compacted}\n\n{detail}" if detail else compacted
             return self._engagement_state_context(effective, budget)
 
         # Build cumulative summary from full history (Blocker 11 fix)
-        summary = self._summarize_historical_findings()
+        summary = (
+            self._compacted_context_summary
+            or self._summarize_historical_findings()
+        )
         summary_tokens = estimate_tokens(summary)
 
         recent = self.history[-6:]  # last 6 entries (up from 5)
@@ -3013,6 +3135,7 @@ Based on these findings, what capabilities should the next phase use?
         slog.phase_header(f"AGENT RUN: {task[:80]}")
         if _reset_history:
             self.history = []
+        self._task_objective = str(task or "")
         # Extract and store adaptive plan text from initial context
         if initial_context:
             self._adaptive_plan_text = initial_context.get("adaptive_plan", "")
@@ -3166,6 +3289,9 @@ Based on these findings, what capabilities should the next phase use?
             # baseline for the agent's own reasoning. They authorize nothing:
             # the action still passes scope validation and the policy gate.
             self._spec_recall(task, initial_target)
+
+            # Automatic context compaction before the provider window is full.
+            self._maybe_compact_context(task)
 
             action = self.plan_next_action(
                 task,

@@ -30,6 +30,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agent.continuity_compactor import (
+    CompactionNotNeeded,
+    CompactionResult,
     CompactionSnapshotStore,
     ContinuityCompactor,
     get_snapshot_store,
@@ -419,6 +421,35 @@ class ContinuitySession:
             snapshot_problems=snapshot_problems,
             invalidation_complete=invalidation_complete,
         )
+
+    def maybe_compact(
+        self,
+        *,
+        scope_reference: dict | None = None,
+        force: bool = False,
+    ) -> CompactionResult | None:
+        """Compact the journal automatically once its threshold is reached.
+
+        Called after durable lifecycle writes. Returns None when there is
+        nothing to compact yet; persistence/validation failures propagate so
+        the caller cannot mistake a failed compaction for success.
+        """
+        engagement_id = self.identity.engagement_id
+        if not force and not self.compactor.should_compact(engagement_id):
+            return None
+        if scope_reference is None:
+            try:
+                scope_reference = self.scope_reference()
+            except Exception:
+                scope_reference = None
+        try:
+            return self.compactor.compact(
+                engagement_id,
+                scope_reference=scope_reference,
+                force=force,
+            )
+        except CompactionNotNeeded:
+            return None
 
     # -- lifecycle writes --
 

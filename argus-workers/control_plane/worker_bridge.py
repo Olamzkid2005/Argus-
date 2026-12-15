@@ -21,12 +21,18 @@ import shlex
 import subprocess
 import sys
 import threading
+from collections import deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Any
 
-from control_plane.contracts import ProtocolError
+from control_plane.contracts import (
+    ProtocolError,
+    WorkerCrashedError,
+    WorkerTimeoutError,
+    WorkerTransportError,
+)
 from control_plane.task_service import (
     EXECUTOR_METHODS,
     MAX_REQUEST_BYTES,
@@ -68,6 +74,9 @@ class MCPTaskBridge:
         self._cwd = str(cwd) if cwd is not None else None
         self._process: subprocess.Popen[str] | None = None
         self._lines: Queue[str | None] | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=200)
+        self._stderr_lock = threading.Lock()
         self._next_id = 0
         self._lock = threading.Lock()
 
@@ -138,12 +147,37 @@ class MCPTaskBridge:
 
     # ----- process lifecycle -----
 
+    def stderr_tail(self, max_chars: int = 4000) -> str:
+        """Bounded stderr diagnostics captured from the current worker process."""
+        with self._stderr_lock:
+            text = "".join(self._stderr_lines).strip()
+        return text[-max_chars:]
+
+    def _diagnostics(self) -> str:
+        thread = self._stderr_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
+        return self.stderr_tail()
+
+    def _pump_stderr(self, process: subprocess.Popen[str]) -> None:
+        stream = process.stderr
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                with self._stderr_lock:
+                    self._stderr_lines.append(line)
+        except (OSError, ValueError):
+            pass
+
     def _start(self) -> tuple[subprocess.Popen[str], Queue[str | None]]:
+        with self._stderr_lock:
+            self._stderr_lines.clear()
         process = subprocess.Popen(
             self.command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=None,
+            stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
             env=dict(os.environ, **self._env) if self._env else None,
@@ -160,6 +194,13 @@ class MCPTaskBridge:
         threading.Thread(
             target=_pump, name=f"mcp-task-bridge-{self.worker_id}", daemon=True
         ).start()
+        self._stderr_thread = threading.Thread(
+            target=self._pump_stderr,
+            args=(process,),
+            name=f"mcp-task-bridge-stderr-{self.worker_id}",
+            daemon=True,
+        )
+        self._stderr_thread.start()
         self._process = process
         self._lines = lines
         return process, lines
@@ -173,6 +214,8 @@ class MCPTaskBridge:
     def close(self) -> None:
         process, self._process = self._process, None
         self._lines = None
+        stderr_thread = self._stderr_thread
+        self._stderr_thread = None
         if process is None:
             return
         try:
@@ -187,6 +230,13 @@ class MCPTaskBridge:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=0.5)
+        try:
+            if process.stderr is not None:
+                process.stderr.close()
+        except OSError:
+            pass
 
     def __enter__(self) -> MCPTaskBridge:
         return self
@@ -234,42 +284,87 @@ class MCPTaskBridge:
                 process.stdin.write(message + "\n")
                 process.stdin.flush()
             except (BrokenPipeError, OSError, ValueError) as exc:
+                stderr = self._diagnostics()
                 self.close()
-                raise ProtocolError(f"{method} could not be sent: {exc}") from exc
+                raise WorkerTransportError(
+                    f"{method} could not be sent: {exc}"
+                    + (f"; worker stderr: {stderr}" if stderr else ""),
+                    stderr=stderr,
+                ) from exc
 
             try:
                 line = lines.get(timeout=self.timeout_seconds)
             except Empty:
+                stderr = self._diagnostics()
                 self.close()
-                raise TimeoutError(
+                raise WorkerTimeoutError(
                     f"{method} timed out after {self.timeout_seconds:g}s"
+                    + (f"; worker stderr: {stderr}" if stderr else ""),
+                    stderr=stderr,
                 ) from None
 
             if line is None:
+                try:
+                    exit_code = process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    exit_code = process.poll()
+                stderr = self._diagnostics()
                 self.close()
-                raise ProtocolError(f"{method}: worker exited before replying")
+                raise WorkerCrashedError(
+                    f"{method}: worker exited before replying "
+                    f"(exit code {exit_code})"
+                    + (f"; worker stderr: {stderr}" if stderr else ""),
+                    stderr=stderr,
+                    exit_code=exit_code,
+                )
             if len(line.encode("utf-8", errors="ignore")) > MAX_RESPONSE_BYTES:
+                stderr = self._diagnostics()
                 self.close()
-                raise ProtocolError(f"{method}: worker reply exceeds the size limit")
+                raise WorkerTransportError(
+                    f"{method}: worker reply exceeds the size limit"
+                    + (f"; worker stderr: {stderr}" if stderr else ""),
+                    stderr=stderr,
+                )
 
             try:
                 reply = json.loads(line)
             except json.JSONDecodeError as exc:
+                stderr = self._diagnostics()
                 self.close()
-                raise ProtocolError(f"{method}: worker reply is not JSON: {exc}") from exc
+                raise WorkerTransportError(
+                    f"{method}: worker reply is not JSON: {exc}"
+                    + (f"; worker stderr: {stderr}" if stderr else ""),
+                    stderr=stderr,
+                ) from exc
 
             if not isinstance(reply, Mapping):
-                raise ProtocolError(f"{method}: worker reply must be an object")
+                stderr = self._diagnostics()
+                self.close()
+                raise WorkerTransportError(
+                    f"{method}: worker reply must be an object"
+                    + (f"; worker stderr: {stderr}" if stderr else ""),
+                    stderr=stderr,
+                )
             if reply.get("id") != request_id:
-                raise ProtocolError(
+                stderr = self._diagnostics()
+                self.close()
+                raise WorkerTransportError(
                     f"{method}: worker reply id {reply.get('id')!r} "
                     f"does not match request {request_id}"
+                    + (f"; worker stderr: {stderr}" if stderr else ""),
+                    stderr=stderr,
                 )
             if "error" in reply:
                 raise ProtocolError(f"{method} failed: {reply['error']}")
             result = reply.get("result")
             if not isinstance(result, Mapping):
-                raise ProtocolError(f"{method}: worker result must be an object")
+                stderr = self._diagnostics()
+                self.close()
+                raise WorkerTransportError(
+                    f"{method}: worker result must be an object"
+                    + (f"; worker stderr: {stderr}" if stderr else ""),
+                    stderr=stderr,
+                )
             return dict(result)
 
 

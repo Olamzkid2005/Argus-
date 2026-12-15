@@ -307,6 +307,149 @@ class TestRunVerification:
         assert result["findings_to_verify"] == 1
         assert result["verified_ids"] == ["f1"]
 
+    def _wiring_orchestrator(self, runner, tmp_path, *, policy_doc=None):
+        from types import SimpleNamespace
+
+        from orchestrator_pkg.orchestrator import Orchestrator as _Orchestrator
+
+        orch = object.__new__(_Orchestrator)
+        orch.engagement_id = "test-eng-replan"
+        orch.ws_publisher = MagicMock()
+        orch.trace_id = None
+        orch.tool_runner = runner
+        orch.parser = MagicMock()
+        orch.parser.parse.return_value = []
+        orch.normalizer = MagicMock()
+        orch.allowed_targets = ["https://app.example.com"]
+        orch._save_findings = MagicMock(return_value=0)
+        orch.mcp_run = MagicMock(
+            return_value={
+                "findings": [
+                    {
+                        "id": "f-fail",
+                        "type": "XSS",
+                        "endpoint": "https://app.example.com/search",
+                        "source_tool": "nuclei",
+                        "status": "REJECTED",
+                        "verification_status": "REJECTED",
+                        "verification_reason": "payload was not reproduced",
+                    }
+                ]
+            }
+        )
+        doc = policy_doc or {
+            "schema_version": 1,
+            "targets": {"authorized_domains": ["app.example.com"]},
+        }
+        monkeypatch = pytest.MonkeyPatch()
+        import importlib
+
+        policy_module = importlib.import_module("runtime.engagement_policy")
+        scope_module = importlib.import_module("tools.scope_validator")
+        monkeypatch.setattr(
+            policy_module,
+            "_read_policy_document",
+            lambda _engagement_id: doc,
+        )
+        monkeypatch.setattr(
+            scope_module,
+            "build_execution_scope_validator",
+            lambda _engagement_id: SimpleNamespace(validate_target=lambda _t: None),
+        )
+        monkeypatch.setenv("ARGUS_ADAPTIVE_ARTIFACT_DIR", str(tmp_path))
+        policy_module.clear_policy_cache()
+        return orch, monkeypatch
+
+    def test_failed_verification_executes_revised_plan_automatically(self, tmp_path):
+        calls = []
+
+        class _Runner:
+            def run(self, tool_name, args, timeout=180):
+                calls.append((tool_name, list(args)))
+                return {
+                    "status": "success",
+                    "stdout": f"{tool_name} ok",
+                    "stderr": "",
+                    "exit_code": 0,
+                }
+
+        orch, monkeypatch = self._wiring_orchestrator(_Runner(), tmp_path)
+        finding = {
+            "id": "f-fail",
+            "severity": "HIGH",
+            "type": "XSS",
+            "endpoint": "https://app.example.com/search",
+            "source_tool": "nuclei",
+            "status": "PENDING",
+        }
+        try:
+            with patch("tools.finding_verifier.verify_finding", return_value={}):
+                result = Orchestrator.run_verification(
+                    orch,
+                    {
+                        "findings": [finding],
+                        "threshold": SEVERITY_HIGH,
+                        "max_to_verify": 10,
+                        "phase": "scan",
+                        "target": "https://app.example.com",
+                    },
+                )
+        finally:
+            monkeypatch.undo()
+        assert result["replan_decisions"]
+        decision = result["replan_decisions"][0]
+        assert decision["action"] == "replan"
+        assert decision["revised_plan_phases"]
+        assert result["replan_executions"]
+        execution = result["replan_executions"][0]
+        assert execution["status"] == "completed"
+        assert execution["executed_tasks"] >= 1
+        assert calls, "revised plan did not execute a tool"
+        assert all(tool != "nuclei" for tool, _args in calls)
+
+    def test_failed_verification_replan_respects_policy_denial(self, tmp_path):
+        calls = []
+
+        class _Runner:
+            def run(self, tool_name, args, timeout=180):
+                calls.append((tool_name, list(args)))
+                return {"status": "success", "stdout": "ok", "exit_code": 0}
+
+        orch, monkeypatch = self._wiring_orchestrator(
+            _Runner(),
+            tmp_path,
+            policy_doc={
+                "schema_version": 1,
+                "targets": {"authorized_domains": ["app.example.com"]},
+                "expires_at": "2020-01-01T00:00:00+00:00",
+            },
+        )
+        finding = {
+            "id": "f-fail",
+            "severity": "HIGH",
+            "type": "XSS",
+            "endpoint": "https://app.example.com/search",
+            "source_tool": "nuclei",
+            "status": "PENDING",
+        }
+        try:
+            with patch("tools.finding_verifier.verify_finding", return_value={}):
+                result = Orchestrator.run_verification(
+                    orch,
+                    {
+                        "findings": [finding],
+                        "threshold": SEVERITY_HIGH,
+                        "max_to_verify": 10,
+                        "phase": "scan",
+                        "target": "https://app.example.com",
+                    },
+                )
+        finally:
+            monkeypatch.undo()
+        assert result["replan_executions"]
+        assert result["replan_executions"][0]["status"] == "unauthorized"
+        assert calls == []
+
 
 # ── Auto-verification in run_scan() tests (Gap 1.1) ──────────────────
 

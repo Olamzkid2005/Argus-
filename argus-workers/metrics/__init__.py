@@ -20,6 +20,13 @@ from .assessment_metrics import (
     ToolSuccess,
     compute_assessment_metrics,
 )
+from .counters import (
+    CounterIdentifierError,
+    MetricPersistenceError,
+    get_counter,
+    increment_counter,
+)
+from .feedback import MetricsFeedback, ReplanAdvice, StoppingAdvice, ToolMetrics
 
 __all__ = [
     "AGENT_PATH_NOTE",
@@ -33,5 +40,13 @@ __all__ = [
     "Surfaces",
     "ToolHealth",
     "ToolSuccess",
+    "CounterIdentifierError",
+    "MetricPersistenceError",
+    "MetricsFeedback",
+    "ReplanAdvice",
+    "StoppingAdvice",
+    "ToolMetrics",
     "compute_assessment_metrics",
+    "get_counter",
+    "increment_counter",
 ]

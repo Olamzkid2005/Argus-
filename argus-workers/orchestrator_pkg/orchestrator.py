@@ -26,6 +26,7 @@ from mcp_server import get_mcp_server
 from parsers.normalizer import FindingNormalizer
 from parsers.parser import Parser
 from pipeline_router import execute_recon_pipeline
+from runtime.engagement_resume import ResumeLeaseLost
 from streaming import (
     StreamingFindingEmitter,
     emit_scan_metrics,
@@ -82,6 +83,33 @@ def _severity_rank(value: object) -> int:
     return _SEVERITY_RANKS.get(str(value or "").strip().upper(), -1)
 
 
+class _FencedToolRunner:
+    """Delegating ToolRunner wrapper that fences every tool launch.
+
+    A resumed PostgreSQL execution owns one lease generation. The wrapper
+    checks ownership immediately before a tool process would be spawned, so a
+    worker that lost its generation stops launching tools even in the middle
+    of a long phase. ``ResumeLeaseLost`` propagates out of ``run``/
+    ``run_streaming``; call sites that treat tool errors as data never see a
+    successful result or parsed findings from a fenced invocation.
+    """
+
+    def __init__(self, runner, guard):
+        self._runner = runner
+        self._guard = guard
+
+    def run(self, *args, **kwargs):
+        self._guard.check()
+        return self._runner.run(*args, **kwargs)
+
+    def run_streaming(self, *args, **kwargs):
+        self._guard.check()
+        return self._runner.run_streaming(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._runner, name)
+
+
 class Orchestrator:
     _atexit_registered = False
     """
@@ -97,6 +125,12 @@ class Orchestrator:
         # (recon, scan, analyze, report) rather than resetting per Celery task.
         self._timeout_reference: float | None = None
         self.trace_id = trace_id
+        # Resume fencing: a PostgreSQL resume carries the claimed lease owner
+        # and execution generation into the execution so every phase can prove
+        # which generation it belongs to.
+        self.resume_lease_owner: str | None = None
+        self.execution_generation: int = 0
+        self.resume_lease_guard = None
         self.bug_bounty_mode = False
         # Blitz is an explicit execution mode, never inferred from
         # aggressiveness: the job payload asks for it or it stays off.
@@ -182,6 +216,78 @@ class Orchestrator:
         self.mcp = get_mcp_server()
         self.stream = get_stream_manager()
         self._register_mcp_tools()
+        self._intelligence_runtime = None
+        try:
+            self._initialize_intelligence_runtime()
+        except Exception as intel_err:  # noqa: BLE001 - optional planning data
+            logger.warning(
+                "Engagement intelligence initialization failed (non-fatal): %s",
+                intel_err,
+            )
+        try:
+            from metrics.feedback import MetricsFeedback
+
+            self.metrics_feedback = MetricsFeedback()
+        except Exception as metrics_err:  # noqa: BLE001 - telemetry is optional
+            logger.debug(
+                "Metrics feedback unavailable (non-fatal): %s", metrics_err
+            )
+            self.metrics_feedback = None
+
+    def _initialize_intelligence_runtime(
+        self,
+        *,
+        graph=None,
+        activation=None,
+        max_objectives: int = 5,
+    ):
+        """Initialize SPEC and dual-graph services for this engagement.
+
+        Graph and SPEC are planning/evidence services; failures leave them
+        unavailable without affecting authorization or scan execution.
+        """
+        from orchestrator_pkg.planning.adaptive_planner import (
+            AdaptiveWorkflowPlanner,
+        )
+        from orchestrator_pkg.planning.engagement_intelligence import (
+            EngagementIntelligenceRuntime,
+        )
+
+        planner = getattr(self, "_adaptive_planner", None) or (
+            AdaptiveWorkflowPlanner()
+        )
+        runtime = EngagementIntelligenceRuntime.create(
+            self.engagement_id,
+            planner,
+            graph=graph if graph is not None else getattr(self, "graph", None),
+            activation=(
+                activation
+                if activation is not None
+                else getattr(self, "_spec_activation", None)
+            ),
+            max_objectives=max_objectives,
+        )
+        self._intelligence_runtime = runtime
+        return runtime
+
+    def attach_resume_lease_guard(self, guard) -> None:
+        """Attach the claimed resume generation's guard to this execution.
+
+        The guard fences tool launches through a wrapper around
+        ``self.tool_runner`` and is also checked at phase boundaries and
+        persistence points by :meth:`_check_resume_lease`.
+        """
+        self.resume_lease_guard = guard
+        if guard is None:
+            return
+        if not isinstance(self.tool_runner, _FencedToolRunner):
+            self.tool_runner = _FencedToolRunner(self.tool_runner, guard)
+
+    def _check_resume_lease(self) -> None:
+        """Fencing point: raise when this worker no longer owns its generation."""
+        guard = getattr(self, "resume_lease_guard", None)
+        if guard is not None:
+            guard.check()
 
     def _cleanup(self):
         """Clean up temporary sandbox directory created by ToolRunner"""
@@ -344,6 +450,7 @@ class Orchestrator:
         if self.start_time is None:
             self.start_time = time.time()
         self._check_timeout()
+        self._check_resume_lease()
         job_type = job.get("type")
         with self.span_recorder.span(ExecutionSpan.SPAN_ORCHESTRATOR_STEP):
             _routing_msg = f"Routing job: {job_type}"
@@ -374,6 +481,7 @@ class Orchestrator:
         slog = ScanLogger("orchestrator", engagement_id=self.engagement_id)
         slog.tool_start("orchestrator.run_recon", ["target"])
         self._check_timeout()
+        self._check_resume_lease()
         self.bug_bounty_mode = bool(job.get("bug_bounty_mode", False))
         target = job.get("target")
         if not target:
@@ -474,6 +582,7 @@ class Orchestrator:
             "orchestrator.run_recon", success=True, findings=len(findings)
         )
 
+        self._check_resume_lease()
         findings_count = len(findings)
         failed_saves = self._save_findings(findings)
         if failed_saves > 0:
@@ -490,6 +599,16 @@ class Orchestrator:
                 save_recon_context(self.engagement_id, recon_context)
             except Exception as e:
                 logger.warning("Failed to save recon context to Redis: %s", e)
+
+        intelligence = getattr(self, "_intelligence_runtime", None)
+        if intelligence is not None:
+            try:
+                intelligence.record_recon_context(recon_context, target)
+                intelligence.record_findings(findings, target=target)
+            except Exception as intel_err:  # noqa: BLE001 - optional evidence
+                logger.debug(
+                    "Recon intelligence recording skipped: %s", intel_err
+                )
 
         slog.info("Recon complete: %d findings", findings_count)
         return {
@@ -530,6 +649,7 @@ class Orchestrator:
             Number of findings that failed to save. 0 means all succeeded.
             Callers should check this and abort the phase if too many fail.
         """
+        self._check_resume_lease()
         from orchestrator_pkg.persistence import FindingPersistenceService
 
         svc = FindingPersistenceService(
@@ -1010,12 +1130,137 @@ class Orchestrator:
             )
         return plan
 
+    def execute_adaptive_plan(
+        self,
+        plan=None,
+        *,
+        runner=None,
+        budget: dict | None = None,
+        findings_parser=None,
+        evidence_recorder=None,
+        max_replans: int = 3,
+        policy_gate=None,
+        scope_check=None,
+        metrics_feedback=None,
+    ):
+        """Execute an adaptive plan using the real ToolRunner policy boundary.
+
+        The executor runs tasks only after the authoritative engagement policy
+        and scope checks succeed. Raw tool output is hashed and persisted as an
+        evidence artifact; failures and authorization changes stop execution.
+        """
+        import hashlib
+        import json
+        from pathlib import Path
+
+        from orchestrator_pkg.planning.adaptive_executor import AdaptivePlanExecutor
+        from orchestrator_pkg.planning.adaptive_planner import AdaptiveWorkflowPlanner
+
+        active_plan = plan if plan is not None else getattr(self, "_adaptive_plan", None)
+        if active_plan is None:
+            return None
+        planner = getattr(self, "_adaptive_planner", None) or AdaptiveWorkflowPlanner()
+        target = active_plan.target_url or (
+            self.allowed_targets[0]
+            if getattr(self, "allowed_targets", None)
+            else ""
+        )
+
+        def _parse(result, task, phase):
+            if findings_parser is not None:
+                return findings_parser(result, task, phase)
+            raw_output = getattr(result, "stdout", None)
+            if raw_output is None and isinstance(result, dict):
+                raw_output = result.get("stdout", "")
+            raw_output = raw_output or ""
+            try:
+                parsed = self.parser.parse(task.tool_name, raw_output)
+            except Exception as exc:  # noqa: BLE001 - parsing is bounded
+                logger.debug("Adaptive parser failed for %s: %s", task.tool_name, exc)
+                return []
+            normalized = []
+            for finding in parsed or []:
+                try:
+                    norm = self._normalize_finding(finding, task.tool_name)
+                except Exception:
+                    norm = finding
+                if norm:
+                    normalized.append(norm)
+            return normalized
+
+        def _record_evidence(task, result):
+            if evidence_recorder is not None:
+                return evidence_recorder(task, result)
+            stdout = getattr(result, "stdout", None)
+            stderr = getattr(result, "stderr", None)
+            if isinstance(result, dict):
+                stdout = result.get("stdout", stdout)
+                stderr = result.get("stderr", stderr)
+            payload = {
+                "engagement_id": self.engagement_id,
+                "tool": task.tool_name,
+                "target": target,
+                "stdout": stdout or "",
+                "stderr": stderr or "",
+            }
+            encoded = json.dumps(payload, sort_keys=True, default=str).encode()
+            digest = hashlib.sha256(encoded).hexdigest()
+            safe_engagement = "".join(
+                c if c.isalnum() or c in "-_." else "_" for c in str(self.engagement_id)
+            ) or "unknown"
+            base = Path(
+                os.getenv(
+                    "ARGUS_ADAPTIVE_ARTIFACT_DIR",
+                    os.path.join(os.getcwd(), "data", "adaptive_evidence"),
+                )
+            ) / safe_engagement
+            base.mkdir(parents=True, exist_ok=True)
+            path = base / f"{digest}.json"
+            if not path.exists():
+                tmp = base / f".{digest}.{os.getpid()}.tmp"
+                tmp.write_bytes(encoded)
+                os.replace(tmp, path)
+            return [f"artifact:{path}"]
+
+        feedback = (
+            metrics_feedback
+            if metrics_feedback is not None
+            else getattr(self, "metrics_feedback", None)
+        )
+        executor = AdaptivePlanExecutor(
+            planner,
+            runner if runner is not None else self.tool_runner,
+            engagement_id=self.engagement_id,
+            target=target,
+            budget=budget,
+            max_replans=max_replans,
+            policy_gate=policy_gate,
+            scope_check=scope_check,
+            findings_parser=_parse,
+            evidence_recorder=_record_evidence,
+            metrics_feedback=feedback,
+            fencing_check=self._check_resume_lease,
+        )
+        execution = executor.run(active_plan)
+        self._check_resume_lease()
+        intelligence = getattr(self, "_intelligence_runtime", None)
+        if intelligence is not None:
+            try:
+                intelligence.record_execution(execution, target=target)
+            except Exception as intel_err:  # noqa: BLE001 - evidence is non-fatal
+                logger.debug(
+                    "Adaptive execution intelligence recording skipped: %s",
+                    intel_err,
+                )
+        return execution
+
     def run_scan(self, job: dict) -> dict:
         slog = ScanLogger("orchestrator", engagement_id=self.engagement_id)
         slog.tool_start(
             "orchestrator.run_scan", [f"{len(job.get('targets', []))} targets"]
         )
         self._check_timeout()
+        self._check_resume_lease()
         targets = job.get("targets", [])
         emit_thinking(
             self.engagement_id, f"Starting scan phase against {len(targets)} target(s)"
@@ -1056,6 +1301,33 @@ class Orchestrator:
             self._adaptive_plan = AdaptiveWorkflowPlanner.deduplicate_tools(
                 self._adaptive_plan
             )
+            # Wire SPEC objectives and dual-graph hints into the real plan.
+            # These are planning data only; the executor still enforces the
+            # authoritative policy and scope checks for every task.
+            intelligence = getattr(self, "_intelligence_runtime", None)
+            if intelligence is not None:
+                try:
+                    intelligence.planner = self._adaptive_planner
+                    scan_target = (
+                        str(targets[0])
+                        if targets
+                        else str(getattr(recon_context, "target_url", "") or "")
+                    )
+                    self._adaptive_plan = intelligence.prepare_plan(
+                        self._adaptive_plan,
+                        target=scan_target,
+                        recon_context=recon_context,
+                        objective_ids=job.get("spec_objective_ids"),
+                        max_objectives=job.get("spec_max_objectives"),
+                    )
+                    self._intelligence_plan = dict(
+                        intelligence.last_plan_context
+                    )
+                except Exception as intel_err:  # noqa: BLE001 - planning is non-fatal
+                    logger.warning(
+                        "SPEC/graph planning integration failed (non-fatal): %s",
+                        intel_err,
+                    )
             # Phase 7/10: annotate steps that repeat completed work in the
             # recorded history. This is planning guidance only; it cannot
             # authorize, widen scope or remove a step, and an unverified prior
@@ -1189,19 +1461,74 @@ class Orchestrator:
                 cache_mode=_cache_mode,
             )
 
+        self._check_resume_lease()
         self._maybe_run_browser_scanner(targets, recon_context, findings)
+
+        # ── Adaptive plan execution ──
+        # When enabled (job flag or ARGUS_ADAPTIVE_EXECUTION), the plan is a
+        # real execution queue: eligible tasks run under refreshed policy and
+        # scope checks, findings can activate follow-up phases, and budgets or
+        # authorization changes stop execution. It is opt-in to preserve the
+        # existing scan pipeline's default tool set and avoid duplicate runs.
+        adaptive_execution = job.get("adaptive_execution")
+        if adaptive_execution is None:
+            adaptive_execution = os.getenv(
+                "ARGUS_ADAPTIVE_EXECUTION", ""
+            ).strip().lower() in {"1", "true", "on", "yes"}
+        if (
+            adaptive_execution
+            and getattr(self, "_adaptive_plan", None) is not None
+            and self._adaptive_plan.phases
+        ):
+            try:
+                adaptive_result = self.execute_adaptive_plan(
+                    plan=self._adaptive_plan,
+                    runner=job.get("adaptive_runner"),
+                    budget=budget,
+                    max_replans=int(job.get("adaptive_max_replans", 3)),
+                )
+                if adaptive_result is not None:
+                    slog.info(
+                        "Adaptive execution: status=%s tasks=%d replans=%d",
+                        adaptive_result.status,
+                        adaptive_result.executed_tasks,
+                        adaptive_result.replans,
+                    )
+                    existing_fps = {
+                        (f.get("type", ""), f.get("endpoint", ""), f.get("source_tool", ""))
+                        for f in findings
+                    }
+                    for finding in adaptive_result.findings:
+                        if not isinstance(finding, dict):
+                            continue
+                        fp = (
+                            finding.get("type", ""),
+                            finding.get("endpoint", ""),
+                            finding.get("source_tool", ""),
+                        )
+                        if fp in existing_fps:
+                            continue
+                        existing_fps.add(fp)
+                        findings.append(finding)
+                    if adaptive_result.status in ("unauthorized", "failed"):
+                        slog.warning(
+                            "Adaptive execution stopped: %s (%s)",
+                            adaptive_result.status,
+                            adaptive_result.stop_reason,
+                        )
+            except ResumeLeaseLost:
+                raise
+            except Exception as _adaptive_err:  # noqa: BLE001 - do not lose scan findings
+                logger.warning(
+                    "Adaptive plan execution failed (non-fatal): %s", _adaptive_err
+                )
 
         # ── Adaptive Plan Update: Activate trigger phases from scan findings ──
         # After scan produces findings, re-evaluate the plan to activate any
         # phases that the initial recon might have missed (e.g., if scan found
         # a login page that recon didn't detect, activate auth_testing).
-        # NOTE: the adaptive plan is advisory only — it guides the LLM agent
-        # (via initial context) and serves as an observability artifact. The
-        # authoritative execution controllers are the TypeScript WorkflowRunner
-        # (agent path) and execute_scan_pipeline (deterministic path); neither
-        # consumes plan.phases as a work queue. Phases triggered here are
-        # recorded on the plan (logs/metrics/downstream replanning), NOT
-        # executed by run_scan.
+        # Triggered phases are recorded on the plan for metrics and follow-up
+        # replanning; the executor above consumes plan phases when enabled.
         # NOTE: update_plan_from_results() mutates the plan in-place via
         # plan.phases.extend(), so we capture the old length before the call.
         if hasattr(self, "_adaptive_plan") and hasattr(self, "_adaptive_planner") and self._adaptive_plan is not None and self._adaptive_planner is not None:
@@ -1227,6 +1554,7 @@ class Orchestrator:
                     "Adaptive plan update failed (non-fatal): %s", _update_err
                 )
 
+        self._check_resume_lease()
         slog.info("Scan complete — %d total findings", len(findings))
         findings_count = len(findings)
         failed_saves = self._save_findings(findings)
@@ -1247,6 +1575,9 @@ class Orchestrator:
                     "threshold": 3,  # Severity.HIGH
                     "max_to_verify": 10,
                     "phase": "scan",
+                    "recon_context": recon_context,
+                    "target": targets[0] if targets else "",
+                    "budget": budget,
                 })
                 to_verify = verification_result.get("findings_to_verify", 0)
                 if to_verify > 0:
@@ -1255,10 +1586,24 @@ class Orchestrator:
                         "— WebSocket event emitted for TypeScript workflow runner",
                         to_verify,
                     )
+            except ResumeLeaseLost:
+                raise
             except Exception as e:
                 slog.warning(
                     "Auto-verification dispatch failed (non-fatal): %s", e
                 )
+
+        intelligence = getattr(self, "_intelligence_runtime", None)
+        if intelligence is not None:
+            try:
+                scan_target = (
+                    str(targets[0])
+                    if targets
+                    else str(getattr(recon_context, "target_url", "") or "")
+                )
+                intelligence.record_findings(findings, target=scan_target)
+            except Exception as intel_err:  # noqa: BLE001 - evidence is non-fatal
+                logger.debug("Scan intelligence recording skipped: %s", intel_err)
 
         slog.tool_complete(
             "orchestrator.run_scan", success=True, findings=findings_count
@@ -1856,6 +2201,7 @@ class Orchestrator:
         return findings
 
     def run_analysis(self, job: dict) -> dict:
+        self._check_resume_lease()
         from orchestrator_pkg.analysis import (
             BudgetPersistenceService,
             IntelligenceService,
@@ -2123,6 +2469,7 @@ class Orchestrator:
         }
 
     def run_reporting(self, job: dict) -> dict:
+        self._check_resume_lease()
         from orchestrator_pkg.reporting import (
             ReportGenerationService,
             TargetProfileService,
@@ -2143,7 +2490,36 @@ class Orchestrator:
             llm_client=self.llm_client,
             llm_model=LLM_AGENT_MODEL,
         )
-        report_data = report_svc.generate(job)
+        intelligence_snapshot = None
+        intelligence = getattr(self, "_intelligence_runtime", None)
+        if intelligence is not None:
+            try:
+                intelligence_snapshot = intelligence.reporting_snapshot(
+                    target=str(job.get("target") or "")
+                )
+            except Exception as intel_err:  # noqa: BLE001 - reporting is non-fatal
+                logger.warning(
+                    "Intelligence report snapshot failed (non-fatal): %s",
+                    intel_err,
+                )
+        feedback = getattr(self, "metrics_feedback", None)
+        if feedback is not None:
+            try:
+                snapshot = feedback.snapshot(self.engagement_id)
+                if intelligence_snapshot is None:
+                    intelligence_snapshot = {}
+                intelligence_snapshot["metrics_snapshot"] = snapshot
+            except Exception as metrics_err:  # noqa: BLE001
+                logger.debug("Metrics snapshot for report skipped: %s", metrics_err)
+        # Fence report generation/persistence: a superseded worker must not
+        # publish a report for a generation it no longer owns.
+        self._check_resume_lease()
+        if intelligence_snapshot is not None:
+            report_data = report_svc.generate(
+                job, intelligence=intelligence_snapshot
+            )
+        else:
+            report_data = report_svc.generate(job)
 
         # ── 2. TargetProfileService — target profile upsert ──
         profile_svc = TargetProfileService(
@@ -2168,6 +2544,305 @@ class Orchestrator:
             "trace_id": get_trace_id(),
         }
 
+    @staticmethod
+    def _finding_evidence_refs_for_replan(finding: dict) -> list[str]:
+        evidence = finding.get("evidence")
+        if isinstance(evidence, str):
+            try:
+                import json as _json
+
+                evidence = _json.loads(evidence)
+            except (TypeError, ValueError):
+                evidence = {}
+        if not isinstance(evidence, dict):
+            evidence = {}
+        refs: list[str] = []
+        for source in (evidence, finding):
+            for key in (
+                "proof_evidence_refs",
+                "proof_control_refs",
+                "evidence_refs",
+                "artifact_refs",
+                "control_refs",
+            ):
+                value = source.get(key)
+                if isinstance(value, (list, tuple)):
+                    for item in value:
+                        if item not in (None, "") and str(item) not in refs:
+                            refs.append(str(item))
+                elif value not in (None, "") and str(value) not in refs:
+                    refs.append(str(value))
+            artifacts = source.get("artifacts")
+            if isinstance(artifacts, list):
+                for artifact in artifacts:
+                    if isinstance(artifact, dict):
+                        path = artifact.get("path") or artifact.get("ref")
+                        if path and str(path) not in refs:
+                            refs.append(str(path))
+                    elif artifact and str(artifact) not in refs:
+                        refs.append(str(artifact))
+        return refs
+
+    def _verification_replan_catalog(
+        self, planner, recon_context
+    ) -> dict[str, list]:
+        """Collect alternative tool tasks from the existing phase registry."""
+        catalog: dict[str, list] = {}
+        active_plan = getattr(self, "_adaptive_plan", None)
+        for phase in getattr(active_plan, "phases", None) or []:
+            tasks = list(getattr(phase, "tools", None) or [])
+            if tasks:
+                catalog[phase.name] = tasks
+        for phase_def in getattr(planner, "phase_defs", None) or []:
+            if phase_def.name in catalog:
+                continue
+            try:
+                tasks = list(phase_def.tools_fn(recon_context) or [])
+            except Exception:  # noqa: BLE001 - an unusable phase has no candidates
+                tasks = []
+            if tasks:
+                catalog[phase_def.name] = tasks
+        return catalog
+
+    @staticmethod
+    def _select_verification_replan_phase(
+        catalog: dict[str, list], finding: dict, requested_phase: str
+    ) -> str:
+        """Pick the phase whose tools can offer an alternative approach."""
+        source_tool = str(finding.get("source_tool") or "").lower()
+        finding_type = str(finding.get("type") or "").lower()
+        hint = ""
+        if any(
+            token in finding_type
+            for token in (
+                "xss",
+                "sql",
+                "injection",
+                "template",
+                "command",
+                "ldap",
+                "deserialization",
+            )
+        ):
+            hint = "input_validation"
+        elif "auth" in finding_type or source_tool == "jwt_tool":
+            hint = "auth_testing"
+        elif "api" in finding_type or source_tool == "arjun":
+            hint = "api_scan"
+        elif "ssrf" in finding_type:
+            hint = "ssrf_testing"
+        elif "traversal" in finding_type or "lfi" in finding_type:
+            hint = "path_traversal"
+        elif "access" in finding_type or "idor" in finding_type:
+            hint = "access_control"
+        elif source_tool == "dalfox":
+            hint = "input_validation"
+
+        preferred = [
+            requested_phase,
+            str(finding.get("phase") or ""),
+            hint,
+        ]
+        for name in preferred:
+            tasks = catalog.get(name) or []
+            if any(str(getattr(t, "tool_name", "")) != source_tool for t in tasks):
+                return name
+        for name, tasks in catalog.items():
+            if any(str(getattr(t, "tool_name", "")) != source_tool for t in tasks):
+                return name
+        return preferred[0] or "scan"
+
+    def _run_verification_replanning(
+        self,
+        *,
+        findings: list[dict],
+        to_verify: list[dict],
+        job: dict,
+        slog,
+    ) -> dict:
+        """Feed real verification outcomes into bounded replanning and execution."""
+        from orchestrator_pkg.planning.adaptive_planner import (
+            AdaptiveWorkflowPlanner,
+            WorkflowPlan,
+        )
+        from orchestrator_pkg.planning.verification_replanning import (
+            VerificationReplanController,
+        )
+
+        planner = getattr(self, "_adaptive_planner", None) or AdaptiveWorkflowPlanner()
+        recon_context = (
+            job.get("recon_context")
+            or getattr(planner, "_last_recon_context", None)
+            or {}
+        )
+        active_plan = getattr(self, "_adaptive_plan", None)
+        if active_plan is None:
+            try:
+                active_plan = planner.build_plan(
+                    recon_context, engagement_id=self.engagement_id
+                )
+            except Exception:
+                active_plan = WorkflowPlan(
+                    summary="verification replanning",
+                    target_url=job.get("target", ""),
+                )
+        catalog = self._verification_replan_catalog(planner, recon_context)
+        target = str(job.get("target") or "").strip()
+        if not target:
+            for finding in to_verify:
+                endpoint = str(
+                    finding.get("endpoint") or finding.get("url") or ""
+                ).strip()
+                if endpoint:
+                    target = endpoint
+                    break
+        if not target:
+            allowed = getattr(self, "allowed_targets", None) or []
+            if allowed:
+                target = str(allowed[0])
+        if not target:
+            target = str(getattr(active_plan, "target_url", "") or "")
+
+        feedback = getattr(self, "metrics_feedback", None)
+        controller = VerificationReplanController(
+            planner,
+            active_plan,
+            engagement_id=self.engagement_id,
+            target=target,
+            max_replans=int(job.get("verification_max_replans", 3)),
+            tool_catalog=catalog,
+            metrics_feedback=feedback,
+        )
+        decisions: list[dict] = []
+        executions: list[dict] = []
+        replan_findings: list[dict] = []
+        requested_phase = str(job.get("phase") or "scan")
+
+        for finding in to_verify:
+            if not isinstance(finding, dict):
+                continue
+            verified = finding.get("_verified") is True or (
+                isinstance(finding.get("verification"), dict)
+                and finding["verification"].get("verified") is True
+            )
+            if verified:
+                outcome_status = "CONFIRMED"
+            else:
+                outcome_status = str(
+                    finding.get("verification_status")
+                    or finding.get("status")
+                    or "inconclusive"
+                )
+            finding_id = str(
+                finding.get("finding_id") or finding.get("id") or ""
+            )
+            result = {
+                "status": outcome_status,
+                "finding_id": finding_id,
+                "tool": str(finding.get("source_tool") or ""),
+                "evidence_refs": self._finding_evidence_refs_for_replan(finding),
+                "failed_assumption": str(
+                    finding.get("verification_reason")
+                    or "verification did not establish the finding"
+                ),
+                "objective_ids": [
+                    item
+                    for item in (
+                        finding.get("proves_goal_ids")
+                        or ([finding.get("goal_node_id")] if finding.get("goal_node_id") else [])
+                    )
+                    if item
+                ],
+            }
+            phase_name = self._select_verification_replan_phase(
+                catalog, finding, requested_phase
+            )
+            decision = controller.process(
+                result, phase_name=phase_name, finding=finding
+            )
+            decisions.append(decision.to_dict())
+            if decision.action != "replan" or decision.revised_plan is None:
+                continue
+            if feedback is not None:
+                try:
+                    feedback.record_replan(self.engagement_id)
+                except Exception:  # noqa: BLE001 - telemetry is non-fatal
+                    logger.debug("Could not record verification replan metric")
+
+            execution = None
+            try:
+                execution = self.execute_adaptive_plan(
+                    plan=decision.revised_plan,
+                    runner=job.get("adaptive_runner"),
+                    budget=job.get("budget"),
+                )
+            finally:
+                # Only tools that actually produced an execution outcome are
+                # marked attempted; alternatives that never ran stay eligible.
+                controller.mark_plan_attempted(decision, execution=execution)
+            if execution is None:
+                executions.append(
+                    {
+                        "finding_id": finding_id,
+                        "status": "not_executed",
+                        "executed_tasks": 0,
+                    }
+                )
+                continue
+            execution_findings = [
+                dict(item)
+                for item in getattr(execution, "findings", []) or []
+                if isinstance(item, dict)
+            ]
+            executions.append(
+                {
+                    "finding_id": finding_id,
+                    "status": execution.status,
+                    "executed_tasks": execution.executed_tasks,
+                    "stop_reason": execution.stop_reason,
+                    "findings_count": len(execution_findings),
+                    "phase": phase_name,
+                }
+            )
+            if execution_findings:
+                existing_fps = {
+                    (
+                        f.get("type", ""),
+                        f.get("endpoint", ""),
+                        f.get("source_tool", ""),
+                    )
+                    for f in findings
+                    if isinstance(f, dict)
+                }
+                for item in execution_findings:
+                    fp = (
+                        item.get("type", ""),
+                        item.get("endpoint", ""),
+                        item.get("source_tool", ""),
+                    )
+                    if fp not in existing_fps:
+                        existing_fps.add(fp)
+                        findings.append(item)
+                        replan_findings.append(item)
+            slog.info(
+                "Verification-triggered replan for %s: status=%s tasks=%d",
+                finding_id or "unknown",
+                execution.status,
+                execution.executed_tasks,
+            )
+        if replan_findings:
+            try:
+                self._persist_verification_results(replan_findings, slog)
+            except Exception as exc:  # noqa: BLE001 - persistence is reported
+                logger.warning(
+                    "Replan findings persistence failed (non-fatal): %s", exc
+                )
+        return {
+            "decisions": decisions,
+            "executions": executions,
+            "findings": replan_findings,
+        }
+
     def run_verification(self, job: dict) -> dict:
         """Run verification on HIGH/CRITICAL findings.
 
@@ -2190,6 +2865,8 @@ class Orchestrator:
             Dict with verification results
         """
         import asyncio
+
+        self._check_resume_lease()
 
         from tools.finding_verifier import verify_finding as _run_finding_verifier
 
@@ -2393,6 +3070,27 @@ class Orchestrator:
                     "Verification agent promotion failed (non-fatal): %s", e
                 )
 
+        # ── Phase 1c: Verification-triggered replanning ──
+        # Failed, inconclusive or contradictory verification outcomes feed the
+        # bounded replan controller and run alternative plans through the same
+        # orchestrator policy/scope executor. Replanning is non-fatal.
+        replanning = {"decisions": [], "executions": [], "findings": []}
+        if to_verify:
+            try:
+                replanning = self._run_verification_replanning(
+                    findings=findings,
+                    to_verify=to_verify,
+                    job=job,
+                    slog=slog,
+                )
+            except ResumeLeaseLost:
+                raise
+            except Exception as replan_error:  # noqa: BLE001 - verification result survives
+                slog.warning(
+                    "Verification-triggered replanning failed (non-fatal): %s",
+                    replan_error,
+                )
+
         # ── Phase 2: Emit SSE event so TypeScript can run Playwright verifiers ──
         findings_to_verify = len(to_verify)
         try:
@@ -2424,6 +3122,50 @@ class Orchestrator:
                 f"HTTP-based verification confirmed {verified_count} finding(s)",
             )
 
+        intelligence = getattr(self, "_intelligence_runtime", None)
+        if intelligence is not None:
+            try:
+                intelligence.record_findings(
+                    findings, target=str(job.get("target") or "")
+                )
+            except Exception as intel_err:  # noqa: BLE001 - evidence is non-fatal
+                logger.debug(
+                    "Verification intelligence recording skipped: %s", intel_err
+                )
+        feedback = getattr(self, "metrics_feedback", None)
+        if feedback is not None:
+            for candidate in to_verify:
+                try:
+                    verification = candidate.get("verification")
+                    verified = candidate.get("_verified") is True or (
+                        isinstance(verification, dict)
+                        and verification.get("verified") is True
+                    )
+                    raw_status = str(
+                        candidate.get("verification_status")
+                        or candidate.get("status")
+                        or ""
+                    ).lower()
+                    if verified or raw_status in {
+                        "confirmed",
+                        "verified",
+                        "reproduced",
+                        "success",
+                    }:
+                        outcome = "verified"
+                    elif raw_status in {
+                        "rejected",
+                        "failed",
+                        "not_reproduced",
+                        "false_positive",
+                    }:
+                        outcome = "not_reproduced"
+                    else:
+                        outcome = "inconclusive"
+                    feedback.record_verification(self.engagement_id, outcome)
+                except Exception:  # noqa: BLE001 - telemetry is non-fatal
+                    logger.debug("Could not record verification outcome metric")
+
         logger.info(
             "Verification: %d/%d HTTP-verified, %d pending Playwright (threshold=%d, max=%d)",
             verified_count,
@@ -2443,6 +3185,9 @@ class Orchestrator:
             "verification_details": verification_details,
             "promoted_findings": promoted_findings,
             "persistence_failures": persistence_failures,
+            "replan_decisions": replanning["decisions"],
+            "replan_executions": replanning["executions"],
+            "replan_findings": replanning["findings"],
             "recommendation": (
                 f"HTTP verification {'confirmed' if verified_count > 0 else 'no results'} "
                 f"for {verified_count}/{findings_to_verify} finding(s). "
@@ -2542,6 +3287,7 @@ class Orchestrator:
         """
         if not updated_findings:
             return 0
+        self._check_resume_lease()
         try:
             failed = self._save_findings(updated_findings)
         except Exception as e:

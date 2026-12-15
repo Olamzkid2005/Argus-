@@ -78,7 +78,9 @@ class EngagementRepository(BaseRepository):
                     engagement_data.get("status", "created"),
                     scan_type,
                     authorization_proof,
-                    authorized_scope,
+                    Json(authorized_scope)
+                    if isinstance(authorized_scope, (dict, list))
+                    else authorized_scope,
                     created_by,
                     Json(metadata),
                 ),

@@ -527,7 +527,13 @@ class PostgresControlPlaneStore:
             return False
         row = self.bootstrap_row(engagement_id)
         if row is not None:
-            return row["status"] == "reserved"
+            if row["status"] == "reserved":
+                return True
+            if row["status"] != "released":
+                return False
+            # A released reservation (worker crash/refusal) is retryable while
+            # the goal is still open and nothing was committed.
+            return self.open_goal(engagement_id) is not None
         counts = self.graph_counts(engagement_id)
         return (
             counts["open_goals"] == 1
@@ -538,7 +544,10 @@ class PostgresControlPlaneStore:
     def reserve_bootstrap(self, engagement_id: str) -> dict[str, Any] | None:
         row = self.bootstrap_row(engagement_id)
         if row is not None:
-            return row if row["status"] == "reserved" else None
+            if row["status"] == "reserved":
+                return row
+            if row["status"] != "released":
+                return None
         goal = self.open_goal(engagement_id)
         if goal is None:
             return None
@@ -546,7 +555,7 @@ class PostgresControlPlaneStore:
             cur.execute(
                 "SELECT * FROM graph_nodes WHERE engagement_id = %s "
                 "AND kind = 'intent' AND payload->>'bootstrap' = 'true' "
-                "ORDER BY created_at ASC LIMIT 1",
+                "ORDER BY created_at DESC LIMIT 1",
                 (engagement_id,),
             )
             existing = cur.fetchone()

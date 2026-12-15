@@ -157,7 +157,10 @@ class TestAsyncToolRunnerRun:
                         "asyncio.create_subprocess_exec", return_value=mock_proc
                     ):
                         with patch("asyncio.wait_for", side_effect=TimeoutError()):
-                            result = await runner.run("sleep", ["100"], timeout=0.001)
+                            result = await runner.run(
+                                "sleep", ["100"], timeout=0.001,
+                                engagement_id="eng-1",
+                            )
                             assert result.status == ToolStatus.TIMEOUT
                             return result
 

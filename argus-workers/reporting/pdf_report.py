@@ -49,6 +49,7 @@ def render_pdf_report(
     severity_breakdown: dict | None = None,
     executive_summary: str = "",
     threat_footprint: dict | None = None,
+    engagement_id: str = "",
 ) -> bytes:
     """Generate a professional PDF security assessment report.
 
@@ -85,7 +86,14 @@ def render_pdf_report(
         )
         raise
 
-    findings = findings or []
+    from reporting.verification_gate import gate_report_findings
+
+    # Report-time verification gate: never render an unsupported claim as
+    # confirmed. The gate checks the authoritative verification repository,
+    # evidence availability and provenance (P0.2).
+    findings = gate_report_findings(
+        findings or [], engagement_id=engagement_id
+    )
     title = _pdf_text(title)
     target = _pdf_text(target)
     executive_summary = _pdf_text(executive_summary)
@@ -366,8 +374,8 @@ def _draw_findings_table(pdf: Any, findings: list[dict]) -> None:
     pdf.ln(4)
 
     # Table header
-    col_widths = [18, 50, 40, 72]
-    headers = ["Sev", "Type", "Endpoint", "Title"]
+    col_widths = [15, 36, 32, 52, 45]
+    headers = ["Sev", "Type", "Endpoint", "Title", "Verification"]
 
     pdf.set_font("Helvetica", "B", 8)
     pdf.set_fill_color(33, 38, 45)
@@ -387,10 +395,14 @@ def _draw_findings_table(pdf: Any, findings: list[dict]) -> None:
         finding_type = _pdf_text(f.get("finding_type") or f.get("type") or "Unknown")
         endpoint = _pdf_text(f.get("endpoint") or "N/A")
         title = _pdf_text(f.get("title") or finding_type)
+        verification_label = _pdf_text(
+            str(f.get("reported_status") or f.get("verification_state") or "unverified")
+            .upper()
+        )
 
         # Truncate long fields
-        if len(title) > 45:
-            title = title[:42] + "..."
+        if len(title) > 28:
+            title = title[:25] + "..."
 
         row_h = 7
         y_start = pdf.get_y()
@@ -408,9 +420,10 @@ def _draw_findings_table(pdf: Any, findings: list[dict]) -> None:
 
         # Regular cells
         pdf.set_text_color(230, 237, 243)
-        pdf.cell(col_widths[1], row_h, finding_type[:20], border=1)
-        pdf.cell(col_widths[2], row_h, endpoint[:22], border=1)
-        pdf.cell(col_widths[3], row_h, title[:40], border=1)
+        pdf.cell(col_widths[1], row_h, finding_type[:16], border=1)
+        pdf.cell(col_widths[2], row_h, endpoint[:18], border=1)
+        pdf.cell(col_widths[3], row_h, title[:28], border=1)
+        pdf.cell(col_widths[4], row_h, verification_label[:18], border=1)
         pdf.ln()
 
         # Description and remediation as sub-row

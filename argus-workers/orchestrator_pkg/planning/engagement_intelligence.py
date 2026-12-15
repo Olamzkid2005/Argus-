@@ -1,0 +1,611 @@
+"""Runtime wiring for SPEC objectives and the dual-graph intelligence.
+
+This module is the single production facade that connects the existing
+``SpecActivation`` / ``SpecEvidenceTracker`` / ``DualGraphActivator`` services
+to an engagement's lifecycle:
+
+* initialization (``create`` when the engagement orchestrator is constructed),
+* planning (``prepare_plan`` merges outstanding SPEC objective phases and uses
+  graph hypotheses as prioritization data),
+* execution (``record_execution`` records tool outcomes and evidence links),
+* evidence collection (``record_findings`` records findings and verification
+  outcomes), and
+* reporting (``reporting_snapshot`` returns SPEC coverage and graph context).
+
+Graph data and SPEC objectives are planning data only. They never grant
+authorization; every task still passes the orchestrator's policy and scope
+gates when it executes. Failures in this facade are reported and isolated so an
+unavailable graph or SPEC service never breaks a scan.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from orchestrator_pkg.planning.adaptive_planner import (
+    AdaptiveWorkflowPlanner,
+    WorkflowPlan,
+)
+from orchestrator_pkg.planning.spec_graph_activation import (
+    DualGraphActivator,
+    SpecActivation,
+    SpecEvidenceTracker,
+)
+from security_coverage.evidence import CoverageEvidence
+
+logger = logging.getLogger(__name__)
+
+_SUCCESS_STATUSES = frozenset(
+    {"completed", "success", "success_empty", "ok", "done"}
+)
+_VERIFIED_STATUSES = frozenset(
+    {"confirmed", "verified", "reproduced", "success", "true"}
+)
+_REJECTED_STATUSES = frozenset(
+    {"rejected", "not_reproduced", "not reproduced", "false_positive", "failed"}
+)
+_INCONCLUSIVE_STATUSES = frozenset({"inconclusive", "pending", "unknown"})
+
+
+def _field(source: Any, name: str, default: Any = None) -> Any:
+    if isinstance(source, dict):
+        return source.get(name, default)
+    return getattr(source, name, default)
+
+
+def _evidence_refs(finding: dict) -> list[str]:
+    evidence = finding.get("evidence")
+    if isinstance(evidence, str):
+        try:
+            import json
+
+            evidence = json.loads(evidence)
+        except (TypeError, ValueError):
+            evidence = {}
+    if not isinstance(evidence, dict):
+        evidence = {}
+    refs: list[str] = []
+    for source in (evidence, finding):
+        for key in (
+            "proof_evidence_refs",
+            "proof_control_refs",
+            "evidence_refs",
+            "artifact_refs",
+            "control_refs",
+            "artifacts",
+        ):
+            value = source.get(key)
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    if isinstance(item, dict):
+                        item = item.get("path") or item.get("ref") or item.get("id")
+                    if item not in (None, "") and str(item) not in refs:
+                        refs.append(str(item))
+            elif value not in (None, "") and str(value) not in refs:
+                refs.append(str(value))
+    return refs
+
+
+def _proof_status(finding: dict) -> str:
+    verification = finding.get("verification")
+    if not isinstance(verification, dict):
+        verification = {}
+    if finding.get("_verified") is True or verification.get("verified") is True:
+        return "reproduced"
+    raw = str(
+        finding.get("verification_status")
+        or verification.get("status")
+        or verification.get("proof_status")
+        or ""
+    ).strip().lower()
+    if raw in _VERIFIED_STATUSES:
+        return "reproduced"
+    if raw in _REJECTED_STATUSES:
+        return "not_reproduced"
+    if raw in _INCONCLUSIVE_STATUSES:
+        return "inconclusive"
+    return ""
+
+
+class EngagementIntelligenceRuntime:
+    """Wires SPEC and graph services into one engagement's lifecycle."""
+
+    def __init__(
+        self,
+        engagement_id: str,
+        planner: AdaptiveWorkflowPlanner,
+        *,
+        activator: DualGraphActivator | None = None,
+        activation: SpecActivation | None = None,
+        tracker: SpecEvidenceTracker | None = None,
+        max_objectives: int = 5,
+    ) -> None:
+        self.engagement_id = str(engagement_id or "")
+        self.planner = planner
+        self.activator = activator
+        self.activation = activation
+        self.tracker = tracker or (
+            SpecEvidenceTracker(activation.coverage, self.engagement_id)
+            if activation is not None
+            else None
+        )
+        self.max_objectives = max(0, int(max_objectives))
+        self.last_plan_context: dict[str, Any] = {}
+        self._recorded_finding_ids: set[str] = set()
+        self._graph_recorded_finding_ids: set[str] = set()
+        self._recorded_verifications: set[tuple[str, str, str]] = set()
+        self._objectives_by_tool: dict[str, set[str]] = {}
+
+    @staticmethod
+    def _default_graph() -> Any:
+        try:
+            from database.dispatcher_graph import DispatcherGraph
+            from database.graph_repository import ExplorationGraphRepository
+
+            return DispatcherGraph(ExplorationGraphRepository())
+        except Exception as exc:  # noqa: BLE001 - graph is optional planning data
+            logger.debug("Dual graph unavailable for planning: %s", exc)
+            return None
+
+    @classmethod
+    def create(
+        cls,
+        engagement_id: str,
+        planner: AdaptiveWorkflowPlanner,
+        *,
+        graph: Any = None,
+        activation: SpecActivation | None = None,
+        max_objectives: int = 5,
+    ) -> EngagementIntelligenceRuntime:
+        graph_obj = graph if graph is not None else cls._default_graph()
+        activator = None
+        if graph_obj is not None:
+            try:
+                activator = DualGraphActivator(graph_obj, engagement_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Dual graph activator unavailable: %s", exc)
+        act = activation
+        if act is None:
+            try:
+                from spec.service import spec_enabled
+
+                if spec_enabled():
+                    act = SpecActivation.load()
+            except Exception as exc:  # noqa: BLE001 - SPEC is optional
+                logger.debug("SPEC activation unavailable: %s", exc)
+        return cls(
+            engagement_id,
+            planner,
+            activator=activator,
+            activation=act,
+            max_objectives=max_objectives,
+        )
+
+    # ── Planning ────────────────────────────────────────────────────
+
+    def graph_context(self) -> dict[str, Any]:
+        if self.activator is None:
+            return {
+                "available": False,
+                "reason": "dual graph service unavailable",
+                "authorization": {
+                    "grants_execution": False,
+                    "note": "Graph data is planning data only.",
+                },
+            }
+        try:
+            context = dict(self.activator.query_for_planner() or {})
+            context["available"] = True
+            return context
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Graph planning context unavailable: %s", exc)
+            return {
+                "available": False,
+                "reason": str(exc)[:200],
+                "authorization": {"grants_execution": False},
+            }
+
+    def record_recon_context(
+        self, recon_context: Any, target: str = ""
+    ) -> None:
+        """Record bounded recon discoveries on the asset graph."""
+        if self.activator is None:
+            return
+        target_value = str(
+            target
+            or _field(recon_context, "target_url", "")
+            or ""
+        ).strip()
+        ref = f"recon:{self.engagement_id}"
+        try:
+            if target_value:
+                self.activator.record_recon_asset(
+                    "endpoint",
+                    target_value,
+                    source="recon",
+                    evidence_ref=ref,
+                )
+            values = {
+                "subdomain": _field(recon_context, "subdomains", []) or [],
+                "endpoint": (_field(recon_context, "live_endpoints", []) or [])
+                + (_field(recon_context, "api_endpoints", []) or []),
+            }
+            for asset_type, items in values.items():
+                if not isinstance(items, (list, tuple)):
+                    continue
+                for item in list(items)[:25]:
+                    if not str(item or "").strip():
+                        continue
+                    self.activator.record_recon_asset(
+                        asset_type,
+                        str(item),
+                        source="recon",
+                        evidence_ref=ref,
+                    )
+        except Exception as exc:  # noqa: BLE001 - graph failure is non-fatal
+            logger.debug("Recon graph recording skipped: %s", exc)
+
+    def _remember_objectives(self, plan: WorkflowPlan | None) -> None:
+        if plan is None:
+            return
+        mapping: dict[str, set[str]] = {}
+        for phase in getattr(plan, "phases", None) or []:
+            objective_id = str(getattr(phase, "objective_id", "") or "")
+            if not objective_id:
+                continue
+            for task in getattr(phase, "tools", None) or []:
+                tool_name = str(getattr(task, "tool_name", "") or "")
+                if tool_name:
+                    mapping.setdefault(tool_name, set()).add(objective_id)
+        if mapping:
+            for tool_name, objectives in mapping.items():
+                self._objectives_by_tool.setdefault(tool_name, set()).update(
+                    objectives
+                )
+
+    def prepare_plan(
+        self,
+        base_plan: WorkflowPlan | None,
+        *,
+        target: str = "",
+        recon_context: Any = None,
+        objective_ids: list[str] | None = None,
+        max_objectives: int | None = None,
+    ) -> WorkflowPlan:
+        """Merge SPEC objective phases into a plan using graph prioritization."""
+        self.record_recon_context(recon_context, target)
+        graph_ctx = self.graph_context()
+        plan = base_plan if isinstance(base_plan, WorkflowPlan) else WorkflowPlan(
+            target_url=str(target or ""),
+            summary="no phases activated",
+        )
+        if not plan.target_url and target:
+            plan.target_url = str(target)
+
+        spec_plan: WorkflowPlan | None = None
+        spec_objectives: list[str] = []
+        if self.activation is not None and self.tracker is not None:
+            try:
+                target_kinds = (
+                    self.activation.coverage.resolve_target_kinds(str(target))
+                    if target
+                    else ("web",)
+                )
+                evidence = self.tracker.evidence(
+                    target=str(target or ""),
+                    target_kinds=target_kinds,
+                )
+                spec_plan = self.activation.build_plan(
+                    evidence,
+                    target=str(target or ""),
+                    objective_ids=objective_ids,
+                    max_objectives=(
+                        self.max_objectives
+                        if max_objectives is None
+                        else max(0, int(max_objectives))
+                    ),
+                    graph_context=graph_ctx,
+                )
+                existing_names = {p.name for p in plan.phases}
+                added = [
+                    phase
+                    for phase in spec_plan.phases
+                    if phase.name not in existing_names
+                ]
+                if added:
+                    # SPEC objectives drive the opt-in plan first; existing
+                    # recon-driven phases remain available after them.
+                    plan.phases = added + list(plan.phases)
+                    spec_objectives = [
+                        str(getattr(phase, "objective_id", "") or phase.name)
+                        for phase in added
+                    ]
+                    plan.total_phases = len(plan.phases)
+                    plan.activated_phases = len(plan.phases)
+            except Exception as exc:  # noqa: BLE001 - SPEC planning is optional
+                logger.warning(
+                    "SPEC objective planning failed for engagement %s: %s",
+                    self.engagement_id,
+                    exc,
+                )
+
+        if self.activator is not None:
+            try:
+                plan = self.activator.prioritize_plan(plan, graph_ctx)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Graph plan prioritization skipped: %s", exc)
+
+        self._remember_objectives(plan)
+        hints = list(graph_ctx.get("suggested_objective_ids") or [])
+        if spec_objectives or hints:
+            bits = []
+            if plan.summary and plan.summary != "no phases activated":
+                bits.append(plan.summary)
+            if spec_objectives:
+                bits.append("SPEC objectives: " + ", ".join(spec_objectives))
+            if hints:
+                bits.append("Graph focus: " + ", ".join(str(h) for h in hints))
+            plan.summary = "; ".join(bits)
+        self.last_plan_context = {
+            "target": str(target or ""),
+            "spec_available": self.activation is not None,
+            "spec_objective_ids": spec_objectives,
+            "graph_available": bool(graph_ctx.get("available")),
+            "graph_suggested_objective_ids": hints,
+            "phase_names": [phase.name for phase in plan.phases],
+        }
+        return plan
+
+    # ── Execution and evidence collection ───────────────────────────
+
+    def record_execution(self, result: Any, *, target: str = "") -> None:
+        """Record adaptive executor outcomes, findings and evidence links."""
+        if result is None:
+            return
+        try:
+            self._remember_objectives(getattr(result, "plan", None))
+            if self.tracker is not None:
+                for outcome in getattr(result, "outcomes", None) or []:
+                    status = str(getattr(outcome, "status", "") or "")
+                    self.tracker.record_execution(
+                        str(getattr(outcome, "tool_name", "") or ""),
+                        success=status in _SUCCESS_STATUSES,
+                        duration_ms=int(
+                            max(0.0, float(getattr(outcome, "duration_s", 0.0) or 0.0))
+                            * 1000
+                        ),
+                    )
+            findings = [
+                dict(finding)
+                for finding in (getattr(result, "findings", None) or [])
+                if isinstance(finding, dict)
+            ]
+            if findings:
+                self.record_findings(findings, target=target)
+        except Exception as exc:  # noqa: BLE001 - recording is non-fatal
+            logger.debug("Execution intelligence recording skipped: %s", exc)
+
+    def record_findings(
+        self, findings: list[dict], *, target: str = ""
+    ) -> None:
+        """Collect findings and verification verdicts for SPEC and graph."""
+        if not findings:
+            return
+        for index, finding in enumerate(findings):
+            if not isinstance(finding, dict):
+                continue
+            finding_id = str(
+                finding.get("id")
+                or finding.get("finding_id")
+                or (
+                    f"{finding.get('source_tool', '')}:"
+                    f"{finding.get('type', '')}:"
+                    f"{finding.get('endpoint', '')}"
+                )
+            )
+            if not finding_id.strip(":"):
+                finding_id = f"finding:{index}"
+            refs = _evidence_refs(finding)
+            finding_type = str(
+                finding.get("type") or finding.get("finding_type") or ""
+            )
+            source_tool = str(
+                finding.get("source_tool") or finding.get("tool") or ""
+            )
+            endpoint = str(
+                finding.get("endpoint")
+                or finding.get("url")
+                or finding.get("target")
+                or target
+                or ""
+            )
+            proof = _proof_status(finding)
+            try:
+                if self.tracker is not None and finding_id not in self._recorded_finding_ids:
+                    self.tracker.record_finding(
+                        finding_id,
+                        finding_type,
+                        source_tool=source_tool,
+                        endpoint=endpoint,
+                        evidence_present=bool(
+                            refs or finding.get("evidence")
+                        ),
+                        evidence_refs=refs,
+                    )
+                    for objective_id in sorted(
+                        self._objectives_by_tool.get(source_tool, set())
+                    ):
+                        if refs:
+                            self.tracker.link_evidence(
+                                objective_id, finding_id, refs
+                            )
+                    self._recorded_finding_ids.add(finding_id)
+                if self.activator is not None and finding_id not in self._graph_recorded_finding_ids:
+                    self.activator.record_finding(
+                        finding_id,
+                        str(
+                            finding.get("title")
+                            or finding.get("name")
+                            or finding_type
+                            or finding_id
+                        ),
+                        evidence_refs=refs,
+                        source_tool=source_tool,
+                        verification_status=proof or "unverified",
+                        asset_key=endpoint or None,
+                    )
+                    self._graph_recorded_finding_ids.add(finding_id)
+                self.record_verification_outcome(
+                    finding_id,
+                    proof_status=proof,
+                    finding=finding,
+                    evidence_refs=refs,
+                )
+            except Exception as exc:  # noqa: BLE001 - evidence collection is non-fatal
+                logger.debug(
+                    "Intelligence evidence recording skipped for %s: %s",
+                    finding_id,
+                    exc,
+                )
+
+    def record_verification_outcome(
+        self,
+        finding_id: str,
+        *,
+        proof_status: str,
+        finding: dict | None = None,
+        evidence_refs: list[str] | None = None,
+    ) -> None:
+        if self.tracker is None or not finding_id or not proof_status:
+            return
+        finding = finding if isinstance(finding, dict) else {}
+        verification = finding.get("verification")
+        if not isinstance(verification, dict):
+            verification = {}
+        contract_id = str(
+            verification.get("contract_id")
+            or finding.get("verification_contract")
+            or finding.get("verification_contract_id")
+            or f"{finding.get('type') or 'finding'}-verification"
+        )
+        key = (finding_id, contract_id, proof_status)
+        if key in self._recorded_verifications:
+            return
+        refs = list(evidence_refs if evidence_refs is not None else _evidence_refs(finding))
+        artifacts = list(
+            verification.get("artifact_paths")
+            or finding.get("artifact_refs")
+            or ()
+        )
+        self.tracker.record_verification(
+            finding_id,
+            contract_id,
+            proof_status,
+            evidence_refs=refs,
+            artifact_paths=artifacts,
+        )
+        self._recorded_verifications.add(key)
+
+    # ── Reporting ───────────────────────────────────────────────────
+
+    def _coverage_evidence(self, target: str) -> CoverageEvidence:
+        if self.activation is None:
+            raise RuntimeError("SPEC activation is unavailable")
+        target_kinds = (
+            self.activation.coverage.resolve_target_kinds(target)
+            if target
+            else ("web",)
+        )
+        if self.tracker is not None and (
+            self.tracker.executions
+            or self.tracker.findings
+            or self.tracker.verifications
+            or self.tracker.annotations
+        ):
+            return self.tracker.evidence(
+                target=target,
+                target_kinds=target_kinds,
+            )
+        try:
+            from security_coverage.repository import load_evidence
+
+            return load_evidence(
+                self.engagement_id,
+                target=target,
+                target_kinds=target_kinds,
+                taxonomy_version=self.activation.taxonomy.version,
+            )
+        except Exception as exc:  # noqa: BLE001 - local/unavailable ledger
+            logger.debug("Persisted coverage ledger unavailable: %s", exc)
+        if self.tracker is not None:
+            return self.tracker.evidence(target=target, target_kinds=target_kinds)
+        return CoverageEvidence(
+            engagement_id=self.engagement_id,
+            target=target,
+            target_kinds=target_kinds,
+        )
+
+    def _spec_report(self, target: str) -> dict[str, Any]:
+        if self.activation is None:
+            return {
+                "available": False,
+                "reason": "SPEC activation is not enabled for this engagement",
+            }
+        try:
+            evidence = self._coverage_evidence(target)
+            report = dict(self.activation.coverage_report(evidence))
+            report["available"] = True
+            return report
+        except Exception as exc:  # noqa: BLE001 - reporting must survive
+            return {
+                "available": False,
+                "reason": str(exc)[:200],
+            }
+
+    def _graph_report(self) -> dict[str, Any]:
+        context = self.graph_context()
+        if not context.get("available"):
+            return {
+                "available": False,
+                "reason": context.get("reason", "dual graph unavailable"),
+                "authorization": context.get("authorization"),
+            }
+        return {
+            "available": True,
+            "asset_count": len(context.get("assets") or []),
+            "relationship_count": len(context.get("asset_relationships") or []),
+            "hypothesis_count": len(context.get("hypotheses") or []),
+            "finding_count": len(context.get("findings") or []),
+            "suggested_objective_ids": list(
+                context.get("suggested_objective_ids") or []
+            ),
+            "hypotheses": [
+                {
+                    "hypothesis_id": h.get("hypothesis_id", ""),
+                    "description": h.get("description", ""),
+                    "verification_state": h.get("verification_state", "unverified"),
+                    "suggested_objective_ids": list(
+                        h.get("suggested_objective_ids") or []
+                    ),
+                }
+                for h in (context.get("hypotheses") or [])[:20]
+                if isinstance(h, dict)
+            ],
+            "contradictions": list(context.get("contradictions") or []),
+            "outdated_relationships": list(
+                context.get("outdated_relationships") or []
+            ),
+            "authorization": context.get("authorization"),
+        }
+
+    def reporting_snapshot(self, *, target: str = "") -> dict[str, Any]:
+        """Return report-ready SPEC coverage and graph intelligence blocks."""
+        return {
+            "spec_coverage": self._spec_report(str(target or "")),
+            "graph_intelligence": self._graph_report(),
+            "intelligence_plan": dict(self.last_plan_context),
+        }
+
+
+__all__ = ["EngagementIntelligenceRuntime"]

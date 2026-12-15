@@ -90,6 +90,371 @@ class AsyncToolRunner:
             self._runner = ToolRunner(engagement_id=self.engagement_id)
         return self._runner
 
+    # ── Destination validation ───────────────────────────────────────
+
+    _DESTINATION_FLAGS: frozenset[str] = frozenset(
+        {"-u", "--url", "-host", "--target"}
+    )
+    _DESTINATION_PARAM_NAMES: frozenset[str] = frozenset(
+        {
+            "target",
+            "target_url",
+            "url",
+            "host",
+            "hostname",
+            "domain",
+            "endpoint",
+        }
+    )
+    _NON_TARGET_EXTENSIONS: frozenset[str] = frozenset(
+        {
+            ".nse", ".txt", ".json", ".yaml", ".yml", ".xml", ".csv",
+            ".py", ".js", ".ts", ".md", ".conf", ".cfg", ".toml",
+            ".ini", ".php", ".html", ".css", ".pdf", ".png", ".jpg",
+            ".gif", ".svg", ".zip", ".tar.gz", ".gz", ".bz2", ".xz",
+            ".so", ".dll", ".exe", ".pem", ".key", ".crt", ".cert",
+            ".nmap", ".gnmap",
+        }
+    )
+
+    @staticmethod
+    def _declared_destination_flags(tool: str) -> set[str]:
+        """Target flags from the authored tool schema, plus trusted aliases."""
+        flags = set(AsyncToolRunner._DESTINATION_FLAGS)
+        try:
+            from tool_definitions import TOOLS
+
+            definition = TOOLS.get(tool)
+        except Exception:  # pragma: no cover - registry import failure is safest
+            definition = None
+        if definition is None:
+            return flags
+        for param in getattr(definition, "parameters", ()) or ():
+            name = str(getattr(param, "name", "") or "").strip().lower()
+            flag = str(getattr(param, "flag", "") or "").strip()
+            if not flag:
+                continue
+            if name in AsyncToolRunner._DESTINATION_PARAM_NAMES or any(
+                token in name for token in ("target", "url", "host", "domain", "endpoint")
+            ):
+                flags.add(flag)
+        return flags
+
+    @staticmethod
+    def _looks_like_destination(token: str) -> bool:
+        """Whether a positional token is a network destination candidate."""
+        if not token or token.startswith("-"):
+            return False
+        if "://" in token:
+            return True
+        if token == "." or "/" in token or "\\" in token:
+            return False
+        if "." not in token:
+            return False
+        lowered = token.lower()
+        return not any(
+            lowered.endswith(ext) for ext in AsyncToolRunner._NON_TARGET_EXTENSIONS
+        )
+
+    def _destination_candidates(
+        self,
+        tool: str,
+        args: list[str],
+        target: str,
+        runner: Any,
+    ) -> tuple[list[str], str]:
+        """Derive every destination from arguments and the supplied target.
+
+        Callers control both ``target`` and ``args``; validating only the
+        separate ``target`` parameter lets a destination in the command
+        arguments bypass scope enforcement. The authored tool schema and the
+        runner's own target extractor supply the candidate flags, and every
+        extracted destination is validated.
+
+        Returns ``(destinations, error)``. ``error`` is non-empty for an
+        ambiguous network-capable invocation whose destination cannot be
+        determined and checked.
+        """
+        destinations: list[str] = []
+        argument_destinations: list[str] = []
+
+        def add(value: Any) -> None:
+            text = str(value or "").strip()
+            if text and text not in destinations:
+                destinations.append(text)
+
+        def add_argument(value: Any) -> None:
+            text = str(value or "").strip()
+            if not text:
+                return
+            add(text)
+            if text not in argument_destinations:
+                argument_destinations.append(text)
+
+        if target:
+            add(target)
+
+        flags = self._declared_destination_flags(tool)
+        arg_list = list(args or [])
+        for index, arg in enumerate(arg_list):
+            text = str(arg)
+            if "=" in text:
+                flag, value = text.split("=", 1)
+                if flag in flags:
+                    add_argument(value)
+                    continue
+            if text in flags and index + 1 < len(arg_list):
+                next_value = str(arg_list[index + 1])
+                if not next_value.startswith("-"):
+                    add_argument(next_value)
+                continue
+            if self._looks_like_destination(text):
+                add_argument(text)
+
+        extractor = getattr(runner, "_extract_target", None)
+        if callable(extractor):
+            try:
+                extracted = extractor(arg_list)
+            except Exception:  # noqa: BLE001 - failed extraction cannot widen
+                extracted = None
+            if isinstance(extracted, str) and extracted:
+                add_argument(extracted)
+
+        is_path_tool = getattr(runner, "_is_path_target_tool", None)
+        path_target = is_path_tool(tool) is True if callable(is_path_tool) else False
+        if path_target:
+            return destinations, ""
+
+        declared = None
+        try:
+            from tool_definitions import TOOLS
+
+            declared = TOOLS.get(tool)
+        except Exception:  # pragma: no cover - registry import failure is safest
+            declared = None
+        # A declared network-capable tool whose command arguments yield no
+        # destination cannot be scope-checked. Do not let it run on a
+        # caller-supplied target alone: the arguments may name another
+        # destination in a form this gate cannot parse (for example a
+        # target list file).
+        if declared is not None and (
+            not destinations or (arg_list and not argument_destinations)
+        ):
+            return [], (
+                f"Tool '{tool}' is network-capable but its destination could not "
+                "be determined from the supplied target or arguments; refusing "
+                "an unverifiable invocation."
+            )
+        return destinations, ""
+
+    def _validate_destinations(
+        self,
+        *,
+        tool: str,
+        args: list[str],
+        target: str,
+        engagement_id: str,
+        runner: Any,
+    ) -> UnifiedToolResult | None:
+        """Refuse an out-of-scope, SSRF or unsupported destination before spawn."""
+        is_path_tool = getattr(runner, "_is_path_target_tool", None)
+        path_target = is_path_tool(tool) is True if callable(is_path_tool) else False
+        if path_target:
+            return None
+
+        destinations, candidate_error = self._destination_candidates(
+            tool, args, target, runner
+        )
+        if candidate_error:
+            return self._refusal(
+                tool, target or " ".join(args)[:200], args, candidate_error,
+                status=ToolStatus.SCOPE_ERROR,
+            )
+        if not engagement_id:
+            # Without an engagement identity the policy gate refuses the call
+            # later. Still let an explicit internal/SSRF target be blocked now.
+            destinations = [target] if target else []
+
+        for destination in destinations:
+            if "://" in destination and not destination.lower().startswith(
+                ("http://", "https://")
+            ):
+                return self._refusal(
+                    tool, destination, args,
+                    f"Target {destination!r} uses an unsupported URL scheme.",
+                )
+
+            from urllib.parse import urlparse
+
+            from tool_core.validators.scope import ScopeValidator, validate_target_scope
+
+            hostname = (
+                urlparse(destination).hostname
+                or destination.split("/")[0].split(":")[0]
+            )
+            if hostname and ScopeValidator.is_internal_address(hostname):
+                result = UnifiedToolResult(
+                    tool_name=tool,
+                    target=destination,
+                    command=[tool, *args],
+                    status=ToolStatus.SKIPPED,
+                    error_message=(
+                        f"Target {destination!r} is an internal/SSRF target — blocked"
+                    ),
+                )
+                result.mark_finished()
+                return result
+
+            if engagement_id and not validate_target_scope(
+                destination, engagement_id
+            ):
+                result = UnifiedToolResult(
+                    tool_name=tool,
+                    target=destination,
+                    command=[tool, *args],
+                    status=ToolStatus.SKIPPED,
+                    error_message=(
+                        f"Target {destination!r} is out of scope for engagement "
+                        f"{engagement_id}"
+                    ),
+                )
+                result.mark_finished()
+                return result
+        return None
+
+    # ── Policy enforcement ───────────────────────────────────────────
+
+    @staticmethod
+    def _refusal(
+        tool: str,
+        target: str,
+        args: list[str],
+        reason: str,
+        *,
+        status: ToolStatus = ToolStatus.SCOPE_ERROR,
+    ) -> UnifiedToolResult:
+        result = UnifiedToolResult(
+            tool_name=tool,
+            target=target,
+            command=[tool, *args],
+            status=status,
+            error_type="EngagementPolicyViolation",
+            error_message=reason,
+            stderr=reason,
+            exit_code=1,
+        )
+        result.mark_finished()
+        return result
+
+    def _enforce_policy(
+        self,
+        *,
+        tool: str,
+        args: list[str],
+        target: str,
+        engagement_id: str,
+        approval: dict[str, Any] | None = None,
+    ) -> tuple[UnifiedToolResult | None, float | None]:
+        """Run the one engagement gate and approval rule before any spawn.
+
+        Called with ``use_cache=False`` immediately before the subprocess is
+        created. A retry, queued task or a background task therefore cannot
+        reuse a stale decision. Missing identity, evaluator errors, denials and
+        missing high-impact approval all fail closed.
+
+        Returns ``(refusal_result, remaining_seconds_to_policy_expiry)``.
+        """
+        if not engagement_id or not str(engagement_id).strip():
+            return (
+                self._refusal(
+                    tool, target, args,
+                    "Engagement identity is required to execute a tool; refusing to run.",
+                ),
+                None,
+            )
+
+        try:
+            from agent.delegation.tool_executor import validate_approval
+
+            approval_refusal = validate_approval(
+                tool, {"argv": list(args), "approval": approval}
+            )
+        except Exception as exc:  # noqa: BLE001 - missing approval authority denies
+            return (
+                self._refusal(
+                    tool, target, args,
+                    f"Approval requirements could not be evaluated: {exc}",
+                ),
+                None,
+            )
+        if approval_refusal is not None:
+            return (
+                self._refusal(
+                    tool, target, args,
+                    str(approval_refusal.get("reason") or "Approval is required"),
+                ),
+                None,
+            )
+
+        try:
+            from runtime.engagement_policy import evaluate_execution_gate
+
+            resolved, decision = evaluate_execution_gate(
+                engagement_id,
+                tool=tool,
+                scope="async_tool_runner.dispatch",
+                use_cache=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed on evaluator failure
+            logger.warning(
+                "Engagement policy could not be evaluated for %s: %s", tool, exc
+            )
+            return (
+                self._refusal(
+                    tool, target, args,
+                    f"Tool '{tool}' refused: the engagement policy could not be "
+                    f"evaluated ({exc}).",
+                ),
+                None,
+            )
+        if not decision.allowed:
+            logger.warning(
+                "Engagement policy blocked async %s for %s: %s",
+                tool, engagement_id, decision.reason,
+            )
+            return (
+                self._refusal(
+                    tool, target, args,
+                    f"Tool '{tool}' refused by the engagement policy: {decision.reason}.",
+                ),
+                None,
+            )
+
+        expiry = getattr(getattr(resolved, "policy", None), "expires_at", None)
+        remaining: float | None = None
+        if expiry is not None:
+            try:
+                from datetime import UTC, datetime
+
+                remaining = (expiry - datetime.now(UTC)).total_seconds()
+            except Exception:  # noqa: BLE001 - unreadable expiry cannot widen
+                return (
+                    self._refusal(
+                        tool, target, args,
+                        "Engagement policy expiry could not be evaluated; refusing to run.",
+                    ),
+                    None,
+                )
+            if remaining <= 0:
+                return (
+                    self._refusal(
+                        tool, target, args,
+                        "Engagement policy has expired; refusing to run.",
+                    ),
+                    None,
+                )
+        return None, remaining
+
     # ── Public API ───────────────────────────────────────────────────
 
     async def run(
@@ -99,6 +464,7 @@ class AsyncToolRunner:
         timeout: int = 180,
         target: str = "",
         engagement_id: str = "",
+        approval: dict[str, Any] | None = None,
     ) -> UnifiedToolResult:
         """
         Execute a tool binary asynchronously.
@@ -144,44 +510,17 @@ class AsyncToolRunner:
                 result.target = target
             return result
 
-        # 2. Scope validation (fail-closed — out-of-scope/SSRF targets are denied)
-        _is_path_tool = getattr(runner, "_is_path_target_tool", None)
-        # MagicMock runners return another MagicMock here; only a literal True
-        # from the real ToolRunner may skip the scope gate.
-        _path_target = (
-            _is_path_tool(tool) is True if callable(_is_path_tool) else False
+        # 2. Scope validation (fail-closed — validate every destination derived
+        # from the command arguments and the explicit target).
+        scope_refusal = self._validate_destinations(
+            tool=tool,
+            args=args,
+            target=target,
+            engagement_id=eng_id,
+            runner=runner,
         )
-        if target and eng_id and not _path_target:
-            from urllib.parse import urlparse
-
-            from tool_core.validators.scope import ScopeValidator, validate_target_scope
-
-            hostname = urlparse(target).hostname or target.split("/")[0].split(":")[0]
-            if hostname and ScopeValidator.is_internal_address(hostname):
-                result = UnifiedToolResult(
-                    tool_name=tool,
-                    target=target,
-                    command=[tool, *args],
-                    status=ToolStatus.SKIPPED,
-                    error_message=(
-                        f"Target {target!r} is an internal/SSRF target — blocked"
-                    ),
-                )
-                result.mark_finished()
-                return result
-
-            if not validate_target_scope(target, eng_id):
-                result = UnifiedToolResult(
-                    tool_name=tool,
-                    target=target,
-                    command=[tool, *args],
-                    status=ToolStatus.SKIPPED,
-                    error_message=(
-                        f"Target {target!r} is out of scope for engagement {eng_id}"
-                    ),
-                )
-                result.mark_finished()
-                return result
+        if scope_refusal is not None:
+            return scope_refusal
 
         # 3. Circuit-breaker check
         if not runner.is_tool_available(tool):
@@ -206,6 +545,20 @@ class AsyncToolRunner:
         env = runner._locked_env(tool)
         safe_args, env = runner._redact_sensitive_args(args, env)
 
+        # 5b. Engagement policy + approval immediately before the spawn.
+        refusal, remaining = self._enforce_policy(
+            tool=tool,
+            args=args,
+            target=target,
+            engagement_id=eng_id,
+            approval=approval,
+        )
+        if refusal is not None:
+            return refusal
+        run_timeout: float = float(timeout)
+        if remaining is not None:
+            run_timeout = max(0.1, min(run_timeout, remaining))
+
         # 6. Async subprocess execution
         result = UnifiedToolResult(
             tool_name=tool,
@@ -225,8 +578,15 @@ class AsyncToolRunner:
 
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(), timeout=timeout
+                    proc.communicate(), timeout=run_timeout
                 )
+            except asyncio.CancelledError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+                raise
             except TimeoutError:
                 proc.kill()
                 await proc.wait()
@@ -309,6 +669,7 @@ class AsyncToolRunner:
         on_line: Callable[[str], bool | None] | None = None,
         target: str = "",
         engagement_id: str = "",
+        approval: dict[str, Any] | None = None,
     ) -> UnifiedToolResult:
         """
         Execute a tool asynchronously, streaming stdout line by line.
@@ -346,44 +707,16 @@ class AsyncToolRunner:
                 result.target = target
             return result
 
-        # 2. Scope validation (SSRF + scope)
-        _is_path_tool = getattr(runner, "_is_path_target_tool", None)
-        # MagicMock runners return another MagicMock here; only a literal True
-        # from the real ToolRunner may skip the scope gate.
-        _path_target = (
-            _is_path_tool(tool) is True if callable(_is_path_tool) else False
+        # 2. Scope validation (SSRF + scope over every derived destination)
+        scope_refusal = self._validate_destinations(
+            tool=tool,
+            args=args,
+            target=target,
+            engagement_id=eng_id,
+            runner=runner,
         )
-        if target and eng_id and not _path_target:
-            from urllib.parse import urlparse
-
-            from tool_core.validators.scope import ScopeValidator, validate_target_scope
-
-            hostname = urlparse(target).hostname or target.split("/")[0].split(":")[0]
-            if hostname and ScopeValidator.is_internal_address(hostname):
-                result = UnifiedToolResult(
-                    tool_name=tool,
-                    target=target,
-                    command=[tool, *args],
-                    status=ToolStatus.SKIPPED,
-                    error_message=(
-                        f"Target {target!r} is an internal/SSRF target — blocked"
-                    ),
-                )
-                result.mark_finished()
-                return result
-
-            if not validate_target_scope(target, eng_id):
-                result = UnifiedToolResult(
-                    tool_name=tool,
-                    target=target,
-                    command=[tool, *args],
-                    status=ToolStatus.SKIPPED,
-                    error_message=(
-                        f"Target {target!r} is out of scope for engagement {eng_id}"
-                    ),
-                )
-                result.mark_finished()
-                return result
+        if scope_refusal is not None:
+            return scope_refusal
 
         # 3. Circuit-breaker check
         if not runner.is_tool_available(tool):
@@ -403,6 +736,20 @@ class AsyncToolRunner:
         env = runner._locked_env(tool)
         safe_args, env = runner._redact_sensitive_args(args, env)
 
+        # 5b. Engagement policy + approval immediately before the spawn.
+        refusal, remaining = self._enforce_policy(
+            tool=tool,
+            args=args,
+            target=target,
+            engagement_id=eng_id,
+            approval=approval,
+        )
+        if refusal is not None:
+            return refusal
+        run_timeout: float = float(timeout)
+        if remaining is not None:
+            run_timeout = max(0.1, min(run_timeout, remaining))
+
         # 6. Async streaming subprocess
         result = UnifiedToolResult(
             tool_name=tool,
@@ -413,6 +760,8 @@ class AsyncToolRunner:
         stdout_lines: list[str] = []
         total_bytes = 0
         timed_out = False
+        proc = None
+        stderr_future = None
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -467,7 +816,16 @@ class AsyncToolRunner:
             stderr_future = asyncio.ensure_future(_read_stderr())
 
             try:
-                await asyncio.wait_for(_read_stdout(), timeout=timeout)
+                await asyncio.wait_for(_read_stdout(), timeout=run_timeout)
+            except asyncio.CancelledError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+                if stderr_future is not None:
+                    stderr_future.cancel()
+                raise
             except TimeoutError:
                 timed_out = True
                 proc.kill()
@@ -501,6 +859,14 @@ class AsyncToolRunner:
 
         except SecurityError:
             raise
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            raise
         except Exception as e:
             result = UnifiedToolResult.from_exception(
                 tool,
@@ -531,6 +897,7 @@ class AsyncToolRunner:
         timeout: int = 180,
         target: str = "",
         engagement_id: str = "",
+        approval: dict[str, Any] | None = None,
     ) -> UnifiedToolResult:
         """
         Synchronous wrapper for callers not yet migrated to async.
@@ -543,6 +910,11 @@ class AsyncToolRunner:
 
         return asyncio.run(
             self.run(
-                tool, args, timeout=timeout, target=target, engagement_id=engagement_id
+                tool,
+                args,
+                timeout=timeout,
+                target=target,
+                engagement_id=engagement_id,
+                approval=approval,
             )
         )

@@ -14,6 +14,8 @@ from typing import Any, Protocol
 from control_plane.contracts import (
     DEFAULT_MAX_INTENTS,
     ProtocolError,
+    WorkerTimeoutError,
+    WorkerTransportError,
     parse_bootstrap_conclude,
     parse_bootstrap_execute,
     parse_explore_result,
@@ -101,6 +103,27 @@ class ControlPlaneDispatcher:
             engagement_id, "dispatcher", token=self._leader_token
         )
         self._leader_token = None
+
+    def _record_worker_failure(self, worker_id: str, exc: BaseException) -> None:
+        """Record a transport/crash failure and fence the worker temporarily.
+
+        A crashed or timed-out worker must not stay schedulable as healthy.
+        The next control-plane tick re-registers it when its process is
+        available again; a direct dispatcher loop can restore health
+        explicitly after restarting the worker.
+        """
+        if not isinstance(
+            exc, (WorkerTransportError, WorkerTimeoutError, TimeoutError)
+        ):
+            return
+        try:
+            self._store.set_worker_health(worker_id, healthy=False)
+        except Exception:  # noqa: BLE001 - health bookkeeping must not hide the failure
+            logger.warning(
+                "Could not mark worker %s unhealthy after %s", worker_id, exc,
+                exc_info=True,
+            )
+        logger.error("Worker %s failed: %s", worker_id, exc)
 
     # ----- scheduling -----
 
@@ -199,7 +222,16 @@ class ControlPlaneDispatcher:
         try:
             payload = self._runner.bootstrap(job)
             parsed = parse_bootstrap_execute(payload)
+        except WorkerTransportError as exc:
+            self._record_worker_failure(worker_id, exc)
+            self._store.release_bootstrap(
+                engagement_id, f"bootstrap worker transport failed: {exc}"
+            )
+            return self._store.finish_task(
+                task["id"], "failed", error=str(exc)
+            )
         except CONCLUDE_FALLBACK_ERRORS as first_error:
+            self._record_worker_failure(worker_id, first_error)
             current = self._store.get_task(task["id"])
             if current is None or current["status"] != "running":
                 return "cancelled"
@@ -207,6 +239,7 @@ class ControlPlaneDispatcher:
                 payload = self._runner.bootstrap(job, conclude=True)
                 parsed_conclude = parse_bootstrap_conclude(payload)
             except CONCLUDE_FALLBACK_ERRORS as second_error:
+                self._record_worker_failure(worker_id, second_error)
                 self._store.release_bootstrap(
                     engagement_id,
                     f"bootstrap failed: {first_error}; {second_error}",
@@ -218,6 +251,7 @@ class ControlPlaneDispatcher:
                 )
             except Exception as exc:  # a crashed conclude is not a usable fallback
                 logger.exception("bootstrap conclude crashed for %s", engagement_id)
+                self._record_worker_failure(worker_id, exc)
                 self._store.release_bootstrap(engagement_id, f"conclude crashed: {exc}")
                 return self._store.finish_task(task["id"], "failed", error=str(exc))
             try:
@@ -233,6 +267,7 @@ class ControlPlaneDispatcher:
             )
         except Exception as exc:  # crash before a usable session: no fallback
             logger.exception("bootstrap executor failed for %s", engagement_id)
+            self._record_worker_failure(worker_id, exc)
             self._store.release_bootstrap(engagement_id, f"bootstrap crashed: {exc}")
             return self._store.finish_task(task["id"], "failed", error=str(exc))
         try:
@@ -324,6 +359,7 @@ class ControlPlaneDispatcher:
             return finished
         except Exception as exc:  # a failed reason run still advances the checkpoint
             logger.exception("reason task failed for %s", engagement_id)
+            self._record_worker_failure(worker_id, exc)
             self._store.record_reason_checkpoint(engagement_id, "failed")
             self._store.finish_task(task["id"], "failed", error=str(exc))
             return "failed"
@@ -374,7 +410,14 @@ class ControlPlaneDispatcher:
             if current is not None and current["status"] == "running":
                 self._store.fail_explore(task["id"], f"claim lost mid-run: {exc}")
             return "cancelled"
+        except WorkerTransportError as exc:
+            self._record_worker_failure(worker_id, exc)
+            self._store.fail_explore(
+                task["id"], f"worker transport failed: {exc}"
+            )
+            return "failed"
         except CONCLUDE_FALLBACK_ERRORS as first_error:
+            self._record_worker_failure(worker_id, first_error)
             current = self._store.get_task(task["id"])
             if current is None or current["status"] != "running":
                 return "cancelled"
@@ -385,12 +428,14 @@ class ControlPlaneDispatcher:
                 payload = self._runner.explore(job, conclude=True)
                 parsed = parse_explore_result(payload)
             except CONCLUDE_FALLBACK_ERRORS as second_error:
+                self._record_worker_failure(worker_id, second_error)
                 self._store.fail_explore(
                     task["id"], f"{first_error}; conclude: {second_error}"
                 )
                 return "failed"
             except Exception as exc:  # a crashed conclude is not a usable fallback
                 logger.exception("explore conclude crashed for %s", engagement_id)
+                self._record_worker_failure(worker_id, exc)
                 self._store.fail_explore(task["id"], f"conclude crashed: {exc}")
                 return "failed"
             try:
@@ -410,6 +455,7 @@ class ControlPlaneDispatcher:
                 return "cancelled"
         except Exception as exc:  # crash without a usable session: no fallback
             logger.exception("explore executor failed for %s", engagement_id)
+            self._record_worker_failure(worker_id, exc)
             self._store.fail_explore(task["id"], str(exc))
             return "failed"
         try:
