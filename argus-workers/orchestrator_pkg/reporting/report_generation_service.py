@@ -68,10 +68,17 @@ class ReportGenerationService:
             from database.repositories.report_repository import ReportRepository
             from llm_report_generator import LLMReportGenerator
             from llm_service import LLMService
+            from reporting.verification_gate import (
+                gate_report_findings,
+                verification_summary,
+            )
             from tasks.utils import load_recon_context
 
             recon_ctx = load_recon_context(self.engagement_id)
-            scored_findings = job.get("scored_findings", [])
+            scored_findings = gate_report_findings(
+                job.get("scored_findings", []),
+                engagement_id=self.engagement_id,
+            )
             synthesis = job.get("synthesis", {})
             llm_svc = LLMService(self.llm_client)
             generator = LLMReportGenerator(llm_svc)
@@ -88,6 +95,7 @@ class ReportGenerationService:
             # generate_report returns its own dict; the goal status is ours and
             # must survive it (D5).
             report_data["goal_status"] = goal_status
+            report_data["verification_summary"] = verification_summary(scored_findings)
 
             # ── SBOM generation (non-fatal) ──
             sbom_json = self._generate_sbom(job)

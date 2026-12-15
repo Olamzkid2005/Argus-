@@ -242,6 +242,13 @@ class ComplianceReportGenerator:
         )
         self.mapper = ComplianceMapper()
 
+    @staticmethod
+    def _gate_findings(engagement_id: str, findings: list[dict] | None) -> list[dict]:
+        """Re-evaluate verification claims at report time (P0.2)."""
+        from reporting.verification_gate import gate_report_findings
+
+        return gate_report_findings(findings or [], engagement_id=engagement_id)
+
     def generate_owasp_report(
         self,
         engagement_id: str,
@@ -259,7 +266,7 @@ class ComplianceReportGenerator:
         Returns:
             ComplianceReport instance
         """
-        findings = findings or []
+        findings = self._gate_findings(engagement_id, findings)
         report_id = (
             report_id or f"owasp-{engagement_id}-{datetime.now().strftime('%Y%m%d')}"
         )
@@ -323,7 +330,7 @@ class ComplianceReportGenerator:
         Returns:
             ComplianceReport instance
         """
-        findings = findings or []
+        findings = self._gate_findings(engagement_id, findings)
         report_id = (
             report_id or f"pci-{engagement_id}-{datetime.now().strftime('%Y%m%d')}"
         )
@@ -413,7 +420,7 @@ class ComplianceReportGenerator:
         Returns:
             ComplianceReport instance
         """
-        findings = findings or []
+        findings = self._gate_findings(engagement_id, findings)
         report_id = (
             report_id or f"soc2-{engagement_id}-{datetime.now().strftime('%Y%m%d')}"
         )
@@ -497,7 +504,7 @@ class ComplianceReportGenerator:
         Returns:
             ComplianceReport instance
         """
-        findings = findings or []
+        findings = self._gate_findings(engagement_id, findings)
         report_id = (
             report_id or f"nist-csf-{engagement_id}-{datetime.now().strftime('%Y%m%d')}"
         )
@@ -590,7 +597,7 @@ class ComplianceReportGenerator:
         Returns:
             ComplianceReport instance
         """
-        findings = findings or []
+        findings = self._gate_findings(engagement_id, findings)
         report_id = (
             report_id or f"hipaa-{engagement_id}-{datetime.now().strftime('%Y%m%d')}"
         )
@@ -723,7 +730,7 @@ class ComplianceReportGenerator:
         Returns:
             ComplianceReport instance
         """
-        findings = findings or []
+        findings = self._gate_findings(engagement_id, findings)
         report_id = (
             report_id or f"iso27001-{engagement_id}-{datetime.now().strftime('%Y%m%d')}"
         )
@@ -927,6 +934,10 @@ def generate_compliance_report(
     Returns:
         Dictionary with report data and rendered HTML
     """
+    from reporting.verification_gate import gate_report_findings
+
+    # Report-time verification gate for every caller of this export path.
+    findings = gate_report_findings(findings, engagement_id=engagement_id)
     generator = ComplianceReportGenerator()
 
     if standard == "owasp_top10":

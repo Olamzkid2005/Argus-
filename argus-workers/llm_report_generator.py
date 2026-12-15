@@ -45,6 +45,12 @@ class LLMReportGenerator:
                 else str(recon_context)
             )
 
+        # Report-time verification gate: the prompt must never describe an
+        # unsupported claim as verified (P0.2).
+        from reporting.verification_gate import gate_report_findings
+
+        scored_findings = gate_report_findings(scored_findings)
+
         # Sanitize user-controlled data before LLM prompt construction.
         # build_report_prompt() also sanitizes via _sanitize_for_llm, but we
         # apply it at the call site too for defense-in-depth.
@@ -80,6 +86,10 @@ class LLMReportGenerator:
                 if hasattr(recon_context, "to_llm_summary")
                 else str(recon_context)
             )
+
+        from reporting.verification_gate import gate_report_findings
+
+        scored_findings = gate_report_findings(scored_findings)
 
         # Sanitize user-controlled data before LLM prompt construction.
         # build_report_prompt() also sanitizes via _sanitize_for_llm, but we

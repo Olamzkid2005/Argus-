@@ -1,0 +1,515 @@
+"""Central report-time verification gate (P0.2).
+
+A finding's stored ``status`` is a claim made when the row was written. A
+report is a new publication of that claim and must independently check that the
+evidence still supports it before it can be presented as verified.
+
+This module does not invent a second proof vocabulary. It reuses the existing
+:mod:`database.verification_provenance` contract (real-HTTP attestation,
+complete verifier-identity block, captured evidence references) and adds the
+report-time conditions that no single stored row can establish on its own:
+finding identity, valid evidence references, a successful and non-conflicting
+verification outcome, and freshness against later evidence changes.
+
+The gate never upgrades a finding. Anything that cannot be proven stays
+``unverified``, ``inconclusive``, ``partially_verified`` or ``rejected`` and is
+reported under that label. Findings are never dropped: operators keep the
+information while the reader sees exactly what was and was not verified.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from database.verification_provenance import (
+    REPRODUCED_PROOF_STATUS,
+    captured_artifact_refs,
+    verifier_provenance_error,
+)
+
+logger = logging.getLogger(__name__)
+
+CONFIRMED_CLAIMS = frozenset({"CONFIRMED", "VERIFIED"})
+REJECTED_OUTCOMES = frozenset({"REJECTED", "NOT_REPRODUCED", "FALSE_POSITIVE"})
+INCONCLUSIVE_OUTCOMES = frozenset(
+    {"INCONCLUSIVE", "BLOCKED", "UNSUPPORTED", "SUSPECTED"}
+)
+_REF_KEYS = (
+    "proof_evidence_refs",
+    "proof_control_refs",
+    "evidence_refs",
+    "artifact_refs",
+)
+
+VerificationLookup = Callable[..., dict[str, Any] | None]
+
+
+def _norm(value: Any) -> str:
+    return str(value or "").strip().upper()
+
+
+def _evidence(finding: dict) -> tuple[dict, str | None]:
+    raw = finding.get("evidence")
+    if isinstance(raw, dict):
+        return raw, None
+    if raw in (None, ""):
+        return {}, None
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}, "evidence is not valid JSON"
+        if isinstance(parsed, dict):
+            return parsed, None
+        return {}, "evidence is not a JSON object"
+    return {}, "evidence is not a structured object"
+
+
+def _ref_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("path", "ref", "url", "artifact", "id"):
+            item = value.get(key)
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+    return ""
+
+
+def _valid_ref(ref: str) -> bool:
+    if not ref or len(ref) > 4096:
+        return False
+    if "\x00" in ref:
+        return False
+    normalized = ref.replace("\\", "/")
+    return ".." not in normalized.split("/")
+
+
+def _collect_refs(finding: dict, evidence: dict) -> tuple[list[str], list[str]]:
+    """Return valid and invalid evidence references from the finding."""
+    raw: list[Any] = []
+    for key in ("proof_evidence_refs", "proof_control_refs", "evidence_refs", "artifact_refs"):
+        for source in (evidence, finding):
+            value = source.get(key)
+            if isinstance(value, (list, tuple, set)):
+                raw.extend(value)
+            elif value not in (None, ""):
+                raw.append(value)
+    for source in (evidence, finding):
+        artifacts = source.get("artifacts")
+        if artifacts:
+            raw.extend(captured_artifact_refs({"artifacts": artifacts}))
+
+    valid: list[str] = []
+    invalid: list[str] = []
+    for item in raw:
+        ref = _ref_text(item)
+        if _valid_ref(ref):
+            if ref not in valid:
+                valid.append(ref)
+        else:
+            invalid.append(str(item)[:120])
+    return valid, invalid
+
+
+def _parse_ts(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif value:
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _record_timestamp(record: dict) -> datetime | None:
+    for key in ("verification_timestamp", "created_at", "completed_at"):
+        parsed = _parse_ts(record.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _record_refs(record: dict) -> list[str]:
+    refs: list[str] = []
+    for key in ("evidence_refs", "control_refs"):
+        value = record.get(key)
+        if isinstance(value, (list, tuple, set)):
+            for item in value:
+                ref = _ref_text(item)
+                if ref:
+                    refs.append(ref)
+        elif value:
+            ref = _ref_text(value)
+            if ref:
+                refs.append(ref)
+    for key in ("evidence", "artifacts"):
+        value = record.get(key)
+        if isinstance(value, dict):
+            refs.extend(captured_artifact_refs(value))
+        elif isinstance(value, list):
+            refs.extend(captured_artifact_refs({"artifacts": value}))
+    return list(dict.fromkeys(refs))
+
+
+def _evaluate_record(
+    record: dict,
+    *,
+    finding_id: str,
+    engagement_id: str,
+    evidence: dict,
+    finding_refs: list[str],
+    evidence_ts: datetime | None,
+    now: datetime,
+    max_verification_age_days: int | None,
+) -> tuple[list[str], list[str]]:
+    """Validate an authoritative verification result against the finding."""
+    reasons: list[str] = []
+    if not isinstance(record, dict):
+        return ["verification result is not a record"], []
+    refs = _record_refs(record)
+    invalid_refs = [ref for ref in refs if not _valid_ref(ref)]
+    if invalid_refs:
+        reasons.append("verification result contains an invalid evidence reference")
+        return reasons, invalid_refs
+
+    record_engagement = str(record.get("engagement_id") or "").strip()
+    if engagement_id and record_engagement and record_engagement != engagement_id:
+        reasons.append("verification result belongs to another engagement")
+    record_finding = str(record.get("finding_id") or "").strip()
+    if finding_id and record_finding and record_finding != finding_id:
+        reasons.append("verification result belongs to another finding")
+
+    proof = _norm(record.get("proof_status") or record.get("verification_status"))
+    if proof != _norm(REPRODUCED_PROOF_STATUS) and proof not in CONFIRMED_CLAIMS:
+        reasons.append(
+            f"verification outcome is {proof.lower() or 'missing'}, not a reproduced finding"
+        )
+    if record.get("reproduced") is False:
+        reasons.append("verification did not reproduce the finding")
+    if record.get("completed") is False:
+        reasons.append("verification did not complete")
+    if record.get("supported") is False:
+        reasons.append("verification is not supported for this finding type")
+    if record.get("error"):
+        reasons.append("verification reported an error")
+    if record.get("blocked_reason"):
+        reasons.append("verification was blocked")
+
+    evidence_proof = _norm(evidence.get("proof_status"))
+    if proof in CONFIRMED_CLAIMS:
+        proof = _norm(REPRODUCED_PROOF_STATUS)
+    if evidence_proof and proof and evidence_proof != proof:
+        reasons.append("conflicting verification outcomes between finding and result")
+
+    if refs:
+        valid_record_refs = [ref for ref in refs if _valid_ref(ref)]
+        if finding_refs and not (set(valid_record_refs) & set(finding_refs)):
+            reasons.append(
+                "verification result does not reference the finding's evidence"
+            )
+    elif not finding_refs:
+        reasons.append("verification result contains no evidence reference")
+
+    record_ts = _record_timestamp(record) or evidence_ts
+    if record_ts is None:
+        reasons.append("verification result has no timestamp")
+    else:
+        modified_at = _parse_ts(evidence.get("evidence_modified_at"))
+        if modified_at and modified_at > record_ts:
+            reasons.append("evidence changed after verification")
+        if (
+            max_verification_age_days is not None
+            and record_ts < now - timedelta(days=max_verification_age_days)
+        ):
+            reasons.append("verification result is stale")
+    return reasons, refs
+
+
+def evaluate_finding_verification(
+    finding: dict,
+    *,
+    engagement_id: str = "",
+    verification_lookup: VerificationLookup | None = None,
+    now: datetime | None = None,
+    max_verification_age_days: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate the current report-time verification state of one finding.
+
+    Args:
+        finding: Stored finding dict.
+        engagement_id: Engagement context for a verification lookup.
+        verification_lookup: Optional callable returning the authoritative
+            verification_results row for this finding. When supplied, a missing
+            row or a failed lookup is a refusal.
+        now: Clock override for freshness checks.
+        max_verification_age_days: Optional maximum verification age. ``None``
+            keeps historical rows reportable while still rejecting evidence
+            explicitly marked as changed after verification.
+    """
+    if not isinstance(finding, dict):
+        return {
+            "verification_state": "unverified",
+            "reported_status": "unverified",
+            "status": "UNVERIFIED",
+            "verified": False,
+            "verification_evidence_refs": [],
+            "verification_gate": {
+                "passed": False,
+                "status": "unverified",
+                "reasons": ["finding is not an object"],
+                "evidence_refs": [],
+            },
+        }
+
+    current = now or datetime.now(UTC)
+    evidence, evidence_error = _evidence(finding)
+    finding_id = str(finding.get("id") or finding.get("finding_id") or "").strip()
+    source_tool = str(finding.get("source_tool") or "").strip() or None
+
+    status_claim = _norm(finding.get("status"))
+    top_ver_status = _norm(finding.get("verification_status"))
+    top_proof = _norm(finding.get("proof_status"))
+    ev_ver_status = _norm(evidence.get("verification_status"))
+    ev_proof = _norm(evidence.get("proof_status"))
+    verification_block = evidence.get("verification")
+    ev_verified_flag = (
+        isinstance(verification_block, dict)
+        and (
+            verification_block.get("verified") is True
+            or str(verification_block.get("verified")).strip().lower() == "true"
+        )
+    )
+    evidence_confirmation = ev_ver_status in CONFIRMED_CLAIMS or ev_verified_flag
+    evidence_reproduced = (
+        ev_proof == _norm(REPRODUCED_PROOF_STATUS)
+        or top_proof == _norm(REPRODUCED_PROOF_STATUS)
+    )
+    verified_flag = finding.get("verified") is True
+    claim = (
+        status_claim in CONFIRMED_CLAIMS
+        or top_ver_status in CONFIRMED_CLAIMS
+        or verified_flag
+        or evidence_confirmation
+    )
+    claimed_status = (
+        status_claim
+        or top_ver_status
+        or ("CONFIRMED" if evidence_confirmation else "")
+    )
+
+    reasons: list[str] = []
+    refs, invalid_refs = _collect_refs(finding, evidence)
+    result_id = str(
+        finding.get("verification_result_id")
+        or evidence.get("verification_result_id")
+        or ""
+    ).strip()
+    evidence_ts = _parse_ts(
+        evidence.get("verification_timestamp")
+        or finding.get("verification_timestamp")
+    )
+
+    if claim:
+        if not finding_id:
+            reasons.append("missing finding identity")
+        if evidence_error:
+            reasons.append(evidence_error)
+        if not evidence:
+            reasons.append("no supporting evidence")
+        else:
+            provenance_error = verifier_provenance_error(
+                evidence, source_tool=source_tool
+            )
+            if provenance_error:
+                reasons.append(provenance_error)
+        if invalid_refs:
+            reasons.append(
+                "invalid evidence reference: " + invalid_refs[0]
+            )
+        elif not refs:
+            reasons.append("no valid evidence reference")
+
+        # A stored row that simultaneously claims proof and a negative/blocked
+        # outcome is contradictory and cannot be published as confirmed.
+        for value in (status_claim, top_ver_status, ev_ver_status):
+            if value and value in (REJECTED_OUTCOMES | INCONCLUSIVE_OUTCOMES):
+                reasons.append(
+                    f"conflicting verification outcome: {value.lower()}"
+                )
+        for value in (top_proof, ev_proof):
+            if value and value not in (_norm(REPRODUCED_PROOF_STATUS), "CONFIRMED", "VERIFIED"):
+                reasons.append(
+                    f"conflicting proof outcome: {value.lower()}"
+                )
+        if finding.get("verified") is False:
+            reasons.append("finding is explicitly marked verified=false")
+        if evidence_error is None and evidence:
+            expected = str(
+                finding.get("evidence_digest")
+                or evidence.get("verification_evidence_digest")
+                or ""
+            ).strip()
+            actual = str(evidence.get("evidence_digest") or "").strip()
+            if expected and actual and expected != actual:
+                reasons.append("evidence digest changed since verification")
+        if evidence.get("evidence_changed_since_verification") is True or (
+            finding.get("evidence_changed_since_verification") is True
+        ):
+            reasons.append("evidence changed since verification")
+        modified_at = _parse_ts(
+            evidence.get("evidence_modified_at")
+            or finding.get("evidence_modified_at")
+        )
+        if evidence_ts is None:
+            reasons.append("verification has no timestamp")
+        else:
+            if modified_at and modified_at > evidence_ts:
+                reasons.append("evidence changed since verification")
+            if max_verification_age_days is not None and evidence_ts < (
+                current - timedelta(days=max_verification_age_days)
+            ):
+                reasons.append("verification result is stale")
+
+        if verification_lookup is not None:
+            record: dict | None = None
+            try:
+                record = verification_lookup(
+                    engagement_id=engagement_id,
+                    finding_id=finding_id,
+                    verification_result_id=result_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - lookup failure denies
+                reasons.append(f"verification result lookup failed: {exc}")
+            else:
+                if record is None:
+                    reasons.append("associated verification result was not found")
+                else:
+                    record_reasons, record_refs = _evaluate_record(
+                        record,
+                        finding_id=finding_id,
+                        engagement_id=engagement_id,
+                        evidence=evidence,
+                        finding_refs=refs,
+                        evidence_ts=evidence_ts,
+                        now=current,
+                        max_verification_age_days=max_verification_age_days,
+                    )
+                    reasons.extend(record_reasons)
+                    if record_refs:
+                        for ref in record_refs:
+                            if _valid_ref(ref) and ref not in refs:
+                                refs.append(ref)
+
+    state = "unverified"
+    passed = False
+    if claim:
+        if not reasons:
+            state = "verified"
+            passed = True
+        else:
+            signals = {status_claim, top_ver_status, top_proof, ev_ver_status, ev_proof}
+            if signals & REJECTED_OUTCOMES:
+                state = "rejected"
+            elif signals & INCONCLUSIVE_OUTCOMES:
+                state = "inconclusive"
+            else:
+                state = "unverified"
+    else:
+        signals = {status_claim, top_ver_status, top_proof, ev_ver_status, ev_proof}
+        if signals & REJECTED_OUTCOMES:
+            state = "rejected"
+        elif signals & INCONCLUSIVE_OUTCOMES:
+            state = "inconclusive"
+        elif evidence_reproduced:
+            # Proof-shaped evidence without a confirmation claim is partial,
+            # never promoted to verified by the reporting layer.
+            state = "partially_verified"
+        else:
+            state = "unverified"
+
+    gated = dict(finding)
+    gated["verification_state"] = state
+    gated["reported_status"] = state
+    gated["verification_evidence_refs"] = refs
+    gated["verification_gate"] = {
+        "passed": passed,
+        "status": state,
+        "claimed_status": claimed_status,
+        "reasons": list(dict.fromkeys(reasons)),
+        "evidence_refs": refs,
+        "verification_result_id": result_id,
+    }
+
+    if state == "verified":
+        gated["status"] = "VERIFIED" if status_claim == "VERIFIED" else "CONFIRMED"
+        gated["verified"] = True
+    else:
+        gated["verified"] = False
+        if claim:
+            gated["verification_downgraded_from"] = claimed_status
+            if state == "rejected":
+                gated["status"] = "REJECTED"
+            elif state == "inconclusive":
+                gated["status"] = "INCONCLUSIVE"
+            else:
+                gated["status"] = "UNVERIFIED"
+        elif status_claim in CONFIRMED_CLAIMS:
+            gated["status"] = "UNVERIFIED"
+
+    return gated
+
+
+def gate_report_findings(
+    findings: Iterable[dict] | None,
+    *,
+    engagement_id: str = "",
+    verification_lookup: VerificationLookup | None = None,
+    now: datetime | None = None,
+    max_verification_age_days: int | None = None,
+) -> list[dict]:
+    """Apply the report-time gate to every finding, preserving all rows."""
+    return [
+        evaluate_finding_verification(
+            finding,
+            engagement_id=engagement_id,
+            verification_lookup=verification_lookup,
+            now=now,
+            max_verification_age_days=max_verification_age_days,
+        )
+        for finding in (findings or [])
+    ]
+
+
+def verification_summary(findings: Iterable[dict] | None) -> dict[str, int]:
+    """Count report rows by reported verification state."""
+    counts = {
+        "verified": 0,
+        "unverified": 0,
+        "inconclusive": 0,
+        "rejected": 0,
+        "partially_verified": 0,
+    }
+    for finding in findings or []:
+        state = str(
+            finding.get("reported_status")
+            or finding.get("verification_state")
+            or "unverified"
+        )
+        counts[state] = counts.get(state, 0) + 1
+    counts["total"] = sum(
+        value for key, value in counts.items() if key != "total"
+    )
+    return counts

@@ -207,11 +207,34 @@ def _compliance_overview(severity_breakdown: dict | None, findings: list[dict]) 
     </div>"""
 
 
+def _verification_badge(f: dict) -> str:
+    """Badge HTML for the report-time verification state (P0.2)."""
+    state = str(f.get("reported_status") or f.get("verification_state") or "unverified")
+    labels = {
+        "verified": ("#0e8a16", "VERIFIED"),
+        "unverified": ("#d29922", "UNVERIFIED"),
+        "inconclusive": ("#8b949e", "INCONCLUSIVE"),
+        "rejected": ("#d73a4a", "REJECTED"),
+        "partially_verified": ("#58a6ff", "PARTIALLY VERIFIED"),
+    }
+    color, label = labels.get(state, ("#8b949e", state.upper()))
+    return (
+        f'<span class="verification-badge" style="border-color:{color};color:{color}">'
+        f"{_escape(label)}</span>"
+    )
+
+
 def _findings_rows(findings: list[dict]) -> str:
     """Generate findings table rows with expandable details, evidence, and compliance tags."""
     rows = ""
     for i, f in enumerate(findings):
         sev = (f.get("severity") or "INFO").upper()
+        verification_badge = _verification_badge(f)
+        gate = f.get("verification_gate") or {}
+        gate_reasons = [str(r) for r in (gate.get("reasons") or []) if r]
+        verification_refs = [
+            str(r) for r in (f.get("verification_evidence_refs") or []) if r
+        ]
         finding_type = _escape(f.get("finding_type") or f.get("type") or "Unknown")
         endpoint = _escape(f.get("endpoint") or "N/A")
         title = _escape(f.get("title") or finding_type)
@@ -231,13 +254,28 @@ def _findings_rows(findings: list[dict]) -> str:
 
         # Finding detail panel
         detail_html = ""
-        has_detail = any([description, remediation, cwe, evidence])
+        has_detail = any([description, remediation, cwe, evidence, gate_reasons, verification_refs])
         if has_detail:
             parts: list[str] = [
                 f'<tr id="{detail_id}-row" class="finding-detail-row">',
-                '<td colspan="5">',
+                '<td colspan="6">',
                 '<div class="finding-detail open">',
             ]
+            parts.append(
+                f'<h4>🛡️ Verification</h4><p>{verification_badge}</p>'
+            )
+            if gate_reasons:
+                parts.append(
+                    '<h4>Verification notes</h4><p>'
+                    + _escape("; ".join(gate_reasons))
+                    + "</p>"
+                )
+            if verification_refs:
+                refs_html = "".join(
+                    f'<div class="evidence-field"><code>{_escape(ref)}</code></div>'
+                    for ref in verification_refs
+                )
+                parts.append(f"<h4>📎 Evidence references</h4>{refs_html}")
             if description:
                 parts.append(f'<h4>📝 Description</h4><p>{description}</p>')
             if cwe:
@@ -269,6 +307,7 @@ def _findings_rows(findings: list[dict]) -> str:
           <td>{finding_type}{tags_html}</td>
           <td>{endpoint}</td>
           <td>{title}</td>
+          <td>{verification_badge}</td>
           <td><a class="finding-toggle" onclick="toggleDetail('{detail_id}')">Details</a></td>
         </tr>"""
         rows += detail_html
@@ -388,6 +427,18 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   .bar-fill-low {{ background: var(--success); }}
   .compliance-item.critical .compliance-ref {{ color: var(--danger); }}
   .compliance-item.high .compliance-ref {{ color: var(--warning); }}
+
+  /* Verification badge */
+  .verification-badge {{
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 600;
+    border: 1px solid;
+    border-radius: 4px;
+    padding: 1px 5px;
+    white-space: nowrap;
+    font-family: monospace;
+  }}
 
   /* Compliance tags on findings */
   .compliance-tag {{
@@ -561,6 +612,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   <th>Type / Compliance</th>
   <th>Endpoint</th>
   <th>Title</th>
+  <th>Verification</th>
   <th></th>
 </tr>
 </thead>
@@ -791,7 +843,11 @@ def render_html_report(
     Returns:
         Complete HTML string (self-contained, no external resources).
     """
-    findings = findings or []
+    from reporting.verification_gate import gate_report_findings
+
+    # Report-time verification gate: stored claims are re-checked against
+    # evidence provenance before any finding can be rendered as confirmed.
+    findings = gate_report_findings(findings or [])
     scan_date = scan_date or datetime.datetime.now(utc).strftime(
         "%Y-%m-%d %H:%M UTC"
     )
