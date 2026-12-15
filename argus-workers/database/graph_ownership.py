@@ -106,6 +106,10 @@ _ALLOWED_REFERENCES = frozenset(
         # DispatcherGraph.prove_goal_from_findings after a finding is
         # persisted, so goals are concluded by the verifier itself (A-08).
         "orchestrator_pkg/persistence/goal_proof.py",
+        # SPEC/dual-graph planning runtime: trusted orchestrator code that
+        # constructs DispatcherGraph and calls its dispatcher-owned methods, so
+        # planning reads and writes stay inside the dispatcher write scope.
+        "orchestrator_pkg/planning/engagement_intelligence.py",
         # Fact-and-intent control plane: the dispatcher is the single writer.
         "control_plane/store.py",
         "control_plane/dispatcher.py",
