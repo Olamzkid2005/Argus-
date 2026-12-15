@@ -33,6 +33,7 @@ from tools.tool_utils import (  # noqa: E402
     is_declared_binary_available,
     resolve_declared_binary,
 )
+from tests.helpers.tool_search_path import isolate_tool_search_path  # noqa: E402
 
 ZWORD_TOOLS = (
     "zword_import_artifact",
@@ -64,6 +65,9 @@ def data_dir(tmp_path, monkeypatch):
         "ARGUS_EXTRA_PATH",
     ):
         monkeypatch.delenv(var, raising=False)
+    # The worker's real search path appends host install locations; narrow it to
+    # the directories this test controls so "missing" is not a host fact.
+    isolate_tool_search_path(monkeypatch)
     return base
 
 

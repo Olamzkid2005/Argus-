@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **602**
+- Test modules on disk: **607**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -23,7 +23,7 @@ to the module total.
 
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
-| `orchestrator` | 83 | `make test-orchestrator` | `group_orchestrator` |
+| `orchestrator` | 88 | `make test-orchestrator` | `group_orchestrator` |
 | `agent` | 66 | `make test-agent` | `group_agent` |
 | `swarm` | 11 | `make test-swarm` | `group_swarm` |
 | `workers` | 85 | `make test-workers` | `group_workers` |
@@ -35,7 +35,7 @@ to the module total.
 | `scanning` | 86 | `make test-scanning` | `group_scanning` |
 | `security` | 92 | `make test-security` | `group_security` |
 | `reporting` | 34 | `make test-reporting` | `group_reporting` |
-| `continuity` | 56 | `make test-continuity` | `group_continuity` |
+| `continuity` | 57 | `make test-continuity` | `group_continuity` |
 | `integration` | 32 | `make test-integration` | `group_integration` |
 | `e2e` | 13 | `make test-e2e` | `group_e2e` |
 
@@ -111,6 +111,11 @@ to the module total.
 - `tests/test_phase11_durable_emission_dedup.py` — needs PostgreSQL
 - `tests/test_phase11_observation_reader.py`
 - `tests/test_phase11_pregate_visibility.py`
+- `tests/test_phase121_outcome_integrity.py`
+- `tests/test_phase122_outcome_consistency.py`
+- `tests/test_phase123_resume_integrity.py`
+- `tests/test_phase124_completion_finalization.py`
+- `tests/test_phase12_outcome_contract.py`
 - `tests/test_phase7_wiring.py`
 - `tests/test_phases.py`
 - `tests/test_phases_state_machine_parity.py`
@@ -897,6 +902,7 @@ to the module total.
 - `tests/test_phase11_observation_reader.py`
 - `tests/test_phase11_pa_cold_reader_integration.py`
 - `tests/test_phase11_redaction_boundaries.py`
+- `tests/test_phase123_resume_integrity.py`
 - `tests/test_phase4_cli_scope_memory_commands.py`
 - `tests/test_phase7_wiring.py`
 - `tests/test_pre_gate.py`

@@ -21,6 +21,7 @@ if str(WORKER_ROOT) not in sys.path:
     sys.path.insert(0, str(WORKER_ROOT))
 
 from tools import zword_backend  # noqa: E402
+from tests.helpers.tool_search_path import isolate_tool_search_path  # noqa: E402
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -59,6 +60,13 @@ def data_dir(tmp_path, monkeypatch):
     monkeypatch.delenv("ARGUS_ZWORD_TIMEOUT", raising=False)
     monkeypatch.delenv("ARGUS_ZWORD_COMMIT", raising=False)
     monkeypatch.delenv("ARGUS_EXTRA_PATH", raising=False)
+    # Availability must be a property of this test, not of the host: the worker's
+    # real search path appends ~/.local/bin, the venv and Homebrew *and* this
+    # host keeps a real zword on PATH, so the "not installed" cases would
+    # otherwise resolve the host binary. The tests here set ARGUS_ZWORD_BIN to a
+    # fake (absolute path), so a PATH with no zword on it is all they need.
+    monkeypatch.setenv("PATH", os.pathsep.join(("/usr/bin", "/bin")))
+    isolate_tool_search_path(monkeypatch)
     return base
 
 
