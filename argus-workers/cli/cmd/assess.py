@@ -81,6 +81,7 @@ def cmd_assess(args: argparse.Namespace) -> int:
         # Run assessment phases using shared helper. The expected phase contract
         # travels with the run so a coverage-gate stop or a missing phase cannot
         # produce a clean completion (Phase 12.1 / DEF-019).
+        persistence_failures: list[str] = []
         exit_code, phase_results = local_mode._run_phases(
             orch, target,
             engagement_id=eng_id,
@@ -93,6 +94,7 @@ def cmd_assess(args: argparse.Namespace) -> int:
             trace_id=trace_id,
             eng_repo=eng_repo,
             expected_phases=CLI_ASSESSMENT_PHASES,
+            persistence_failures=persistence_failures,
         )
 
         # Every path is finalised through the same persistence contract. A run
@@ -108,7 +110,9 @@ def cmd_assess(args: argparse.Namespace) -> int:
                 llm=llm_degradation(),
                 missing_tools=missing_tools,
                 degradation_ledger=degradation_ledger(eng_id),
+                persistence_ok=not persistence_failures,
             )
+            outcome = local_mode._mark_persistence_failure(outcome, persistence_failures)
             outcome = local_mode._finalize_outcome(eng_repo, eng_id, outcome)
             details = "; ".join(item.get("detail", "") for item in outcome.limitations)
             logger.error("Assessment outcome: %s — %s", outcome.status.value, details)
@@ -122,7 +126,9 @@ def cmd_assess(args: argparse.Namespace) -> int:
             llm=llm_degradation(),
             missing_tools=missing_tools,
             degradation_ledger=degradation_ledger(eng_id),
+            persistence_ok=not persistence_failures,
         )
+        outcome = local_mode._mark_persistence_failure(outcome, persistence_failures)
 
         # Store coverage report first: a failed coverage write is a persistence
         # failure, and the final outcome must reflect it.

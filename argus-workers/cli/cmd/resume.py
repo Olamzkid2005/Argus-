@@ -118,6 +118,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         # Run remaining phases using shared helper. The authorization gate
         # revalidates the saved scope reference before any phase runs
         # (Phase 12 / DEF-005: resume cannot silently widen the scope).
+        persistence_failures: list[str] = []
         exit_code, phase_results = local_mode._run_phases(
             orch, target,
             engagement_id=engagement_id,
@@ -132,6 +133,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             eng_repo=eng_repo,
             verify_scope_reference=True,
             expected_phases=expected_phases,
+            persistence_failures=persistence_failures,
         )
 
         # Phase 12.1 / DEF-016: a refused or failed resume is finalised like a
@@ -148,7 +150,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 llm=llm_degradation(),
                 missing_tools=missing_tools,
                 degradation_ledger=degradation_ledger(engagement_id),
+                persistence_ok=not persistence_failures,
             )
+            outcome = local_mode._mark_persistence_failure(outcome, persistence_failures)
             outcome = local_mode._finalize_outcome(eng_repo, engagement_id, outcome)
             details = "; ".join(item.get("detail", "") for item in outcome.limitations)
             logger.error("Resume outcome: %s — %s", outcome.status.value, details)
@@ -164,7 +168,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
             llm=llm_degradation(),
             missing_tools=missing_tools,
             degradation_ledger=degradation_ledger(engagement_id),
+            persistence_ok=not persistence_failures,
         )
+        outcome = local_mode._mark_persistence_failure(outcome, persistence_failures)
 
         coverage_ok = local_mode._store_coverage_report(orch, eng_repo, engagement_id)
         outcome = local_mode._finalize_outcome(

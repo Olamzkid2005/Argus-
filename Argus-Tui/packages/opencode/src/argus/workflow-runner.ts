@@ -1459,6 +1459,68 @@ export class WorkflowRunner {
     const degradationEntries: DegradationEntry[] = []
     const degradations: string[] = []
     let blitzUsage: WorkflowRunResult["blitzUsage"]
+
+    // ── Durable degradation writes (Phase 12.4 / P2) ──
+    // Degradations recorded after a phase-boundary checkpoint (LLM fallback, a
+    // failed verification stage, a self-healed phase failure) used to wait for
+    // the *next* phase boundary. A hard termination in between lost them, and
+    // the restarted run then read a clean history. These run-scoped flags and
+    // the flush below make every new entry durable as soon as it is recorded,
+    // through the same checkpoint writer the phase boundaries use.
+    let ledgerCheckpointedOnce = false
+    let runningPhaseId: string | null = null
+    let persistenceFailed = false
+    const persistenceErrors: string[] = []
+    let persistError: Error | null = null
+    const recordPersistenceFailure = (label: string, err: unknown) => {
+      persistenceFailed = true
+      const detail = `${label}: ${(err as Error).message}`
+      persistenceErrors.push(detail)
+      persistError = persistError ?? (err as Error)
+      emit(`✗ Failed to persist results: ${detail}`)
+      try {
+        store.appendAuditLog(engagementId, "PERSISTENCE_FAILED", detail)
+      } catch {
+        // Store unavailable — the result below still reports the failure.
+      }
+    }
+    const flushDegradationLedger = (label: string): void => {
+      // Before the first phase-boundary checkpoint there is nothing a flush
+      // could add: the entries travel with that checkpoint.
+      if (!ledgerCheckpointedOnce) return
+      const engagement = store.getEngagement(engagementId)
+      if (!engagement) return
+      // The phase currently executing is not durable work yet. Record it the
+      // way the previous checkpoint did (not started) so a restart retries it
+      // instead of treating it as an interrupted state-changing action.
+      const phases = Array.from(phaseRecords.values()).map((record) =>
+        record.id === runningPhaseId
+          ? { ...record, status: "PENDING" as const, startedAt: undefined, completedAt: undefined, error: undefined }
+          : record,
+      )
+      try {
+        writeRunCheckpoint({
+          store,
+          engagement,
+          plan,
+          phases,
+          target,
+          roles: credStore.listRoles(),
+          findings: allFindings,
+          toolCalls: Math.max(phases.length, 1),
+          startedAt: runStartedAt,
+          limits: runLimits,
+          replanUsage: { rule: replanCount, llm: llmReplanCount },
+          degradationLedger: degradationEntries,
+          actionDetails: { ...actionDetails },
+        })
+      } catch (err) {
+        // A required ledger write that failed is never reported as a durable
+        // one: the final outcome is FAILED through the persistence contract,
+        // and the original execution detail stays in the ledger/audit.
+        recordPersistenceFailure(`degradation ledger (${label})`, err)
+      }
+    }
     const recordDegradation = (
       kind: string,
       detail: string,
@@ -1482,6 +1544,10 @@ export class WorkflowRunner {
         return
       }
       degradationEntries.push(structured)
+      // Persist the ledger before anything else in the execution path happens.
+      // A termination right after the entry is recorded (before the report line
+      // below, before the next phase checkpoint) must not lose it.
+      flushDegradationLedger(structured.category)
       const entry = degradationString(structured)
       degradations.push(entry)
       emit(`⚠ Degraded (${structured.category}) — ${structured.reason}`)
@@ -1839,6 +1905,7 @@ export class WorkflowRunner {
         const record = phaseRecords.get(phase.phaseId)!
         record.status = "RUNNING"
         record.startedAt = new Date().toISOString()
+        runningPhaseId = phase.phaseId
         store.savePhase(engagementId, record)
 
         // ── Self-healing: a phase that throws ──
@@ -2057,6 +2124,10 @@ export class WorkflowRunner {
           degradationLedger: degradationEntries,
           actionDetails: { ...actionDetails },
         })) ?? lastWorkerBudget
+        // From here on a degradation recorded between phase boundaries must be
+        // flushed immediately; this checkpoint is the last durable boundary.
+        ledgerCheckpointedOnce = true
+        runningPhaseId = null
 
         // Durable progress. Findings used to be written once, after the last
         // phase, so a restart mid-run resumed with an empty database and the
@@ -2370,6 +2441,7 @@ export class WorkflowRunner {
               actionDetails: { ...actionDetails },
               workerBudget: lastWorkerBudget,
             })
+            ledgerCheckpointedOnce = true
             store.appendAuditLog(engagementId, "REPLAN_CHECKPOINT",
               `Persisted ${replanPhases.length} inserted phase(s) with usage rule=${replanCount} llm=${llmReplanCount} before executing them`)
             emit({ type: "phase_replan", count: replanPhases.length })
@@ -2396,6 +2468,7 @@ export class WorkflowRunner {
           actionDetails: { ...actionDetails },
           workerBudget: lastWorkerBudget,
         })
+        ledgerCheckpointedOnce = true
 
         i++
       }
@@ -2442,26 +2515,11 @@ export class WorkflowRunner {
       // still available. A true outer try/finally guarantees `disconnect()` is
       // attempted exactly once even if evidence calculation or reporting throws.
       let runOutcome: string = "FAILED"
-      let persistError: Error | null = null
       const disconnectState: { error: Error | null } = { error: null }
       const getDisconnectError = (): Error | null => disconnectState.error
-      let persistenceFailed = false
-      const persistenceErrors: string[] = []
       let disconnected = false
       let finalizedAfterDisconnect = false
 
-      const recordPersistenceFailure = (label: string, err: unknown) => {
-        persistenceFailed = true
-        const detail = `${label}: ${(err as Error).message}`
-        persistenceErrors.push(detail)
-        persistError = persistError ?? (err as Error)
-        emit(`✗ Failed to persist results: ${detail}`)
-        try {
-          store.appendAuditLog(engagementId, "PERSISTENCE_FAILED", detail)
-        } catch {
-          // Store unavailable — the result below still reports the failure.
-        }
-      }
       const attempt = async (label: string, write: () => void | Promise<void>) => {
         try {
           await write()

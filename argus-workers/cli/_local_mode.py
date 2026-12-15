@@ -257,6 +257,30 @@ def _finalize_outcome(
     return failed
 
 
+def _mark_persistence_failure(outcome: Any, details: list[str]) -> Any:
+    """Fail the run when a required durable write did not happen.
+
+    Phase 12.4 / P2: a degradation-ledger checkpoint that could not be written
+    is not a durable write. The original run result is kept as a limitation for
+    diagnosis and the returned outcome is ``FAILED`` (persistence exit code),
+    matching the same contract as a failed outcome/status write.
+    """
+    if not details:
+        return outcome
+    from assessment_outcome import decide_outcome
+
+    failed = decide_outcome(persistence_ok=False)
+    failed.limitations.append({
+        "kind": "degradation_ledger_persistence_failed",
+        "detail": "; ".join(details),
+    })
+    failed.limitations.append({
+        "kind": "original_outcome",
+        "detail": f"The run computed {outcome.status.value} before ledger persistence failed",
+    })
+    return failed
+
+
 def _record_capability_omissions(orch: Any, engagement_id: str) -> None:
     """Persist adaptive-plan capability gaps in the durable degradation ledger."""
     try:
@@ -290,6 +314,82 @@ def _record_capability_omissions(orch: Any, engagement_id: str) -> None:
         logger.debug("Could not record adaptive-plan capability omissions", exc_info=True)
 
 
+def _checkpoint_payload(
+    *,
+    target: str,
+    engagement_id: str,
+    trace_id: str | None,
+    aggressiveness: str,
+    phase_results: list[dict],
+    findings_count: int,
+    output_format: str,
+) -> dict:
+    """The durable checkpoint body, including the structured degradation ledger.
+
+    The ledger is read at write time so a checkpoint always carries what had
+    already been recorded when the write began.
+    """
+    from assessment_outcome import degradation_ledger
+
+    return {
+        "target": target,
+        "engagement_id": engagement_id,
+        "trace_id": trace_id,
+        "aggressiveness": aggressiveness,
+        "phase_results": list(phase_results),
+        "findings_count": findings_count,
+        "format": output_format,
+        "degradation_ledger": degradation_ledger(engagement_id),
+    }
+
+
+def _persist_phase_checkpoint(
+    cp_mgr: Any | None,
+    engagement_id: str,
+    phase_name: str,
+    *,
+    label: str,
+    required: bool,
+    failures: list[str] | None,
+    target: str,
+    trace_id: str | None,
+    aggressiveness: str,
+    phase_results: list[dict],
+    findings_count: int,
+    output_format: str,
+) -> bool:
+    """Persist the current phase state and degradation ledger.
+
+    ``required=True`` is used on failure/early-return boundaries: the ledger
+    entry recorded there must be durable before the run moves on (or returns),
+    so a write failure is surfaced through the caller's persistence contract
+    instead of reading as a successful durable write. The original execution
+    error is never replaced — the failure is reported alongside it.
+    """
+    if cp_mgr is None:
+        return False
+    try:
+        cp_mgr.save_checkpoint(
+            engagement_id,
+            phase_name,
+            _checkpoint_payload(
+                target=target,
+                engagement_id=engagement_id,
+                trace_id=trace_id,
+                aggressiveness=aggressiveness,
+                phase_results=phase_results,
+                findings_count=findings_count,
+                output_format=output_format,
+            ),
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - surfaced through the outcome contract
+        logger.warning("Could not persist %s checkpoint: %s", label, exc)
+        if required and failures is not None:
+            failures.append(f"{label} checkpoint: {exc}")
+        return False
+
+
 def _run_phases(
     orch: Any,
     target: str,
@@ -306,6 +406,7 @@ def _run_phases(
     eng_repo: Any | None = None,
     verify_scope_reference: bool = False,
     expected_phases: list[str] | tuple[str, ...] | None = None,
+    persistence_failures: list[str] | None = None,
 ) -> tuple[int, list[dict]]:
     """Run assessment phases with coverage gating, checkpointing, and LLM refiner.
 
@@ -333,16 +434,17 @@ def _run_phases(
         expected_phases: The full phase contract this workflow must account for
             (including phases completed before a resume). Every phase ends as
             completed, partial, failed or an explicit skipped row with a reason.
+        persistence_failures: Optional sink. A required degradation-ledger
+            checkpoint write that fails appends its detail here, so the caller
+            can fail the run through the existing persistence contract instead
+            of treating the write as durable.
 
     Returns:
         Tuple of ``(exit_code, phase_results)`` where ``exit_code`` is 0 on
         success, 1 if the recon phase failed (critical blocker), and 2 when
         authorization refused the run.
     """
-    from assessment_outcome import (
-        degradation_ledger,
-        record_phase_degradation,
-    )
+    from assessment_outcome import record_phase_degradation
 
     phase_results = phase_results or []
     _llm_next_caps: list[str] | None = None
@@ -379,6 +481,20 @@ def _run_phases(
             "authorization gate refused the run",
             engagement_id=engagement_id,
         )
+        _persist_phase_checkpoint(
+            cp_mgr,
+            engagement_id,
+            "authorization",
+            label="authorization refusal",
+            required=False,
+            failures=persistence_failures,
+            target=target,
+            trace_id=trace_id,
+            aggressiveness=aggressiveness,
+            phase_results=phase_results,
+            findings_count=0,
+            output_format=output_format,
+        )
         return refusal, phase_results
 
     _record_capability_omissions(orch, engagement_id)
@@ -407,6 +523,23 @@ def _run_phases(
                 "skipped",
                 coverage_stop_reason,
                 engagement_id=engagement_id,
+            )
+            # Durable before the loop moves on: a crash right after this entry
+            # used to lose it until the next phase boundary, which may be the
+            # process's last.
+            _persist_phase_checkpoint(
+                cp_mgr,
+                engagement_id,
+                phase_name,
+                label=f"skipped phase {phase_name}",
+                required=True,
+                failures=persistence_failures,
+                target=target,
+                trace_id=trace_id,
+                aggressiveness=aggressiveness,
+                phase_results=phase_results,
+                findings_count=0,
+                output_format=output_format,
             )
             logger.info("Phase %s: skipped (%s)", phase_name, coverage_stop_reason)
             continue
@@ -446,6 +579,20 @@ def _run_phases(
                             "skipped",
                             coverage_stop_reason,
                             engagement_id=engagement_id,
+                        )
+                        _persist_phase_checkpoint(
+                            cp_mgr,
+                            engagement_id,
+                            phase_name,
+                            label=f"skipped phase {phase_name}",
+                            required=True,
+                            failures=persistence_failures,
+                            target=target,
+                            trace_id=trace_id,
+                            aggressiveness=aggressiveness,
+                            phase_results=phase_results,
+                            findings_count=0,
+                            output_format=output_format,
                         )
                         continue
             except Exception:
@@ -499,12 +646,31 @@ def _run_phases(
                 "Phase %s: %s (%d findings)",
                 phase_name, status, findings_count,
             )
-            if str(status).strip().lower() in ("failed", "denied", "skipped", "partial"):
+            degraded_status = str(status).strip().lower() in (
+                "failed", "denied", "skipped", "partial",
+            )
+            if degraded_status:
                 record_phase_degradation(
                     phase_name,
                     str(status).strip().lower(),
                     str(refusal_reason or f"Phase {phase_name} status: {status}"),
                     engagement_id=engagement_id,
+                )
+                # A terminal non-success phase is a failure boundary: the entry
+                # and the phase row must be durable before the loop continues.
+                _persist_phase_checkpoint(
+                    cp_mgr,
+                    engagement_id,
+                    phase_name,
+                    label=f"phase {phase_name} {str(status).strip().lower()}",
+                    required=True,
+                    failures=persistence_failures,
+                    target=target,
+                    trace_id=trace_id,
+                    aggressiveness=aggressiveness,
+                    phase_results=phase_results,
+                    findings_count=findings_count,
+                    output_format=output_format,
                 )
 
             # ── LLM refiner: suggest next capabilities ──────────────
@@ -570,24 +736,21 @@ def _run_phases(
             # degradation history, so the checkpoint must be written after they
             # have been recorded (Phase 12.3).
             _record_capability_omissions(orch, engagement_id)
-            if cp_mgr is not None and status == "completed":
-                try:
-                    cp_mgr.save_checkpoint(
-                        engagement_id,
-                        phase_name,
-                        {
-                            "target": target,
-                            "engagement_id": engagement_id,
-                            "trace_id": trace_id,
-                            "aggressiveness": aggressiveness,
-                            "phase_results": phase_results,
-                            "findings_count": findings_count,
-                            "format": output_format,
-                            "degradation_ledger": degradation_ledger(engagement_id),
-                        },
-                    )
-                except Exception:
-                    logger.debug("Checkpoint save failed (non-fatal)", exc_info=True)
+            if status == "completed":
+                _persist_phase_checkpoint(
+                    cp_mgr,
+                    engagement_id,
+                    phase_name,
+                    label=f"completed phase {phase_name}",
+                    required=False,
+                    failures=persistence_failures,
+                    target=target,
+                    trace_id=trace_id,
+                    aggressiveness=aggressiveness,
+                    phase_results=phase_results,
+                    findings_count=findings_count,
+                    output_format=output_format,
+                )
 
         except Exception as e:
             logger.error("Phase %s failed: %s", phase_name, e)
@@ -602,6 +765,24 @@ def _run_phases(
                 "failed",
                 f"Phase {phase_name} failed: {e}",
                 engagement_id=engagement_id,
+            )
+            # The failed phase row and its ledger entry are a failure boundary.
+            # Persist both before an early return or the next phase, and report
+            # a failed write through the persistence contract instead of
+            # swallowing it. The original exception stays the recorded reason.
+            _persist_phase_checkpoint(
+                cp_mgr,
+                engagement_id,
+                phase_name,
+                label=f"failed phase {phase_name}",
+                required=True,
+                failures=persistence_failures,
+                target=target,
+                trace_id=trace_id,
+                aggressiveness=aggressiveness,
+                phase_results=phase_results,
+                findings_count=0,
+                output_format=output_format,
             )
             if phase_name == "recon":
                 logger.error("Cannot continue — recon phase failed")
@@ -627,6 +808,30 @@ def _run_phases(
             "skipped",
             skip_reason,
             engagement_id=engagement_id,
+        )
+
+    # The accounting rows above are the last thing this run records; persist
+    # them before returning so an unrecorded phase is not forgotten on restart.
+    checkpoint_phase = ""
+    for row in reversed(phase_results):
+        name = str(row.get("phase") or "").strip()
+        if name and name != "authorization":
+            checkpoint_phase = name
+            break
+    if checkpoint_phase:
+        _persist_phase_checkpoint(
+            cp_mgr,
+            engagement_id,
+            checkpoint_phase,
+            label="phase accounting",
+            required=True,
+            failures=persistence_failures,
+            target=target,
+            trace_id=trace_id,
+            aggressiveness=aggressiveness,
+            phase_results=phase_results,
+            findings_count=0,
+            output_format=output_format,
         )
 
     return 0, phase_results

@@ -258,6 +258,10 @@ export async function resumeCommand(
   let persistResumeCheckpoint: ((completedAt?: string) => void) | null = null
   let degradationEntries: DegradationEntry[] = []
   const degradations: string[] = []
+  // Last status computed by the shared finalizer. The no-remaining-phase path
+  // reports it, so a run whose saved phases were already terminal cannot be
+  // described as resumed while the engagement still says INTERRUPTED.
+  let finalStatus: string | null = null
 
   const restoreLedgerFromCheckpoint = () => {
     const raw = Object.prototype.hasOwnProperty.call(checkpoint as object, "degradationLedger")
@@ -381,8 +385,114 @@ export async function resumeCommand(
       (p) => !completedPhaseNames.has(p.name),
     )
 
+    // Build phase records for every approved phase. Both paths need them: an
+    // ordinary resume executes from them, and a run with nothing left to do
+    // must feed the persisted terminal records to the completion gate instead
+    // of reporting an empty phase list (Phase 12.4).
+    // Match by ID first (exact phase identity), then by name (workflow may have
+    // shifted indices). Without name fallback, a reordered workflow would assign
+    // PENDING status to all phases, causing the inner loop to re-execute
+    // already-completed work.
+    for (const p of plan.phases) {
+      let record: PhaseRecord | undefined
+
+      // Exact ID match — same phase from the same workflow position
+      const byId = existingPhases.find((ep) => ep.id === p.phaseId)
+      if (byId) {
+        record = byId
+      } else {
+        // Name fallback — same phase name but possibly shifted index.
+        // Only reuse completed/partial status; a PENDING stored phase at a
+        // different index is a genuinely new variant of that phase.
+        const byName = existingPhases.find(
+          (ep) => ep.name === p.name && (ep.status === "COMPLETED" || ep.status === "PARTIAL"),
+        )
+        record = byName ?? {
+          id: p.phaseId,
+          engagementId,
+          name: p.name,
+          status: "PENDING",
+          capabilities: p.requiredCapabilities,
+          executionMode: p.toolExecution ?? "sequential",
+          replanCycle: p.replanCycle ?? false,
+        }
+      }
+
+      allPhaseRecords.set(p.phaseId, record)
+    }
+
+    // Restore the durable degradation history before any new event is added.
+    // A resume with no remaining phase must report the same critical fallbacks
+    // and optional omissions an ordinary resume would restore.
+    restoreLedgerFromCheckpoint()
+
+    // One checkpoint writer for every resume: the post-replan one and the final
+    // one. Writing from a single function keeps the inserted phases, both
+    // counters, the limits and the degradation ledger identical, whether or not
+    // a phase still had to execute.
+    const writeResumeCheckpoint = (
+      replanUsage: { rule: number; llm: number },
+      completedAt?: string,
+    ): void => {
+      const checkpointStore = store as IEngagementStore & {
+        saveCheckpoint?: (checkpoint: ReturnType<typeof buildCheckpoint>) => void
+      }
+      if (typeof checkpointStore.saveCheckpoint !== "function") return
+      checkpointStore.saveCheckpoint(buildCheckpoint({
+        engagement: store.getEngagement(engagementId)!,
+        plan,
+        phases: Array.from(allPhaseRecords.values()),
+        scope: checkpoint.scope,
+        model: checkpoint.model,
+        limits: effectiveLimits,
+        replanUsage,
+        secretRefs: checkpoint.secretRefs,
+        proofStatus: checkpoint.proofStatus,
+        degradationLedger: degradationEntries,
+        budgetUsage: {
+          ...checkpoint.budgetUsage,
+          toolCalls: Math.max(checkpoint.budgetUsage.toolCalls, allPhaseRecords.size),
+        },
+        startedAt: checkpoint.startedAt,
+        ...(completedAt ? { completedAt } : {}),
+      }))
+    }
+
+    // Coverage the planner already dropped when the plan was approved travels
+    // with the checkpoint. Surface it on every resume — a completed run whose
+    // plan omitted a capability keeps that limitation. Restored entries with the
+    // same identity are deduplicated by the ledger.
+    const recordPlanDegradations = (): void => {
+      if (!plan.degradations || plan.degradations.length === 0) return
+      for (const dropped of plan.degradations) {
+        try {
+          store.appendAuditLog(engagementId, "PHASE_SKIPPED", dropped)
+        } catch {
+          // Audit logging is best-effort.
+        }
+        recordDegradation("capability-missing", dropped)
+      }
+    }
+
     if (startIndex === -1) {
       alreadyCompleted = true
+      // The engagement can be INTERRUPTED while every phase is already
+      // terminal: the process may have crashed after recording the last phase
+      // and before persisting the final status. Finalise it through the same
+      // contract as an ordinary resume instead of reporting "already
+      // completed" over an INTERRUPTED row.
+      store.appendAuditLog(engagementId, "RESUME_FINALIZE",
+        `No phase remains to execute; finalising ${allPhaseRecords.size} saved phase record(s)`)
+      const storedUsage = checkpoint.replanUsage
+      persistResumeCheckpoint = (completedAt?: string): void =>
+        writeResumeCheckpoint(
+          storedUsage && Number.isInteger(storedUsage.rule) && Number.isInteger(storedUsage.llm)
+            ? { rule: storedUsage.rule, llm: storedUsage.llm }
+            : { rule: 0, llm: 0 },
+          completedAt,
+        )
+      recordPlanDegradations()
+      setupComplete = true
     } else {
       store.appendAuditLog(engagementId, "RESUME_START",
         `Resuming engagement from phase ${startIndex} (${plan.phases[startIndex].phaseId})`)
@@ -390,44 +500,8 @@ export async function resumeCommand(
       // Update engagement status back to RUNNING
       store.updateStatus(engagementId, "RUNNING")
 
-      // Build phase records for remaining phases.
-      // Match by ID first (exact phase identity), then by name (workflow may have
-      // shifted indices). Without name fallback, a reordered workflow would assign
-      // PENDING status to all phases, causing the inner loop to re-execute
-      // already-completed work.
-      for (const p of plan.phases) {
-        let record: PhaseRecord | undefined
-
-        // Exact ID match — same phase from the same workflow position
-        const byId = existingPhases.find((ep) => ep.id === p.phaseId)
-        if (byId) {
-          record = byId
-        } else {
-          // Name fallback — same phase name but possibly shifted index.
-          // Only reuse completed/partial status; a PENDING stored phase at a
-          // different index is a genuinely new variant of that phase.
-          const byName = existingPhases.find(
-            (ep) => ep.name === p.name && (ep.status === "COMPLETED" || ep.status === "PARTIAL"),
-          )
-          record = byName ?? {
-            id: p.phaseId,
-            engagementId,
-            name: p.name,
-            status: "PENDING",
-            capabilities: p.requiredCapabilities,
-            executionMode: p.toolExecution ?? "sequential",
-            replanCycle: p.replanCycle ?? false,
-          }
-        }
-
-        allPhaseRecords.set(p.phaseId, record)
-      }
-
       // Ensure phases are saved
       store.savePhases(engagementId, Array.from(allPhaseRecords.values()))
-
-      // Restore the durable degradation history before any new event is added.
-      restoreLedgerFromCheckpoint()
 
       // Reconstruct PlannerContext from stored phases
       const targetType = detectTargetType(engagement.target)
@@ -539,50 +613,14 @@ export async function resumeCommand(
         }
       }
 
-      // One writer for every checkpoint this resume persists: the post-replan one
-      // and the final one. Writing from a single function keeps the inserted
-      // phases, both counters, the limits and the degradation ledger identical.
-      persistResumeCheckpoint = (completedAt?: string): void => {
-        const checkpointStore = store as IEngagementStore & {
-          saveCheckpoint?: (checkpoint: ReturnType<typeof buildCheckpoint>) => void
-        }
-        if (typeof checkpointStore.saveCheckpoint !== "function") return
-        checkpointStore.saveCheckpoint(buildCheckpoint({
-          engagement: store.getEngagement(engagementId)!,
-          plan,
-          phases: Array.from(allPhaseRecords.values()),
-          scope: checkpoint.scope,
-          model: checkpoint.model,
-          limits: effectiveLimits,
-          replanUsage: { rule: replanCount, llm: llmReplanCount },
-          secretRefs: checkpoint.secretRefs,
-          proofStatus: checkpoint.proofStatus,
-          degradationLedger: degradationEntries,
-          budgetUsage: {
-            ...checkpoint.budgetUsage,
-            toolCalls: Math.max(checkpoint.budgetUsage.toolCalls, allPhaseRecords.size),
-          },
-          startedAt: checkpoint.startedAt,
-          ...(completedAt ? { completedAt } : {}),
-        }))
-      }
+      // Every later checkpoint this resume persists reads the live counters.
+      persistResumeCheckpoint = (completedAt?: string): void =>
+        writeResumeCheckpoint({ rule: replanCount, llm: llmReplanCount }, completedAt)
 
       // Same reporting contract as `runAssessment`: a resumed run that lost coverage
       // says so instead of reading as clean. Without this, `argus resume` printed a
       // report for a run whose phases were skipped or failed with no mention of it.
-      // Coverage the planner already dropped when the plan was approved travels
-      // with the checkpoint; surface it on the resumed run too. Restored entries
-      // with the same identity are deduplicated by the ledger.
-      if (plan.degradations && plan.degradations.length > 0) {
-        for (const dropped of plan.degradations) {
-          try {
-            store.appendAuditLog(engagementId, "PHASE_SKIPPED", dropped)
-          } catch {
-            // Audit logging is best-effort.
-          }
-          recordDegradation("capability-missing", dropped)
-        }
-      }
+      recordPlanDegradations()
 
       setupComplete = true
 
@@ -784,24 +822,11 @@ export async function resumeCommand(
       }
     }
 
-    if (alreadyCompleted) {
-      await disconnectOnce()
-      if (disconnectError) {
-        executionError = disconnectError
-        const detail = `FAILED: worker disconnect failed — ${disconnectError.message}`
-        try {
-          store.updateStatus(engagementId, "FAILED")
-          store.appendAuditLog(engagementId, "RUN_OUTCOME", detail)
-          store.appendAuditLog(
-            engagementId,
-            "RESUME_COMPLETE",
-            `Resume failed: ${disconnectError.message}`,
-          )
-        } catch {
-          // Store unavailable — the returned message still reports it.
-        }
-      }
-    } else {
+    // One finalizer for both paths. A resume with no phase left to execute is
+    // still a resume: its saved phases and restored degradation ledger must go
+    // through the same completion gate and the same persistence contract as an
+    // ordinary resume (Phase 12.4 / DEF-019).
+    {
       const computeOutcome = () => {
         const ledger = goalLedgerForFindings(allFindings, {
           id: `goal-${engagementId}`,
@@ -866,8 +891,10 @@ export async function resumeCommand(
 
         // 4. A late failure invalidates the computed status: recompute as FAILED
         // and persist it when the store is still available.
+        finalStatus = outcome.status
         if (persistenceFailed) {
           outcome = computeOutcome()
+          finalStatus = outcome.status
           persist("failed status", () => store.updateStatus(engagementId, outcome.status))
           persist("failure audit", () => store.appendAuditLog(
             engagementId,
@@ -896,6 +923,7 @@ export async function resumeCommand(
         const err = teardownErr as Error
         emit(`✗ Resume teardown failed: ${err.message}`)
         if (!executionError) executionError = err
+        finalStatus = "FAILED"
         try {
           store.updateStatus(engagementId, "FAILED")
           store.appendAuditLog(engagementId, "RUN_OUTCOME", `FAILED: teardown error — ${err.message}`)
@@ -908,6 +936,7 @@ export async function resumeCommand(
         const lateDisconnect = readDisconnectFailure()
         if (lateDisconnect && !finalizedAfterDisconnect) {
           if (!executionError) executionError = lateDisconnect
+          finalStatus = "FAILED"
           try {
             store.updateStatus(engagementId, "FAILED")
             store.appendAuditLog(
@@ -939,7 +968,10 @@ export async function resumeCommand(
       }
       return `Resume failed: ${parts.join("; ") || "unknown error"}`
     }
-    return `All phases already completed for engagement ${engagementId}`
+    // The persisted status is the authority; say which one was recorded
+    // instead of implying a completion the run never persisted.
+    return `All phases already completed for engagement ${engagementId}` +
+      `${finalStatus ? ` — final outcome ${finalStatus}` : ""}`
   }
 
   // The caller prints this string, so the degradation list rides along with the
