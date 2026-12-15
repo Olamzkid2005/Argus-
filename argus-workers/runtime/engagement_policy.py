@@ -1529,6 +1529,7 @@ def evaluate_execution_gate(
     tool: str | None = None,
     scope: str,
     now: datetime | None = None,
+    use_cache: bool = True,
 ) -> tuple[ResolvedPolicy, PolicyDecision]:
     """The single pre-execution decision every dispatch path must take.
 
@@ -1549,7 +1550,9 @@ def evaluate_execution_gate(
     """
     resolved: ResolvedPolicy
     try:
-        resolved = resolve_engagement_policy(engagement_id, now=now)
+        resolved = resolve_engagement_policy(
+            engagement_id, now=now, use_cache=use_cache
+        )
         from runtime.rate_limiter import apply_policy_clamp
 
         # Reuse the one limiter; the policy can only lower its rate.

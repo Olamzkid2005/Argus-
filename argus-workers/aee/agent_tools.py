@@ -74,8 +74,10 @@ def _split(value: Any) -> tuple[str, ...]:
 def _owned_session(
     manager: Any, session_id: str, engagement_id: str, task_id: str = ""
 ) -> EnvironmentSession:
+    if not str(engagement_id or "").strip():
+        raise PolicyViolation("engagement identity is required")
     session = manager.get_session(session_id)
-    if engagement_id and session.engagement_id != engagement_id:
+    if session.engagement_id != engagement_id:
         raise PolicyViolation(
             f"session {session_id} belongs to another engagement"
         )
@@ -98,6 +100,10 @@ def aee_request_environment(
     """Request a task-scoped environment; AEE selects the profile."""
     tool = "aee_request_environment"
     try:
+        if not str(engagement_id or "").strip():
+            raise PolicyViolation("engagement identity is required")
+        if not str(task_id or "").strip():
+            raise PolicyViolation("task identity is required")
         request = ExecutionRequest(
             engagement_id=engagement_id,
             task_id=task_id,
@@ -143,6 +149,8 @@ def aee_execute_script(
     """Execute a generated script in the session's workspace."""
     tool = "aee_execute_script"
     try:
+        if not str(task_id or "").strip():
+            raise PolicyViolation("task identity is required")
         manager = get_aee_manager()
         session = _owned_session(manager, session_id, engagement_id, task_id)
         script = ScriptRequest(

@@ -323,6 +323,10 @@ class AEEManager:
 
     def request_environment(self, request: ExecutionRequest) -> EnvironmentSession:
         """Validate policy, select a profile and provision a workspace."""
+        if not str(request.engagement_id or "").strip():
+            raise PolicyViolation("engagement identity is required for every AEE task")
+        if not str(request.task_id or "").strip():
+            raise PolicyViolation("task identity is required for every AEE task")
         self._check_scope(request)
         profile = self.profile_selector.select(request)
         capabilities = self.backend.capabilities()
@@ -413,7 +417,9 @@ class AEEManager:
             from runtime.engagement_policy import evaluate_execution_gate
 
             resolved, execution = evaluate_execution_gate(
-                request.engagement_id, scope="aee.manager._check_scope"
+                request.engagement_id,
+                scope="aee.manager._check_scope",
+                use_cache=False,
             )
         except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
             raise PolicyViolation(
@@ -500,25 +506,27 @@ class AEEManager:
         """
         try:
             from runtime.engagement_policy import (
-                load_authentication_state,
+                evaluate_execution_gate,
                 record_policy_decision,
-                resolve_engagement_policy,
             )
 
-            resolved = resolve_engagement_policy(session.engagement_id)
+            # The one authoritative pre-execution gate, uncached so a policy
+            # revoked between two scripts cannot keep authorizing for the cache
+            # lifetime. It evaluates expiry, windows, authentication and the
+            # method policy, and records its own refusal.
+            resolved, decision = evaluate_execution_gate(
+                session.engagement_id,
+                tool=(script.tool_identity or None),
+                scope="aee.manager.execute_script",
+                use_cache=False,
+            )
         except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
             raise PolicyViolation(
                 f"engagement policy could not be evaluated for "
                 f"{session.engagement_id}: {exc}"
             ) from exc
 
-        decision = resolved.check_execution(
-            auth_state=load_authentication_state(session.engagement_id)
-        )
         if not decision.allowed:
-            record_policy_decision(
-                session.engagement_id, decision, scope="aee.manager.execute_script"
-            )
             raise PolicyViolation(
                 f"engagement policy refuses script execution: {decision.reason}"
             )
@@ -551,17 +559,24 @@ class AEEManager:
         self._acquire_policy_rate_slot(resolved, session, script, targets)
 
         # Acquiring a slot can sleep for as long as the limiter needs, so the
-        # time-sensitive decisions are taken again here, immediately before
-        # dispatch. No second slot is taken: this is a re-check, not a wait.
-        final = resolved.check_execution(
-            auth_state=load_authentication_state(session.engagement_id)
-        )
-        if not final.allowed:
-            record_policy_decision(
+        # time-sensitive decisions are taken again through the same gate here,
+        # immediately before dispatch. No second slot is taken: this is a
+        # re-check, not a wait.
+        try:
+            from runtime.engagement_policy import evaluate_execution_gate
+
+            resolved, final = evaluate_execution_gate(
                 session.engagement_id,
-                final,
+                tool=(script.tool_identity or None),
                 scope="aee.manager.execute_script",
+                use_cache=False,
             )
+        except Exception as exc:  # noqa: BLE001 - a policy failure must not allow
+            raise PolicyViolation(
+                f"engagement policy could not be evaluated for "
+                f"{session.engagement_id}: {exc}"
+            ) from exc
+        if not final.allowed:
             raise PolicyViolation(
                 "engagement policy refuses script execution after waiting for a "
                 f"rate-limit slot: {final.reason}"
@@ -767,6 +782,10 @@ class AEEManager:
         refuses.
         """
         session = self.get_session(session_id)
+        if not str(session.engagement_id or "").strip():
+            raise PolicyViolation("AEE session has no engagement identity")
+        if not str(session.task_id or "").strip():
+            raise PolicyViolation("AEE session has no task identity")
         # Outside the lock: the rate-limit acquisition for a host may sleep.
         self._recheck_policy_before_script(session, script)
         # The execution id is created before dispatch so every broker verdict
