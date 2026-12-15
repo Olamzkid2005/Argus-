@@ -35,11 +35,11 @@ def cmd_assess(args: argparse.Namespace) -> int:
     from assessment_outcome import (
         CLI_ASSESSMENT_PHASES,
         decide_outcome,
+        degradation_ledger,
         llm_degradation,
-        reset_llm_degradation,
+        record_tool_unavailability,
+        start_degradation_ledger,
     )
-
-    reset_llm_degradation()
 
     # Step 1: Create engagement record
     eng_repo, finding_repo = local_mode._setup_local_mode(db_path)
@@ -59,6 +59,10 @@ def cmd_assess(args: argparse.Namespace) -> int:
 
     # Create orchestrator
     eng_id = engagement.get("id", engagement_id)
+    # Phase 12.3: every run starts with a fresh durable degradation ledger
+    # scoped to this engagement; unavailable tools are recorded, never hidden.
+    start_degradation_ledger(eng_id)
+    record_tool_unavailability(missing_tools, engagement_id=eng_id)
     orch = local_mode._get_orchestrator(eng_id, db_path=db_path, trace_id=trace_id)
     orch.engagement_repo = eng_repo
     orch.finding_repo = finding_repo
@@ -103,6 +107,7 @@ def cmd_assess(args: argparse.Namespace) -> int:
                 expected_phases=CLI_ASSESSMENT_PHASES,
                 llm=llm_degradation(),
                 missing_tools=missing_tools,
+                degradation_ledger=degradation_ledger(eng_id),
             )
             outcome = local_mode._finalize_outcome(eng_repo, eng_id, outcome)
             details = "; ".join(item.get("detail", "") for item in outcome.limitations)
@@ -116,6 +121,7 @@ def cmd_assess(args: argparse.Namespace) -> int:
             findings=findings,
             llm=llm_degradation(),
             missing_tools=missing_tools,
+            degradation_ledger=degradation_ledger(eng_id),
         )
 
         # Store coverage report first: a failed coverage write is a persistence

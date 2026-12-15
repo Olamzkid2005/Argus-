@@ -38,9 +38,12 @@ A zero exit code therefore never claims more than the persisted outcome.
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import threading
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
@@ -92,36 +95,245 @@ _NON_RETRYABLE_MARKERS = (
 )
 
 
-# ── LLM degradation recorder ──────────────────────────────────────────
+# ── Durable structured degradation ledger ─────────────────────────────
 
-class _LLMTracker:
-    """Process-wide record of LLM fallbacks and failures.
+MISSING_DEGRADATION_LEDGER = object()
 
-    The LLM client deliberately degrades to a fallback response instead of
-    raising. That is useful for continuing a run, but the fallback must be
-    visible in the run outcome. Every ``LLMService`` fallback records here.
+# category -> (criticality, affects_final_confidence, default source)
+_DEGRADATION_RULES: dict[str, tuple[str, bool, str]] = {
+    "llm": ("critical", True, "llm_service"),
+    "verification": ("critical", True, "verification"),
+    "phase-failed": ("critical", True, "runtime"),
+    "phase-denied": ("critical", True, "runtime"),
+    "capability-missing": ("non-critical", True, "planner"),
+    "tool-unavailable": ("non-critical", True, "tool-health"),
+    "phase-skipped": ("non-critical", True, "runtime"),
+    "phase-partial": ("non-critical", True, "runtime"),
+    "blitz": ("non-critical", True, "blitz"),
+    "execution": ("non-critical", True, "runtime"),
+    "degradation-ledger-missing": ("non-critical", True, "resume"),
+    "degradation-ledger-corrupt": ("non-critical", True, "resume"),
+}
+
+_DEGRADATION_ALIASES: dict[str, str] = {
+    "llm": "llm",
+    "llm_fallback": "llm",
+    "llm-fallback": "llm",
+    "verification": "verification",
+    "verification_degraded": "verification",
+    "verification-degraded": "verification",
+    "capability_missing": "capability-missing",
+    "capability-missing": "capability-missing",
+    "capability_omission": "capability-missing",
+    "tool_unavailable": "tool-unavailable",
+    "tool-unavailable": "tool-unavailable",
+    "missing_tool": "tool-unavailable",
+    "missing-tool": "tool-unavailable",
+    "phase_failed": "phase-failed",
+    "phase-failed": "phase-failed",
+    "phase_denied": "phase-denied",
+    "phase-denied": "phase-denied",
+    "phase_skipped": "phase-skipped",
+    "phase-skipped": "phase-skipped",
+    "phase_partial": "phase-partial",
+    "phase-partial": "phase-partial",
+    "blitz": "blitz",
+    "execution": "execution",
+    "degradation-ledger-missing": "degradation-ledger-missing",
+    "degradation-ledger-corrupt": "degradation-ledger-corrupt",
+}
+
+
+def _normalize_degradation_category(kind: str) -> str:
+    key = str(kind or "").strip().lower()
+    return _DEGRADATION_ALIASES.get(key, "execution")
+
+
+def _degradation_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _parse_iso_timestamp(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _degradation_entry_id(
+    engagement_id: str,
+    category: str,
+    phase: str | None,
+    source: str,
+    reason: str,
+) -> str:
+    raw = "\0".join([engagement_id, category, phase or "", source, reason])
+    return "deg-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _make_degradation_entry(
+    *,
+    engagement_id: str,
+    category: str,
+    reason: str,
+    phase: str | None = None,
+    source: str | None = None,
+    created_at: str | None = None,
+    criticality: str | None = None,
+    affects_final_confidence: bool | None = None,
+    details: dict | None = None,
+) -> dict:
+    category = _normalize_degradation_category(category)
+    rule_criticality, rule_affects, default_source = _DEGRADATION_RULES[category]
+    if category == "execution" and criticality in ("critical", "non-critical"):
+        final_criticality = str(criticality)
+    else:
+        final_criticality = rule_criticality
+    if category == "execution" and isinstance(affects_final_confidence, bool):
+        final_affects = affects_final_confidence
+    else:
+        final_affects = rule_affects
+    final_source = str(source or default_source).strip() or default_source
+    final_reason = str(reason or "").strip()[:1000] or "unspecified degradation"
+    final_phase = str(phase).strip() if isinstance(phase, str) and phase.strip() else None
+    entry = {
+        "id": _degradation_entry_id(
+            str(engagement_id or ""), category, final_phase, final_source, final_reason
+        ),
+        "engagement_id": str(engagement_id or ""),
+        "category": category,
+        "criticality": final_criticality,
+        "affects_final_confidence": final_affects,
+        "phase": final_phase,
+        "reason": final_reason,
+        "created_at": str(created_at or _degradation_now()),
+        "source": final_source,
+    }
+    if isinstance(details, dict) and details:
+        entry["details"] = dict(details)
+    return entry
+
+
+class _DegradationTracker:
+    """Process tracker for the durable structured degradation ledger.
+
+    The LLM client degrades to a fallback response instead of raising. The
+    fallback, verification failures, missing tools, planner omissions and
+    phase failures all record here with stable ids and canonical criticality,
+    so they can be persisted in a checkpoint and restored by a new process.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._engagement_id = ""
+        self._entries: list[dict] = []
         self._failed_calls = 0
         self._non_retryable = 0
         self._reasons: list[str] = []
 
+    def _reset_locked(self) -> None:
+        self._engagement_id = ""
+        self._entries = []
+        self._failed_calls = 0
+        self._non_retryable = 0
+        self._reasons = []
+
     def reset(self) -> None:
         with self._lock:
-            self._failed_calls = 0
-            self._non_retryable = 0
-            self._reasons = []
+            self._reset_locked()
 
-    def record(self, reason: str, *, non_retryable: bool = False) -> None:
+    def start(self, engagement_id: str) -> list[dict]:
         with self._lock:
-            self._failed_calls += 1
+            self._reset_locked()
+            self._engagement_id = str(engagement_id or "")
+            return copy.deepcopy(self._entries)
+
+    def _record_entry_locked(self, entry: dict) -> dict:
+        existing = next((e for e in self._entries if e.get("id") == entry["id"]), None)
+        if existing is None:
+            self._entries.append(entry)
+            return entry
+        if existing.get("criticality") != "critical" and entry.get("criticality") == "critical":
+            existing["criticality"] = "critical"
+            existing["affects_final_confidence"] = True
+        return existing
+
+    def _add_llm_locked(
+        self,
+        reason: str,
+        *,
+        non_retryable: bool,
+        engagement_id: str | None = None,
+    ) -> dict:
+        eng = str(engagement_id if engagement_id is not None else self._engagement_id)
+        text = str(reason or "unknown")[:300]
+        self._failed_calls += 1
+        if non_retryable:
+            self._non_retryable += 1
+        if text and text not in self._reasons and len(self._reasons) < 10:
+            self._reasons.append(text)
+        candidate = _make_degradation_entry(
+            engagement_id=eng,
+            category="llm",
+            reason=text,
+            source="llm_service",
+            details={
+                "non_retryable": bool(non_retryable),
+                "failed_calls": 1,
+                **({"non_retryable_calls": 1} if non_retryable else {}),
+            },
+        )
+        existing = next((e for e in self._entries if e.get("id") == candidate["id"]), None)
+        if existing is not None:
+            details = existing.setdefault("details", {})
+            details["failed_calls"] = int(details.get("failed_calls", 1)) + 1
             if non_retryable:
-                self._non_retryable += 1
-            text = str(reason or "unknown")[:300]
-            if text and text not in self._reasons and len(self._reasons) < 10:
-                self._reasons.append(text)
+                details["non_retryable"] = True
+                details["non_retryable_calls"] = int(details.get("non_retryable_calls", 0)) + 1
+            return existing
+        self._entries.append(candidate)
+        return candidate
+
+    def record_llm(self, reason: str, *, non_retryable: bool = False) -> dict:
+        with self._lock:
+            return copy.deepcopy(self._add_llm_locked(reason, non_retryable=bool(non_retryable)))
+
+    def record(
+        self,
+        category: str,
+        reason: str,
+        *,
+        engagement_id: str | None = None,
+        phase: str | None = None,
+        source: str | None = None,
+        criticality: str | None = None,
+        affects_final_confidence: bool | None = None,
+        details: dict | None = None,
+    ) -> dict:
+        with self._lock:
+            eng = str(engagement_id if engagement_id is not None else self._engagement_id)
+            normalized = _normalize_degradation_category(category)
+            if normalized == "llm":
+                details = dict(details or {})
+                non_retryable = bool(details.get("non_retryable", False))
+                return copy.deepcopy(
+                    self._add_llm_locked(reason, non_retryable=non_retryable, engagement_id=eng)
+                )
+            entry = _make_degradation_entry(
+                engagement_id=eng,
+                category=normalized,
+                reason=reason,
+                phase=phase,
+                source=source,
+                criticality=criticality,
+                affects_final_confidence=affects_final_confidence,
+                details=details,
+            )
+            stored = self._record_entry_locked(entry)
+            return copy.deepcopy(stored)
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -132,8 +344,263 @@ class _LLMTracker:
                 "reasons": list(self._reasons),
             }
 
+    def entries_snapshot(self, engagement_id: str | None = None) -> list[dict]:
+        with self._lock:
+            entries = [
+                copy.deepcopy(entry)
+                for entry in self._entries
+                if engagement_id is None
+                or not entry.get("engagement_id")
+                or entry.get("engagement_id") == str(engagement_id)
+            ]
+            return entries
 
-_TRACKER = _LLMTracker()
+    def _rebuild_llm_snapshot_locked(self) -> None:
+        llm_entries = [e for e in self._entries if e.get("category") == "llm"]
+        if not llm_entries:
+            self._failed_calls = 0
+            self._non_retryable = 0
+            self._reasons = []
+            return
+        failed = 0
+        non_retryable = 0
+        reasons: list[str] = []
+        for entry in llm_entries:
+            details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
+            failed += max(1, int(details.get("failed_calls", 1) or 1))
+            non_retryable += int(
+                details.get(
+                    "non_retryable_calls",
+                    1 if details.get("non_retryable") else 0,
+                )
+                or 0
+            )
+            reason = str(entry.get("reason") or "")
+            if reason and reason not in reasons and len(reasons) < 10:
+                reasons.append(reason)
+        self._failed_calls = failed
+        self._non_retryable = non_retryable
+        self._reasons = reasons
+
+    def restore(self, engagement_id: str, raw: Any) -> list[dict]:
+        with self._lock:
+            self._reset_locked()
+            self._engagement_id = str(engagement_id or "")
+            restored: list[dict] = []
+            issues: list[dict] = []
+
+            def issue(category: str, reason: str) -> dict:
+                return _make_degradation_entry(
+                    engagement_id=self._engagement_id,
+                    category=category,
+                    reason=reason,
+                    source="resume",
+                )
+
+            if raw is MISSING_DEGRADATION_LEDGER or raw is None:
+                issues.append(issue(
+                    "degradation-ledger-missing",
+                    "Degradation ledger state is missing from this checkpoint; "
+                    "previous degradation history is unknown and cannot be assumed clean.",
+                ))
+                self._entries = issues
+                return copy.deepcopy(self._entries)
+
+            if not isinstance(raw, list):
+                issues.append(issue(
+                    "degradation-ledger-corrupt",
+                    "Degradation ledger state is corrupt (expected a list); "
+                    "previous degradation history may be incomplete.",
+                ))
+                self._entries = issues
+                return copy.deepcopy(self._entries)
+
+            invalid = 0
+            for item in raw:
+                if not isinstance(item, dict):
+                    invalid += 1
+                    continue
+                category_raw = str(item.get("category") or "").strip().lower()
+                if category_raw not in _DEGRADATION_ALIASES:
+                    invalid += 1
+                    continue
+                category = _normalize_degradation_category(category_raw)
+                reason = item.get("reason")
+                source = item.get("source")
+                entry_id = item.get("id")
+                entry_engagement = item.get("engagement_id")
+                created_at = item.get("created_at")
+                phase = item.get("phase")
+                criticality = item.get("criticality")
+                affects = item.get("affects_final_confidence")
+                details = item.get("details")
+                if (
+                    not isinstance(entry_id, str)
+                    or not entry_id.strip()
+                    or not isinstance(reason, str)
+                    or not reason.strip()
+                    or not isinstance(source, str)
+                    or not source.strip()
+                    or not isinstance(entry_engagement, str)
+                    or entry_engagement != self._engagement_id
+                    or not _parse_iso_timestamp(created_at)
+                    or (phase is not None and not isinstance(phase, str))
+                    or criticality not in ("critical", "non-critical")
+                    or not isinstance(affects, bool)
+                    or (details is not None and not isinstance(details, dict))
+                ):
+                    invalid += 1
+                    continue
+                rule_criticality, rule_affects, _ = _DEGRADATION_RULES[category]
+                if category != "execution" and criticality != rule_criticality:
+                    issues.append(issue(
+                        "degradation-ledger-corrupt",
+                        f"Degradation ledger entry \"{entry_id}\" had inconsistent "
+                        f"criticality; restored using its canonical {rule_criticality} classification.",
+                    ))
+                entry = _make_degradation_entry(
+                    engagement_id=self._engagement_id,
+                    category=category,
+                    reason=reason,
+                    phase=phase,
+                    source=source,
+                    created_at=created_at,
+                    criticality=criticality if category == "execution" else rule_criticality,
+                    affects_final_confidence=(
+                        affects if category == "execution" else rule_affects
+                    ),
+                    details=details,
+                )
+                existing = next((e for e in restored if e.get("id") == entry["id"]), None)
+                if existing is not None:
+                    if existing.get("criticality") != "critical" and entry.get("criticality") == "critical":
+                        existing["criticality"] = "critical"
+                        existing["affects_final_confidence"] = True
+                else:
+                    restored.append(entry)
+
+            if invalid > 0:
+                issues.append(issue(
+                    "degradation-ledger-corrupt",
+                    f"Degradation ledger state is corrupt: {invalid} invalid "
+                    f"entr{'y was' if invalid == 1 else 'ies were'} ignored; "
+                    "previous degradation history may be incomplete.",
+                ))
+
+            self._entries = restored + issues
+            self._rebuild_llm_snapshot_locked()
+            return copy.deepcopy(self._entries)
+
+
+_TRACKER = _DegradationTracker()
+
+
+def start_degradation_ledger(engagement_id: str) -> list[dict]:
+    """Start a fresh run with a clean durable degradation ledger."""
+    return _TRACKER.start(engagement_id)
+
+
+def restore_degradation_ledger(
+    engagement_id: str,
+    raw: Any = MISSING_DEGRADATION_LEDGER,
+) -> list[dict]:
+    """Restore prior degradation entries; missing/corrupt state becomes a limitation."""
+    return _TRACKER.restore(engagement_id, raw)
+
+
+def degradation_ledger(engagement_id: str | None = None) -> list[dict]:
+    """Snapshot of the structured degradation ledger for this process."""
+    return _TRACKER.entries_snapshot(engagement_id)
+
+
+def record_degradation(
+    category: str,
+    reason: str,
+    *,
+    engagement_id: str | None = None,
+    phase: str | None = None,
+    source: str | None = None,
+    criticality: str | None = None,
+    affects_final_confidence: bool | None = None,
+    details: dict | None = None,
+) -> dict:
+    """Record one structured degradation entry in the durable ledger."""
+    return _TRACKER.record(
+        category,
+        reason,
+        engagement_id=engagement_id,
+        phase=phase,
+        source=source,
+        criticality=criticality,
+        affects_final_confidence=affects_final_confidence,
+        details=details,
+    )
+
+
+def record_verification_degradation(
+    reason: str,
+    *,
+    engagement_id: str | None = None,
+    phase: str | None = None,
+) -> dict:
+    """Record a critical verification-stage degradation."""
+    return record_degradation(
+        "verification",
+        reason,
+        engagement_id=engagement_id,
+        phase=phase,
+        source="verification",
+    )
+
+
+def record_phase_degradation(
+    phase: str,
+    status: str,
+    reason: str | None = None,
+    *,
+    engagement_id: str | None = None,
+) -> dict | None:
+    """Record a failed/denied/skipped/partial phase with its classification."""
+    mapping = {
+        "failed": "phase-failed",
+        "denied": "phase-denied",
+        "skipped": "phase-skipped",
+        "partial": "phase-partial",
+    }
+    normalized = str(status or "").strip().lower()
+    category = mapping.get(normalized)
+    if category is None:
+        return None
+    detail = str(reason).strip() if reason else f"Phase {phase} {normalized}"
+    return record_degradation(
+        category,
+        detail,
+        engagement_id=engagement_id,
+        phase=str(phase or "") or None,
+    )
+
+
+def record_tool_unavailability(
+    tools: list[str] | tuple[str, ...],
+    *,
+    engagement_id: str | None = None,
+) -> list[dict]:
+    """Record each unavailable tool as a non-critical capability limitation."""
+    entries: list[dict] = []
+    seen: set[str] = set()
+    for tool in tools or []:
+        name = str(tool or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        entries.append(record_degradation(
+            "tool-unavailable",
+            f"Tool unavailable at run start: {name}",
+            engagement_id=engagement_id,
+            source="tool-health",
+            details={"tool": name},
+        ))
+    return entries
 
 
 def record_llm_failure(reason: str, *, non_retryable: bool | None = None) -> None:
@@ -141,7 +608,7 @@ def record_llm_failure(reason: str, *, non_retryable: bool | None = None) -> Non
     if non_retryable is None:
         lowered = str(reason or "").lower()
         non_retryable = any(marker in lowered for marker in _NON_RETRYABLE_MARKERS)
-    _TRACKER.record(reason, non_retryable=bool(non_retryable))
+    _TRACKER.record_llm(reason, non_retryable=bool(non_retryable))
 
 
 def llm_degradation() -> dict:
@@ -150,7 +617,7 @@ def llm_degradation() -> dict:
 
 
 def reset_llm_degradation() -> None:
-    """Clear the recorder (tests and the start of a new CLI run)."""
+    """Clear the process recorder (tests and legacy fresh-run callers)."""
     _TRACKER.reset()
 
 
@@ -288,6 +755,7 @@ def decide_outcome(
     findings: list[dict] | None = None,
     llm: dict | None = None,
     missing_tools: list[str] | None = None,
+    degradation_ledger: list[dict] | None = None,
     authorized: bool = True,
     persistence_ok: bool = True,
     interrupted: bool = False,
@@ -304,6 +772,9 @@ def decide_outcome(
         findings: Persisted finding rows.
         llm: Snapshot from :func:`llm_degradation`.
         missing_tools: Tool names that were unavailable (health check).
+        degradation_ledger: Structured durable degradation entries. When
+            supplied, their stored classification and original reasons are
+            authoritative instead of reconstructing history from prose.
         authorized: False when the authorization gate refused the run.
         persistence_ok: False when results could not be persisted.
         interrupted: True when execution stopped before completion.
@@ -315,6 +786,8 @@ def decide_outcome(
     findings = list(findings or [])
     llm = llm if llm is not None else llm_degradation()
     missing_tools = list(missing_tools or [])
+    ledger_entries = [e for e in (degradation_ledger or []) if isinstance(e, dict)]
+    handled_ledger: set[int] = set()
 
     limitations: list[dict] = []
     reasons: list[str] = []
@@ -372,19 +845,35 @@ def decide_outcome(
     degraded = False
     gaps = False
 
+    ledger_llm = [
+        e for e in ledger_entries
+        if _normalize_degradation_category(e.get("category", "")) == "llm"
+    ]
     # LLM degradation: a fallback is placeholder output, never real analysis.
-    if llm.get("degraded"):
+    if llm.get("degraded") or ledger_llm:
         degraded = True
         detail = "LLM analysis fell back to placeholder output"
-        if llm.get("reasons"):
-            detail += f": {llm['reasons'][0]}"
+        llm_reasons = list(llm.get("reasons") or [])
+        if llm_reasons:
+            detail += f": {llm_reasons[0]}"
+        elif ledger_llm:
+            detail += f": {ledger_llm[0].get('reason', 'unknown')}"
+        ledger_failed = 0
+        for entry in ledger_llm:
+            details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
+            ledger_failed += max(1, int(details.get("failed_calls", 1) or 1))
         limitations.append(_limitation(
             "llm_unavailable",
             detail,
-            failed_calls=llm.get("failed_calls", 0),
-            non_retryable=llm.get("non_retryable", 0),
+            failed_calls=max(int(llm.get("failed_calls", 0) or 0), ledger_failed),
+            non_retryable=int(llm.get("non_retryable", 0) or 0),
+            category="llm",
+            criticality="critical",
+            affects_final_confidence=True,
         ))
         reasons.append("llm degraded")
+        for entry in ledger_llm:
+            handled_ledger.add(id(entry))
 
     # Coverage contract: compare what the workflow required with what the run
     # actually recorded. A coverage-gate stop records explicit ``skipped`` rows;
@@ -465,14 +954,120 @@ def decide_outcome(
         ))
         reasons.append("phase partial")
 
-    if missing_tools:
+    # Ledger phase entries that describe the same recorded phase row are
+    # represented by the phase limitations above, not duplicated.
+    phase_ledger_statuses = {
+        "phase-failed": {"failed"},
+        "phase-denied": {"denied"},
+        "phase-skipped": {"skipped", "partial"},
+        "phase-partial": {"partial", "skipped"},
+    }
+    for entry in ledger_entries:
+        category = _normalize_degradation_category(entry.get("category", ""))
+        wanted = phase_ledger_statuses.get(category)
+        if not wanted:
+            continue
+        phase_name = str(entry.get("phase") or "").strip()
+        if not phase_name:
+            continue
+        if any(
+            str(row.get("phase") or "").strip() == phase_name
+            and str(row.get("status") or "").strip().lower() in wanted
+            for row in phase_results
+        ):
+            handled_ledger.add(id(entry))
+
+    ledger_tools = [
+        e for e in ledger_entries
+        if _normalize_degradation_category(e.get("category", "")) == "tool-unavailable"
+    ]
+    combined_tools: list[str] = []
+    for tool in missing_tools:
+        if str(tool) not in combined_tools:
+            combined_tools.append(str(tool))
+    for entry in ledger_tools:
+        details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
+        tool = str(details.get("tool") or entry.get("phase") or entry.get("reason") or "").strip()
+        if tool and tool not in combined_tools:
+            combined_tools.append(tool)
+    if combined_tools:
         gaps = True
+        detail = (
+            f"Tools unavailable at run start: {', '.join(combined_tools)}"
+            if missing_tools
+            else f"Tools unavailable: {', '.join(combined_tools)}"
+        )
+        tool_extra = (
+            {"reasons": [str(e.get("reason") or "") for e in ledger_tools]}
+            if ledger_tools else {}
+        )
         limitations.append(_limitation(
             "missing_tool",
-            f"Tools unavailable at run start: {', '.join(missing_tools)}",
-            tools=missing_tools,
+            detail,
+            tools=combined_tools,
+            **tool_extra,
         ))
         reasons.append("missing tools")
+        for entry in ledger_tools:
+            handled_ledger.add(id(entry))
+
+    # Remaining durable degradation entries: preserve their stored classification
+    # and original reason. Missing/corrupt ledger state is an explicit evidence
+    # limitation (non-critical gap), never an assumption of clean history.
+    for entry in ledger_entries:
+        if id(entry) in handled_ledger:
+            continue
+        category = _normalize_degradation_category(entry.get("category", ""))
+        rule_criticality, rule_affects, _ = _DEGRADATION_RULES[category]
+        stored_criticality = entry.get("criticality")
+        if category == "execution" and stored_criticality in ("critical", "non-critical"):
+            criticality = str(stored_criticality)
+        else:
+            criticality = rule_criticality
+        affects = bool(entry.get("affects_final_confidence", rule_affects))
+        if category != "execution":
+            affects = rule_affects
+        reason_text = str(entry.get("reason") or entry.get("detail") or "degradation")
+        meta = {
+            "category": category,
+            "criticality": criticality,
+            "affects_final_confidence": affects,
+            "entry_id": entry.get("id"),
+            "phase": entry.get("phase"),
+        }
+        if category == "verification":
+            degraded = True
+            limitations.append(_limitation(
+                "verification_degraded",
+                f"Verification degraded: {reason_text}",
+                **meta,
+            ))
+            reasons.append("verification degraded")
+        elif category == "capability-missing":
+            gaps = True
+            limitations.append(_limitation(
+                "capability_missing",
+                reason_text,
+                **meta,
+            ))
+            reasons.append("capability omitted")
+        elif category in ("degradation-ledger-missing", "degradation-ledger-corrupt"):
+            gaps = True
+            limitations.append(_limitation(
+                category.replace("-", "_"),
+                reason_text,
+                **meta,
+            ))
+            reasons.append("degradation history incomplete")
+        else:
+            if criticality == "critical":
+                degraded = True
+                reasons.append(f"{category} degraded")
+            else:
+                gaps = True
+                reasons.append(f"{category} limitation")
+            kind = "execution_degradation" if category == "execution" else category.replace("-", "_")
+            limitations.append(_limitation(kind, reason_text, **meta))
 
     if counts["candidates"]:
         gaps = True

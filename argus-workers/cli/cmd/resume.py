@@ -95,10 +95,25 @@ def cmd_resume(args: argparse.Namespace) -> int:
     orch.finding_repo = finding_repo
 
     try:
-        from assessment_outcome import decide_outcome, llm_degradation, reset_llm_degradation
+        from assessment_outcome import (
+            MISSING_DEGRADATION_LEDGER,
+            decide_outcome,
+            degradation_ledger,
+            llm_degradation,
+            record_tool_unavailability,
+            restore_degradation_ledger,
+        )
 
-        reset_llm_degradation()
+        # Phase 12.3: restore the durable degradation history from the
+        # checkpoint before running anything. A missing or corrupt ledger is
+        # preserved as a non-critical evidence limitation, never assumed clean.
+        raw_ledger = plan.partial_results["degradation_ledger"] if (
+            isinstance(plan.partial_results, dict)
+            and "degradation_ledger" in plan.partial_results
+        ) else MISSING_DEGRADATION_LEDGER
+        restore_degradation_ledger(engagement_id, raw_ledger)
         missing_tools = local_mode._run_startup_health_check() or []
+        record_tool_unavailability(missing_tools, engagement_id=engagement_id)
 
         # Run remaining phases using shared helper. The authorization gate
         # revalidates the saved scope reference before any phase runs
@@ -132,6 +147,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 expected_phases=expected_phases,
                 llm=llm_degradation(),
                 missing_tools=missing_tools,
+                degradation_ledger=degradation_ledger(engagement_id),
             )
             outcome = local_mode._finalize_outcome(eng_repo, engagement_id, outcome)
             details = "; ".join(item.get("detail", "") for item in outcome.limitations)
@@ -147,6 +163,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             findings=findings,
             llm=llm_degradation(),
             missing_tools=missing_tools,
+            degradation_ledger=degradation_ledger(engagement_id),
         )
 
         coverage_ok = local_mode._store_coverage_report(orch, eng_repo, engagement_id)

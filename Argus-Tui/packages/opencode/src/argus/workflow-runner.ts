@@ -20,6 +20,12 @@ import { ConfidenceEngine } from "./engagement/confidence"
 import { selectVerificationCandidates } from "./engagement/verification-candidates"
 import { goalConclusionForFinding, goalLedgerForFindings, verificationAccounting } from "./engagement/goal-conclusion"
 import { decideRunOutcome } from "./engagement/completion-gate"
+import {
+  createDegradationEntry,
+  degradationString,
+  isCriticalDegradation,
+  type DegradationEntry,
+} from "./engagement/degradation-ledger"
 import { mergeFinding } from "./engagement/finding-identity"
 import { resolveFeatureFlags, Feature } from "./config/feature-flags"
 import { ConfigLoader } from "./config/loader"
@@ -197,6 +203,7 @@ interface RunCheckpointParams {
   completedAt?: string
   limits?: Record<string, number | string | null>
   replanUsage?: { rule: number; llm: number }
+  degradationLedger: DegradationEntry[]
   actionDetails?: Record<string, CheckpointActionDetail>
 }
 
@@ -258,6 +265,7 @@ function writeRunCheckpoint(
     ),
     budgetUsage,
     workerBudget,
+    degradationLedger: params.degradationLedger,
     actionDetails: params.actionDetails,
     startedAt: params.startedAt,
     completedAt: params.completedAt,
@@ -1448,17 +1456,35 @@ export class WorkflowRunner {
     // run. Interactive runs keep the fail-fast behaviour below.
     const autonomousRun =
       process.env.ARGUS_AUTONOMOUS === "1" || process.env.ARGUS_AUTONOMOUS === "true"
+    const degradationEntries: DegradationEntry[] = []
     const degradations: string[] = []
-    const recordedDegradations = new Set<string>()
     let blitzUsage: WorkflowRunResult["blitzUsage"]
-    const recordDegradation = (kind: string, detail: string) => {
-      const entry = `${kind}: ${detail}`
-      // A phase retry or a per-agent repeat can surface the same fallback more
-      // than once; the run result should list it once.
-      if (recordedDegradations.has(entry)) return
-      recordedDegradations.add(entry)
+    const recordDegradation = (
+      kind: string,
+      detail: string,
+      options?: { phase?: string; source?: string },
+    ) => {
+      const structured = createDegradationEntry({
+        engagementId,
+        category: kind,
+        reason: detail,
+        phase: options?.phase,
+        source: options?.source,
+      })
+      const existing = degradationEntries.find((entry) => entry.id === structured.id)
+      if (existing) {
+        // A phase retry or a per-agent repeat can surface the same fallback
+        // more than once; do not double-count, and never downgrade critical.
+        if (isCriticalDegradation(structured) && !isCriticalDegradation(existing)) {
+          existing.criticality = "critical"
+          existing.affectsFinalConfidence = true
+        }
+        return
+      }
+      degradationEntries.push(structured)
+      const entry = degradationString(structured)
       degradations.push(entry)
-      emit(`⚠ Degraded (${kind}) — ${detail}`)
+      emit(`⚠ Degraded (${structured.category}) — ${structured.reason}`)
       try {
         store.appendAuditLog(engagementId, "RUN_DEGRADED", entry)
       } catch {
@@ -1737,7 +1763,7 @@ export class WorkflowRunner {
               rec.error = msg
               store.savePhase(engagementId, rec)
             }
-            recordDegradation("phase_failed", `auth_detection: target unreachable (preflight)`)
+            recordDegradation("phase-failed", `auth_detection: target unreachable (preflight)`, { phase: "auth_detection" })
             i++
             continue
           }
@@ -1842,6 +1868,7 @@ export class WorkflowRunner {
             recordDegradation(
               "phase-failed",
               `${phaseName} failed and was skipped: ${message}`,
+              { phase: phaseName },
             )
             emit({ type: "phase_error", phaseId: phase.phaseId, name: phaseName, error: message })
             const failedRecord = phaseRecords.get(phase.phaseId)
@@ -1866,7 +1893,7 @@ export class WorkflowRunner {
         // The executor records Blitz fallbacks on the phase result. Surface them
         // at run level even when the observer channel was unavailable.
         for (const degradation of result.degradations ?? []) {
-          recordDegradation("blitz", `${phaseName}: ${degradation}`)
+          recordDegradation("blitz", `${phaseName}: ${degradation}`, { phase: phaseName })
         }
         if (result.usage) {
           // The token meter is shared by all phases, so the latest report is the
@@ -1882,20 +1909,42 @@ export class WorkflowRunner {
 
         let phaseFindings = result.findings
         if (phaseFindings.length > 0) {
-          // Step 1: Browser-based verification for subtypes with Playwright verifiers
-          phaseFindings = await this.verifyFindings(
-            phaseFindings,
-            target,
-            defaultCreds,
-            engagementId,
-            emit,
-            {
-              severityThreshold: options.verificationSeverityThreshold,
-              xssDefaultPayload: options.xssDefaultPayload,
-              xssInjection: options.xssInjection,
-              credentialRoles: this.deps?.credStore?.getAllCredentials() ?? {},
-            },
-          )
+          // Step 1: Browser-based verification for subtypes with Playwright verifiers.
+          // A failed verification stage is a critical analysis degradation, not
+          // a silent clean run and not a lost phase: keep the phase findings and
+          // record the failure in the durable ledger so a restart retains it.
+          try {
+            phaseFindings = await this.verifyFindings(
+              phaseFindings,
+              target,
+              defaultCreds,
+              engagementId,
+              emit,
+              {
+                severityThreshold: options.verificationSeverityThreshold,
+                xssDefaultPayload: options.xssDefaultPayload,
+                xssInjection: options.xssInjection,
+                credentialRoles: this.deps?.credStore?.getAllCredentials() ?? {},
+              },
+            )
+          } catch (verificationErr) {
+            const verificationMessage = (verificationErr as Error).message
+            recordDegradation(
+              "verification_degraded",
+              `phase ${phaseName} verification failed: ${verificationMessage}`,
+              { phase: phaseName },
+            )
+            emit(`⚠ Verification degraded for phase ${phaseName}: ${verificationMessage}`)
+            try {
+              store.appendAuditLog(
+                engagementId,
+                "VERIFICATION_DEGRADED",
+                `Phase ${phaseName} verification failed: ${verificationMessage}`,
+              )
+            } catch {
+              // Audit logging is best-effort — the ledger below is authoritative.
+            }
+          }
 
           // Step 2: MCP-based verification for HIGH+ findings using the Python
           // finding_verifier tool (HTTP-based: SQLi, XSS, Open Redirect).
@@ -1964,6 +2013,25 @@ export class WorkflowRunner {
         finalRecord.completedAt = new Date().toISOString()
         if (result.errors.length > 0) finalRecord.error = result.errors.join("; ")
         store.savePhase(engagementId, finalRecord)
+        if (phaseStatus === "FAILED") {
+          recordDegradation(
+            "phase-failed",
+            `${phaseName} failed and was skipped: ${result.errors.join("; ") || "no error detail"}`,
+            { phase: phaseName },
+          )
+        } else if (phaseStatus === "PARTIAL") {
+          recordDegradation(
+            "phase-partial",
+            `${phaseName} finished partially${result.errors.length > 0 ? `: ${result.errors.join("; ")}` : ""}`,
+            { phase: phaseName },
+          )
+        } else if (phaseStatus === "SKIPPED") {
+          recordDegradation(
+            "phase-skipped",
+            `${phaseName} was skipped${result.errors.length > 0 ? `: ${result.errors.join("; ")}` : ""}`,
+            { phase: phaseName },
+          )
+        }
 
         // Stage 6.2 item 1: persist the approved plan, phase results, proof
         // status and budget usage at every phase boundary, so a restart resumes
@@ -1986,6 +2054,7 @@ export class WorkflowRunner {
           startedAt: runStartedAt,
           limits: runLimits,
           replanUsage: { rule: replanCount, llm: llmReplanCount },
+          degradationLedger: degradationEntries,
           actionDetails: { ...actionDetails },
         })) ?? lastWorkerBudget
 
@@ -2107,6 +2176,7 @@ export class WorkflowRunner {
             recordDegradation(
               "llm",
               `phase ${phaseName} complete feedback used fallback (LLM unavailable): ${phaseCompleteResult.reasoning.slice(0, 200)}`,
+              { phase: phaseName },
             )
             store.appendAuditLog(engagementId, "PHASE_COMPLETE_FALLBACK",
               `Phase ${phaseName} complete feedback used fallback (LLM unavailable): ${phaseCompleteResult.reasoning.slice(0, 200)}`)
@@ -2296,6 +2366,7 @@ export class WorkflowRunner {
               startedAt: runStartedAt,
               limits: runLimits,
               replanUsage: { rule: replanCount, llm: llmReplanCount },
+              degradationLedger: degradationEntries,
               actionDetails: { ...actionDetails },
               workerBudget: lastWorkerBudget,
             })
@@ -2304,6 +2375,27 @@ export class WorkflowRunner {
             emit({ type: "phase_replan", count: replanPhases.length })
           }
         }
+
+        // Persist the phase boundary again after every phase-level degradation
+        // event (LLM fallback, verification failure, phase status) is known.
+        // Without this the checkpoint written before phaseComplete lost the
+        // LLM fallback recorded right after it when the next phase crashed.
+        writeRunCheckpoint({
+          store,
+          engagement: store.getEngagement(engagementId)!,
+          plan,
+          phases: Array.from(phaseRecords.values()),
+          target,
+          roles: credStore.listRoles(),
+          findings: allFindings,
+          toolCalls: i + 1,
+          startedAt: runStartedAt,
+          limits: runLimits,
+          replanUsage: { rule: replanCount, llm: llmReplanCount },
+          degradationLedger: degradationEntries,
+          actionDetails: { ...actionDetails },
+          workerBudget: lastWorkerBudget,
+        })
 
         i++
       }
@@ -2408,6 +2500,7 @@ export class WorkflowRunner {
             completedAt: new Date().toISOString(),
             limits: runLimits,
             replanUsage: { rule: replanCount, llm: llmReplanCount },
+            degradationLedger: degradationEntries,
             actionDetails: { ...actionDetails },
           })) ?? lastWorkerBudget
         })
@@ -2452,6 +2545,7 @@ export class WorkflowRunner {
           stopped,
           phaseStatuses: records.map((r) => ({ name: r.name, status: r.status })),
           degradations,
+          degradationLedger: degradationEntries,
           findings: allFindings,
           verification: {
             attempted: intel.verificationsAttempted,

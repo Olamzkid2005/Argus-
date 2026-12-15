@@ -1,6 +1,7 @@
 import type { EngagementStatus, PhaseStatus } from "./types"
 import type { NormalizedFinding } from "../shared/types"
 import { GOAL_PROOF_SEVERITY } from "./goal-conclusion"
+import { degradationString, isCriticalDegradation, type DegradationEntry } from "./degradation-ledger"
 
 /**
  * Completion gate — Phase 12 / DEF-019.
@@ -41,6 +42,8 @@ export interface RunOutcomeInput {
   stopped?: boolean
   phaseStatuses?: Array<{ name: string; status: PhaseStatus | string }>
   degradations?: string[]
+  /** Structured durable degradation entries; takes precedence for gaps. */
+  degradationLedger?: DegradationEntry[]
   findings?: NormalizedFinding[]
   /** Omitted when the evidence is unavailable — never read as zero. */
   verification?: { attempted: number; confirmed: number }
@@ -64,7 +67,10 @@ export function decideRunOutcome(input: RunOutcomeInput): RunOutcome {
   const gaps: string[] = []
   const reasons: string[] = []
   const phases = input.phaseStatuses ?? []
-  const degradations = input.degradations ?? []
+  const degradationLedger = input.degradationLedger ?? []
+  const degradations = degradationLedger.length > 0
+    ? degradationLedger.map(degradationString)
+    : (input.degradations ?? [])
   const findings = input.findings ?? []
 
   if (input.executionError) {
@@ -171,7 +177,9 @@ export function decideRunOutcome(input: RunOutcomeInput): RunOutcome {
     }
   }
 
-  if (degradations.some((d) => CRITICAL_DEGRADATION.test(d))) {
+  const criticalFromLedger = degradationLedger.some(isCriticalDegradation)
+  const criticalFromStrings = degradations.some((d) => CRITICAL_DEGRADATION.test(d))
+  if (criticalFromLedger || criticalFromStrings) {
     return { status: "DEGRADED", gaps, reasons: ["critical analysis degraded"] }
   }
   if (gaps.length > 0) {

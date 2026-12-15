@@ -257,6 +257,39 @@ def _finalize_outcome(
     return failed
 
 
+def _record_capability_omissions(orch: Any, engagement_id: str) -> None:
+    """Persist adaptive-plan capability gaps in the durable degradation ledger."""
+    try:
+        plan = getattr(orch, "_adaptive_plan", None)
+        if plan is None or not hasattr(plan, "get_coverage_report"):
+            return
+        report = plan.get_coverage_report() or {}
+        gaps = report.get("coverage_gaps") if isinstance(report, dict) else None
+        if not isinstance(gaps, list):
+            return
+        from assessment_outcome import record_degradation
+
+        for gap in gaps:
+            if not isinstance(gap, dict):
+                continue
+            name = str(gap.get("name") or "").strip()
+            reason = str(gap.get("reason") or "").strip() or (
+                f"no installed tool provides capability {name}"
+                if name
+                else "capability omitted from adaptive plan"
+            )
+            record_degradation(
+                "capability-missing",
+                reason,
+                engagement_id=engagement_id,
+                phase=str(gap.get("phase") or "") or None,
+                source="planner",
+                details={"capability": name} if name else None,
+            )
+    except Exception:
+        logger.debug("Could not record adaptive-plan capability omissions", exc_info=True)
+
+
 def _run_phases(
     orch: Any,
     target: str,
@@ -306,6 +339,11 @@ def _run_phases(
         success, 1 if the recon phase failed (critical blocker), and 2 when
         authorization refused the run.
     """
+    from assessment_outcome import (
+        degradation_ledger,
+        record_phase_degradation,
+    )
+
     phase_results = phase_results or []
     _llm_next_caps: list[str] | None = None
     _llm_refiner_available = False
@@ -335,7 +373,15 @@ def _run_phases(
             "status": "denied",
             "reason": "authorization gate refused the run",
         })
+        record_phase_degradation(
+            "authorization",
+            "denied",
+            "authorization gate refused the run",
+            engagement_id=engagement_id,
+        )
         return refusal, phase_results
+
+    _record_capability_omissions(orch, engagement_id)
 
     try:
         from reporting.llm_refiner import llm_replan_from_findings as _llm_refiner
@@ -356,6 +402,12 @@ def _run_phases(
                 "status": "skipped",
                 "reason": coverage_stop_reason,
             })
+            record_phase_degradation(
+                phase_name,
+                "skipped",
+                coverage_stop_reason,
+                engagement_id=engagement_id,
+            )
             logger.info("Phase %s: skipped (%s)", phase_name, coverage_stop_reason)
             continue
 
@@ -389,6 +441,12 @@ def _run_phases(
                             "status": "skipped",
                             "reason": coverage_stop_reason,
                         })
+                        record_phase_degradation(
+                            phase_name,
+                            "skipped",
+                            coverage_stop_reason,
+                            engagement_id=engagement_id,
+                        )
                         continue
             except Exception:
                 logger.debug("Coverage gate check failed", exc_info=True)
@@ -441,25 +499,13 @@ def _run_phases(
                 "Phase %s: %s (%d findings)",
                 phase_name, status, findings_count,
             )
-
-            # ── Save checkpoint after successful phase ─────────────
-            if cp_mgr is not None and status == "completed":
-                try:
-                    cp_mgr.save_checkpoint(
-                        engagement_id,
-                        phase_name,
-                        {
-                            "target": target,
-                            "engagement_id": engagement_id,
-                            "trace_id": trace_id,
-                            "aggressiveness": aggressiveness,
-                            "phase_results": phase_results,
-                            "findings_count": findings_count,
-                            "format": output_format,
-                        },
-                    )
-                except Exception:
-                    logger.debug("Checkpoint save failed (non-fatal)", exc_info=True)
+            if str(status).strip().lower() in ("failed", "denied", "skipped", "partial"):
+                record_phase_degradation(
+                    phase_name,
+                    str(status).strip().lower(),
+                    str(refusal_reason or f"Phase {phase_name} status: {status}"),
+                    engagement_id=engagement_id,
+                )
 
             # ── LLM refiner: suggest next capabilities ──────────────
             if (
@@ -519,13 +565,44 @@ def _run_phases(
                 except Exception:
                     logger.debug("Hypothesis integration failed", exc_info=True)
 
+            # ── Save checkpoint after phase post-processing ───────────
+            # Auto-verify and adaptive-plan omissions are part of the durable
+            # degradation history, so the checkpoint must be written after they
+            # have been recorded (Phase 12.3).
+            _record_capability_omissions(orch, engagement_id)
+            if cp_mgr is not None and status == "completed":
+                try:
+                    cp_mgr.save_checkpoint(
+                        engagement_id,
+                        phase_name,
+                        {
+                            "target": target,
+                            "engagement_id": engagement_id,
+                            "trace_id": trace_id,
+                            "aggressiveness": aggressiveness,
+                            "phase_results": phase_results,
+                            "findings_count": findings_count,
+                            "format": output_format,
+                            "degradation_ledger": degradation_ledger(engagement_id),
+                        },
+                    )
+                except Exception:
+                    logger.debug("Checkpoint save failed (non-fatal)", exc_info=True)
+
         except Exception as e:
             logger.error("Phase %s failed: %s", phase_name, e)
             phase_results.append({
                 "phase": phase_name,
                 "findings_count": 0,
                 "status": "failed",
+                "reason": str(e),
             })
+            record_phase_degradation(
+                phase_name,
+                "failed",
+                f"Phase {phase_name} failed: {e}",
+                engagement_id=engagement_id,
+            )
             if phase_name == "recon":
                 logger.error("Cannot continue — recon phase failed")
                 return 1, phase_results
@@ -538,12 +615,19 @@ def _run_phases(
     for name in expected_order:
         if name in recorded:
             continue
+        skip_reason = "not executed: not present in this run's phase schedule"
         phase_results.append({
             "phase": name,
             "findings_count": 0,
             "status": "skipped",
-            "reason": "not executed: not present in this run's phase schedule",
+            "reason": skip_reason,
         })
+        record_phase_degradation(
+            name,
+            "skipped",
+            skip_reason,
+            engagement_id=engagement_id,
+        )
 
     return 0, phase_results
 
@@ -656,10 +740,18 @@ def _auto_verify_findings(
 
         for i, result in enumerate(results):
             if isinstance(result, Exception):
+                finding_id = to_verify[i].get("id", "?") if i < len(to_verify) else "?"
                 logger.debug(
                     "Auto-verify failed for finding %s: %s",
-                    to_verify[i].get("id", "?")[:8],
+                    finding_id[:8],
                     result,
+                )
+                from assessment_outcome import record_verification_degradation
+
+                record_verification_degradation(
+                    f"Auto-verify failed for finding {finding_id[:8]}: {result}",
+                    engagement_id=engagement_id,
+                    phase="scan",
                 )
                 continue
 
@@ -760,8 +852,28 @@ def _auto_verify_findings(
 
     except ImportError as e:
         logger.debug("Auto-verify unavailable: %s", e)
+        try:
+            from assessment_outcome import record_verification_degradation
+
+            record_verification_degradation(
+                f"Auto-verify unavailable: {e}",
+                engagement_id=engagement_id,
+                phase="scan",
+            )
+        except Exception:
+            logger.debug("Could not record verification degradation", exc_info=True)
     except Exception as e:
         logger.debug("Auto-verify failed: %s", e)
+        try:
+            from assessment_outcome import record_verification_degradation
+
+            record_verification_degradation(
+                f"Auto-verify failed: {e}",
+                engagement_id=engagement_id,
+                phase="scan",
+            )
+        except Exception:
+            logger.debug("Could not record verification degradation", exc_info=True)
 
 
 def _output_results(

@@ -201,6 +201,60 @@ describe("planner-dropped phases on resume", () => {
   })
 })
 
+describe("resume degradation-ledger evidence limitations", () => {
+  test("a legacy checkpoint without a degradation ledger is COMPLETED_WITH_GAPS, not clean", async () => {
+    const r = await runResume("missing-ledger.db", {
+      phases: [phase("phase-scan", "scan")],
+      prepare: (s) => {
+        const real = s.getLatestCheckpoint.bind(s)
+        s.getLatestCheckpoint = (id) => {
+          const checkpoint = real(id)
+          if (!checkpoint) return checkpoint
+          const legacy = { ...checkpoint } as Record<string, unknown>
+          delete legacy.degradationLedger
+          return legacy as never
+        }
+      },
+    })
+
+    expect(r.b.attempts).toBe(1)
+    expect(r.status).toBe("COMPLETED_WITH_GAPS")
+    expect(r.audits).toContainEqual({
+      event: "DEGRADATION_LEDGER_LIMITATION",
+      message: expect.stringContaining("degradation-ledger-missing"),
+    })
+    const outcomeAudit = r.audits.filter((a) => a.event === "RUN_OUTCOME").pop()
+    expect(outcomeAudit?.message).toContain("COMPLETED_WITH_GAPS")
+    expect(outcomeAudit?.message).toContain("degradation-ledger-missing")
+    expect(r.audits.some((a) => a.event === "RUN_OUTCOME" && a.message === "COMPLETED")).toBe(false)
+  })
+
+  test("a corrupt degradation ledger is preserved as a non-critical limitation, not clean", async () => {
+    const r = await runResume("corrupt-ledger.db", {
+      phases: [phase("phase-scan", "scan")],
+      prepare: (s) => {
+        const real = s.getLatestCheckpoint.bind(s)
+        s.getLatestCheckpoint = (id) => {
+          const checkpoint = real(id)
+          if (!checkpoint) return checkpoint
+          return { ...checkpoint, degradationLedger: { broken: true } } as never
+        }
+      },
+    })
+
+    expect(r.b.attempts).toBe(1)
+    expect(r.status).toBe("COMPLETED_WITH_GAPS")
+    expect(r.audits).toContainEqual({
+      event: "DEGRADATION_LEDGER_LIMITATION",
+      message: expect.stringContaining("degradation-ledger-corrupt"),
+    })
+    const outcomeAudit = r.audits.filter((a) => a.event === "RUN_OUTCOME").pop()
+    expect(outcomeAudit?.message).toContain("COMPLETED_WITH_GAPS")
+    expect(outcomeAudit?.message).toContain("degradation-ledger-corrupt")
+    expect(r.status).not.toBe("DEGRADED")
+  })
+})
+
 describe("resume goal accounting", () => {
   test("a verified finding stored before resume reaches COMPLETED without a goal gap", async () => {
     const r = await runResume("verified.db", {

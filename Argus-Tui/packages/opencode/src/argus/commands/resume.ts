@@ -13,6 +13,13 @@ import { canResume } from "../engagement/recovery"
 import { decideRunOutcome } from "../engagement/completion-gate"
 import { goalLedgerForFindings, verificationAccounting } from "../engagement/goal-conclusion"
 import {
+  createDegradationEntry,
+  degradationString,
+  isCriticalDegradation,
+  restoreDegradationLedger,
+  type DegradationEntry,
+} from "../engagement/degradation-ledger"
+import {
   buildCheckpoint,
   validateCheckpoint,
 } from "../engagement/checkpoint"
@@ -229,16 +236,91 @@ export async function resumeCommand(
       `Scheduling interrupted read-only action(s) for retry: ${retryNames.join(", ") || [...retryActionIds].join(", ")}`)
   }
 
-  // Re-connect bridge
+  // Re-connect bridge. From this instant onward the whole resume lifecycle is
+  // under one cleanup contract: one disconnectOnce(), one outer try/finally,
+  // and no setup operation outside that guard.
   const bridge =
     options?.bridgeOverride ??
     new WorkersBridge(options?.workersPath ?? join(PROJECT_ROOT, "argus-workers/mcp_server.py"))
-  await bridge.connect()
 
-  // The plan came from the static registry. Ask the worker which tools it can
-  // actually run, or a resumed phase fails on a missing binary (sqlmap, arjun,
-  // sn1per) instead of skipping a tool it never had.
+  let executionError: Error | null = null
+  let persistenceFailed = false
+  const persistenceErrors: string[] = []
+  let disconnectError: Error | null = null
+  let disconnected = false
+  let finalizedAfterDisconnect = false
+  let setupComplete = false
+  let alreadyCompleted = false
+  let allFindings: NormalizedFinding[] = []
+  let existingFindings: NormalizedFinding[] = []
+  let allPhaseRecords = new Map<string, PhaseRecord>()
+  let startIndex = -1
+  let persistResumeCheckpoint: ((completedAt?: string) => void) | null = null
+  let degradationEntries: DegradationEntry[] = []
+  const degradations: string[] = []
+
+  const restoreLedgerFromCheckpoint = () => {
+    const raw = Object.prototype.hasOwnProperty.call(checkpoint as object, "degradationLedger")
+      ? (checkpoint as { degradationLedger?: unknown }).degradationLedger
+      : undefined
+    degradationEntries = restoreDegradationLedger(engagementId, raw)
+    for (const entry of degradationEntries) {
+      degradations.push(degradationString(entry))
+    }
+    for (const entry of degradationEntries) {
+      if (entry.category !== "degradation-ledger-missing" && entry.category !== "degradation-ledger-corrupt") {
+        continue
+      }
+      try {
+        store.appendAuditLog(
+          engagementId,
+          "DEGRADATION_LEDGER_LIMITATION",
+          degradationString(entry),
+        )
+      } catch {
+        // Audit is best-effort; the limitation still reaches the outcome.
+      }
+    }
+  }
+
+  const recordDegradation = (
+    kind: string,
+    detail: string,
+    opts?: { phase?: string; source?: string },
+  ) => {
+    const structured = createDegradationEntry({
+      engagementId,
+      category: kind,
+      reason: detail,
+      phase: opts?.phase,
+      source: opts?.source,
+    })
+    const existing = degradationEntries.find((entry) => entry.id === structured.id)
+    if (existing) {
+      if (isCriticalDegradation(structured) && !isCriticalDegradation(existing)) {
+        existing.criticality = "critical"
+        existing.affectsFinalConfidence = true
+      }
+      return
+    }
+    degradationEntries.push(structured)
+    const entry = degradationString(structured)
+    degradations.push(entry)
+    emit(`⚠ Degraded (${structured.category}) — ${structured.reason}`)
+    try {
+      store.appendAuditLog(engagementId, "RUN_DEGRADED", entry)
+    } catch {
+      // Reporting is best-effort — it must never stop the resume.
+    }
+  }
+
   try {
+    // ── Setup phase: every operation below is inside the outer guard ──
+    await bridge.connect()
+
+    // The plan came from the static registry. Ask the worker which tools it can
+    // actually run, or a resumed phase fails on a missing binary (sqlmap, arjun,
+    // sn1per) instead of skipping a tool it never had.
     const workerTools = await (bridge as unknown as { getTools?: () => Promise<unknown[]> }).getTools?.()
     if (workerTools) {
       const blocked = toolRegistry.setWorkerToolStatus(
@@ -251,450 +333,431 @@ export async function resumeCommand(
           "TOOL_AVAILABILITY",
           blocked.map((b) => `${b.name}: ${b.reason}`).join("; "),
         )
+        for (const blockedTool of blocked) {
+          recordDegradation(
+            "tool-unavailable",
+            `${blockedTool.name}: ${blockedTool.reason}`,
+            { source: "tool-health" },
+          )
+        }
       }
     }
-  } catch (toolStatusErr) {
-    emit(`⚠ Could not read worker tool state (${(toolStatusErr as Error).message}) — scheduling unfiltered`)
-  }
 
-  const confidenceEngine = new ConfidenceEngine()
-  const executor =
-    options?.executorOverride ??
-    new InProcessExecutor(
-      toolRegistry,
-      bridge as WorkersBridge,
-      confidenceEngine,
-      workflowRegistry,
-    )
-  executor.loadGates(plan.workflow)
-  executor.setOnProgress((event) => { emit(event) })
-
-  credStore.clear()
-
-  // Load existing phases and findings
-  const existingPhases = store.getPhases(engagementId)
-  const existingFindings = store.getFindings(engagementId)
-  // A retried action is incomplete by definition, even if the stored record
-  // still looks completed, so exclude its phase name from the skip set.
-  const retryPhaseNames = new Set(
-    plan.phases.filter((p) => retryActionIds.has(p.phaseId)).map((p) => p.name),
-  )
-  const completedPhaseNames = new Set(
-    existingPhases
-      .filter(
-        (p) =>
-          (p.status === "COMPLETED" || p.status === "PARTIAL") &&
-          !retryPhaseNames.has(p.name),
+    const confidenceEngine = new ConfidenceEngine()
+    const executor =
+      options?.executorOverride ??
+      new InProcessExecutor(
+        toolRegistry,
+        bridge as WorkersBridge,
+        confidenceEngine,
+        workflowRegistry,
       )
-      .map((p) => p.name),
-  )
+    executor.loadGates(plan.workflow)
+    executor.setOnProgress((event) => { emit(event) })
 
-  // Find the first incomplete phase; retried phases were excluded above.
-  const startIndex = plan.phases.findIndex(
-    (p) => !completedPhaseNames.has(p.name),
-  )
+    credStore.clear()
 
-  if (startIndex === -1) {
-    await bridge.disconnect()
-    return `All phases already completed for engagement ${engagementId}`
-  }
+    // Load existing phases and findings
+    existingFindings = store.getFindings(engagementId)
+    allFindings = [...existingFindings]
+    const existingPhases = store.getPhases(engagementId)
+    // A retried action is incomplete by definition, even if the stored record
+    // still looks completed, so exclude its phase name from the skip set.
+    const retryPhaseNames = new Set(
+      plan.phases.filter((p) => retryActionIds.has(p.phaseId)).map((p) => p.name),
+    )
+    const completedPhaseNames = new Set(
+      existingPhases
+        .filter(
+          (p) =>
+            (p.status === "COMPLETED" || p.status === "PARTIAL") &&
+            !retryPhaseNames.has(p.name),
+        )
+        .map((p) => p.name),
+    )
 
-  store.appendAuditLog(engagementId, "RESUME_START",
-    `Resuming engagement from phase ${startIndex} (${plan.phases[startIndex].phaseId})`)
+    // Find the first incomplete phase; retried phases were excluded above.
+    startIndex = plan.phases.findIndex(
+      (p) => !completedPhaseNames.has(p.name),
+    )
 
-  // Update engagement status back to RUNNING
-  store.updateStatus(engagementId, "RUNNING")
-
-  // Build phase records for remaining phases.
-  // Match by ID first (exact phase identity), then by name (workflow may have
-  // shifted indices). Without name fallback, a reordered workflow would assign
-  // PENDING status to all phases, causing the inner loop to re-execute
-  // already-completed work.
-  const allPhaseRecords = new Map<string, PhaseRecord>()
-  for (const p of plan.phases) {
-    let record: PhaseRecord | undefined
-
-    // Exact ID match — same phase from the same workflow position
-    const byId = existingPhases.find((ep) => ep.id === p.phaseId)
-    if (byId) {
-      record = byId
+    if (startIndex === -1) {
+      alreadyCompleted = true
     } else {
-      // Name fallback — same phase name but possibly shifted index.
-      // Only reuse completed/partial status; a PENDING stored phase at a
-      // different index is a genuinely new variant of that phase.
-      const byName = existingPhases.find(
-        (ep) => ep.name === p.name && (ep.status === "COMPLETED" || ep.status === "PARTIAL"),
-      )
-      record = byName ?? {
-        id: p.phaseId,
-        engagementId,
-        name: p.name,
-        status: "PENDING",
-        capabilities: p.requiredCapabilities,
-        executionMode: p.toolExecution ?? "sequential",
-        replanCycle: p.replanCycle ?? false,
-      }
-    }
+      store.appendAuditLog(engagementId, "RESUME_START",
+        `Resuming engagement from phase ${startIndex} (${plan.phases[startIndex].phaseId})`)
 
-    allPhaseRecords.set(p.phaseId, record)
-  }
+      // Update engagement status back to RUNNING
+      store.updateStatus(engagementId, "RUNNING")
 
-  // Ensure phases are saved
-  store.savePhases(engagementId, Array.from(allPhaseRecords.values()))
+      // Build phase records for remaining phases.
+      // Match by ID first (exact phase identity), then by name (workflow may have
+      // shifted indices). Without name fallback, a reordered workflow would assign
+      // PENDING status to all phases, causing the inner loop to re-execute
+      // already-completed work.
+      for (const p of plan.phases) {
+        let record: PhaseRecord | undefined
 
-  // Reconstruct PlannerContext from stored phases
-  const targetType = detectTargetType(engagement.target)
-  const authState = detectAuthState(engagement.target)
-  const executedCapabilities = new Set<Capability>()
-  const insertedPhaseIds = new Set<string>()
-
-  for (const ep of existingPhases) {
-    if (ep.status === "COMPLETED" || ep.status === "PARTIAL") {
-      for (const cap of ep.capabilities) {
-        executedCapabilities.add(cap as Capability)
-      }
-    }
-    insertedPhaseIds.add(ep.id)
-  }
-
-  // Replan budgets are engagement-lifetime, not process-lifetime. The
-  // checkpoint records the cycles already consumed, because a phase count says
-  // nothing at all about the independent LLM counter: restoring it as 0 gave
-  // every restart a fresh LLM budget, so a resumed run inserted phases the
-  // approved limits never allowed. A checkpoint written before the snapshot
-  // existed keeps the conservative count below.
-  const storedReplanUsage = checkpoint.replanUsage
-  // The audit log records one REPLAN_INSERT per planner invocation; if it
-  // records more cycles than the approved plan can attribute, the plan itself
-  // is stale (a checkpoint from before inserted phases were persisted). The
-  // shortfall cannot be charged to either budget alone, so it is charged to
-  // both: that errs toward refusing a replan, never toward spending the same
-  // allowance twice.
-  const auditReplanCycles = store
-    .getAuditLog(engagementId)
-    .filter((entry) => entry.eventType === "REPLAN_INSERT").length
-  // A replan cycle is one planner invocation, not one phase:`replan()` can
-  // insert several phases while incrementing a source's counter only once.
-  // Counting replan phases therefore overcharged the allowance — one call that
-  // inserted three phases restored the counter as three and exhausted a budget
-  // the approved limit still allowed. Cycles are counted by the invocation id
-  // the planner stamps on every inserted phase, and a source is charged at most
-  // once per invocation; an invocation that produced both rule-driven and
-  // LLM-driven phases charged both, so both are restored.
-  const replanAttribution = (() => {
-    const byCycle = new Map<string, { rule: boolean; llm: boolean }>()
-    let legacyPhases = 0
-    for (const phase of plan.phases) {
-      if (!phase.replanCycle) continue
-      const replan = (phase.config as { replan?: { source?: string; cycleId?: string } } | undefined)?.replan
-      const cycleId = typeof replan?.cycleId === "string" && replan.cycleId.length > 0 ? replan.cycleId : undefined
-      const isLlm = replan?.source === "replan-llm"
-      if (!cycleId) {
-        // Written by a planner that recorded no invocation identity. One phase
-        // is the only evidence of one cycle, and which source spent it is
-        // unknowable, so it is counted as its own unattributed cycle.
-        legacyPhases++
-        continue
-      }
-      const entry = byCycle.get(cycleId) ?? { rule: false, llm: false }
-      if (isLlm) entry.llm = true
-      else entry.rule = true
-      byCycle.set(cycleId, entry)
-    }
-    // A stored replan phase the plan no longer holds is evidence of a cycle too
-    // (the checkpoint saw the phase before the plan did). It gets the same
-    // conservative treatment as any other unattributable cycle.
-    const planPhaseIds = new Set(plan.phases.map((phase) => phase.phaseId))
-    for (const ep of existingPhases) {
-      if (ep.replanCycle && !planPhaseIds.has(ep.id)) legacyPhases++
-    }
-    let rule = 0
-    let llm = 0
-    for (const entry of byCycle.values()) {
-      if (entry.rule) rule++
-      if (entry.llm) llm++
-    }
-    return { rule, llm, attributedCycles: byCycle.size, legacyPhases }
-  })()
-  const planReplanUsage = { rule: replanAttribution.rule, llm: replanAttribution.llm }
-  const unattributedCycles = Math.max(
-    replanAttribution.legacyPhases,
-    Math.max(0, auditReplanCycles - replanAttribution.attributedCycles),
-  )
-  let replanCount = 0
-  let llmReplanCount = 0
-  if (storedReplanUsage) {
-    replanCount = Math.max(storedReplanUsage.rule, planReplanUsage.rule + unattributedCycles)
-    llmReplanCount = Math.max(storedReplanUsage.llm, planReplanUsage.llm + unattributedCycles)
-    store.appendAuditLog(
-      engagementId,
-      "RESUME_REPLAN_BUDGET",
-      `Restored replan usage from checkpoint: rule=${replanCount}/${effectiveLimits.maxReplans ?? "default"} ` +
-        `llm=${llmReplanCount}/${effectiveLimits.llmMaxReplans ?? "default"}` +
-        (unattributedCycles > 0
-          ? ` (${unattributedCycles} cycle(s) could not be attributed to a recorded invocation — the plan is stale or predates cycle identity; charged to both budgets)`
-          : ""),
-    )
-  } else {
-    // Checkpoints written before replanUsage existed carry no LLM counter. The
-    // audit log still records one REPLAN_INSERT per cycle that inserted phases,
-    // so such a run cannot silently regain its whole allowance on the next
-    // restart. Every cycle is counted, rule-driven ones included: that errs
-    // toward suppressing a replan, never toward exceeding the approved limit.
-    replanCount = planReplanUsage.rule + replanAttribution.legacyPhases
-    llmReplanCount = Math.max(planReplanUsage.llm + replanAttribution.legacyPhases, auditReplanCycles)
-    if (llmReplanCount > 0) {
-      store.appendAuditLog(
-        engagementId,
-        "RESUME_REPLAN_BUDGET",
-        `No replan usage snapshot in the checkpoint; reconstructed ${llmReplanCount} prior replan cycle(s) from the audit log`,
-      )
-    }
-  }
-
-  // One writer for every checkpoint this resume persists: the post-replan one
-  // and the final one. Writing from a single function keeps the inserted
-  // phases, both counters and the limits identical at both points.
-  const persistResumeCheckpoint = (completedAt?: string): void => {
-    const checkpointStore = store as IEngagementStore & {
-      saveCheckpoint?: (checkpoint: ReturnType<typeof buildCheckpoint>) => void
-    }
-    if (typeof checkpointStore.saveCheckpoint !== "function") return
-    checkpointStore.saveCheckpoint(buildCheckpoint({
-      engagement: store.getEngagement(engagementId)!,
-      plan,
-      phases: Array.from(allPhaseRecords.values()),
-      scope: checkpoint.scope,
-      model: checkpoint.model,
-      limits: effectiveLimits,
-      replanUsage: { rule: replanCount, llm: llmReplanCount },
-      secretRefs: checkpoint.secretRefs,
-      proofStatus: checkpoint.proofStatus,
-      budgetUsage: {
-        ...checkpoint.budgetUsage,
-        toolCalls: Math.max(checkpoint.budgetUsage.toolCalls, allPhaseRecords.size),
-      },
-      startedAt: checkpoint.startedAt,
-      ...(completedAt ? { completedAt } : {}),
-    }))
-  }
-
-  // Execute phases with replan support
-  const allFindings: NormalizedFinding[] = [...existingFindings]
-  let executionError: Error | null = null
-  // Phase 12.1 / DEF-016: teardown keeps its own failure record. A write that
-  // fails must be visible in the result and must never stop the worker from
-  // being disconnected.
-  let persistenceFailed = false
-  const persistenceErrors: string[] = []
-  const disconnectCleanup: { error: Error | null } = { error: null }
-  const getDisconnectCleanupError = (): Error | null => disconnectCleanup.error
-
-  // Same reporting contract as `runAssessment`: a resumed run that lost coverage
-  // says so instead of reading as clean. Without this, `argus resume` printed a
-  // report for a run whose phases were skipped or failed with no mention of it.
-  const degradations: string[] = []
-  const recordDegradation = (kind: string, detail: string) => {
-    const entry = `${kind}: ${detail}`
-    degradations.push(entry)
-    emit(`⚠ Degraded (${kind}) — ${detail}`)
-    try {
-      store.appendAuditLog(engagementId, "RUN_DEGRADED", entry)
-    } catch {
-      // Reporting is best-effort — it must never stop the resume.
-    }
-  }
-  // Coverage the planner already dropped when the plan was approved travels
-  // with the checkpoint; surface it on the resumed run too.
-  if (plan.degradations && plan.degradations.length > 0) {
-    for (const dropped of plan.degradations) {
-      try {
-        store.appendAuditLog(engagementId, "PHASE_SKIPPED", dropped)
-      } catch {
-        // Audit logging is best-effort.
-      }
-      recordDegradation("capability-missing", dropped)
-    }
-  }
-
-  try {
-    let i = startIndex
-    while (i < plan.phases.length) {
-      const phase = plan.phases[i]
-
-      // Check if phase was already completed; an interrupted read-only action
-      // is deliberately not skipped.
-      const phaseRecord = allPhaseRecords.get(phase.phaseId)!
-      const retrying = retryActionIds.has(phase.phaseId)
-      if (
-        (phaseRecord.status === "COMPLETED" || phaseRecord.status === "PARTIAL") &&
-        !retrying
-      ) {
-        i++
-        continue
-      }
-
-      if (retrying) {
-        phaseRecord.completedAt = undefined
-        phaseRecord.error = undefined
-        store.appendAuditLog(engagementId, "PHASE_RETRY_READ_ONLY",
-          `Retrying interrupted read-only phase ${phase.name} (${phase.phaseId})`)
-      }
-
-      emit({ type: "phase_start", phaseId: phase.phaseId, name: phase.name, total: plan.phases.length, phaseIndex: i })
-      // Stage 3: the worker only recovers a durable session when it is told which
-      // logical execution this is. The id comes from the phase record (written
-      // before the original run started); the derived fallback matches the one
-      // workflow-runner uses, so a phase recorded before this column existed
-      // still resumes the same execution instead of opening a new one.
-      const continuityId =
-        phaseRecord.continuityId ??
-        (phase.config?.continuityId as string | undefined) ??
-        `RUN-${engagementId}`.slice(0, 128)
-      phase.config = {
-        ...(phase.config ?? {}),
-        engagementId,
-        continuityId,
-      }
-      phaseRecord.continuityId = continuityId
-      phaseRecord.status = "RUNNING"
-      phaseRecord.startedAt = new Date().toISOString()
-      store.savePhase(engagementId, phaseRecord)
-
-      const result = await executor.execute(phase)
-
-      for (const finding of result.findings) {
-        const promoted = confidenceEngine.promote(finding)
-        finding.confidence = promoted
-        // Same identity as the run path: a resumed phase that re-observes
-        // something already stored must not report it twice.
-        mergeFinding(allFindings, finding)
-      }
-
-      phaseRecord.status = result.status === "failed" ? "FAILED" : result.status === "partial" ? "PARTIAL" : result.status === "skipped" ? "SKIPPED" : "COMPLETED"
-      phaseRecord.completedAt = new Date().toISOString()
-      if (result.errors.length > 0) phaseRecord.error = result.errors.join("; ")
-      store.savePhase(engagementId, phaseRecord)
-      // A resumed run can be restarted again: persist as we go so the second
-      // restart resumes with this phase's findings instead of losing them.
-      store.saveFindings(engagementId, allFindings)
-      store.appendAuditLog(engagementId, "PHASE_COMPLETE",
-        `Phase ${phaseRecord.name}: ${phaseRecord.status}`)
-
-      // A phase that did not complete cleanly is degraded coverage, exactly as
-      // the fresh path records it (the runner's pre-flight skip and its
-      // retry-then-skip fall back to these same kinds).
-      if (phaseRecord.status === "FAILED") {
-        recordDegradation(
-          "phase-failed",
-          `${phase.name} failed and was skipped: ${result.errors.join("; ") || "no error detail"}`,
-        )
-        emit({ type: "phase_error", phaseId: phase.phaseId, name: phase.name, error: result.errors.join("; ") })
-      } else if (phaseRecord.status === "PARTIAL") {
-        recordDegradation(
-          "phase-partial",
-          `${phase.name} finished partially${result.errors.length > 0 ? `: ${result.errors.join("; ")}` : ""}`,
-        )
-        emit({ type: "phase_complete", phaseId: phase.phaseId, name: phase.name, findings: result.findings.length, status: phaseRecord.status })
-      } else if (phaseRecord.status === "SKIPPED") {
-        recordDegradation(
-          "phase-skipped",
-          `${phase.name} was skipped${result.errors.length > 0 ? `: ${result.errors.join("; ")}` : ""}`,
-        )
-        emit({ type: "phase_complete", phaseId: phase.phaseId, name: phase.name, findings: result.findings.length, status: phaseRecord.status })
-      } else {
-        emit({ type: "phase_complete", phaseId: phase.phaseId, name: phase.name, findings: result.findings.length, status: phaseRecord.status })
-      }
-
-      for (const cap of phase.requiredCapabilities) {
-        executedCapabilities.add(cap)
-      }
-      insertedPhaseIds.add(phase.phaseId)
-
-      if (!phase.replanCycle) {
-        const replanCtx: PlannerContext = {
-          target: engagement.target,
-          targetType,
-          authState,
-          findings: allFindings,
-          executedCapabilities,
-          insertedPhases: insertedPhaseIds,
-          replanCount,
-          // Stage 6.2 item 2: restore the limits approved with the plan, not
-          // whatever the environment happens to say after the restart.
-          maxReplans: typeof effectiveLimits.maxReplans === "number" ? effectiveLimits.maxReplans : undefined,
-          llmMaxReplans: typeof effectiveLimits.llmMaxReplans === "number" ? effectiveLimits.llmMaxReplans : undefined,
-          llmReplanCount,
-        }
-        const replanPhases = await planner.replan(replanCtx)
-        replanCount = replanCtx.replanCount
-        llmReplanCount = replanCtx.llmReplanCount ?? llmReplanCount
-
-        if (replanPhases && replanPhases.length > 0) {
-          emit({ type: "phase_replan", count: replanPhases.length })
-          store.appendAuditLog(engagementId, "REPLAN_INSERT",
-            `Inserting ${replanPhases.length} replan phase(s) at position ${i + 1}`)
-
-          let insertOffset = 0
-          for (const rp of replanPhases) {
-            for (const cap of rp.requiredCapabilities) {
-              executedCapabilities.add(cap)
-            }
-            plan.phases.splice(i + 1 + insertOffset, 0, rp)
-            insertOffset++
-            plan.errorRecovery[rp.phaseId] = "retry_once_then_skip"
-            allPhaseRecords.set(rp.phaseId, {
-              id: rp.phaseId,
-              engagementId,
-              name: rp.name,
-              status: "PENDING",
-              capabilities: rp.requiredCapabilities,
-              executionMode: rp.toolExecution ?? "sequential",
-              replanCycle: true,
-            })
+        // Exact ID match — same phase from the same workflow position
+        const byId = existingPhases.find((ep) => ep.id === p.phaseId)
+        if (byId) {
+          record = byId
+        } else {
+          // Name fallback — same phase name but possibly shifted index.
+          // Only reuse completed/partial status; a PENDING stored phase at a
+          // different index is a genuinely new variant of that phase.
+          const byName = existingPhases.find(
+            (ep) => ep.name === p.name && (ep.status === "COMPLETED" || ep.status === "PARTIAL"),
+          )
+          record = byName ?? {
+            id: p.phaseId,
+            engagementId,
+            name: p.name,
+            status: "PENDING",
+            capabilities: p.requiredCapabilities,
+            executionMode: p.toolExecution ?? "sequential",
+            replanCycle: p.replanCycle ?? false,
           }
-          store.savePhases(engagementId, Array.from(allPhaseRecords.values()))
+        }
 
-          // Same contract as the fresh run: the inserted phases and the
-          // cycles they consumed must be durable before the next phase runs,
-          // or a hard termination forgets them and re-grants the allowance.
-          persistResumeCheckpoint()
-          store.appendAuditLog(engagementId, "REPLAN_CHECKPOINT",
-            `Persisted ${replanPhases.length} inserted phase(s) with usage rule=${replanCount} llm=${llmReplanCount} before executing them`)
+        allPhaseRecords.set(p.phaseId, record)
+      }
+
+      // Ensure phases are saved
+      store.savePhases(engagementId, Array.from(allPhaseRecords.values()))
+
+      // Restore the durable degradation history before any new event is added.
+      restoreLedgerFromCheckpoint()
+
+      // Reconstruct PlannerContext from stored phases
+      const targetType = detectTargetType(engagement.target)
+      const authState = detectAuthState(engagement.target)
+      const executedCapabilities = new Set<Capability>()
+      const insertedPhaseIds = new Set<string>()
+
+      for (const ep of existingPhases) {
+        if (ep.status === "COMPLETED" || ep.status === "PARTIAL") {
+          for (const cap of ep.capabilities) {
+            executedCapabilities.add(cap as Capability)
+          }
+        }
+        insertedPhaseIds.add(ep.id)
+      }
+
+      // Replan budgets are engagement-lifetime, not process-lifetime. The
+      // checkpoint records the cycles already consumed, because a phase count says
+      // nothing at all about the independent LLM counter: restoring it as 0 gave
+      // every restart a fresh LLM budget, so a resumed run inserted phases the
+      // approved limits never allowed. A checkpoint written before the snapshot
+      // existed keeps the conservative count below.
+      const storedReplanUsage = checkpoint.replanUsage
+      // The audit log records one REPLAN_INSERT per planner invocation; if it
+      // records more cycles than the approved plan can attribute, the plan itself
+      // is stale (a checkpoint from before inserted phases were persisted). The
+      // shortfall cannot be charged to either budget alone, so it is charged to
+      // both: that errs toward refusing a replan, never toward spending the same
+      // allowance twice.
+      const auditReplanCycles = store
+        .getAuditLog(engagementId)
+        .filter((entry) => entry.eventType === "REPLAN_INSERT").length
+      // A replan cycle is one planner invocation, not one phase:`replan()` can
+      // insert several phases while incrementing a source's counter only once.
+      // Counting replan phases therefore overcharged the allowance — one call that
+      // inserted three phases restored the counter as three and exhausted a budget
+      // the approved limit still allowed. Cycles are counted by the invocation id
+      // the planner stamps on every inserted phase, and a source is charged at most
+      // once per invocation; an invocation that produced both rule-driven and
+      // LLM-driven phases charged both, so both are restored.
+      const replanAttribution = (() => {
+        const byCycle = new Map<string, { rule: boolean; llm: boolean }>()
+        let legacyPhases = 0
+        for (const phase of plan.phases) {
+          if (!phase.replanCycle) continue
+          const replan = (phase.config as { replan?: { source?: string; cycleId?: string } } | undefined)?.replan
+          const cycleId = typeof replan?.cycleId === "string" && replan.cycleId.length > 0 ? replan.cycleId : undefined
+          const isLlm = replan?.source === "replan-llm"
+          if (!cycleId) {
+            // Written by a planner that recorded no invocation identity. One phase
+            // is the only evidence of one cycle, and which source spent it is
+            // unknowable, so it is counted as its own unattributed cycle.
+            legacyPhases++
+            continue
+          }
+          const entry = byCycle.get(cycleId) ?? { rule: false, llm: false }
+          if (isLlm) entry.llm = true
+          else entry.rule = true
+          byCycle.set(cycleId, entry)
+        }
+        // A stored replan phase the plan no longer holds is evidence of a cycle too
+        // (the checkpoint saw the phase before the plan did). It gets the same
+        // conservative treatment as any other unattributable cycle.
+        const planPhaseIds = new Set(plan.phases.map((phase) => phase.phaseId))
+        for (const ep of existingPhases) {
+          if (ep.replanCycle && !planPhaseIds.has(ep.id)) legacyPhases++
+        }
+        let rule = 0
+        let llm = 0
+        for (const entry of byCycle.values()) {
+          if (entry.rule) rule++
+          if (entry.llm) llm++
+        }
+        return { rule, llm, attributedCycles: byCycle.size, legacyPhases }
+      })()
+      const planReplanUsage = { rule: replanAttribution.rule, llm: replanAttribution.llm }
+      const unattributedCycles = Math.max(
+        replanAttribution.legacyPhases,
+        Math.max(0, auditReplanCycles - replanAttribution.attributedCycles),
+      )
+      let replanCount = 0
+      let llmReplanCount = 0
+      if (storedReplanUsage) {
+        replanCount = Math.max(storedReplanUsage.rule, planReplanUsage.rule + unattributedCycles)
+        llmReplanCount = Math.max(storedReplanUsage.llm, planReplanUsage.llm + unattributedCycles)
+        store.appendAuditLog(
+          engagementId,
+          "RESUME_REPLAN_BUDGET",
+          `Restored replan usage from checkpoint: rule=${replanCount}/${effectiveLimits.maxReplans ?? "default"} ` +
+            `llm=${llmReplanCount}/${effectiveLimits.llmMaxReplans ?? "default"}` +
+            (unattributedCycles > 0
+              ? ` (${unattributedCycles} cycle(s) could not be attributed to a recorded invocation — the plan is stale or predates cycle identity; charged to both budgets)`
+              : ""),
+        )
+      } else {
+        // Checkpoints written before replanUsage existed carry no LLM counter. The
+        // audit log still records one REPLAN_INSERT per cycle that inserted phases,
+        // so such a run cannot silently regain its whole allowance on the next
+        // restart. Every cycle is counted, rule-driven ones included: that errs
+        // toward suppressing a replan, never toward exceeding the approved limit.
+        replanCount = planReplanUsage.rule + replanAttribution.legacyPhases
+        llmReplanCount = Math.max(planReplanUsage.llm + replanAttribution.legacyPhases, auditReplanCycles)
+        if (llmReplanCount > 0) {
+          store.appendAuditLog(
+            engagementId,
+            "RESUME_REPLAN_BUDGET",
+            `No replan usage snapshot in the checkpoint; reconstructed ${llmReplanCount} prior replan cycle(s) from the audit log`,
+          )
         }
       }
 
-      i++
+      // One writer for every checkpoint this resume persists: the post-replan one
+      // and the final one. Writing from a single function keeps the inserted
+      // phases, both counters, the limits and the degradation ledger identical.
+      persistResumeCheckpoint = (completedAt?: string): void => {
+        const checkpointStore = store as IEngagementStore & {
+          saveCheckpoint?: (checkpoint: ReturnType<typeof buildCheckpoint>) => void
+        }
+        if (typeof checkpointStore.saveCheckpoint !== "function") return
+        checkpointStore.saveCheckpoint(buildCheckpoint({
+          engagement: store.getEngagement(engagementId)!,
+          plan,
+          phases: Array.from(allPhaseRecords.values()),
+          scope: checkpoint.scope,
+          model: checkpoint.model,
+          limits: effectiveLimits,
+          replanUsage: { rule: replanCount, llm: llmReplanCount },
+          secretRefs: checkpoint.secretRefs,
+          proofStatus: checkpoint.proofStatus,
+          degradationLedger: degradationEntries,
+          budgetUsage: {
+            ...checkpoint.budgetUsage,
+            toolCalls: Math.max(checkpoint.budgetUsage.toolCalls, allPhaseRecords.size),
+          },
+          startedAt: checkpoint.startedAt,
+          ...(completedAt ? { completedAt } : {}),
+        }))
+      }
+
+      // Same reporting contract as `runAssessment`: a resumed run that lost coverage
+      // says so instead of reading as clean. Without this, `argus resume` printed a
+      // report for a run whose phases were skipped or failed with no mention of it.
+      // Coverage the planner already dropped when the plan was approved travels
+      // with the checkpoint; surface it on the resumed run too. Restored entries
+      // with the same identity are deduplicated by the ledger.
+      if (plan.degradations && plan.degradations.length > 0) {
+        for (const dropped of plan.degradations) {
+          try {
+            store.appendAuditLog(engagementId, "PHASE_SKIPPED", dropped)
+          } catch {
+            // Audit logging is best-effort.
+          }
+          recordDegradation("capability-missing", dropped)
+        }
+      }
+
+      setupComplete = true
+
+      // Execute phases with replan support
+      let i = startIndex
+      while (i < plan.phases.length) {
+        const phase = plan.phases[i]
+
+        // Check if phase was already completed; an interrupted read-only action
+        // is deliberately not skipped.
+        const phaseRecord = allPhaseRecords.get(phase.phaseId)!
+        const retrying = retryActionIds.has(phase.phaseId)
+        if (
+          (phaseRecord.status === "COMPLETED" || phaseRecord.status === "PARTIAL") &&
+          !retrying
+        ) {
+          i++
+          continue
+        }
+
+        if (retrying) {
+          phaseRecord.completedAt = undefined
+          phaseRecord.error = undefined
+          store.appendAuditLog(engagementId, "PHASE_RETRY_READ_ONLY",
+            `Retrying interrupted read-only phase ${phase.name} (${phase.phaseId})`)
+        }
+
+        emit({ type: "phase_start", phaseId: phase.phaseId, name: phase.name, total: plan.phases.length, phaseIndex: i })
+        // Stage 3: the worker only recovers a durable session when it is told which
+        // logical execution this is. The id comes from the phase record (written
+        // before the original run started); the derived fallback matches the one
+        // workflow-runner uses, so a phase recorded before this column existed
+        // still resumes the same execution instead of opening a new one.
+        const continuityId =
+          phaseRecord.continuityId ??
+          (phase.config?.continuityId as string | undefined) ??
+          `RUN-${engagementId}`.slice(0, 128)
+        phase.config = {
+          ...(phase.config ?? {}),
+          engagementId,
+          continuityId,
+        }
+        phaseRecord.continuityId = continuityId
+        phaseRecord.status = "RUNNING"
+        phaseRecord.startedAt = new Date().toISOString()
+        store.savePhase(engagementId, phaseRecord)
+
+        const result = await executor.execute(phase)
+
+        for (const finding of result.findings) {
+          const promoted = confidenceEngine.promote(finding)
+          finding.confidence = promoted
+          // Same identity as the run path: a resumed phase that re-observes
+          // something already stored must not report it twice.
+          mergeFinding(allFindings, finding)
+        }
+
+        phaseRecord.status = result.status === "failed" ? "FAILED" : result.status === "partial" ? "PARTIAL" : result.status === "skipped" ? "SKIPPED" : "COMPLETED"
+        phaseRecord.completedAt = new Date().toISOString()
+        if (result.errors.length > 0) phaseRecord.error = result.errors.join("; ")
+        store.savePhase(engagementId, phaseRecord)
+        // A resumed run can be restarted again: persist as we go so the second
+        // restart resumes with this phase's findings instead of losing them.
+        store.saveFindings(engagementId, allFindings)
+        store.appendAuditLog(engagementId, "PHASE_COMPLETE",
+          `Phase ${phaseRecord.name}: ${phaseRecord.status}`)
+
+        // A phase that did not complete cleanly is degraded coverage, exactly as
+        // the fresh path records it (the runner's pre-flight skip and its
+        // retry-then-skip fall back to these same kinds).
+        if (phaseRecord.status === "FAILED") {
+          recordDegradation(
+            "phase-failed",
+            `${phase.name} failed and was skipped: ${result.errors.join("; ") || "no error detail"}`,
+            { phase: phase.name },
+          )
+          emit({ type: "phase_error", phaseId: phase.phaseId, name: phase.name, error: result.errors.join("; ") })
+        } else if (phaseRecord.status === "PARTIAL") {
+          recordDegradation(
+            "phase-partial",
+            `${phase.name} finished partially${result.errors.length > 0 ? `: ${result.errors.join("; ")}` : ""}`,
+            { phase: phase.name },
+          )
+          emit({ type: "phase_complete", phaseId: phase.phaseId, name: phase.name, findings: result.findings.length, status: phaseRecord.status })
+        } else if (phaseRecord.status === "SKIPPED") {
+          recordDegradation(
+            "phase-skipped",
+            `${phase.name} was skipped${result.errors.length > 0 ? `: ${result.errors.join("; ")}` : ""}`,
+            { phase: phase.name },
+          )
+          emit({ type: "phase_complete", phaseId: phase.phaseId, name: phase.name, findings: result.findings.length, status: phaseRecord.status })
+        } else {
+          emit({ type: "phase_complete", phaseId: phase.phaseId, name: phase.name, findings: result.findings.length, status: phaseRecord.status })
+        }
+
+        // Persist the durable ledger at every phase boundary so a second crash
+        // keeps this phase's degradation and findings.
+        persistResumeCheckpoint()
+
+        for (const cap of phase.requiredCapabilities) {
+          executedCapabilities.add(cap)
+        }
+        insertedPhaseIds.add(phase.phaseId)
+
+        if (!phase.replanCycle) {
+          const replanCtx: PlannerContext = {
+            target: engagement.target,
+            targetType,
+            authState,
+            findings: allFindings,
+            executedCapabilities,
+            insertedPhases: insertedPhaseIds,
+            replanCount,
+            // Stage 6.2 item 2: restore the limits approved with the plan, not
+            // whatever the environment happens to say after the restart.
+            maxReplans: typeof effectiveLimits.maxReplans === "number" ? effectiveLimits.maxReplans : undefined,
+            llmMaxReplans: typeof effectiveLimits.llmMaxReplans === "number" ? effectiveLimits.llmMaxReplans : undefined,
+            llmReplanCount,
+          }
+          const replanPhases = await planner.replan(replanCtx)
+          replanCount = replanCtx.replanCount
+          llmReplanCount = replanCtx.llmReplanCount ?? llmReplanCount
+
+          if (replanPhases && replanPhases.length > 0) {
+            emit({ type: "phase_replan", count: replanPhases.length })
+            store.appendAuditLog(engagementId, "REPLAN_INSERT",
+              `Inserting ${replanPhases.length} replan phase(s) at position ${i + 1}`)
+
+            let insertOffset = 0
+            for (const rp of replanPhases) {
+              for (const cap of rp.requiredCapabilities) {
+                executedCapabilities.add(cap)
+              }
+              plan.phases.splice(i + 1 + insertOffset, 0, rp)
+              insertOffset++
+              plan.errorRecovery[rp.phaseId] = "retry_once_then_skip"
+              allPhaseRecords.set(rp.phaseId, {
+                id: rp.phaseId,
+                engagementId,
+                name: rp.name,
+                status: "PENDING",
+                capabilities: rp.requiredCapabilities,
+                executionMode: rp.toolExecution ?? "sequential",
+                replanCycle: true,
+              })
+            }
+            store.savePhases(engagementId, Array.from(allPhaseRecords.values()))
+
+            // Same contract as the fresh run: the inserted phases, the
+            // cycles they consumed and the degradation ledger must be durable
+            // before the next phase runs, or a hard termination forgets them.
+            persistResumeCheckpoint()
+            store.appendAuditLog(engagementId, "REPLAN_CHECKPOINT",
+              `Persisted ${replanPhases.length} inserted phase(s) with usage rule=${replanCount} llm=${llmReplanCount} before executing them`)
+          }
+        }
+
+        i++
+      }
     }
   } catch (error) {
     executionError = error as Error
-    emit(`✗ Resume error: ${(error as Error).message}`)
+    emit(`✗ Resume error: ${executionError.message}`)
     // The store may be the thing that failed. Recording the error is
     // best-effort; it must not replace the original failure or skip teardown.
     try {
       store.appendAuditLog(engagementId, "RESUME_ERROR",
-        `Resume error: ${(error as Error).message}`)
+        `Resume error: ${executionError.message}`)
     } catch {
       // Store unavailable — the result below still reports the error.
     }
   } finally {
-    // Phase 12.2: every required write and cleanup operation is evaluated.
-    // Evidence (findings/checkpoint) is written first, then the worker is
-    // disconnected, then the outcome and completion audit are persisted, so a
-    // disconnect or completion-audit failure cannot leave a stale COMPLETED
-    // status. The outer try/finally guarantees disconnection even if evidence
-    // calculation or reporting throws.
-    let persistenceFailedHere = false
-    const persistErrors: string[] = []
-    let disconnected = false
-    const disconnectState: { error: Error | null } = { error: null }
-    const getDisconnectError = (): Error | null => disconnectState.error
-    let finalizedAfterDisconnect = false
-
     const recordPersistenceFailure = (label: string, err: unknown) => {
-      persistenceFailedHere = true
+      persistenceFailed = true
       const detail = `${label}: ${(err as Error).message}`
-      persistErrors.push(detail)
       persistenceErrors.push(detail)
       emit(`✗ Could not persist ${detail}`)
       try {
@@ -716,127 +779,167 @@ export async function resumeCommand(
       try {
         await bridge.disconnect()
       } catch (err) {
-        disconnectState.error = err as Error
-        disconnectCleanup.error = disconnectState.error
-        emit(`✗ Worker disconnect failed: ${disconnectState.error.message}`)
+        disconnectError = err as Error
+        emit(`✗ Worker disconnect failed: ${disconnectError.message}`)
       }
     }
 
-    try {
-      // 1. Durable evidence before teardown.
-      persist("final checkpoint", () => persistResumeCheckpoint(new Date().toISOString()))
-      persist("findings", () => store.saveFindings(engagementId, allFindings))
-      if (persistenceFailedHere) persistenceFailed = true
-
-      // 2. Disconnect before computing and persisting the final outcome.
+    if (alreadyCompleted) {
       await disconnectOnce()
-      if (getDisconnectError() && !executionError) executionError = getDisconnectError()
-
-      // 3. Same authoritative goal ledger as the fresh runner. Both derive
-      // goal counts from persisted facts, never from optimistic counters.
-      const ledger = goalLedgerForFindings(allFindings, {
-        id: `goal-${engagementId}`,
-        objective: `substantiate assessment of ${engagement.target}`,
-      })
-      const accounting = verificationAccounting(allFindings)
-      const computeOutcome = () => decideRunOutcome({
-        executionError: executionError !== null,
-        persistenceError: persistenceFailedHere,
-        phaseStatuses: Array.from(allPhaseRecords.values()).map((p) => ({ name: p.name, status: p.status })),
-        degradations,
-        findings: allFindings,
-        verification: accounting,
-        findingGoalsCreated: ledger.findingGoalsCreated,
-        findingGoalsProven: ledger.findingGoalsProven,
-        assessmentGoal: ledger.assessmentGoal.state,
-      })
+      if (disconnectError) {
+        executionError = disconnectError
+        const detail = `FAILED: worker disconnect failed — ${disconnectError.message}`
+        try {
+          store.updateStatus(engagementId, "FAILED")
+          store.appendAuditLog(engagementId, "RUN_OUTCOME", detail)
+          store.appendAuditLog(
+            engagementId,
+            "RESUME_COMPLETE",
+            `Resume failed: ${disconnectError.message}`,
+          )
+        } catch {
+          // Store unavailable — the returned message still reports it.
+        }
+      }
+    } else {
+      const computeOutcome = () => {
+        const ledger = goalLedgerForFindings(allFindings, {
+          id: `goal-${engagementId}`,
+          objective: `substantiate assessment of ${engagement.target}`,
+        })
+        const accounting = verificationAccounting(allFindings)
+        return decideRunOutcome({
+          executionError: executionError !== null,
+          persistenceError: persistenceFailed,
+          phaseStatuses: Array.from(allPhaseRecords.values()).map((p) => ({ name: p.name, status: p.status })),
+          degradations,
+          degradationLedger: degradationEntries,
+          findings: allFindings,
+          verification: accounting,
+          findingGoalsCreated: ledger.findingGoalsCreated,
+          findingGoalsProven: ledger.findingGoalsProven,
+          assessmentGoal: ledger.assessmentGoal.state,
+        })
+      }
       const auditDetail = (outcome: ReturnType<typeof decideRunOutcome>) => {
         if (outcome.status !== "FAILED") {
           return `${outcome.status}${outcome.gaps.length > 0 ? `: ${outcome.gaps.join("; ")}` : ""}`
         }
         const reasons: string[] = []
         if (executionError) reasons.push(executionError.message)
-        const disconnectErr = getDisconnectError()
-        if (disconnectErr && executionError !== disconnectErr) {
-          reasons.push(`worker disconnect failed — ${disconnectErr.message}`)
+        if (disconnectError && executionError !== disconnectError) {
+          reasons.push(`worker disconnect failed — ${disconnectError.message}`)
         }
-        if (persistenceFailedHere) reasons.push(`persistence failed — ${persistErrors.join("; ")}`)
+        if (persistenceFailed) reasons.push(`persistence failed — ${persistenceErrors.join("; ")}`)
         return `FAILED: ${reasons.join("; ") || "execution error"}`
       }
 
-      let outcome = computeOutcome()
-      persist("final status", () => store.updateStatus(engagementId, outcome.status))
-      if (!persistenceFailedHere) {
-        persist("outcome audit", () => store.appendAuditLog(
-          engagementId,
-          "RUN_OUTCOME",
-          auditDetail(outcome),
-        ))
-      }
-      if (!persistenceFailedHere) {
-        persist("completion audit", () => store.appendAuditLog(engagementId, "RESUME_COMPLETE",
-          executionError
-            ? `Resume failed: ${executionError.message}`
-            : `Resume completed — ${allFindings.length - existingFindings.length} new finding(s)`))
-      }
+      try {
+        // 1. Durable evidence before teardown. A setup failure that never
+        // established the phase record must not overwrite the saved checkpoint.
+        if (setupComplete && persistResumeCheckpoint) {
+          persist("final checkpoint", () => persistResumeCheckpoint!(new Date().toISOString()))
+          persist("findings", () => store.saveFindings(engagementId, allFindings))
+        }
 
-      // 4. A late failure invalidates the computed status: recompute as FAILED
-      // and persist it when the store is still available.
-      if (persistenceFailedHere) {
-        persistenceFailed = true
-        outcome = computeOutcome()
-        persist("failed status", () => store.updateStatus(engagementId, outcome.status))
-        persist("failure audit", () => store.appendAuditLog(
-          engagementId,
-          "RUN_OUTCOME",
-          auditDetail(outcome),
-        ))
-        try {
-          store.appendAuditLog(
+        // 2. Disconnect before computing and persisting the final outcome.
+        await disconnectOnce()
+        if (disconnectError && !executionError) executionError = disconnectError
+
+        // 3. Same authoritative goal ledger as the fresh runner. Both derive
+        // goal counts from persisted facts, never from optimistic counters.
+        let outcome = computeOutcome()
+        persist("final status", () => store.updateStatus(engagementId, outcome.status))
+        if (!persistenceFailed) {
+          persist("outcome audit", () => store.appendAuditLog(
             engagementId,
-            "RESUME_COMPLETE",
-            `Resume failed: required persistence failed — ${persistErrors.join("; ")}`,
-          )
+            "RUN_OUTCOME",
+            auditDetail(outcome),
+          ))
+        }
+        if (!persistenceFailed) {
+          persist("completion audit", () => store.appendAuditLog(engagementId, "RESUME_COMPLETE",
+            executionError
+              ? `Resume failed: ${executionError.message}`
+              : `Resume completed — ${allFindings.length - existingFindings.length} new finding(s)`))
+        }
+
+        // 4. A late failure invalidates the computed status: recompute as FAILED
+        // and persist it when the store is still available.
+        if (persistenceFailed) {
+          outcome = computeOutcome()
+          persist("failed status", () => store.updateStatus(engagementId, outcome.status))
+          persist("failure audit", () => store.appendAuditLog(
+            engagementId,
+            "RUN_OUTCOME",
+            auditDetail(outcome),
+          ))
+          try {
+            store.appendAuditLog(
+              engagementId,
+              "RESUME_COMPLETE",
+              `Resume failed: required persistence failed — ${persistenceErrors.join("; ")}`,
+            )
+          } catch {
+            // Store unavailable — the returned message still reports the failure.
+          }
+        }
+        finalizedAfterDisconnect = true
+        emit({ type: "scan_complete", totalFindings: allFindings.length })
+        for (const line of degradationSummaryLines(
+          degradations,
+          executionError || persistenceFailed ? "Resume failed" : "Resume completed",
+        )) {
+          emit(line)
+        }
+      } catch (teardownErr) {
+        const err = teardownErr as Error
+        emit(`✗ Resume teardown failed: ${err.message}`)
+        if (!executionError) executionError = err
+        try {
+          store.updateStatus(engagementId, "FAILED")
+          store.appendAuditLog(engagementId, "RUN_OUTCOME", `FAILED: teardown error — ${err.message}`)
         } catch {
           // Store unavailable — the returned message still reports the failure.
         }
-      }
-      finalizedAfterDisconnect = true
-      emit({ type: "scan_complete", totalFindings: allFindings.length })
-      for (const line of degradationSummaryLines(
-        degradations,
-        executionError || persistenceFailedHere ? "Resume failed" : "Resume completed",
-      )) {
-        emit(line)
-      }
-    } catch (teardownErr) {
-      const err = teardownErr as Error
-      emit(`✗ Resume teardown failed: ${err.message}`)
-      if (!executionError) executionError = err
-      try {
-        store.updateStatus(engagementId, "FAILED")
-        store.appendAuditLog(engagementId, "RUN_OUTCOME", `FAILED: teardown error — ${err.message}`)
-      } catch {
-        // Store unavailable — the returned message still reports the failure.
-      }
-    } finally {
-      await disconnectOnce()
-      const lateDisconnectError = getDisconnectError()
-      if (lateDisconnectError && !finalizedAfterDisconnect) {
-        if (!executionError) executionError = lateDisconnectError
-        try {
-          store.updateStatus(engagementId, "FAILED")
-          store.appendAuditLog(
-            engagementId,
-            "RUN_OUTCOME",
-            `FAILED: worker disconnect failed — ${lateDisconnectError.message}`,
-          )
-          store.appendAuditLog(engagementId, "RESUME_COMPLETE", `Resume failed: ${lateDisconnectError.message}`)
-        } catch {
-          // Store unavailable — the returned message still reports the failure.
+      } finally {
+        await disconnectOnce()
+        const readDisconnectFailure = (): Error | null => disconnectError
+        const lateDisconnect = readDisconnectFailure()
+        if (lateDisconnect && !finalizedAfterDisconnect) {
+          if (!executionError) executionError = lateDisconnect
+          try {
+            store.updateStatus(engagementId, "FAILED")
+            store.appendAuditLog(
+              engagementId,
+              "RUN_OUTCOME",
+              `FAILED: worker disconnect failed — ${lateDisconnect.message}`,
+            )
+            store.appendAuditLog(engagementId, "RESUME_COMPLETE", `Resume failed: ${lateDisconnect.message}`)
+          } catch {
+            // Store unavailable — the returned message still reports the failure.
+          }
         }
       }
     }
+  }
+
+  const finalExecutionError = executionError as Error | null
+  const finalDisconnectError = disconnectError as Error | null
+
+  if (alreadyCompleted) {
+    if (finalExecutionError || persistenceFailed || finalDisconnectError) {
+      const parts: string[] = []
+      if (finalExecutionError) parts.push(finalExecutionError.message)
+      if (finalDisconnectError && finalExecutionError !== finalDisconnectError) {
+        parts.push(`worker disconnect failed: ${finalDisconnectError.message}`)
+      }
+      if (persistenceFailed) {
+        parts.push(`required persistence failed — ${persistenceErrors.join("; ")}`)
+      }
+      return `Resume failed: ${parts.join("; ") || "unknown error"}`
+    }
+    return `All phases already completed for engagement ${engagementId}`
   }
 
   // The caller prints this string, so the degradation list rides along with the
@@ -850,7 +953,7 @@ export async function resumeCommand(
   // Generate report from the persisted store, not the in-memory accumulation
   // (same reconciliation rule as `assess`: raw outputs must never inflate
   // confirmed counts). Goals re-render when Phase 2 persists the ledger.
-  if (!executionError && !persistenceFailed) {
+  if (!finalExecutionError && !persistenceFailed) {
     const reportGen = new ReportGenerator()
     const report = reportGen.generateFromEngagement(
       engagementId,
@@ -870,10 +973,9 @@ export async function resumeCommand(
   }
 
   const failureParts: string[] = []
-  if (executionError) failureParts.push(executionError.message)
-  const cleanupError = getDisconnectCleanupError()
-  if (cleanupError && executionError !== cleanupError) {
-    failureParts.push(`worker disconnect failed: ${cleanupError.message}`)
+  if (finalExecutionError) failureParts.push(finalExecutionError.message)
+  if (finalDisconnectError && finalExecutionError !== finalDisconnectError) {
+    failureParts.push(`worker disconnect failed: ${finalDisconnectError.message}`)
   }
   if (persistenceFailed) {
     failureParts.push(`required persistence failed — ${persistenceErrors.join("; ")}`)

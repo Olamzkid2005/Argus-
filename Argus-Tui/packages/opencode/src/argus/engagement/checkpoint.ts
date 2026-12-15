@@ -21,6 +21,7 @@
 
 import type { EngagementState, PhaseRecord } from "./types"
 import type { AssessmentPlan } from "../planner/types"
+import type { DegradationEntry } from "./degradation-ledger"
 
   export type CheckpointActionSource = "plan" | "replan-rule" | "replan-llm" | "replan-chain" | "replan-hypothesis" | "retry" | "resume"
 
@@ -118,6 +119,12 @@ export interface EngagementCheckpoint {
   budgetUsage: CheckpointBudgetUsage
   /** Worker session ledger used to reconcile the TS-side usage record. */
   workerBudget?: CheckpointWorkerBudget
+  /**
+   * Durable structured degradation history (Phase 12.3). Optional only on
+   * legacy checkpoints written before the field existed; a missing field is
+   * restored as an explicit evidence limitation, never as clean history.
+   */
+  degradationLedger?: DegradationEntry[]
   /** Explicit UTC timestamps; none may be inferred from progress. */
   createdAt: string
   startedAt?: string
@@ -365,6 +372,7 @@ export function buildCheckpoint(params: {
   proofStatus?: Record<string, string>
   budgetUsage: CheckpointBudgetUsage
   workerBudget?: CheckpointWorkerBudget
+  degradationLedger?: DegradationEntry[]
   actionDetails?: Record<string, Partial<Pick<CheckpointAction, "reason" | "source" | "by"> & { provenance?: CheckpointActionProvenance }>>
   startedAt?: string
   completedAt?: string
@@ -418,6 +426,7 @@ export function buildCheckpoint(params: {
     proofStatus: params.proofStatus ?? {},
     budgetUsage: params.budgetUsage,
     workerBudget: params.workerBudget ? { ...params.workerBudget, executedTools: [...params.workerBudget.executedTools], identities: [...params.workerBudget.identities] } : undefined,
+    degradationLedger: params.degradationLedger ? params.degradationLedger.map((entry) => ({ ...entry })) : [],
     createdAt: params.engagement.createdAt,
     startedAt: params.startedAt,
     checkpointAt: now,
