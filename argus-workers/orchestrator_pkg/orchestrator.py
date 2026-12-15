@@ -1010,6 +1010,111 @@ class Orchestrator:
             )
         return plan
 
+    def execute_adaptive_plan(
+        self,
+        plan=None,
+        *,
+        runner=None,
+        budget: dict | None = None,
+        findings_parser=None,
+        evidence_recorder=None,
+        max_replans: int = 3,
+        policy_gate=None,
+        scope_check=None,
+    ):
+        """Execute an adaptive plan using the real ToolRunner policy boundary.
+
+        The executor runs tasks only after the authoritative engagement policy
+        and scope checks succeed. Raw tool output is hashed and persisted as an
+        evidence artifact; failures and authorization changes stop execution.
+        """
+        import hashlib
+        import json
+        from pathlib import Path
+
+        from orchestrator_pkg.planning.adaptive_executor import AdaptivePlanExecutor
+        from orchestrator_pkg.planning.adaptive_planner import AdaptiveWorkflowPlanner
+
+        active_plan = plan if plan is not None else getattr(self, "_adaptive_plan", None)
+        if active_plan is None:
+            return None
+        planner = getattr(self, "_adaptive_planner", None) or AdaptiveWorkflowPlanner()
+        target = active_plan.target_url or (
+            self.allowed_targets[0]
+            if getattr(self, "allowed_targets", None)
+            else ""
+        )
+
+        def _parse(result, task, phase):
+            if findings_parser is not None:
+                return findings_parser(result, task, phase)
+            raw_output = getattr(result, "stdout", None)
+            if raw_output is None and isinstance(result, dict):
+                raw_output = result.get("stdout", "")
+            raw_output = raw_output or ""
+            try:
+                parsed = self.parser.parse(task.tool_name, raw_output)
+            except Exception as exc:  # noqa: BLE001 - parsing is bounded
+                logger.debug("Adaptive parser failed for %s: %s", task.tool_name, exc)
+                return []
+            normalized = []
+            for finding in parsed or []:
+                try:
+                    norm = self._normalize_finding(finding, task.tool_name)
+                except Exception:
+                    norm = finding
+                if norm:
+                    normalized.append(norm)
+            return normalized
+
+        def _record_evidence(task, result):
+            if evidence_recorder is not None:
+                return evidence_recorder(task, result)
+            stdout = getattr(result, "stdout", None)
+            stderr = getattr(result, "stderr", None)
+            if isinstance(result, dict):
+                stdout = result.get("stdout", stdout)
+                stderr = result.get("stderr", stderr)
+            payload = {
+                "engagement_id": self.engagement_id,
+                "tool": task.tool_name,
+                "target": target,
+                "stdout": stdout or "",
+                "stderr": stderr or "",
+            }
+            encoded = json.dumps(payload, sort_keys=True, default=str).encode()
+            digest = hashlib.sha256(encoded).hexdigest()
+            safe_engagement = "".join(
+                c if c.isalnum() or c in "-_." else "_" for c in str(self.engagement_id)
+            ) or "unknown"
+            base = Path(
+                os.getenv(
+                    "ARGUS_ADAPTIVE_ARTIFACT_DIR",
+                    os.path.join(os.getcwd(), "data", "adaptive_evidence"),
+                )
+            ) / safe_engagement
+            base.mkdir(parents=True, exist_ok=True)
+            path = base / f"{digest}.json"
+            if not path.exists():
+                tmp = base / f".{digest}.{os.getpid()}.tmp"
+                tmp.write_bytes(encoded)
+                os.replace(tmp, path)
+            return [f"artifact:{path}"]
+
+        executor = AdaptivePlanExecutor(
+            planner,
+            runner if runner is not None else self.tool_runner,
+            engagement_id=self.engagement_id,
+            target=target,
+            budget=budget,
+            max_replans=max_replans,
+            policy_gate=policy_gate,
+            scope_check=scope_check,
+            findings_parser=_parse,
+            evidence_recorder=_record_evidence,
+        )
+        return executor.run(active_plan)
+
     def run_scan(self, job: dict) -> dict:
         slog = ScanLogger("orchestrator", engagement_id=self.engagement_id)
         slog.tool_start(
@@ -1191,17 +1296,69 @@ class Orchestrator:
 
         self._maybe_run_browser_scanner(targets, recon_context, findings)
 
+        # ── Adaptive plan execution ──
+        # When enabled (job flag or ARGUS_ADAPTIVE_EXECUTION), the plan is a
+        # real execution queue: eligible tasks run under refreshed policy and
+        # scope checks, findings can activate follow-up phases, and budgets or
+        # authorization changes stop execution. It is opt-in to preserve the
+        # existing scan pipeline's default tool set and avoid duplicate runs.
+        adaptive_execution = job.get("adaptive_execution")
+        if adaptive_execution is None:
+            adaptive_execution = os.getenv(
+                "ARGUS_ADAPTIVE_EXECUTION", ""
+            ).strip().lower() in {"1", "true", "on", "yes"}
+        if (
+            adaptive_execution
+            and getattr(self, "_adaptive_plan", None) is not None
+            and self._adaptive_plan.phases
+        ):
+            try:
+                adaptive_result = self.execute_adaptive_plan(
+                    plan=self._adaptive_plan,
+                    runner=job.get("adaptive_runner"),
+                    budget=budget,
+                    max_replans=int(job.get("adaptive_max_replans", 3)),
+                )
+                if adaptive_result is not None:
+                    slog.info(
+                        "Adaptive execution: status=%s tasks=%d replans=%d",
+                        adaptive_result.status,
+                        adaptive_result.executed_tasks,
+                        adaptive_result.replans,
+                    )
+                    existing_fps = {
+                        (f.get("type", ""), f.get("endpoint", ""), f.get("source_tool", ""))
+                        for f in findings
+                    }
+                    for finding in adaptive_result.findings:
+                        if not isinstance(finding, dict):
+                            continue
+                        fp = (
+                            finding.get("type", ""),
+                            finding.get("endpoint", ""),
+                            finding.get("source_tool", ""),
+                        )
+                        if fp in existing_fps:
+                            continue
+                        existing_fps.add(fp)
+                        findings.append(finding)
+                    if adaptive_result.status in ("unauthorized", "failed"):
+                        slog.warning(
+                            "Adaptive execution stopped: %s (%s)",
+                            adaptive_result.status,
+                            adaptive_result.stop_reason,
+                        )
+            except Exception as _adaptive_err:  # noqa: BLE001 - do not lose scan findings
+                logger.warning(
+                    "Adaptive plan execution failed (non-fatal): %s", _adaptive_err
+                )
+
         # ── Adaptive Plan Update: Activate trigger phases from scan findings ──
         # After scan produces findings, re-evaluate the plan to activate any
         # phases that the initial recon might have missed (e.g., if scan found
         # a login page that recon didn't detect, activate auth_testing).
-        # NOTE: the adaptive plan is advisory only — it guides the LLM agent
-        # (via initial context) and serves as an observability artifact. The
-        # authoritative execution controllers are the TypeScript WorkflowRunner
-        # (agent path) and execute_scan_pipeline (deterministic path); neither
-        # consumes plan.phases as a work queue. Phases triggered here are
-        # recorded on the plan (logs/metrics/downstream replanning), NOT
-        # executed by run_scan.
+        # Triggered phases are recorded on the plan for metrics and follow-up
+        # replanning; the executor above consumes plan phases when enabled.
         # NOTE: update_plan_from_results() mutates the plan in-place via
         # plan.phases.extend(), so we capture the old length before the call.
         if hasattr(self, "_adaptive_plan") and hasattr(self, "_adaptive_planner") and self._adaptive_plan is not None and self._adaptive_planner is not None:

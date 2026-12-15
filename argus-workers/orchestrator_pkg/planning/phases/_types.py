@@ -35,6 +35,9 @@ class ToolTask:
     admitted: bool = True
     duplicate_of: str = ""
     duplicate_reason: str = ""
+    #: Optional task dependencies: qualified ``phase:tool``, bare tool names,
+    #: or phase names that must complete before this task is eligible.
+    depends_on: list[str] = field(default_factory=list)
 
 
 def _has_min_recon(recon_context) -> bool:

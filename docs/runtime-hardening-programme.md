@@ -115,3 +115,23 @@ No PostgreSQL migration was needed for P1.1: state uses existing
   healthy fencing, retry on a restarted process and duplicate-prevention.
   `tests/test_worker_crash_integration.py tests/test_control_plane_bridge.py`
   passed (14 tests).
+
+## P2.1 — Adaptive planner execution
+
+- `orchestrator_pkg/planning/adaptive_executor.py` turns a `WorkflowPlan`
+  into a real, dependency-aware execution queue: tasks run in priority order
+  through the injected `ToolRunner` boundary, scope and engagement policy are
+  rechecked immediately before every task, optional failures/unavailable tools
+  are recorded, required failures block dependent phases, and task/phase
+  dependencies, replan limits, token/task/time budgets, findings-triggered
+  follow-up phases and authorization-change stops are enforced. Raw output is
+  persisted as hashed evidence artifacts by the orchestrator adapter.
+- Fixed adaptive dynamic chaining in `AdaptiveWorkflowPlanner`: phases created
+  by `update_plan_from_results` now retain their own triggers, so multi-step
+  evidence-driven activation works beyond one hop.
+- `Orchestrator.execute_adaptive_plan` uses the real `ToolRunner` and parser,
+  and `run_scan` executes the plan when `adaptive_execution` or
+  `ARGUS_ADAPTIVE_EXECUTION=on` is set (opt-in to avoid duplicating default
+  scan-pipeline tools). Invalid plans use a supplied deterministic fallback.
+- Regression tests: `tests/test_adaptive_planner_execution.py` (13 passed);
+  combined with the existing adaptive planner suite: 252 passed.

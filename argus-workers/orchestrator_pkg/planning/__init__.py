@@ -14,6 +14,12 @@ Usage:
         print(f"{phase.name}: {len(phase.tools)} tool(s)")
 """
 
+from .adaptive_executor import (
+    AdaptiveExecutionResult,
+    AdaptivePlanExecutor,
+    AdaptiveTaskOutcome,
+    ToolUnavailableError,
+)
 from .adaptive_planner import (
     AdaptiveWorkflowPlanner,
     TestingPhase,
@@ -22,8 +28,12 @@ from .adaptive_planner import (
 )
 
 __all__ = [
+    "AdaptiveExecutionResult",
+    "AdaptivePlanExecutor",
+    "AdaptiveTaskOutcome",
     "AdaptiveWorkflowPlanner",
     "ToolTask",
+    "ToolUnavailableError",
     "TestingPhase",
     "WorkflowPlan",
 ]
