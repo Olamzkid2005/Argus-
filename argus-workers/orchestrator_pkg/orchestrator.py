@@ -1404,6 +1404,9 @@ class Orchestrator:
                     "threshold": 3,  # Severity.HIGH
                     "max_to_verify": 10,
                     "phase": "scan",
+                    "recon_context": recon_context,
+                    "target": targets[0] if targets else "",
+                    "budget": budget,
                 })
                 to_verify = verification_result.get("findings_to_verify", 0)
                 if to_verify > 0:
@@ -2325,6 +2328,294 @@ class Orchestrator:
             "trace_id": get_trace_id(),
         }
 
+    @staticmethod
+    def _finding_evidence_refs_for_replan(finding: dict) -> list[str]:
+        evidence = finding.get("evidence")
+        if isinstance(evidence, str):
+            try:
+                import json as _json
+
+                evidence = _json.loads(evidence)
+            except (TypeError, ValueError):
+                evidence = {}
+        if not isinstance(evidence, dict):
+            evidence = {}
+        refs: list[str] = []
+        for source in (evidence, finding):
+            for key in (
+                "proof_evidence_refs",
+                "proof_control_refs",
+                "evidence_refs",
+                "artifact_refs",
+                "control_refs",
+            ):
+                value = source.get(key)
+                if isinstance(value, (list, tuple)):
+                    for item in value:
+                        if item not in (None, "") and str(item) not in refs:
+                            refs.append(str(item))
+                elif value not in (None, "") and str(value) not in refs:
+                    refs.append(str(value))
+            artifacts = source.get("artifacts")
+            if isinstance(artifacts, list):
+                for artifact in artifacts:
+                    if isinstance(artifact, dict):
+                        path = artifact.get("path") or artifact.get("ref")
+                        if path and str(path) not in refs:
+                            refs.append(str(path))
+                    elif artifact and str(artifact) not in refs:
+                        refs.append(str(artifact))
+        return refs
+
+    def _verification_replan_catalog(
+        self, planner, recon_context
+    ) -> dict[str, list]:
+        """Collect alternative tool tasks from the existing phase registry."""
+        catalog: dict[str, list] = {}
+        active_plan = getattr(self, "_adaptive_plan", None)
+        for phase in getattr(active_plan, "phases", None) or []:
+            tasks = list(getattr(phase, "tools", None) or [])
+            if tasks:
+                catalog[phase.name] = tasks
+        for phase_def in getattr(planner, "phase_defs", None) or []:
+            if phase_def.name in catalog:
+                continue
+            try:
+                tasks = list(phase_def.tools_fn(recon_context) or [])
+            except Exception:  # noqa: BLE001 - an unusable phase has no candidates
+                tasks = []
+            if tasks:
+                catalog[phase_def.name] = tasks
+        return catalog
+
+    @staticmethod
+    def _select_verification_replan_phase(
+        catalog: dict[str, list], finding: dict, requested_phase: str
+    ) -> str:
+        """Pick the phase whose tools can offer an alternative approach."""
+        source_tool = str(finding.get("source_tool") or "").lower()
+        finding_type = str(finding.get("type") or "").lower()
+        hint = ""
+        if any(
+            token in finding_type
+            for token in (
+                "xss",
+                "sql",
+                "injection",
+                "template",
+                "command",
+                "ldap",
+                "deserialization",
+            )
+        ):
+            hint = "input_validation"
+        elif "auth" in finding_type or source_tool == "jwt_tool":
+            hint = "auth_testing"
+        elif "api" in finding_type or source_tool == "arjun":
+            hint = "api_scan"
+        elif "ssrf" in finding_type:
+            hint = "ssrf_testing"
+        elif "traversal" in finding_type or "lfi" in finding_type:
+            hint = "path_traversal"
+        elif "access" in finding_type or "idor" in finding_type:
+            hint = "access_control"
+        elif source_tool == "dalfox":
+            hint = "input_validation"
+
+        preferred = [
+            requested_phase,
+            str(finding.get("phase") or ""),
+            hint,
+        ]
+        for name in preferred:
+            tasks = catalog.get(name) or []
+            if any(str(getattr(t, "tool_name", "")) != source_tool for t in tasks):
+                return name
+        for name, tasks in catalog.items():
+            if any(str(getattr(t, "tool_name", "")) != source_tool for t in tasks):
+                return name
+        return preferred[0] or "scan"
+
+    def _run_verification_replanning(
+        self,
+        *,
+        findings: list[dict],
+        to_verify: list[dict],
+        job: dict,
+        slog,
+    ) -> dict:
+        """Feed real verification outcomes into bounded replanning and execution."""
+        from orchestrator_pkg.planning.adaptive_planner import (
+            AdaptiveWorkflowPlanner,
+            WorkflowPlan,
+        )
+        from orchestrator_pkg.planning.verification_replanning import (
+            VerificationReplanController,
+        )
+
+        planner = getattr(self, "_adaptive_planner", None) or AdaptiveWorkflowPlanner()
+        recon_context = (
+            job.get("recon_context")
+            or getattr(planner, "_last_recon_context", None)
+            or {}
+        )
+        active_plan = getattr(self, "_adaptive_plan", None)
+        if active_plan is None:
+            try:
+                active_plan = planner.build_plan(
+                    recon_context, engagement_id=self.engagement_id
+                )
+            except Exception:
+                active_plan = WorkflowPlan(
+                    summary="verification replanning",
+                    target_url=job.get("target", ""),
+                )
+        catalog = self._verification_replan_catalog(planner, recon_context)
+        target = str(job.get("target") or "").strip()
+        if not target:
+            for finding in to_verify:
+                endpoint = str(
+                    finding.get("endpoint") or finding.get("url") or ""
+                ).strip()
+                if endpoint:
+                    target = endpoint
+                    break
+        if not target:
+            allowed = getattr(self, "allowed_targets", None) or []
+            if allowed:
+                target = str(allowed[0])
+        if not target:
+            target = str(getattr(active_plan, "target_url", "") or "")
+
+        controller = VerificationReplanController(
+            planner,
+            active_plan,
+            engagement_id=self.engagement_id,
+            target=target,
+            max_replans=int(job.get("verification_max_replans", 3)),
+            tool_catalog=catalog,
+        )
+        decisions: list[dict] = []
+        executions: list[dict] = []
+        replan_findings: list[dict] = []
+        requested_phase = str(job.get("phase") or "scan")
+
+        for finding in to_verify:
+            if not isinstance(finding, dict):
+                continue
+            verified = finding.get("_verified") is True or (
+                isinstance(finding.get("verification"), dict)
+                and finding["verification"].get("verified") is True
+            )
+            if verified:
+                outcome_status = "CONFIRMED"
+            else:
+                outcome_status = str(
+                    finding.get("verification_status")
+                    or finding.get("status")
+                    or "inconclusive"
+                )
+            finding_id = str(
+                finding.get("finding_id") or finding.get("id") or ""
+            )
+            result = {
+                "status": outcome_status,
+                "finding_id": finding_id,
+                "tool": str(finding.get("source_tool") or ""),
+                "evidence_refs": self._finding_evidence_refs_for_replan(finding),
+                "failed_assumption": str(
+                    finding.get("verification_reason")
+                    or "verification did not establish the finding"
+                ),
+                "objective_ids": [
+                    item
+                    for item in (
+                        finding.get("proves_goal_ids")
+                        or ([finding.get("goal_node_id")] if finding.get("goal_node_id") else [])
+                    )
+                    if item
+                ],
+            }
+            phase_name = self._select_verification_replan_phase(
+                catalog, finding, requested_phase
+            )
+            decision = controller.process(
+                result, phase_name=phase_name, finding=finding
+            )
+            decisions.append(decision.to_dict())
+            if decision.action != "replan" or decision.revised_plan is None:
+                continue
+            try:
+                execution = self.execute_adaptive_plan(
+                    plan=decision.revised_plan,
+                    runner=job.get("adaptive_runner"),
+                    budget=job.get("budget"),
+                )
+            finally:
+                controller.mark_plan_attempted(decision)
+            if execution is None:
+                executions.append(
+                    {
+                        "finding_id": finding_id,
+                        "status": "not_executed",
+                        "executed_tasks": 0,
+                    }
+                )
+                continue
+            execution_findings = [
+                dict(item)
+                for item in getattr(execution, "findings", []) or []
+                if isinstance(item, dict)
+            ]
+            executions.append(
+                {
+                    "finding_id": finding_id,
+                    "status": execution.status,
+                    "executed_tasks": execution.executed_tasks,
+                    "stop_reason": execution.stop_reason,
+                    "findings_count": len(execution_findings),
+                    "phase": phase_name,
+                }
+            )
+            if execution_findings:
+                existing_fps = {
+                    (
+                        f.get("type", ""),
+                        f.get("endpoint", ""),
+                        f.get("source_tool", ""),
+                    )
+                    for f in findings
+                    if isinstance(f, dict)
+                }
+                for item in execution_findings:
+                    fp = (
+                        item.get("type", ""),
+                        item.get("endpoint", ""),
+                        item.get("source_tool", ""),
+                    )
+                    if fp not in existing_fps:
+                        existing_fps.add(fp)
+                        findings.append(item)
+                        replan_findings.append(item)
+            slog.info(
+                "Verification-triggered replan for %s: status=%s tasks=%d",
+                finding_id or "unknown",
+                execution.status,
+                execution.executed_tasks,
+            )
+        if replan_findings:
+            try:
+                self._persist_verification_results(replan_findings, slog)
+            except Exception as exc:  # noqa: BLE001 - persistence is reported
+                logger.warning(
+                    "Replan findings persistence failed (non-fatal): %s", exc
+                )
+        return {
+            "decisions": decisions,
+            "executions": executions,
+            "findings": replan_findings,
+        }
+
     def run_verification(self, job: dict) -> dict:
         """Run verification on HIGH/CRITICAL findings.
 
@@ -2550,6 +2841,25 @@ class Orchestrator:
                     "Verification agent promotion failed (non-fatal): %s", e
                 )
 
+        # ── Phase 1c: Verification-triggered replanning ──
+        # Failed, inconclusive or contradictory verification outcomes feed the
+        # bounded replan controller and run alternative plans through the same
+        # orchestrator policy/scope executor. Replanning is non-fatal.
+        replanning = {"decisions": [], "executions": [], "findings": []}
+        if to_verify:
+            try:
+                replanning = self._run_verification_replanning(
+                    findings=findings,
+                    to_verify=to_verify,
+                    job=job,
+                    slog=slog,
+                )
+            except Exception as replan_error:  # noqa: BLE001 - verification result survives
+                slog.warning(
+                    "Verification-triggered replanning failed (non-fatal): %s",
+                    replan_error,
+                )
+
         # ── Phase 2: Emit SSE event so TypeScript can run Playwright verifiers ──
         findings_to_verify = len(to_verify)
         try:
@@ -2600,6 +2910,9 @@ class Orchestrator:
             "verification_details": verification_details,
             "promoted_findings": promoted_findings,
             "persistence_failures": persistence_failures,
+            "replan_decisions": replanning["decisions"],
+            "replan_executions": replanning["executions"],
+            "replan_findings": replanning["findings"],
             "recommendation": (
                 f"HTTP verification {'confirmed' if verified_count > 0 else 'no results'} "
                 f"for {verified_count}/{findings_to_verify} finding(s). "

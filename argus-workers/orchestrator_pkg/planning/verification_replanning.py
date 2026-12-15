@@ -580,6 +580,16 @@ class VerificationReplanController:
             task_state=task_state,
         )
 
+    def mark_plan_attempted(self, decision: ReplanDecision) -> None:
+        """Record the alternative approaches in a revised plan as attempted."""
+        if decision.revised_plan is None:
+            return
+        for phase in decision.revised_plan.phases:
+            for task in phase.tools:
+                self.attempted_approaches.add(
+                    self._approach_key(decision.event.phase, task.tool_name)
+                )
+
     def execute_revised_plan(
         self,
         decision: ReplanDecision,
@@ -606,11 +616,7 @@ class VerificationReplanController:
             evidence_recorder=evidence_recorder,
         )
         result = executor.run(decision.revised_plan)
-        for phase in decision.revised_plan.phases:
-            for task in phase.tools:
-                self.attempted_approaches.add(
-                    self._approach_key(decision.event.phase, task.tool_name)
-                )
+        self.mark_plan_attempted(decision)
         return result
 
 
