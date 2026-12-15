@@ -26,6 +26,7 @@ from .adaptive_planner import (
     ToolTask,
     WorkflowPlan,
 )
+from .engagement_intelligence import EngagementIntelligenceRuntime
 from .spec_graph_activation import (
     DualGraphActivator,
     SpecActivation,
@@ -40,6 +41,7 @@ from .verification_replanning import (
 
 __all__ = [
     "DualGraphActivator",
+    "EngagementIntelligenceRuntime",
     "ReplanDecision",
     "SpecActivation",
     "SpecEvidenceTracker",

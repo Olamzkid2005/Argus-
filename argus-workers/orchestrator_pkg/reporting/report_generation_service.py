@@ -39,12 +39,31 @@ class ReportGenerationService:
     # Public API
     # ------------------------------------------------------------------
 
-    def generate(self, job: dict) -> dict:
+    @staticmethod
+    def _merge_intelligence(
+        report_data: dict, intelligence: dict | None
+    ) -> dict:
+        if not isinstance(intelligence, dict):
+            return report_data
+        for key in (
+            "spec_coverage",
+            "graph_intelligence",
+            "intelligence_plan",
+        ):
+            if key in intelligence:
+                report_data[key] = intelligence[key]
+        return report_data
+
+    def generate(
+        self, job: dict, *, intelligence: dict | None = None
+    ) -> dict:
         """Generate and persist the LLM report + SBOM.
 
         Args:
             job: The reporting job dict (expects keys ``scored_findings``,
                  ``synthesis``, ``target``, ``type``, ``repo_url``).
+            intelligence: Optional SPEC coverage and graph context blocks
+                produced by the engagement intelligence runtime.
 
         Returns:
             The report_data dict (may be empty if generation failed).
@@ -61,9 +80,12 @@ class ReportGenerationService:
                 "LLM client not available — skipping report generation for %s",
                 self.engagement_id,
             )
-            return {"goal_status": goal_status}
+            return self._merge_intelligence(
+                {"goal_status": goal_status}, intelligence
+            )
 
         report_data: dict = {"goal_status": goal_status}
+        report_data = self._merge_intelligence(report_data, intelligence)
         try:
             from database.repositories.report_repository import ReportRepository
             from llm_report_generator import LLMReportGenerator

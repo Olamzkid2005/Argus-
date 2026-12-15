@@ -182,6 +182,50 @@ class Orchestrator:
         self.mcp = get_mcp_server()
         self.stream = get_stream_manager()
         self._register_mcp_tools()
+        self._intelligence_runtime = None
+        try:
+            self._initialize_intelligence_runtime()
+        except Exception as intel_err:  # noqa: BLE001 - optional planning data
+            logger.warning(
+                "Engagement intelligence initialization failed (non-fatal): %s",
+                intel_err,
+            )
+
+    def _initialize_intelligence_runtime(
+        self,
+        *,
+        graph=None,
+        activation=None,
+        max_objectives: int = 5,
+    ):
+        """Initialize SPEC and dual-graph services for this engagement.
+
+        Graph and SPEC are planning/evidence services; failures leave them
+        unavailable without affecting authorization or scan execution.
+        """
+        from orchestrator_pkg.planning.adaptive_planner import (
+            AdaptiveWorkflowPlanner,
+        )
+        from orchestrator_pkg.planning.engagement_intelligence import (
+            EngagementIntelligenceRuntime,
+        )
+
+        planner = getattr(self, "_adaptive_planner", None) or (
+            AdaptiveWorkflowPlanner()
+        )
+        runtime = EngagementIntelligenceRuntime.create(
+            self.engagement_id,
+            planner,
+            graph=graph if graph is not None else getattr(self, "graph", None),
+            activation=(
+                activation
+                if activation is not None
+                else getattr(self, "_spec_activation", None)
+            ),
+            max_objectives=max_objectives,
+        )
+        self._intelligence_runtime = runtime
+        return runtime
 
     def _cleanup(self):
         """Clean up temporary sandbox directory created by ToolRunner"""
@@ -490,6 +534,16 @@ class Orchestrator:
                 save_recon_context(self.engagement_id, recon_context)
             except Exception as e:
                 logger.warning("Failed to save recon context to Redis: %s", e)
+
+        intelligence = getattr(self, "_intelligence_runtime", None)
+        if intelligence is not None:
+            try:
+                intelligence.record_recon_context(recon_context, target)
+                intelligence.record_findings(findings, target=target)
+            except Exception as intel_err:  # noqa: BLE001 - optional evidence
+                logger.debug(
+                    "Recon intelligence recording skipped: %s", intel_err
+                )
 
         slog.info("Recon complete: %d findings", findings_count)
         return {
@@ -1113,7 +1167,17 @@ class Orchestrator:
             findings_parser=_parse,
             evidence_recorder=_record_evidence,
         )
-        return executor.run(active_plan)
+        execution = executor.run(active_plan)
+        intelligence = getattr(self, "_intelligence_runtime", None)
+        if intelligence is not None:
+            try:
+                intelligence.record_execution(execution, target=target)
+            except Exception as intel_err:  # noqa: BLE001 - evidence is non-fatal
+                logger.debug(
+                    "Adaptive execution intelligence recording skipped: %s",
+                    intel_err,
+                )
+        return execution
 
     def run_scan(self, job: dict) -> dict:
         slog = ScanLogger("orchestrator", engagement_id=self.engagement_id)
@@ -1161,6 +1225,33 @@ class Orchestrator:
             self._adaptive_plan = AdaptiveWorkflowPlanner.deduplicate_tools(
                 self._adaptive_plan
             )
+            # Wire SPEC objectives and dual-graph hints into the real plan.
+            # These are planning data only; the executor still enforces the
+            # authoritative policy and scope checks for every task.
+            intelligence = getattr(self, "_intelligence_runtime", None)
+            if intelligence is not None:
+                try:
+                    intelligence.planner = self._adaptive_planner
+                    scan_target = (
+                        str(targets[0])
+                        if targets
+                        else str(getattr(recon_context, "target_url", "") or "")
+                    )
+                    self._adaptive_plan = intelligence.prepare_plan(
+                        self._adaptive_plan,
+                        target=scan_target,
+                        recon_context=recon_context,
+                        objective_ids=job.get("spec_objective_ids"),
+                        max_objectives=job.get("spec_max_objectives"),
+                    )
+                    self._intelligence_plan = dict(
+                        intelligence.last_plan_context
+                    )
+                except Exception as intel_err:  # noqa: BLE001 - planning is non-fatal
+                    logger.warning(
+                        "SPEC/graph planning integration failed (non-fatal): %s",
+                        intel_err,
+                    )
             # Phase 7/10: annotate steps that repeat completed work in the
             # recorded history. This is planning guidance only; it cannot
             # authorize, widen scope or remove a step, and an unverified prior
@@ -1419,6 +1510,18 @@ class Orchestrator:
                 slog.warning(
                     "Auto-verification dispatch failed (non-fatal): %s", e
                 )
+
+        intelligence = getattr(self, "_intelligence_runtime", None)
+        if intelligence is not None:
+            try:
+                scan_target = (
+                    str(targets[0])
+                    if targets
+                    else str(getattr(recon_context, "target_url", "") or "")
+                )
+                intelligence.record_findings(findings, target=scan_target)
+            except Exception as intel_err:  # noqa: BLE001 - evidence is non-fatal
+                logger.debug("Scan intelligence recording skipped: %s", intel_err)
 
         slog.tool_complete(
             "orchestrator.run_scan", success=True, findings=findings_count
@@ -2303,7 +2406,24 @@ class Orchestrator:
             llm_client=self.llm_client,
             llm_model=LLM_AGENT_MODEL,
         )
-        report_data = report_svc.generate(job)
+        intelligence_snapshot = None
+        intelligence = getattr(self, "_intelligence_runtime", None)
+        if intelligence is not None:
+            try:
+                intelligence_snapshot = intelligence.reporting_snapshot(
+                    target=str(job.get("target") or "")
+                )
+            except Exception as intel_err:  # noqa: BLE001 - reporting is non-fatal
+                logger.warning(
+                    "Intelligence report snapshot failed (non-fatal): %s",
+                    intel_err,
+                )
+        if intelligence_snapshot is not None:
+            report_data = report_svc.generate(
+                job, intelligence=intelligence_snapshot
+            )
+        else:
+            report_data = report_svc.generate(job)
 
         # ── 2. TargetProfileService — target profile upsert ──
         profile_svc = TargetProfileService(
@@ -2890,6 +3010,17 @@ class Orchestrator:
                 self.engagement_id,
                 f"HTTP-based verification confirmed {verified_count} finding(s)",
             )
+
+        intelligence = getattr(self, "_intelligence_runtime", None)
+        if intelligence is not None:
+            try:
+                intelligence.record_findings(
+                    findings, target=str(job.get("target") or "")
+                )
+            except Exception as intel_err:  # noqa: BLE001 - evidence is non-fatal
+                logger.debug(
+                    "Verification intelligence recording skipped: %s", intel_err
+                )
 
         logger.info(
             "Verification: %d/%d HTTP-verified, %d pending Playwright (threshold=%d, max=%d)",

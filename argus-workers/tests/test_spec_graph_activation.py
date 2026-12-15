@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import copy
+import time
 import uuid
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from models.recon_context import ReconContext
 from orchestrator_pkg.planning.adaptive_planner import (
     TestingPhase,
     ToolTask,
@@ -462,6 +466,208 @@ def test_graph_state_persists_and_restores_in_new_activator_instance():
     assert any(n["id"] == finding["id"] for n in context["investigation_nodes"])
     assert context["suggested_objective_ids"] == [SQLI]
     assert len(context["investigation_edges"]) >= 1
+
+
+# ── Orchestrator runtime integration ───────────────────────────────────
+
+TARGET = "https://app.example.com"
+
+
+class _RecordingRunner:
+    def __init__(self):
+        self.calls = []
+
+    def run(self, tool_name, args, timeout=180):
+        self.calls.append((tool_name, list(args)))
+        return {
+            "status": "success",
+            "stdout": "ok",
+            "stderr": "",
+            "exit_code": 0,
+        }
+
+
+def _runtime_orchestrator(engagement, graph, activation, runner):
+    from orchestrator_pkg.orchestrator import Orchestrator
+    from runtime.engagement_policy import clear_policy_cache
+
+    clear_policy_cache()
+    orch = object.__new__(Orchestrator)
+    orch.engagement_id = engagement
+    orch.start_time = time.time()
+    orch.trace_id = None
+    orch.logger = MagicMock()
+    orch.finding_repo = None
+    orch.llm_client = None
+    orch.llm_payload_generator = None
+    orch.bug_bounty_mode = False
+    orch.state = None
+    orch.allowed_targets = [TARGET]
+    orch._check_timeout = MagicMock()
+    orch._save_findings = MagicMock(return_value=0)
+    orch._maybe_run_browser_scanner = MagicMock(return_value=[])
+    orch._run_deterministic_pipeline = MagicMock(return_value=[])
+    orch.run_verification = MagicMock(return_value={"findings_to_verify": 0})
+    orch._normalize_finding = lambda raw, tool: {**raw, "source_tool": tool}
+    orch.tool_runner = runner
+    orch.parser = MagicMock()
+    orch.parser.parse.return_value = []
+    orch.normalizer = MagicMock()
+    orch._execution_engine = None
+    orch._intelligence_runtime = None
+    Orchestrator._initialize_intelligence_runtime(
+        orch,
+        graph=graph,
+        activation=activation,
+        max_objectives=1,
+    )
+    return orch
+
+
+def _run_scan(orch, monkeypatch, parser_findings=None):
+    from orchestrator_pkg.orchestrator import Orchestrator
+    from runtime import pre_gate
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("no database in test")
+
+    monkeypatch.setattr(pre_gate, "run_pre_gate", _boom)
+    if parser_findings is not None:
+        orch.parser.parse.return_value = parser_findings
+    job = {
+        "type": "scan",
+        "targets": [TARGET],
+        "target": TARGET,
+        "budget": {"max_tasks": 4},
+        "recon_context": ReconContext(target_url=TARGET),
+        "scan_mode": "deterministic",
+        "adaptive_execution": True,
+        "adaptive_runner": orch.tool_runner,
+        "spec_max_objectives": 1,
+        "aggressiveness": "moderate",
+        "auth_config": {},
+    }
+    with (
+        patch("orchestrator_pkg.custom_rules.CustomRulesService"),
+        patch("orchestrator_pkg.orchestrator.ScanLogger"),
+        patch("orchestrator_pkg.orchestrator.emit_thinking"),
+        patch("feature_flags.is_enabled", return_value=False),
+        patch(
+            "orchestrator_pkg.engagement.EngagementService.load_scope_config",
+            return_value=None,
+        ),
+    ):
+        return Orchestrator.run_scan(orch, job)
+
+
+def test_orchestrator_runtime_uses_graph_hint_and_spec_to_drive_execution(
+    spec_service, monkeypatch
+):
+    from orchestrator_pkg.orchestrator import Orchestrator
+    from runtime.engagement_policy import clear_policy_cache
+
+    monkeypatch.setattr(
+        "runtime.engagement_policy._read_policy_document",
+        lambda _engagement_id: {
+            "schema_version": 1,
+            "targets": {"authorized_domains": ["app.example.com"]},
+        },
+    )
+    monkeypatch.setattr(
+        "tools.scope_validator.build_execution_scope_validator",
+        lambda _engagement_id: SimpleNamespace(
+            validate_target=lambda _target: None
+        ),
+    )
+    clear_policy_cache()
+
+    # Baseline: SPEC objectives are enabled, but the graph has no hypothesis.
+    baseline_runner = _RecordingRunner()
+    baseline_orch = _runtime_orchestrator(
+        "eng-spec-runtime-baseline",
+        FakeGraph(),
+        SpecActivation(spec_service),
+        baseline_runner,
+    )
+    baseline_result = _run_scan(baseline_orch, monkeypatch)
+    assert baseline_result["status"] == "completed"
+    assert baseline_runner.calls
+    baseline_first_tool = baseline_runner.calls[0][0]
+    assert baseline_first_tool == "ai-surface"
+
+    # Graph hypothesis suggests SQL injection; SPEC selects that objective
+    # first and the real adaptive executor runs its mapped tool.
+    graph = FakeGraph()
+    activator = DualGraphActivator(graph, "eng-spec-runtime-graph")
+    activator.record_hypothesis(
+        "h-sqli",
+        "The search parameter may be vulnerable to SQL injection",
+        suggested_objective_ids=[SQLI],
+        evidence_refs=["evidence:h-sqli"],
+    )
+    graph_runner = _RecordingRunner()
+    activation = SpecActivation(spec_service)
+    graph_orch = _runtime_orchestrator(
+        "eng-spec-runtime-graph", graph, activation, graph_runner
+    )
+    finding = {
+        "id": "f-sqli-1",
+        "type": "SQL_INJECTION",
+        "severity": "HIGH",
+        "endpoint": TARGET,
+        "title": "SQL injection in search parameter",
+        "evidence_refs": ["artifact:sqli-proof"],
+    }
+    result = _run_scan(graph_orch, monkeypatch, parser_findings=[finding])
+    assert result["status"] == "completed"
+    assert any(
+        phase.objective_id == SQLI for phase in graph_orch._adaptive_plan.phases
+    )
+    assert graph_orch._intelligence_plan["spec_objective_ids"][0] == SQLI
+    assert graph_orch._intelligence_plan["graph_suggested_objective_ids"] == [SQLI]
+    assert graph_runner.calls
+    assert graph_runner.calls[0][0] == "llm_polyglot"
+    assert graph_runner.calls[0][0] != baseline_first_tool
+
+    runtime = graph_orch._intelligence_runtime
+    assert any(
+        execution.tool_name == "llm_polyglot"
+        for execution in runtime.tracker.executions
+    )
+    assert any(f.id == "f-sqli-1" for f in runtime.tracker.findings)
+    context = activator.query_for_planner()
+    assert any(asset["canonical_key"] == TARGET for asset in context["assets"])
+    assert context["findings"]
+    assert context["suggested_objective_ids"] == [SQLI]
+
+    snapshot = runtime.reporting_snapshot(target=TARGET)
+    assert snapshot["spec_coverage"]["available"] is True
+    assert snapshot["spec_coverage"]["taxonomy_ids"]
+    assert any(
+        record["objective_id"] == SQLI
+        for record in snapshot["spec_coverage"]["objectives"]
+    )
+    assert snapshot["graph_intelligence"]["available"] is True
+    assert snapshot["graph_intelligence"]["suggested_objective_ids"] == [SQLI]
+    assert snapshot["graph_intelligence"]["finding_count"] >= 1
+
+    # The reporting phase persists the same SPEC and graph data in its report.
+    with (
+        patch("orchestrator_pkg.reporting.TargetProfileService"),
+        patch(
+            "orchestrator_pkg.reporting.goal_status.goal_report",
+            return_value={"summary": "stub", "goals": []},
+        ),
+        patch("orchestrator_pkg.orchestrator.emit_thinking"),
+    ):
+        report = Orchestrator.run_reporting(graph_orch, {"target": TARGET})
+    report_data = report["report"]
+    assert report_data["spec_coverage"]["available"] is True
+    assert any(
+        record["objective_id"] == SQLI
+        for record in report_data["spec_coverage"]["objectives"]
+    )
+    assert report_data["graph_intelligence"]["suggested_objective_ids"] == [SQLI]
 
 
 # ── Real PostgreSQL persistence test ────────────────────────────────────
