@@ -24,6 +24,12 @@ def cmd_resume(args: argparse.Namespace) -> int:
         argus resume <engagement_id> --db assessments.db
     """
     engagement_id = args.engagement_id
+    if getattr(args, "postgres", False):
+        if getattr(args, "local", False) or getattr(args, "db", None):
+            logger.error("--postgres cannot be combined with --local or --db")
+            return 1
+        return _cmd_resume_postgres(args)
+
     db_path = local_mode._apply_local_mode(getattr(args, "local", False), getattr(args, "db", None))
 
     # Load checkpoint
@@ -197,3 +203,167 @@ def cmd_resume(args: argparse.Namespace) -> int:
             os.environ["DATABASE_URL"] = old_db_url
         if "ARGUS_LOCAL_MODE" in os.environ:
             del os.environ["ARGUS_LOCAL_MODE"]
+
+
+def _cmd_resume_postgres(args: argparse.Namespace) -> int:
+    """Resume a PostgreSQL-backed engagement through the shared resume service."""
+    if not os.getenv("DATABASE_URL"):
+        logger.error("DATABASE_URL is required for --postgres resume")
+        return 1
+
+    from checkpoint_manager import CheckpointManager
+    from database.repositories.engagement_repository import EngagementRepository
+    from database.repositories.finding_repository import FindingRepository
+    from runtime.engagement_resume import (
+        PostgresEngagementResumeService,
+        ResumeRefused,
+    )
+
+    engagement_id = args.engagement_id
+    service = PostgresEngagementResumeService(
+        engagement_repo=EngagementRepository(),
+        finding_repo=FindingRepository(),
+        checkpoint_manager=CheckpointManager(),
+    )
+    try:
+        state = service.resume(engagement_id)
+    except ResumeRefused as exc:
+        logger.error("PostgreSQL resume refused (%s): %s", exc.code, exc.reason)
+        return 1
+
+    if not state.can_resume:
+        logger.info(
+            "Engagement %s cannot resume: %s",
+            engagement_id[:8],
+            state.reason or "nothing to resume",
+        )
+        return 0
+
+    from orchestrator_pkg.orchestrator import Orchestrator
+
+    cp_mgr = CheckpointManager()
+    eng_repo = EngagementRepository()
+    finding_repo = FindingRepository()
+    target = state.target
+    trace_id = state.progress.get("trace_id") or str(uuid.uuid4())
+    aggressiveness = (
+        state.progress.get("aggressiveness")
+        or state.configuration.get("aggressiveness")
+        or "moderate"
+    )
+    output_format = (
+        state.progress.get("format")
+        or state.configuration.get("output_format")
+        or "json"
+    )
+    phase_results = list(state.progress.get("phase_results") or [])
+    remaining_phases = list(state.remaining_phases)
+
+    expected_phases: list[str] = []
+    for row in phase_results:
+        name = str(row.get("phase") or "")
+        if name and name != "authorization" and name not in expected_phases:
+            expected_phases.append(name)
+    for name in remaining_phases:
+        if name not in expected_phases:
+            expected_phases.append(name)
+    if "report" not in expected_phases:
+        expected_phases.append("report")
+
+    logger.info(
+        "Resuming PostgreSQL engagement %s from phase '%s'",
+        engagement_id[:8],
+        (state.checkpoint or {}).get("phase", ""),
+    )
+
+    orch = Orchestrator(engagement_id=engagement_id, trace_id=trace_id)
+    orch.engagement_repo = eng_repo
+    orch.finding_repo = finding_repo
+
+    try:
+        from assessment_outcome import (
+            MISSING_DEGRADATION_LEDGER,
+            decide_outcome,
+            degradation_ledger,
+            llm_degradation,
+            record_tool_unavailability,
+            restore_degradation_ledger,
+        )
+
+        raw_ledger = state.progress.get("degradation_ledger")
+        if raw_ledger is None:
+            raw_ledger = MISSING_DEGRADATION_LEDGER
+        restore_degradation_ledger(engagement_id, raw_ledger)
+        missing_tools = local_mode._run_startup_health_check() or []
+        record_tool_unavailability(missing_tools, engagement_id=engagement_id)
+
+        persistence_failures: list[str] = []
+        exit_code, phase_results = local_mode._run_phases(
+            orch,
+            target,
+            engagement_id=engagement_id,
+            finding_repo=finding_repo,
+            aggressiveness=aggressiveness,
+            output_format=output_format,
+            phases=remaining_phases,
+            phase_results=phase_results,
+            cp_mgr=cp_mgr,
+            llm_refine=getattr(args, "llm_refine", False),
+            trace_id=trace_id,
+            eng_repo=eng_repo,
+            verify_scope_reference=True,
+            expected_phases=expected_phases,
+            persistence_failures=persistence_failures,
+        )
+
+        if exit_code != 0:
+            refused = exit_code == 2
+            outcome = decide_outcome(
+                authorized=not refused,
+                execution_failed=not refused,
+                phase_results=phase_results,
+                expected_phases=expected_phases,
+                llm=llm_degradation(),
+                missing_tools=missing_tools,
+                degradation_ledger=degradation_ledger(engagement_id),
+                persistence_ok=not persistence_failures,
+            )
+            outcome = local_mode._mark_persistence_failure(outcome, persistence_failures)
+            outcome = local_mode._finalize_outcome(eng_repo, engagement_id, outcome)
+            details = "; ".join(item.get("detail", "") for item in outcome.limitations)
+            logger.error("Resume outcome: %s — %s", outcome.status.value, details)
+            return outcome.exit_code
+
+        findings, _total = finding_repo.get_findings_by_engagement(
+            engagement_id, limit=1000
+        )
+        outcome = decide_outcome(
+            phase_results=phase_results,
+            expected_phases=expected_phases,
+            findings=findings,
+            llm=llm_degradation(),
+            missing_tools=missing_tools,
+            degradation_ledger=degradation_ledger(engagement_id),
+            persistence_ok=not persistence_failures,
+        )
+        outcome = local_mode._mark_persistence_failure(outcome, persistence_failures)
+
+        coverage_ok = local_mode._store_coverage_report(orch, eng_repo, engagement_id)
+        outcome = local_mode._finalize_outcome(
+            eng_repo, engagement_id, outcome, coverage_ok=coverage_ok
+        )
+
+        local_mode._output_results(
+            engagement_id, target, finding_repo, args.output, outcome=outcome
+        )
+
+        try:
+            cp_mgr.delete_checkpoints(engagement_id)
+        except Exception:
+            logger.debug("Checkpoint cleanup failed", exc_info=True)
+
+        logger.info("Resume complete (outcome=%s)", outcome.status.value)
+        return outcome.exit_code
+
+    finally:
+        cp_mgr.close() if hasattr(cp_mgr, "close") else None

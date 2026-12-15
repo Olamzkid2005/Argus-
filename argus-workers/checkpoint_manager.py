@@ -135,6 +135,43 @@ class CheckpointManager:
             if conn:
                 get_db().release_connection(conn)
 
+    def load_latest_phase_checkpoint(self, engagement_id: str) -> dict | None:
+        """Load the newest *phase* checkpoint, ignoring per-tool checkpoints.
+
+        Tool checkpoints use ``phase:tool`` and carry tool output, not the
+        resumable phase payload. Ordering every checkpoint together meant a
+        tool checkpoint written after the phase could hide the phase state a
+        PostgreSQL resume needs.
+        """
+        conn = None
+        cursor = None
+        try:
+            conn = get_db().get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute(
+                """
+                SELECT id, engagement_id, phase, data, created_at
+                FROM checkpoints
+                WHERE engagement_id = %s
+                  AND phase NOT LIKE %s
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (engagement_id, "%:%"),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+        except Exception as e:
+            logger.error(
+                "Failed to load phase checkpoint for %s: %s", engagement_id, e
+            )
+            raise
+        finally:
+            if cursor:
+                cursor.close()
+            if conn:
+                get_db().release_connection(conn)
+
     def has_checkpoint(self, engagement_id: str) -> bool:
         """
         Check if checkpoint exists for engagement

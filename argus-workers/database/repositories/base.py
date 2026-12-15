@@ -27,6 +27,7 @@ ALLOWED_COLUMNS = {
         "authorization",
         "authorized_scope",
         "rate_limit_config",
+        "metadata",
     ],
     "users": ["name", "role", "updated_at", "last_login_at"],
     "findings": ["verified", "fp_likelihood", "updated_at", "severity"],

@@ -228,6 +228,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="SQLite database path",
     )
     resume_parser.add_argument(
+        "--postgres", action="store_true",
+        help="Resume a PostgreSQL-backed engagement using DATABASE_URL",
+    )
+    resume_parser.add_argument(
         "--output", "-o",
         default=None,
         help="Output results to file (JSON)",

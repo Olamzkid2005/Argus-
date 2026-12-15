@@ -1,0 +1,68 @@
+# Argus Runtime Hardening Programme
+
+This document records the implemented behavior and verification evidence for the
+12 runtime-hardening workstreams. Only executed tests are listed.
+
+## P0.1 — AEE policy bypass
+
+- `runtime.engagement_policy.evaluate_execution_gate(..., use_cache=False)` is
+  now called immediately before AEE tool/service execution and script rechecks.
+- `AEEManager` and AEE tools require engagement and task identity; AEE records
+  created without an engagement fail closed.
+- Regression tests: `tests/test_aee_policy_gate.py` (10 passed); related suite
+  `tests/test_aee_policy_gate.py tests/test_aee_policy_recheck.py
+  tests/test_engagement_policy_enforcement.py tests/test_aee_agent_integration.py`
+  (68 passed). Ruff passed on changed files.
+
+## P0.2 — Report-time verification gate
+
+- Added `reporting/verification_gate.py` as the single reporting boundary. It
+  reuses the existing verification provenance contract and classifies findings
+  as verified, partially verified, unverified, inconclusive or rejected.
+- It validates finding identity, evidence references, verification outcome,
+  result freshness and conflicts; it never upgrades an unverified finding.
+- Wired into HTML, PDF, CLI JSON/Markdown/HTML/PDF, compliance reports, LLM
+  report generation and Celery report tasks.
+- Regression tests: `tests/test_report_verification_gate.py` (17 passed);
+  reporting paths `tests/test_report_verification_gate.py
+  tests/test_html_report.py tests/test_pdf_report.py tests/test_exporter.py
+  tests/test_cli.py tests/test_cli_compliance.py
+  tests/test_llm_report_generator.py tests/test_report_generation_service.py
+  tests/test_compliance_reporting.py` (216 passed).
+
+## P0.3 — Broken `increment_counter`
+
+- Added `metrics/counters.py` with atomic tagged counter upsert, validation,
+  `MetricPersistenceError` and `get_counter`.
+- PostgreSQL uses migration `056_metric_counters.sql` with an atomic
+  `INSERT ... ON CONFLICT ... DO UPDATE`; SQLite uses `BEGIN IMMEDIATE` plus
+  busy timeout.
+- Regression tests: `tests/test_metric_counters.py` (11 passed), including a
+  real PostgreSQL backend test via pgserver and subprocess restart/concurrency
+  tests.
+
+## P1.1 — PostgreSQL engagement resumption
+
+- Added `runtime/engagement_resume.py`: restores engagement identity,
+  configuration, scope, objectives, phase progress, task states, planner state,
+  checkpoint references, finding/evidence references, verification result IDs
+  and recovery metadata from PostgreSQL tables.
+- Authorization is re-resolved before resume; changed/invalid scope, target
+  outside scope, expired policy and policy denials refuse resume without state
+  changes.
+- Resume writes (`status='running'`, `resumed_at`, `metadata` recovery record)
+  run in one `SELECT ... FOR UPDATE` transaction so an interrupted write rolls
+  back completely.
+- `CheckpointManager.load_latest_phase_checkpoint` ignores `phase:tool`
+  checkpoints; `cli resume --postgres` uses the service.
+- Fixed `EngagementRepository.create` to adapt JSON scope dictionaries and
+  added `metadata` to the `engagements` allowlist.
+- Regression tests: `tests/test_postgres_engagement_resume.py` (4 passed) using
+  a real PostgreSQL server, including resumption in a fresh subprocess,
+  authorization/policy refusal and an atomic persistence-failure simulation.
+- Existing resume regressions: `tests/test_resume_scope_authorization.py
+  tests/test_phase123_resume_integrity.py` passed.
+
+No PostgreSQL migration was needed for P1.1: state uses existing
+`engagements.metadata`, `engagements.resumed_at`, `checkpoints`, `findings` and
+`verification_results` from migrations 001, 022, 043, 044 and 048.
