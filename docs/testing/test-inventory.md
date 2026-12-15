@@ -24,7 +24,7 @@ to the module total.
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
 | `orchestrator` | 93 | `make test-orchestrator` | `group_orchestrator` |
-| `agent` | 70 | `make test-agent` | `group_agent` |
+| `agent` | 69 | `make test-agent` | `group_agent` |
 | `swarm` | 11 | `make test-swarm` | `group_swarm` |
 | `workers` | 88 | `make test-workers` | `group_workers` |
 | `tools` | 130 | `make test-tools` | `group_tools` |
@@ -33,7 +33,7 @@ to the module total.
 | `intelligence` | 82 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 86 | `make test-scanning` | `group_scanning` |
-| `security` | 94 | `make test-security` | `group_security` |
+| `security` | 93 | `make test-security` | `group_security` |
 | `reporting` | 35 | `make test-reporting` | `group_reporting` |
 | `continuity` | 60 | `make test-continuity` | `group_continuity` |
 | `integration` | 34 | `make test-integration` | `group_integration` |
@@ -194,7 +194,6 @@ to the module total.
 - `tests/test_opencode_agents.py`
 - `tests/test_phase11_cross_redactor_guard.py`
 - `tests/test_phase11_memory_retrieval_guard.py`
-- `tests/test_phase11_pa_cold_reader_integration.py`
 - `tests/test_phase11_redaction_boundaries.py`
 - `tests/test_phase7_wiring.py`
 - `tests/test_react_agent.py`
@@ -805,7 +804,6 @@ to the module total.
 - `tests/test_persisted_scope_parser.py`
 - `tests/test_phase11_cross_redactor_guard.py`
 - `tests/test_phase11_memory_retrieval_guard.py`
-- `tests/test_phase11_pa_cold_reader_integration.py`
 - `tests/test_phase11_pregate_visibility.py`
 - `tests/test_phase11_redaction_boundaries.py`
 - `tests/test_phase4_cli_scope_memory_commands.py`
@@ -921,13 +919,13 @@ to the module total.
 - `tests/test_phase11_durable_emission_dedup.py` — needs PostgreSQL
 - `tests/test_phase11_memory_retrieval_guard.py`
 - `tests/test_phase11_observation_reader.py`
-- `tests/test_phase11_pa_cold_reader_integration.py`
 - `tests/test_phase11_redaction_boundaries.py`
 - `tests/test_phase123_resume_integrity.py`
 - `tests/test_phase4_cli_scope_memory_commands.py`
 - `tests/test_phase7_wiring.py`
 - `tests/test_postgres_engagement_resume.py`
 - `tests/test_pre_gate.py`
+- `tests/test_resume_lease_guard.py`
 - `tests/test_resume_scope_authorization.py`
 - `tests/test_run_engagement.py`
 - `tests/test_session_store.py`
