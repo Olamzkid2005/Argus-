@@ -310,6 +310,78 @@ def test_react_agent_automatically_compacts_before_window_limit(tmp_path):
     assert persisted.objective == "Assess target"
 
 
+def test_repeated_compaction_with_engagement_state_reads_new_observations(
+    tmp_path, monkeypatch
+):
+    import agent.react_agent as react_agent_module
+
+    monkeypatch.setattr(
+        react_agent_module,
+        "_ff_enabled",
+        lambda name, default=False: name == "ENGAGEMENT_STATE",
+    )
+    observations = [
+        {
+            "role": "observation",
+            "content": f"old observation {i} " + "A" * 1800,
+            "data": {},
+            "timestamp": float(i),
+        }
+        for i in range(3)
+    ]
+    state = SimpleNamespace(observations=observations, findings=[])
+
+    agent = object.__new__(ReActAgent)
+    agent.engagement_id = "eng-react-state"
+    agent.history = []
+    agent.engagement_state = state
+    agent.continuity_context = ""
+    agent._phase = "scanning"
+    agent._task_objective = "Assess target"
+    agent._compaction_state = {
+        "authorized_scope": {"allowed_targets": ["https://example.test"]},
+        "policy_constraints": {"approval_required": True},
+    }
+    agent._context_compaction_manager = ContextCompactionManager(
+        "eng-react-state",
+        max_context_tokens=500,
+        trigger_ratio=0.75,
+        store_dir=tmp_path,
+    )
+    agent._compacted_context_summary = ""
+    agent._last_compaction_error = ""
+
+    assert agent._maybe_compact_context("Assess target") is True
+    assert agent._context_compaction_manager.load().compaction_count == 1
+    first_summary = agent._compacted_context_summary
+    assert len(agent.history) == 1
+
+    marker = "NEW-CANONICAL-OBSERVATION: port 8443 exposed after compaction"
+    state.observations.append(
+        {
+            "role": "observation",
+            "content": marker + " " + "B" * 500,
+            "data": {},
+            "timestamp": 99.0,
+        }
+    )
+
+    assert agent._maybe_compact_context("Assess target") is True
+    second_summary = agent._compacted_context_summary
+    persisted = agent._context_compaction_manager.load()
+    assert persisted.compaction_count == 2
+    assert first_summary != second_summary
+    assert marker in second_summary
+    assert marker not in first_summary
+    assert persisted.tool_results
+    assert any(
+        marker in str(item.get("content_summary", ""))
+        for item in persisted.tool_results
+        if isinstance(item, dict)
+    )
+    assert agent.history[0]["data"]["compaction_count"] == 2
+
+
 def test_react_agent_compaction_failure_is_recorded_and_history_kept(
     tmp_path, monkeypatch
 ):

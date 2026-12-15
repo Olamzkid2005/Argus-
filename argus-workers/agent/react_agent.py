@@ -1004,10 +1004,23 @@ class ReActAgent:
                 max_context_tokens=LLM_AGENT_CONTEXT_MAX_TOKENS,
             )
         manager = self._context_compaction_manager
-        entries = list(self.history)
-        if not entries and getattr(self, "engagement_state", None) is not None:
-            observations = getattr(self.engagement_state, "observations", None)
-            if isinstance(observations, list):
+        engagement_state = getattr(self, "engagement_state", None)
+        observations = getattr(engagement_state, "observations", None)
+        if (
+            _ff_enabled("ENGAGEMENT_STATE", default=False)
+            and engagement_state is not None
+            and isinstance(observations, list)
+        ):
+            # Canonical observations are the source of truth whenever the
+            # flag is enabled. The first compaction replaces ``history`` with a
+            # one-entry summary, so falling back to ``history`` here would make
+            # every later compaction ignore newly recorded observations.
+            entries = list(observations)
+        else:
+            entries = list(self.history)
+            if not entries and engagement_state is not None and isinstance(
+                observations, list
+            ):
                 entries = list(observations)
         if not manager.should_compact(entries, extra_text=self.continuity_context):
             return False
