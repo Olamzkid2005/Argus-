@@ -104,6 +104,7 @@ class TestingPhase:
     tools: list[ToolTask] = field(default_factory=list)
     triggers: list[str] = field(default_factory=list)
     depends_on: list[str] = field(default_factory=list)
+    objective_id: str = ""
 
 
 @dataclass

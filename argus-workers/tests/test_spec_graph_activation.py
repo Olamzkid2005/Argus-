@@ -1,0 +1,556 @@
+"""P2.4 — SPEC and dual-graph intelligence drive real planning safely."""
+
+from __future__ import annotations
+
+import copy
+import uuid
+
+import pytest
+
+from orchestrator_pkg.planning.adaptive_planner import (
+    TestingPhase,
+    ToolTask,
+    WorkflowPlan,
+)
+from orchestrator_pkg.planning.spec_graph_activation import (
+    DualGraphActivator,
+    SpecActivation,
+    SpecEvidenceTracker,
+)
+from security_coverage.evidence import CoverageEvidence
+
+SQLI = "WEB.INJECTION.SQL_INJECTION"
+
+
+@pytest.fixture(scope="module")
+def spec_service():
+    from security_coverage.service import CoverageService
+
+    return CoverageService.load(availability=lambda _name: True)
+
+
+class FakeGraph:
+    """In-memory stand-in for the dispatcher-owned graph port."""
+
+    def __init__(self):
+        self.assets = {}
+        self.nodes = {}
+        self.edges = []
+        self.anchors = []
+        self.repository = self
+
+    def ensure_asset(
+        self,
+        canonical_key,
+        asset_type,
+        *,
+        display_value=None,
+        scope_id=None,
+        metadata=None,
+        tenant_id=None,
+    ):
+        key = (scope_id, canonical_key, asset_type)
+        existing = self.assets.get(key)
+        asset_id = existing["id"] if existing else uuid.uuid4().hex
+        row = {
+            "id": asset_id,
+            "canonical_key": canonical_key,
+            "asset_type": asset_type,
+            "display_value": display_value or canonical_key,
+            "scope_id": scope_id,
+            "metadata": copy.deepcopy(metadata or {}),
+            "tenant_id": tenant_id,
+        }
+        self.assets[key] = row
+        return copy.deepcopy(row)
+
+    def find_asset_by_identity(self, canonical_key, asset_type, *, scope_id=None):
+        row = self.assets.get((scope_id, canonical_key, asset_type))
+        return copy.deepcopy(row) if row else None
+
+    def find_assets_for_scope(self, scope_id, *, limit=1000):
+        return [
+            copy.deepcopy(row)
+            for (s, _, _), row in self.assets.items()
+            if s == scope_id
+        ][:limit]
+
+    def create_node(
+        self,
+        engagement_id,
+        kind,
+        *,
+        payload=None,
+        state=None,
+        priority=0,
+        owner=None,
+        origin=None,
+    ):
+        node_id = uuid.uuid4().hex
+        row = {
+            "id": node_id,
+            "engagement_id": engagement_id,
+            "kind": kind,
+            "payload": copy.deepcopy(payload or {}),
+            "state": state or "open",
+            "priority": priority,
+            "owner": owner,
+            "origin": origin,
+        }
+        self.nodes[node_id] = row
+        return copy.deepcopy(row)
+
+    def find_nodes_by_engagement(
+        self, engagement_id, *, kind=None, state=None, limit=1000, offset=0
+    ):
+        rows = [
+            copy.deepcopy(n)
+            for n in self.nodes.values()
+            if n["engagement_id"] == engagement_id
+            and (kind is None or n["kind"] == kind)
+            and (state is None or n["state"] == state)
+        ]
+        return rows[offset : offset + limit]
+
+    def attach_edge(
+        self, engagement_id, source_node_id, target_node_id, *, edge_type="related"
+    ):
+        for node_id in (source_node_id, target_node_id):
+            node = self.nodes.get(node_id)
+            if node is None or node["engagement_id"] != engagement_id:
+                raise ValueError("edge endpoints must belong to the engagement")
+        row = {
+            "id": uuid.uuid4().hex,
+            "engagement_id": engagement_id,
+            "source_node_id": source_node_id,
+            "target_node_id": target_node_id,
+            "edge_type": edge_type,
+        }
+        self.edges.append(row)
+        return row
+
+    def find_edges_for_engagement(
+        self,
+        engagement_id,
+        *,
+        source_node_id=None,
+        target_node_id=None,
+        edge_type=None,
+        limit=2000,
+    ):
+        return [
+            copy.deepcopy(e)
+            for e in self.edges
+            if e["engagement_id"] == engagement_id
+            and (source_node_id is None or e["source_node_id"] == source_node_id)
+            and (target_node_id is None or e["target_node_id"] == target_node_id)
+            and (edge_type is None or e["edge_type"] == edge_type)
+        ][:limit]
+
+    def attach_anchor(self, node_id, asset_id, *, role="related"):
+        row = {"node_id": node_id, "asset_id": asset_id, "role": role}
+        self.anchors.append(row)
+        return row
+
+
+def _empty_evidence(target_kinds=("web",)):
+    return CoverageEvidence(
+        engagement_id="eng-spec", target="https://example.test", target_kinds=target_kinds
+    )
+
+
+def test_spec_selects_applicable_outstanding_objectives_and_associates_tools(
+    spec_service,
+):
+    activation = SpecActivation(spec_service)
+    selected = activation.select_objectives(_empty_evidence(), max_objectives=100)
+    ids = [item["objective_id"] for item in selected]
+    assert SQLI in ids
+    # Unsupported objectives are not selected as executable work.
+    assert all(
+        item["availability"] in {"supported", "partial"} for item in selected
+    )
+    assert all(item["applicable"] and item["in_scope"] for item in selected)
+
+    plan = activation.build_plan(
+        _empty_evidence(), target="https://example.test", max_objectives=100
+    )
+    assert plan.phases
+    assert len(plan.phases) == len(selected)
+    sqli_phase = next(p for p in plan.phases if p.name == SQLI)
+    assert sqli_phase.objective_id == SQLI
+    tools = [t.tool_name for t in sqli_phase.tools]
+    assert "sqlmap" in tools
+    assert all(t.objective_id == SQLI for t in sqli_phase.tools)
+    assert all(t.args_template == ["{target}"] for t in sqli_phase.tools)
+
+
+def test_graph_hypothesis_influences_spec_objective_selection_and_prioritization(
+    spec_service,
+):
+    activation = SpecActivation(spec_service)
+    evidence = _empty_evidence()
+    baseline = activation.select_objectives(evidence, max_objectives=10)
+    baseline_ids = [item["objective_id"] for item in baseline]
+    target = baseline_ids[-1]
+    graph_context = {
+        "hypotheses": [
+            {
+                "hypothesis_id": "h-1",
+                "verification_state": "unverified",
+                "suggested_objective_ids": [target],
+            }
+        ]
+    }
+    ordered = activation.select_objectives(
+        evidence, max_objectives=10, graph_context=graph_context
+    )
+    assert [item["objective_id"] for item in ordered][0] == target
+
+    plan = activation.build_plan(evidence, max_objectives=3)
+    second = plan.phases[1]
+    prioritized = activation.build_plan(
+        evidence,
+        max_objectives=3,
+        graph_context={
+            "suggested_objective_ids": [second.objective_id],
+            "hypotheses": [
+                {
+                    "verification_state": "unverified",
+                    "suggested_objective_ids": [second.objective_id],
+                }
+            ],
+        },
+    )
+    assert prioritized.phases[0].objective_id == second.objective_id
+
+
+def test_spec_tool_execution_alone_is_not_objective_completion(spec_service):
+    tracker = SpecEvidenceTracker(spec_service, "eng-spec")
+    tracker.record_execution("sqlmap", success=True)
+    status = tracker.objective_status(SQLI, target_kinds=("web",))
+    assert status["executed"] is True
+    assert status["completed"] is False
+    assert status["verified"] is False
+    assert status["status"] in {"partially_completed", "executed_pending_evidence"}
+
+    # The objective remains selectable until its evidence requirements are met.
+    activation = SpecActivation(spec_service)
+    evidence = tracker.evidence(target_kinds=("web",))
+    selected = activation.select_objectives(evidence, max_objectives=100)
+    assert SQLI in [item["objective_id"] for item in selected]
+
+
+def test_spec_evidence_linking_and_verified_completion_and_coverage(spec_service):
+    tracker = SpecEvidenceTracker(spec_service, "eng-spec")
+    tracker.record_execution("sqlmap", success=True)
+    tracker.record_finding(
+        "f-1",
+        "SQL_INJECTION",
+        source_tool="sqlmap",
+        endpoint="/search?q=1",
+        evidence_present=True,
+        evidence_refs=["artifact:/tmp/sqli-request.json"],
+    )
+    tracker.record_finding(
+        "f-2",
+        "XSS",
+        source_tool="dalfox",
+        evidence_present=True,
+        evidence_refs=["artifact:/tmp/xss.json"],
+    )
+    tracker.link_evidence(
+        SQLI, "f-1", ["artifact:/tmp/sqli-request.json", "evidence:req-1"]
+    )
+    tracker.record_verification(
+        "f-1",
+        "sql-injection-differential-response",
+        "reproduced",
+        evidence_refs=["evidence/req-1"],
+    )
+    result = tracker.evaluate(target_kinds=("web",))
+    record = result.by_id(SQLI)
+    assert record is not None and record.verified is True
+    status = tracker.objective_status(SQLI, target_kinds=("web",))
+    assert status["status"] == "verified"
+    assert status["completed"] is True
+    assert status["verified"] is True
+    assert "f-1" in status["finding_ids"]
+    assert "artifact:/tmp/sqli-request.json" in status["evidence_refs"]
+    assert "evidence:req-1" in status["evidence_refs"]
+    assert status["reasons"] == [] or "missing_required_evidence" not in " ".join(
+        status["reasons"]
+    )
+
+    report = SpecActivation(spec_service).coverage_report(
+        tracker.evidence(target_kinds=("web",)), objective_ids=[SQLI]
+    )
+    assert report["taxonomy_version"]
+    assert SQLI in report["taxonomy_ids"]
+    assert report["applicable_count"] == 1
+    assert report["completed_count"] == 1
+    assert report["verified_count"] == 1
+    assert report["coverage_pct"] == 1.0
+    assert report["covered_objective_ids"] == [SQLI]
+    assert report["uncovered_objective_ids"] == []
+
+    # A tool execution without its finding/verification is not "completed" by
+    # the activation semantics exposed to planning/reporting.
+    tracker2 = SpecEvidenceTracker(spec_service, "eng-spec")
+    tracker2.record_execution("sqlmap", success=True)
+    report2 = SpecActivation(spec_service).coverage_report(
+        tracker2.evidence(target_kinds=("web",)), objective_ids=[SQLI]
+    )
+    assert report2["completed_count"] == 0
+    assert report2["uncovered_objective_ids"] == [SQLI]
+
+
+def test_asset_graph_updates_and_recon_relationships_are_separate_from_investigation():
+    graph = FakeGraph()
+    activator = DualGraphActivator(graph, "eng-1")
+    asset = activator.record_recon_asset(
+        "subdomain", "api.example.test", source="subfinder", evidence_ref="evidence:recon-1"
+    )
+    assert asset["canonical_key"] == "api.example.test"
+    assert asset["metadata"]["engagement_id"] == "eng-1"
+    assert asset["metadata"]["evidence_refs"] == ["evidence:recon-1"]
+    relationship = activator.record_asset_relationship(
+        "example.test",
+        "domain",
+        "api.example.test",
+        "subdomain",
+        relationship="resolves_to",
+        evidence_ref="evidence:recon-2",
+    )
+    assert relationship["relation"]["from"] == "example.test"
+    assert relationship["relation"]["type"] == "resolves_to"
+    assert relationship["child"]["metadata"]["relationships"][0]["to"] == "api.example.test"
+
+    context = activator.query_for_planner()
+    asset_keys = {a["canonical_key"] for a in context["assets"]}
+    assert "api.example.test" in asset_keys
+    assert context["investigation_nodes"] == []
+    assert context["asset_relationships"]
+    assert context["authorization"]["grants_execution"] is False
+
+
+def test_investigation_graph_updates_finding_evidence_and_plan_prioritization():
+    graph = FakeGraph()
+    activator = DualGraphActivator(graph, "eng-1")
+    activator.record_recon_asset("endpoint", "https://example.test")
+    finding = activator.record_finding(
+        "f-1",
+        "SQL injection",
+        evidence_refs=["evidence:req-1"],
+        source_tool="sqlmap",
+        asset_key="https://example.test",
+    )
+    assert finding["kind"] == "finding"
+    assert finding["payload"]["verification_state"] == "unverified"
+    hypothesis = activator.record_hypothesis(
+        "h-1",
+        "The login endpoint may be vulnerable to SQL injection",
+        suggested_objective_ids=[SQLI],
+        evidence_refs=["evidence:req-2"],
+    )
+    assert hypothesis["payload"]["verification_state"] == "unverified"
+    activator.record_hypothesis_evidence("h-1", "evidence:req-2", supports=True)
+    activator.link_investigation_entities(
+        hypothesis["id"], finding["id"], edge_type="related_to"
+    )
+    context = activator.query_for_planner()
+    assert context["suggested_objective_ids"] == [SQLI]
+    hyp = next(h for h in context["hypotheses"] if h["hypothesis_id"] == "h-1")
+    assert hyp["verification_state"] == "unverified"
+    assert context["investigation_edges"]
+    assert any(
+        n["id"] == finding["id"] and n["payload"]["verification_state"] == "unverified"
+        for n in context["investigation_nodes"]
+    )
+
+    plan = WorkflowPlan(
+        phases=[
+            TestingPhase(
+                name="obj-a",
+                tools=[ToolTask(tool_name="a", objective_id="OBJ.A")],
+                objective_id="OBJ.A",
+            ),
+            TestingPhase(
+                name="obj-b",
+                tools=[ToolTask(tool_name="b", priority=50, objective_id=SQLI)],
+                objective_id=SQLI,
+            ),
+        ],
+        target_url="https://example.test",
+    )
+    prioritized = activator.prioritize_plan(plan, context)
+    sqli_task = prioritized.phases[1].tools[0]
+    assert sqli_task.priority == 0
+    assert "prioritized by graph hypothesis" in sqli_task.description
+    assert prioritized.phases[0].tools[0].priority == 100
+
+
+def test_contradictory_and_outdated_relationships_are_identified():
+    graph = FakeGraph()
+    activator = DualGraphActivator(graph, "eng-1")
+    activator.record_hypothesis("h-contra", "contradictory hypothesis")
+    activator.record_hypothesis_evidence("h-contra", "evidence:for-1", supports=True)
+    activator.record_hypothesis_evidence("h-contra", "evidence:against-1", supports=False)
+    contradictions = activator.find_contradictions()
+    assert len(contradictions) == 1
+    assert contradictions[0]["hypothesis_id"] == "h-contra"
+    assert contradictions[0]["status"] == "contradictory"
+    context = activator.query_for_planner()
+    assert context["contradictions"] == contradictions
+
+    # An asset relationship stored without evidence is flagged as outdated.
+    graph.ensure_asset(
+        "legacy.example.test",
+        "subdomain",
+        scope_id="eng-1",
+        metadata={
+            "engagement_id": "eng-1",
+            "relationships": [{"from": "example.test", "to": "legacy.example.test", "type": "contains"}],
+        },
+    )
+    outdated = activator.find_outdated_relationships()
+    assert outdated and outdated[0]["relationship"]["to"] == "legacy.example.test"
+    assert "no supporting evidence" in outdated[0]["reason"]
+
+
+def test_cross_engagement_graph_isolation():
+    graph = FakeGraph()
+    one = DualGraphActivator(graph, "eng-1")
+    two = DualGraphActivator(graph, "eng-2")
+    one.record_recon_asset("endpoint", "https://one.example.test", evidence_ref="evidence:1")
+    two.record_recon_asset("endpoint", "https://two.example.test", evidence_ref="evidence:2")
+    one.record_hypothesis("h-1", "one hypothesis", suggested_objective_ids=[SQLI])
+    two.record_hypothesis("h-2", "two hypothesis", suggested_objective_ids=["OTHER"])
+    two.record_hypothesis_evidence("h-2", "evidence:2", supports=True)
+
+    context_one = one.query_for_planner()
+    context_two = two.query_for_planner()
+    assert {a["canonical_key"] for a in context_one["assets"]} == {
+        "https://one.example.test"
+    }
+    assert {a["canonical_key"] for a in context_two["assets"]} == {
+        "https://two.example.test"
+    }
+    assert [h["hypothesis_id"] for h in context_one["hypotheses"]] == ["h-1"]
+    assert [h["hypothesis_id"] for h in context_two["hypotheses"]] == ["h-2"]
+    assert all(e["engagement_id"] == "eng-1" for e in context_one["investigation_edges"])
+    assert all(e["engagement_id"] == "eng-2" for e in context_two["investigation_edges"])
+    # One engagement cannot link a node from another engagement.
+    node_one = next(n for n in context_one["investigation_nodes"] if n["kind"] == "hint")
+    node_two = next(n for n in context_two["investigation_nodes"] if n["kind"] == "hint")
+    with pytest.raises(ValueError):
+        one.link_investigation_entities(node_one["id"], node_two["id"])
+
+
+def test_graph_state_persists_and_restores_in_new_activator_instance():
+    graph = FakeGraph()
+    first = DualGraphActivator(graph, "eng-persist")
+    first.record_recon_asset("endpoint", "https://persist.example.test", evidence_ref="evidence:p1")
+    finding = first.record_finding("f-p1", "finding", evidence_refs=["evidence:p2"])
+    first.record_hypothesis("h-p1", "hypothesis", suggested_objective_ids=[SQLI])
+
+    restored = DualGraphActivator(graph, "eng-persist")
+    context = restored.query_for_planner()
+    assert {a["canonical_key"] for a in context["assets"]} == {
+        "https://persist.example.test"
+    }
+    assert any(n["id"] == finding["id"] for n in context["investigation_nodes"])
+    assert context["suggested_objective_ids"] == [SQLI]
+    assert len(context["investigation_edges"]) >= 1
+
+
+# ── Real PostgreSQL persistence test ────────────────────────────────────
+
+try:
+    import pgserver  # type: ignore[import-untyped]
+except ImportError:  # pragma: no cover
+    pgserver = None
+
+
+def _reset_connection_manager():
+    import database.connection as connection
+
+    if connection._db is not None:
+        connection._db.close()
+    connection._db = None
+
+
+@pytest.fixture(scope="module")
+def pg_url(tmp_path_factory):
+    if pgserver is None:
+        pytest.skip("pgserver unavailable for SPEC/graph persistence test")
+    server = pgserver.get_server(str(tmp_path_factory.mktemp("pgdata_spec_graph")))
+    url = server.get_uri()
+    _reset_connection_manager()
+    from database.migrations.runner import run_migrations
+
+    run_migrations(url)
+    yield url
+    _reset_connection_manager()
+    server.cleanup()
+
+
+def test_dual_graph_persistence_isolation_in_real_postgres(pg_url, monkeypatch):
+    from database.dispatcher_graph import DispatcherGraph
+    from database.graph_repository import ExplorationGraphRepository
+
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    _reset_connection_manager()
+    try:
+        repo = ExplorationGraphRepository()
+        graph = DispatcherGraph(repo)
+        engagement = str(uuid.uuid4())
+        other = str(uuid.uuid4())
+        activator = DualGraphActivator(graph, engagement)
+        activator.record_recon_asset(
+            "endpoint", "https://pg.example.test", evidence_ref="evidence:pg-1"
+        )
+        activator.record_asset_relationship(
+            "pg.example.test",
+            "subdomain",
+            "https://pg.example.test",
+            "endpoint",
+            relationship="resolves_to",
+            evidence_ref="evidence:pg-2",
+        )
+        finding = activator.record_finding(
+            "f-pg", "PG finding", evidence_refs=["evidence:pg-3"]
+        )
+        hypothesis = activator.record_hypothesis(
+            "h-pg", "PG hypothesis", suggested_objective_ids=[SQLI]
+        )
+        activator.record_hypothesis_evidence("h-pg", "evidence:pg-4", supports=True)
+        activator.link_investigation_entities(
+            hypothesis["id"], finding["id"], edge_type="related_to"
+        )
+        assert repo.find_asset_by_identity(
+            "https://pg.example.test", "endpoint", scope_id=engagement
+        ) is not None
+
+        # New repository/dispatcher instances read the same persisted state.
+        restored = DualGraphActivator(
+            DispatcherGraph(ExplorationGraphRepository()), engagement
+        )
+        context = restored.query_for_planner()
+        asset_keys = {a["canonical_key"] for a in context["assets"]}
+        assert "https://pg.example.test" in asset_keys
+        assert "pg.example.test" in asset_keys
+        assert any(n["id"] == finding["id"] for n in context["investigation_nodes"])
+        assert context["suggested_objective_ids"] == [SQLI]
+        assert any(e["edge_type"] == "supports" for e in context["investigation_edges"])
+        assert context["asset_relationships"]
+
+        # Another engagement sees none of this graph.
+        other_context = DualGraphActivator(
+            DispatcherGraph(ExplorationGraphRepository()), other
+        ).query_for_planner()
+        assert other_context["assets"] == []
+        assert other_context["investigation_nodes"] == []
+        assert other_context["investigation_edges"] == []
+    finally:
+        _reset_connection_manager()

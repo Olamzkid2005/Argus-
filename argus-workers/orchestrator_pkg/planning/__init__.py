@@ -26,6 +26,11 @@ from .adaptive_planner import (
     ToolTask,
     WorkflowPlan,
 )
+from .spec_graph_activation import (
+    DualGraphActivator,
+    SpecActivation,
+    SpecEvidenceTracker,
+)
 from .verification_replanning import (
     ReplanDecision,
     VerificationEvent,
@@ -34,7 +39,10 @@ from .verification_replanning import (
 )
 
 __all__ = [
+    "DualGraphActivator",
     "ReplanDecision",
+    "SpecActivation",
+    "SpecEvidenceTracker",
     "VerificationEvent",
     "VerificationReplanController",
     "classify_verification",
