@@ -135,3 +135,27 @@ No PostgreSQL migration was needed for P1.1: state uses existing
   scan-pipeline tools). Invalid plans use a supplied deterministic fallback.
 - Regression tests: `tests/test_adaptive_planner_execution.py` (13 passed);
   combined with the existing adaptive planner suite: 252 passed.
+
+## P2.2 — Automatic context compaction
+
+- `agent/context_compaction.py` adds automatic, provider-limit-aware context
+  compaction built on `runtime.context_budget`. It triggers at a configurable
+  ratio of the model's usable window (or the tighter configured cap), then
+  persists a versioned, atomically written structured summary that preserves
+  objective, authorized scope, policy constraints, task/state, completed and
+  outstanding objectives, decisions, verified/unverified findings with
+  original verification fields, evidence references, failed/successful
+  approaches, SPEC state, asset and investigation graphs, questions and
+  dependencies. Large tool output is replaced by bounded summaries, digests
+  and evidence references; unverified records are never promoted. Repeated
+  compactions keep history via `previous_digest`; persistence failures raise
+  `ContextCompactionError` and leave the previous snapshot intact.
+- `ReActAgent._maybe_compact_context` runs before planning each iteration and
+  replaces verbose history with the compacted structured summary;
+  compaction failures are logged and recorded in `_last_compaction_error`,
+  with the bounded context path retained. `ContinuitySession.maybe_compact`
+  invokes the existing continuity compactor once its threshold is reached and
+  is called from the MCP completion paths.
+- Regression tests: `tests/test_automatic_context_compaction.py` (10 passed);
+  combined with `tests/test_context_budget.py`,
+  `tests/test_agent_continuity_compaction.py` and `tests/test_react_agent.py`: 128 passed.

@@ -3642,6 +3642,16 @@ class MCPServer:
                         structured,
                         phase=getattr(session, "phase", "") or "",
                     )
+                # Automatic continuity compaction once enough journal events
+                # accumulate. A failure is logged, never reported as compacted.
+                try:
+                    continuity.maybe_compact()
+                except Exception as compact_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Session %s: continuity compaction failed: %s",
+                        session_id,
+                        compact_exc,
+                    )
             except Exception as exc:
                 logger.error(
                     "Session %s: could not durably record observation: %s",
@@ -4794,6 +4804,14 @@ def main():
                     ),
                     execution_id=str(data.get("execution_id") or ""),
                 )
+                try:
+                    continuity.maybe_compact()
+                except Exception as compact_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Action %s: continuity compaction failed: %s",
+                        action_id,
+                        compact_exc,
+                    )
             except Exception as exc:
                 logger.error(
                     "Action %s ran but its completion could not be recorded: %s",
