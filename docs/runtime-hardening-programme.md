@@ -200,3 +200,46 @@ No PostgreSQL migration was needed for P1.1: state uses existing
 - Regression tests: `tests/test_spec_graph_activation.py` (10 passed),
   including in-memory persistence/isolation and a real PostgreSQL test through
   `ExplorationGraphRepository`/`DispatcherGraph`.
+
+## P3.1 — Metrics feedback, opt-in live LLM tests, bounded soak suite
+
+- `metrics/feedback.py` adds `MetricsFeedback` over the existing P0.3 atomic
+  counter store (SQLite local mode, PostgreSQL server mode). It records task
+  outcomes, evidence/findings, verification verdicts, replans, retries, worker
+  and checkpoint failures, context compaction, provider calls/tokens/cost/
+  latency, recovery and engagement completion. Counter reads mark unavailable
+  data explicitly; storage errors are logged and exposed (`last_error`,
+  `error_count`, unavailable snapshots) without failing execution, or raised
+  when `strict=True`.
+- Feedback drives bounded advice only: `prioritize_plan` changes only
+  `ToolTask.priority` using smoothed success and latency (phases, tools, args,
+  dependencies, objective ids and policy/scope are untouched); `choose_tool`,
+  `should_retry`, `replan_advice`, `concurrency_limit` and `stopping_advice`
+  never grant authorization, waive evidence or override budgets. The
+  `AdaptivePlanExecutor` integrates feedback by reprioritizing a plan before
+  execution and persisting task/replan outcomes while still enforcing every
+  policy and scope check. `llm_client` no longer logs a key prefix, and
+  `LLMService` redacts the configured key and secret patterns from provider
+  errors, response snippets and fallback reasons.
+- `tests/test_live_llm_integration.py` contains opt-in live-provider tests for
+  structured planning, structured tool choice/arguments and non-invented
+  verification verdicts. They skip explicitly without `ARGUS_LIVE_LLM=1` and
+  configured credentials, and enforce per-session call, token and cost budgets
+  (`ARGUS_LIVE_LLM_MAX_CALLS`, `ARGUS_LIVE_LLM_MAX_TOKENS`,
+  `ARGUS_LIVE_LLM_MAX_COST_USD`) while asserting the credential is not echoed
+  into prompts/results. Deterministic coverage of cost caps, provider timeouts,
+  malformed JSON, unavailable providers, request token/timeout forwarding and
+  key-redaction lives in `tests/test_llm_budget_and_failures.py`.
+- `tests/test_bounded_soak.py` runs bounded repeated engagement loops over the
+  real `AdaptivePlanExecutor`, `ContextCompactionManager` and
+  `MetricsFeedback` (temporary SQLite counters): repeated plans with context
+  compaction and snapshot validation, injected tool failures with bounded
+  recovery advice, and deterministic time-budget stopping. Cycles, wall time,
+  tasks and memory retention are bounded (`ARGUS_SOAK_CYCLES`,
+  `ARGUS_SOAK_DEADLINE_SECONDS`) with hard caps.
+- Verification: `tests/test_metrics_feedback.py tests/test_metric_counters.py`
+  passed (18); `tests/test_live_llm_integration.py
+  tests/test_llm_budget_and_failures.py tests/test_llm_client.py
+  tests/test_llm_service.py tests/test_llm_retry_classification.py` passed (52
+  passed, 3 live tests skipped without opt-in/credentials);
+  `tests/test_bounded_soak.py` passed (3).

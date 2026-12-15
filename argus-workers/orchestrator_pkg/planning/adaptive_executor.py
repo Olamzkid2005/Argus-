@@ -130,6 +130,7 @@ class AdaptivePlanExecutor:
         replan_hook: Callable[[WorkflowPlan, TestingPhase, AdaptiveExecutionResult], Any] | None = None,
         should_stop: Callable[[AdaptiveExecutionResult], bool] | None = None,
         clock: Callable[[], float] | None = None,
+        metrics_feedback: Any | None = None,
     ) -> None:
         self.planner = planner
         self.runner = runner
@@ -143,6 +144,7 @@ class AdaptivePlanExecutor:
         self.evidence_recorder = evidence_recorder
         self.replan_hook = replan_hook
         self.should_stop = should_stop
+        self.metrics_feedback = metrics_feedback
         self._clock = clock or time.monotonic
 
     # ── Validation ──────────────────────────────────────────────────
@@ -343,6 +345,20 @@ class AdaptivePlanExecutor:
             result.stop_reason = "missing engagement identity"
             return result
 
+        # Metrics can reprioritize tasks inside a phase, but only task
+        # priorities change: phases, tools, dependencies, arguments and every
+        # policy/scope check remain exactly as planned below.
+        if self.metrics_feedback is not None:
+            try:
+                updated_plan = self.metrics_feedback.prioritize_plan(
+                    plan, self.engagement_id
+                )
+                if updated_plan is not None:
+                    plan = updated_plan
+                    result.plan = plan
+            except Exception as exc:  # noqa: BLE001 - metrics never block execution
+                logger.warning("Metrics plan prioritization failed: %s", exc)
+
         started = self._clock()
         task_limit = self._max_tasks()
         seconds_limit = self._max_seconds()
@@ -523,7 +539,9 @@ class AdaptivePlanExecutor:
                         result.outcomes.append(outcome)
                         continue
                     phase_completed += 1
-                    phase_findings.extend(self._parse_findings(raw, task, phase))
+                    parsed_findings = self._parse_findings(raw, task, phase)
+                    outcome.findings_count = len(parsed_findings)
+                    phase_findings.extend(parsed_findings)
                     outcome.evidence_refs = refs
                     result.evidence_refs.extend(r for r in refs if r not in result.evidence_refs)
                     completed_task_keys.add(task.tool_name)
@@ -605,6 +623,8 @@ class AdaptivePlanExecutor:
 
         result.executed_tasks = executed
         result.phase_statuses = phase_statuses
+        if self.metrics_feedback is not None:
+            self._record_metrics(result)
         if result.status == "completed" and any(
             s == "failed" for s in phase_statuses.values()
         ):
@@ -614,6 +634,26 @@ class AdaptivePlanExecutor:
         if result.status == "completed" and result.stop_reason:
             result.status = "stopped"
         return result
+
+    def _record_metrics(self, result: AdaptiveExecutionResult) -> None:
+        """Persist task outcomes and replans; metrics failure never fails a run."""
+        feedback = self.metrics_feedback
+        try:
+            for outcome in result.outcomes:
+                if outcome.status == "blocked":
+                    continue
+                feedback.record_task_outcome(
+                    self.engagement_id,
+                    outcome.tool_name,
+                    outcome.status,
+                    duration_s=outcome.duration_s,
+                    findings=outcome.findings_count,
+                    evidence=len(outcome.evidence_refs),
+                )
+            if result.replans:
+                feedback.record_replan(self.engagement_id, result.replans)
+        except Exception as exc:  # noqa: BLE001 - telemetry is best effort
+            logger.warning("Metrics feedback recording failed: %s", exc)
 
 
 __all__ = [

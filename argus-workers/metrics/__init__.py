@@ -26,6 +26,7 @@ from .counters import (
     get_counter,
     increment_counter,
 )
+from .feedback import MetricsFeedback, ReplanAdvice, StoppingAdvice, ToolMetrics
 
 __all__ = [
     "AGENT_PATH_NOTE",
@@ -41,6 +42,10 @@ __all__ = [
     "ToolSuccess",
     "CounterIdentifierError",
     "MetricPersistenceError",
+    "MetricsFeedback",
+    "ReplanAdvice",
+    "StoppingAdvice",
+    "ToolMetrics",
     "compute_assessment_metrics",
     "get_counter",
     "increment_counter",
