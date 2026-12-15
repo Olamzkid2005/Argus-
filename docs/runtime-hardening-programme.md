@@ -301,3 +301,36 @@ Focused regression run: `tests/test_adaptive_planner_execution.py
  tests/test_metrics_feedback.py tests/test_bounded_soak.py
  tests/test_report_generation_service.py` passed (168), including real
  PostgreSQL tests. Ruff passed on changed files.
+
+## Second review remediation pass
+
+- Strict authoritative verification proof validation: `reporting/verification_gate._evaluate_record`
+  now reuses `spec.verification_authority.validate_record` and requires the
+  persisted record itself to establish engagement/finding identity,
+  reproduction, completion, support, contract and verifier identity, captured
+  evidence package with real-HTTP attestation, authorization context, its own
+  timestamp and owned evidence references. A missing record timestamp can no
+  longer be supplied by the finding timestamp. Regression tests in
+  `tests/test_report_verification_gate.py` cover missing reproduction, missing
+  authorization context, mismatched contract identity, missing record
+  evidence, missing record identities and missing record timestamp.
+- Intelligence snapshots in successful LLM reports:
+  `ReportGenerationService.generate` merges the SPEC coverage, graph
+  intelligence, intelligence plan and metrics snapshot back into the generated
+  report before it is persisted. Regression test in
+  `tests/test_report_generation_service.py` verifies all four fields survive a
+  successful LLM generation into `ReportRepository.upsert_report`.
+- Exclusive PostgreSQL resume ownership: migration
+  `058_engagement_resume_leases.sql` adds `execution_generation`,
+  `resume_lease_owner` and `resume_lease_expires_at` to `engagements`.
+  Successful resume increments the generation and claims a time-bounded lease;
+  a running engagement with an active lease refuses another resume with
+  `resume_lease_active`, while a stale running engagement can be reclaimed
+  after lease expiry with a new generation and owner. Real PostgreSQL tests in
+  `tests/test_postgres_engagement_resume.py` verify active-lease refusal, stale
+  lease recovery and two concurrent resume workers producing one winner.
+
+Focused second-review regression run: 245 passed, 1 skipped
+(`tests/test_autonomy_workflows_integration.py` skipped because
+`DATABASE_URL` was not reachable), including real PostgreSQL resume and
+checkpoint tests. Ruff passed on changed files.
