@@ -471,6 +471,15 @@ def test_p4_04_shared_findings_keep_verification_status_and_provenance(store):
             "proof_status": "reproduced",
             "proof_evidence_refs": ["evidence:request-1"],
             "proof_control_refs": ["evidence:control-1"],
+            # A CONFIRMED row only survives persistence when the evidence
+            # attests a real interaction and names the verifier that ran
+            # (``database.verification_provenance``).
+            "real_http": True,
+            "verification_contract_id": "stored-xss-execution",
+            "verification_contract_version": "1.0.0",
+            "verifier_id": "xss.StoredXSSVerifier",
+            "verifier_version": "1.0.0",
+            "verification_timestamp": "2026-12-12T00:00:00Z",
         },
         0.9,
         # P6: only a registered verifier may leave a CONFIRMED row behind.

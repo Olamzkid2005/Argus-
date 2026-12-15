@@ -9,12 +9,19 @@ from __future__ import annotations
 import http.server
 import socketserver
 import threading
+import uuid
 
 import pytest
 
 from tools.web_scanner import WebScanner
 
 AUTHORIZED = "127.0.0.1"
+
+#: The continuity journal lives in the real control-plane database when one is
+#: reachable, so a fixed engagement id counts the events of every previous run
+#: and the phase counts below drift. One id per test process keeps the
+#: assertion about *this* run's requests.
+ENGAGEMENT = f"eng-paths-{uuid.uuid4().hex[:12]}"
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -56,7 +63,7 @@ def _scanner(tmp_path, monkeypatch, *, authorized=True):
     from agent.continuity_repository import reset_continuity_journal
 
     reset_continuity_journal()
-    scanner = WebScanner(engagement_id="eng-paths")
+    scanner = WebScanner(engagement_id=ENGAGEMENT)
     scanner.target_url = f"http://{AUTHORIZED}"
     if authorized:
         scanner._pin_destination = lambda method, url: _Verdict()
@@ -88,7 +95,7 @@ def test_preflight_redirect_and_explicit_session_are_audited(tmp_path, monkeypat
 
     clear_process_scope()
     set_process_scope(
-        "eng-paths",
+        ENGAGEMENT,
         mode="allowlist",
         allowed_targets=[AUTHORIZED],
         blocked_targets=[],
@@ -127,7 +134,7 @@ def test_preflight_redirect_and_explicit_session_are_audited(tmp_path, monkeypat
     journal = get_continuity_journal()
     events = [
         event
-        for event in journal.events("eng-paths")
+        for event in journal.events(ENGAGEMENT)
         if event.event_type == NETWORK_REQUEST
     ]
     phases = [event.phase for event in events]
@@ -206,7 +213,7 @@ def test_strict_mode_refuses_when_the_journal_is_unavailable(tmp_path, monkeypat
 
     scanner._network_recorder = lambda: __import__(
         "runtime.egress_audit", fromlist=["NetworkAuditRecorder"]
-    ).NetworkAuditRecorder("eng-paths", journal=_Unavailable())
+    ).NetworkAuditRecorder(ENGAGEMENT, journal=_Unavailable())
     server = _server()
     try:
         response = scanner._safe_request(

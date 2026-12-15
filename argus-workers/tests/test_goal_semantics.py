@@ -121,6 +121,16 @@ def _proven_finding(engagement_id, goal_id):
         evidence={
             "proof_status": "reproduced",
             "proof_evidence_refs": ["evidence/proof.png"],
+            # ``database.verification_provenance`` only keeps a CONFIRMED row
+            # when the evidence attests a real interaction and carries the
+            # verifier-identity block P6 persists. The values come from the
+            # real catalogue (contracts/verification_contracts.json).
+            "real_http": True,
+            "verification_contract_id": "stored-xss-execution",
+            "verification_contract_version": "1.0.0",
+            "verifier_id": "xss.StoredXSSVerifier",
+            "verifier_version": "1.0.0",
+            "verification_timestamp": "2026-12-12T00:00:00Z",
         },
         confidence=0.95,
         source_tool="verification_agent",
