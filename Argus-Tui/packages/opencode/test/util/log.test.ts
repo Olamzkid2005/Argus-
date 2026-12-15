@@ -255,6 +255,101 @@ it.live("a failed disk write degrades logging instead of hanging flush", () =>
   }),
 )
 
+it.live("a failed disk write keeps the triggering message in the fallback once", () =>
+  Effect.gen(function* () {
+    const log = Global.Path.log
+    const runID = process.env.OPENCODE_RUN_ID
+    const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        Global.Path.log = log
+        if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+        else process.env.OPENCODE_RUN_ID = runID
+        if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+        else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+      }),
+    )
+
+    const dir = yield* tmpdirScoped()
+    Global.Path.log = dir
+    process.env.OPENCODE_RUN_ID = "fallback-once-run"
+    delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    const written: string[] = []
+    const sink: Log.Sink = {
+      write(_text, callback) {
+        queueMicrotask(() => callback(new Error("ENOSPC: no space left on device")))
+        return true
+      },
+      on() {
+        return undefined
+      },
+    }
+    yield* Effect.promise(() =>
+      Log.init({ print: false, dev: true, sink, stderr: (text) => written.push(text) }),
+    )
+
+    Log.Default.info("triggering write failure")
+    yield* Effect.sleep("10 millis")
+    yield* Effect.promise(() => Log.flush())
+
+    expect(Log.isDegraded()).toBe(true)
+    const fallback = written.join("")
+    expect(fallback).toContain("triggering write failure")
+    // Once, even though both the callback error and the fail sweep report it.
+    expect(fallback.split("triggering write failure").length - 1).toBe(1)
+
+    // Later messages use the fallback too.
+    Log.Default.info("after degrade")
+    expect(written.join("")).toContain("after degrade")
+  }),
+)
+
+it.live("a closed sink that never calls back settles flush and preserves pending lines", () =>
+  Effect.gen(function* () {
+    const log = Global.Path.log
+    const runID = process.env.OPENCODE_RUN_ID
+    const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        Global.Path.log = log
+        if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+        else process.env.OPENCODE_RUN_ID = runID
+        if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+        else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+      }),
+    )
+
+    const dir = yield* tmpdirScoped()
+    Global.Path.log = dir
+    process.env.OPENCODE_RUN_ID = "closed-sink-run"
+    delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    const written: string[] = []
+    let close: (() => void) | undefined
+    const sink: Log.Sink = {
+      write() {
+        // A stream that died without ever calling the write callback.
+        return true
+      },
+      on(event, listener) {
+        if (event === "close") close = () => listener()
+        return undefined
+      },
+    }
+    yield* Effect.promise(() =>
+      Log.init({ print: false, dev: true, sink, stderr: (text) => written.push(text) }),
+    )
+
+    Log.Default.info("pending before close")
+    expect(close).toBeDefined()
+    close?.()
+
+    expect(Log.isDegraded()).toBe(true)
+    // Must settle: the pending write was settled by the failure sweep.
+    yield* Effect.promise(() => Log.flush())
+    expect(written.join("")).toContain("pending before close")
+  }),
+)
+
 it.live("a crash report carries the error, the stack and the recent log tail", () =>
   Effect.gen(function* () {
     const log = Global.Path.log

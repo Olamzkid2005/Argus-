@@ -64,6 +64,8 @@ export interface Options {
   level?: Level
   /** Replace the log file stream (used to inject synchronous write failures). */
   sink?: Sink
+  /** Replace the stderr fallback writer (used to observe degraded output). */
+  stderr?: (text: string) => void
 }
 
 let logpath = ""
@@ -88,6 +90,10 @@ let degraded = false
 /** True once disk logging became unavailable (write error, closed stream). */
 export function isDegraded() {
   return degraded
+}
+
+let stderrFallback = (text: string) => {
+  stderrWrite(text)
 }
 
 let write: (msg: any) => Promise<number> | number = (msg: any) => {
@@ -117,12 +123,20 @@ export function tail(limit = recentLimit) {
 let outstanding = 0
 const drainers = new Set<() => void>()
 
-function pending(done: () => void) {
-  outstanding++
+interface PendingWrite {
+  settle: () => void
+  /** Write this message to stderr if the disk sink never takes it. */
+  fallback: () => void
+}
+const inFlight = new Set<PendingWrite>()
+
+function pending(fallback: () => void, done: () => void): () => void {
   let settled = false
-  return () => {
+  const entry: PendingWrite = { fallback, settle: () => {} }
+  entry.settle = () => {
     if (settled) return
     settled = true
+    inFlight.delete(entry)
     outstanding--
     if (outstanding === 0) {
       for (const resolve of drainers) resolve()
@@ -130,6 +144,9 @@ function pending(done: () => void) {
     }
     done()
   }
+  outstanding++
+  inFlight.add(entry)
+  return entry.settle
 }
 
 /** Wait until every line handed to the disk logger has been written. */
@@ -145,6 +162,9 @@ export async function init(options: Options) {
   // A fresh sink starts healthy: the previous stream's failure says nothing
   // about this one.
   degraded = false
+  stderrFallback = options.stderr ?? ((text: string) => {
+    stderrWrite(text)
+  })
   void cleanup(Global.Path.log)
   if (options.print) {
     // Echo only. Writing through `stderrWrite` (the pre-capture binding) keeps
@@ -176,6 +196,13 @@ export async function init(options: Options) {
   const fail = () => {
     if (degraded) return
     degraded = true
+    // Every message already handed to the dead sink still has to reach stderr
+    // once, and its write has to settle: a stream that closed without invoking
+    // its callback must not leave `flush()` waiting forever.
+    for (const entry of [...inFlight]) {
+      entry.fallback()
+      entry.settle()
+    }
     for (const resolve of drainers) resolve()
     drainers.clear()
   }
@@ -185,20 +212,33 @@ export async function init(options: Options) {
   write = async (msg: any) => {
     const text = String(msg)
     if (degraded) {
-      stderrWrite(text)
+      stderrFallback(text)
       return text.length
     }
+    // The message that trips the failure must not disappear: it is often the
+    // one that says what went wrong. `delivered` keeps it to one stderr copy
+    // when both the write callback and the stream error report the failure.
+    let delivered = false
+    const fallback = () => {
+      if (delivered) return
+      delivered = true
+      stderrFallback(text)
+    }
     return new Promise((resolve) => {
-      const settle = pending(() => resolve(text.length))
+      const settle = pending(fallback, () => resolve(text.length))
       try {
         // The callback error is the only notice a failed write gives on some
         // platforms. Ignoring it left `flush()` waiting on a write that never
         // reached disk and the app believing logging still worked.
         stream.write(text, (error?: Error | null) => {
-          if (error) fail()
+          if (error) {
+            fallback()
+            fail()
+          }
           settle()
         })
       } catch {
+        fallback()
         fail()
         settle()
       }

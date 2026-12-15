@@ -91,17 +91,23 @@ export class VerificationRunner {
       // temp HAR behind is not a clean reproduction, and the caller needs to
       // see which it was (Stage 4.3 item 3).
       let cleanup: CleanupOutcome = { ok: true, detail: "cleanup completed" }
+      let cleanupError: string | undefined
       try {
         await scenario.cleanup?.()
         cleanup = scenario.cleanupOutcome?.() ?? cleanup
       } catch (error) {
         const detail = errorDetail("cleanup", error)
         cleanup = { ok: false, detail: `cleanup failed: ${detail.message}` }
-        // Cleanup failure is its own diagnostic: a verifier that leaked a
-        // browser or a temp HAR is not the same as one that could not run.
+        cleanupError = detail.message
+      }
+      // Cleanup failure is its own diagnostic: a verifier that leaked a browser
+      // or a temp HAR is not the same as one that could not run. Report it for
+      // both ways of failing: a throw, and a cleanup that returned normally but
+      // recorded `ok: false` through cleanupOutcome().
+      if (!cleanup.ok) {
         Log.Default.warn("browser verifier cleanup failed", {
           verifier: scenario.name,
-          error: detail.message,
+          error: cleanupError ?? cleanup.detail,
         })
       }
       if (outcome) {

@@ -190,6 +190,11 @@ export const TaskTool = Tool.define(
         metadata,
       })
 
+      // Validate required dependencies before the start event: a launch that
+      // fails validation must not leave a "started" line with no outcome.
+      const ops = ctx.extra?.promptOps as TaskPromptOps | undefined
+      if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
+
       // The parent transcript only shows a one-line chip for a subagent, so the
       // log is the only place the spawn itself is auditable.
       Log.Default.info("subagent started", {
@@ -201,9 +206,6 @@ export const TaskTool = Tool.define(
         description: params.description,
       })
       const subagentStartedAt = Date.now()
-
-      const ops = ctx.extra?.promptOps as TaskPromptOps
-      if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
 
       const runTask = Effect.fn("TaskTool.runTask")(function* () {
         const parts = yield* ops.resolvePromptParts(params.prompt)
@@ -231,18 +233,24 @@ export const TaskTool = Tool.define(
        * gets exactly one terminal event. A "subagent started" with no matching
        * finish is then a real signal that the process died mid-run.
        */
+      let terminalLogged = false
+      const logTerminal = (status: "completed" | "failed" | "cancelled", error?: string) => {
+        if (terminalLogged) return
+        terminalLogged = true
+        Log.Default.info("subagent finished", {
+          parent_session: ctx.sessionID,
+          child_session: nextSession.id,
+          agent: next.name,
+          status,
+          duration: Date.now() - subagentStartedAt,
+          ...(status === "completed" ? {} : { error }),
+        })
+      }
       const logged = (effect: Effect.Effect<string>) =>
         Effect.onExit(effect, (exit) =>
           Effect.sync(() => {
             const status = Exit.isSuccess(exit) ? "completed" : Exit.hasInterrupts(exit) ? "cancelled" : "failed"
-            Log.Default.info("subagent finished", {
-              parent_session: ctx.sessionID,
-              child_session: nextSession.id,
-              agent: next.name,
-              status,
-              duration: Date.now() - subagentStartedAt,
-              ...(status === "completed" ? {} : { error: Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined }),
-            })
+            logTerminal(status, Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined)
           }),
         )
 
@@ -271,77 +279,92 @@ export const TaskTool = Tool.define(
           .pipe(Effect.ignore, Effect.forkIn(scope, { startImmediately: true }))
       })
 
-      if (yield* background.extend({ id: nextSession.id, run: logged(runTask()) })) {
-        return {
-          title: params.description,
-          metadata: {
-            ...metadata,
-            background: true,
-            jobId: nextSession.id,
-          },
-          output: backgroundUpdateOutput(nextSession.id),
+      // Scheduling itself can fail (background start/extend) before any run
+      // wrapper exists. Give those launches their own failed/cancelled event;
+      // `logTerminal` ignores it when a run already logged one, so completion
+      // records stay single.
+      const launch = Effect.gen(function* () {
+        if (yield* background.extend({ id: nextSession.id, run: logged(runTask()) })) {
+          return {
+            title: params.description,
+            metadata: {
+              ...metadata,
+              background: true,
+              jobId: nextSession.id,
+            },
+            output: backgroundUpdateOutput(nextSession.id),
+          }
         }
-      }
 
-      if (runInBackground) {
-        const info = yield* background.start({
-          id: nextSession.id,
-          type: id,
-          title: params.description,
-          metadata,
-          parentId: ctx.sessionID,
-          run: logged(runTask()),
-        })
-        yield* background.wait({ id: info.id }).pipe(
-          Effect.flatMap((result) => {
-            if (result.info?.status === "completed") return inject("completed", result.info.output ?? "")
-            if (result.info?.status === "error" || result.info?.status === "persistence_failed")
-              return inject("error", result.info.error ?? "")
-            return Effect.void
-          }),
-          Effect.forkIn(scope, { startImmediately: true }),
-        )
+        if (runInBackground) {
+          const info = yield* background.start({
+            id: nextSession.id,
+            type: id,
+            title: params.description,
+            metadata,
+            parentId: ctx.sessionID,
+            run: logged(runTask()),
+          })
+          yield* background.wait({ id: info.id }).pipe(
+            Effect.flatMap((result) => {
+              if (result.info?.status === "completed") return inject("completed", result.info.output ?? "")
+              if (result.info?.status === "error" || result.info?.status === "persistence_failed")
+                return inject("error", result.info.error ?? "")
+              return Effect.void
+            }),
+            Effect.forkIn(scope, { startImmediately: true }),
+          )
 
-        return {
-          title: params.description,
-          metadata: {
-            ...metadata,
-            jobId: info.id,
-          },
-          output: backgroundOutput(nextSession.id),
+          return {
+            title: params.description,
+            metadata: {
+              ...metadata,
+              jobId: info.id,
+            },
+            output: backgroundOutput(nextSession.id),
+          }
         }
-      }
 
-      const runCancel = yield* EffectBridge.make()
-      const cancel = ops.cancel(nextSession.id)
+        const runCancel = yield* EffectBridge.make()
+        const cancel = ops.cancel(nextSession.id)
 
-      function onAbort() {
-        runCancel.fork(cancel)
-      }
+        function onAbort() {
+          runCancel.fork(cancel)
+        }
 
-      return yield* Effect.acquireUseRelease(
-        Effect.sync(() => {
-          ctx.abort.addEventListener("abort", onAbort)
-        }),
-        () =>
-          Effect.gen(function* () {
-            const text = yield* logged(runTask())
-            return {
-              title: params.description,
-              metadata,
-              output: output(nextSession.id, text),
-            }
+        return yield* Effect.acquireUseRelease(
+          Effect.sync(() => {
+            ctx.abort.addEventListener("abort", onAbort)
           }),
-        (_, exit) =>
-          Effect.gen(function* () {
-            if (Exit.hasInterrupts(exit)) yield* cancel
-          }).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                ctx.abort.removeEventListener("abort", onAbort)
-              }),
+          () =>
+            Effect.gen(function* () {
+              const text = yield* logged(runTask())
+              return {
+                title: params.description,
+                metadata,
+                output: output(nextSession.id, text),
+              }
+            }),
+          (_, exit) =>
+            Effect.gen(function* () {
+              if (Exit.hasInterrupts(exit)) yield* cancel
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  ctx.abort.removeEventListener("abort", onAbort)
+                }),
+              ),
             ),
-          ),
+        )
+      })
+
+      return yield* Effect.onExit(launch, (exit) =>
+        Exit.isSuccess(exit)
+          ? Effect.void
+          : Effect.sync(() => {
+              const status = Exit.hasInterrupts(exit) ? "cancelled" : "failed"
+              logTerminal(status, Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined)
+            }),
       )
     })
 

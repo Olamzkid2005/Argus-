@@ -31,16 +31,19 @@ read, and the old behaviour destroyed it on the next start.
   runs (start, pass/fail, failing step, duration), spec CLI calls, worker
   spawn/exit.
 - **Python worker**: its stderr is streamed into the log line by line as it
-  happens, under `service=worker`. Chunk boundaries do not cut a line: the
-  unterminated tail waits for the next chunk and the last line is flushed when
-  the worker exits. Tracebacks and error lines are logged at `ERROR`, warnings
-  at `WARN`, everything else at `INFO`.
+  happens, under `service=worker`. Chunk boundaries do not cut a line or a
+  UTF-8 character: the unterminated tail waits for the next chunk, bytes are
+  decoded with `StringDecoder`, and the last line is flushed when the stderr
+  stream ends — not when the child exits, because stdio can stay open after
+  `exit`. Tracebacks and error lines are logged at `ERROR`, warnings at `WARN`,
+  everything else at `INFO`.
 - **Assessment phases and verifiers**: every phase attempt has a terminal
   event (`phase finished`, `phase failed` with its attempt number, `phase
   cancelled`, or `phase skipped` with the reason and attempt count). A browser
   verifier logs `browser verifier finished` only after teardown, with the
   cleanup outcome and a duration that includes cleanup; a failed cleanup also
-  logs `browser verifier cleanup failed`.
+  logs `browser verifier cleanup failed`, whether cleanup threw or reported
+  `ok: false` through `cleanupOutcome()`.
 - **Captured console**: `console.log/info/warn/error/trace` and
   `process.stderr.write` from anywhere in the TUI process are captured as
   `service=console` with `channel=console|stderr`. They are **not** printed to
@@ -99,8 +102,9 @@ swallow the logger's own echo, which is what used to make `--print-logs` silentl
 lose output.
 
 Disk logging is best effort. A failed or closed stream marks the logger
-degraded: subsequent lines fall back to stderr, and `flush()` returns instead of
-waiting for a write that will never land.
+degraded: the message that hit the failure is sent to stderr once (not lost),
+subsequent lines go to stderr too, and pending writes are settled so `flush()`
+returns instead of waiting for a callback a closed stream will never call.
 
 ## Adding logs
 
@@ -127,11 +131,12 @@ Rules that keep the log usable:
 ## Tests
 
 - `packages/opencode/test/util/log.test.ts` — rotation, flushing, crash
-  reports, argument redaction, degraded writes
+  reports, argument redaction, degraded writes (including the triggering
+  message in the fallback and a closed sink that never calls back)
 - `packages/opencode/test/cli/cmd/tui/log-capture.test.ts` — console/stderr
   capture, level mapping, frame skipping, truncation, mirror callback,
   print-mode bypass
 - `packages/opencode/test/argus/bridge/stderr-lines.test.ts` — stderr chunk
-  splitting and level mapping
+  splitting, split UTF-8 decoding, final flush, and level mapping
 - `packages/opencode/test/argus/unit/browser/verifiers/runner.test.ts` —
-  verifier completion after cleanup
+  verifier completion after cleanup, for thrown and reported cleanup failures

@@ -9,7 +9,7 @@ import { WorkerSupervisor } from "./supervisor"
 import { ToolListingCache, toolListingKey } from "./tool-listing-cache"
 import { PROJECT_ROOT } from "../shared/path"
 import { scopeEnvironment } from "../shared/target-validator"
-import { splitStderrLines, stderrLevel } from "../shared/stderr-lines"
+import { StderrLineSplitter, stderrLevel } from "../shared/stderr-lines"
 
 interface PendingRequest {
   resolve: (value: unknown) => void
@@ -482,7 +482,7 @@ export class WorkersBridge {
     // to be buffered and printed only if the worker died, so a healthy run left
     // nothing behind. Stream it into the log as it arrives, and keep the tail
     // for the exit message.
-    let stderrCarry = ""
+    const stderrSplitter = new StderrLineSplitter()
     const logStderr = (line: string) => {
       const level = stderrLevel(line)
       if (level === "error") Log.Default.error("worker", { stream: "stderr", line })
@@ -493,19 +493,21 @@ export class WorkersBridge {
       const text = data.toString()
       stderrBuffer.push(text)
       if (stderrBuffer.length > 400) stderrBuffer.splice(0, stderrBuffer.length - 400)
-      // Chunks split lines, so only complete lines are logged now.
-      const split = splitStderrLines(stderrCarry, text)
-      stderrCarry = split.carry
-      for (const line of split.lines) logStderr(line)
+      // Chunks split lines and can split a UTF-8 character; the splitter keeps
+      // the partial line and only returns lines once their newline arrives.
+      for (const line of stderrSplitter.push(data)) logStderr(line)
     })
 
+    // The child process's `exit` can arrive before its stdio closes, so a final
+    // stderr chunk may still be in flight. Flush the unterminated tail when the
+    // stream itself ends, not when the process does.
+    const flushStderr = () => {
+      for (const line of stderrSplitter.flush()) logStderr(line)
+    }
+    child.stderr?.on("end", flushStderr)
+    child.stderr?.on("close", flushStderr)
+
     child.on("exit", (code, signal) => {
-      // A final unterminated line still belongs in the log before the worker
-      // is declared gone.
-      if (stderrCarry.trim()) {
-        logStderr(stderrCarry)
-        stderrCarry = ""
-      }
       Log.Default.info("worker exited", { pid: child.pid, code, signal })
       this.handleChildExit(child, code, stderrBuffer)
     })

@@ -182,6 +182,44 @@ describe("VerificationRunner", () => {
     }
   })
 
+  test("logs a cleanup failure reported through cleanupOutcome without a throw", async () => {
+    const previous = Global.Path.log
+    const runID = process.env.OPENCODE_RUN_ID
+    const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    await using tmp = await tmpdir()
+    Global.Path.log = tmp.path
+    process.env.OPENCODE_RUN_ID = `verifier-${Math.random()}`
+    delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    await Log.init({ print: false, dev: true, level: "DEBUG" })
+    try {
+      const scenario: VerificationScenario = {
+        ...passingScenario,
+        name: "cleanup-outcome-fails",
+        cleanup: async () => {},
+        cleanupOutcome: () => ({ ok: false, detail: "browser close refused" }),
+      }
+      const result = await new VerificationRunner().run(scenario)
+      await Log.flush()
+
+      expect(result.cleanup).toMatchObject({ ok: false, detail: "browser close refused" })
+      const text = await fs.readFile(path.join(tmp.path, "dev.log"), "utf8")
+      const failedCleanup = text.indexOf("browser verifier cleanup failed")
+      const finished = text.indexOf("browser verifier finished")
+      expect(failedCleanup).toBeGreaterThan(-1)
+      expect(finished).toBeGreaterThan(failedCleanup)
+      const failedLine = text.split("\n").find((line) => line.includes("browser verifier cleanup failed"))
+      expect(failedLine).toContain("browser close refused")
+      const finishedLine = text.split("\n").find((line) => line.includes("browser verifier finished"))
+      expect(finishedLine).toContain("cleanup=failed")
+    } finally {
+      Global.Path.log = previous
+      if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+      else process.env.OPENCODE_RUN_ID = runID
+      if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+      else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+    }
+  })
+
   test("Handles scenario where verify returns passed=false", async () => {
     const scenario: VerificationScenario = {
       name: "fail-test",

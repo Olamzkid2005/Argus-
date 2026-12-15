@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { splitStderrLines, stderrLevel } from "../../../src/argus/shared/stderr-lines"
+import { splitStderrLines, stderrLevel, StderrLineSplitter } from "../../../src/argus/shared/stderr-lines"
 
 describe("worker stderr lines", () => {
   test("keeps a partial line until its newline arrives", () => {
@@ -16,6 +16,24 @@ describe("worker stderr lines", () => {
     const split = splitStderrLines("", "a\n\nb\r\n")
     expect(split.lines).toEqual(["a", "b"])
     expect(split.carry).toBe("")
+  })
+
+  test("decodes a UTF-8 character split across chunks without corruption", () => {
+    const splitter = new StderrLineSplitter()
+    const bytes = Buffer.from("caf\u00e9 worker\n", "utf8")
+    // Cut inside the two-byte encoding of e-acute.
+    expect(splitter.push(bytes.subarray(0, 4))).toEqual([])
+    expect(splitter.push(bytes.subarray(4))).toEqual(["caf\u00e9 worker"])
+  })
+
+  test("flushes the final unterminated line exactly once", () => {
+    const splitter = new StderrLineSplitter()
+    expect(splitter.push("Traceback (most recent call last):\nValueError: no")).toEqual([
+      "Traceback (most recent call last):",
+    ])
+    expect(splitter.flush()).toEqual(["ValueError: no"])
+    expect(splitter.flush()).toEqual([])
+    expect(splitter.push("late")).toEqual([])
   })
 
   test("maps tracebacks and failures to error and warnings to warn", () => {
