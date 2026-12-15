@@ -607,15 +607,35 @@ class VerificationReplanController:
             task_state=task_state,
         )
 
-    def mark_plan_attempted(self, decision: ReplanDecision) -> None:
-        """Record the alternative approaches in a revised plan as attempted."""
-        if decision.revised_plan is None:
+    def mark_plan_attempted(
+        self, decision: ReplanDecision, execution: Any | None = None
+    ) -> None:
+        """Record only the revised-plan approaches the execution actually attempted.
+
+        An approach is attempted when the executor produced an outcome for it
+        that is not a pre-execution refusal (``blocked`` dependency or
+        ``unauthorized`` policy/scope denial). Alternatives the executor never
+        reached — because it stopped on authorization, a budget limit or an
+        error before their turn — stay eligible for a later replan in the same
+        run instead of being silently excluded.
+        """
+        if decision.revised_plan is None or execution is None:
+            return
+        non_attempted = {"blocked", "unauthorized"}
+        attempted_tools = {
+            str(getattr(outcome, "tool_name", "") or "")
+            for outcome in (getattr(execution, "outcomes", None) or [])
+            if str(getattr(outcome, "status", "") or "") not in non_attempted
+        }
+        attempted_tools.discard("")
+        if not attempted_tools:
             return
         for phase in decision.revised_plan.phases:
             for task in phase.tools:
-                self.attempted_approaches.add(
-                    self._approach_key(decision.event.phase, task.tool_name)
-                )
+                if task.tool_name in attempted_tools:
+                    self.attempted_approaches.add(
+                        self._approach_key(decision.event.phase, task.tool_name)
+                    )
 
     def execute_revised_plan(
         self,
@@ -644,7 +664,7 @@ class VerificationReplanController:
             metrics_feedback=self.metrics_feedback,
         )
         result = executor.run(decision.revised_plan)
-        self.mark_plan_attempted(decision)
+        self.mark_plan_attempted(decision, result)
         return result
 
 

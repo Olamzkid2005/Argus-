@@ -408,3 +408,66 @@ def test_evidence_recorder_receives_event_and_adds_ref():
     assert decision.action == "replan"
     assert seen and seen[0].finding_id == "f-1"
     assert decision.event.evidence_refs == ["evidence:orig-1", "evidence:recorded-1"]
+
+
+def test_never_attempted_alternatives_remain_eligible_for_later_replan():
+    controller = _controller(max_repeated_failures=5)
+    decision = controller.process(
+        {"status": "FAILED", "finding_id": "f-1"},
+        phase_name="one",
+        task=_task("primary_tool"),
+    )
+    assert decision.action == "replan"
+    alternatives = {
+        task.tool_name for task in decision.revised_plan.phases[0].tools
+    }
+    assert alternatives == {"secondary_tool", "third_tool"}
+
+    # The executor stops on the first policy denial: secondary_tool is
+    # unauthorized and third_tool never runs.
+    execution = controller.execute_revised_plan(
+        decision,
+        StubRunner(),
+        policy_gate=lambda tool, target, eng: False,
+        scope_check=lambda target: True,
+    )
+    assert execution.status == "unauthorized"
+    assert {outcome.status for outcome in execution.outcomes} == {"unauthorized"}
+
+    # Neither alternative was attempted, so both stay eligible for the next
+    # failed verification instead of being silently excluded.
+    next_decision = controller.process(
+        {"status": "FAILED", "finding_id": "f-2"},
+        phase_name="one",
+        task=_task("primary_tool"),
+    )
+    assert next_decision.action == "replan"
+    assert {
+        task.tool_name for task in next_decision.revised_plan.phases[0].tools
+    } == alternatives
+
+
+def test_attempted_alternatives_are_excluded_from_later_replans():
+    controller = _controller(max_repeated_failures=5)
+    decision = controller.process(
+        {"status": "FAILED", "finding_id": "f-1"},
+        phase_name="one",
+        task=_task("primary_tool"),
+    )
+    execution = controller.execute_revised_plan(
+        decision,
+        StubRunner(),
+        policy_gate=lambda tool, target, eng: True,
+        scope_check=lambda target: True,
+    )
+    assert execution.status == "completed"
+    executed = {outcome.tool_name for outcome in execution.outcomes}
+    assert executed == {"secondary_tool", "third_tool"}
+
+    next_decision = controller.process(
+        {"status": "FAILED", "finding_id": "f-2"},
+        phase_name="one",
+        task=_task("primary_tool"),
+    )
+    assert next_decision.action == "blocked"
+    assert "no valid alternative approach" in next_decision.blocker

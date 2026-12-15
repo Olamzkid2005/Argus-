@@ -334,3 +334,78 @@ Focused second-review regression run: 245 passed, 1 skipped
 (`tests/test_autonomy_workflows_integration.py` skipped because
 `DATABASE_URL` was not reachable), including real PostgreSQL resume and
 checkpoint tests. Ruff passed on changed files.
+
+## Third review remediation pass (resume lease heartbeat and fencing)
+
+- Resume lease heartbeat and generation fencing: `ResumeLeaseGuard` in
+  `runtime/engagement_resume.py` carries the claimed `(resume_lease_owner,
+  execution_generation)` pair into a resumed execution. A background heartbeat
+  renews `resume_lease_expires_at` on the database clock only while the same
+  owner still holds the same generation and the lease has not expired
+  (`renew_lease` is one atomic `UPDATE ... WHERE execution_generation = %s AND
+  resume_lease_owner = %s`). `check()` is the fencing point: it verifies the
+  live ownership predicate and raises `ResumeLeaseLost` when the lease expired
+  or a newer generation was claimed.
+- Fenced execution and finalization: the PostgreSQL CLI resume path
+  (`cli/cmd/resume.py::_cmd_resume_postgres`) sets `resume_lease_owner` and
+  `execution_generation` on the orchestrator, passes the guard into
+  `cli._local_mode._run_phases`, and checks ownership before each phase runs
+  and again before its result is persisted. A superseded worker stops with
+  exit code 130 without writing checkpoints, coverage, outcome or status. Clean
+  lease release is performed during finalization (after the outcome/status
+  write) and only when the finishing worker still owns its generation, so a
+  stale worker can never clear a newer owner's lease.
+- Regression coverage: real PostgreSQL tests in
+  `tests/test_postgres_engagement_resume.py`
+  (`test_resume_lease_renewal_extends_only_current_generation`,
+  `test_resume_lease_guard_heartbeat_renews_and_fences_stale_owner`,
+  `test_resume_lease_clean_release_on_finalization`,
+  `test_cli_postgres_resume_carries_generation_and_releases_lease`,
+  `test_cli_postgres_resume_stops_on_lost_lease_without_finalizing`) and unit
+  fencing tests in `tests/test_resume_lease_guard.py`.
+
+Focused regression run: `tests/test_postgres_engagement_resume.py
+tests/test_resume_lease_guard.py tests/test_phase123_resume_integrity.py
+tests/test_resume_scope_authorization.py
+tests/test_phase124_completion_finalization.py` passed (36 across both
+interpreters), including real PostgreSQL tests. Ruff passed on changed files.
+
+## Fourth review remediation pass (mid-phase fencing and semantics)
+
+- Mid-phase resume fencing: `Orchestrator.attach_resume_lease_guard` wraps
+  `tool_runner` in `_FencedToolRunner`, which checks lease ownership immediately
+  before every `run`/`run_streaming` launch, so a worker that lost its
+  generation spawns no further tool process during a long phase. The
+  orchestrator also checks ownership at each `run_*` entry, after recon/scan
+  pipelines, before `_save_findings`, before coverage/outcome writes, before
+  report generation and before verification-replan execution; the adaptive
+  executor takes a `fencing_check` invoked before each task is authorized and
+  again before its result is recorded. `ResumeLeaseLost` is re-raised past the
+  non-fatal `except Exception` handlers on those paths. An in-flight subprocess
+  owned by a losing worker still finishes its own work; it can no longer cause
+  new launches, evidence recording, findings persistence or checkpoints.
+- Preserved start time: `_persist_resume` writes `started_at =
+  COALESCE(started_at, NOW())`, so resume no longer overwrites the original
+  engagement start timestamp (`resumed_at` records the resume time).
+- Pre-lease running engagements: a `running` row with no lease and
+  `execution_generation = 0` is refused by default with
+  `resume_lease_unknown`, because a pre-058 worker may still be executing it.
+  Operators can opt in with
+  `PostgresEngagementResumeService(allow_unleased_running_reclaim=True)` or
+  `ARGUS_RESUME_ALLOW_UNLEASED_RECLAIM=1`. A `running` row with
+  `execution_generation > 0` and a cleared lease is a cleanly released lease
+  and remains reclaimable.
+- Accurate replan attempt tracking: `mark_plan_attempted(decision, execution)`
+  only records approaches that produced an execution outcome and were not
+  pre-execution refusals (`blocked`/`unauthorized`); alternatives the executor
+  never reached stay eligible for a later replan in the same run.
+
+Regression coverage: new real PostgreSQL tests (`started_at` preservation,
+unleased running refusal/opt-in, released-lease reclaim) in
+`tests/test_postgres_engagement_resume.py`; guard/tool-wrapper/adaptive
+mid-phase fencing tests in `tests/test_resume_lease_guard.py`; replan attempt
+tracking tests in `tests/test_verification_replanning.py`.
+
+Verification: 40 passed in the resume/lease/replanning/PostgreSQL files (real
+PostgreSQL), 117 passed in the orchestrator/phase/resume-integrity regression
+batch, and ruff passed on all changed files.

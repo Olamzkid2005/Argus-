@@ -216,6 +216,8 @@ def _cmd_resume_postgres(args: argparse.Namespace) -> int:
     from database.repositories.finding_repository import FindingRepository
     from runtime.engagement_resume import (
         PostgresEngagementResumeService,
+        ResumeLeaseGuard,
+        ResumeLeaseLost,
         ResumeRefused,
     )
 
@@ -279,6 +281,20 @@ def _cmd_resume_postgres(args: argparse.Namespace) -> int:
     orch = Orchestrator(engagement_id=engagement_id, trace_id=trace_id)
     orch.engagement_repo = eng_repo
     orch.finding_repo = finding_repo
+    # Carry the claimed lease owner and execution generation into the resumed
+    # execution. Every phase of this run is fenced to this generation.
+    orch.resume_lease_owner = state.resume_lease_owner
+    orch.execution_generation = state.execution_generation
+    lease_guard = ResumeLeaseGuard.from_state(service, state)
+    attach_guard = getattr(orch, "attach_resume_lease_guard", None)
+    if callable(attach_guard):
+        attach_guard(lease_guard)
+    else:
+        orch.resume_lease_guard = lease_guard
+
+    # Exit code for a worker superseded while executing: no outcome is written
+    # because this worker no longer owns the engagement's execution generation.
+    lease_lost_exit_code = 130
 
     try:
         from assessment_outcome import (
@@ -289,6 +305,9 @@ def _cmd_resume_postgres(args: argparse.Namespace) -> int:
             record_tool_unavailability,
             restore_degradation_ledger,
         )
+
+        # Verify ownership before doing any work and start the lease heartbeat.
+        lease_guard.start()
 
         raw_ledger = state.progress.get("degradation_ledger")
         if raw_ledger is None:
@@ -314,10 +333,14 @@ def _cmd_resume_postgres(args: argparse.Namespace) -> int:
             verify_scope_reference=True,
             expected_phases=expected_phases,
             persistence_failures=persistence_failures,
+            resume_lease_guard=lease_guard,
         )
 
         if exit_code != 0:
             refused = exit_code == 2
+            # Fence finalization: do not write an outcome or status if another
+            # worker took ownership of this engagement while this run executed.
+            lease_guard.check()
             outcome = decide_outcome(
                 authorized=not refused,
                 execution_failed=not refused,
@@ -330,6 +353,8 @@ def _cmd_resume_postgres(args: argparse.Namespace) -> int:
             )
             outcome = local_mode._mark_persistence_failure(outcome, persistence_failures)
             outcome = local_mode._finalize_outcome(eng_repo, engagement_id, outcome)
+            # Clean lease release during finalization, only if still owned.
+            lease_guard.release()
             details = "; ".join(item.get("detail", "") for item in outcome.limitations)
             logger.error("Resume outcome: %s — %s", outcome.status.value, details)
             return outcome.exit_code
@@ -348,10 +373,15 @@ def _cmd_resume_postgres(args: argparse.Namespace) -> int:
         )
         outcome = local_mode._mark_persistence_failure(outcome, persistence_failures)
 
+        # Fence finalization: another worker may have claimed the next
+        # generation while outcome inputs were being computed.
+        lease_guard.check()
         coverage_ok = local_mode._store_coverage_report(orch, eng_repo, engagement_id)
         outcome = local_mode._finalize_outcome(
             eng_repo, engagement_id, outcome, coverage_ok=coverage_ok
         )
+        # Clean lease release during finalization, only if still owned.
+        lease_guard.release()
 
         local_mode._output_results(
             engagement_id, target, finding_repo, args.output, outcome=outcome
@@ -365,5 +395,20 @@ def _cmd_resume_postgres(args: argparse.Namespace) -> int:
         logger.info("Resume complete (outcome=%s)", outcome.status.value)
         return outcome.exit_code
 
+    except ResumeLeaseLost as exc:
+        logger.error(
+            "PostgreSQL resume stopped: %s (owner=%s generation=%s)",
+            exc.reason,
+            exc.owner,
+            exc.generation,
+        )
+        return lease_lost_exit_code
+
     finally:
+        # Safety net: stop the heartbeat and clear the lease only when this
+        # execution generation still owns it.
+        try:
+            lease_guard.release()
+        except Exception:
+            logger.debug("Resume lease release failed", exc_info=True)
         cp_mgr.close() if hasattr(cp_mgr, "close") else None

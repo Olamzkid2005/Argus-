@@ -590,3 +590,395 @@ def test_resume_persistence_failure_is_atomic(pg, monkeypatch):
     assert row["status"] == "paused"
     assert row["resumed_at"] is None
     assert "recovery" not in (row["metadata"] or {})
+
+
+def test_resume_lease_renewal_extends_only_current_generation(pg):
+    from database.connection import db_cursor
+    from database.repositories.engagement_repository import EngagementRepository
+    from runtime.engagement_resume import PostgresEngagementResumeService
+
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+
+    service = PostgresEngagementResumeService(lease_seconds=60)
+    first = service.resume(engagement_id)
+    assert first.execution_generation == 1
+    row = EngagementRepository().find_by_id(engagement_id)
+    before = row["resume_lease_expires_at"]
+
+    # The owning generation renews; the expiry moves forward on the DB clock.
+    assert service.renew_lease(
+        engagement_id=engagement_id,
+        owner=first.resume_lease_owner,
+        generation=first.execution_generation,
+        lease_seconds=120,
+    ) is True
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["resume_lease_expires_at"] > before
+    assert service.check_ownership(
+        engagement_id=engagement_id,
+        owner=first.resume_lease_owner,
+        generation=first.execution_generation,
+    ) is True
+
+    # A wrong owner or a wrong generation cannot renew anything.
+    assert service.renew_lease(
+        engagement_id=engagement_id, owner="other-owner", generation=1
+    ) is False
+    assert service.renew_lease(
+        engagement_id=engagement_id,
+        owner=first.resume_lease_owner,
+        generation=2,
+    ) is False
+
+    # Expire the lease and let a second worker claim generation 2.
+    with db_cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE engagements
+               SET resume_lease_expires_at = NOW() - INTERVAL '1 minute'
+             WHERE id = %s
+            """,
+            (engagement_id,),
+        )
+    second = PostgresEngagementResumeService(lease_seconds=60).resume(engagement_id)
+    assert second.execution_generation == 2
+    assert second.resume_lease_owner != first.resume_lease_owner
+
+    # The stale generation can no longer renew, pass fencing, or release the
+    # new owner's lease.
+    assert service.renew_lease(
+        engagement_id=engagement_id,
+        owner=first.resume_lease_owner,
+        generation=first.execution_generation,
+    ) is False
+    assert service.check_ownership(
+        engagement_id=engagement_id,
+        owner=first.resume_lease_owner,
+        generation=first.execution_generation,
+    ) is False
+    assert service.release_lease(
+        engagement_id=engagement_id,
+        owner=first.resume_lease_owner,
+        generation=first.execution_generation,
+    ) is False
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["resume_lease_owner"] == second.resume_lease_owner
+    assert row["resume_lease_expires_at"] is not None
+
+
+def test_resume_lease_guard_heartbeat_renews_and_fences_stale_owner(pg):
+    from database.connection import db_cursor
+    from database.repositories.engagement_repository import EngagementRepository
+    from runtime.engagement_resume import (
+        PostgresEngagementResumeService,
+        ResumeLeaseGuard,
+        ResumeLeaseLost,
+    )
+
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+
+    service = PostgresEngagementResumeService(lease_seconds=2)
+    state = service.resume(engagement_id)
+    guard = ResumeLeaseGuard.from_state(service, state, renew_interval=0.1)
+    guard.start()
+    try:
+        initial_expiry = EngagementRepository().find_by_id(engagement_id)[
+            "resume_lease_expires_at"
+        ]
+        deadline = time.time() + 5
+        renewed = False
+        while time.time() < deadline:
+            current = EngagementRepository().find_by_id(engagement_id)[
+                "resume_lease_expires_at"
+            ]
+            if current > initial_expiry:
+                renewed = True
+                break
+            time.sleep(0.05)
+        assert renewed, "heartbeat did not extend the resume lease"
+        guard.check()
+    finally:
+        guard.stop()
+
+    # An expired lease must stop the worker even before another claims it.
+    with db_cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE engagements
+               SET resume_lease_expires_at = NOW() - INTERVAL '1 minute'
+             WHERE id = %s
+            """,
+            (engagement_id,),
+        )
+    with pytest.raises(ResumeLeaseLost) as lost:
+        guard.check()
+    assert lost.value.code == "resume_lease_lost"
+    assert lost.value.owner == state.resume_lease_owner
+    assert lost.value.generation == state.execution_generation
+    assert guard.lost is True
+
+    # A newer generation owns the row; the stale guard cannot release it.
+    second = PostgresEngagementResumeService(lease_seconds=60).resume(engagement_id)
+    assert second.execution_generation == 2
+    assert guard.release() is False
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["resume_lease_owner"] == second.resume_lease_owner
+    assert row["resume_lease_expires_at"] is not None
+
+
+def test_resume_lease_clean_release_on_finalization(pg):
+    from database.repositories.engagement_repository import EngagementRepository
+    from runtime.engagement_resume import (
+        PostgresEngagementResumeService,
+        ResumeLeaseGuard,
+    )
+
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+
+    service = PostgresEngagementResumeService(lease_seconds=60)
+    state = service.resume(engagement_id)
+    guard = ResumeLeaseGuard.from_state(service, state)
+    guard.start()
+    assert guard.release() is True
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["resume_lease_owner"] is None
+    assert row["resume_lease_expires_at"] is None
+    # The generation stays monotonic for audit even after the lease is cleared.
+    assert row["execution_generation"] == state.execution_generation
+
+
+def test_cli_postgres_resume_carries_generation_and_releases_lease(pg, monkeypatch):
+    from types import SimpleNamespace
+
+    import orchestrator_pkg.orchestrator as orchestrator_module
+    from cli import _local_mode as local_mode
+    from cli.cmd import resume as resume_cmd
+    from database.repositories.engagement_repository import EngagementRepository
+
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+
+    captured: dict = {}
+
+    class _FakeOrchestrator:
+        def __init__(self, engagement_id, trace_id=None):
+            self.engagement_id = engagement_id
+            self.trace_id = trace_id
+            self.resume_lease_owner = None
+            self.execution_generation = 0
+            self.resume_lease_guard = None
+            captured["orch"] = self
+
+    def _fake_run_phases(orch, target, **kwargs):
+        captured["owner_at_run"] = orch.resume_lease_owner
+        captured["generation_at_run"] = orch.execution_generation
+        captured["guard"] = kwargs.get("resume_lease_guard")
+        row = EngagementRepository().find_by_id(engagement_id)
+        captured["owner_in_db_during_run"] = row["resume_lease_owner"]
+        captured["generation_in_db_during_run"] = row["execution_generation"]
+        return 0, [
+            {"phase": "recon", "findings_count": 0, "status": "completed"},
+            {"phase": "scan", "findings_count": 0, "status": "completed"},
+            {"phase": "analyze", "findings_count": 0, "status": "completed"},
+            {"phase": "report", "findings_count": 0, "status": "completed"},
+        ]
+
+    monkeypatch.setattr(
+        orchestrator_module, "Orchestrator", _FakeOrchestrator
+    )
+    monkeypatch.setattr(local_mode, "_run_phases", _fake_run_phases)
+    monkeypatch.setattr(local_mode, "_run_startup_health_check", lambda: [])
+    monkeypatch.setattr(local_mode, "_store_coverage_report", lambda *a, **k: True)
+    monkeypatch.setattr(local_mode, "_output_results", lambda *a, **k: None)
+
+    args = SimpleNamespace(
+        engagement_id=engagement_id,
+        postgres=True,
+        local=False,
+        db=None,
+        output=None,
+        llm_refine=False,
+    )
+    code = resume_cmd._cmd_resume_postgres(args)
+    assert code == 0
+
+    assert captured["generation_at_run"] == 1
+    assert captured["generation_in_db_during_run"] == 1
+    assert captured["owner_at_run"]
+    assert captured["owner_at_run"] == captured["owner_in_db_during_run"]
+    guard = captured["guard"]
+    assert guard is not None
+    assert guard.owner == captured["owner_at_run"]
+    assert guard.generation == 1
+
+    # Clean release during finalization: the lease is cleared, generation kept.
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["resume_lease_owner"] is None
+    assert row["resume_lease_expires_at"] is None
+    assert row["execution_generation"] == 1
+
+
+def test_cli_postgres_resume_stops_on_lost_lease_without_finalizing(pg, monkeypatch):
+    from types import SimpleNamespace
+
+    import orchestrator_pkg.orchestrator as orchestrator_module
+    from cli import _local_mode as local_mode
+    from cli.cmd import resume as resume_cmd
+    from database.repositories.engagement_repository import EngagementRepository
+
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+
+    class _FakeOrchestrator:
+        def __init__(self, engagement_id, trace_id=None):
+            self.engagement_id = engagement_id
+            self.trace_id = trace_id
+            self.resume_lease_owner = None
+            self.execution_generation = 0
+            self.resume_lease_guard = None
+
+    def _fake_run_phases(orch, target, **kwargs):
+        from database.connection import db_cursor
+
+        # Simulate the lease expiring while a phase runs; the fencing check
+        # must stop the worker.
+        with db_cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE engagements
+                   SET resume_lease_expires_at = NOW() - INTERVAL '1 minute'
+                 WHERE id = %s
+                """,
+                (engagement_id,),
+            )
+        orch.resume_lease_guard.check()
+        raise AssertionError("fencing check should have raised")
+
+    finalized: list = []
+    monkeypatch.setattr(orchestrator_module, "Orchestrator", _FakeOrchestrator)
+    monkeypatch.setattr(local_mode, "_run_phases", _fake_run_phases)
+    monkeypatch.setattr(local_mode, "_run_startup_health_check", lambda: [])
+    monkeypatch.setattr(
+        local_mode,
+        "_finalize_outcome",
+        lambda *a, **k: finalized.append(True),
+    )
+
+    args = SimpleNamespace(
+        engagement_id=engagement_id,
+        postgres=True,
+        local=False,
+        db=None,
+        output=None,
+        llm_refine=False,
+    )
+    code = resume_cmd._cmd_resume_postgres(args)
+    assert code == 130
+    assert not finalized, "a superseded worker must not write an outcome"
+    # The lost worker must not clear the lease columns of a generation it no
+    # longer owns either.
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["resume_lease_owner"] is not None
+    assert row["execution_generation"] == 1
+
+
+def test_resume_preserves_original_started_at_and_reports_resume_time(pg):
+    from datetime import UTC
+
+    from database.connection import db_cursor
+    from database.repositories.engagement_repository import EngagementRepository
+    from runtime.engagement_resume import PostgresEngagementResumeService
+
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+    with db_cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE engagements
+               SET started_at = TIMESTAMPTZ '2026-01-01T00:00:00+00:00',
+                   resumed_at = NULL
+             WHERE id = %s
+            """,
+            (engagement_id,),
+        )
+
+    PostgresEngagementResumeService(lease_seconds=60).resume(engagement_id)
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["started_at"].astimezone(UTC).isoformat() == (
+        "2026-01-01T00:00:00+00:00"
+    )
+    assert row["resumed_at"] is not None
+
+
+def test_resume_refuses_unleased_running_execution_without_opt_in(pg):
+    from database.repositories.engagement_repository import EngagementRepository
+    from runtime.engagement_resume import (
+        PostgresEngagementResumeService,
+        ResumeRefused,
+    )
+
+    engagement_id = _create_engagement(status="running")
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+
+    # A pre-lease running row (generation 0, no lease) may still be owned by a
+    # legacy worker: fail closed by default.
+    with pytest.raises(ResumeRefused) as refused:
+        PostgresEngagementResumeService(lease_seconds=60).resume(engagement_id)
+    assert refused.value.code == "resume_lease_unknown"
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["status"] == "running"
+    assert row["execution_generation"] == 0
+    assert row["resume_lease_owner"] is None
+
+    # Explicit opt-in allows an operator to reclaim the pre-lease row.
+    recovered = PostgresEngagementResumeService(
+        lease_seconds=60, allow_unleased_running_reclaim=True
+    ).resume(engagement_id)
+    assert recovered.status == "running"
+    assert recovered.execution_generation == 1
+    assert recovered.resume_lease_owner
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["execution_generation"] == 1
+    assert row["resume_lease_owner"] == recovered.resume_lease_owner
+
+
+def test_resume_reclaims_running_engagement_with_cleanly_released_lease(pg):
+    from database.connection import db_cursor
+    from database.repositories.engagement_repository import EngagementRepository
+    from runtime.engagement_resume import PostgresEngagementResumeService
+
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+
+    first = PostgresEngagementResumeService(lease_seconds=60).resume(engagement_id)
+    # Finalization released the lease but status stayed running (e.g. a failed
+    # status write). Generation > 0 identifies it as a released lease, not a
+    # possibly live pre-lease execution.
+    with db_cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE engagements
+               SET resume_lease_owner = NULL,
+                   resume_lease_expires_at = NULL
+             WHERE id = %s
+            """,
+            (engagement_id,),
+        )
+
+    recovered = PostgresEngagementResumeService(lease_seconds=60).resume(
+        engagement_id
+    )
+    assert recovered.execution_generation == first.execution_generation + 1
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["resume_lease_owner"] == recovered.resume_lease_owner

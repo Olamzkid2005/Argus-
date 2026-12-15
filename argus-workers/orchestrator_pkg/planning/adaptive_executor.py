@@ -131,6 +131,7 @@ class AdaptivePlanExecutor:
         should_stop: Callable[[AdaptiveExecutionResult], bool] | None = None,
         clock: Callable[[], float] | None = None,
         metrics_feedback: Any | None = None,
+        fencing_check: Callable[[], None] | None = None,
     ) -> None:
         self.planner = planner
         self.runner = runner
@@ -145,7 +146,16 @@ class AdaptivePlanExecutor:
         self.replan_hook = replan_hook
         self.should_stop = should_stop
         self.metrics_feedback = metrics_feedback
+        # Ownership fence for a resumed execution: called immediately before
+        # each task is authorized/launched and again before its result is
+        # recorded. It raises ``ResumeLeaseLost`` when another worker took the
+        # execution generation.
+        self.fencing_check = fencing_check
         self._clock = clock or time.monotonic
+
+    def _check_fence(self) -> None:
+        if self.fencing_check is not None:
+            self.fencing_check()
 
     # ── Validation ──────────────────────────────────────────────────
 
@@ -422,6 +432,9 @@ class AdaptivePlanExecutor:
                     stop = True
                     break
 
+                # Mid-phase fencing point: do not authorize or launch another
+                # task after this worker lost its execution generation.
+                self._check_fence()
                 allowed, deny_reason = self._authorise(task.tool_name, self.target)
                 if not allowed:
                     result.outcomes.append(
@@ -508,6 +521,10 @@ class AdaptivePlanExecutor:
                         phase_had_required_failure = True
                     continue
 
+                # Fence again before interpreting/recording the result: a
+                # phase that finished after ownership was lost must not write
+                # evidence or findings as the current generation.
+                self._check_fence()
                 outcome.duration_s = self._clock() - task_started
                 executed += 1
                 status, error = self._result_status(raw)

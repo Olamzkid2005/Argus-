@@ -26,6 +26,7 @@ from mcp_server import get_mcp_server
 from parsers.normalizer import FindingNormalizer
 from parsers.parser import Parser
 from pipeline_router import execute_recon_pipeline
+from runtime.engagement_resume import ResumeLeaseLost
 from streaming import (
     StreamingFindingEmitter,
     emit_scan_metrics,
@@ -82,6 +83,33 @@ def _severity_rank(value: object) -> int:
     return _SEVERITY_RANKS.get(str(value or "").strip().upper(), -1)
 
 
+class _FencedToolRunner:
+    """Delegating ToolRunner wrapper that fences every tool launch.
+
+    A resumed PostgreSQL execution owns one lease generation. The wrapper
+    checks ownership immediately before a tool process would be spawned, so a
+    worker that lost its generation stops launching tools even in the middle
+    of a long phase. ``ResumeLeaseLost`` propagates out of ``run``/
+    ``run_streaming``; call sites that treat tool errors as data never see a
+    successful result or parsed findings from a fenced invocation.
+    """
+
+    def __init__(self, runner, guard):
+        self._runner = runner
+        self._guard = guard
+
+    def run(self, *args, **kwargs):
+        self._guard.check()
+        return self._runner.run(*args, **kwargs)
+
+    def run_streaming(self, *args, **kwargs):
+        self._guard.check()
+        return self._runner.run_streaming(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._runner, name)
+
+
 class Orchestrator:
     _atexit_registered = False
     """
@@ -97,6 +125,12 @@ class Orchestrator:
         # (recon, scan, analyze, report) rather than resetting per Celery task.
         self._timeout_reference: float | None = None
         self.trace_id = trace_id
+        # Resume fencing: a PostgreSQL resume carries the claimed lease owner
+        # and execution generation into the execution so every phase can prove
+        # which generation it belongs to.
+        self.resume_lease_owner: str | None = None
+        self.execution_generation: int = 0
+        self.resume_lease_guard = None
         self.bug_bounty_mode = False
         # Blitz is an explicit execution mode, never inferred from
         # aggressiveness: the job payload asks for it or it stays off.
@@ -235,6 +269,25 @@ class Orchestrator:
         )
         self._intelligence_runtime = runtime
         return runtime
+
+    def attach_resume_lease_guard(self, guard) -> None:
+        """Attach the claimed resume generation's guard to this execution.
+
+        The guard fences tool launches through a wrapper around
+        ``self.tool_runner`` and is also checked at phase boundaries and
+        persistence points by :meth:`_check_resume_lease`.
+        """
+        self.resume_lease_guard = guard
+        if guard is None:
+            return
+        if not isinstance(self.tool_runner, _FencedToolRunner):
+            self.tool_runner = _FencedToolRunner(self.tool_runner, guard)
+
+    def _check_resume_lease(self) -> None:
+        """Fencing point: raise when this worker no longer owns its generation."""
+        guard = getattr(self, "resume_lease_guard", None)
+        if guard is not None:
+            guard.check()
 
     def _cleanup(self):
         """Clean up temporary sandbox directory created by ToolRunner"""
@@ -397,6 +450,7 @@ class Orchestrator:
         if self.start_time is None:
             self.start_time = time.time()
         self._check_timeout()
+        self._check_resume_lease()
         job_type = job.get("type")
         with self.span_recorder.span(ExecutionSpan.SPAN_ORCHESTRATOR_STEP):
             _routing_msg = f"Routing job: {job_type}"
@@ -427,6 +481,7 @@ class Orchestrator:
         slog = ScanLogger("orchestrator", engagement_id=self.engagement_id)
         slog.tool_start("orchestrator.run_recon", ["target"])
         self._check_timeout()
+        self._check_resume_lease()
         self.bug_bounty_mode = bool(job.get("bug_bounty_mode", False))
         target = job.get("target")
         if not target:
@@ -527,6 +582,7 @@ class Orchestrator:
             "orchestrator.run_recon", success=True, findings=len(findings)
         )
 
+        self._check_resume_lease()
         findings_count = len(findings)
         failed_saves = self._save_findings(findings)
         if failed_saves > 0:
@@ -593,6 +649,7 @@ class Orchestrator:
             Number of findings that failed to save. 0 means all succeeded.
             Callers should check this and abort the phase if too many fail.
         """
+        self._check_resume_lease()
         from orchestrator_pkg.persistence import FindingPersistenceService
 
         svc = FindingPersistenceService(
@@ -1182,8 +1239,10 @@ class Orchestrator:
             findings_parser=_parse,
             evidence_recorder=_record_evidence,
             metrics_feedback=feedback,
+            fencing_check=self._check_resume_lease,
         )
         execution = executor.run(active_plan)
+        self._check_resume_lease()
         intelligence = getattr(self, "_intelligence_runtime", None)
         if intelligence is not None:
             try:
@@ -1201,6 +1260,7 @@ class Orchestrator:
             "orchestrator.run_scan", [f"{len(job.get('targets', []))} targets"]
         )
         self._check_timeout()
+        self._check_resume_lease()
         targets = job.get("targets", [])
         emit_thinking(
             self.engagement_id, f"Starting scan phase against {len(targets)} target(s)"
@@ -1401,6 +1461,7 @@ class Orchestrator:
                 cache_mode=_cache_mode,
             )
 
+        self._check_resume_lease()
         self._maybe_run_browser_scanner(targets, recon_context, findings)
 
         # ── Adaptive plan execution ──
@@ -1455,6 +1516,8 @@ class Orchestrator:
                             adaptive_result.status,
                             adaptive_result.stop_reason,
                         )
+            except ResumeLeaseLost:
+                raise
             except Exception as _adaptive_err:  # noqa: BLE001 - do not lose scan findings
                 logger.warning(
                     "Adaptive plan execution failed (non-fatal): %s", _adaptive_err
@@ -1491,6 +1554,7 @@ class Orchestrator:
                     "Adaptive plan update failed (non-fatal): %s", _update_err
                 )
 
+        self._check_resume_lease()
         slog.info("Scan complete — %d total findings", len(findings))
         findings_count = len(findings)
         failed_saves = self._save_findings(findings)
@@ -1522,6 +1586,8 @@ class Orchestrator:
                         "— WebSocket event emitted for TypeScript workflow runner",
                         to_verify,
                     )
+            except ResumeLeaseLost:
+                raise
             except Exception as e:
                 slog.warning(
                     "Auto-verification dispatch failed (non-fatal): %s", e
@@ -2135,6 +2201,7 @@ class Orchestrator:
         return findings
 
     def run_analysis(self, job: dict) -> dict:
+        self._check_resume_lease()
         from orchestrator_pkg.analysis import (
             BudgetPersistenceService,
             IntelligenceService,
@@ -2402,6 +2469,7 @@ class Orchestrator:
         }
 
     def run_reporting(self, job: dict) -> dict:
+        self._check_resume_lease()
         from orchestrator_pkg.reporting import (
             ReportGenerationService,
             TargetProfileService,
@@ -2443,6 +2511,9 @@ class Orchestrator:
                 intelligence_snapshot["metrics_snapshot"] = snapshot
             except Exception as metrics_err:  # noqa: BLE001
                 logger.debug("Metrics snapshot for report skipped: %s", metrics_err)
+        # Fence report generation/persistence: a superseded worker must not
+        # publish a report for a generation it no longer owns.
+        self._check_resume_lease()
         if intelligence_snapshot is not None:
             report_data = report_svc.generate(
                 job, intelligence=intelligence_snapshot
@@ -2698,6 +2769,7 @@ class Orchestrator:
                 except Exception:  # noqa: BLE001 - telemetry is non-fatal
                     logger.debug("Could not record verification replan metric")
 
+            execution = None
             try:
                 execution = self.execute_adaptive_plan(
                     plan=decision.revised_plan,
@@ -2705,7 +2777,9 @@ class Orchestrator:
                     budget=job.get("budget"),
                 )
             finally:
-                controller.mark_plan_attempted(decision)
+                # Only tools that actually produced an execution outcome are
+                # marked attempted; alternatives that never ran stay eligible.
+                controller.mark_plan_attempted(decision, execution=execution)
             if execution is None:
                 executions.append(
                     {
@@ -2791,6 +2865,8 @@ class Orchestrator:
             Dict with verification results
         """
         import asyncio
+
+        self._check_resume_lease()
 
         from tools.finding_verifier import verify_finding as _run_finding_verifier
 
@@ -3007,6 +3083,8 @@ class Orchestrator:
                     job=job,
                     slog=slog,
                 )
+            except ResumeLeaseLost:
+                raise
             except Exception as replan_error:  # noqa: BLE001 - verification result survives
                 slog.warning(
                     "Verification-triggered replanning failed (non-fatal): %s",
@@ -3209,6 +3287,7 @@ class Orchestrator:
         """
         if not updated_findings:
             return 0
+        self._check_resume_lease()
         try:
             failed = self._save_findings(updated_findings)
         except Exception as e:

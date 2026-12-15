@@ -405,6 +405,7 @@ def _run_phases(
     verify_scope_reference: bool = False,
     expected_phases: list[str] | tuple[str, ...] | None = None,
     persistence_failures: list[str] | None = None,
+    resume_lease_guard: Any | None = None,
 ) -> tuple[int, list[dict]]:
     """Run assessment phases with coverage gating, checkpointing, and LLM refiner.
 
@@ -436,6 +437,12 @@ def _run_phases(
             checkpoint write that fails appends its detail here, so the caller
             can fail the run through the existing persistence contract instead
             of treating the write as durable.
+        resume_lease_guard: Optional :class:`ResumeLeaseGuard` for a
+            PostgreSQL resume. When supplied, ownership of the claimed
+            execution generation is verified before each phase runs and before
+            its result is persisted. Losing ownership raises
+            :class:`ResumeLeaseLost` so a superseded worker stops without
+            writing checkpoints on top of the new owner's execution.
 
     Returns:
         Tuple of ``(exit_code, phase_results)`` where ``exit_code`` is 0 on
@@ -443,8 +450,13 @@ def _run_phases(
         authorization refused the run.
     """
     from assessment_outcome import record_phase_degradation
+    from runtime.engagement_resume import ResumeLeaseLost
 
     phase_results = phase_results or []
+
+    def _check_resume_lease() -> None:
+        if resume_lease_guard is not None:
+            resume_lease_guard.check()
     _llm_next_caps: list[str] | None = None
     _llm_refiner_available = False
 
@@ -460,6 +472,7 @@ def _run_phases(
         if name not in expected_order:
             expected_order.append(name)
 
+    _check_resume_lease()
     refusal = _authorization_gate(
         target,
         engagement_id,
@@ -479,6 +492,7 @@ def _run_phases(
             "authorization gate refused the run",
             engagement_id=engagement_id,
         )
+        _check_resume_lease()
         _persist_phase_checkpoint(
             cp_mgr,
             engagement_id,
@@ -509,6 +523,9 @@ def _run_phases(
     coverage_stop_reason: str | None = None
 
     for phase_name in phases:
+        # Fencing point: a worker that lost its generation stops before the
+        # next phase starts or any checkpoint is written.
+        _check_resume_lease()
         if coverage_stop_reason is not None and phase_name != "report":
             phase_results.append({
                 "phase": phase_name,
@@ -624,7 +641,12 @@ def _run_phases(
             job["format"] = output_format
 
         try:
+            _check_resume_lease()
             result = orch.run(job)
+            # Re-check after the phase: ownership may have been reclaimed while
+            # the phase was running, and its result must not be persisted by a
+            # worker that no longer owns the execution generation.
+            _check_resume_lease()
             status = result.get("status", "unknown")
             findings_count = result.get("findings_count", 0)
             row: dict[str, Any] = {
@@ -750,6 +772,8 @@ def _run_phases(
                     output_format=output_format,
                 )
 
+        except ResumeLeaseLost:
+            raise
         except Exception as e:
             logger.error("Phase %s failed: %s", phase_name, e)
             phase_results.append({
@@ -817,6 +841,7 @@ def _run_phases(
             checkpoint_phase = name
             break
     if checkpoint_phase:
+        _check_resume_lease()
         _persist_phase_checkpoint(
             cp_mgr,
             engagement_id,
