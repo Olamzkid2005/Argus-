@@ -287,6 +287,21 @@ export async function resumeCommand(
     }
   }
 
+  // One persistence-failure recorder for both the mid-run ledger flush and the
+  // final teardown: a required durable write that failed is never reported as a
+  // durable one (Phase 12.4 / P2).
+  const recordPersistenceFailure = (label: string, err: unknown) => {
+    persistenceFailed = true
+    const detail = `${label}: ${(err as Error).message}`
+    persistenceErrors.push(detail)
+    emit(`✗ Could not persist ${detail}`)
+    try {
+      store.appendAuditLog(engagementId, "PERSISTENCE_FAILED", detail)
+    } catch {
+      // The store itself is unavailable; the result below still reports it.
+    }
+  }
+
   const recordDegradation = (
     kind: string,
     detail: string,
@@ -308,6 +323,18 @@ export async function resumeCommand(
       return
     }
     degradationEntries.push(structured)
+    // Persist the durable ledger before anything else in the resume continues.
+    // A termination between this entry and the next phase-boundary checkpoint
+    // must not lose it. Before the writer exists (setup, tool-health) the entry
+    // travels with the first checkpoint; plan-dropped omissions are also
+    // re-derived from the checkpoint plan on the next resume.
+    if (persistResumeCheckpoint) {
+      try {
+        persistResumeCheckpoint()
+      } catch (err) {
+        recordPersistenceFailure("degradation ledger", err)
+      }
+    }
     const entry = degradationString(structured)
     degradations.push(entry)
     emit(`⚠ Degraded (${structured.category}) — ${structured.reason}`)
@@ -793,17 +820,6 @@ export async function resumeCommand(
       // Store unavailable — the result below still reports the error.
     }
   } finally {
-    const recordPersistenceFailure = (label: string, err: unknown) => {
-      persistenceFailed = true
-      const detail = `${label}: ${(err as Error).message}`
-      persistenceErrors.push(detail)
-      emit(`✗ Could not persist ${detail}`)
-      try {
-        store.appendAuditLog(engagementId, "PERSISTENCE_FAILED", detail)
-      } catch {
-        // The store itself is unavailable; the result below still reports it.
-      }
-    }
     const persist = (label: string, write: () => void) => {
       try {
         write()

@@ -3,10 +3,11 @@
  *
  * argv: <mode> <scenario> <dbPath> <engagementId> [outPath]
  *   fresh-crash  real WorkflowRunner: records the scenario degradation, then is
- *                terminated by the store wrapper on the first checkpoint that
- *                carries the new ledger entry — i.e. immediately after the
- *                degradation is recorded and durably flushed, and before the
- *                next ordinary phase-boundary checkpoint.
+ *                terminated on the RUN_DEGRADED audit line — immediately after
+ *                the entry is recorded and durably flushed, and before the next
+ *                ordinary phase-boundary checkpoint.
+ *   resume-crash real resumeCommand: records a partial-phase degradation and is
+ *                terminated the same way, before the phase-boundary checkpoint.
  *   resume       separate process opens the same SQLite DB and resumes.
  *
  * The store is the real SQLite EngagementStore. Only the worker bridge,
@@ -204,6 +205,20 @@ async function runFresh() {
 
 async function runResume() {
   const store = new EngagementStore(dbPath)
+  // For the resume crash window, die on the RUN_DEGRADED audit line written
+  // immediately after the entry is recorded — before the phase-boundary
+  // checkpoint. The entry must already be durable at that instant.
+  if (mode === "resume-crash") {
+    const realAudit = store.appendAuditLog.bind(store)
+    let crashed = false
+    store.appendAuditLog = ((eid: string, eventType: string, message: string, meta?: unknown) => {
+      realAudit(eid, eventType, message, meta as never)
+      if (!crashed && eventType === "RUN_DEGRADED" && message.startsWith("phase-partial:")) {
+        crashed = true
+        process.exit(2)
+      }
+    }) as typeof store.appendAuditLog
+  }
   const message = await resumeCommand(engagementId, {
     storeOverride: store,
     bridgeOverride: {
@@ -216,6 +231,9 @@ async function runResume() {
       loadGates() {},
       setOnProgress() {},
       async execute(p: { phaseId: string }) {
+        if (mode === "resume-crash") {
+          return { ...completed(p.phaseId), status: "partial", errors: ["scan coverage incomplete"] } as never
+        }
         return completed(p.phaseId) as never
       },
     },
@@ -227,7 +245,7 @@ async function runResume() {
   process.exit(0)
 }
 
-const run = mode === "resume" ? runResume() : runFresh()
+const run = mode === "fresh-crash" ? runFresh() : runResume()
 run.catch((err) => {
   console.error(err)
   process.exit(5)

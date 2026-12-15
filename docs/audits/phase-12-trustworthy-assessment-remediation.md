@@ -662,3 +662,30 @@ pass count is claimed for TypeScript.
   and proven by focused real-process/real-store tests, typecheck passes, and the
   Phase 12.1–12.3 focused regressions pass. It is not `READY FOR MERGE`: the
   TypeScript full suite did not finish and DEF-014 remains open.
+
+## 12.8 Follow-up: the resume path's own degradation recorder (same phase)
+
+Section 12.5 was written before review caught one more instance of the P2
+window: `commands/resume.ts` has a second `recordDegradation` helper (the
+resume loop does not go through `workflow-runner`). It only mutated the
+in-memory ledger, emitted progress and appended `RUN_DEGRADED`; the entry became
+durable at the *next* phase-boundary persist. A termination between the two — a
+partial phase whose `part-ial` entry was recorded, then killed before
+`persistResumeCheckpoint()` — left the phase `PARTIAL` in the store with its
+degradation reason gone.
+
+Correction: `resume.ts` now flushes through `persistResumeCheckpoint()`
+immediately after a new entry is added and *before* the progress/audit lines.
+`recordPersistenceFailure` moved to function scope so this flush and the final
+teardown share one contract; a failed flush is a `PERSISTENCE_FAILED` audit and
+a `FAILED` outcome. Entries recorded before the writer exists (tool health at
+setup) still travel with the first checkpoint, and planner-dropped omissions are
+re-derived from the checkpoint plan on the next resume, so neither is a lost
+window.
+
+Evidence:
+
+- `bun test test/argus/integration/degradation-crash-window.test.ts --timeout 120000` → **4 pass, 0 fail**, 37 expects (the third new case is the resume window; the earlier run had 3 cases).
+- `bun run typecheck` → **exit 0**.
+- Resume/regression subset: `bun test test/argus/integration/degradation-crash-window.test.ts test/argus/integration/resume-finalization.test.ts test/argus/integration/resume-teardown.test.ts --timeout 120000` → **21 pass, 0 fail**.
+- Negative control: with the resume flush temporarily short-circuited, the new resume-partial case fails (`resume child did not crash on the degradation audit`); it passes with the flush. The temporary change was reverted.

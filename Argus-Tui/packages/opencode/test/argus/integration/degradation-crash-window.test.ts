@@ -26,7 +26,10 @@ const TARGET = "https://example.com"
 const FIXTURE = join(import.meta.dir, "fixtures", "degradation-crash-window-child.ts")
 const PACKAGE_ROOT = join(import.meta.dir, "../../..")
 
-type Scenario = "llm-after-checkpoint" | "verification-before-checkpoint"
+type Scenario =
+  | "llm-after-checkpoint"
+  | "verification-before-checkpoint"
+  | "resume-partial"
 
 let workRoot: string
 const cleanup: string[] = []
@@ -50,7 +53,7 @@ function forgetEngagement(engagementId: string): void {
 }
 
 async function child(
-  mode: "fresh-crash" | "resume",
+  mode: "fresh-crash" | "resume-crash" | "resume",
   scenario: Scenario,
   dbPath: string,
   engagementId: string,
@@ -242,6 +245,36 @@ describe("TypeScript degradation crash windows", () => {
     expect(restored[0].reason).toBe(verificationAtCrash[0].reason)
     expect(restored[0].criticality).toBe("critical")
     expect(run.summary.outcomeAudits.some((m) => m.startsWith("DEGRADED"))).toBe(true)
+  })
+
+  test("a resume records a partial-phase degradation durably before the phase checkpoint", async () => {
+    const dbPath = join(workRoot, "resume-partial.db")
+    const engagementId = prepareEngagement(dbPath)
+
+    const crash = await child("resume-crash", "resume-partial", dbPath, engagementId)
+    if (crash.status !== 2) {
+      throw new Error(
+        `resume child did not crash on the degradation audit (exit ${crash.status})\nstdout:\n${crash.stdout}\nstderr:\n${crash.stderr}`,
+      )
+    }
+    const afterCrash = ledgerAfterCrash(dbPath, engagementId)
+    const partialAtCrash = (afterCrash.entries ?? []).filter((e) => e.category === "phase-partial")
+    expect(partialAtCrash).toHaveLength(1)
+    expect(partialAtCrash[0].reason).toContain("scan coverage incomplete")
+    expect(partialAtCrash[0].criticality).toBe("non-critical")
+
+    // The second process finds the phase terminal (PARTIAL) and finalizes.
+    const outPath = join(workRoot, "resume-partial.json")
+    const resumed = await child("resume", "resume-partial", dbPath, engagementId, outPath)
+    if (resumed.status !== 0) {
+      throw new Error(`resume child exited ${resumed.status}\n${resumed.stdout}\n${resumed.stderr}`)
+    }
+    const summary = readSummary(outPath)
+    expect(summary.status).toBe("COMPLETED_WITH_GAPS")
+    const restored = (summary.checkpointEntries ?? []).filter((e) => e.category === "phase-partial")
+    expect(restored).toHaveLength(1)
+    expect(restored[0].id).toBe(partialAtCrash[0].id)
+    expect(restored[0].reason).toBe(partialAtCrash[0].reason)
   })
 })
 
