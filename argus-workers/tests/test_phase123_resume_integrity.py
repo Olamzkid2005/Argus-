@@ -18,7 +18,6 @@ from assessment_outcome import (
     llm_degradation,
     record_degradation,
     record_llm_failure,
-    record_phase_degradation,
     record_tool_unavailability,
     record_verification_degradation,
     reset_llm_degradation,

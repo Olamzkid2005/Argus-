@@ -27,13 +27,13 @@ WORKER_ROOT = Path(__file__).resolve().parents[1]
 if str(WORKER_ROOT) not in sys.path:
     sys.path.insert(0, str(WORKER_ROOT))
 
+from tests.helpers.tool_search_path import isolate_tool_search_path  # noqa: E402
 from tools import zword_backend  # noqa: E402
 from tools.tool_utils import (  # noqa: E402
     DECLARED_BINARY_ENV_OVERRIDES,
     is_declared_binary_available,
     resolve_declared_binary,
 )
-from tests.helpers.tool_search_path import isolate_tool_search_path  # noqa: E402
 
 ZWORD_TOOLS = (
     "zword_import_artifact",

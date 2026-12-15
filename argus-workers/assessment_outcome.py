@@ -44,11 +44,11 @@ import json
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class Outcome(str, Enum):
+class Outcome(StrEnum):
     COMPLETED = "COMPLETED"
     COMPLETED_WITH_GAPS = "COMPLETED_WITH_GAPS"
     DEGRADED = "DEGRADED"

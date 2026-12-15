@@ -20,8 +20,8 @@ WORKER_ROOT = Path(__file__).resolve().parents[1]
 if str(WORKER_ROOT) not in sys.path:
     sys.path.insert(0, str(WORKER_ROOT))
 
-from tools import zword_backend  # noqa: E402
 from tests.helpers.tool_search_path import isolate_tool_search_path  # noqa: E402
+from tools import zword_backend  # noqa: E402
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 

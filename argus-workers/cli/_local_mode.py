@@ -200,7 +200,7 @@ def _record_outcome(eng_repo: Any, engagement_id: str, outcome: Any) -> bool:
         metadata["outcome"] = outcome.to_dict()
         eng_repo.update_by_id(engagement_id, {"metadata": metadata})
     except Exception:
-        logger.error("Could not persist outcome metadata", exc_info=True)
+        logger.exception("Could not persist outcome metadata")
         return False
     return True
 
@@ -210,9 +210,7 @@ def _set_status(eng_repo: Any, engagement_id: str, status: str) -> bool:
     try:
         eng_repo.update_by_id(engagement_id, {"status": status})
     except Exception:
-        logger.error(
-            "Could not mark engagement %s as %s", engagement_id, status, exc_info=True
-        )
+        logger.exception("Could not mark engagement %s as %s", engagement_id, status)
         return False
     return True
 
@@ -1183,7 +1181,7 @@ def _store_coverage_report(orch: Any, eng_repo: Any, engagement_id: str) -> bool
             return True
         return True
     except Exception:
-        logger.error("Could not capture coverage report", exc_info=True)
+        logger.exception("Could not capture coverage report")
         return False
 
 
