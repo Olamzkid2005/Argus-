@@ -11,7 +11,7 @@ import { mergeFinding } from "../engagement/finding-identity"
 import { ReportGenerator, persistedReportOptions } from "../reporting/generator"
 import { canResume } from "../engagement/recovery"
 import { decideRunOutcome } from "../engagement/completion-gate"
-import { goalConclusionForFinding, verificationAccounting } from "../engagement/goal-conclusion"
+import { goalLedgerForFindings, verificationAccounting } from "../engagement/goal-conclusion"
 import {
   buildCheckpoint,
   validateCheckpoint,
@@ -487,6 +487,8 @@ export async function resumeCommand(
   // being disconnected.
   let persistenceFailed = false
   const persistenceErrors: string[] = []
+  const disconnectCleanup: { error: Error | null } = { error: null }
+  const getDisconnectCleanupError = (): Error | null => disconnectCleanup.error
 
   // Same reporting contract as `runAssessment`: a resumed run that lost coverage
   // says so instead of reading as clean. Without this, `argus resume` printed a
@@ -506,6 +508,11 @@ export async function resumeCommand(
   // with the checkpoint; surface it on the resumed run too.
   if (plan.degradations && plan.degradations.length > 0) {
     for (const dropped of plan.degradations) {
+      try {
+        store.appendAuditLog(engagementId, "PHASE_SKIPPED", dropped)
+      } catch {
+        // Audit logging is best-effort.
+      }
       recordDegradation("capability-missing", dropped)
     }
   }
@@ -671,12 +678,23 @@ export async function resumeCommand(
       // Store unavailable — the result below still reports the error.
     }
   } finally {
-    // Every teardown write goes through one guard. A closed or unavailable
-    // database used to throw here before `bridge.disconnect()`, leaving the MCP
-    // worker alive and the CLI hung (Phase 12.1 / DEF-016).
+    // Phase 12.2: every required write and cleanup operation is evaluated.
+    // Evidence (findings/checkpoint) is written first, then the worker is
+    // disconnected, then the outcome and completion audit are persisted, so a
+    // disconnect or completion-audit failure cannot leave a stale COMPLETED
+    // status. The outer try/finally guarantees disconnection even if evidence
+    // calculation or reporting throws.
+    let persistenceFailedHere = false
+    const persistErrors: string[] = []
+    let disconnected = false
+    const disconnectState: { error: Error | null } = { error: null }
+    const getDisconnectError = (): Error | null => disconnectState.error
+    let finalizedAfterDisconnect = false
+
     const recordPersistenceFailure = (label: string, err: unknown) => {
-      persistenceFailed = true
+      persistenceFailedHere = true
       const detail = `${label}: ${(err as Error).message}`
+      persistErrors.push(detail)
       persistenceErrors.push(detail)
       emit(`✗ Could not persist ${detail}`)
       try {
@@ -692,72 +710,132 @@ export async function resumeCommand(
         recordPersistenceFailure(label, err)
       }
     }
-
-    // A failed final checkpoint is a persistence failure, because the next
-    // restart would have no trustworthy record of this run.
-    persist("final checkpoint", () => persistResumeCheckpoint(new Date().toISOString()))
-
-    // Same completion gate as a fresh run, using the same durable evidence: the
-    // stored findings carry verification results, and the goal ledger is
-    // derived from the same proof predicate the fresh run used. A resumed run
-    // therefore cannot reach a cleaner status than a fresh run with the same
-    // facts.
-    const accounting = verificationAccounting(allFindings)
-    const goalsProven = allFindings.filter((f) => goalConclusionForFinding(f) !== null).length
-    // The fresh run always records the assessment goal plus one goal per proven
-    // finding, so the resumed ledger is reconstructed with the same shape.
-    const goalsCreated = 1 + goalsProven
-    const computeOutcome = () => decideRunOutcome({
-      executionError: executionError !== null || persistenceFailed,
-      phaseStatuses: Array.from(allPhaseRecords.values()).map((p) => ({ name: p.name, status: p.status })),
-      degradations,
-      findings: allFindings,
-      verification: accounting,
-      goalsCreated,
-      goalsProven,
-    })
-
-    let outcome = computeOutcome()
-    persist("final status", () => store.updateStatus(engagementId, outcome.status))
-    persist("outcome audit", () => store.appendAuditLog(
-      engagementId,
-      "RUN_OUTCOME",
-      `${outcome.status}${outcome.gaps.length > 0 ? `: ${outcome.gaps.join("; ")}` : ""}`,
-    ))
-    persist("findings", () => store.saveFindings(engagementId, allFindings))
-
-    // A write that failed after the status was computed invalidates that
-    // status. Recompute as FAILED and try to record the truthful result; if the
-    // store is gone, the returned message still reports it.
-    if (persistenceFailed) {
-      outcome = computeOutcome()
-      persist("failed status", () => store.updateStatus(engagementId, outcome.status))
-      persist("failure audit", () => store.appendAuditLog(
-        engagementId,
-        "RUN_OUTCOME",
-        `FAILED: persistence failed — ${persistenceErrors.join("; ")}`,
-      ))
-    }
-    persist("completion audit", () => store.appendAuditLog(engagementId, "RESUME_COMPLETE",
-      executionError
-        ? `Resume failed: ${executionError.message}`
-        : persistenceFailed
-          ? `Resume failed: required persistence failed — ${persistenceErrors.join("; ")}`
-          : `Resume completed — ${allFindings.length - existingFindings.length} new finding(s)`))
-    emit({ type: "scan_complete", totalFindings: allFindings.length })
-    for (const line of degradationSummaryLines(
-      degradations,
-      executionError || persistenceFailed ? "Resume failed" : "Resume completed",
-    )) {
-      emit(line)
+    const disconnectOnce = async () => {
+      if (disconnected) return
+      disconnected = true
+      try {
+        await bridge.disconnect()
+      } catch (err) {
+        disconnectState.error = err as Error
+        disconnectCleanup.error = disconnectState.error
+        emit(`✗ Worker disconnect failed: ${disconnectState.error.message}`)
+      }
     }
 
-    // Unconditional, and last: nothing above may prevent the worker teardown.
     try {
-      await bridge.disconnect()
-    } catch (disconnectErr) {
-      if (!executionError) executionError = disconnectErr as Error
-      emit(`✗ Worker disconnect failed: ${(disconnectErr as Error).message}`)
+      // 1. Durable evidence before teardown.
+      persist("final checkpoint", () => persistResumeCheckpoint(new Date().toISOString()))
+      persist("findings", () => store.saveFindings(engagementId, allFindings))
+      if (persistenceFailedHere) persistenceFailed = true
+
+      // 2. Disconnect before computing and persisting the final outcome.
+      await disconnectOnce()
+      if (getDisconnectError() && !executionError) executionError = getDisconnectError()
+
+      // 3. Same authoritative goal ledger as the fresh runner. Both derive
+      // goal counts from persisted facts, never from optimistic counters.
+      const ledger = goalLedgerForFindings(allFindings, {
+        id: `goal-${engagementId}`,
+        objective: `substantiate assessment of ${engagement.target}`,
+      })
+      const accounting = verificationAccounting(allFindings)
+      const computeOutcome = () => decideRunOutcome({
+        executionError: executionError !== null,
+        persistenceError: persistenceFailedHere,
+        phaseStatuses: Array.from(allPhaseRecords.values()).map((p) => ({ name: p.name, status: p.status })),
+        degradations,
+        findings: allFindings,
+        verification: accounting,
+        findingGoalsCreated: ledger.findingGoalsCreated,
+        findingGoalsProven: ledger.findingGoalsProven,
+        assessmentGoal: ledger.assessmentGoal.state,
+      })
+      const auditDetail = (outcome: ReturnType<typeof decideRunOutcome>) => {
+        if (outcome.status !== "FAILED") {
+          return `${outcome.status}${outcome.gaps.length > 0 ? `: ${outcome.gaps.join("; ")}` : ""}`
+        }
+        const reasons: string[] = []
+        if (executionError) reasons.push(executionError.message)
+        const disconnectErr = getDisconnectError()
+        if (disconnectErr && executionError !== disconnectErr) {
+          reasons.push(`worker disconnect failed — ${disconnectErr.message}`)
+        }
+        if (persistenceFailedHere) reasons.push(`persistence failed — ${persistErrors.join("; ")}`)
+        return `FAILED: ${reasons.join("; ") || "execution error"}`
+      }
+
+      let outcome = computeOutcome()
+      persist("final status", () => store.updateStatus(engagementId, outcome.status))
+      if (!persistenceFailedHere) {
+        persist("outcome audit", () => store.appendAuditLog(
+          engagementId,
+          "RUN_OUTCOME",
+          auditDetail(outcome),
+        ))
+      }
+      if (!persistenceFailedHere) {
+        persist("completion audit", () => store.appendAuditLog(engagementId, "RESUME_COMPLETE",
+          executionError
+            ? `Resume failed: ${executionError.message}`
+            : `Resume completed — ${allFindings.length - existingFindings.length} new finding(s)`))
+      }
+
+      // 4. A late failure invalidates the computed status: recompute as FAILED
+      // and persist it when the store is still available.
+      if (persistenceFailedHere) {
+        persistenceFailed = true
+        outcome = computeOutcome()
+        persist("failed status", () => store.updateStatus(engagementId, outcome.status))
+        persist("failure audit", () => store.appendAuditLog(
+          engagementId,
+          "RUN_OUTCOME",
+          auditDetail(outcome),
+        ))
+        try {
+          store.appendAuditLog(
+            engagementId,
+            "RESUME_COMPLETE",
+            `Resume failed: required persistence failed — ${persistErrors.join("; ")}`,
+          )
+        } catch {
+          // Store unavailable — the returned message still reports the failure.
+        }
+      }
+      finalizedAfterDisconnect = true
+      emit({ type: "scan_complete", totalFindings: allFindings.length })
+      for (const line of degradationSummaryLines(
+        degradations,
+        executionError || persistenceFailedHere ? "Resume failed" : "Resume completed",
+      )) {
+        emit(line)
+      }
+    } catch (teardownErr) {
+      const err = teardownErr as Error
+      emit(`✗ Resume teardown failed: ${err.message}`)
+      if (!executionError) executionError = err
+      try {
+        store.updateStatus(engagementId, "FAILED")
+        store.appendAuditLog(engagementId, "RUN_OUTCOME", `FAILED: teardown error — ${err.message}`)
+      } catch {
+        // Store unavailable — the returned message still reports the failure.
+      }
+    } finally {
+      await disconnectOnce()
+      const lateDisconnectError = getDisconnectError()
+      if (lateDisconnectError && !finalizedAfterDisconnect) {
+        if (!executionError) executionError = lateDisconnectError
+        try {
+          store.updateStatus(engagementId, "FAILED")
+          store.appendAuditLog(
+            engagementId,
+            "RUN_OUTCOME",
+            `FAILED: worker disconnect failed — ${lateDisconnectError.message}`,
+          )
+          store.appendAuditLog(engagementId, "RESUME_COMPLETE", `Resume failed: ${lateDisconnectError.message}`)
+        } catch {
+          // Store unavailable — the returned message still reports the failure.
+        }
+      }
     }
   }
 
@@ -791,8 +869,15 @@ export async function resumeCommand(
     }
   }
 
-  const failure = executionError
-    ? executionError.message
-    : `required persistence failed — ${persistenceErrors.join("; ")}`
+  const failureParts: string[] = []
+  if (executionError) failureParts.push(executionError.message)
+  const cleanupError = getDisconnectCleanupError()
+  if (cleanupError && executionError !== cleanupError) {
+    failureParts.push(`worker disconnect failed: ${cleanupError.message}`)
+  }
+  if (persistenceFailed) {
+    failureParts.push(`required persistence failed — ${persistenceErrors.join("; ")}`)
+  }
+  const failure = failureParts.join("; ") || "unknown error"
   return `Resume failed: ${failure}${degradationBlock}`
 }

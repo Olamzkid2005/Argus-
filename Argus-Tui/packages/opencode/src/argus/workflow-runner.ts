@@ -18,7 +18,7 @@ import type { IEngagementStore } from "./engagement/types"
 import { CredentialStore, type CredentialEntry } from "./engagement/credentials"
 import { ConfidenceEngine } from "./engagement/confidence"
 import { selectVerificationCandidates } from "./engagement/verification-candidates"
-import { goalConclusionForFinding, verificationAccounting } from "./engagement/goal-conclusion"
+import { goalConclusionForFinding, goalLedgerForFindings, verificationAccounting } from "./engagement/goal-conclusion"
 import { decideRunOutcome } from "./engagement/completion-gate"
 import { mergeFinding } from "./engagement/finding-identity"
 import { resolveFeatureFlags, Feature } from "./config/feature-flags"
@@ -1466,11 +1466,11 @@ export class WorkflowRunner {
       }
     }
     if (plan.degradations && plan.degradations.length > 0) {
-      // The planner drops a phase when no installed tool provides its
-      // capability (e.g. code_analysis with no SAST runner). That is a clean
-      // skip with a reason — recorded and shown — not degraded coverage: it
-      // used to mark the whole engagement Partial even though every phase that
-      // ran had completed.
+      // Phase 12.2: the planner drops a phase when no available tool provides
+      // its required capability. The exact reason must reach the completion
+      // gate as an explicit coverage limitation (`capability-missing` is a
+      // gap, not a critical LLM/verification degradation), and it must match
+      // the limitation resume records from the same checkpoint plan.
       for (const dropped of plan.degradations) {
         emit(`○ Phase skipped — ${dropped}`)
         try {
@@ -1478,6 +1478,7 @@ export class WorkflowRunner {
         } catch {
           // Audit logging is best-effort.
         }
+        recordDegradation("capability-missing", dropped)
       }
     }
 
@@ -2342,16 +2343,112 @@ export class WorkflowRunner {
         emit(`⚠ Could not record approval decisions: ${(auditErr as Error).message}`)
       }
 
-      let persistError: Error | null = null
+      // Phase 12.2: every operation that must succeed before completion is
+      // evaluated: findings/checkpoint writes, worker disconnection, final
+      // status write and the RUN_OUTCOME completion audit. A late failure
+      // recomputes the outcome as FAILED and persists it when the store is
+      // still available. A true outer try/finally guarantees `disconnect()` is
+      // attempted exactly once even if evidence calculation or reporting throws.
       let runOutcome: string = "FAILED"
+      let persistError: Error | null = null
+      const disconnectState: { error: Error | null } = { error: null }
+      const getDisconnectError = (): Error | null => disconnectState.error
+      let persistenceFailed = false
+      const persistenceErrors: string[] = []
+      let disconnected = false
+      let finalizedAfterDisconnect = false
+
+      const recordPersistenceFailure = (label: string, err: unknown) => {
+        persistenceFailed = true
+        const detail = `${label}: ${(err as Error).message}`
+        persistenceErrors.push(detail)
+        persistError = persistError ?? (err as Error)
+        emit(`✗ Failed to persist results: ${detail}`)
+        try {
+          store.appendAuditLog(engagementId, "PERSISTENCE_FAILED", detail)
+        } catch {
+          // Store unavailable — the result below still reports the failure.
+        }
+      }
+      const attempt = async (label: string, write: () => void | Promise<void>) => {
+        try {
+          await write()
+        } catch (err) {
+          recordPersistenceFailure(label, err)
+        }
+      }
+      const disconnectOnce = async () => {
+        if (disconnected) return
+        disconnected = true
+        try {
+          await bridge.disconnect()
+        } catch (disconnectErr) {
+          disconnectState.error = disconnectErr as Error
+          emit(`✗ Worker disconnect failed: ${disconnectState.error.message}`)
+        }
+      }
+
       try {
         const records = Array.from(phaseRecords.values())
+
+        // 1. Durable evidence (findings and final checkpoint) before teardown.
+        await attempt("findings", () => store.saveFindings(engagementId, allFindings))
+        await attempt("final checkpoint", async () => {
+          lastWorkerBudget = (await saveRunCheckpoint({
+            store,
+            engagement: store.getEngagement(engagementId)!,
+            bridge,
+            plan,
+            phases: records,
+            target,
+            roles: credStore.listRoles(),
+            findings: allFindings,
+            toolCalls: records.length,
+            startedAt: runStartedAt,
+            completedAt: new Date().toISOString(),
+            limits: runLimits,
+            replanUsage: { rule: replanCount, llm: llmReplanCount },
+            actionDetails: { ...actionDetails },
+          })) ?? lastWorkerBudget
+        })
+
+        // A run whose findings or checkpoint could not be recorded is never a
+        // success. Keep the first (persistence) error before cleanup runs.
+        if (persistError && !executionError) executionError = persistError
+
+        // 2. Disconnect BEFORE the final outcome is computed and persisted, so
+        // a disconnect failure cannot leave a stale COMPLETED status.
+        await disconnectOnce()
+        if (getDisconnectError() && !executionError) executionError = getDisconnectError()
+
+        // 3. One authoritative goal ledger, identical to the one resume
+        // derives from the persisted findings.
+        const ledger = goalLedgerForFindings(allFindings, {
+          id: `goal-${engagementId}`,
+          objective: `substantiate assessment of ${target}`,
+        })
+        const priorAssessment = runGoals.find((goal) => goal.id === ledger.assessmentGoal.id)
+        if (ledger.assessmentGoal.state === "proven" && priorAssessment?.state !== "proven") {
+          try {
+            store.appendAuditLog(
+              engagementId,
+              "GOAL_PROVEN",
+              `${ledger.assessmentGoal.id} proven: all observed findings are terminal and every finding-level goal is proven`,
+            )
+          } catch {
+            // Audit is best-effort here; outcome persistence is checked below.
+          }
+        }
+        runGoals.length = 0
+        runGoals.push(...ledger.goals.map((goal) => ({ ...goal })))
+        intel.goalsCreated = ledger.goalsCreated
+        intel.goalsProven = ledger.goalsProven
+
         // Phase 12 / DEF-019: the completion gate ties the final status to
-        // what the run established. Every phase reaching its end no longer
-        // makes a run COMPLETED while findings are still unverified, the goal
-        // is unproven or analysis degraded.
-        const outcome = decideRunOutcome({
+        // what the run established.
+        const computeOutcome = () => decideRunOutcome({
           executionError: executionError !== null,
+          persistenceError: persistenceFailed,
           stopped,
           phaseStatuses: records.map((r) => ({ name: r.name, status: r.status })),
           degradations,
@@ -2360,118 +2457,132 @@ export class WorkflowRunner {
             attempted: intel.verificationsAttempted,
             confirmed: intel.verificationsConfirmed,
           },
-          goalsCreated: intel.goalsCreated,
-          goalsProven: intel.goalsProven,
+          findingGoalsCreated: ledger.findingGoalsCreated,
+          findingGoalsProven: ledger.findingGoalsProven,
+          assessmentGoal: ledger.assessmentGoal.state,
         })
+        const auditDetail = (outcome: ReturnType<typeof decideRunOutcome>) => {
+          if (outcome.status !== "FAILED") {
+            return `${outcome.status}${outcome.gaps.length > 0 ? `: ${outcome.gaps.join("; ")}` : ""}`
+          }
+          const reasons: string[] = []
+          if (executionError) reasons.push(executionError.message)
+          const disconnectErr = getDisconnectError()
+          if (disconnectErr && executionError !== disconnectErr) {
+            reasons.push(`worker disconnect failed — ${disconnectErr.message}`)
+          }
+          if (persistenceFailed) reasons.push(`persistence failed — ${persistenceErrors.join("; ")}`)
+          return `FAILED: ${reasons.join("; ") || "execution error"}`
+        }
+
+        let outcome = computeOutcome()
         runOutcome = outcome.status
-        store.updateStatus(engagementId, outcome.status)
-        store.appendAuditLog(
-          engagementId,
-          "RUN_OUTCOME",
-          `${outcome.status}${outcome.gaps.length > 0 ? `: ${outcome.gaps.join("; ")}` : ""}`,
-        )
-        lastWorkerBudget = (await saveRunCheckpoint({
-          store,
-          engagement: store.getEngagement(engagementId)!,
-          bridge,
-          plan,
-          phases: records,
-          target,
-          roles: credStore.listRoles(),
-          findings: allFindings,
-          toolCalls: records.length,
-          startedAt: runStartedAt,
-          completedAt: new Date().toISOString(),
-          limits: runLimits,
-          replanUsage: { rule: replanCount, llm: llmReplanCount },
-          actionDetails: { ...actionDetails },
-        })) ?? lastWorkerBudget
-        store.saveFindings(engagementId, allFindings)
-      } catch (err) {
-        persistError = err as Error
-        emit(`✗ Failed to persist results: ${persistError.message}`)
-        // Failed persistence is an explicit failed outcome, never a success
-        // that hides missing rows (Phase 12 / DEF-016).
-        try {
-          store.updateStatus(engagementId, "FAILED")
-          store.appendAuditLog(
+        await attempt("final status", () => store.updateStatus(engagementId, outcome.status))
+        if (!persistenceFailed) {
+          await attempt("outcome audit", () => store.appendAuditLog(
             engagementId,
             "RUN_OUTCOME",
-            `FAILED: persistence failed — ${persistError.message}`,
+            auditDetail(outcome),
+          ))
+        }
+        if (persistenceFailed) {
+          // A write that failed after the status was computed invalidates it.
+          // Recompute as FAILED and try to record the truthful result; if the
+          // store is gone, the returned result still reports the failure.
+          outcome = computeOutcome()
+          runOutcome = outcome.status
+          await attempt("failed status", () => store.updateStatus(engagementId, outcome.status))
+          await attempt("failure audit", () => store.appendAuditLog(
+            engagementId,
+            "RUN_OUTCOME",
+            auditDetail(outcome),
+          ))
+        }
+        finalizedAfterDisconnect = true
+
+        // Auto-prune evidence at end of assessment (blocker 61). Best effort:
+        // it never changes the outcome and cannot skip the finally below.
+        try {
+          const { EvidenceCollector } = await import("./evidence/collector")
+          const { StoragePaths } = await import("./storage/paths")
+          const { ConfigLoader } = await import("./config/loader")
+          // The validated evidence settings decide what retention means, so a
+          // configured retention_days actually bounds what is pruned.
+          const collector = new EvidenceCollector(StoragePaths.evidenceDir, ConfigLoader.loadEvidenceConfig())
+          const pruned = await collector.pruneEngagement(engagementId)
+          if (pruned > 0) {
+            emit(`✓ Pruned ${pruned} stale evidence file(s)`)
+          }
+        } catch (pruneErr) {
+          emit(`⚠ Evidence prune skipped: ${(pruneErr as Error).message}`)
+        }
+
+        if (!executionError && !stopped) {
+          // Report what was retained, not only what was observed: the store rolls
+          // inventory noise up (a 782-URL crawl is one row), so the in-memory list
+          // and the persisted findings are different numbers. The operator's
+          // number is the one the report and the database agree on.
+          let retained = allFindings.length
+          try {
+            retained = store.getFindings(engagementId).length
+          } catch {
+            // Store unavailable — fall back to the in-memory count rather than
+            // claiming a number the database cannot back.
+          }
+          emit({ type: "scan_complete", totalFindings: retained, observations: allFindings.length })
+        }
+        if (degradations.length > 0) {
+          emit(
+            `⚠ Assessment ran degraded: ${degradations.length} step(s) skipped or failed — ${degradations.join(" | ")}`,
           )
+        }
+        // ── Phase 0 checkpoint: state what the intelligence did ──
+        // Hypotheses received/synthesized/fired, chains fetched/applied,
+        // verifications attempted/confirmed, goals created/proven.
+        try {
+          store.appendAuditLog(engagementId, "INTEL_SUMMARY",
+            `hypotheses received=${intel.hypothesesReceived} synthesized=${intel.hypothesesSynthesized} fired=${intel.hypothesesFired}; ` +
+            `chains fetched=${intel.chainPlansFetched} applied=${intel.chainPlansApplied}; ` +
+            `verifications attempted=${intel.verificationsAttempted} confirmed=${intel.verificationsConfirmed}; ` +
+            `goals created=${intel.goalsCreated} proven=${intel.goalsProven}`)
+        } catch { /* best-effort */ }
+        emit(`◆ Intelligence: ${intel.hypothesesReceived + intel.hypothesesSynthesized} hypothese(s) (${intel.hypothesesFired} fired), ` +
+          `${intel.chainPlansFetched} chain(s) fetched (${intel.chainPlansApplied} applied), ` +
+          `${intel.verificationsConfirmed}/${intel.verificationsAttempted} verified, ` +
+          `${intel.goalsProven}/${intel.goalsCreated} goal(s) proven`)
+        emit(`✓ Assessment ${executionError ? "failed" : stopped ? "stopped" : "complete"} (outcome: ${runOutcome})`)
+      } catch (teardownErr) {
+        // Evidence calculation or reporting failed. Keep the original error,
+        // record FAILED where possible, and still disconnect in the finally.
+        const err = teardownErr as Error
+        emit(`✗ Teardown failed: ${err.message}`)
+        if (!executionError) executionError = err
+        runOutcome = "FAILED"
+        try {
+          store.updateStatus(engagementId, "FAILED")
+          store.appendAuditLog(engagementId, "RUN_OUTCOME", `FAILED: teardown error — ${err.message}`)
         } catch {
           // Store unavailable — the result below still reports the failure.
         }
-        runOutcome = "FAILED"
-      }
-
-      // Auto-prune evidence at end of assessment (blocker 61)
-      try {
-        const { EvidenceCollector } = await import("./evidence/collector")
-        const { StoragePaths } = await import("./storage/paths")
-        const { ConfigLoader } = await import("./config/loader")
-        // The validated evidence settings decide what retention means, so a
-        // configured retention_days actually bounds what is pruned.
-        const collector = new EvidenceCollector(StoragePaths.evidenceDir, ConfigLoader.loadEvidenceConfig())
-        const pruned = await collector.pruneEngagement(engagementId)
-        if (pruned > 0) {
-          emit(`✓ Pruned ${pruned} stale evidence file(s)`)
+      } finally {
+        await disconnectOnce()
+        const lateDisconnectError = getDisconnectError()
+        if (lateDisconnectError && !finalizedAfterDisconnect) {
+          if (!executionError) executionError = lateDisconnectError
+          runOutcome = "FAILED"
+          try {
+            store.updateStatus(engagementId, "FAILED")
+            store.appendAuditLog(
+              engagementId,
+              "RUN_OUTCOME",
+              `FAILED: worker disconnect failed — ${lateDisconnectError.message}`,
+            )
+          } catch {
+            // Store unavailable — the result below reports the failure.
+          }
         }
-      } catch (pruneErr) {
-        emit(`⚠ Evidence prune skipped: ${(pruneErr as Error).message}`)
+        if (persistError && !executionError) executionError = persistError
       }
-
-      try {
-        await bridge.disconnect()
-      } catch (disconnectErr) {
-        // The worker is gone; the result must still be returned and must not
-        // read as a clean completion.
-        emit(`✗ Worker disconnect failed: ${(disconnectErr as Error).message}`)
-        executionError = executionError ?? (disconnectErr as Error)
-      }
-
-      // A run whose findings could not be saved is not a success — surface it
-      // so an unattended driver sees a non-zero exit instead of a clean result
-      // over an empty database.
-      if (persistError && !executionError) {
-        executionError = persistError
-      }
-      if (!executionError && !stopped) {
-        // Report what was retained, not only what was observed: the store rolls
-        // inventory noise up (a 782-URL crawl is one row), so the in-memory list
-        // and the persisted findings are different numbers. The operator's
-        // number is the one the report and the database agree on.
-        let retained = allFindings.length
-        try {
-          retained = store.getFindings(engagementId).length
-        } catch {
-          // Store unavailable — fall back to the in-memory count rather than
-          // claiming a number the database cannot back.
-        }
-        emit({ type: "scan_complete", totalFindings: retained, observations: allFindings.length })
-      }
-      if (degradations.length > 0) {
-        emit(
-          `⚠ Assessment ran degraded: ${degradations.length} step(s) skipped or failed — ${degradations.join(" | ")}`,
-        )
-      }
-      // ── Phase 0 checkpoint: state what the intelligence did ──
-      // Hypotheses received/synthesized/fired, chains fetched/applied,
-      // verifications attempted/confirmed, goals created/proven. A checkpoint
-      // fails unless these counts are present and non-vacuous where the run
-      // had the evidence to produce them.
-      try {
-        store.appendAuditLog(engagementId, "INTEL_SUMMARY",
-          `hypotheses received=${intel.hypothesesReceived} synthesized=${intel.hypothesesSynthesized} fired=${intel.hypothesesFired}; ` +
-          `chains fetched=${intel.chainPlansFetched} applied=${intel.chainPlansApplied}; ` +
-          `verifications attempted=${intel.verificationsAttempted} confirmed=${intel.verificationsConfirmed}; ` +
-          `goals created=${intel.goalsCreated} proven=${intel.goalsProven}`)
-      } catch { /* best-effort */ }
-      emit(`◆ Intelligence: ${intel.hypothesesReceived + intel.hypothesesSynthesized} hypothese(s) (${intel.hypothesesFired} fired), ` +
-        `${intel.chainPlansFetched} chain(s) fetched (${intel.chainPlansApplied} applied), ` +
-        `${intel.verificationsConfirmed}/${intel.verificationsAttempted} verified, ` +
-        `${intel.goalsProven}/${intel.goalsCreated} goal(s) proven`)
-      emit(`✓ Assessment ${executionError ? "failed" : stopped ? "stopped" : "complete"} (outcome: ${runOutcome})`)
     }
 
     // ── 8. Collate and return results ──

@@ -1,5 +1,6 @@
 import type { EngagementStatus, PhaseStatus } from "./types"
 import type { NormalizedFinding } from "../shared/types"
+import { GOAL_PROOF_SEVERITY } from "./goal-conclusion"
 
 /**
  * Completion gate — Phase 12 / DEF-019.
@@ -30,6 +31,9 @@ const TERMINAL_FINDING_STATUSES = new Set([
 /** Degradation kinds that mean a critical analysis dependency failed. */
 const CRITICAL_DEGRADATION = /^(llm|verification_degraded|analysis)\b/i
 
+const CLOSED_FINDING_STATUSES = new Set(["REJECTED", "DISMISSED"])
+const VERIFIED_FINDING_STATUSES = new Set(["CONFIRMED", "VERIFIED", "FINALIZED"])
+
 export interface RunOutcomeInput {
   executionError?: boolean
   /** A required durable write failed; no completion claim is valid. */
@@ -40,9 +44,14 @@ export interface RunOutcomeInput {
   findings?: NormalizedFinding[]
   /** Omitted when the evidence is unavailable — never read as zero. */
   verification?: { attempted: number; confirmed: number }
-  /** Omitted when the goal ledger is unavailable — never read as zero. */
+  /** Legacy total goal counters. Prefer the ledger contract below. */
   goalsCreated?: number
   goalsProven?: number
+  /** Finding-level proof obligations from the shared goal ledger. */
+  findingGoalsCreated?: number
+  findingGoalsProven?: number
+  /** State of the assessment-level goal in the shared goal ledger. */
+  assessmentGoal?: "open" | "proven"
 }
 
 export interface RunOutcome {
@@ -103,28 +112,63 @@ export function decideRunOutcome(input: RunOutcomeInput): RunOutcome {
   } else {
     const attempted = input.verification?.attempted ?? 0
     const confirmed = input.verification?.confirmed ?? 0
-    if (attempted > 0 && confirmed === 0) {
+    // A confirmed finding without proof makes the verification inconclusive.
+    // Verified-and-rejected-only results are a valid outcome, not a gap.
+    const claimsConfirmed = findings.some((f) =>
+      VERIFIED_FINDING_STATUSES.has(String(f.status ?? "").toUpperCase()),
+    )
+    if (attempted > 0 && confirmed === 0 && claimsConfirmed) {
       gaps.push(`verification inconclusive: 0 of ${attempted} attempt(s) confirmed`)
-    } else if (findings.length > 0 && attempted === 0) {
-      gaps.push(`verification not attempted: 0 of ${findings.length} finding(s) tested`)
+    } else {
+      const active = findings.filter(
+        (f) => !CLOSED_FINDING_STATUSES.has(String(f.status ?? "PENDING").toUpperCase()),
+      )
+      if (active.length > 0 && attempted === 0) {
+        gaps.push(`verification not attempted: 0 of ${findings.length} finding(s) tested`)
+      }
     }
+  }
 
+  const hasLedgerContract =
+    input.assessmentGoal !== undefined ||
+    input.findingGoalsCreated !== undefined ||
+    input.findingGoalsProven !== undefined
+  if (hasLedgerContract) {
+    const created = input.findingGoalsCreated ?? 0
+    const proven = input.findingGoalsProven ?? 0
+    const eligible = findings.filter(
+      (f) =>
+        !CLOSED_FINDING_STATUSES.has(String(f.status ?? "PENDING").toUpperCase()) &&
+        f.severity >= GOAL_PROOF_SEVERITY,
+    )
+    if (eligible.length > 0 && created === 0) {
+      gaps.push(`goal ledger incomplete: 0 goal(s) recorded for ${findings.length} finding(s)`)
+    } else if (proven < created) {
+      gaps.push(`goal unproven: ${created - proven} of ${created} goal(s) not proven`)
+    }
+    if (input.assessmentGoal === "open") {
+      gaps.push("assessment goal still open")
+    }
+  } else if (findings.length > 0) {
     const created = input.goalsCreated
     const proven = input.goalsProven
     // With no findings there is nothing to prove; an empty scan is not a gap.
-    if (findings.length > 0) {
-      if (created === undefined || proven === undefined) {
-        gaps.push(`goal evidence unavailable for ${findings.length} finding(s)`)
-      } else if (created === 0) {
-        gaps.push(`goal ledger incomplete: 0 goal(s) recorded for ${findings.length} finding(s)`)
-      } else if (proven < created) {
-        gaps.push(`goal unproven: ${created - proven} of ${created} goal(s) not proven`)
-      }
+    if (created === undefined || proven === undefined) {
+      gaps.push(`goal evidence unavailable for ${findings.length} finding(s)`)
+    } else if (created === 0) {
+      gaps.push(`goal ledger incomplete: 0 goal(s) recorded for ${findings.length} finding(s)`)
+    } else if (proven < created) {
+      gaps.push(`goal unproven: ${created - proven} of ${created} goal(s) not proven`)
     }
   }
 
   if (degradations.length > 0) {
     gaps.push(`degraded steps: ${degradations.length}`)
+    // Keep the exact omission reason visible in the run outcome, not only in
+    // the audit log: a planner-dropped phase must say what coverage was lost.
+    for (const degradation of degradations) {
+      gaps.push(`degradation: ${degradation}`)
+    }
   }
 
   if (degradations.some((d) => CRITICAL_DEGRADATION.test(d))) {

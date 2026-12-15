@@ -333,6 +333,7 @@ def _run_phases(
             "phase": "authorization",
             "findings_count": 0,
             "status": "denied",
+            "reason": "authorization gate refused the run",
         })
         return refusal, phase_results
 
@@ -423,11 +424,19 @@ def _run_phases(
             result = orch.run(job)
             status = result.get("status", "unknown")
             findings_count = result.get("findings_count", 0)
-            phase_results.append({
+            row: dict[str, Any] = {
                 "phase": phase_name,
                 "findings_count": findings_count,
                 "status": status,
-            })
+            }
+            refusal_reason = (
+                result.get("reason")
+                or result.get("error")
+                or result.get("detail")
+            )
+            if refusal_reason:
+                row["reason"] = str(refusal_reason)
+            phase_results.append(row)
             logger.info(
                 "Phase %s: %s (%d findings)",
                 phase_name, status, findings_count,

@@ -1,5 +1,5 @@
 import { sqliteTable, text, integer, real, index, foreignKey } from "drizzle-orm/sqlite-core"
-import type { ResponseEvidence } from "../shared/types"
+import type { EvidencePackage, ResponseEvidence, VerificationResult } from "../shared/types"
 
 /** Storage version flags for per-engagement DB migration (Item 14b).
  *  1 = legacy single-DB mode (all tables in argus.db)
@@ -58,6 +58,14 @@ export const findings = sqliteTable("findings", {
    * than recomputed: a finding that cannot show what it saw is an assertion.
    */
   response_evidence: text({ mode: "json" }).$type<ResponseEvidence>(),
+  /**
+   * Verification proof (reproduction result, controls, verifier metadata).
+   * Without this column a restart lost every proof and a proven goal could not
+   * be reconstructed from stored evidence (Phase 12.2).
+   */
+  verification_result: text({ mode: "json" }).$type<VerificationResult>(),
+  /** Captured evidence packages so findingHasProof survives a restart. */
+  evidence: text({ mode: "json" }).$type<EvidencePackage[]>(),
   created_at: integer().notNull().$default(() => Date.now()),
   updated_at: integer().notNull().$onUpdate(() => Date.now()),
   finalized_at: integer(),

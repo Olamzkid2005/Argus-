@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import {
   GOAL_PROOF_SEVERITY,
   goalConclusionForFinding,
+  goalLedgerForFindings,
   verificationAccounting,
 } from "@argus/engagement/goal-conclusion"
 import { Confidence, Severity } from "@argus/planner/types"
@@ -203,5 +204,96 @@ describe("confirmed reflects the current disposition, not past proof", () => {
       expect(goalConclusionForFinding(finding)).toBeNull()
       expect(verificationAccounting([finding]).confirmed).toBe(0)
     }
+  })
+})
+
+describe("goal ledger (Phase 12.2)", () => {
+  test("no findings: no finding-level goals, assessment goal proven", () => {
+    const ledger = goalLedgerForFindings([], { id: "goal-assessment" })
+    expect(ledger.findingGoalsCreated).toBe(0)
+    expect(ledger.findingGoalsProven).toBe(0)
+    expect(ledger.assessmentGoal.state).toBe("proven")
+    expect(ledger.goalsCreated).toBe(1)
+    expect(ledger.goalsProven).toBe(1)
+  })
+
+  test("one fully verified HIGH finding concludes its goal and the assessment goal", () => {
+    const finding = makeFinding({
+      id: "f-high",
+      status: "CONFIRMED",
+      verificationResult: verification(),
+    })
+    const ledger = goalLedgerForFindings([finding], { id: "goal-assessment" })
+    expect(ledger.findingGoalsCreated).toBe(1)
+    expect(ledger.findingGoalsProven).toBe(1)
+    expect(ledger.assessmentGoal.state).toBe("proven")
+    expect(ledger.goalsCreated).toBe(2)
+    expect(ledger.goalsProven).toBe(2)
+    expect(ledger.goals[1].provenBy).toEqual(["f-high"])
+  })
+
+  test("several fully verified findings each count once", () => {
+    const findings = ["a", "b", "c"].map((id) =>
+      makeFinding({ id, status: "CONFIRMED", verificationResult: verification() }),
+    )
+    const ledger = goalLedgerForFindings(findings)
+    expect(ledger.findingGoalsCreated).toBe(3)
+    expect(ledger.findingGoalsProven).toBe(3)
+    expect(ledger.assessmentGoal.state).toBe("proven")
+    expect(ledger.goalsCreated).toBe(4)
+    expect(ledger.goalsProven).toBe(4)
+  })
+
+  test("an unresolved HIGH candidate leaves a finding goal and the assessment goal open", () => {
+    const ledger = goalLedgerForFindings([makeFinding({ id: "f-pending", status: "PENDING" })])
+    expect(ledger.findingGoalsCreated).toBe(1)
+    expect(ledger.findingGoalsProven).toBe(0)
+    expect(ledger.assessmentGoal.state).toBe("open")
+    expect(ledger.goalsCreated).toBe(2)
+    expect(ledger.goalsProven).toBe(0)
+  })
+
+  test("rejected and dismissed findings create no goal obligation", () => {
+    const findings = [
+      makeFinding({ id: "r", status: "REJECTED", verificationResult: verification() }),
+      makeFinding({ id: "d", status: "DISMISSED", verificationResult: verification() }),
+    ]
+    const ledger = goalLedgerForFindings(findings)
+    expect(ledger.findingGoalsCreated).toBe(0)
+    expect(ledger.findingGoalsProven).toBe(0)
+    expect(ledger.assessmentGoal.state).toBe("proven")
+    expect(ledger.goalsProven).toBe(ledger.goalsCreated)
+  })
+
+  test("partially proven goals stay open", () => {
+    const findings = [
+      makeFinding({ id: "proven", status: "CONFIRMED", verificationResult: verification() }),
+      makeFinding({ id: "pending", status: "PENDING" }),
+    ]
+    const ledger = goalLedgerForFindings(findings)
+    expect(ledger.findingGoalsCreated).toBe(2)
+    expect(ledger.findingGoalsProven).toBe(1)
+    expect(ledger.assessmentGoal.state).toBe("open")
+    expect(ledger.goalsCreated).toBe(3)
+    expect(ledger.goalsProven).toBe(1)
+  })
+
+  test("a low severity candidate creates no finding goal but keeps the assessment goal open", () => {
+    const ledger = goalLedgerForFindings([
+      makeFinding({ id: "low", severity: Severity.LOW, status: "PENDING" }),
+    ])
+    expect(ledger.findingGoalsCreated).toBe(0)
+    expect(ledger.assessmentGoal.state).toBe("open")
+  })
+
+  test("duplicate rows for one finding are counted once", () => {
+    const finding = makeFinding({
+      id: "same",
+      status: "CONFIRMED",
+      verificationResult: verification(),
+    })
+    const ledger = goalLedgerForFindings([finding, { ...finding }])
+    expect(ledger.findingGoalsCreated).toBe(1)
+    expect(ledger.findingGoalsProven).toBe(1)
   })
 })

@@ -120,6 +120,12 @@ const ADD_FINDING_URL_COLUMN_SQL = `ALTER TABLE findings ADD COLUMN url TEXT`
  *  could only repeat the claim. Ran in try/catch like the url migration. */
 const ADD_FINDING_RESPONSE_EVIDENCE_SQL = `ALTER TABLE findings ADD COLUMN response_evidence TEXT`
 
+/** Migration: persist verification proof and evidence packages on findings.
+ *  Phase 12.2: a restart must reconstruct verified findings and proven goals;
+ *  before these columns the proof was lost on the way to SQLite. */
+const ADD_FINDING_VERIFICATION_RESULT_SQL = `ALTER TABLE findings ADD COLUMN verification_result TEXT`
+const ADD_FINDING_EVIDENCE_SQL = `ALTER TABLE findings ADD COLUMN evidence TEXT`
+
 /**
  * Per-engagement DB schema — all tables except engagements.
  * These are plain SQL strings passed directly to bun:sqlite's exec()
@@ -131,7 +137,8 @@ const PER_ENGAGEMENT_TABLE_SQL = [
     id TEXT PRIMARY KEY, engagement_id TEXT NOT NULL,
     title TEXT NOT NULL, severity INTEGER NOT NULL, confidence INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'PENDING', description TEXT, subtype TEXT, cve TEXT, cwe TEXT,
-    owasp TEXT, remediation TEXT, tool TEXT, phase TEXT, url TEXT, response_evidence TEXT, created_at INTEGER NOT NULL,
+    owasp TEXT, remediation TEXT, tool TEXT, phase TEXT, url TEXT, response_evidence TEXT,
+    verification_result TEXT, evidence TEXT, created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL, finalized_at INTEGER, negative INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_findings_engagement ON findings(engagement_id)`,
@@ -253,6 +260,8 @@ function toFindingRow(finding: NormalizedFinding, engagementId: string): typeof 
       finding.responseEvidence ??
       responseEvidenceFrom(finding as unknown as Record<string, unknown>) ??
       null,
+    verification_result: finding.verificationResult ?? null,
+    evidence: finding.evidence ?? null,
     negative: finding.negative ?? false,
     created_at: finding.created_at ? new Date(finding.created_at).getTime() : Date.now(),
     updated_at: finding.updated_at ? new Date(finding.updated_at).getTime() : Date.now(),
@@ -277,6 +286,8 @@ function toNormalizedFinding(row: typeof findingsTable.$inferSelect): Normalized
     phase: row.phase ?? "unknown",
     url: row.url ?? undefined,
     responseEvidence: (row.response_evidence ?? undefined) as NormalizedFinding["responseEvidence"],
+    verificationResult: (row.verification_result ?? undefined) as NormalizedFinding["verificationResult"],
+    evidence: (row.evidence ?? undefined) as NormalizedFinding["evidence"],
     negative: row.negative ? true : undefined,
     created_at: new Date(row.created_at).toISOString(),
     updated_at: new Date(row.updated_at).toISOString(),
@@ -1139,6 +1150,17 @@ export class EngagementStore implements IEngagementStore {
     // Migration for engagement DBs created before the continuity id was kept.
     try {
       sqlite.exec(ADD_PHASE_CONTINUITY_COLUMN_SQL)
+    } catch {
+      // Column already exists — safe to ignore
+    }
+    // Phase 12.2: verified evidence must survive a restart.
+    try {
+      sqlite.exec(ADD_FINDING_VERIFICATION_RESULT_SQL)
+    } catch {
+      // Column already exists — safe to ignore
+    }
+    try {
+      sqlite.exec(ADD_FINDING_EVIDENCE_SQL)
     } catch {
       // Column already exists — safe to ignore
     }

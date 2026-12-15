@@ -209,4 +209,59 @@ describe("decideRunOutcome", () => {
     })
     expect(outcome.status).toBe("FAILED")
   })
+
+  // Phase 12.2: the shared goal ledger separates finding-level proof
+  // obligations from the assessment-level goal, so a fully verified run can
+  // reach COMPLETED without an unproven assessment goal left over.
+  test("a fully verified run with findings completes through the goal ledger contract", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "verify", status: "COMPLETED" }],
+      findings: [finding("CONFIRMED")],
+      verification: { attempted: 1, confirmed: 1 },
+      findingGoalsCreated: 1,
+      findingGoalsProven: 1,
+      assessmentGoal: "proven",
+    })
+    expect(outcome.status).toBe("COMPLETED")
+    expect(outcome.gaps).toEqual([])
+  })
+
+  test("an open assessment goal is a gap even when finding goals are proven", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "verify", status: "COMPLETED" }],
+      findings: [finding("CONFIRMED")],
+      verification: { attempted: 1, confirmed: 1 },
+      findingGoalsCreated: 1,
+      findingGoalsProven: 1,
+      assessmentGoal: "open",
+    })
+    expect(outcome.status).toBe("COMPLETED_WITH_GAPS")
+    expect(outcome.gaps.some((g) => g.includes("assessment goal still open"))).toBe(true)
+  })
+
+  test("partial finding goals are reported by the ledger contract", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "verify", status: "COMPLETED" }],
+      findings: [finding("PENDING")],
+      verification: { attempted: 1, confirmed: 0 },
+      findingGoalsCreated: 2,
+      findingGoalsProven: 1,
+      assessmentGoal: "open",
+    })
+    expect(outcome.status).toBe("COMPLETED_WITH_GAPS")
+    expect(outcome.gaps.some((g) => g.includes("1 of 2 goal(s) not proven"))).toBe(true)
+  })
+
+  test("a planner-dropped phase reason appears in the outcome gaps", () => {
+    const outcome = decideRunOutcome({
+      phaseStatuses: [{ name: "scan", status: "COMPLETED" }],
+      findings: [],
+      verification: { attempted: 0, confirmed: 0 },
+      degradations: ["capability-missing: code_analysis (no installed tool for code_analysis)"],
+    })
+    expect(outcome.status).toBe("COMPLETED_WITH_GAPS")
+    expect(outcome.gaps).toContain(
+      "degradation: capability-missing: code_analysis (no installed tool for code_analysis)",
+    )
+  })
 })

@@ -69,7 +69,8 @@ PERSISTENCE_FAILED_EXIT_CODE = 4
 #: The phases every CLI assessment must account for. A resumed run derives its
 #: own list from the checkpoint; both are compared in :func:`decide_outcome`.
 CLI_ASSESSMENT_PHASES: tuple[str, ...] = ("recon", "scan", "analyze", "report")
-#: Phase statuses that carry a definite, understood result.
+#: Phase statuses that carry a definite, understood result. ``denied`` is a
+#: known phase-level refusal; it is never a success (Phase 12.2).
 KNOWN_PHASE_STATUSES = frozenset({"completed", "partial", "failed", "skipped", "denied"})
 
 VERIFIED_STATUSES = frozenset({"CONFIRMED", "VERIFIED", "FINALIZED"})
@@ -413,6 +414,32 @@ def decide_outcome(
                 phases=unknown,
             ))
             reasons.append("unknown phase status")
+
+    # A phase-level denial is distinct from the whole-run authorization gate
+    # (which returns FAILED with exit code 3 above). Required work was refused,
+    # so the run is DEGRADED (exit 2), never COMPLETED, and the phase name plus
+    # refusal reason are kept for the operator and the report.
+    denied_phases = [p for p in phase_results if str(p.get("status", "")).lower() == "denied"]
+    if denied_phases:
+        degraded = True
+        denied_details = []
+        denied_names = []
+        for row in denied_phases:
+            name = str(row.get("phase") or "?")
+            reason = str(
+                row.get("reason")
+                or row.get("error")
+                or row.get("detail")
+                or "phase-level refusal"
+            ).strip()
+            denied_names.append(name)
+            denied_details.append(f"{name}: {reason}")
+        limitations.append(_limitation(
+            "phase_denied",
+            f"Phase(s) denied: {'; '.join(denied_details)}",
+            phases=denied_names,
+        ))
+        reasons.append("phase denied")
 
     failed_phases = [p for p in phase_results if str(p.get("status", "")).lower() == "failed"]
     partial_phases = [

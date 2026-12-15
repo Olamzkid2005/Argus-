@@ -76,3 +76,99 @@ export function verificationAccounting(findings: NormalizedFinding[]): {
   }
   return { attempted, confirmed }
 }
+
+/**
+ * Goal ledger — the one authoritative contract for fresh and resumed runs.
+ *
+ * Phase 12.2: the fresh runner always counted the open assessment-level goal
+ * in `goalsCreated`, while only proving finding-level goals. A fully verified
+ * run therefore reported `1 + N` created and `N` proven forever, and the
+ * completion gate marked it `COMPLETED_WITH_GAPS`. Resume copied that shape.
+ *
+ * The ledger separates the two levels:
+ *
+ * - A finding-level goal exists for each unique, open, HIGH+ finding that has
+ *   a valid proof transition (goalConclusionForFinding). A proven finding
+ *   proves its goal; a pending one leaves the goal open. Closed dispositions
+ *   (REJECTED/DISMISSED) and findings below the proof severity create no goal.
+ * - The assessment-level goal is concluded only when every observed finding is
+ *   in a terminal state and every finding-level goal is proven. A run with no
+ *   findings concludes it (an empty scan with no open observation is a valid
+ *   result); any pending candidate or unproven goal leaves it open.
+ *
+ * Counts are derived from the findings, never incremented optimistically, so
+ * re-reading stored evidence after a restart produces the same ledger.
+ */
+export type GoalState = "open" | "proven"
+
+export interface GoalRecord {
+  id: string
+  objective: string
+  state: GoalState
+  provenBy?: string[]
+}
+
+export interface FindingGoalLedger {
+  goals: GoalRecord[]
+  assessmentGoal: GoalRecord
+  findingGoalsCreated: number
+  findingGoalsProven: number
+  goalsCreated: number
+  goalsProven: number
+}
+
+const TERMINAL_FINDING_STATUSES = new Set([
+  "CONFIRMED",
+  "REJECTED",
+  "FINALIZED",
+  "DISMISSED",
+  "VERIFIED",
+])
+
+export function goalLedgerForFindings(
+  findings: NormalizedFinding[],
+  assessment?: { id?: string; objective?: string },
+): FindingGoalLedger {
+  const seen = new Set<string>()
+  const findingGoals: GoalRecord[] = []
+  let allTerminal = true
+
+  for (const finding of findings) {
+    if (seen.has(finding.id)) continue
+    seen.add(finding.id)
+    const status = String(finding.status ?? "PENDING").toUpperCase()
+    if (!TERMINAL_FINDING_STATUSES.has(status)) allTerminal = false
+    // A closed decision, or a finding too weak to carry a goal, has no valid
+    // proof transition and is not a required proof obligation.
+    if (isClosedDisposition(finding)) continue
+    if (finding.severity < GOAL_PROOF_SEVERITY) continue
+    const conclusion = goalConclusionForFinding(finding)
+    findingGoals.push(
+      conclusion ?? {
+        id: `goal-${finding.id}`,
+        objective: `prove: ${finding.title}`,
+        state: "open",
+      },
+    )
+  }
+
+  const findingGoalsProven = findingGoals.filter((goal) => goal.state === "proven").length
+  const assessmentProven = allTerminal && findingGoalsProven === findingGoals.length
+  const assessmentGoal: GoalRecord = {
+    id: assessment?.id ?? "goal-assessment",
+    objective: assessment?.objective ?? "substantiate assessment",
+    state: assessmentProven ? "proven" : "open",
+    ...(assessmentProven
+      ? { provenBy: findingGoals.flatMap((goal) => goal.provenBy ?? []) }
+      : {}),
+  }
+
+  return {
+    goals: [assessmentGoal, ...findingGoals],
+    assessmentGoal,
+    findingGoalsCreated: findingGoals.length,
+    findingGoalsProven,
+    goalsCreated: 1 + findingGoals.length,
+    goalsProven: findingGoalsProven + (assessmentProven ? 1 : 0),
+  }
+}
