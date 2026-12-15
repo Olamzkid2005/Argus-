@@ -177,3 +177,26 @@ No PostgreSQL migration was needed for P1.1: state uses existing
   report an explicit blocker and never claim success.
 - Regression tests: `tests/test_verification_replanning.py` (14 passed);
   combined with `tests/test_adaptive_planner_execution.py`: 27 passed.
+
+## P2.4 — SPEC and dual-graph activation
+
+- `orchestrator_pkg/planning/spec_graph_activation.py` adds
+  `SpecActivation`, `SpecEvidenceTracker` and `DualGraphActivator` on top of
+  the existing `security_coverage` taxonomy/engine and the dispatcher-owned
+  graph port. `SpecActivation` selects applicable, supported or partial,
+  evidence-incomplete objectives from coverage state and builds a
+  `WorkflowPlan` whose phases are named by objective id with mapped tools and
+  `objective_id` metadata.
+- `SpecEvidenceTracker` records executions, findings, verifications and
+  annotations, links evidence, and evaluates completion through the existing
+  coverage engine. Tool execution alone is reported as
+  `executed_pending_evidence`; an objective completes only when its coverage
+  record is both `completed` and `evidence_backed`.
+- `DualGraphActivator` separates asset and investigation graphs, records
+  assets in the engagement scope, writes hypotheses as unverified and links
+  evidence, detects contradictions/outdated relationships, and exposes
+  planner hints/prioritization only. Graph data grants no execution authority;
+  cross-engagement reads and writes stay isolated.
+- Regression tests: `tests/test_spec_graph_activation.py` (10 passed),
+  including in-memory persistence/isolation and a real PostgreSQL test through
+  `ExplorationGraphRepository`/`DispatcherGraph`.
