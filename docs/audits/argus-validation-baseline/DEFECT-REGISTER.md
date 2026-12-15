@@ -23,6 +23,18 @@ DEF-014 (pre-existing full-suite failures) is reported, not fixed. DEF-002,
 DEF-006 and DEF-007 remain open. See section 9 of the remediation report for
 the exact commands and results.
 
+**Phase 12.2 update (branch `phase-12.2/outcome-consistency`):** planner-dropped
+phases now reach the fresh completion gate as `capability-missing` gaps with
+the exact reason and match resume behaviour. The shared goal ledger removes
+the never-concluded assessment goal from finding proof obligations and lets a
+fully verified run reach `COMPLETED`; fresh and resume use the same contract.
+Disconnect and completion-audit failures now invalidate a clean outcome and
+persist `FAILED` when the store is available. Python phase-level `denied` is
+`DEGRADED` with phase name and reason; the whole-run authorization refusal
+keeps exit code 3. The real-restart test found that SQLite dropped
+`verificationResult` and `evidence`; both are now persisted and migrated. See
+section 10 of the remediation report for exact tests and remaining limits.
+
 ## DEF-001 — A failed LLM call is reported as a completed assessment
 
 | Field | Value |

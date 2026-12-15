@@ -236,3 +236,80 @@ TypeScript (`Argus-Tui/packages/opencode/`):
 - Merge recommendation: **READY FOR REVIEW** — the P0 teardown defect and the
   P1 outcome/coverage/persistence defects have direct regression tests, but the
   full suites and the real-restart evidence proof are still outstanding.
+
+---
+
+# Phase 12.2 — Final outcome consistency and evidence accounting
+
+Date: 2026-12-15. Branch: `phase-12.2/outcome-consistency`, created from the
+reviewed Phase 12.1 HEAD `e0151f2b`. Base remains `master` at `c67024c5`
+(unchanged). Phase 12 and Phase 12.1 history above is kept intact.
+
+## 10.1 Finding-by-finding status
+
+| Review defect | Status | Root cause and fix | Regression proof |
+|---|---|---|---|
+| P1 planner-dropped phases, fresh TS | **FIXED** | `WorkflowRunner` logged `PHASE_SKIPPED` for `plan.degradations` but never added them to run degradations; resume did. The fresh runner now records each dropped phase as `capability-missing: <exact planner reason>`. The gate treats it as a non-critical coverage limitation, keeps the reason in `RUN_OUTCOME` and gaps, and returns `COMPLETED_WITH_GAPS` (never `DEGRADED`, never `COMPLETED`). Resume also writes the same `PHASE_SKIPPED` audit. | `workflow-runner-self-healing.test.ts`: dropped required capability gives `COMPLETED_WITH_GAPS`, exact reason in result degradations, `RUN_DEGRADED`, `PHASE_SKIPPED` and `RUN_OUTCOME`; clean plan still `COMPLETED`. `resume-outcome-consistency.test.ts`: resume of the same plan records the same limitation and outcome. |
+| P1 TypeScript goal accounting | **FIXED** | Fresh set `goalsCreated = 1` for an open assessment goal and never concluded it; each proven finding incremented both counters, so a verified run stayed `1 + N` created vs `N` proven. Resume copied `1 + goalsProven`. New `goalLedgerForFindings()` in `goal-conclusion.ts` is the single contract: finding goals exist only for open HIGH+ findings with a valid proof transition (proven when proof exists; closed REJECTED/DISMISSED and low severity create none); the assessment goal is concluded only when every observed finding is terminal and every finding goal is proven. Fresh and resume both derive the same ledger from persisted findings, and fresh writes the assessment `GOAL_PROVEN` audit when it concludes. | `goal-conclusion.test.ts` (8 ledger cases: no findings, 1 verified HIGH, several, pending candidate, rejected/dismissed, partial goals, low candidate, duplicate rows); `workflow-runner-self-healing.test.ts` runs the real runner accounting path (fully verified finding → `COMPLETED`, 2/2 goals; pending HIGH → open assessment goal; rejected/dismissed → clean); `resume-outcome-consistency.test.ts` proves resume of stored verified evidence → `COMPLETED` with no goal gap. |
+| Evidence lost on persistence (found during real-restart work) | **FIXED** | The SQLite store schema had no columns for `verificationResult` or `evidence`, so `saveFindings` dropped the proof. After a restart a previously CONFIRMED finding had no verification result, no confirmed accounting and no proven goal. Added `verification_result` and `evidence` JSON columns to the findings schema, raw per-engagement table, and `ALTER TABLE` migrations for existing databases; mapped in `toFindingRow` and `toNormalizedFinding`. | `evidence-restart.test.ts` opens the database after the first process dies and asserts `status=CONFIRMED`, `proofStatus=reproduced`, one control; the resumed process reconstructs confirmation and goals. |
+| P1 stale status after disconnect / late audit failure | **FIXED** | Fresh persisted `COMPLETED` before `bridge.disconnect()`; resume wrote `RESUME_COMPLETE` after attempting the failed-status correction, so that failure could leave `COMPLETED`. Both teardown paths now: write evidence (findings, checkpoint), disconnect (guarded, exactly once), derive the outcome with any disconnect failure as a failure, persist status and outcome/completion audit, and on any late failure recompute `FAILED` and persist corrected status plus failure audit when the store is available. Fresh uses a true outer `try/finally` around evidence calculation, persistence and reporting; resume uses the same outer guard inside its teardown. Original execution errors are kept first; disconnect/persistence details are appended to audit evidence and returned failure text. | Fresh: `workflow-runner-self-healing.test.ts` covers success, disconnect throws, completion audit throws, final status write fails, findings write fails, multiple failures, execution+disconnect, persistence+disconnect (assert disconnect once, status/audit, original error). Resume: `resume-outcome-consistency.test.ts` covers the same 8 cases against the real store; existing `resume-teardown.test.ts` still passes. |
+| P2 denied required Python phase | **FIXED** | `denied` was in `KNOWN_PHASE_STATUSES` but not classified as a limitation. Phase-level denials now produce a `phase_denied` limitation with phase names and refusal reasons and status `DEGRADED` (exit 2), never `COMPLETED`. The whole-run authorization gate keeps `FAILED` / `authorization_denied` / exit 3. `_run_phases` now preserves a phase result's `reason`/`error`/`detail` and records the authorization refusal reason. | `tests/test_phase122_outcome_consistency.py`: expected phase denied, unexpected phase denied, all complete except one denied, whole-run refusal distinct, resume remaining phase denied with reason. |
+| P1 real-restart evidence test | **FIXED / PROVEN** | Added `test/argus/integration/evidence-restart.test.ts` with fixture `fixtures/evidence-restart-child.ts`. The test uses the real SQLite `EngagementStore`, starts separate `bun` child processes, runs the real `WorkflowRunner` in process 1 (verified HIGH finding persisted at the phase boundary), kills it hard during the next phase, starts a new process that runs `resumeCommand`, and compares the reconstructed verification/goal ledger with an uninterrupted run of the same workflow. The worker/executor are test doubles because no live scanner is available; persistence and process boundaries are real. The test exposed and drove the fix for lost verification evidence above. | `bun test --timeout 60000 test/argus/integration/evidence-restart.test.ts`: **1 pass, 0 fail** (20 expect calls). Both runs: `COMPLETED`, 1 finding, attempted/confirmed 1/1, assessment goal proven, finding goals 1/1, total goals 2/2; no `COMPLETED_WITH_GAPS` audit. |
+
+## 10.2 Commands executed and actual results (focused)
+
+Python (`argus-workers/`):
+
+- `pytest tests/test_phase122_outcome_consistency.py tests/test_phase121_outcome_integrity.py tests/test_phase12_outcome_contract.py tests/test_cli.py tests/test_resume_scope_authorization.py tests/test_checkpoint_manager.py tests/test_sqlite_checkpoint.py tests/test_coverage_cli.py tests/test_review_failclosed.py tests/test_effective_scope.py -q` → **190 passed** (new file: 5 passed).
+
+TypeScript (`Argus-Tui/packages/opencode/`):
+
+- `bun run typecheck` → **exit 0**.
+- `bun test --timeout 60000 test/argus/unit/engagement test/argus/unit/workflow-runner-self-healing.test.ts test/argus/unit/workflow-runner.test.ts test/argus/integration/resume-teardown.test.ts test/argus/integration/resume-outcome-consistency.test.ts test/argus/integration/evidence-restart.test.ts test/argus/integration/restart-resume-durability.test.ts test/argus/integration/resume-flow.test.ts test/argus/integration/store.test.ts test/argus/unit/planner/planner.test.ts test/argus/unit/z-mocked/resume.test.ts test/argus/unit/workflows/approval.test.ts test/argus/unit/commands-spec.test.ts` → **420 pass, 1 skip, 0 fail** across 24 files.
+- `bun test --timeout 30000 test/argus/integration/resume-outcome-consistency.test.ts` → **11 pass, 0 fail**.
+- `bun test --timeout 60000 test/argus/integration/evidence-restart.test.ts` → **1 pass, 0 fail**.
+
+## 10.3 Full-suite validation
+
+Both full suites were started in this pass through the terminal background runner:
+
+- Python: `venv/bin/python -m pytest tests -q -p no:cacheprovider --timeout=120`
+  reached **7%** after about seven minutes with no summary yet.
+- TypeScript: `bun test --timeout 60000 test` was still running when stopped.
+
+They were stopped to keep the session bounded. No full-suite summary exists,
+so this report does not claim one. The Phase 12 baseline remains: Python 9,894
+passed / 29 failed / 3 errors / 102 skipped / 14 xfailed (DEF-014), TypeScript
+2,445 pass / 2 skip. Full-suite regressions outside the focused 24-file set are
+unknown.
+
+## 10.4 Remaining limitations
+
+- The real-restart test uses the real store, real runner, real resume and
+  separate processes, but the scanner worker/executor are test doubles. Live
+  tool execution and LLM calls remain blocked on this host (HTTP 403 provider).
+- Resume setup writes before the phase loop (phase save, RUNNING status) are not
+  inside the outer teardown guard; a store failure at that point can still
+  surface before the guarded teardown begins. The guarded teardown covers phase
+  execution, evidence calculation, persistence and reporting.
+- Evidence packages are persisted as the finding's `evidence` JSON column; the
+  separate normalized `evidence_packages`/`artifacts` tables are unchanged.
+- DEF-002, DEF-006, DEF-007 and DEF-014 remain open (unchanged scope).
+- A phase-level denial is `DEGRADED` (exit 2), not the whole-run authorization
+  refusal status/exit 3; the operator sees the denied phase name and reason.
+
+## 10.5 Git state and merge recommendation
+
+- Branch: `phase-12.2/outcome-consistency`, created from reviewed HEAD `e0151f2b`.
+- Base: `master` at `c67024c5` (unchanged).
+- Code and test commit: `dd97ecbb`.
+- This documentation is a follow-up commit on the same branch.
+- Working tree: clean after the documentation commit, except the untracked
+  `argus-workers/venv` symlink.
+- Merge recommendation: **READY FOR REVIEW** — all focused regression suites
+  and typecheck pass, and the real-restart evidence test passes with real
+  persistence and separate processes. It is not `READY FOR MERGE` because the
+  full Python and TypeScript suites did not complete in this pass (DEF-014
+  remains open), the real-restart fixture uses a test-double worker/executor
+  (no live scanner), and resume setup writes before the guarded teardown are
+  still unguarded.
