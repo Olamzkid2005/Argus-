@@ -357,3 +357,94 @@ async def test_high_impact_tool_requires_approval_record():
         )
     assert allowed.status == ToolStatus.SUCCESS
     spawn.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["run", "run_streaming"])
+async def test_omitted_target_cannot_bypass_scope_with_url_in_args(method_name):
+    with (
+        patch(
+            "tool_core.validators.scope.validate_target_scope", return_value=False
+        ) as scope,
+        patch(
+            "runtime.engagement_policy.evaluate_execution_gate",
+            return_value=_allowed(),
+        ) as gate,
+        patch("tool_core.async_runner.asyncio.create_subprocess_exec") as spawn,
+    ):
+        result = await getattr(_runner(), method_name)(
+            "nuclei", ["-u", "https://evil.example.com"], target="", engagement_id=ENG
+        )
+    assert result.status == ToolStatus.SKIPPED
+    assert "out of scope" in result.error_message
+    assert scope.call_args.args[0] == "https://evil.example.com"
+    gate.assert_not_called()
+    spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["run", "run_streaming"])
+async def test_explicit_target_does_not_mask_out_of_scope_argument(method_name):
+    def scope(target, _engagement_id):
+        return "evil.example.com" not in target
+
+    with (
+        patch("tool_core.validators.scope.validate_target_scope", side_effect=scope),
+        patch(
+            "runtime.engagement_policy.evaluate_execution_gate",
+            return_value=_allowed(),
+        ) as gate,
+        patch("tool_core.async_runner.asyncio.create_subprocess_exec") as spawn,
+    ):
+        result = await getattr(_runner(), method_name)(
+            "nuclei",
+            ["-u", "https://evil.example.com"],
+            target="https://app.example.com",
+            engagement_id=ENG,
+        )
+    assert result.status == ToolStatus.SKIPPED
+    assert "evil.example.com" in result.error_message
+    gate.assert_not_called()
+    spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["run", "run_streaming"])
+async def test_omitted_target_with_in_scope_argument_is_validated_then_executes(method_name):
+    proc = _proc() if method_name == "run" else _streaming_proc()
+    with (
+        patch(
+            "tool_core.validators.scope.validate_target_scope", return_value=True
+        ) as scope,
+        patch(
+            "runtime.engagement_policy.evaluate_execution_gate",
+            return_value=_allowed(),
+        ) as gate,
+        patch("tool_core.async_runner.asyncio.create_subprocess_exec", return_value=proc),
+    ):
+        result = await getattr(_runner(), method_name)(
+            "httpx", ["-u", "https://app.example.com"], target="", engagement_id=ENG
+        )
+    assert result.status == ToolStatus.SUCCESS
+    scope.assert_called_once_with("https://app.example.com", ENG)
+    gate.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["run", "run_streaming"])
+async def test_ambiguous_network_invocation_is_refused(method_name):
+    with (
+        patch("tool_core.validators.scope.validate_target_scope", return_value=True),
+        patch(
+            "runtime.engagement_policy.evaluate_execution_gate",
+            return_value=_allowed(),
+        ) as gate,
+        patch("tool_core.async_runner.asyncio.create_subprocess_exec") as spawn,
+    ):
+        result = await getattr(_runner(), method_name)(
+            "nuclei", ["-l", "targets.txt"], target="", engagement_id=ENG
+        )
+    assert result.status == ToolStatus.SCOPE_ERROR
+    assert "could not be determined" in result.error_message
+    gate.assert_not_called()
+    spawn.assert_not_called()
