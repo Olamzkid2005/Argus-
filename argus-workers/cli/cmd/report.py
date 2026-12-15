@@ -332,6 +332,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                 severity_breakdown=severity_breakdown,
                 executive_summary=summary.get("executive_summary", "") if summary else "",
                 threat_footprint=footprint,
+                engagement_id=args.engagement_id,
             )
         else:  # pdf
             from reporting.pdf_report import render_pdf_report
@@ -343,6 +344,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                 severity_breakdown=severity_breakdown,
                 executive_summary=summary.get("executive_summary", "") if summary else "",
                 threat_footprint=footprint,
+                engagement_id=args.engagement_id,
             )
 
         from reporting.exporter import save_report

@@ -83,6 +83,7 @@ class ReportGenerationService:
             llm_svc = LLMService(self.llm_client)
             generator = LLMReportGenerator(llm_svc)
             engagement_info = {
+                "engagement_id": self.engagement_id,
                 "target_url": job.get("target", ""),
                 "scan_type": job.get("type", ""),
             }

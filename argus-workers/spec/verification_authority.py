@@ -67,6 +67,69 @@ def _local_record(verification_result_id: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+def _local_verification_for_finding(
+    engagement_id: str, finding_id: str
+) -> dict[str, Any] | None:
+    """Read the latest local compatibility row for one engagement/finding."""
+    import os
+    import sqlite3
+
+    path = (
+        os.getenv("ARGUS_SPEC_DB")
+        or os.getenv("ARGUS_CONTINUITY_DB")
+        or os.getenv("ARGUS_LOCAL_DB")
+    )
+    if not path:
+        return None
+    try:
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='verification_results'"
+            ).fetchone()
+            if exists is None:
+                return None
+            row = conn.execute(
+                "SELECT * FROM verification_results "
+                "WHERE engagement_id = ? AND finding_id = ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (engagement_id, finding_id),
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - unreadable store is unresolved
+        logger.debug("local verification lookup failed: %s", exc)
+        return None
+    return dict(row) if row else None
+
+
+def load_verification_for_finding(
+    engagement_id: str, finding_id: str
+) -> dict[str, Any] | None:
+    """Return the latest authoritative verification row for a finding."""
+    engagement = str(engagement_id or "").strip()
+    finding = str(finding_id or "").strip()
+    if not engagement or not finding:
+        return None
+
+    from database.connection import local_mode_active
+
+    if local_mode_active():
+        return _local_verification_for_finding(engagement, finding)
+
+    try:
+        from database.repositories.verification_repository import (
+            VerificationRepository,
+        )
+
+        return VerificationRepository().latest_for_finding(engagement, finding)
+    except Exception as exc:  # noqa: BLE001 - unreadable store is unresolved
+        logger.warning("verification lookup failed for %s/%s: %s", engagement, finding, exc)
+        return None
+
+
 def load_verification_record(verification_result_id: str) -> dict[str, Any]:
     """Load the persisted verification row, or raise.
 

@@ -818,11 +818,13 @@ def render_html_report(
     executive_summary: str = "",
     goal_status: dict | None = None,
     threat_footprint: dict | None = None,
+    engagement_id: str = "",
 ) -> str:
     """Generate a self-contained HTML report — single file, zero external deps.
 
-    This is a PURE function:
-    - No file I/O
+    Verification claims are checked against the authoritative verification
+    repository and evidence store when the report is rendered:
+    - No report output file I/O
     - No subprocess calls
     - No browser launches
     - No side effects
@@ -846,8 +848,11 @@ def render_html_report(
     from reporting.verification_gate import gate_report_findings
 
     # Report-time verification gate: stored claims are re-checked against
-    # evidence provenance before any finding can be rendered as confirmed.
-    findings = gate_report_findings(findings or [])
+    # the authoritative store, evidence availability and provenance before
+    # any finding can be rendered as confirmed.
+    findings = gate_report_findings(
+        findings or [], engagement_id=engagement_id
+    )
     scan_date = scan_date or datetime.datetime.now(utc).strftime(
         "%Y-%m-%d %H:%M UTC"
     )

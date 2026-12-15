@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from database.verification_provenance import (
@@ -46,6 +48,60 @@ _REF_KEYS = (
 )
 
 VerificationLookup = Callable[..., dict[str, Any] | None]
+EvidenceChecker = Callable[[list[str]], list[str] | bool]
+
+#: Default freshness bound for a verified claim at report time. A verifier
+#: result older than this is downgraded unless a caller sets an explicit age.
+DEFAULT_MAX_VERIFICATION_AGE_DAYS = 30
+
+
+def authoritative_verification_lookup(
+    *, engagement_id: str = "", finding_id: str = "", verification_result_id: str = ""
+) -> dict[str, Any] | None:
+    """Resolve the authoritative ``verification_results`` row for a finding.
+
+    A named result id is resolved directly. Without one, the latest result
+    recorded for the engagement/finding pair is used. Local mode reads the
+    read-only compatibility table if present; any unreadable or missing record
+    returns ``None`` so the gate fails closed.
+    """
+    identifier = str(verification_result_id or "").strip()
+    try:
+        from spec.verification_authority import (
+            load_verification_for_finding,
+            load_verification_record,
+        )
+
+        if identifier:
+            return load_verification_record(identifier)
+        if not engagement_id or not finding_id:
+            return None
+        return load_verification_for_finding(engagement_id, finding_id)
+    except Exception as exc:  # noqa: BLE001 - unreadable authority denies
+        logger.warning(
+            "report verification lookup failed for engagement %s, finding %s, result %s: %s",
+            engagement_id or "unknown", finding_id or "unknown", identifier or "none", exc,
+        )
+        return None
+
+
+def default_evidence_checker(refs: list[str]) -> list[str]:
+    """Return references whose evidence artifact is missing or unreadable."""
+    base = os.getenv("ARGUS_EVIDENCE_DIR", "").strip()
+    root = Path(base).expanduser() if base else None
+    missing: list[str] = []
+    for ref in refs:
+        if not ref or ref.startswith(("http://", "https://", "sha256:")):
+            continue
+        candidate = Path(ref)
+        if not candidate.is_absolute() and root is not None:
+            candidate = root / candidate
+        try:
+            if not candidate.is_file() or not os.access(candidate, os.R_OK):
+                missing.append(ref)
+        except OSError:
+            missing.append(ref)
+    return missing
 
 
 def _norm(value: Any) -> str:
@@ -243,8 +299,9 @@ def evaluate_finding_verification(
     *,
     engagement_id: str = "",
     verification_lookup: VerificationLookup | None = None,
+    evidence_checker: EvidenceChecker | None = None,
     now: datetime | None = None,
-    max_verification_age_days: int | None = None,
+    max_verification_age_days: int | None = DEFAULT_MAX_VERIFICATION_AGE_DAYS,
 ) -> dict[str, Any]:
     """Evaluate the current report-time verification state of one finding.
 
@@ -252,12 +309,16 @@ def evaluate_finding_verification(
         finding: Stored finding dict.
         engagement_id: Engagement context for a verification lookup.
         verification_lookup: Optional callable returning the authoritative
-            verification_results row for this finding. When supplied, a missing
-            row or a failed lookup is a refusal.
+            verification_results row for this finding. Defaults to the
+            authoritative verification repository; a missing row or a failed
+            lookup is a refusal.
+        evidence_checker: Optional callable receiving evidence references and
+            returning missing/unavailable references (or ``True``). Defaults
+            to checking local artifacts exist and are readable.
         now: Clock override for freshness checks.
-        max_verification_age_days: Optional maximum verification age. ``None``
-            keeps historical rows reportable while still rejecting evidence
-            explicitly marked as changed after verification.
+        max_verification_age_days: Maximum verification age. Defaults to 30
+            days; ``None`` explicitly disables the age check while still
+            rejecting evidence changed after verification.
     """
     if not isinstance(finding, dict):
         return {
@@ -383,35 +444,49 @@ def evaluate_finding_verification(
             ):
                 reasons.append("verification result is stale")
 
-        if verification_lookup is not None:
-            record: dict | None = None
-            try:
-                record = verification_lookup(
-                    engagement_id=engagement_id,
-                    finding_id=finding_id,
-                    verification_result_id=result_id,
-                )
-            except Exception as exc:  # noqa: BLE001 - lookup failure denies
-                reasons.append(f"verification result lookup failed: {exc}")
+        lookup = verification_lookup or authoritative_verification_lookup
+        record: dict | None = None
+        try:
+            record = lookup(
+                engagement_id=engagement_id,
+                finding_id=finding_id,
+                verification_result_id=result_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - lookup failure denies
+            reasons.append(f"verification result lookup failed: {exc}")
+        else:
+            if record is None:
+                reasons.append("associated verification result was not found")
             else:
-                if record is None:
-                    reasons.append("associated verification result was not found")
-                else:
-                    record_reasons, record_refs = _evaluate_record(
-                        record,
-                        finding_id=finding_id,
-                        engagement_id=engagement_id,
-                        evidence=evidence,
-                        finding_refs=refs,
-                        evidence_ts=evidence_ts,
-                        now=current,
-                        max_verification_age_days=max_verification_age_days,
-                    )
-                    reasons.extend(record_reasons)
-                    if record_refs:
-                        for ref in record_refs:
-                            if _valid_ref(ref) and ref not in refs:
-                                refs.append(ref)
+                record_reasons, record_refs = _evaluate_record(
+                    record,
+                    finding_id=finding_id,
+                    engagement_id=engagement_id,
+                    evidence=evidence,
+                    finding_refs=refs,
+                    evidence_ts=evidence_ts,
+                    now=current,
+                    max_verification_age_days=max_verification_age_days,
+                )
+                reasons.extend(record_reasons)
+                if record_refs:
+                    for ref in record_refs:
+                        if _valid_ref(ref) and ref not in refs:
+                            refs.append(ref)
+
+        checker = evidence_checker or default_evidence_checker
+        try:
+            unavailable = checker(list(refs))
+        except Exception as exc:  # noqa: BLE001 - unverifiable evidence denies
+            reasons.append(f"verification evidence could not be validated: {exc}")
+        else:
+            if unavailable is True:
+                reasons.append("verification evidence is unavailable")
+            elif isinstance(unavailable, (list, tuple, set)) and unavailable:
+                detail = ", ".join(
+                    sorted({str(item) for item in unavailable})[:5]
+                )
+                reasons.append(f"verification evidence is unavailable: {detail}")
 
     state = "unverified"
     passed = False
@@ -477,8 +552,9 @@ def gate_report_findings(
     *,
     engagement_id: str = "",
     verification_lookup: VerificationLookup | None = None,
+    evidence_checker: EvidenceChecker | None = None,
     now: datetime | None = None,
-    max_verification_age_days: int | None = None,
+    max_verification_age_days: int | None = DEFAULT_MAX_VERIFICATION_AGE_DAYS,
 ) -> list[dict]:
     """Apply the report-time gate to every finding, preserving all rows."""
     return [
@@ -486,6 +562,7 @@ def gate_report_findings(
             finding,
             engagement_id=engagement_id,
             verification_lookup=verification_lookup,
+            evidence_checker=evidence_checker,
             now=now,
             max_verification_age_days=max_verification_age_days,
         )

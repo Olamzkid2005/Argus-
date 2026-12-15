@@ -51,14 +51,41 @@ def _verified_finding(**overrides) -> dict:
     return finding
 
 
-def test_verified_findings_are_reportable():
-    result = evaluate_finding_verification(_verified_finding(), now=NOW)
+def _record_for(finding_id: str, evidence_refs: list[str], **overrides) -> dict:
+    record = {
+        "finding_id": finding_id,
+        "engagement_id": "eng-1",
+        "proof_status": "reproduced",
+        "reproduced": True,
+        "completed": True,
+        "supported": True,
+        "evidence_refs": list(evidence_refs),
+        "created_at": "2026-12-12T00:00:00Z",
+    }
+    record.update(overrides)
+    return record
+
+
+def test_verified_findings_are_reportable(tmp_path):
+    proof = tmp_path / "proof-response.txt"
+    proof.write_text("captured proof", encoding="utf-8")
+    finding = _verified_finding(
+        evidence=_proof_evidence(proof_evidence_refs=[str(proof)])
+    )
+    result = evaluate_finding_verification(
+        finding,
+        engagement_id="eng-1",
+        verification_lookup=lambda **kwargs: _record_for(
+            "finding-1", [str(proof)]
+        ),
+        now=NOW,
+    )
     assert result["verification_state"] == "verified"
     assert result["reported_status"] == "verified"
     assert result["verification_gate"]["passed"] is True
     assert result["verified"] is True
     assert result["status"] == "CONFIRMED"
-    assert "evidence/proof-response.txt" in result["verification_evidence_refs"]
+    assert str(proof) in result["verification_evidence_refs"]
 
 
 def test_unverified_finding_cannot_be_represented_as_confirmed():
@@ -180,7 +207,11 @@ def test_associated_verification_result_is_validated():
         }
 
     result = evaluate_finding_verification(
-        finding, engagement_id="eng-1", verification_lookup=lookup, now=NOW
+        finding,
+        engagement_id="eng-1",
+        verification_lookup=lookup,
+        evidence_checker=lambda refs: [],
+        now=NOW,
     )
     assert result["verification_state"] == "verified"
     assert result["verification_gate"]["passed"] is True
@@ -360,3 +391,342 @@ def test_report_export_writes_only_gated_content(tmp_path):
     written = (tmp_path / "report.html").read_text(encoding="utf-8")
     assert "UNVERIFIED" in written
     assert result.fmt == "html"
+
+
+def test_default_lookup_uses_authoritative_repository(tmp_path, monkeypatch):
+    proof = tmp_path / "proof.txt"
+    proof.write_text("proof", encoding="utf-8")
+    finding = _verified_finding(
+        id="finding-auth-1",
+        evidence=_proof_evidence(proof_evidence_refs=[str(proof)]),
+    )
+    calls: list[tuple[str, str]] = []
+
+    class _FakeRepo:
+        def latest_for_finding(self, engagement_id, finding_id):
+            calls.append((engagement_id, finding_id))
+            return _record_for(
+                "finding-auth-1",
+                [str(proof)],
+                engagement_id="eng-auth",
+            )
+
+    monkeypatch.setattr(
+        "database.connection.local_mode_active", lambda: False
+    )
+    monkeypatch.setattr(
+        "database.repositories.verification_repository.VerificationRepository",
+        _FakeRepo,
+    )
+    result = gate_report_findings(
+        [finding], engagement_id="eng-auth", now=NOW
+    )[0]
+    assert calls == [("eng-auth", "finding-auth-1")]
+    assert result["verification_state"] == "verified"
+    assert result["verification_gate"]["passed"] is True
+
+
+def test_default_lookup_by_result_id_uses_authority(tmp_path, monkeypatch):
+    proof = tmp_path / "proof.txt"
+    proof.write_text("proof", encoding="utf-8")
+    finding = _verified_finding(
+        id="finding-auth-2",
+        verification_result_id="vr-auth-2",
+        evidence=_proof_evidence(proof_evidence_refs=[str(proof)]),
+    )
+    seen: list[str] = []
+
+    def _load(identifier):
+        seen.append(identifier)
+        return _record_for(
+            "finding-auth-2",
+            [str(proof)],
+            id=identifier,
+            engagement_id="eng-auth",
+        )
+
+    monkeypatch.setattr(
+        "spec.verification_authority.load_verification_record", _load
+    )
+    result = gate_report_findings(
+        [finding], engagement_id="eng-auth", now=NOW
+    )[0]
+    assert seen == ["vr-auth-2"]
+    assert result["verification_state"] == "verified"
+
+
+def test_missing_authoritative_record_downgrades_by_default(tmp_path, monkeypatch):
+    proof = tmp_path / "proof.txt"
+    proof.write_text("proof", encoding="utf-8")
+    finding = _verified_finding(
+        id="finding-auth-3",
+        evidence=_proof_evidence(proof_evidence_refs=[str(proof)]),
+    )
+
+    class _EmptyRepo:
+        def latest_for_finding(self, engagement_id, finding_id):
+            return None
+
+    monkeypatch.setattr(
+        "database.connection.local_mode_active", lambda: False
+    )
+    monkeypatch.setattr(
+        "database.repositories.verification_repository.VerificationRepository",
+        _EmptyRepo,
+    )
+    result = gate_report_findings(
+        [finding], engagement_id="eng-auth", now=NOW
+    )[0]
+    assert result["verification_state"] == "unverified"
+    assert result["verified"] is False
+    assert "associated verification result was not found" in result[
+        "verification_gate"
+    ]["reasons"]
+
+
+def test_missing_evidence_artifact_downgrades_valid_record(tmp_path):
+    missing = tmp_path / "gone" / "proof.txt"
+    finding = _verified_finding(
+        id="finding-auth-4",
+        evidence=_proof_evidence(proof_evidence_refs=[str(missing)]),
+    )
+    result = evaluate_finding_verification(
+        finding,
+        engagement_id="eng-1",
+        verification_lookup=lambda **kwargs: _record_for(
+            "finding-auth-4", [str(missing)]
+        ),
+        now=NOW,
+    )
+    assert result["verification_state"] == "unverified"
+    assert result["verified"] is False
+    reasons = result["verification_gate"]["reasons"]
+    assert any("evidence is unavailable" in reason for reason in reasons)
+
+
+def test_stale_verification_downgrades_with_default_freshness(tmp_path):
+    proof = tmp_path / "proof.txt"
+    proof.write_text("proof", encoding="utf-8")
+    finding = _verified_finding(
+        id="finding-auth-5",
+        evidence=_proof_evidence(
+            proof_evidence_refs=[str(proof)],
+            verification_timestamp="2026-10-01T00:00:00Z",
+        ),
+    )
+    result = evaluate_finding_verification(
+        finding,
+        engagement_id="eng-1",
+        verification_lookup=lambda **kwargs: _record_for(
+            "finding-auth-5",
+            [str(proof)],
+            created_at="2026-10-01T00:00:00Z",
+        ),
+        now=NOW,
+    )
+    assert result["verification_state"] == "unverified"
+    assert any(
+        "stale" in reason
+        for reason in result["verification_gate"]["reasons"]
+    )
+
+
+def test_html_and_pdf_reports_use_authoritative_lookup_and_evidence(
+    tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    import reporting.pdf_report as pdf_report
+    from reporting.html_report import render_html_report
+
+    proof = tmp_path / "proof.txt"
+    proof.write_text("proof", encoding="utf-8")
+    now_iso = datetime.now(UTC).isoformat()
+    finding = _verified_finding(
+        id="finding-report-1",
+        verification_result_id="vr-report-1",
+        evidence=_proof_evidence(
+            proof_evidence_refs=[str(proof)],
+            verification_timestamp=now_iso,
+        ),
+    )
+    seen_engagements: list[str] = []
+
+    def _lookup(**kwargs):
+        seen_engagements.append(kwargs["engagement_id"])
+        return _record_for(
+            "finding-report-1",
+            [str(proof)],
+            engagement_id="eng-report",
+            created_at=now_iso,
+        )
+
+    monkeypatch.setattr(
+        "reporting.verification_gate.authoritative_verification_lookup",
+        _lookup,
+    )
+    html = render_html_report(
+        findings=[finding], engagement_id="eng-report"
+    )
+    assert "VERIFIED</span>" in html
+    assert "UNVERIFIED</span>" not in html
+
+    captured: list[dict] = []
+    original = pdf_report._draw_findings_table
+
+    def _spy(pdf, findings):
+        captured.extend(findings)
+        original(pdf, findings)
+
+    monkeypatch.setattr(pdf_report, "_draw_findings_table", _spy)
+    pdf = pdf_report.render_pdf_report(
+        findings=[finding], engagement_id="eng-report"
+    )
+    assert pdf.startswith(b"%PDF")
+    assert captured[0]["reported_status"] == "verified"
+    assert seen_engagements == ["eng-report", "eng-report"]
+
+
+def test_cli_report_uses_authoritative_lookup_and_evidence(tmp_path, capsys, monkeypatch):
+    from datetime import UTC, datetime
+    from unittest.mock import patch
+
+    from cli.cmd.report import cmd_report
+
+    proof = tmp_path / "proof.txt"
+    proof.write_text("proof", encoding="utf-8")
+    now_iso = datetime.now(UTC).isoformat()
+    finding = _verified_finding(
+        id="finding-cli-auth",
+        verification_result_id="vr-cli-auth",
+        evidence=_proof_evidence(
+            proof_evidence_refs=[str(proof)],
+            verification_timestamp=now_iso,
+        ),
+    )
+    seen: list[dict] = []
+
+    def _lookup(**kwargs):
+        seen.append(kwargs)
+        return _record_for(
+            "finding-cli-auth",
+            [str(proof)],
+            engagement_id="eng-test",
+            created_at=now_iso,
+        )
+
+    args = type(
+        "Args",
+        (),
+        {
+            "engagement_id": "eng-test",
+            "format": "json",
+            "output": None,
+            "open": False,
+            "local": False,
+            "db": str(tmp_path / "argus.db"),
+            "compliance": None,
+            "coverage": False,
+        },
+    )()
+    monkeypatch.setattr(
+        "reporting.verification_gate.authoritative_verification_lookup",
+        _lookup,
+    )
+    with patch("database.sqlite_backend.SQLiteFindingRepo") as repo_cls:
+        repo_cls.return_value.get_findings_by_engagement.return_value = ([finding], 1)
+        repo_cls.return_value.get_summary_by_engagement.return_value = {}
+        monkeypatch.setattr(
+            "cli._local_mode._apply_local_mode",
+            lambda *a, **k: str(tmp_path / "argus.db"),
+        )
+        assert cmd_report(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    row = payload["findings"][0]
+    assert row["reported_status"] == "verified"
+    assert row["verified"] is True
+    assert seen[0]["engagement_id"] == "eng-test"
+    assert seen[0]["verification_result_id"] == "vr-cli-auth"
+
+
+def test_llm_report_generator_passes_engagement_to_authoritative_gate(
+    tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime
+    from unittest.mock import MagicMock
+
+    from llm_report_generator import LLMReportGenerator
+
+    proof = tmp_path / "proof.txt"
+    proof.write_text("proof", encoding="utf-8")
+    now_iso = datetime.now(UTC).isoformat()
+    finding = _verified_finding(
+        id="finding-llm-auth",
+        verification_result_id="vr-llm-auth",
+        evidence=_proof_evidence(
+            proof_evidence_refs=[str(proof)],
+            verification_timestamp=now_iso,
+        ),
+    )
+    seen: list[dict] = []
+
+    def _lookup(**kwargs):
+        seen.append(kwargs)
+        return _record_for(
+            "finding-llm-auth",
+            [str(proof)],
+            engagement_id="eng-llm",
+            created_at=now_iso,
+        )
+
+    monkeypatch.setattr(
+        "reporting.verification_gate.authoritative_verification_lookup",
+        _lookup,
+    )
+    llm = MagicMock()
+    llm.chat_json.return_value = {"_fallback": False, "executive_summary": "ok"}
+    LLMReportGenerator(llm).generate_report(
+        synthesis={},
+        scored_findings=[finding],
+        engagement={"engagement_id": "eng-llm", "target_url": "https://app.example.com"},
+    )
+    assert seen[0]["engagement_id"] == "eng-llm"
+    assert seen[0]["verification_result_id"] == "vr-llm-auth"
+
+
+def test_compliance_report_uses_authoritative_lookup(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from compliance_reporting import ComplianceReportGenerator
+
+    proof = tmp_path / "proof.txt"
+    proof.write_text("proof", encoding="utf-8")
+    now_iso = datetime.now(UTC).isoformat()
+    finding = _verified_finding(
+        id="finding-comp-auth",
+        type="SQL_INJECTION",
+        verification_result_id="vr-comp-auth",
+        evidence=_proof_evidence(
+            proof_evidence_refs=[str(proof)],
+            verification_timestamp=now_iso,
+        ),
+    )
+    seen: list[dict] = []
+
+    def _lookup(**kwargs):
+        seen.append(kwargs)
+        return _record_for(
+            "finding-comp-auth",
+            [str(proof)],
+            engagement_id="eng-comp",
+            created_at=now_iso,
+        )
+
+    monkeypatch.setattr(
+        "reporting.verification_gate.authoritative_verification_lookup",
+        _lookup,
+    )
+    gated = ComplianceReportGenerator._gate_findings("eng-comp", [finding])
+    assert gated[0]["verification_state"] == "verified"
+    assert seen[0]["engagement_id"] == "eng-comp"
+    assert seen[0]["verification_result_id"] == "vr-comp-auth"

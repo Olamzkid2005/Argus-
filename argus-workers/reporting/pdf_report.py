@@ -49,6 +49,7 @@ def render_pdf_report(
     severity_breakdown: dict | None = None,
     executive_summary: str = "",
     threat_footprint: dict | None = None,
+    engagement_id: str = "",
 ) -> bytes:
     """Generate a professional PDF security assessment report.
 
@@ -88,8 +89,11 @@ def render_pdf_report(
     from reporting.verification_gate import gate_report_findings
 
     # Report-time verification gate: never render an unsupported claim as
-    # confirmed (P0.2).
-    findings = gate_report_findings(findings or [])
+    # confirmed. The gate checks the authoritative verification repository,
+    # evidence availability and provenance (P0.2).
+    findings = gate_report_findings(
+        findings or [], engagement_id=engagement_id
+    )
     title = _pdf_text(title)
     target = _pdf_text(target)
     executive_summary = _pdf_text(executive_summary)
