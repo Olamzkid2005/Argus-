@@ -72,9 +72,14 @@ covered by separate-process, real-SQLite restart tests (Python phase exception,
 Python early return, Python terminal failed status, TypeScript LLM fallback,
 TypeScript verification degradation, and a required ledger write failure), plus
 a focused no-remaining-phase finalization suite asserting the persisted status.
-DEF-016 and DEF-019 stay fixed and unchanged in scope; DEF-002, DEF-006, DEF-007
-and DEF-014 are untouched. See section 12 of the remediation report for exact
-commands and results.
+DEF-016 and DEF-019 stay fixed and unchanged in scope; DEF-002, DEF-006 and
+DEF-007 are untouched. **DEF-014 is now fixed:** the remaining failures were
+non-hermetic Zword tests that asserted "not installed" while the host keeps a
+real `~/.local/bin/zword`, plus an inventory document the earlier phases never
+regenerated. The Zword tests now narrow the worker's binary search path to the
+directories they control, and the inventory is regenerated; the full Python
+suite is green (`8720 passed, 391 skipped, 14 xfailed, 0 failed`). See sections
+12 and 12.9 of the remediation report for exact commands and results.
 
 ## DEF-001 — A failed LLM call is reported as a completed assessment
 
@@ -242,6 +247,7 @@ commands and results.
 | Expected | A green suite, or failures isolated to documented infrastructure. |
 | Actual | **9,894 passed, 29 failed, 3 errors, 102 skipped, 14 xfailed** in 26 min 20 s; exit 1. |
 | Evidence | `/tmp/argus-audit-pytest-full3.log`; breakdown in `TEST-COVERAGE-REPORT.md` §3a. |
+| Status (Phase 12.4) | **Fixed.** Zword tests isolate the tool search path (`tests/helpers/tool_search_path.py`); the inventory is regenerated; the full suite is green — `8720 passed, 391 skipped, 14 xfailed, 0 failed` in 1210.52 s. |
 | Cause groups | 21 Zword tests (8 non-hermetic against the host `~/.local/bin/zword`; 13 cannot read `engagements` in the test DB); 4 real-HTTP provenance rejections of old fixtures; 3 Stage-4 local-file eslint refusals; 1 web-scanner audit count; 3 verification-contract setup errors (`relation "engagements" does not exist`). |
 | Recommended correction | Make the Zword tests isolate the binary search path; provide the migrated `engagements` table to DB-backed tests (or skip explicitly with a reason); update provenance fixtures to stamp `real_http`; decide whether a local-file analyzer target is authorized (code path or test expectation); make the web-scanner audit assertion count the intended requests. |
 | Complexity | M |

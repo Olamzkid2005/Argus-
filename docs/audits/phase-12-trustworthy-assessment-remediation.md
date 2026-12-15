@@ -689,3 +689,40 @@ Evidence:
 - `bun run typecheck` → **exit 0**.
 - Resume/regression subset: `bun test test/argus/integration/degradation-crash-window.test.ts test/argus/integration/resume-finalization.test.ts test/argus/integration/resume-teardown.test.ts --timeout 120000` → **21 pass, 0 fail**.
 - Negative control: with the resume flush temporarily short-circuited, the new resume-partial case fails (`resume child did not crash on the degradation audit`); it passes with the flush. The temporary change was reverted.
+
+## 12.9 Closing DEF-014 (full Python suite green)
+
+DEF-014 recorded that the full Python suite was not green on the audit host. By
+the end of Phase 12.3 nine failures remained, and they reproduced unchanged on
+the Phase 12.3 base worktree, so they were not Phase 12.4 regressions. Two
+distinct causes, both test-side:
+
+1. **Non-hermetic Zword tests (8).** `tests/test_zword_resolution.py` and
+   `tests/test_zword_backend.py` assert "zword is not installed" after clearing
+   the Zword environment variables. The worker's real search path
+   (`tools.tool_utils.get_augmented_path`) deliberately appends host install
+   locations — `~/.local/bin`, the venv's `bin`, Homebrew, `/usr/bin` — and this
+   host has a real native `~/.local/bin/zword` that is also on `PATH`. The
+   resolver correctly found it, so "missing" was a host fact, not a test fact.
+   The new `tests/helpers/tool_search_path.py::isolate_tool_search_path`
+   narrows the search path to the directories the test controls (`PATH` plus
+   `ARGUS_EXTRA_PATH`); the backend fixture also pins `PATH` to `/usr/bin:/bin`.
+   Resolution logic — ordering, the native-binary-over-console-script rule and
+   the `ARGUS_ZWORD_BIN` override — is unchanged and still exercised.
+2. **Stale test inventory (1).** `docs/testing/test-inventory.md` was generated
+   before Phases 12.1–12.3 added their test modules (602 modules vs 607 on
+   disk). It is regenerated with
+   `python scripts/test_inventory.py --write-doc`. (On `master` the document is
+   current; the drift was introduced by the phase branches.)
+
+Evidence (this worktree, venv at `/Users/mac/Documents/Argus-/argus-workers/.venv`):
+
+- `pytest tests/test_zword_backend.py tests/test_zword_resolution.py tests/test_test_tooling.py -q -p no:randomly` → **73 passed**, exit 0.
+- Full suite, same exclusions as the Makefile target (`test_fixture_comprehensive.py` and the five heavyweight tool-verification files), `pytest tests/ -q --tb=short -p no:randomly` → **8720 passed, 391 skipped, 14 xfailed, 0 failed** in 1210.52 s (20:10), exit 0.
+
+That closes DEF-014. The only part of the full-suite picture still unproven is
+the TypeScript suite (§12.5): it did not complete within this pass, and its
+observed failures reproduce on `master` in files this phase never touches.
+
+No production code changed for this fix: only two test modules, one test
+helper, and the generated inventory document.
