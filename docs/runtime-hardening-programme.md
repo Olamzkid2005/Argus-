@@ -156,9 +156,9 @@ No PostgreSQL migration was needed for P1.1: state uses existing
   with the bounded context path retained. `ContinuitySession.maybe_compact`
   invokes the existing continuity compactor once its threshold is reached and
   is called from the MCP completion paths.
-- Regression tests: `tests/test_automatic_context_compaction.py` (10 passed);
+- Regression tests: `tests/test_automatic_context_compaction.py` (11 passed);
   combined with `tests/test_context_budget.py`,
-  `tests/test_agent_continuity_compaction.py` and `tests/test_react_agent.py`: 128 passed.
+  `tests/test_agent_continuity_compaction.py` and `tests/test_react_agent.py`: 129 passed.
 
 ## P2.3 — Verification-triggered replanning
 
@@ -197,7 +197,7 @@ No PostgreSQL migration was needed for P1.1: state uses existing
   evidence, detects contradictions/outdated relationships, and exposes
   planner hints/prioritization only. Graph data grants no execution authority;
   cross-engagement reads and writes stay isolated.
-- Regression tests: `tests/test_spec_graph_activation.py` (10 passed),
+- Regression tests: `tests/test_spec_graph_activation.py` (11 passed),
   including in-memory persistence/isolation and a real PostgreSQL test through
   `ExplorationGraphRepository`/`DispatcherGraph`.
 
@@ -238,8 +238,66 @@ No PostgreSQL migration was needed for P1.1: state uses existing
   tasks and memory retention are bounded (`ARGUS_SOAK_CYCLES`,
   `ARGUS_SOAK_DEADLINE_SECONDS`) with hard caps.
 - Verification: `tests/test_metrics_feedback.py tests/test_metric_counters.py`
-  passed (18); `tests/test_live_llm_integration.py
+  passed (21); `tests/test_live_llm_integration.py
   tests/test_llm_budget_and_failures.py tests/test_llm_client.py
   tests/test_llm_service.py tests/test_llm_retry_classification.py` passed (52
   passed, 3 live tests skipped without opt-in/credentials);
   `tests/test_bounded_soak.py` passed (3).
+
+## Review remediation fixes
+
+- Adaptive executor policy bypass: `AdaptivePlanExecutor` now checks the
+  authoritative `PolicyDecision.allowed` result before every task, not only
+  that a resolved policy was returned. Regression coverage in
+  `tests/test_adaptive_planner_execution.py`.
+- Async runner target validation: `AsyncToolRunner` validates target values
+  derived from tool arguments on both `run()` and `run_streaming()` before
+  dispatch, in addition to the engagement policy gate. Regression coverage in
+  `tests/test_async_tool_runner_policy.py`.
+- Authoritative report-time verification: reporting uses the existing
+  verification provenance lookup with a default filesystem evidence checker
+  and 30-day freshness bound through `spec/verification_authority.py`,
+  `reporting/verification_gate.py`, HTML/PDF/LLM/CLI paths and report
+  generation. Regression coverage in `tests/test_report_verification_gate.py`.
+- PostgreSQL resume authorization race: resume re-reads the engagement row
+  under `SELECT ... FOR UPDATE` and revalidates scope, policy and target before
+  writing state; changed fingerprints or targets refuse resume. Regression
+  coverage in `tests/test_postgres_engagement_resume.py`.
+- Checkpoint evidence availability: default filesystem evidence checking is
+  enforced by the normal PostgreSQL phase-checkpoint and SQLite recovery
+  loaders, so missing evidence prevents resume instead of producing a usable
+  checkpoint. Regression coverage in
+  `tests/test_checkpoint_failure_handling.py` and
+  `tests/test_postgres_engagement_resume.py`.
+- Verification-replanning runtime integration: `Orchestrator.run_verification`
+  instantiates `VerificationReplanController`, processes verification
+  outcomes and executes revised plans through `execute_adaptive_plan`, keeping
+  the real policy and scope boundary. Regression coverage in
+  `tests/test_verification_replanning.py` and
+  `tests/test_orchestrator_verification.py`.
+- SPEC and dual-graph runtime integration:
+  `orchestrator_pkg/planning/engagement_intelligence.py` calls the existing
+  `SpecActivation`, `SpecEvidenceTracker` and `DualGraphActivator`; the
+  orchestrator uses them in recon, scan planning, adaptive execution,
+  verification and reporting, and reports include SPEC coverage and graph
+  intelligence. Regression coverage in `tests/test_spec_graph_activation.py`.
+- Repeated context compaction: `ReActAgent._maybe_compact_context` always
+  compacts the current canonical `engagement_state.observations` when
+  canonical engagement state is enabled, rather than an old stored summary.
+  Regression coverage in `tests/test_automatic_context_compaction.py`.
+- Metrics feedback production integration: `Orchestrator` initializes
+  `MetricsFeedback`, passes it to the production `AdaptivePlanExecutor`,
+  records verification and replan outcomes, uses `choose_tool` advice when
+  ordering verification-replan alternatives and includes the metrics snapshot
+  in report data. Feedback remains advice-only and never bypasses policy or
+  scope. Regression coverage in `tests/test_metrics_feedback.py` and
+  `tests/test_orchestrator_verification.py`.
+
+Focused regression run: `tests/test_adaptive_planner_execution.py
+ tests/test_async_tool_runner_policy.py tests/test_report_verification_gate.py
+ tests/test_postgres_engagement_resume.py tests/test_checkpoint_failure_handling.py
+ tests/test_orchestrator_verification.py tests/test_verification_replanning.py
+ tests/test_spec_graph_activation.py tests/test_automatic_context_compaction.py
+ tests/test_metrics_feedback.py tests/test_bounded_soak.py
+ tests/test_report_generation_service.py` passed (168), including real
+ PostgreSQL tests. Ruff passed on changed files.
