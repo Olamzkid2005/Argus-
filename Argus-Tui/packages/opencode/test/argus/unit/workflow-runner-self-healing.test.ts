@@ -1,7 +1,10 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "fs"
+import { readFile } from "fs/promises"
 import { tmpdir } from "os"
 import { join } from "path"
+import { Global } from "@opencode-ai/core/global"
+import * as Log from "@opencode-ai/core/util/log"
 import { resetTargetValidator } from "../../../src/argus/shared/target-validator"
 
 let dir: string
@@ -531,5 +534,40 @@ describe("self-healing autonomous loop", () => {
       "RUN_OUTCOME",
       expect.stringContaining("disconnect broke"),
     )
+  })
+
+  test("logs a terminal event with the reason for every failed attempt", async () => {
+    const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
+    const execute = mock(async (phase: any) => {
+      if (phase.phaseId === "recon") throw new Error("scanner exploded")
+      return okResult(phase.phaseId)
+    })
+    const { deps } = makeDeps({ toolsFor: () => [{ name: "t" }], execute })
+    const previous = Global.Path.log
+    const runID = process.env.OPENCODE_RUN_ID
+    const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    const logDir = mkdtempSync(join(tmpdir(), "argus-heal-log-"))
+    Global.Path.log = logDir
+    process.env.OPENCODE_RUN_ID = `heal-${Math.random()}`
+    delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+    await Log.init({ print: false, dev: true, level: "DEBUG" })
+    try {
+      await new WorkflowRunner(deps).run({ target: "https://example.com" })
+      await Log.flush()
+    } finally {
+      Global.Path.log = previous
+      if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+      else process.env.OPENCODE_RUN_ID = runID
+      if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+      else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+    }
+
+    const text = await readFile(join(logDir, "dev.log"), "utf8")
+    expect(text).toContain("phase failed")
+    expect(text).toContain("scanner exploded")
+    expect(text).toContain("phase skipped")
+    // The skip names why and how many attempts it took, so a "started" line
+    // without a phase never has to be guessed at.
+    expect(text).toContain("attempts=2")
   })
 })

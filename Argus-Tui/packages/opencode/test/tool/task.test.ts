@@ -1,4 +1,10 @@
 import { afterEach, describe, expect } from "bun:test"
+import { mkdtempSync } from "fs"
+import { readFile } from "fs/promises"
+import { tmpdir } from "os"
+import { join } from "path"
+import { Global } from "@opencode-ai/core/global"
+import * as Log from "@opencode-ai/core/util/log"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { Effect, Exit, Fiber, Layer } from "effect"
@@ -621,6 +627,186 @@ describe("tool.task", () => {
       expect(waited.timedOut).toBe(false)
       expect(waited.info?.status).toBe("completed")
       expect(waited.info?.output).toBe("background done")
+    }),
+  )
+
+  background.instance("logs a terminal outcome for a background subagent", () =>
+    Effect.gen(function* () {
+      const jobs = yield* BackgroundJob.Service
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+
+      const logDir = mkdtempSync(join(tmpdir(), "argus-task-log-"))
+      const previousLog = Global.Path.log
+      const runID = process.env.OPENCODE_RUN_ID
+      const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+      Global.Path.log = logDir
+      process.env.OPENCODE_RUN_ID = `task-${Math.random()}`
+      delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+      yield* Effect.promise(() => Log.init({ print: false, dev: true, level: "DEBUG" }))
+      try {
+        const result = yield* def.execute(
+          {
+            description: "inspect bug",
+            prompt: "look into the cache key path",
+            subagent_type: "general",
+            background: true,
+          },
+          {
+            sessionID: chat.id,
+            messageID: assistant.id,
+            agent: "build",
+            abort: new AbortController().signal,
+            extra: { promptOps: stubOps({ text: "background done" }) },
+            messages: [],
+            metadata: () => Effect.void,
+            ask: () => Effect.void,
+          },
+        )
+
+        const waited = yield* jobs.wait({ id: result.metadata.sessionId, timeout: 1_000 })
+        expect(waited.info?.status).toBe("completed")
+
+        // The finish event is emitted when the background run exits, which can
+        // be a moment after the job reports completion.
+        const text = yield* Effect.promise(async () => {
+          for (let i = 0; i < 50; i++) {
+            const content = await readFile(join(logDir, "dev.log"), "utf8").catch(() => "")
+            if (content.includes("subagent finished")) return content
+            await Bun.sleep(20)
+          }
+          return await readFile(join(logDir, "dev.log"), "utf8").catch(() => "")
+        })
+        expect(text).toContain("subagent finished")
+        expect(text).toContain("status=completed")
+      } finally {
+        yield* Effect.promise(() => Log.flush())
+        Global.Path.log = previousLog
+        if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+        else process.env.OPENCODE_RUN_ID = runID
+        if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+        else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+      }
+    }),
+  )
+
+  background.instance("logs a failed outcome when the background subagent fails", () =>
+    Effect.gen(function* () {
+      const jobs = yield* BackgroundJob.Service
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+
+      const logDir = mkdtempSync(join(tmpdir(), "argus-task-log-"))
+      const previousLog = Global.Path.log
+      const runID = process.env.OPENCODE_RUN_ID
+      const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+      Global.Path.log = logDir
+      process.env.OPENCODE_RUN_ID = `task-fail-${Math.random()}`
+      delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+      yield* Effect.promise(() => Log.init({ print: false, dev: true, level: "DEBUG" }))
+      try {
+        const result = yield* def.execute(
+          {
+            description: "inspect bug",
+            prompt: "look into the cache key path",
+            subagent_type: "general",
+            background: true,
+          },
+          {
+            sessionID: chat.id,
+            messageID: assistant.id,
+            agent: "build",
+            abort: new AbortController().signal,
+            extra: {
+              promptOps: {
+                ...stubOps(),
+                resolvePromptParts: () => Effect.fail(new Error("parts exploded")),
+              },
+            },
+            messages: [],
+            metadata: () => Effect.void,
+            ask: () => Effect.void,
+          },
+        )
+
+        const waited = yield* jobs.wait({ id: result.metadata.sessionId, timeout: 1_000 })
+        expect(waited.info?.status).toBe("error")
+
+        const text = yield* Effect.promise(async () => {
+          for (let i = 0; i < 50; i++) {
+            const content = await readFile(join(logDir, "dev.log"), "utf8").catch(() => "")
+            if (content.includes("subagent finished")) return content
+            await Bun.sleep(20)
+          }
+          return await readFile(join(logDir, "dev.log"), "utf8").catch(() => "")
+        })
+        expect(text).toContain("subagent started")
+        expect(text).toContain("subagent finished")
+        expect(text).toContain("status=failed")
+        expect(text).toContain("parts exploded")
+        // One start and one finish, not one finish per retry or path.
+        expect(text.split("subagent finished").length - 1).toBe(1)
+      } finally {
+        yield* Effect.promise(() => Log.flush())
+        Global.Path.log = previousLog
+        if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+        else process.env.OPENCODE_RUN_ID = runID
+        if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+        else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+      }
+    }),
+  )
+
+  it.instance("does not log a start event when required prompt ops are missing", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+
+      const logDir = mkdtempSync(join(tmpdir(), "argus-task-log-"))
+      const previousLog = Global.Path.log
+      const runID = process.env.OPENCODE_RUN_ID
+      const initialized = process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+      Global.Path.log = logDir
+      process.env.OPENCODE_RUN_ID = `task-missing-${Math.random()}`
+      delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+      yield* Effect.promise(() => Log.init({ print: false, dev: true, level: "DEBUG" }))
+      try {
+        const exit = yield* def
+          .execute(
+            {
+              description: "inspect bug",
+              prompt: "look into the cache key path",
+              subagent_type: "general",
+            },
+            {
+              sessionID: chat.id,
+              messageID: assistant.id,
+              agent: "build",
+              abort: new AbortController().signal,
+              extra: {},
+              messages: [],
+              metadata: () => Effect.void,
+              ask: () => Effect.void,
+            },
+          )
+          .pipe(Effect.exit)
+
+        expect(Exit.isFailure(exit)).toBe(true)
+        yield* Effect.promise(() => Log.flush())
+        const text = yield* Effect.promise(() => readFile(join(logDir, "dev.log"), "utf8").catch(() => ""))
+        expect(text).not.toContain("subagent started")
+        expect(text).not.toContain("subagent finished")
+      } finally {
+        yield* Effect.promise(() => Log.flush())
+        Global.Path.log = previousLog
+        if (runID === undefined) delete process.env.OPENCODE_RUN_ID
+        else process.env.OPENCODE_RUN_ID = runID
+        if (initialized === undefined) delete process.env.OPENCODE_LOG_INITIALIZED_RUN_ID
+        else process.env.OPENCODE_LOG_INITIALIZED_RUN_ID = initialized
+      }
     }),
   )
 

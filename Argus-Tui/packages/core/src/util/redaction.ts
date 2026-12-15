@@ -364,3 +364,38 @@ function redactAny(value: unknown, depth: number, seen: WeakSet<object>): unknow
 export function redactValue<T>(value: T): T {
   return redactAny(value, 0, new WeakSet()) as T
 }
+
+/**
+ * Redact a process argument vector the way a shell reads it.
+ *
+ * Structured logging redacts values it is handed, but the session header and
+ * the crash report carry `process.argv` verbatim, so `argus --password secret`
+ * or `--api-key=sk-...` would otherwise persist a secret in the log. Both
+ * `--flag=value` and `--flag value` are handled, and every surviving token
+ * still goes through `redactText` so a secret embedded in a URL or a JSON blob
+ * is caught too.
+ */
+export function redactArgv(argv: readonly string[]): string[] {
+  const out: string[] = []
+  let expectValue = false
+  for (const raw of argv) {
+    const token = String(raw)
+    if (expectValue) {
+      out.push(PLACEHOLDER)
+      expectValue = false
+      continue
+    }
+    const equals = token.match(/^(--?[^=\s]+)=(.*)$/s)
+    if (equals && isSensitiveKey(equals[1]!)) {
+      out.push(`${equals[1]}=${PLACEHOLDER}`)
+      continue
+    }
+    if (/^--?[^=\s]+$/.test(token) && isSensitiveKey(token)) {
+      out.push(token)
+      expectValue = true
+      continue
+    }
+    out.push(redactText(token))
+  }
+  return out
+}

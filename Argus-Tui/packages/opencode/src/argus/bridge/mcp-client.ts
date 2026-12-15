@@ -4,10 +4,12 @@ import { accessSync, constants } from "fs"
 import { join } from "path"
 import type { ToolDefinition, ToolResult, MCPError, DriftReport, CacheMode } from "./types"
 import { LLMUnavailableError } from "./types"
+import * as Log from "@opencode-ai/core/util/log"
 import { WorkerSupervisor } from "./supervisor"
 import { ToolListingCache, toolListingKey } from "./tool-listing-cache"
 import { PROJECT_ROOT } from "../shared/path"
 import { scopeEnvironment } from "../shared/target-validator"
+import { StderrLineSplitter, stderrLevel } from "../shared/stderr-lines"
 
 interface PendingRequest {
   resolve: (value: unknown) => void
@@ -426,6 +428,7 @@ export class WorkersBridge {
       env: { ...process.env, ...scopeEnvironment(this.target) },
     })
     this.process = child
+    Log.Default.info("worker started", { pid: child.pid, python: this.pythonPath, target: this.target })
     // The worker imports the whole tool stack before it answers anything; a
     // probe during that window says "starting", never "dead".
     this._activity = "starting"
@@ -473,11 +476,40 @@ export class WorkersBridge {
       }
     })
 
-    child.on("exit", (code) => this.handleChildExit(child, code, stderrBuffer))
-
     const stderrBuffer: string[] = []
+    // The assessment engine is a Python child: planner decisions, approval
+    // gates, tool traces and tracebacks all come out of its stderr. This used
+    // to be buffered and printed only if the worker died, so a healthy run left
+    // nothing behind. Stream it into the log as it arrives, and keep the tail
+    // for the exit message.
+    const stderrSplitter = new StderrLineSplitter()
+    const logStderr = (line: string) => {
+      const level = stderrLevel(line)
+      if (level === "error") Log.Default.error("worker", { stream: "stderr", line })
+      else if (level === "warn") Log.Default.warn("worker", { stream: "stderr", line })
+      else Log.Default.info("worker", { stream: "stderr", line })
+    }
     child.stderr?.on("data", (data: Buffer) => {
-      stderrBuffer.push(data.toString())
+      const text = data.toString()
+      stderrBuffer.push(text)
+      if (stderrBuffer.length > 400) stderrBuffer.splice(0, stderrBuffer.length - 400)
+      // Chunks split lines and can split a UTF-8 character; the splitter keeps
+      // the partial line and only returns lines once their newline arrives.
+      for (const line of stderrSplitter.push(data)) logStderr(line)
+    })
+
+    // The child process's `exit` can arrive before its stdio closes, so a final
+    // stderr chunk may still be in flight. Flush the unterminated tail when the
+    // stream itself ends, not when the process does.
+    const flushStderr = () => {
+      for (const line of stderrSplitter.flush()) logStderr(line)
+    }
+    child.stderr?.on("end", flushStderr)
+    child.stderr?.on("close", flushStderr)
+
+    child.on("exit", (code, signal) => {
+      Log.Default.info("worker exited", { pid: child.pid, code, signal })
+      this.handleChildExit(child, code, stderrBuffer)
     })
 
     await this.waitForReady()

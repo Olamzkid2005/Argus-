@@ -20,6 +20,8 @@ await Log.init({
   print: process.argv.includes("--print-logs"),
   dev: Installation.isLocal(),
   level: (() => {
+    const env = (process.env["ARGUS_LOG_LEVEL"] ?? process.env["OPENCODE_LOG_LEVEL"] ?? "").toUpperCase()
+    if (env === "DEBUG" || env === "INFO" || env === "WARN" || env === "ERROR") return env as Log.Level
     if (Installation.isLocal()) return "DEBUG"
     return "INFO"
   })(),
@@ -27,17 +29,16 @@ await Log.init({
 
 Heap.start()
 
-process.on("unhandledRejection", (e) => {
-  Log.Default.error("rejection", {
+function fatal(kind: string, e: unknown) {
+  Log.Default.error(kind, {
     e: e instanceof Error ? e.message : e,
+    stack: e instanceof Error ? e.stack : undefined,
   })
-})
+  void Log.dumpCrash(e, { kind: `worker-${kind}` }).finally(() => void Log.flush())
+}
 
-process.on("uncaughtException", (e) => {
-  Log.Default.error("exception", {
-    e: e instanceof Error ? e.message : e,
-  })
-})
+process.on("unhandledRejection", (e) => fatal("rejection", e))
+process.on("uncaughtException", (e) => fatal("exception", e))
 
 // Subscribe to global events and forward them via RPC
 GlobalBus.on("event", (event) => {
@@ -93,6 +94,9 @@ export const rpc = {
 
     await InstanceRuntime.disposeAllInstances()
     if (server) await server.stop(true)
+    // The parent terminates this worker as soon as the call returns, so the
+    // worker's own buffered lines must reach disk before that happens.
+    await Log.flush().catch(() => {})
   },
 }
 

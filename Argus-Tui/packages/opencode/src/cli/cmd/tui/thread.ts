@@ -114,6 +114,10 @@ export const TuiThreadCommand = cmd({
       }),
   handler: async (args) => {
     const { TuiConfig } = await import("./config/tui")
+    // Argus writes planner/approval/browser diagnostics with console.* and
+    // stderr; inside the TUI those must land in the log file, not on the screen.
+    const { installLogCapture } = await import("./util/log-capture")
+    const releaseLogCapture = installLogCapture()
     // Keep ENABLE_PROCESSED_INPUT cleared even if other code flips it.
     // (Important when running under `bun run` wrappers on Windows.)
     const unguard = win32InstallCtrlCGuard()
@@ -156,11 +160,16 @@ export const TuiThreadCommand = cmd({
           colno: e.colno,
           error: e.error,
         })
+        void Log.dumpCrash(e.error ?? new Error(e.message ?? "worker error"), { kind: "tui-worker" })
       }
 
       const client = Rpc.client<typeof rpc>(worker)
       const error = (e: unknown) => {
-        Log.Default.error("process error", { error: errorMessage(e) })
+        Log.Default.error("process error", {
+          error: errorMessage(e),
+          stack: e instanceof Error ? e.stack : undefined,
+        })
+        void Log.dumpCrash(e, { kind: "tui-process" }).finally(() => void Log.flush())
       }
       const reload = () => {
         client.call("reload", undefined).catch((err) => {
@@ -258,6 +267,13 @@ export const TuiThreadCommand = cmd({
         await stop()
       }
     } finally {
+      // The last diagnostics (worker shutdown, exit reason) are written after
+      // the renderer is gone, so the flush has to come last. Releasing the
+      // capture restores the real stderr and console for any shutdown output
+      // that follows.
+      Log.Default.info("tui session closed")
+      await Log.flush().catch(() => {})
+      releaseLogCapture()
       unguard?.()
     }
     process.exit(0)

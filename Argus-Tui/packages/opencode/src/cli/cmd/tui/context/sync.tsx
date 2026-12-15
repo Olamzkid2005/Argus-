@@ -544,11 +544,14 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
               sdk.client.session.todo({ sessionID }),
               sdk.client.session.diff({ sessionID }),
             ])
+            const sessionInfo = session.data
             setStore(
               produce((draft) => {
                 const match = Binary.search(draft.session, sessionID, (s) => s.id)
-                if (match.found) draft.session[match.index] = session.data!
-                if (!match.found) draft.session.splice(match.index, 0, session.data!)
+                if (sessionInfo) {
+                  if (match.found) draft.session[match.index] = sessionInfo
+                  else draft.session.splice(match.index, 0, sessionInfo)
+                }
                 draft.todo[sessionID] = todo.data ?? []
                 const currentMessages = draft.message[sessionID] ?? []
                 const infos = (messages.data ?? []).flatMap((message) => {
@@ -570,7 +573,8 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
                     continue
                   }
                   const currentParts = draft.part[message.info.id] ?? []
-                  const parts = message.parts.flatMap((part) => {
+                  // A streamed message can arrive with its parts not yet attached.
+                  const parts = (message.parts ?? []).flatMap((part) => {
                     const current = currentParts.find((item) => item.id === part.id)
                     if (tracker.parts.has(part.id)) return current ? [current] : []
                     if (

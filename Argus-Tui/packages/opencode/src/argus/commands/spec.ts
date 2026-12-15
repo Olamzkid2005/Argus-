@@ -17,6 +17,7 @@ import { join } from "path"
 
 import { resolveDefaultPython } from "../bridge/mcp-client"
 import { PROJECT_ROOT } from "../shared/path"
+import * as Log from "@opencode-ai/core/util/log"
 
 const WORKERS_DIR = join(PROJECT_ROOT, "argus-workers")
 
@@ -54,7 +55,11 @@ const runPython: Exec = (python, args) =>
       stdout += d.toString()
     })
     child.stderr.on("data", (d: Buffer) => {
-      stderr += d.toString()
+      const text = d.toString()
+      stderr += text
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim()) Log.Default.info("spec", { stream: "stderr", line })
+      }
     })
     child.on("error", reject)
     child.on("close", (code) => {

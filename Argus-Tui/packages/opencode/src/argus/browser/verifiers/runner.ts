@@ -1,4 +1,5 @@
 import type { VerificationScenario, VerifierResult } from "../types"
+import * as Log from "@opencode-ai/core/util/log"
 import { Confidence, ProofStatus } from "../../shared/types"
 import type { CleanupOutcome, VerifierErrorDetail } from "../../shared/types"
 import { proofStatusFor } from "../proof"
@@ -38,12 +39,17 @@ function errorDetail(step: StepName, error: unknown): VerifierErrorDetail {
 
 export class VerificationRunner {
   async run(scenario: VerificationScenario): Promise<VerifierResult> {
+    Log.Default.info("browser verifier started", { verifier: scenario.name })
+    const startedAt = Date.now()
     // The failing step is part of the result: "could not run" and "ran and
     // found nothing" are different claims, and only the step tells them apart.
     let step: StepName = "setup"
     // Kept outside the try so the teardown outcome can be attached to whichever
     // result is returned — including a failed one — before the caller sees it.
     let outcome: VerifierResult | undefined
+    // The failing step is recorded so the completion event can name it without
+    // guessing from the result.
+    let failure: VerifierErrorDetail | undefined
     try {
       await withTimeout(scenario.setup(), STEP_TIMEOUT_MS, `Verifier ${scenario.name} setup`)
       step = "execute"
@@ -68,6 +74,7 @@ export class VerificationRunner {
       return outcome
     } catch (error) {
       const detail = errorDetail(step, error)
+      failure = detail
       outcome = {
         passed: false,
         proofStatus: ProofStatus.INCONCLUSIVE,
@@ -84,12 +91,24 @@ export class VerificationRunner {
       // temp HAR behind is not a clean reproduction, and the caller needs to
       // see which it was (Stage 4.3 item 3).
       let cleanup: CleanupOutcome = { ok: true, detail: "cleanup completed" }
+      let cleanupError: string | undefined
       try {
         await scenario.cleanup?.()
         cleanup = scenario.cleanupOutcome?.() ?? cleanup
       } catch (error) {
         const detail = errorDetail("cleanup", error)
         cleanup = { ok: false, detail: `cleanup failed: ${detail.message}` }
+        cleanupError = detail.message
+      }
+      // Cleanup failure is its own diagnostic: a verifier that leaked a browser
+      // or a temp HAR is not the same as one that could not run. Report it for
+      // both ways of failing: a throw, and a cleanup that returned normally but
+      // recorded `ok: false` through cleanupOutcome().
+      if (!cleanup.ok) {
+        Log.Default.warn("browser verifier cleanup failed", {
+          verifier: scenario.name,
+          error: cleanupError ?? cleanup.detail,
+        })
       }
       if (outcome) {
         outcome.cleanup = cleanup
@@ -102,6 +121,21 @@ export class VerificationRunner {
           },
         ]
       }
+      // Completion is logged after teardown, so a run whose cleanup failed is
+      // never reported as a clean pass. The duration includes cleanup too.
+      const extra = {
+        verifier: scenario.name,
+        status: failure ? "failed" : "ran",
+        step: failure?.step,
+        passed: outcome?.passed ?? false,
+        confidence: outcome?.confidence,
+        cleanup: cleanup.ok ? "ok" : "failed",
+        cleanup_detail: cleanup.detail,
+        duration: Date.now() - startedAt,
+        error: failure?.message,
+      }
+      if (failure || !cleanup.ok) Log.Default.warn("browser verifier finished", extra)
+      else Log.Default.info("browser verifier finished", extra)
     }
   }
 }

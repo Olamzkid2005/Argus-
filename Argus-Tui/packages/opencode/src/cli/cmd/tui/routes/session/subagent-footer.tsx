@@ -8,6 +8,45 @@ import { Locale } from "@/util/locale"
 import { useTerminalDimensions } from "@opentui/solid"
 import { useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 
+/**
+ * Subagent sessions are created from live `session.updated` events, and a
+ * streamed event can arrive before the title/parentID/tokens fields are
+ * populated. Reading them unguarded threw inside a render memo and took the
+ * whole TUI down while a subagent was being watched.
+ */
+export function subagentLabel(title: string | undefined) {
+  const agentMatch = typeof title === "string" ? title.match(/@(\w+) subagent/) : null
+  return agentMatch ? Locale.titlecase(agentMatch[1]) : "Subagent"
+}
+
+export function subagentPosition(input: {
+  session: { id: string; parentID?: string; time?: { created?: number } } | undefined
+  sessions: readonly { id: string; parentID?: string; time?: { created?: number } }[]
+}) {
+  const s = input.session
+  if (!s?.parentID) return { index: 0, total: 0 }
+  const siblings = input.sessions
+    .filter((x) => x.parentID === s.parentID)
+    .toSorted((a, b) => (a.time?.created ?? 0) - (b.time?.created ?? 0))
+  const index = siblings.findIndex((x) => x.id === s.id)
+  return { index: index + 1, total: siblings.length }
+}
+
+export function subagentTokens(input: {
+  tokens?: {
+    input?: number
+    output?: number
+    reasoning?: number
+    cache?: { read?: number; write?: number }
+  }
+}) {
+  const tokens = input.tokens
+  if (!tokens) return 0
+  return (
+    (tokens.input ?? 0) + (tokens.output ?? 0) + (tokens.reasoning ?? 0) + (tokens.cache?.read ?? 0) + (tokens.cache?.write ?? 0)
+  )
+}
+
 export function SubagentFooter() {
   const route = useRouteData("session")
   const sync = useSync()
@@ -16,31 +55,24 @@ export function SubagentFooter() {
 
   const subagentInfo = createMemo(() => {
     const s = session()
-    if (!s) return { label: "Subagent", index: 0, total: 0 }
-    const agentMatch = s.title.match(/@(\w+) subagent/)
-    const label = agentMatch ? Locale.titlecase(agentMatch[1]) : "Subagent"
-
-    if (!s.parentID) return { label, index: 0, total: 0 }
-
-    const siblings = sync.data.session
-      .filter((x) => x.parentID === s.parentID)
-      .toSorted((a, b) => a.time.created - b.time.created)
-    const index = siblings.findIndex((x) => x.id === s.id)
-
-    return { label, index: index + 1, total: siblings.length }
+    return {
+      label: subagentLabel(s?.title),
+      ...subagentPosition({ session: s, sessions: sync.data.session }),
+    }
   })
 
   const usage = createMemo(() => {
     const msg = messages()
-    const last = msg.findLast((item): item is AssistantMessage => item.role === "assistant" && item.tokens.output > 0)
+    const last = msg.findLast(
+      (item): item is AssistantMessage => item.role === "assistant" && (item.tokens?.output ?? 0) > 0,
+    )
     if (!last) return
 
-    const tokens =
-      last.tokens.input + last.tokens.output + last.tokens.reasoning + last.tokens.cache.read + last.tokens.cache.write
+    const tokens = subagentTokens({ tokens: last.tokens })
     if (tokens <= 0) return
 
-    const model = sync.data.provider.find((item) => item.id === last.providerID)?.models[last.modelID]
-    const pct = model?.limit.context ? `${Math.round((tokens / model.limit.context) * 100)}%` : undefined
+    const model = sync.data.provider.find((item) => item.id === last.providerID)?.models?.[last.modelID]
+    const pct = model?.limit?.context ? `${Math.round((tokens / model.limit.context) * 100)}%` : undefined
     const cost = session()?.cost ?? 0
 
     const money = new Intl.NumberFormat("en-US", {
