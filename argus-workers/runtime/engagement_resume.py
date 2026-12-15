@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -61,6 +62,9 @@ class PostgresResumeState:
     recovery_metadata: dict[str, Any] = field(default_factory=dict)
     completed_phases: list[str] = field(default_factory=list)
     remaining_phases: list[str] = field(default_factory=list)
+    execution_generation: int = 0
+    resume_lease_owner: str = ""
+    resume_lease_expires_at: str = ""
     can_resume: bool = False
     reason: str = ""
 
@@ -86,6 +90,24 @@ def _iso(value: Any) -> str:
     if isinstance(value, datetime):
         return value.isoformat()
     return str(value)
+
+
+def _as_utc(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif value:
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _evidence_refs_for_finding(finding: dict[str, Any]) -> list[str]:
@@ -127,6 +149,8 @@ class PostgresEngagementResumeService:
         verification_repo: Any | None = None,
         clock: Any | None = None,
         evidence_checker: Any | None = None,
+        lease_seconds: int | None = None,
+        lease_owner: str | None = None,
     ) -> None:
         self._engagement_repo = engagement_repo
         self._finding_repo = finding_repo
@@ -134,6 +158,20 @@ class PostgresEngagementResumeService:
         self._verification_repo = verification_repo
         self._clock = clock or (lambda: datetime.now(UTC))
         self._evidence_checker = evidence_checker
+        self._lease_seconds = lease_seconds
+        self._lease_owner = str(lease_owner or uuid.uuid4().hex)
+
+    def _lease_duration_seconds(self) -> int:
+        raw = (
+            self._lease_seconds
+            if self._lease_seconds is not None
+            else os.getenv("ARGUS_RESUME_LEASE_SECONDS", "900")
+        )
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = 900
+        return max(1, value)
 
     # ── repository access ────────────────────────────────────────────
 
@@ -297,6 +335,15 @@ class PostgresEngagementResumeService:
 
         metadata = _json_dict(engagement.get("metadata"))
         status = str(engagement.get("status") or "created").strip().lower()
+        lease_expires = _as_utc(engagement.get("resume_lease_expires_at"))
+        if status == "running" and lease_expires is not None:
+            now_check = _as_utc(self._clock())
+            if now_check is not None and lease_expires > now_check:
+                raise ResumeRefused(
+                    "engagement is already running under an active resume lease",
+                    code="resume_lease_active",
+                )
+        current_generation = int(engagement.get("execution_generation") or 0)
         target = str(
             engagement.get("target_url")
             or engagement.get("target")
@@ -463,6 +510,7 @@ class PostgresEngagementResumeService:
             **existing_recovery,
             "resume_count": resume_count + 1,
             "previous_status": status,
+            "execution_generation": current_generation,
             "resumed_from_phase": checkpoint_phase,
             "next_phase": next_phase,
             "checkpoint_id": str(checkpoint.get("id") or ""),
@@ -509,6 +557,9 @@ class PostgresEngagementResumeService:
             recovery_metadata=recovery,
             completed_phases=completed_phases,
             remaining_phases=remaining_phases,
+            execution_generation=current_generation,
+            resume_lease_owner=str(engagement.get("resume_lease_owner") or ""),
+            resume_lease_expires_at=_iso(engagement.get("resume_lease_expires_at")),
             can_resume=can_resume,
             reason=reason,
         )
@@ -542,10 +593,15 @@ class PostgresEngagementResumeService:
         from database.connection import db_cursor
 
         del metadata  # authoritative metadata is re-read under the lock
+        lease_seconds = self._lease_duration_seconds()
         with db_cursor() as cursor:
             cursor.execute(
                 """
-                SELECT status, target, target_url, metadata
+                SELECT status, target, target_url, metadata,
+                       execution_generation, resume_lease_owner,
+                       resume_lease_expires_at,
+                       (resume_lease_expires_at IS NOT NULL
+                        AND resume_lease_expires_at > NOW()) AS lease_active
                   FROM engagements
                  WHERE id = %s
                    FOR UPDATE
@@ -564,6 +620,13 @@ class PostgresEngagementResumeService:
                     f"engagement became terminal ({current_status}) before resume",
                     code="already_terminal",
                 )
+            if current_status == "running" and bool(row[7]):
+                raise ResumeRefused(
+                    "engagement is already running under an active resume lease",
+                    code="resume_lease_active",
+                )
+            current_generation = int(row[4] or 0)
+            next_generation = current_generation + 1
 
             locked_metadata = _json_dict(row[3])
             locked_target = str(
@@ -591,22 +654,40 @@ class PostgresEngagementResumeService:
                     code="authorization_changed",
                 )
 
+            locked_recovery = _json_dict(locked_metadata.get("recovery"))
+            try:
+                locked_resume_count = int(
+                    locked_recovery.get("resume_count") or 0
+                )
+            except (TypeError, ValueError):
+                locked_resume_count = 0
+            recovery = dict(state.recovery_metadata)
+            recovery["resume_count"] = locked_resume_count + 1
+            recovery["execution_generation"] = next_generation
+            recovery["previous_status"] = current_status
+
             merged = dict(locked_metadata)
             merged["authorization_reference"] = fresh_authorization.get("reference")
             merged["authorized_scope"] = fresh_scope
-            merged["recovery"] = state.recovery_metadata
+            merged["recovery"] = recovery
             cursor.execute(
                 """
                 UPDATE engagements
                    SET status = 'running',
                        metadata = %s::jsonb,
+                       execution_generation = execution_generation + 1,
+                       resume_lease_owner = %s,
+                       resume_lease_expires_at =
+                           NOW() + (%s * INTERVAL '1 second'),
                        started_at = NOW(),
                        resumed_at = NOW(),
                        updated_at = NOW()
                  WHERE id = %s
-                RETURNING status, started_at, resumed_at
+                RETURNING status, started_at, resumed_at,
+                          execution_generation, resume_lease_owner,
+                          resume_lease_expires_at
                 """,
-                (Json(merged), engagement_id),
+                (Json(merged), self._lease_owner, lease_seconds, engagement_id),
             )
             updated = cursor.fetchone()
             if not updated:
@@ -616,6 +697,11 @@ class PostgresEngagementResumeService:
                 )
             state.authorized_scope = fresh_scope
             state.authorization = fresh_authorization
+            state.execution_generation = int(updated[3] or next_generation)
+            state.resume_lease_owner = str(updated[4] or self._lease_owner)
+            state.resume_lease_expires_at = _iso(updated[5])
+            recovery["execution_generation"] = state.execution_generation
+            state.recovery_metadata = recovery
 
     def resume(self, engagement_id: str) -> PostgresResumeState:
         """Validate, restore and atomically mark one engagement running."""

@@ -446,6 +446,110 @@ def test_resume_revalidates_policy_under_row_lock(pg):
     assert row["resumed_at"] is None
 
 
+def test_resume_active_lease_refuses_duplicate_and_stale_running_can_recover(pg):
+    from database.connection import db_cursor
+    from database.repositories.engagement_repository import EngagementRepository
+    from runtime.engagement_resume import (
+        PostgresEngagementResumeService,
+        ResumeRefused,
+    )
+
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+
+    first = PostgresEngagementResumeService(lease_seconds=60).resume(engagement_id)
+    assert first.execution_generation == 1
+    assert first.resume_lease_owner
+    assert first.resume_lease_expires_at
+
+    # While the lease is active, a second resume cannot claim the same row.
+    with pytest.raises(ResumeRefused) as active:
+        PostgresEngagementResumeService(lease_seconds=60).resume(engagement_id)
+    assert active.value.code == "resume_lease_active"
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["status"] == "running"
+    assert row["execution_generation"] == 1
+    assert row["resume_lease_owner"] == first.resume_lease_owner
+
+    # Once the lease expires, the stale running engagement is recoverable and
+    # gets a new generation and owner.
+    with db_cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE engagements
+               SET resume_lease_expires_at = NOW() - INTERVAL '1 minute'
+             WHERE id = %s
+            """,
+            (engagement_id,),
+        )
+    recovered = PostgresEngagementResumeService(lease_seconds=60).resume(
+        engagement_id
+    )
+    assert recovered.status == "running"
+    assert recovered.execution_generation == 2
+    assert recovered.resume_lease_owner != first.resume_lease_owner
+    assert recovered.recovery_metadata["resume_count"] == 2
+    assert recovered.recovery_metadata["execution_generation"] == 2
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["execution_generation"] == 2
+    assert row["resume_lease_owner"] == recovered.resume_lease_owner
+    assert row["metadata"]["recovery"]["resume_count"] == 2
+
+
+def test_concurrent_resumes_claim_one_execution_generation(pg):
+    import threading
+
+    from database.repositories.engagement_repository import EngagementRepository
+    from runtime.engagement_resume import (
+        PostgresEngagementResumeService,
+        ResumeRefused,
+    )
+
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(engagement_id)
+    _save_reference(engagement_id)
+
+    barrier = threading.Barrier(2)
+
+    class _RacingResumeService(PostgresEngagementResumeService):
+        def _prepare(self, eid):
+            state, metadata = super()._prepare(eid)
+            # Both workers prepare the same paused row before either locks it.
+            barrier.wait(timeout=10)
+            return state, metadata
+
+    succeeded: list = []
+    refused: list[ResumeRefused] = []
+    failures: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            succeeded.append(_RacingResumeService(lease_seconds=60).resume(engagement_id))
+        except ResumeRefused as exc:
+            refused.append(exc)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            failures.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not failures, failures
+    assert len(succeeded) == 1
+    assert len(refused) == 1
+    assert refused[0].code == "resume_lease_active"
+
+    winner = succeeded[0]
+    assert winner.execution_generation == 1
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["status"] == "running"
+    assert row["execution_generation"] == 1
+    assert row["resume_lease_owner"] == winner.resume_lease_owner
+    assert row["metadata"]["recovery"]["resume_count"] == 1
+
+
 def test_resume_persistence_failure_is_atomic(pg, monkeypatch):
     import database.connection as connection
     from database.repositories.engagement_repository import EngagementRepository
