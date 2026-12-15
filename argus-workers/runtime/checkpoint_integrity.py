@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -288,3 +289,14 @@ def filesystem_evidence_checker(base_dir: str | Path) -> Callable[[list[str]], l
         return missing
 
     return _check
+
+
+def default_evidence_checker() -> Callable[[list[str]], list[str]]:
+    """Return the evidence checker used by recovery paths.
+
+    Relative references resolve against ``ARGUS_EVIDENCE_DIR`` when set,
+    otherwise the process working directory. Absolute artifact paths are
+    checked directly.
+    """
+    base = os.getenv("ARGUS_EVIDENCE_DIR", "").strip() or os.getcwd()
+    return filesystem_evidence_checker(base)

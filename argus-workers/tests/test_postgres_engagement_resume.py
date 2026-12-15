@@ -342,6 +342,38 @@ def test_resume_refuses_expired_engagement_policy(pg):
     assert row["resumed_at"] is None
 
 
+def test_resume_refuses_checkpoint_with_unavailable_evidence(pg, tmp_path):
+    from checkpoint_manager import CheckpointManager
+    from database.repositories.engagement_repository import EngagementRepository
+    from runtime.checkpoint_integrity import CheckpointIntegrityError
+    from runtime.engagement_resume import (
+        PostgresEngagementResumeService,
+        ResumeRefused,
+    )
+
+    missing = tmp_path / "missing-evidence.json"
+    engagement_id = _create_engagement()
+    _save_phase_checkpoint(
+        engagement_id, payload={"evidence_refs": [str(missing)]}
+    )
+    _save_reference(engagement_id)
+
+    with pytest.raises(CheckpointIntegrityError) as ckpt_error:
+        CheckpointManager().load_latest_phase_checkpoint(engagement_id)
+    assert ckpt_error.value.state == "evidence_unavailable"
+
+    with pytest.raises(ResumeRefused) as refused:
+        PostgresEngagementResumeService().resume(engagement_id)
+    assert "unavailable evidence" in refused.value.reason
+    row = EngagementRepository().find_by_id(engagement_id)
+    assert row["status"] == "paused"
+    assert row["resumed_at"] is None
+
+    missing.write_text("{}", encoding="utf-8")
+    restored = PostgresEngagementResumeService().resume(engagement_id)
+    assert restored.status == "running"
+
+
 def test_resume_revalidates_scope_under_row_lock(pg):
     from database.repositories.engagement_repository import EngagementRepository
     from runtime.engagement_resume import (

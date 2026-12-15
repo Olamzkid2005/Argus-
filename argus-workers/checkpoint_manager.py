@@ -112,6 +112,14 @@ class CheckpointManager:
                 get_db().release_connection(conn)
 
     @staticmethod
+    def _resolve_evidence_checker(evidence_checker=None):
+        if evidence_checker is not None:
+            return evidence_checker
+        from runtime.checkpoint_integrity import default_evidence_checker
+
+        return default_evidence_checker()
+
+    @staticmethod
     def _validate_row(row: dict | None, *, evidence_checker=None):
         from runtime.checkpoint_integrity import validate_checkpoint_payload
 
@@ -140,6 +148,7 @@ class CheckpointManager:
             CheckpointState,
         )
 
+        evidence_checker = self._resolve_evidence_checker(evidence_checker)
         conn = None
         cursor = None
         try:
@@ -198,11 +207,14 @@ class CheckpointManager:
             skipped=skipped,
         )
 
-    def load_checkpoint(self, engagement_id: str) -> dict | None:
+    def load_checkpoint(
+        self, engagement_id: str, *, evidence_checker=None
+    ) -> dict | None:
         """
         Load last valid checkpoint for engagement.
 
-        Missing rows return None. Invalid rows are skipped when an older valid
+        Missing rows return None. Invalid rows (including checkpoints whose
+        referenced evidence is unavailable) are skipped when an older valid
         checkpoint exists; otherwise ``CheckpointIntegrityError`` is raised.
         """
         from runtime.checkpoint_integrity import (
@@ -210,6 +222,7 @@ class CheckpointManager:
             CheckpointState,
         )
 
+        evidence_checker = self._resolve_evidence_checker(evidence_checker)
         conn = None
         cursor = None
         try:
@@ -230,7 +243,9 @@ class CheckpointManager:
             if not row:
                 return None
             row_dict = dict(row)
-            validation = self._validate_row(row_dict)
+            validation = self._validate_row(
+                row_dict, evidence_checker=evidence_checker
+            )
             if validation.valid:
                 return validation.checkpoint
         except Exception as e:
@@ -243,7 +258,9 @@ class CheckpointManager:
                 get_db().release_connection(conn)
 
         # Newest row was invalid: scan for the last-known-good row.
-        result = self.load_validated_checkpoint(engagement_id)
+        result = self.load_validated_checkpoint(
+            engagement_id, evidence_checker=evidence_checker
+        )
         if result.state == CheckpointState.VALID:
             return result.checkpoint
         raise CheckpointIntegrityError(
@@ -257,19 +274,23 @@ class CheckpointManager:
             engagement_id, evidence_checker=evidence_checker
         )
 
-    def load_latest_phase_checkpoint(self, engagement_id: str) -> dict | None:
+    def load_latest_phase_checkpoint(
+        self, engagement_id: str, *, evidence_checker=None
+    ) -> dict | None:
         """Load the newest *phase* checkpoint, ignoring per-tool checkpoints.
 
         Tool checkpoints use ``phase:tool`` and carry tool output, not the
         resumable phase payload. Ordering every checkpoint together meant a
         tool checkpoint written after the phase could hide the phase state a
-        PostgreSQL resume needs.
+        PostgreSQL resume needs. Referenced evidence is validated before a row
+        is accepted as recoverable.
         """
         from runtime.checkpoint_integrity import (
             CheckpointIntegrityError,
             CheckpointState,
         )
 
+        evidence_checker = self._resolve_evidence_checker(evidence_checker)
         conn = None
         cursor = None
         try:
@@ -302,7 +323,9 @@ class CheckpointManager:
             return None
         first_invalid = None
         for row in rows:
-            validation = self._validate_row(row)
+            validation = self._validate_row(
+                row, evidence_checker=evidence_checker
+            )
             if validation.valid:
                 return validation.checkpoint
             if first_invalid is None:
@@ -447,17 +470,22 @@ class CheckpointManager:
             if conn:
                 get_db().release_connection(conn)
 
-    def resume_from_checkpoint(self, engagement_id: str) -> dict | None:
+    def resume_from_checkpoint(
+        self, engagement_id: str, *, evidence_checker=None
+    ) -> dict | None:
         """
         Resume execution from last checkpoint
 
         Args:
             engagement_id: Engagement ID
+            evidence_checker: Optional evidence availability checker.
 
         Returns:
             Resume data with phase and partial results, or None
         """
-        checkpoint = self.load_checkpoint(engagement_id)
+        checkpoint = self.load_checkpoint(
+            engagement_id, evidence_checker=evidence_checker
+        )
 
         if not checkpoint:
             return None
@@ -497,7 +525,9 @@ class CheckpointManager:
             else None,
         }
 
-    def get_resume_plan(self, engagement_id: str) -> dict | None:
+    def get_resume_plan(
+        self, engagement_id: str, *, evidence_checker=None
+    ) -> dict | None:
         """
         Get a detailed resume plan from the last checkpoint.
 
@@ -506,11 +536,14 @@ class CheckpointManager:
 
         Args:
             engagement_id: Engagement ID
+            evidence_checker: Optional evidence availability checker.
 
         Returns:
             Resume plan with next steps, or None
         """
-        checkpoint = self.load_checkpoint(engagement_id)
+        checkpoint = self.load_checkpoint(
+            engagement_id, evidence_checker=evidence_checker
+        )
 
         if not checkpoint:
             return None

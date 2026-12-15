@@ -179,6 +179,57 @@ def test_unavailable_evidence_is_distinguished_from_valid_checkpoint(mgr, tmp_pa
     assert valid.checkpoint["phase"] == "recon"
 
 
+def test_normal_sqlite_resume_enforces_evidence_availability(
+    mgr, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ARGUS_EVIDENCE_DIR", str(tmp_path))
+    mgr.save_checkpoint(
+        "eng-ev",
+        "recon",
+        {"phase": "recon", "evidence_refs": ["evidence/proof.json"]},
+    )
+    with pytest.raises(CheckpointIntegrityError) as exc:
+        mgr.get_resume_plan("eng-ev")
+    assert exc.value.state == "evidence_unavailable"
+    with pytest.raises(CheckpointIntegrityError) as load_exc:
+        mgr.load_latest_checkpoint("eng-ev")
+    assert load_exc.value.state == "evidence_unavailable"
+
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    (evidence_dir / "proof.json").write_text("{}", encoding="utf-8")
+    plan = mgr.get_resume_plan("eng-ev")
+    assert plan is not None
+    assert plan.next_phase == "scan"
+    assert mgr.load_latest_checkpoint("eng-ev")["phase"] == "recon"
+
+
+def test_sqlite_resume_falls_back_past_evidence_unavailable_row(
+    mgr, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ARGUS_EVIDENCE_DIR", str(tmp_path))
+    proof = tmp_path / "evidence" / "proof.json"
+    proof.parent.mkdir()
+    proof.write_text("{}", encoding="utf-8")
+    first_id = mgr.save_checkpoint(
+        "eng-fallback",
+        "recon",
+        {"phase": "recon", "evidence_refs": ["evidence/proof.json"]},
+    )
+    newer_id = mgr.save_checkpoint(
+        "eng-fallback",
+        "scan",
+        {"phase": "scan", "evidence_refs": ["evidence/missing.json"]},
+    )
+    result = mgr.restore_checkpoint("eng-fallback")
+    assert result.state == CheckpointState.VALID
+    assert result.checkpoint["id"] == first_id
+    assert result.skipped and newer_id in result.skipped[0]
+    latest = mgr.load_latest_checkpoint("eng-fallback")
+    assert latest["id"] == first_id
+    assert latest["phase"] == "recon"
+
+
 def test_postgres_save_failure_raises_explicit_error_and_rolls_back():
     from checkpoint_manager import CheckpointManager
 
@@ -253,3 +304,24 @@ def test_postgres_corrupted_latest_falls_back_and_invalid_version_fails(pg_url, 
     with pytest.raises(CheckpointIntegrityError) as exc:
         manager.load_checkpoint(engagement_id)
     assert exc.value.state == "version_incompatible"
+
+
+def test_postgres_phase_checkpoint_requires_available_evidence(pg_url, monkeypatch):
+    from checkpoint_manager import CheckpointManager
+    from database.migrations.runner import run_migrations
+
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    _reset_connection_manager()
+    run_migrations(pg_url)
+    manager = CheckpointManager()
+    engagement_id = "87700000-0000-0000-0000-000000000002"
+    manager.save_checkpoint(
+        engagement_id,
+        "recon",
+        {"phase": "recon", "evidence_refs": ["evidence/missing-proof.json"]},
+    )
+    with pytest.raises(CheckpointIntegrityError) as exc:
+        manager.load_latest_phase_checkpoint(engagement_id)
+    assert exc.value.state == "evidence_unavailable"
+    with pytest.raises(CheckpointIntegrityError):
+        manager.get_resume_plan(engagement_id)

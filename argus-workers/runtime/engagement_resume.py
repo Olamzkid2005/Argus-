@@ -126,12 +126,14 @@ class PostgresEngagementResumeService:
         checkpoint_manager: Any | None = None,
         verification_repo: Any | None = None,
         clock: Any | None = None,
+        evidence_checker: Any | None = None,
     ) -> None:
         self._engagement_repo = engagement_repo
         self._finding_repo = finding_repo
         self._checkpoint_manager = checkpoint_manager
         self._verification_repo = verification_repo
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._evidence_checker = evidence_checker
 
     # ── repository access ────────────────────────────────────────────
 
@@ -308,8 +310,15 @@ class PostgresEngagementResumeService:
         )
 
         cp_mgr = self._cp_mgr()
+        evidence_checker = self._evidence_checker
+        if evidence_checker is None:
+            from runtime.checkpoint_integrity import default_evidence_checker
+
+            evidence_checker = default_evidence_checker()
         try:
-            checkpoint = cp_mgr.load_latest_phase_checkpoint(engagement_id)
+            checkpoint = cp_mgr.load_latest_phase_checkpoint(
+                engagement_id, evidence_checker=evidence_checker
+            )
             checkpoint_rows = cp_mgr.list_checkpoints(engagement_id)
         except Exception as exc:  # noqa: BLE001 - checkpoint authority failure
             raise ResumeRefused(

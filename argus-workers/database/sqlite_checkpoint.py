@@ -158,6 +158,14 @@ class SQLiteCheckpointManager:
             logger.debug("Saved checkpoint %s for %s/%s", cp_id[:8], engagement_id[:8], phase)
         return cp_id
 
+    @staticmethod
+    def _resolve_evidence_checker(evidence_checker=None):
+        if evidence_checker is not None:
+            return evidence_checker
+        from runtime.checkpoint_integrity import default_evidence_checker
+
+        return default_evidence_checker()
+
     def load_checkpoint_status(
         self, engagement_id: str, *, evidence_checker=None
     ):
@@ -173,6 +181,7 @@ class SQLiteCheckpointManager:
             validate_checkpoint_payload,
         )
 
+        evidence_checker = self._resolve_evidence_checker(evidence_checker)
         with self._lock:
             try:
                 rows = self._conn.execute(
@@ -226,20 +235,24 @@ class SQLiteCheckpointManager:
             skipped=skipped,
         )
 
-    def load_latest_checkpoint(self, engagement_id: str) -> dict | None:
+    def load_latest_checkpoint(
+        self, engagement_id: str, *, evidence_checker=None
+    ) -> dict | None:
         """Load the newest *valid* checkpoint for an engagement.
 
-        Missing rows return None. Corrupted, truncated, incomplete or
-        version-incompatible rows are skipped when an older valid row exists;
-        when none is valid, ``CheckpointIntegrityError`` is raised instead of
-        pretending recovery succeeded.
+        Missing rows return None. Corrupted, truncated, incomplete,
+        version-incompatible or evidence-unavailable rows are skipped when an
+        older valid row exists; when none is valid, ``CheckpointIntegrityError``
+        is raised instead of pretending recovery succeeded.
         """
         from runtime.checkpoint_integrity import (
             CheckpointIntegrityError,
             CheckpointState,
         )
 
-        result = self.load_checkpoint_status(engagement_id)
+        result = self.load_checkpoint_status(
+            engagement_id, evidence_checker=evidence_checker
+        )
         if result.state == CheckpointState.VALID:
             return result.checkpoint
         if result.state == CheckpointState.MISSING:
@@ -255,17 +268,22 @@ class SQLiteCheckpointManager:
             engagement_id, evidence_checker=evidence_checker
         )
 
-    def get_resume_plan(self, engagement_id: str) -> ResumePlan | None:
+    def get_resume_plan(
+        self, engagement_id: str, *, evidence_checker=None
+    ) -> ResumePlan | None:
         """Determine what to resume from the latest checkpoint.
 
         Args:
             engagement_id: Engagement UUID.
+            evidence_checker: Optional evidence availability checker.
 
         Returns:
             ResumePlan describing the next phase to run, or None if
             no checkpoint exists or the engagement is already complete.
         """
-        cp = self.load_latest_checkpoint(engagement_id)
+        cp = self.load_latest_checkpoint(
+            engagement_id, evidence_checker=evidence_checker
+        )
         if cp is None:
             return None
 
