@@ -17,11 +17,20 @@ from tools.web_scanner import WebScanner
 
 AUTHORIZED = "127.0.0.1"
 
-#: The continuity journal lives in the real control-plane database when one is
-#: reachable, so a fixed engagement id counts the events of every previous run
-#: and the phase counts below drift. One id per test process keeps the
-#: assertion about *this* run's requests.
-ENGAGEMENT = f"eng-paths-{uuid.uuid4().hex[:12]}"
+def _engagement_id() -> str:
+    """A fresh engagement id for one test.
+
+    The continuity journal is the real control-plane database whenever one is
+    reachable, so a fixed id counts the events of every earlier run *and* of
+    every other test in this file that shares it — and the phase counts below
+    drift with the order pytest happens to pick. One id per test keeps the
+    assertion about this test's requests only.
+    """
+    return f"eng-paths-{uuid.uuid4().hex[:12]}"
+
+
+#: Id for the tests that do not assert on an exact event count.
+ENGAGEMENT = _engagement_id()
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -58,12 +67,12 @@ class _Verdict:
         self.scope_rule = "hostname"
 
 
-def _scanner(tmp_path, monkeypatch, *, authorized=True):
+def _scanner(tmp_path, monkeypatch, *, authorized=True, engagement=None):
     monkeypatch.setenv("ARGUS_CONTINUITY_DB", str(tmp_path / "journal.db"))
     from agent.continuity_repository import reset_continuity_journal
 
     reset_continuity_journal()
-    scanner = WebScanner(engagement_id=ENGAGEMENT)
+    scanner = WebScanner(engagement_id=engagement or ENGAGEMENT)
     scanner.target_url = f"http://{AUTHORIZED}"
     if authorized:
         scanner._pin_destination = lambda method, url: _Verdict()
@@ -84,7 +93,8 @@ def _clean_journal(tmp_path, monkeypatch):
 
 
 def test_preflight_redirect_and_explicit_session_are_audited(tmp_path, monkeypatch):
-    scanner = _scanner(tmp_path, monkeypatch)
+    engagement = _engagement_id()
+    scanner = _scanner(tmp_path, monkeypatch, engagement=engagement)
     final = _server()
     first = _server(other_port=final.server_address[1])
     first_port = first.server_address[1]
@@ -95,7 +105,7 @@ def test_preflight_redirect_and_explicit_session_are_audited(tmp_path, monkeypat
 
     clear_process_scope()
     set_process_scope(
-        ENGAGEMENT,
+        engagement,
         mode="allowlist",
         allowed_targets=[AUTHORIZED],
         blocked_targets=[],
@@ -134,7 +144,7 @@ def test_preflight_redirect_and_explicit_session_are_audited(tmp_path, monkeypat
     journal = get_continuity_journal()
     events = [
         event
-        for event in journal.events(ENGAGEMENT)
+        for event in journal.events(engagement)
         if event.event_type == NETWORK_REQUEST
     ]
     phases = [event.phase for event in events]
