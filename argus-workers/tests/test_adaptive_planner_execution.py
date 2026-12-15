@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from orchestrator_pkg.planning.adaptive_executor import (
     AdaptivePlanExecutor,
     ToolUnavailableError,
@@ -79,6 +81,113 @@ def _executor(planner, runner, **kwargs):
     }
     defaults.update(kwargs)
     return AdaptivePlanExecutor(planner, runner, **defaults)
+
+
+def _policy_document(**overrides) -> dict:
+    doc = {
+        "schema_version": 1,
+        "targets": {"authorized_domains": ["example.test"]},
+    }
+    doc.update(overrides)
+    return doc
+
+
+def _policy_executor(runner, *, tool_name="httpx", **kwargs):
+    """Executor wired to the real policy evaluator (no injected policy_gate)."""
+    planner = AdaptiveWorkflowPlanner([])
+    phase = _phase("one", [_task(tool_name, args=["{target}"] )])
+    defaults = {
+        "engagement_id": "eng-1",
+        "target": "https://example.test",
+        "scope_check": lambda target: True,
+    }
+    defaults.update(kwargs)
+    return AdaptivePlanExecutor(planner, runner, **defaults), _plan(phase)
+
+
+@pytest.fixture
+def _clean_policy_state():
+    from runtime.engagement_policy import clear_auth_registries, clear_policy_cache
+
+    clear_policy_cache()
+    clear_auth_registries()
+    yield
+    clear_policy_cache()
+    clear_auth_registries()
+
+
+@pytest.mark.usefixtures("_clean_policy_state")
+def test_real_policy_evaluator_allows_permitted_execution(monkeypatch):
+    monkeypatch.setattr(
+        "runtime.engagement_policy._read_policy_document",
+        lambda _engagement_id: _policy_document(),
+    )
+    runner = StubRunner()
+    executor, plan = _policy_executor(runner)
+    result = executor.run(plan)
+    assert result.status == "completed"
+    assert [call[0] for call in runner.calls] == ["httpx"]
+
+
+@pytest.mark.usefixtures("_clean_policy_state")
+@pytest.mark.parametrize(
+    ("tool_name", "document", "expected_reason"),
+    [
+        (
+            "httpx",
+            _policy_document(expires_at="2020-01-01T00:00:00+00:00"),
+            "expired",
+        ),
+        (
+            "cloud_metadata_probe",
+            _policy_document(prohibited_methods=["cloud_metadata_access"]),
+            "forbids",
+        ),
+        (
+            "httpx",
+            _policy_document(
+                authentication={"required": True, "context": "engagement-session"}
+            ),
+            "authenticat",
+        ),
+        (
+            "httpx",
+            {"schema_version": 999},
+            "cannot be understood",
+        ),
+    ],
+)
+def test_real_policy_evaluator_denials_never_invoke_runner(
+    monkeypatch, tool_name, document, expected_reason
+):
+    monkeypatch.setattr(
+        "runtime.engagement_policy._read_policy_document",
+        lambda _engagement_id: document,
+    )
+    runner = StubRunner()
+    executor, plan = _policy_executor(runner, tool_name=tool_name)
+    result = executor.run(plan)
+    assert result.status != "completed"
+    assert result.outcomes[0].status == "unauthorized"
+    assert expected_reason in result.outcomes[0].error.lower()
+    assert runner.calls == []
+
+
+@pytest.mark.usefixtures("_clean_policy_state")
+def test_real_policy_evaluator_store_failure_never_invokes_runner(monkeypatch):
+    def fail(_engagement_id):
+        raise RuntimeError("policy store unavailable")
+
+    monkeypatch.setattr(
+        "runtime.engagement_policy._read_policy_document", fail
+    )
+    runner = StubRunner()
+    executor, plan = _policy_executor(runner)
+    result = executor.run(plan)
+    assert result.status != "completed"
+    assert result.outcomes[0].status == "unauthorized"
+    assert "unavailable" in result.outcomes[0].error.lower() or "failed" in result.outcomes[0].error.lower()
+    assert runner.calls == []
 
 
 def test_plan_generation_orders_phases_and_dependencies():

@@ -224,13 +224,17 @@ class AdaptivePlanExecutor:
         try:
             from runtime.engagement_policy import evaluate_execution_gate
 
-            allowed, reason = evaluate_execution_gate(
+            _resolved, decision = evaluate_execution_gate(
                 self.engagement_id,
                 tool=tool_name,
                 scope="adaptive_planner.execute",
                 use_cache=False,
             )
-            return bool(allowed), "" if allowed else (reason or "policy denied")
+            allowed = bool(getattr(decision, "allowed", False))
+            if allowed:
+                return True, ""
+            reason = str(getattr(decision, "reason", "") or "policy denied")
+            return False, reason
         except Exception as exc:  # noqa: BLE001 - fail closed
             return False, f"policy evaluation failed: {exc}"
 
