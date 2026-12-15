@@ -117,7 +117,8 @@ class ReportGenerationService:
                 recon_context=recon_ctx,
             )
             # generate_report returns its own dict; the goal status is ours and
-            # must survive it (D5).
+            # must survive it (D5). The intelligence blocks must survive too.
+            report_data = self._merge_intelligence(report_data, intelligence)
             report_data["goal_status"] = goal_status
             report_data["verification_summary"] = verification_summary(scored_findings)
 

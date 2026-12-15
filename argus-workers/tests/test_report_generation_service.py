@@ -136,6 +136,64 @@ class TestReportGenerationServiceGenerate:
     @patch("llm_service.LLMService")
     @patch("llm_report_generator.LLMReportGenerator")
     @patch("database.repositories.report_repository.ReportRepository")
+    def test_successful_llm_report_preserves_intelligence_snapshots(
+        self,
+        mock_repo_cls,
+        mock_generator_cls,
+        mock_llm_svc_cls,
+        mock_load_recon,
+        mock_emit,
+        job,
+    ):
+        from orchestrator_pkg.reporting.report_generation_service import (
+            ReportGenerationService,
+        )
+
+        llm_client = MagicMock()
+        llm_client.is_available.return_value = True
+        generator_instance = MagicMock()
+        generator_instance.generate_report.return_value = {
+            "executive_summary": "LLM narrative"
+        }
+        mock_generator_cls.return_value = generator_instance
+        mock_load_recon.return_value = {"domains": ["example.com"]}
+        repo_instance = MagicMock()
+        mock_repo_cls.return_value = repo_instance
+        intelligence = {
+            "spec_coverage": {"available": True, "taxonomy_ids": ["WEB.XSS"]},
+            "graph_intelligence": {"available": True, "finding_count": 1},
+            "intelligence_plan": {"spec_objective_ids": ["WEB.XSS"]},
+            "metrics_snapshot": {"counter": {"successes": 1}},
+        }
+        svc = ReportGenerationService(
+            engagement_id="eng-001",
+            llm_client=llm_client,
+            llm_model="gpt-4",
+        )
+
+        with patch.object(svc, "_generate_sbom", return_value={"sbom": "data"}):
+            result = svc.generate(job, intelligence=intelligence)
+
+        assert result["executive_summary"] == "LLM narrative"
+        assert result["goal_status"]
+        assert result["verification_summary"]
+        for key, value in intelligence.items():
+            assert result[key] == value
+        repo_instance.upsert_report.assert_called_once_with(
+            engagement_id="eng-001",
+            report_data=result,
+            model_used="gpt-4",
+            sbom_json={"sbom": "data"},
+        )
+        persisted = repo_instance.upsert_report.call_args.kwargs["report_data"]
+        for key, value in intelligence.items():
+            assert persisted[key] == value
+
+    @patch("streaming.emit_thinking")
+    @patch("tasks.utils.load_recon_context")
+    @patch("llm_service.LLMService")
+    @patch("llm_report_generator.LLMReportGenerator")
+    @patch("database.repositories.report_repository.ReportRepository")
     def test_generate_handles_exception(
         self,
         mock_repo_cls,
