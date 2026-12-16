@@ -1,5 +1,9 @@
 """Tests for the multi-agent swarm system."""
 
+import threading
+import time
+
+from agent import swarm as swarm_module
 from agent.swarm import APIAgent, AuthAgent, IDORAgent, SwarmOrchestrator
 from models.recon_context import ReconContext
 
@@ -101,6 +105,70 @@ class TestSwarmDedup:
         result = SwarmOrchestrator._deduplicate(findings)
         assert len(result) == 1
         assert len(str(result[0]["evidence"])) > 50
+
+
+class TestSwarmPerAgentTimeout:
+    def test_slow_agent_times_out_while_fast_agent_finishes(self, monkeypatch):
+        monkeypatch.setattr(swarm_module, "MIN_PER_AGENT_TIMEOUT_SECONDS", 0.2)
+        for name in (
+            "emit_swarm_agent_started",
+            "emit_swarm_merge_complete",
+            "emit_swarm_metrics",
+        ):
+            monkeypatch.setattr(swarm_module, name, lambda *a, **k: None)
+        completions = []
+        monkeypatch.setattr(
+            swarm_module,
+            "_agent_complete",
+            lambda engagement_id, domain, *, status, **kw: completions.append(
+                (domain, status)
+            ),
+        )
+
+        release = threading.Event()
+
+        class FakeAgent:
+            def __init__(self, domain, findings, wait_for_release=False):
+                self.DOMAIN = domain
+                self.engagement_id = "eng-1"
+                self.recon_context = None
+                self.findings = findings
+                self.wait_for_release = wait_for_release
+                self.tools_attempted = {f"{domain}_tool"}
+                self.tools_executed = set()
+
+            def should_activate(self):
+                return True
+
+            def run(self):
+                if self.wait_for_release:
+                    release.wait(timeout=5)
+                    return []
+                time.sleep(0.01)
+                return self.findings
+
+        fast = FakeAgent(
+            "fast", [{"type": "XSS", "endpoint": "http://example.com/1"}]
+        )
+        slow = FakeAgent("slow", [], wait_for_release=True)
+
+        orch = SwarmOrchestrator.__new__(SwarmOrchestrator)
+        orch.agents = [fast, slow]
+        orch.auth_config = {}
+        orch.bug_bounty_mode = False
+        orch.swarm_memory = None
+
+        started = time.monotonic()
+        try:
+            findings, _tools = orch.run(timeout=0.4)
+        finally:
+            release.set()
+        elapsed = time.monotonic() - started
+
+        # Per-agent timeout (0.2s) must fire well before the global 0.4s budget.
+        assert elapsed < 0.35
+        assert len(findings) == 1
+        assert dict(completions) == {"fast": "completed", "slow": "timeout"}
 
 
 class TestDeepCopy:

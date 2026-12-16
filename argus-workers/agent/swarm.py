@@ -17,6 +17,7 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -43,6 +44,8 @@ class _SkipTool(Exception):
 
 TOOL_TIMEOUT_DEFAULT = 180
 TOOL_TIMEOUT_LONG = 600
+#: Floor for the per-agent slice of a swarm's wall-clock budget.
+MIN_PER_AGENT_TIMEOUT_SECONDS = 300
 
 # ── Structured Swarm Metrics ──────────────────────────────────────────────
 
@@ -1196,9 +1199,10 @@ class SwarmOrchestrator:
         agent_errors: dict[str, int] = {}
         agent_timeouts: dict[str, int] = {}
 
-        per_agent_timeout = max(
-            timeout // max(len(active), 1), 300
-        )  # at least 5 min per agent
+        per_agent_timeout = min(
+            timeout,
+            max(timeout // max(len(active), 1), MIN_PER_AGENT_TIMEOUT_SECONDS),
+        )  # at least 5 min per agent, never past the global budget
 
         pool = ThreadPoolExecutor(max_workers=len(active))
         try:
@@ -1207,14 +1211,47 @@ class SwarmOrchestrator:
                 future = pool.submit(agent.run)
                 futures_map[future] = agent.DOMAIN
 
-            try:
-                for future in concurrent.futures.as_completed(
-                    futures_map,
-                    timeout=timeout,
-                ):
+            started_at = time.monotonic()
+            global_deadline = started_at + timeout
+            agent_deadlines = dict.fromkeys(
+                futures_map, started_at + per_agent_timeout
+            )
+            pending = set(futures_map)
+            timed_out: set[str] = set()
+
+            def _record_timeout(domain: str, reason: str) -> None:
+                logger.warning("Swarm: agent %s timed out — %s", domain, reason)
+                _agent_complete(
+                    active[0].engagement_id,
+                    domain,
+                    status="timeout",
+                )
+                agent_findings_count[domain] = 0
+                agent_timeouts[domain] = agent_timeouts.get(domain, 0) + 1
+                completed.add(domain)
+                timed_out.add(domain)
+
+            while pending:
+                now = time.monotonic()
+                overall_remaining = global_deadline - now
+                if overall_remaining <= 0:
+                    break
+                next_agent_deadline = min(agent_deadlines[f] for f in pending)
+                wait_timeout = min(
+                    overall_remaining,
+                    max(next_agent_deadline - now, 0.0),
+                )
+                done, pending = concurrent.futures.wait(
+                    pending,
+                    timeout=wait_timeout,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                now = time.monotonic()
+
+                for future in done:
                     domain = futures_map.get(future, "?")
                     try:
-                        result = future.result()  # future is already done (returned by as_completed); per-agent timeout is dead code here
+                        result = future.result()
                         if result:
                             logger.info(
                                 "Specialist %s returned %d findings",
@@ -1244,25 +1281,10 @@ class SwarmOrchestrator:
                             )
                             agent_findings_count[domain] = 0
                             completed.add(domain)
-                    # Mark domain as completed even on error.
-                    # Without this, the kill-loop guard (len(completed) < len(futures_map))
-                    # would be True on normal completion with empty findings, causing
-                    # the orphan-subprocess cleanup to run unnecessarily (and potentially
-                    # kill subprocesses from concurrent tasks in the same worker).
                     except concurrent.futures.TimeoutError:
-                        logger.warning(
-                            "Swarm: agent %s timed out per-task (%ds)",
-                            domain,
-                            per_agent_timeout,
+                        _record_timeout(
+                            domain, f"per-task timeout ({per_agent_timeout}s)"
                         )
-                        _agent_complete(
-                            active[0].engagement_id,
-                            domain,
-                            status="timeout",
-                        )
-                        agent_findings_count[domain] = 0
-                        agent_timeouts[domain] = agent_timeouts.get(domain, 0) + 1
-                        completed.add(domain)
                     except Exception as e:
                         logger.warning("Swarm agent %s failed: %s", domain, e)
                         _agent_complete(
@@ -1274,23 +1296,28 @@ class SwarmOrchestrator:
                         agent_findings_count[domain] = 0
                         agent_errors[domain] = agent_errors.get(domain, 0) + 1
                         completed.add(domain)
-            except concurrent.futures.TimeoutError:
-                remaining = set(futures_map.values()) - completed
-                for domain in remaining:
-                    logger.warning(
-                        "Swarm: agent %s timed out — global timeout reached", domain
-                    )
-                    _agent_complete(
-                        active[0].engagement_id,
+
+                # Enforce the per-agent deadline for agents still running.
+                expired = [f for f in pending if agent_deadlines[f] <= now]
+                for future in expired:
+                    pending.discard(future)
+                    domain = futures_map.get(future, "?")
+                    future.cancel()
+                    _record_timeout(
                         domain,
-                        status="timeout",
+                        f"per-agent timeout exceeded ({per_agent_timeout}s)",
                     )
-                    agent_findings_count[domain] = 0
-                    agent_timeouts[domain] = agent_timeouts.get(domain, 0) + 1
+
+            if pending:
+                for future in list(pending):
+                    domain = futures_map.get(future, "?")
+                    future.cancel()
+                    _record_timeout(domain, "global timeout reached")
+                pending.clear()
 
             # Cancel remaining futures and actively terminate any running tool subprocesses.
             for future, domain in futures_map.items():
-                if domain not in completed:
+                if domain in timed_out:
                     logger.warning(
                         "Swarm: agent %s timed out — terminating running subprocesses",
                         domain,
@@ -1298,13 +1325,13 @@ class SwarmOrchestrator:
                     future.cancel()
 
             # Kill orphaned tool subprocesses spawned by timed-out agents.
-            # GUARD: Only run cleanup when there were actual timeouts (agents not in
-            # `completed`). Without this guard, the kill loop would run on EVERY swarm
-            # completion and could kill subprocesses belonging to CONCURRENT tasks in
-            # the same Celery worker process (e.g., a nuclei running for another
-            # engagement would be killed by this swarm's cleanup).
-            metrics.orphan_cleanup_ran = len(completed) < len(futures_map)
-            if len(completed) < len(futures_map):
+            # GUARD: Only run cleanup when there were actual timeouts. Without this
+            # guard, the kill loop would run on EVERY swarm completion and could kill
+            # subprocesses belonging to CONCURRENT tasks in the same Celery worker
+            # process (e.g., a nuclei running for another engagement would be killed
+            # by this swarm's cleanup).
+            metrics.orphan_cleanup_ran = bool(timed_out)
+            if timed_out:
                 _KNOWN_TOOL_PROCS = {
                     "nuclei",
                     "sqlmap",
