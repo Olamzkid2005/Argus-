@@ -57,6 +57,15 @@ const KATANA_LIKE: RegistryToolSpec = {
   findingsExitCodes: [],
 }
 
+describe("command-only registry metadata", () => {
+  test("assessment-orchestrator is marked commandOnly in the generated specs", () => {
+    const commandOnly = REGISTRY_TOOL_SPECS.filter((spec) => spec.commandOnly).map((spec) => spec.id)
+    expect(commandOnly).toContain("assessment-orchestrator")
+    // Ordinary conversational tools are not restricted to slash commands.
+    expect(REGISTRY_TOOL_SPECS.find((spec) => spec.id === "httpx")?.commandOnly).toBeUndefined()
+  })
+})
+
 describe("buildRegistryArgv", () => {
   test("static args first, then flag/value pairs in declaration order", () => {
     expect(buildRegistryArgv(KATANA_LIKE, { target: "https://t.example", depth: 3 })).toEqual([

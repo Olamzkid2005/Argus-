@@ -236,3 +236,21 @@ def test_reattaching_the_same_finding_upserts_instead_of_duplicating(store):
         assert result["findings"] == 1
     rows = _rows(db, engagement_id)
     assert len(rows) == 1, f"a re-run produced {len(rows)} rows for one finding"
+
+
+def test_attach_run_accepts_numeric_parser_severity(store):
+    """The parser pipeline emits numeric severities (0-4); they map to labels."""
+    engagement_id = run_engagement.create_engagement("https://target.test")
+    finding = {
+        "title": "Numeric severity",
+        "type": "SCAN_RESULT",
+        "severity": 3,
+        "endpoint": "https://target.test",
+        "tool": "assessment_orchestrator",
+    }
+    run_engagement.attach_run(
+        engagement_id, "assessment_orchestrator", "https://target.test", [finding]
+    )
+    rows = _rows(store, engagement_id)
+    assert len(rows) == 1
+    assert rows[0]["severity"] == "HIGH"

@@ -28,6 +28,7 @@ import { LspTool } from "./lsp"
 import * as Truncate from "./truncate"
 import { ApplyPatchTool } from "./apply_patch"
 import { REGISTRY_GENERATED_TOOLS } from "./argus-tools.generated"
+import { REGISTRY_TOOL_SPECS } from "./argus-tools.specs.generated"
 import { Glob } from "@opencode-ai/core/util/glob"
 import path from "path"
 import { pathToFileURL } from "url"
@@ -54,6 +55,18 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 
 const log = Log.create({ service: "tool.registry" })
+
+/**
+ * Registry tools that belong to an explicit slash-command assessment run
+ * (/assess, /recon, /blitz), never to the conversational LLM tool catalogue.
+ *
+ * Derived from `command_only` in argus-workers/tool_definitions.py through the
+ * generated specs: renaming a tool or marking another orchestrator
+ * command-only needs no hand-edited list here.
+ */
+export const COMMAND_ONLY_TOOL_IDS: ReadonlySet<string> = new Set(
+  REGISTRY_TOOL_SPECS.filter((spec) => spec.commandOnly).map((spec) => spec.id),
+)
 
 export function webSearchEnabled(providerID: ProviderV2.ID, flags = { exa: false, parallel: false }) {
   return providerID === ProviderV2.ID.opencode || flags.exa || flags.parallel
@@ -326,6 +339,12 @@ export const layer: Layer.Layer<
 
     const tools: Interface["tools"] = Effect.fn("ToolRegistry.tools")(function* (input) {
       const filtered = (yield* all()).filter((tool) => {
+        // Command-only registry tools are driven by explicit slash commands
+        // (/assess, /recon, /blitz), not by the conversational LLM. Leaving
+        // them in the chat tool catalogue let a plain conversation run the
+        // heavy multi-phase pipeline instead of individual tools.
+        if (COMMAND_ONLY_TOOL_IDS.has(tool.id)) return false
+
         if (tool.id === WebSearchTool.id) {
           return webSearchEnabled(input.providerID, { exa: flags.enableExa, parallel: flags.enableParallel })
         }

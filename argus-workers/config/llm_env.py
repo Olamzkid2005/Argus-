@@ -39,8 +39,12 @@ AMBIENT_LLM_ENV_VARS: tuple[str, ...] = (
 #: Opt back in to ambient provider variables. Deliberately explicit.
 ALLOW_AMBIENT_ENV_VAR = "ARGUS_ALLOW_AMBIENT_LLM_ENV"
 
-#: Argus's own key variables, in precedence order.
-OWN_LLM_ENV_VARS: tuple[str, ...] = ("LLM_API_KEY",)
+#: Argus's own key variables, in precedence order. ``REFUSELESS_API_KEY`` is
+#: Argus's own provider credential too (it is documented in .env.example next to
+#: LLM_PROVIDER/LLM_API_URL and counts as configured in runtime/preflight.py);
+#: resolving only LLM_API_KEY made the worker send no key when the operator had
+#: configured the Refuseless provider, which the endpoint rejects with HTTP 403.
+OWN_LLM_ENV_VARS: tuple[str, ...] = ("LLM_API_KEY", "REFUSELESS_API_KEY")
 
 #: Ambient variables that actually carry a credential.
 _AMBIENT_KEY_VARS: tuple[str, ...] = tuple(

@@ -2,13 +2,13 @@
 
 > **Status:** Current gap register
 >
-> **Verified:** 2026-12-06 (source re-check: registry, CLI surface, migrations, TUI routes, docs tree, CI baseline at `master` `dc8895c7`). Test-run counts carry their own date next to them; the current CI baseline is 2026-12-05 and the older numbers below are historical.
+> **Verified:** 2026-12-16 (source re-check at `master` `cc15e76d`: registry, CLI surface, migrations, TUI routes, docs tree). Test-run counts carry their own date next to them; the CI baseline counts below are dated 2026-12-05 and older numbers are historical.
 >
 > **Purpose:** Record the work that remains before Argus can honestly be described as fully autonomous, production-grade AI red-team pentesting software.
 >
 > **Evidence policy:** This document is based on current source, configuration, and test evidence. Existing plans and historical completion reports are not treated as proof. A component existing in the repository does not by itself prove that the complete end-to-end behavior works.
 
-## Verified open items — negative-claim re-check (2026-12-05)
+## Verified open items — negative-claim re-check (2026-12-16)
 
 Every document in `docs/` that claimed a capability was missing, unproven or not implemented was
 re-read and checked against the source. Stale claims were corrected where they were made; this is
@@ -16,8 +16,10 @@ the surviving list, newest evidence first.
 
 **Still genuinely outstanding**
 
-1. **No recorded end-to-end autonomy proof.** Gate A runs still finish `PARTIAL` and rely on
-   `ARGUS_ALLOW_UNSCOPED=1` / `ARGUS_AUTO_APPROVE=1`; no run reaches `COMPLETE` without them (§1).
+1. **No recorded end-to-end autonomy proof.** Gate A runs still rely on `ARGUS_AUTO_APPROVE=1`
+   and accept a `finished` (partial-coverage) outcome as passed; the first live run
+   (`live-testing/FIRST-PROVEN-RUN.md`, 2026-12-12) persisted findings but verified 0 findings and
+   wrote 0 evidence packages (§1).
 2. **Live specialist swarm unproven.** The harness now supports it (`REQUIRE_SWARM`,
    `--require-swarm`, per-specialist activate/execute/complete/provenance criteria in
    `assert-livefire.py`), but defaults are `aggressiveness: moderate` and `require_swarm` off, and
@@ -45,12 +47,12 @@ the surviving list, newest evidence first.
    append-only event log exists — the chain is reconstructed by scanning the package directory
    rather than recorded as a ledger, so deletion or re-linking is not detectable — and the key lives
    in an environment variable with no keystore/HSM (§10).
-6. **Report cross-format consistency and SARIF schema validation.** The TypeScript `argus report`
-   has no `--open` (Python does). `unit/reporting/generator.test.ts` tests each format separately
-   (the closest to a cross-check is "HTML and SARIF preserve … proof metadata"), but nothing asserts
-   that one engagement's findings and severities come out identical in JSON, Markdown and HTML. The
-   SARIF tests assert the `sarif-schema-2.1.0` URL, driver info and result fields, not validity
-   against the published schema (§5).
+6. **Report-export parity between the two CLIs.** Python's `argus report` supports `--open`; the
+   TypeScript `argus report` exposes only `--format`
+   (`Argus-Tui/packages/opencode/src/argus/cli.ts`). Cross-format consistency and SARIF schema
+   validity are now tested: `test/argus/unit/reporting/report-conformance.test.ts` validates SARIF
+   against the official 2.1.0 schema with ajv and asserts JSON/Markdown/HTML/SARIF agreement
+   (17 pass, 2026-12-16) (§5).
 7. **Interactive attack-chain UI.** `src/argus/visualizer/` exists, but no route imports it; no
    Python→TUI path is asserted end to end (§6).
 8. **Benchmarking.** One ground-truth manifest exists
@@ -58,13 +60,12 @@ the surviving list, newest evidence first.
 9. **LLM reliability at scale.** No provider failover implementation exists; rate limiting is
    client-side only (`llm_client.py`, 60/min in-process or Redis); parser fallback exists but is
    unproven against live providers (§11).
-10. **Tool provisioning.** 13 third-party binaries are absent in this environment; no
-    version/checksum verification step (§3).
+10. **Tool provisioning.** 3 third-party binaries are still absent (`phpcs`, `bucket_upload`,
+    `ai-surface`); no version/checksum verification step exists — preflight only runs `--version`
+    probes (§3).
 11. **Migration ledger does not self-heal.** `migrations/runner.py` skips recorded entries,
     failures included; a clean rebuild under one role is a manual step (§2).
-12. **Per-pass metrics and provider attribution.** No `assessment_passes` table or `pass_id`;
-    `agent_decisions` has no `provider`/`model` column (`architecture/phase-5-metrics.md`).
-13. **Settings encryption key persistence.** Fixed: `database/settings_repository.py` now
+12. **Settings encryption key persistence.** Fixed: `database/settings_repository.py` now
     resolves its key through `config/settings_key.py`, which uses `SETTINGS_ENCRYPTION_KEY`
     when set and otherwise persists a generated Fernet key at
     `<ARGUS_DATA_DIR | storage.base_path in argus.config.yaml | ~/.argus>/settings-encryption.key`
@@ -80,14 +81,14 @@ the surviving list, newest evidence first.
     ciphertext is heuristic (`_looks_encrypted` checks the Fernet version byte); a damaged
     token whose version byte was altered could still be returned as plaintext. A versioned
     encrypted-value envelope with a legacy migration is the proper long-term fix.
-14. **TUI scope.** No settings route and no embedded terminal route; OpenCode branding remains in
+13. **TUI scope.** No settings route and no embedded terminal route; OpenCode branding remains in
     parts of the shell (§4).
-15. **Governance.** Signed authorization, reviewer sign-off, legal/licence review, retention
+14. **Governance.** Signed authorization, reviewer sign-off, legal/licence review, retention
     enforcement, insurance and third-party testing are organizational actions, not code (§16).
 
 **Checked and found closed — claims corrected in place**
 
-| Claim (document) | Reality (2026-12-05) |
+| Claim (document) | Reality (re-verified 2026-12-16; earlier rows 2026-12-05) |
 |---|---|
 | Collection-order CI job is `continue-on-error: true` (this file §12) | Now blocking: `collection-order-check` runs 3 seeds, `exit $exit_code`, no `continue-on-error` |
 | Bridge halts after 3 restarts, no degraded mode (`autonomous-red-team-readiness-review.md`) | `bridge/supervisor.ts` enters degraded mode with a 60 s recovery timer; circuit breaker in `mcp-client.ts` |
@@ -99,10 +100,15 @@ the surviving list, newest evidence first.
 | `update_plan_from_results()` not wired (`STRENGTHENING_PLAN_5_GOALS.md`) | Called from `orchestrator.py:1063`; tested in `test_dynamic_chaining.py` |
 | Coverage gaps: MCP reconnection, doctor spawn, `ARGUS_MODE=0`, browser verifiers (`FAILURE_MODE_CHECKLIST.md`) | All four have tests (`integration/mcp-reconnection.test.ts`, `integration/doctor-flow.test.ts`, `e2e/targets.test.ts:435`, `unit/browser/verifiers/*`) |
 | `dependency_check` missing from `FINDINGS_EXIT_CODES` (`AUTONOMY-GAPS-COMPLETE.md` §4.3) | The tool itself was removed; `pip-audit`/`trivy` cover SCA and are listed |
+| Cross-format report consistency and SARIF schema validation absent (this file §5, §6) | `test/argus/unit/reporting/report-conformance.test.ts` validates SARIF 2.1.0 against the official schema with ajv and asserts JSON/Markdown/HTML/SARIF agreement — 17 pass (2026-12-16). Only the TypeScript `--open` flag is still missing |
+| Per-pass metrics and provider attribution absent (`architecture/phase-5-metrics.md`) | Migration `053_pass_and_model_attribution.sql` adds `llm_provider`, `llm_model`, `assessment_pass_id` to `agent_decisions` and `assessment_pass_id` to `tool_metrics`/`verification_results`; writers in `agent_decision_repository.py`, `react_agent.py`, `orchestrator.py`; `metrics/assessment_metrics.py` groups by phase/provider/model; `test_metrics_attribution.py` passes (2026-12-16). No separate `assessment_passes` table |
+| Observation deduplication across tools/workers/passes open (practical completion order #4) | Closed: PR #77 (`b135bdcc` dedupe with preserved provenance, `916032b4` durable emission dedup) on top of the merged Phase 10 verification orchestration (`85e8b7c9`) |
+| 13 third-party binaries absent (this file §3, §10) | 10 are now on PATH (`testssl.sh`, `wpscan`, `trufflehog`, `commix`, `jwt_tool`, `brakeman`, `spotbugs`, `eslint`, `dependency-check`, `sn1per`). Still absent: `phpcs`, `bucket_upload`, `ai-surface`; checksum verification is still missing |
+| Gate A needs `ARGUS_ALLOW_UNSCOPED=1` because TUI engagements live in SQLite while the worker scope guard reads PostgreSQL (this file §1) | `scripts/livefire/gate-a.ts` no longer sets it: it sets `ARGUS_SCOPE_MODE=allowlist` + `ARGUS_ALLOWED_TARGETS=127.0.0.1`, and `engagement_service.load_authorized_scope_record()` returns `missing` for local `ENG-` ids so the local run scope applies. `ARGUS_AUTO_APPROVE=1` is still set by the driver |
 
 One previous entry in this section — "settings repository encryption key is stale / fixed" — was
 itself wrong: re-reading `argus-workers/database/settings_repository.py` confirms the ephemeral-key
-behaviour, so it is listed as open (item 13) rather than closed.
+behaviour, so it is listed as open (item 12) rather than closed.
 
 ## Critical blockers
 
@@ -136,7 +142,9 @@ without the development escape hatches.
 
 A CLI smoke-test cleanup also fixed a test-order artifact: the doctor handler intentionally sets `process.exitCode = 1` when a health check fails, which previously left an otherwise all-green TypeScript unit invocation exiting nonzero. The CLI smoke tests now restore `process.exitCode = 0` after each test.
 
-The repository-workspace `bare Argus terminal` PTY gate now passes in about six seconds per workspace: it had been reading only the last 32 characters of a multi-megabyte animated repaint stream and writing `/exit\r` as one paste rather than a command plus Enter. Gate A is therefore runnable, and three cold runs passed on 2026-11-15 (`scripts/livefire/gate-a.ts`), though each ends PARTIAL and relies on the documented `ARGUS_ALLOW_UNSCOPED=1` and `ARGUS_AUTO_APPROVE=1` development paths because TUI engagements live in SQLite while the worker's scope guard reads PostgreSQL. This item stays open until a run reaches COMPLETE without either escape hatch. The service-backed half has improved: on 2026-11-15 PostgreSQL 16.2, Redis 7.2.5 (password-protected) and the Celery worker were provisioned natively, a disposable database was built from scratch by the migration runner (the tree now carries 48 SQL migrations, `001`–`048`; the run itself applied the 33 that existed on that date, with a deliberately broken migration proven fatal), and Gate B passed 24/24 criteria on the controlled lab (`livefire-runs/livefire-lab-20261115-133508/verdict.json`). Docker and an `argus` PATH install remain unavailable to this account. `trivy` 0.76.2 and `nmap` 7.94 are installed without root by `scripts/livefire/install-tools.sh`, so the doctor's toolchain check now passes (10 passed, 3 warnings, 0 failed). The suites above were run as separate service-independent invocations because of the five-minute limit on an individual validation command.
+The repository-workspace `bare Argus terminal` PTY gate now passes in about six seconds per workspace: it had been reading only the last 32 characters of a multi-megabyte animated repaint stream and writing `/exit\r` as one paste rather than a command plus Enter. Gate A is therefore runnable, and three cold runs passed on 2026-11-15 (`scripts/livefire/gate-a.ts`), though each ends PARTIAL and relies on the documented `ARGUS_ALLOW_UNSCOPED=1` and `ARGUS_AUTO_APPROVE=1` development paths because TUI engagements live in SQLite while the worker's scope guard reads PostgreSQL. This item stays open until a run reaches COMPLETE without either escape hatch.
+
+**Re-checked 2026-12-16:** the `ARGUS_ALLOW_UNSCOPED` half is stale. `gate-a.ts` now configures an explicit allowlist (`ARGUS_SCOPE_MODE=allowlist`, `ARGUS_ALLOWED_TARGETS=127.0.0.1`), and `engagement_service.load_authorized_scope_record()` treats a local `ENG-` id as `missing` scope so the local run scope applies instead of the PostgreSQL guard. `ARGUS_AUTO_APPROVE=1` is still set by the driver, and a `finished` (partial-coverage) outcome still counts as passed. `live-testing/FIRST-PROVEN-RUN.md` (2026-12-12) records 0 of 108 findings verified and 0 evidence packages, so the item stays open. The service-backed half has improved: on 2026-11-15 PostgreSQL 16.2, Redis 7.2.5 (password-protected) and the Celery worker were provisioned natively, a disposable database was built from scratch by the migration runner (the tree now carries 48 SQL migrations, `001`–`048`; the run itself applied the 33 that existed on that date, with a deliberately broken migration proven fatal), and Gate B passed 24/24 criteria on the controlled lab (`livefire-runs/livefire-lab-20261115-133508/verdict.json`). Docker and an `argus` PATH install remain unavailable to this account. `trivy` 0.76.2 and `nmap` 7.94 are installed without root by `scripts/livefire/install-tools.sh`, so the doctor's toolchain check now passes (10 passed, 3 warnings, 0 failed). The suites above were run as separate service-independent invocations because of the five-minute limit on an individual validation command.
 
 The prior full Python worker-suite run reported:
 
@@ -511,10 +519,11 @@ present and never disables it when absent.
 A YAML file can also declare `disabled: true`, which is the only way to express `phases=[]`: an
 empty `phases:` key is falsy and the generator re-derived the phases from the tool's capabilities.
 
-What remains is provisioning, not reporting: 13 third-party binaries are genuinely absent here
-(`testssl`, `wpscan`, `trufflehog`, `commix`, `jwt_tool`, `brakeman`, `spotbugs`, `phpcs`, `eslint`,
-`dependency_check`, `sn1per`, `bucket_upload`, `ai-surface`), and the bridge names them in one
-warning per run. External binaries such as Nuclei, Nmap, SQLMap, WhatWeb, Subfinder, and others
+What remains is provisioning, not reporting. **Re-checked 2026-12-16:** 10 of the 13 binaries then
+listed are now on PATH (`testssl.sh`, `wpscan`, `trufflehog`, `commix`, `jwt_tool`, `brakeman`,
+`spotbugs`, `eslint`, `dependency-check`, `sn1per`); only `phpcs`, `bucket_upload` and `ai-surface`
+are still absent, and the bridge names them in one warning per run. Version and checksum
+verification is still missing. External binaries such as Nuclei, Nmap, SQLMap, WhatWeb, Subfinder, and others
 still depend on host or container provisioning.
 
 The provisioning system exists, but deployment readiness still depends on:
@@ -558,14 +567,18 @@ dedicated exporter — `argus-workers/reporting/exporter.py` with
 alongside pure renderers `html_report.render_html_report()` and
 `pdf_report.render_pdf_report()`.
 
+**Update 2026-12-16:** cross-format consistency and SARIF schema validation are now tested.
+`test/argus/unit/reporting/report-conformance.test.ts` validates SARIF against the official
+`sarif-schema-2.1.0.json` with ajv and asserts that JSON, Markdown, HTML and SARIF agree on the
+same engagement's findings and severities, while documenting the intentional divergences (SARIF
+collapses five severities to three levels, etc.). The suite passes 17/17.
+
 What is honestly still missing:
 
 - the Python CLI does support `argus report --open` (`cli/main.py:124` →
   `cli/cmd/report.py` → `save_report(..., open_browser=...)`), while the TypeScript
-  `argus report` has no `--open` flag, so the two surfaces differ,
-- cross-format consistency (same findings and severities in JSON, Markdown and HTML for one
-  engagement) is not asserted by any test,
-- SARIF output is not validated against the SARIF schema.
+  `argus report` still exposes only `--format`
+  (`Argus-Tui/packages/opencode/src/argus/cli.ts:233-239`), so the two surfaces differ.
 
 ### 6. Attack-chain visualization is partially implemented
 
@@ -603,8 +616,8 @@ implemented, registered, and dispatchable — each has a YAML definition in
 | `finding_correlation_engine` | `tools/finding_correlation_engine.py` | 72 |
 | `attack_path_generator` | `tools/attack_path_generator.py` | 72 |
 | `infrastructure_security_analyzer` | `tools/infrastructure_security_analyzer.py` | 184 |
-| `assessment_orchestrator` | `tools/assessment_orchestrator.py` | 247 |
-| `verification_agent` | `tools/verification_agent.py` | 253 |
+| `assessment_orchestrator` | `tools/assessment_orchestrator.py` | 294 |
+| `verification_agent` | `tools/verification_agent.py` | 324 |
 | `workflow_intelligence_engine` | `tools/workflow_intelligence_engine.py` | 89 |
 | `engagement_analytics_engine` | `tools/engagement_analytics_engine.py` | 66 |
 
@@ -875,6 +888,13 @@ landed with #53/#54),
 TUI slash surface (17 commands), migration count (48), capabilities enum (37),
 and the TUI/report/visualizer/composite-engine sections above.
 
+**Re-counted 2026-12-16 at `cc15e76d`:** 85 YAML tool definitions / 93 registered tools
+(`tool_definitions.TOOLS`), 15 CLI commands (`src/argus/cli.ts`), 21 TUI slash commands, 60 SQL
+migration files (`001`–`058`; `049` and `050` each have two files sharing a prefix), 38
+`Capability` enum members (`src/argus/shared/capabilities.ts`), 9 TUI route components, and the
+seven browser verifiers (`jwt`, `bola`, `ssrf`, `lfi`, `secrets`, `xss`, `priv-esc`). The
+2026-12-05 figures are historical.
+
 What is still true of this item: older documents keep their own dated test-run
 numbers (for example "4,908 passed"), which are historical evidence and not
 current baselines. Treat any test count as belonging to the date next to it.
@@ -916,7 +936,8 @@ The highest-value sequence is (dependency order, current as of 2026-12-06):
    attempts are unproven, and the record is append-only. Continuous monitoring no longer closes a
    finding from absence: `scan_diff_engine` reports `not_observed` unless the gate confirms a fix.
    The 25% context reserve also landed (`runtime/context_budget.py`, wired into
-   `ReactAgent.get_context`). Still open: observation deduplication across tools/workers/passes.
+   `ReactAgent.get_context`). Observation deduplication across tools/workers/passes is also
+   closed (PR #77: `b135bdcc`, `916032b4`).
 5. **Phase 3 — memory invalidation and cold-reader verification** (gated on Phase 10).
 6. **Phase 11 — integration and hardening.**
 7. Prove the complete scan path with provisioned binaries against controlled vulnerable targets,

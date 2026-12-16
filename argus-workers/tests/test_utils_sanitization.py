@@ -55,6 +55,20 @@ class TestSanitizeEvidence:
         assert result["flag"] is True
         assert result["none"] is None
 
+    def test_top_level_list_evidence_is_sanitized(self):
+        """Parsers emit evidence as a list of dicts; keep its shape."""
+        evidence = [{"payload": "<script>", "status": 200}, {"nested": {"html": "<b>"}}]
+        result = sanitize_evidence(evidence)
+        assert isinstance(result, list)
+        assert "&lt;script&gt;" in result[0]["payload"]
+        assert result[0]["status"] == 200
+        assert "&lt;b&gt;" in result[1]["nested"]["html"]
+
+    def test_dict_with_list_of_dicts_is_sanitized(self):
+        evidence = {"rows": [{"html": "<img src=x onerror=alert(1)>"}]}
+        result = sanitize_evidence(evidence)
+        assert "&lt;img" in result["rows"][0]["html"]
+
 
 class TestCheckForDangerousContent:
     def test_detects_script_tag(self):

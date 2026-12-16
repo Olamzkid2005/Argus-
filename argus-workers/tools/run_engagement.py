@@ -43,6 +43,23 @@ if _WORKERS_DIR not in sys.path:
 #: Confidence words the shims use, mapped to the store's numeric column.
 _CONFIDENCE = {"high": 0.85, "medium": 0.65, "low": 0.35}
 
+#: Severity levels the parser pipeline emits numerically (0-4, INFO..CRITICAL).
+_SEVERITY_LABEL_BY_LEVEL = {0: "INFO", 1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "CRITICAL"}
+
+
+def _severity_label(value: object) -> str:
+    """Coerce a numeric (0-4) or string severity into an uppercase label."""
+    if isinstance(value, bool):
+        return "INFO"
+    if isinstance(value, int):
+        return _SEVERITY_LABEL_BY_LEVEL.get(value, "INFO")
+    if isinstance(value, float) and value.is_integer():
+        return _SEVERITY_LABEL_BY_LEVEL.get(int(value), "INFO")
+    text = str(value).strip() if value is not None else ""
+    if text.isdigit():
+        return _SEVERITY_LABEL_BY_LEVEL.get(int(text), "INFO")
+    return text.upper() or "INFO"
+
 
 def data_dir() -> Path:
     """The engagement data root (``ARGUS_DATA_DIR`` or ``~/.argus``)."""
@@ -203,7 +220,7 @@ def attach_run(
             {
                 "type": entry.get("type") or "UNKNOWN",
                 "title": entry.get("title") or "",
-                "severity": (entry.get("severity") or "INFO").upper(),
+                "severity": _severity_label(entry.get("severity")),
                 "endpoint": entry.get("endpoint") or target,
                 "evidence": evidence,
                 "confidence": confidence,

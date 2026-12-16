@@ -154,6 +154,7 @@ export const AssessmentOrchestratorToolSpec: RegistryToolSpec = {
     dependencies: [],
     phases: ["analyze"],
     risk: "low",
+    commandOnly: true,
     findingsExitCodes: [],
     headsUp: ["may send network traffic to the target", "not parallel-safe: runs serially with other tools"],
     permissions: ["not_declared"],

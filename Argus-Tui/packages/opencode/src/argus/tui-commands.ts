@@ -427,9 +427,10 @@ const commands: ArgusTuiCommand[] = [
         `  /verify <finding>  ${all.find((c) => c.name === "verify")?.description ?? "Browser verification"}`,
         `  /evidence          ${all.find((c) => c.name === "evidence")?.description ?? "Browse evidence"}`,
         "",
-        "**Natural language**",
-        '  Type "assess https://target.com" or "find vulnerabilities in https://target.com"',
-        "  and Argus will automatically route to the assessment workflow.",
+        "**Conversation**",
+        "  Plain text goes to the conversational agent, which can call individual",
+        "  tools (httpx, whatweb, nuclei, ...) but never the assessment pipeline.",
+        "  Only the slash commands above start an assessment.",
         "",
         "**Navigation**",
         "  /help, /?  Show this help",
@@ -678,6 +679,6 @@ export function formatCliHelp(): string {
         return `  ${slashes.padEnd(25)} ${c.description}`
       }),
     "",
-    '  "assess https://target.com" - natural language also works',
+    "  Use /assess <target> to start an assessment (plain text is conversational).",
   ].join("\n")
 }

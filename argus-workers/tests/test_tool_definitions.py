@@ -284,6 +284,24 @@ class TestReregistrationKeepsGeneratedFields:
         finally:
             TOOLS.pop(name, None)
 
+    def test_command_only_survives_reregistration(self):
+        name = "__test_reregister_command_only__"
+        try:
+            _register(
+                ToolDefinition(
+                    name=name,
+                    description="from yaml",
+                    command_only=True,
+                )
+            )
+            _YAML_DEFINED.add(name)
+            _register(ToolDefinition(name=name, description="hand-written"))
+
+            assert TOOLS[name].command_only is True
+        finally:
+            TOOLS.pop(name, None)
+            _YAML_DEFINED.discard(name)
+
     def test_explicit_binary_and_args_still_win(self):
         name = "__test_reregister_override__"
         try:
@@ -881,6 +899,23 @@ class TestGeneratedDefinitionsMatchTheRegistry:
             block = text[start:end]
             assert f"dependencies: [{expected}]" in block, (
                 f"generated spec for {name} lost its dependencies"
+            )
+
+    def test_assessment_orchestrator_is_command_only(self):
+        assert TOOLS["assessment_orchestrator"].command_only is True
+        assert TOOLS["httpx"].command_only is False
+
+    def test_generated_specs_mark_command_only_tools(self):
+        text = self.TS_SPECS.read_text()
+        for name, tool in TOOLS.items():
+            if not tool.phases or is_pipeline_step(name):
+                continue
+            marker = f'toolName: "{name}"'
+            start = text.index(marker)
+            end = text.index("\n  }\n", start)
+            block = text[start:end]
+            assert ("commandOnly: true" in block) is tool.command_only, (
+                f"generated spec for {name} disagrees with command_only"
             )
 
     def test_generated_specs_never_expose_pipeline_steps_as_tools(self):

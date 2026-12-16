@@ -175,6 +175,41 @@ test("/config --cli prints the original text configuration listing", async () =>
   expect(text).not.toContain("ARGUS CONFIGURATION")
 }, 20000)
 
+test("free-form input that sounds like an assessment stays a conversation", async () => {
+  const app = await startTui()
+  app.theme.resolve("dark")
+  await app.handle.ready
+
+  await Effect.runPromise(
+    pollWithTimeout(
+      Effect.promise(async () => {
+        await app.setup.renderOnce()
+        const editor = app.setup.renderer.currentFocusedEditor
+        return editor instanceof TextareaRenderable ? editor : undefined
+      }),
+      "Argus prompt did not take focus",
+    ),
+  )
+
+  // This phrasing used to match the natural-language classifier and launch the
+  // full assessment pipeline. Only an explicit slash command may do that now.
+  await app.setup.mockInput.pasteBracketedText("assess https://target.example")
+  await app.setup.renderOnce()
+  app.setup.mockInput.pressEnter()
+
+  const submitted = await Effect.runPromise(
+    pollWithTimeout(
+      Effect.promise(async () => {
+        await app.setup.renderOnce()
+        return app.submitted.length > 0 ? app.submitted : undefined
+      }),
+      "free-form input did not reach the conversational session",
+    ),
+  )
+  const text = submitted.map((body) => JSON.stringify(body)).join("\n")
+  expect(text).toContain("assess https://target.example")
+}, 20000)
+
 /** Paste a slash command and press Enter once the autocomplete is ready. */
 async function pasteAndSubmit(app: Awaited<ReturnType<typeof startTui>>, command: string) {
   const textarea = await Effect.runPromise(

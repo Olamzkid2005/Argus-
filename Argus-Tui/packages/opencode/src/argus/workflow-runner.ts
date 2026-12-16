@@ -2,7 +2,7 @@
  * ArgusWorkflowRunner — Runs assessment workflows through the planner/executor.
  *
  * This is the single entry point for all assessment executions, whether
- * triggered by /assess, natural language detection, CLI, or API.
+ * triggered by an explicit /assess (or /recon, /blitz) slash command, CLI, or API.
  *
  * Supports progress streaming via onProgress callback for live TUI updates.
  * Engagement creation happens here, not in the caller.

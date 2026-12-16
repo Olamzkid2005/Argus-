@@ -36,6 +36,15 @@ class TestFindingBuilder:
         assert finding["cve"] == "CVE-2024-0001"
         assert finding["confidence"] == 0.95
 
+    def test_add_accepts_list_evidence(self):
+        """Parser structured findings carry evidence as a list of dicts."""
+        builder = FindingBuilder(source_tool="httpx")
+        finding = builder.add(
+            "TECHNOLOGY_DETECTED", 0, "https://example.test", [{"status_code": 200}]
+        )
+        assert finding["severity"] == "INFO"
+        assert finding["evidence"] == [{"status_code": 200}]
+
     def test_clamps_confidence(self):
         builder = FindingBuilder(source_tool="test")
         finding = builder.add("XSS", "HIGH", "/api", {}, confidence=2.5)
@@ -52,6 +61,24 @@ class TestFindingBuilder:
         builder = FindingBuilder(source_tool="test")
         finding = builder.add("XSS", "high", "/api", {})
         assert finding["severity"] == "HIGH"
+
+    def test_numeric_severity_is_mapped(self):
+        """Parsers emit severity 0-4 (INFO..CRITICAL) in structured findings.
+
+        The orchestrator forwards those directly to add(); an int severity used
+        to crash with ``'int' object has no attribute 'upper'``.
+        """
+        builder = FindingBuilder(source_tool="test")
+        for level, label in enumerate(("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL")):
+            finding = builder.add("XSS", level, "/api", {})
+            assert finding["severity"] == label
+        # A numeric string takes the same scale.
+        assert builder.add("XSS", "4", "/api", {})["severity"] == "CRITICAL"
+
+    def test_findings_setter_maps_numeric_severity(self):
+        builder = FindingBuilder(source_tool="test")
+        builder.findings = [{"type": "XSS", "severity": 3, "endpoint": "/api", "evidence": {}}]
+        assert builder.findings[0]["severity"] == "HIGH"
 
     def test_vulnerability_convenience(self):
         builder = FindingBuilder(source_tool="nuclei")

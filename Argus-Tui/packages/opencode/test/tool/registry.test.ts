@@ -116,6 +116,26 @@ describe("tool.registry", () => {
     }),
   )
 
+  it.instance("keeps the assessment orchestrator out of the conversational tool catalogue", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const agents = yield* Agent.Service
+      const promptTools = yield* registry.tools({
+        providerID: ProviderV2.ID.opencode,
+        modelID: ProviderV2.ModelID.make("test"),
+        agent: yield* agents.defaultInfo(),
+      })
+      const ids = promptTools.map((tool) => tool.id)
+
+      // Explicit slash commands run the pipeline; plain conversation does not.
+      expect(ids).not.toContain("assessment-orchestrator")
+      // Individual tools remain available to the conversation.
+      expect(ids).toContain("httpx")
+      // The definition is still registered (the pipeline/registry can use it).
+      expect(yield* registry.ids()).toContain("assessment-orchestrator")
+    }),
+  )
+
   it.instance("hides task background parameter unless experimental background subagents are enabled", () =>
     Effect.gen(function* () {
       const registry = yield* ToolRegistry.Service

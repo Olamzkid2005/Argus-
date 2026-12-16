@@ -76,6 +76,13 @@ export interface RegistryToolSpec {
    */
   readonly risk: string
   /**
+   * True when the tool is started only by an explicit slash command
+   * (/assess, /recon, /blitz) and must never appear in the conversational LLM
+   * tool catalogue. Mirrors `ToolDefinition.command_only` in
+   * argus-workers/tool_definitions.py; absent means false.
+   */
+  readonly commandOnly?: boolean
+  /**
    * Descriptive registry metadata. These fields never grant permissions or
    * bypass scope/policy checks; absent fields mean the registry did not
    * declare a value. The generated specs always include them.

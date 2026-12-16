@@ -38,19 +38,27 @@ def sanitize_string(value: str) -> str:
     return html.escape(value)
 
 
-def sanitize_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
+def sanitize_evidence(evidence: Any) -> Any:
     """
-    Sanitize evidence dictionary for safe storage.
+    Sanitize evidence for safe storage.
 
-    Recursively sanitizes all string values in the evidence dict
-    to prevent XSS when displayed in the UI.
+    Recursively sanitizes all string values in the evidence structure
+    to prevent XSS when displayed in the UI. Accepts both a dict and a
+    list of dicts: tool parsers emit ``NormalizedFinding.evidence`` as a
+    list, and the orchestrator forwards it here unchanged.
 
     Args:
-        evidence: Evidence dictionary from scanner
+        evidence: Evidence dict/list (or nested value) from a scanner
 
     Returns:
-        Sanitized evidence dictionary
+        Sanitized evidence of the same shape (list stays list, dict stays dict)
     """
+    if evidence is None:
+        return {}
+    if isinstance(evidence, list):
+        return [sanitize_evidence(item) for item in evidence]
+    if not isinstance(evidence, dict):
+        return sanitize_string(evidence) if isinstance(evidence, str) else evidence
     if not evidence:
         return {}
 
@@ -59,12 +67,8 @@ def sanitize_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
     for key, value in evidence.items():
         if isinstance(value, str):
             sanitized[key] = sanitize_string(value)
-        elif isinstance(value, dict):
+        elif isinstance(value, (dict, list)):
             sanitized[key] = sanitize_evidence(value)
-        elif isinstance(value, list):
-            sanitized[key] = [
-                sanitize_string(v) if isinstance(v, str) else v for v in value
-            ]
         else:
             # Keep non-string values as-is
             sanitized[key] = value

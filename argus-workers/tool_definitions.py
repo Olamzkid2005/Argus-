@@ -265,6 +265,13 @@ class ToolDefinition:
     #: instead of keeping their own hardcoded copy).
     findings_exit_codes: tuple[int, ...] = ()
 
+    #: True when the tool is started only by an explicit slash command
+    #: (``/assess``, ``/recon``, ``/blitz``) and must never appear in the
+    #: conversational LLM tool catalogue. The TS native generator emits this
+    #: flag into ``argus-tools.specs.generated.ts`` so the TUI derives its
+    #: exclusion list from this registry instead of a hand-kept TS set.
+    command_only: bool = False
+
     #: Optional static metadata (vendor, version, download URL, etc.)
     metadata: ToolMetadata | None = None
 
@@ -450,6 +457,12 @@ def _register(tool: ToolDefinition) -> None:
                     None,
                     "any",
                 ):
+                    filled[f.name] = _declared_value
+                continue
+            if f.name == "command_only":
+                # False is the unset default: an inline block that says nothing
+                # about command-only exposure must not clear a YAML declaration.
+                if not _written_value and _declared_value:
                     filled[f.name] = _declared_value
                 continue
             if _written_value is None and _declared_value is not None:
@@ -1360,6 +1373,7 @@ _register(
         timeout=300,
         signal_quality=SignalQuality.CONFIRMED,
         parallel_safe=False,
+        command_only=True,
     )
 )
 

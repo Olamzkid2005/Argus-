@@ -1300,7 +1300,7 @@ export function Prompt(props: PromptProps) {
             const isAssessment = cmdName === "assess" || cmdName === "scan" || cmdName === "recon"
 
             if (isAssessment) {
-              // One assessment service for slash, natural language, and the CLI.
+              // One assessment service for the slash commands and the CLI.
               // Typed progress goes to the scan UI — never to session.prompt, so
               // assessment traffic cannot become coding-agent instructions.
               const { parseAssessmentArgs } = await import("@/argus/assessment/service")
@@ -1391,30 +1391,11 @@ export function Prompt(props: PromptProps) {
         }
       }
 
-      // Check for natural language assessment intent (only in Argus mode)
-      if (!argusHandled && process.env.ARGUS_MODE === "1") {
-        const { classify } = await import("@/argus/intent-classifier")
-        const intent = classify(inputText)
-        if (intent.type === "assessment") {
-          argusHandled = true
-          void (async () => {
-            try {
-              const { runTuiAssessment } = await import("@/argus/tui/assessment-run")
-              await runTuiAssessment({
-                target: intent.target,
-                mode: intent.useLLM ? "assess" : "recon",
-                model: `${selectedModel.providerID}/${selectedModel.modelID}`,
-              })
-            } catch (err) {
-              toast.show({
-                variant: "error",
-                title: "Assessment Error",
-                message: err instanceof Error ? err.message : String(err),
-              })
-            }
-          })()
-        }
-      }
+      // Only an explicit slash command (handled above) starts the assessment
+      // pipeline. Free-form input — including an "assess <target>" phrasing —
+      // stays a conversation: the LLM answers and picks its own tools. Natural
+      // language used to classify as an assessment and launch the heavy
+      // multi-phase runner, which bypassed the conversational flow.
 
       // Fall through to LLM if not handled by Argus
       if (!argusHandled) {

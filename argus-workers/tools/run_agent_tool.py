@@ -159,6 +159,65 @@ def _normalize_verification_input(payload):
     return normalized
 
 
+def _findings_already_attached(findings) -> bool:
+    """True when the findings already point at an evidence file.
+
+    Delegate tools run through ``delegate_shim.py``, which writes the evidence
+    file and sets ``evidence_file`` on every finding before printing. Attaching
+    such a run a second time would create a second evidence file for the same
+    findings.
+    """
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        evidence = finding.get("evidence")
+        if isinstance(evidence, dict) and str(evidence.get("evidence_file") or "").strip():
+            return True
+    return False
+
+
+def _attach_to_engagement(engagement_id, tool_name, target, findings):
+    """Record this run and its findings under the engagement, if there is one.
+
+    Native tool classes (``assessment_orchestrator``, ``verification_agent`` …)
+    returned their findings to the caller and nothing else: no row in the
+    engagement's store and no evidence file. When the caller supplied an
+    engagement id, the same single writer the delegate shim uses is called here
+    so the run is recorded once.
+
+    Persistence failure must not turn a completed scan into a failed tool, so
+    it is reported on stderr and in the output and the findings are still
+    printed; it is never swallowed.
+    """
+    engagement_id = str(engagement_id or "").strip()
+    if not engagement_id or not findings:
+        return None
+    if _findings_already_attached(findings):
+        return None
+    try:
+        from tools import run_engagement
+
+        attached = run_engagement.attach_run(
+            engagement_id, tool_name, target, findings
+        )
+    except Exception as exc:  # noqa: BLE001 - the tool result is still valid
+        print(
+            f"run_agent_tool: could not attach the run to engagement "
+            f"{engagement_id}: {exc}",
+            file=sys.stderr,
+        )
+        logger.warning(
+            "could not attach the run to engagement %s: %s", engagement_id, exc
+        )
+        return {"engagement_id": engagement_id, "error": str(exc)}
+    print(
+        f"run_agent_tool: attached {attached['findings']} finding(s) to "
+        f"engagement {engagement_id} ({attached['evidence_file']})",
+        file=sys.stderr,
+    )
+    return attached
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run an agent-internal tool")
     parser.add_argument("tool_name", help="Name of the tool to run")
@@ -314,6 +373,10 @@ def main():
         result.findings, goal_node_id=goal_node_id, intent_node_id=intent_node_id
     )
 
+    attachment = _attach_to_engagement(
+        args.engagement_id, args.tool_name, args.target, result.findings
+    )
+
     output = {
         "success": result.status.is_ok,
         "data": result.output,
@@ -323,6 +386,7 @@ def main():
         "intent_node_id": intent_node_id,
         "signal_quality": getattr(result, "signal_quality", "PROBABLE"),
         "duration_ms": duration_ms,
+        "engagement_attachment": attachment,
         "error": result.error_message or "",
     }
     print(json.dumps(output))

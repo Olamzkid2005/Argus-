@@ -41,6 +41,32 @@ PHASE_PIPELINE_TOOLS: dict[str, list[str]] = {
 }
 
 
+def _eligible_pipeline_tools(phase: str, target: str) -> list[str]:
+    """Pipeline tools for *phase* that can run against *target*.
+
+    A ``target_kind: path`` tool cannot be handed a scheme-bearing URL — the MCP
+    server refuses it before spawning anything. Scheduling those tools for a URL
+    assessment made ``repo_scan`` report eleven "target kind mismatch" errors and
+    no findings; they are dropped here when the target is a URL. A filesystem
+    path target keeps them.
+    """
+    tools = list(PHASE_PIPELINE_TOOLS.get(phase, []))
+    if "://" not in str(target or ""):
+        return tools
+    try:
+        from tool_definitions import TOOLS
+    except Exception:  # registry unavailable — leave the list as declared
+        return tools
+    eligible = []
+    for name in tools:
+        declared = TOOLS.get(name)
+        kind = (getattr(declared, "target_kind", "any") or "any") if declared else "any"
+        if kind == "path":
+            continue
+        eligible.append(name)
+    return eligible
+
+
 class AssessmentOrchestrator(AbstractTool):
     """Orchestrates the full assessment workflow across all phases."""
 
@@ -78,10 +104,11 @@ class AssessmentOrchestrator(AbstractTool):
             )
 
             # Initialize a plan for this phase via the MCP server's planning engine
-            pipeline_tools = PHASE_PIPELINE_TOOLS.get(phase, [])
+            pipeline_tools = _eligible_pipeline_tools(phase, ctx.target)
             init_params = {
                 "target": ctx.target,
                 "phase": phase,
+                "engagementId": ctx.engagement_id,
                 "techStack": ctx.tech_stack or [],
                 "pipeline": [{"tool": t} for t in pipeline_tools],
                 "context": {
@@ -89,9 +116,27 @@ class AssessmentOrchestrator(AbstractTool):
                     "authorized_scope": ctx.authorized_scope,
                 },
             }
-            session_result = mcp.handle_agent_init(init_params)
+            session_result = mcp.handle_agent_init(init_params) or {}
             session_id = session_result.get("session_id", "")
-            tool_order = session_result.get("plan", [])
+            tool_order = list(session_result.get("plan") or [])
+            if not tool_order and pipeline_tools:
+                # A phase whose plan comes back empty (an early error from the
+                # session store, an empty engine plan, a provider outage) must
+                # still execute its declared pipeline. Returning 0 executed
+                # tools made a planned phase look complete while nothing ran.
+                reason = session_result.get("error") or session_result.get("reasoning") or ""
+                logger.warning(
+                    "Phase %s: planning returned no tool order%s — falling back "
+                    "to the phase pipeline (%d tool(s))",
+                    phase,
+                    f" ({reason})" if reason else "",
+                    len(pipeline_tools),
+                )
+                tool_order = list(pipeline_tools)
+            elif not tool_order:
+                # No pipeline declared for this phase (analyze/report): nothing
+                # to execute and nothing to warn about.
+                logger.debug("Phase %s: no pipeline tools for this phase", phase)
 
             # Create scope validator once per phase (reused for all tools)
             _scope_validator = None
@@ -147,9 +192,11 @@ class AssessmentOrchestrator(AbstractTool):
                 )
 
             phase_tool_results = []
+            skipped_checkpointed: list[str] = []
             for tool_name in tool_order:
                 # Phase 4.1.3: Skip tools that already have checkpoints (on resume)
                 if tool_name in _completed_tools:
+                    skipped_checkpointed.append(tool_name)
                     logger.info("Skipping tool %s — already checkpointed in phase %s (resume)", tool_name, phase)
                     continue
 
@@ -185,8 +232,15 @@ class AssessmentOrchestrator(AbstractTool):
                             raise
 
                     # Emit via builder
-                    if tool_result.get("meta", {}).get("data", {}).get("structured"):
-                        for finding_data in tool_result["meta"]["data"]["structured"]:
+                    _structured = tool_result.get("meta", {}).get("data", {}).get("structured") or []
+                    logger.debug(
+                        "Phase %s: tool %s returned %d structured finding(s)",
+                        phase,
+                        tool_name,
+                        len(_structured),
+                    )
+                    if _structured:
+                        for finding_data in _structured:
                             builder.add(
                                 finding_type=finding_data.get("type", "SCAN_RESULT"),
                                 severity=finding_data.get("severity", "INFO"),
@@ -237,6 +291,7 @@ class AssessmentOrchestrator(AbstractTool):
                 {
                     "phase": phase,
                     "tools_executed": len(phase_tool_results),
+                    "tools_skipped_checkpointed": len(skipped_checkpointed),
                     "findings": len(builder.findings),
                 },
             )

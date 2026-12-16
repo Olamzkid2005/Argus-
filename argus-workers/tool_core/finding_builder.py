@@ -20,6 +20,34 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+#: The tool parser pipeline normalizes findings to numeric severities (0-4,
+#: INFO..CRITICAL) via ``tool_core.parser.normalizer.normalize_severity``. The
+#: orchestrator forwards those structured findings straight into ``add()``, so
+#: ``add()`` must accept the same scale as a severity name.
+_SEVERITY_LABEL_BY_LEVEL = {
+    0: "INFO",
+    1: "LOW",
+    2: "MEDIUM",
+    3: "HIGH",
+    4: "CRITICAL",
+}
+
+
+def _severity_label(value: Any) -> str:
+    """Coerce a numeric (0-4) or string severity into an uppercase label."""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return _SEVERITY_LABEL_BY_LEVEL.get(value, "")
+    if isinstance(value, float) and value.is_integer():
+        return _SEVERITY_LABEL_BY_LEVEL.get(int(value), "")
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return _SEVERITY_LABEL_BY_LEVEL.get(int(text), "")
+        return text.upper()
+    return ""
+
 
 class FindingBuilder:
     """
@@ -321,7 +349,7 @@ class FindingBuilder:
         finding_type: str,
         severity: str,
         endpoint: str,
-        evidence: dict,
+        evidence: Any,
         confidence: float = 0.8,
         **extra: Any,
     ) -> dict[str, Any]:
@@ -339,7 +367,7 @@ class FindingBuilder:
         Returns:
             The constructed finding dict (for inspection, not modification).
         """
-        severity_upper = severity.upper()
+        severity_upper = _severity_label(severity)
         if severity_upper not in self.SEVERITIES:
             raise ValueError(
                 f"Invalid severity: {severity!r}. Must be one of {self.SEVERITIES}"
@@ -420,7 +448,7 @@ class FindingBuilder:
             if isinstance(item, dict):
                 finding = {
                     "type": item.get("type", "UNKNOWN"),
-                    "severity": item.get("severity", "INFO").upper(),
+                    "severity": _severity_label(item.get("severity", "INFO")),
                     "endpoint": item.get("endpoint", ""),
                     "evidence": self._sanitize(item.get("evidence", {})),
                     "confidence": min(max(item.get("confidence", 0.8), 0.0), 1.0),
@@ -439,7 +467,7 @@ class FindingBuilder:
     # ── Internal helpers ─────────────────────────────────────────────
 
     @staticmethod
-    def _sanitize(evidence: dict) -> dict:
+    def _sanitize(evidence: Any) -> Any:
         """Sanitize evidence before storing (redact secrets, trim size)."""
         try:
             from utils.sanitization import sanitize_evidence

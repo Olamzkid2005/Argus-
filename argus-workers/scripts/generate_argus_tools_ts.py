@@ -137,6 +137,10 @@ def _emit_spec(tool) -> str:
     # An unknown risk tier must never silently become low risk: unclassified
     # tools are ineligible for automatic execution until explicitly classified.
     lines.append(f"    risk: {_ts_string(str(tool.risk_level or 'unclassified'))},")
+    # Only emitted when set: most tools are ordinary conversational tools, and
+    # an absent flag means the same thing as `false` (see RegistryToolSpec).
+    if getattr(tool, "command_only", False):
+        lines.append("    commandOnly: true,")
     codes = _findings_codes(tool)
     lines.append(f"    findingsExitCodes: [{', '.join(str(c) for c in codes)}],")
 
