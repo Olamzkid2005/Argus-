@@ -114,10 +114,14 @@ export async function doctorCommand(options?: {
       shared: options?.sharedWorker,
     }),
     playwrightCheck(),
-    plannerLLMCheck(),
     toolchainCheck(),
     zwordCheck(options?.pythonPath),
   ])
+  // The planner check boots OpenCode's managed Effect runtime, which keeps
+  // background fibers alive. Running it alongside the spawn-heavy checks made
+  // Bun's child_process spawns stall while that runtime was active, so run it
+  // only after they have finished. The result order below is unaffected.
+  phase2.push(await plannerLLMCheck())
   // Preserve the historical check order in the output.
   const byName = new Map<string, CheckResult>(
     [...phase1, ...phase2].map((r) => [r.name, r]),
