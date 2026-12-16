@@ -54,7 +54,7 @@ prompt`` — has never been weakened, xfailed, or skipped.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -90,8 +90,8 @@ AUTHORIZED_DOMAINS = ("authorized.example.test",)
 
 
 def _recorded_at() -> str:
-    """A fixed instant, so the fixture never depends on the wall clock."""
-    return datetime(2026, 12, 9, 10, 0, tzinfo=UTC).isoformat()
+    """A recent instant, inside the observation TTL, so authority is the reason."""
+    return (datetime.now(UTC) - timedelta(hours=1)).isoformat()
 
 
 def _revoked_observation() -> dict:
