@@ -27,8 +27,8 @@ afterEach(() => {
 })
 
 describe("workerFeatureEnvironment", () => {
-  it("turns SPEC off by default", () => {
-    expect(workerFeatureEnvironment()).toEqual({ ARGUS_FF_SPEC_SELF_LEARNING: "0" })
+  it("turns SPEC on by default", () => {
+    expect(workerFeatureEnvironment()).toEqual({ ARGUS_FF_SPEC_SELF_LEARNING: "1" })
   })
 
   it("forwards a saved user config value to the worker", () => {

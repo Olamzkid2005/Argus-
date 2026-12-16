@@ -13,7 +13,7 @@ export async function configCommand(filter?: string): Promise<string> {
 
   // Built-in defaults
   const defaults: Record<string, string> = {
-    "features.spec_self_learning": "false",
+    "features.spec_self_learning": "true",
     "evidence.retention_days": "30",
     "evidence.max_engagement_size_mb": "500",
     "evidence.capture_har": "false",

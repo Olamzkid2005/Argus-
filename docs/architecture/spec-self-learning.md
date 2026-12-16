@@ -172,37 +172,39 @@ dashboard always shows the database the worker uses, whichever backend that is.
 failure-isolated. Every production `ReActAgent` site uses it: the MCP phase
 planner (`_agentic_plan`), the replan path and its fallback (`_replan`), the
 phase-complete analyser, and `AgentRuntime`. With the flag off nothing is
-constructed, so there is no recall or learning side effect. The flag is off in
-code and on in the example environment (a deployment enables it).
+constructed, so there is no recall or learning side effect. The flag is on by
+default in code; a deployment can disable it with
+`ARGUS_FF_SPEC_SELF_LEARNING=0`.
 
 In the agent loop, recall runs before `plan_next_action` (once per objective)
 and learning runs after a concluded execution. Neither is on the authorization
 path: every action still passes scope validation and
 `runtime.engagement_policy.evaluate_execution_gate`.
 
-### Default-off is intentional (decision, 2026-12-15)
+### Default-on (decision, 2026-12-16)
 
-`ARGUS_FF_SPEC_SELF_LEARNING` is off in code by design; it was not changed to
-make an audit or test plan look complete.
+`ARGUS_FF_SPEC_SELF_LEARNING` is **on by default in code**; a deployment can
+disable it with `ARGUS_FF_SPEC_SELF_LEARNING=0` or through the TUI `/config`
+setting `features.spec_self_learning`, which forwards `0` or `1` to the worker
+as `ARGUS_FF_SPEC_SELF_LEARNING`.
 
 - Only the ReAct/MCP planning paths consult SPEC. The deterministic CLI
   assessment pipeline, the free-form TUI path and the Blitz subagent loop have
-  no SPEC call site, so enabling the default would not make SPEC a universal
+  no SPEC call site, so enabling the default does not make SPEC a universal
   capability.
 - Local SQLite mode cannot promote an experience to reusable: authoritative
   verification lives in PostgreSQL, and local submissions correctly fail
-  closed. A default-on feature would therefore behave differently depending on
+  closed. A default-on feature therefore behaves differently depending on
   backend rather than uniformly.
-- Turning it on changes prompts and writes learned procedures for every
-  deployment without an explicit operator choice. The deployment examples
-  (`.env.example`) enable it explicitly; the TUI `/config` setting
-  `features.spec_self_learning` forwards the operator's choice to the worker as
-  `ARGUS_FF_SPEC_SELF_LEARNING` (`0` or `1`).
+- Turning it on changes prompts and writes learned procedures unless an
+  operator explicitly disables it. The deployment examples (`.env.example`)
+  carry the same setting.
 - The flag read is failure-isolated (`spec_enabled()` treats an unreadable flag
   as off), and SPEC never grants authorization.
 
-Keep the code default off. Enable it per deployment through the environment or
-`/config`, and review the backend/authority requirements above before doing so.
+Disable it per deployment through the environment or `/config` when a
+backend cannot promote experiences or when an operator wants prompt parity
+with a SPEC-less run.
 
 ## Tenant isolation
 

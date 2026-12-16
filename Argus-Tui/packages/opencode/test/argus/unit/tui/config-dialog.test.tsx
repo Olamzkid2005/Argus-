@@ -360,18 +360,18 @@ describe("ConfigDialog", () => {
     }
   }, 20000)
 
-  test("SPEC self-learning can be turned on and saved from the overlay", async () => {
+  test("SPEC self-learning is on by default and can be turned off from the overlay", async () => {
     const app = await mountDialog("spec")
     try {
       const frame = app.captureCharFrame()
       expect(frame).toContain("SPEC")
       expect(frame).toContain("> SPEC self-learning")
-      expect(frame).toContain("DISABLED")
+      expect(frame).toContain("ENABLED")
       await press(app, "TAB")
-      expect(app.captureCharFrame()).toContain("[ENABLED*]")
+      expect(app.captureCharFrame()).toContain("[DISABLED*]")
       app.mockInput.pressEnter()
       await settle(app, "Saved ✓")
-      expect(parse(readFileSync(USER_CONFIG(), "utf-8")).features.spec_self_learning).toBe(true)
+      expect(parse(readFileSync(USER_CONFIG(), "utf-8")).features.spec_self_learning).toBe(false)
       expect(app.captureCharFrame()).toContain("Saved ✓")
     } finally {
       app.cleanup()

@@ -173,20 +173,20 @@ class TestReplanActivation:
         assert all(agent.spec_service is None for agent in captured_agents)
 
 
-def test_flag_defaults_off_without_explicit_enable(monkeypatch):
-    """SPEC's default-off code setting is intentional and must not drift on."""
+def test_flag_defaults_on_without_explicit_enable(monkeypatch):
+    """SPEC is on by default in code; an explicit 0 still disables it."""
     from spec.service import spec_enabled
 
     monkeypatch.delenv("ARGUS_FF_SPEC_SELF_LEARNING", raising=False)
     monkeypatch.delenv("ARGUS_AUTONOMOUS", raising=False)
     _clear_flag_cache()
     try:
-        assert spec_enabled() is False
-        monkeypatch.setenv("ARGUS_FF_SPEC_SELF_LEARNING", "1")
-        _clear_flag_cache()
         assert spec_enabled() is True
         monkeypatch.setenv("ARGUS_FF_SPEC_SELF_LEARNING", "0")
         _clear_flag_cache()
         assert spec_enabled() is False
+        monkeypatch.setenv("ARGUS_FF_SPEC_SELF_LEARNING", "1")
+        _clear_flag_cache()
+        assert spec_enabled() is True
     finally:
         _clear_flag_cache()

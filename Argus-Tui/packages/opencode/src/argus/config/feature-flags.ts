@@ -34,9 +34,9 @@ const DEFAULT_FEATURES: Record<Feature, boolean> = {
   [Feature.APPROVAL_GATES]: true,
   [Feature.LLM_FINDING_ANALYSIS]: true,
   [Feature.ENCRYPTION_AT_REST]: false,
-  // Off by default; /config exposes it as features.spec_self_learning and the
+  // On by default; /config exposes it as features.spec_self_learning and the
   // worker receives the resolved value as ARGUS_FF_SPEC_SELF_LEARNING.
-  [Feature.SPEC_SELF_LEARNING]: false,
+  [Feature.SPEC_SELF_LEARNING]: true,
 }
 
 export class FeatureFlags implements IFeatureFlags {

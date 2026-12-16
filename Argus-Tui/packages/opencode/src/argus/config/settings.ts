@@ -208,7 +208,7 @@ export const SETTINGS: SettingDefinition[] = [
     label: "SPEC self-learning",
     description: "Learn reusable procedures from verified engagements and recall them in later runs",
     choices: ENABLED_DISABLED,
-    defaultValue: "false",
+    defaultValue: "true",
     env: featureEnv(Feature.SPEC_SELF_LEARNING),
     fallback: specWorkerFlagFallback,
     effect: "next-engagement",

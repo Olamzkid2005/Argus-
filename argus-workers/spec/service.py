@@ -450,9 +450,10 @@ def _prohibited_methods(engagement_id: str) -> tuple[str, ...]:
         return ()
 
 
-#: The feature flag that turns SPEC on. Off is the code default; a deployment
-#: enables it. It is read in exactly one place (``attach_spec``) so every
-#: production construction path honours the same switch.
+#: The feature flag that turns SPEC on. On by default in code; a deployment
+#: can disable it with ``ARGUS_FF_SPEC_SELF_LEARNING=0``. It is read in exactly
+#: one place (``attach_spec``) so every production construction path honours
+#: the same switch.
 SPEC_FEATURE_FLAG = "SPEC_SELF_LEARNING"
 
 
@@ -461,7 +462,7 @@ def spec_enabled() -> bool:
     try:
         from feature_flags import is_enabled
 
-        return bool(is_enabled(SPEC_FEATURE_FLAG, default=False))
+        return bool(is_enabled(SPEC_FEATURE_FLAG, default=True))
     except Exception:  # noqa: BLE001 - a broken flag read is "off", not "on"
         logger.debug("SPEC feature flag could not be read; treating SPEC as off")
         return False
