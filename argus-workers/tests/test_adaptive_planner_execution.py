@@ -576,3 +576,58 @@ def test_orchestrator_adapter_executes_and_persists_evidence_artifact(
     content = Path(artifact_path).read_text()
     assert "adapter-output" in content
     assert "eng-adapter" in content
+
+
+def test_triggered_follow_up_from_baseline_scan_is_not_skipped_by_dependencies():
+    """A trigger whose completed phase is outside the adaptive queue runs."""
+    recon = SimpleNamespace(target_url="https://example.test")
+    defs = [
+        _PhaseDefinition(
+            name="recon",
+            description="recon",
+            order=10,
+            activate_fn=lambda rc: (True, "signal"),
+            tools_fn=lambda rc: [_task("recon_tool")],
+        ),
+        _PhaseDefinition(
+            name="scan",
+            description="scan",
+            order=20,
+            activate_fn=lambda rc: (False, "runs outside adaptive queue"),
+            tools_fn=lambda rc: [_task("scan_tool")],
+            triggers=["follow"],
+        ),
+        _PhaseDefinition(
+            name="follow",
+            description="follow",
+            order=30,
+            activate_fn=lambda rc: (False, "triggered only"),
+            tools_fn=lambda rc: [_task("follow_tool")],
+            depends_on=["scan"],
+        ),
+    ]
+    planner = AdaptiveWorkflowPlanner(defs)
+    plan = planner.build_plan(recon, engagement_id="eng-baseline")
+    utils = planner.update_plan_from_results(
+        plan, "scan", [{"type": "graphql", "severity": "HIGH"}]
+    )
+    follow = next(p for p in utils.phases if p.name == "follow")
+    assert follow.depends_on == []
+
+    runner = StubRunner()
+    result = _executor(planner, runner).run(utils)
+    assert [call[0] for call in runner.calls] == ["recon_tool", "follow_tool"]
+    assert result.phase_statuses["follow"] == "completed"
+    assert result.status == "completed"
+
+
+def test_required_unavailable_task_fails_the_whole_run():
+    planner = AdaptiveWorkflowPlanner([])
+    phase = _phase("one", [_task("missing", required=True)])
+
+    def handler(tool, args, timeout):
+        raise ToolUnavailableError("binary not installed")
+
+    result = _executor(planner, StubRunner(handler)).run(_plan(phase))
+    assert result.phase_statuses["one"] == "failed"
+    assert result.status == "failed"

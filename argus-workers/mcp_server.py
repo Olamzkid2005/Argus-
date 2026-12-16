@@ -2747,7 +2747,7 @@ class MCPServer:
             )
         )
         recon_context = self._recon_context_for(session)
-        task = f"{session.phase}: {session.target}"
+        task = f"{_canonical_phase_name(session.phase)}: {session.target}"
 
         # Planner-selected skills are delivered as untrusted methodology
         # guidance. They inform *which* existing tool is used and *how* an
@@ -2767,6 +2767,7 @@ class MCPServer:
             else None
         )
         order: list[str] = []
+        arguments: list[dict] = []
         reasons: list[str] = []
         tried: set[str] = set()
         for _ in range(_MAX_PLANNED_TOOLS):
@@ -2813,6 +2814,9 @@ class MCPServer:
             if action is None or ReActAgent.is_fallback_action(action):
                 break
             order.append(action.tool)
+            arguments.append(
+                dict(action.arguments) if isinstance(action.arguments, dict) else {}
+            )
             if action.reasoning:
                 reasons.append(action.reasoning)
             tried.add(action.tool)
@@ -2829,17 +2833,25 @@ class MCPServer:
         # deterministic so a stop is visible rather than silently shrinking the
         # phase to the tools chosen so far.
         engine_chosen = len(order)
-        remainder = [
-            step.get("tool")
-            for step in pipeline
-            if isinstance(step, dict)
-            and step.get("tool") in self._tools
-            and step.get("tool") not in tried
-        ]
+        remainder = []
+        remainder_arguments: list[dict] = []
+        for step in pipeline:
+            if not isinstance(step, dict):
+                continue
+            tool_name = step.get("tool")
+            if tool_name not in self._tools or tool_name in tried:
+                continue
+            remainder.append(tool_name)
+            step_arguments = step.get("arguments")
+            remainder_arguments.append(
+                dict(step_arguments) if isinstance(step_arguments, dict) else {}
+            )
         order.extend(remainder)
+        arguments.extend(remainder_arguments)
 
         return {
             "tool_order": order,
+            "arguments": arguments,
             "sources": ["llm"] * engine_chosen
             + ["deterministic"] * len(remainder),
             "reasoning": "; ".join(reasons)[:500]
@@ -3194,6 +3206,9 @@ class MCPServer:
                 argument_map=new_plan.get("arguments"),
             )
             self.session_store.set_plan_provenance(session_id, replan_source)
+            # get() returns a deep copy: refresh so _bounded_plan_step reads
+            # the new plan and its reset cursor even when continuity is off.
+            session = self.session_store.get(session_id)
             continuity = self._continuity(session_id)
             if continuity is not None:
                 # The replan is a different plan, so it needs a different id: the
@@ -3304,7 +3319,7 @@ class MCPServer:
             context_parts.append("=== STRUCTURED OBSERVATIONS ===")
             context_parts.append(self.observation_store.prompt_section(engagement_id))
         context = "\n".join(context_parts)
-        task = f"{session.phase}: {session.target}"
+        task = f"{_canonical_phase_name(session.phase)}: {session.target}"
 
         # Register the phase's tools so the LLM branch of plan_next_action has
         # valid tools to choose from: _call_llm_for_action lists tools via
@@ -3347,6 +3362,20 @@ class MCPServer:
                     continuity_context=getattr(session, "memory_context", ""),
                 )
             )
+
+        # Dedupe/revisit policy belongs to the session's whole-action history.
+        # The agent is rebuilt per replan call, so seed it from the durable
+        # session state: without this, a valid revisit with different
+        # arguments looks like a first use and an exact duplicate is not
+        # recognised as a duplicate.
+        try:
+            agent.action_policy.seed(
+                getattr(session, "action_signatures", None) or {},
+                getattr(session, "action_counts", None) or {},
+                getattr(session, "executed_tools", None) or [],
+            )
+        except Exception as exc:
+            logger.debug("Could not seed replan action policy: %s", exc)
 
         # Register the driver-eligible tools beyond the phase pipeline, so a
         # replan can act on a skill that points at a different eligible tool.

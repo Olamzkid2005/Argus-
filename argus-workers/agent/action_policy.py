@@ -164,6 +164,25 @@ class ActionPolicy:
         self._executed_tools.append(tool)
         return signature
 
+    def seed(
+        self,
+        signatures: dict[str, str] | None = None,
+        tool_counts: dict[str, int] | None = None,
+        executed_tools: list[str] | None = None,
+    ) -> None:
+        """Restore prior action history (e.g. for a replanning agent).
+
+        The MCP replan builds a fresh ReActAgent for each call, but dedupe and
+        revisit bounds must use the session's whole-action history rather than
+        starting empty (otherwise a valid revisit with new arguments is
+        refused and an exact duplicate looks like a first action).
+        """
+        for signature, tool in (signatures or {}).items():
+            self._signatures[str(signature)] = str(tool)
+        for tool, count in (tool_counts or {}).items():
+            self._tool_runs[str(tool)] = int(count)
+        self._executed_tools = [str(tool) for tool in (executed_tools or [])]
+
 
 @dataclass(frozen=True)
 class StopDecision:

@@ -230,6 +230,39 @@ export class WorkflowPlanner {
     }
   }
 
+  /**
+   * Apply the same zero-tool filtering, degradation reporting and gate-aware
+   * eligibility to every deterministic plan, whether deterministic mode was
+   * requested explicitly or chosen because no workflow covered the target.
+   */
+  private prepareDeterministicPlan(
+    plan: AssessmentPlan,
+    target: string,
+    targetType: string,
+    context: Partial<Pick<PlannerContext, "findings" | "techStack">>,
+  ): AssessmentPlan {
+    const gateContext = gateContextFor(target, context)
+    const toolsFor = (p: PhaseExecutionRequest) =>
+      this.toolRegistry.selectBest(p.requiredCapabilities as any, targetType, gateContext)
+    const zeroToolsPhases = plan.phases
+      .filter((p) => toolsFor(p).length === 0)
+      .map((p) => `${p.name} (no installed tool for ${p.requiredCapabilities.join(", ")})`)
+    if (zeroToolsPhases.length > 0) {
+      plan.degradations = [...(plan.degradations ?? []), ...zeroToolsPhases]
+    }
+    plan.phases = plan.phases.filter((p) => {
+      if (toolsFor(p).length > 0) return true
+      const skip = plan.errorRecovery?.[p.phaseId] !== "fail_fast"
+      if (skip) {
+        process.stderr.write(`Warning: Skipping phase "${p.name}" — zero available tools\n`)
+        return false
+      }
+      process.stderr.write(`Warning: Adding fail_fast phase "${p.name}" with zero available tools\n`)
+      return true
+    })
+    return plan
+  }
+
   async plan(target: string, context?: Partial<PlannerContext>, options?: PlanOptions): Promise<AssessmentPlan> {
     const emitProgress = options?.onProgress
     const targetType = detectTargetType(target)
@@ -258,37 +291,12 @@ export class WorkflowPlanner {
     }
 
     if (options?.useLLM === false) {
-      const plan = planDeterministic(target)
-      // Filter out phases with zero tools (unless fail_fast) — deterministic
-      // mode uses hardcoded phases that may reference capabilities no tool provides.
-      const hasError = plan.phases.some((p) => {
-        const tools = this.toolRegistry.selectBest(p.requiredCapabilities as any, targetType)
-        return tools.length === 0 && plan.errorRecovery?.[p.phaseId] !== "fail_fast"
-      })
-      // Autonomous runs do not abort over a missing tool: one unavailable
-      // scanner used to end the whole assessment. The zero-tool phases are
-      // dropped below and named on plan.degradations so the runner can report
-      // the lost coverage and continue with the rest.
-      if (hasError) {
-        const zeroToolsPhases = plan.phases
-          .filter((p) => {
-            const tools = this.toolRegistry.selectBest(p.requiredCapabilities as any, targetType)
-            return tools.length === 0
-          })
-          .map((p) => `${p.name} (no installed tool for ${p.requiredCapabilities.join(", ")})`)
-        plan.degradations = [...(plan.degradations ?? []), ...zeroToolsPhases]
-      }
-      plan.phases = plan.phases.filter((p) => {
-        const tools = this.toolRegistry.selectBest(p.requiredCapabilities as any, targetType)
-        if (tools.length > 0) return true
-        const skip = plan.errorRecovery?.[p.phaseId] !== "fail_fast"
-        if (skip) {
-          process.stderr.write(`Warning: Skipping phase "${p.name}" — zero available tools\n`)
-          return false
-        }
-        process.stderr.write(`Warning: Adding fail_fast phase "${p.name}" with zero available tools\n`)
-        return true
-      })
+      const plan = this.prepareDeterministicPlan(
+        planDeterministic(target),
+        target,
+        targetType,
+        plannerContext,
+      )
       this.attachSkills(plan.phases, plannerContext, new Set(plannerContext.usedSkillIds ?? []))
       return plan
     }
@@ -390,7 +398,14 @@ export class WorkflowPlanner {
         `(${targetType}, ${authState}) — falling back to deterministic plan. ` +
         `Some capabilities may have no tool provider.`
       )
-      return planDeterministic(target)
+      const plan = this.prepareDeterministicPlan(
+        planDeterministic(target),
+        target,
+        targetType,
+        plannerContext,
+      )
+      this.attachSkills(plan.phases, plannerContext, new Set(plannerContext.usedSkillIds ?? []))
+      return plan
     }
 
     // quick_scan workflow uses cost-aware tool selection to prefer lightweight tools
@@ -686,7 +701,10 @@ export class WorkflowPlanner {
       if (context.executedCapabilities.has(c)) {
         if (context.replanCount >= 2) return false
         return context.findings.some(
-          (f) => f.negative && f.subtype && REPLAN_INSERTABLE[f.subtype] === c,
+          (f) =>
+            f.negative &&
+            f.subtype &&
+            REPLAN_INSERTABLE[f.subtype.toLowerCase()] === c,
         )
       }
       return true
@@ -716,11 +734,14 @@ export class WorkflowPlanner {
         // capability block above uses — so a chain's capability has one identity
         // in both places and deduplication below compares like with like. The
         // per-chain `Set` also stops one chain listing a capability twice.
+        // Unknown capability names from an external chain plan are dropped,
+        // like every other capability source; an invalid enum value would
+        // otherwise produce an unrunnable phase.
         const caps = [
           ...new Set(
             plan.suggested_capabilities
-              .map((c) => guessCapability(c) ?? (c as Capability))
-              .filter((c) => !context.executedCapabilities.has(c)),
+              .map((c) => guessCapability(c))
+              .filter((c): c is Capability => c !== undefined && !context.executedCapabilities.has(c)),
           ),
         ]
 
