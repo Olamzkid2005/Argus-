@@ -1469,6 +1469,27 @@ export class InProcessExecutor implements PhaseExecutor {
       continuityId: phase.config?.continuityId as string | undefined,
       ...(await this.workerLlm()),
     })
+    const sessionError = (session as { error?: unknown }).error
+    if (typeof sessionError === "string" && sessionError.trim() !== "") {
+      return {
+        phaseId: phase.phaseId,
+        status: "failed",
+        findings,
+        artifacts: [],
+        errors: [sessionError],
+        durationMs: Date.now() - startTime,
+      }
+    }
+    if (!session.session_id) {
+      return {
+        phaseId: phase.phaseId,
+        status: "failed",
+        findings,
+        artifacts: [],
+        errors: ["agent_init returned no session"],
+        durationMs: Date.now() - startTime,
+      }
+    }
     const hypotheses = session.hypotheses ?? []
 
     let done = false
@@ -1500,7 +1521,8 @@ export class InProcessExecutor implements PhaseExecutor {
     // a new skill without re-running discovery on every step.
     let skillFingerprint: string | undefined
     while (!done) {
-      if (++iterations >= maxIterations) {
+      iterations++
+      if (iterations > maxIterations) {
         errors.push(`Hybrid executor exceeded maximum iterations (${maxIterations}) — stopping`)
         break
       }

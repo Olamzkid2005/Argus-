@@ -180,6 +180,30 @@ and learning runs after a concluded execution. Neither is on the authorization
 path: every action still passes scope validation and
 `runtime.engagement_policy.evaluate_execution_gate`.
 
+### Default-off is intentional (decision, 2026-12-15)
+
+`ARGUS_FF_SPEC_SELF_LEARNING` is off in code by design; it was not changed to
+make an audit or test plan look complete.
+
+- Only the ReAct/MCP planning paths consult SPEC. The deterministic CLI
+  assessment pipeline, the free-form TUI path and the Blitz subagent loop have
+  no SPEC call site, so enabling the default would not make SPEC a universal
+  capability.
+- Local SQLite mode cannot promote an experience to reusable: authoritative
+  verification lives in PostgreSQL, and local submissions correctly fail
+  closed. A default-on feature would therefore behave differently depending on
+  backend rather than uniformly.
+- Turning it on changes prompts and writes learned procedures for every
+  deployment without an explicit operator choice. The deployment examples
+  (`.env.example`) enable it explicitly; the TUI `/config` setting
+  `features.spec_self_learning` forwards the operator's choice to the worker as
+  `ARGUS_FF_SPEC_SELF_LEARNING` (`0` or `1`).
+- The flag read is failure-isolated (`spec_enabled()` treats an unreadable flag
+  as off), and SPEC never grants authorization.
+
+Keep the code default off. Enable it per deployment through the environment or
+`/config`, and review the backend/authority requirements above before doing so.
+
 ## Tenant isolation
 
 Every SPEC row carries `org_id`, always derived from `engagements.org_id`

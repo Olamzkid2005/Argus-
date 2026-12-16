@@ -544,6 +544,27 @@ describe("InProcessExecutor", () => {
       expect(result.status).toBe("completed")
     })
 
+    test("agentInit refusal is reported as a failed phase, not an empty run", async () => {
+      const bridge = {
+        ...mockBridge,
+        agentInit: async () => ({
+          session_id: "sess-1",
+          plan: [],
+          reasoning: "",
+          phase: "phase-0",
+          error: "continuity unavailable for engagement eng-1",
+        }),
+        agentNext: async () => {
+          throw new Error("agent_next must not be called after agent_init refused")
+        },
+      }
+      const exec = new InProcessExecutor(mockToolRegistry as any, bridge as any, new ConfidenceEngine(), mockWorkflowRegistry as any)
+      exec.loadGates("test")
+      const result = await exec.execute(makePhase({ toolExecution: "llm_driven" as const }))
+      expect(result.status).toBe("failed")
+      expect(result.errors).toContain("continuity unavailable for engagement eng-1")
+    })
+
     test("LLMUnavailableError during hybrid execution is handled", async () => {
       const bridge = {
         ...mockBridge,

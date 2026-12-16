@@ -149,29 +149,35 @@ class TestCheckpointManager:
         mock_conn.rollback.assert_called_once()
 
     def test_resume_from_checkpoint_found(self, manager, mock_db_conn):
-        """Test resuming from existing checkpoint"""
+        """Test resuming from newest valid phase checkpoint"""
         mock_db, mock_conn, mock_cursor = mock_db_conn
         created_at = datetime(2024, 1, 1, 12, 0, 0)
-        mock_cursor.fetchone.return_value = {
-            "id": "chk-001",
-            "engagement_id": "ENG-001",
-            "phase": "scan",
-            "data": {"findings": ["f1"]},
-            "created_at": created_at,
-        }
+        mock_cursor.fetchall.return_value = [
+            {
+                "id": "chk-001",
+                "engagement_id": "ENG-001",
+                "phase": "scan",
+                "data": {"findings": ["f1"]},
+                "created_at": created_at,
+            }
+        ]
 
         result = manager.resume_from_checkpoint("ENG-001")
 
         assert result is not None
         assert result["engagement_id"] == "ENG-001"
         assert result["resume_phase"] == "scan"
+        assert result["checkpoint_id"] == "chk-001"
         assert result["partial_results"] == {"findings": ["f1"]}
         assert result["checkpoint_timestamp"] == created_at.isoformat()
+        # The phase-only query is what keeps per-tool rows from hiding it.
+        queries = [call[0][0] for call in mock_cursor.execute.call_args_list]
+        assert any("phase NOT LIKE" in sql for sql in queries)
 
     def test_resume_from_checkpoint_not_found(self, manager, mock_db_conn):
         """Test resuming when no checkpoint exists"""
         mock_db, mock_conn, mock_cursor = mock_db_conn
-        mock_cursor.fetchone.return_value = None
+        mock_cursor.fetchall.return_value = []
 
         result = manager.resume_from_checkpoint("ENG-999")
         assert result is None

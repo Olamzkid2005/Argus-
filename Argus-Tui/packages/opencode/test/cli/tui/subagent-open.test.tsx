@@ -35,6 +35,7 @@ const parentID = "ses_parent"
 const childID = "ses_child"
 
 const time = { created: 1, updated: 2 }
+const tokens = { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } }
 
 const parent = {
   id: parentID,
@@ -50,14 +51,55 @@ const child = {
   id: childID,
   slug: "child",
   parentID,
-  title: "Audit agent core (@general subagent)",
+  title: "Fix bug (@recon subagent)",
   projectID: "proj_test",
   directory,
   version: "1.0.0",
   time,
 }
 
-const tokens = { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } }
+const parentMessages = [
+  {
+    info: {
+      id: "msg_parent_asst",
+      sessionID: parentID,
+      role: "assistant" as const,
+      agent: "build",
+      mode: "build",
+      modelID: "model",
+      providerID: "test",
+      path: { cwd: directory, root: worktree },
+      cost: 0,
+      tokens,
+      time: { created: 2, completed: 3 },
+    },
+    parts: [
+      {
+        id: "prt_task",
+        sessionID: parentID,
+        messageID: "msg_parent_asst",
+        type: "tool",
+        tool: "task",
+        callID: "call_task",
+        state: {
+          status: "completed",
+          title: "Fix bug",
+          input: { description: "Fix bug", subagent_type: "recon", prompt: "look" },
+          output: "<task result />",
+          // A transcript persisted before session references stopped being
+          // redacted carries __REDACTED__ here. The task row must still open
+          // the child session by resolving it from the session list.
+          metadata: {
+            parentSessionId: "__REDACTED__",
+            sessionId: "__REDACTED__",
+            model: { providerID: "test", modelID: "model" },
+          },
+          time: { start: 3, end: 4 },
+        },
+      },
+    ],
+  },
+] as { info: Record<string, unknown>; parts?: unknown[] }[]
 
 const childMessages = [
   {
@@ -136,7 +178,13 @@ async function wait(fn: () => boolean, timeout = 4000) {
   }
 }
 
-function Harness(props: { onReady: (ctx: { sync: ReturnType<typeof useSync>; navigate: (id: string) => void }) => void }) {
+function Harness(props: {
+  onReady: (ctx: {
+    sync: ReturnType<typeof useSync>
+    navigate: (id: string) => void
+    route: () => { type: string; sessionID?: string }
+  }) => void
+}) {
   const renderer = useRenderer()
   const keymap = createDefaultOpenTuiKeymap(renderer)
   const config = createTuiResolvedConfig({})
@@ -146,7 +194,11 @@ function Harness(props: { onReady: (ctx: { sync: ReturnType<typeof useSync>; nav
   function Probe() {
     const sync = useSync()
     const route = useRoute()
-    props.onReady({ sync, navigate: (id: string) => route.navigate({ type: "session", sessionID: id }) })
+    props.onReady({
+      sync,
+      navigate: (id: string) => route.navigate({ type: "session", sessionID: id }),
+      route: () => route.data,
+    })
     return <Session />
   }
 
@@ -202,6 +254,7 @@ const calls = createFetch((url) => {
   if (messages) {
     const id = decodeURIComponent(messages[1])
     if (id === childID) return json(childMessages)
+    if (id === parentID) return json(parentMessages)
     return json([])
   }
   const one = url.pathname.match(/^\/session\/([^/]+)$/)
@@ -225,7 +278,11 @@ test("opening a running subagent session does not crash the TUI", async () => {
   await mkdir(Global.Path.config, { recursive: true })
   await Bun.write(path.join(Global.Path.state, "kv.json"), "{}")
 
-  let ctx!: { sync: ReturnType<typeof useSync>; navigate: (id: string) => void }
+  let ctx!: {
+    sync: ReturnType<typeof useSync>
+    navigate: (id: string) => void
+    route: () => { type: string; sessionID?: string }
+  }
   const app = await testRender(() => <Harness onReady={(value) => (ctx = value)} />)
   try {
     await wait(() => ctx !== undefined)
@@ -244,6 +301,46 @@ test("opening a running subagent session does not crash the TUI", async () => {
     ctx.navigate(childID)
     await Bun.sleep(50)
     expect(ctx.sync.data.session.some((item) => item.id === childID)).toBe(true)
+  } finally {
+    app.renderer.destroy()
+    Global.Path.state = previous.state
+    Global.Path.config = previous.config
+  }
+})
+
+test("clicking a subagent row with redacted metadata still opens its child session", async () => {
+  const previous = { state: Global.Path.state, config: Global.Path.config }
+  await using tmp = await tmpdir()
+  Global.Path.state = path.join(tmp.path, "state")
+  Global.Path.config = path.join(tmp.path, "config")
+  await mkdir(Global.Path.state, { recursive: true })
+  await mkdir(Global.Path.config, { recursive: true })
+  await Bun.write(path.join(Global.Path.state, "kv.json"), "{}")
+
+  let ctx!: {
+    sync: ReturnType<typeof useSync>
+    navigate: (id: string) => void
+    route: () => { type: string; sessionID?: string }
+  }
+  const app = await testRender(() => <Harness onReady={(value) => (ctx = value)} />, { width: 120, height: 40 })
+  try {
+    await wait(() => ctx !== undefined)
+    await wait(() => ctx.sync.status === "complete", 6000)
+    await wait(() => (ctx.sync.data.message[parentID] ?? []).length > 0, 6000)
+
+    let row: ReturnType<typeof app.renderer.root.findDescendantById> | undefined
+    await wait(() => {
+      row = app.renderer.root.findDescendantById("tool-inline-subagent-prt_task")
+      return row !== undefined
+    }, 6000)
+    if (!row) throw new Error("task row did not render")
+
+    // The row sits below its top margin once laid out; click inside its text.
+    await app.mockMouse.click(Math.floor(row.x + 10), Math.floor(row.screenY + 1))
+    await wait(() => ctx.route().type === "session" && ctx.route().sessionID === childID, 6000)
+    expect(ctx.route().sessionID).toBe(childID)
+    // The child's messages are hydrated rather than having the TUI exit.
+    expect((ctx.sync.data.message[childID] ?? []).length).toBe(3)
   } finally {
     app.renderer.destroy()
     Global.Path.state = previous.state

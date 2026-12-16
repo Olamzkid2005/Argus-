@@ -649,9 +649,11 @@ class AdaptivePlanExecutor:
         if result.status == "completed" and any(
             s == "failed" for s in phase_statuses.values()
         ):
-            result.status = "failed" if any(
-                o.status == "failed" and o.tool_name for o in result.outcomes
-            ) else result.status
+            # A phase is "failed" when a required task failed or was
+            # unavailable (spawn failure / missing tool). Both are real phase
+            # failures; the old outcome-status filter let a required skip
+            # leave the overall run marked completed.
+            result.status = "failed"
         if result.status == "completed" and result.stop_reason:
             result.status = "stopped"
         return result

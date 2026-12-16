@@ -657,14 +657,33 @@ class AdaptiveWorkflowPlanner:
                 tools = phase_def.tools_fn(self._last_recon_context) if self._last_recon_context else []
 
                 valid_triggers = [t for t in phase_def.triggers if t in def_map]
+                # Only depend on phases that are actually part of this plan.
+                # The completed phase may be a baseline job outside the
+                # adaptive queue (e.g. "scan"); depending on a name the
+                # executor has no status for would make it skip the new phase
+                # forever as blocked. Definition dependencies are kept when
+                # they exist in the plan, and the triggering phase is added
+                # when it is itself a plan phase.
+                planned_names = existing_names | {p.name for p in new_phases}
+                depends_on: list[str] = []
+                if completed is not None:
+                    depends_on.append(completed_phase_name)
+                for dep in phase_def.depends_on:
+                    if dep != trigger_name and dep in planned_names and dep not in depends_on:
+                        depends_on.append(dep)
+                next_order = (
+                    completed.order + 5
+                    if completed is not None
+                    else max((p.order for p in plan.phases), default=0) + 5
+                )
                 triggered = TestingPhase(
                     name=trigger_name,
                     description=f"Follow-up from {completed_phase_name} (triggered by findings)",
                     activation_reason=f"triggered by findings in '{completed_phase_name}'",
-                    order=(completed.order + 5) if completed is not None else 5,
+                    order=next_order,
                     tools=tools,
                     triggers=valid_triggers,
-                    depends_on=[completed_phase_name],
+                    depends_on=depends_on,
                 )
                 new_phases.append(triggered)
                 logger.info(

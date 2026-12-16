@@ -457,23 +457,39 @@ _SECURITY_ENV_VARS: tuple[str, ...] = (
 )
 
 
+#: Captured before any test module is imported. Importing ``celery_app`` or
+#: ``dispatch_task`` reads the repository ``.env`` with its own parser (not only
+#: python-dotenv), so ``DATABASE_URL`` can appear during collection, after the
+#: dotenv block above but before the first test fixture runs. Keeping the
+#: baseline from conftest import prevents that collection-time value from
+#: leaking into scope-authority tests that assume local mode.
+_SECURITY_ENV_BASELINE = {
+    key: os.environ.get(key) for key in _SECURITY_ENV_VARS
+}
+
+
 @pytest.fixture(autouse=True)
 def _restore_security_environment():
-    """Restore authorization/execution env vars after every test.
+    """Restore authorization/execution env vars to the pre-collection baseline.
 
     This is a leak *guard*, not a replacement for ``monkeypatch``: a test still
-    has to clean up its own environment, but a missed cleanup can no longer
-    decide a later test's scope or database. Autouse (and therefore set up
-    before any requested fixture) so the snapshot is the state the test
-    inherited, not the state a database fixture installed for it.
+    has to clean up its own environment, but a missed cleanup (or a module
+    import that reads ``.env``) can no longer decide a later test's scope or
+    database. Autouse (and therefore set up before any requested fixture) so
+    the baseline is the state the runner inherited, not the state a database
+    fixture or test module installed.
     """
-    saved = {key: os.environ.get(key) for key in _SECURITY_ENV_VARS}
+
+    def apply_baseline() -> None:
+        for key, value in _SECURITY_ENV_BASELINE.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    apply_baseline()
     yield
-    for key, value in saved.items():
-        if value is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = value
+    apply_baseline()
 
 
 @pytest.fixture(autouse=True)

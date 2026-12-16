@@ -111,8 +111,45 @@ def repo():
 
 @pytest.fixture
 def engagement_id():
-    """Return a unique engagement ID per test."""
-    return str(uuid4())
+    """Return a unique engagement ID, creating its parent row when a DB is set.
+
+    Migration 019 declares ``hypotheses.engagement_id`` as a foreign key to
+    ``engagements(id)``. The integration tests below are gated on a real
+    ``TEST_DATABASE_URL``; without the parent row they fail on that constraint,
+    so create it here and remove it (cascading the hypotheses) afterwards.
+    """
+    eid = str(uuid4())
+    dsn = os.getenv("TEST_DATABASE_URL")
+    if not dsn:
+        yield eid
+        return
+    import psycopg2
+
+    try:
+        conn = psycopg2.connect(dsn, connect_timeout=5)
+    except psycopg2.OperationalError:
+        # Let the per-test TEST_DATABASE_URL guard skip cleanly on an
+        # unreachable database instead of erroring in fixture setup.
+        yield eid
+        return
+    try:
+        with conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO engagements (id, target, target_url, status, scan_type, created_by)
+                VALUES (%s, %s, %s, 'created', 'url', 'test')
+                """,
+                (eid, "https://hypothesis.example/", "https://hypothesis.example/"),
+            )
+            conn.commit()
+        yield eid
+    finally:
+        try:
+            with conn, conn.cursor() as cursor:
+                cursor.execute("DELETE FROM engagements WHERE id = %s", (eid,))
+                conn.commit()
+        finally:
+            conn.close()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -766,15 +803,32 @@ class TestHypothesisRepositoryDeleteByEngagement:
         if not os.getenv("TEST_DATABASE_URL"):
             pytest.skip("TEST_DATABASE_URL not set")
 
+        import psycopg2
+
         other_id = str(uuid4())
-        repo.create(_make_hypothesis(engagement_id, root_cause_key="cwe:89"))
-        repo.create(_make_hypothesis(other_id, root_cause_key="cwe:79"))
+        dsn = os.getenv("TEST_DATABASE_URL")
+        with psycopg2.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO engagements (id, target, target_url, status, scan_type, created_by)
+                VALUES (%s, %s, %s, 'created', 'url', 'test')
+                """,
+                (other_id, "https://hypothesis-other.example/", "https://hypothesis-other.example/"),
+            )
+            conn.commit()
+        try:
+            repo.create(_make_hypothesis(engagement_id, root_cause_key="cwe:89"))
+            repo.create(_make_hypothesis(other_id, root_cause_key="cwe:79"))
 
-        deleted = repo.delete_by_engagement(engagement_id)
-        assert deleted == 1
+            deleted = repo.delete_by_engagement(engagement_id)
+            assert deleted == 1
 
-        other = repo.get_by_engagement(other_id)
-        assert len(other) == 1
+            other = repo.get_by_engagement(other_id)
+            assert len(other) == 1
+        finally:
+            with psycopg2.connect(dsn, connect_timeout=5) as conn, conn.cursor() as cursor:
+                cursor.execute("DELETE FROM engagements WHERE id = %s", (other_id,))
+                conn.commit()
 
     def test_delete_nonexistent_engagement(self, repo):
         """Deleting hypotheses for an engagement with none returns 0."""

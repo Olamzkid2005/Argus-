@@ -6,7 +6,14 @@ import { createWriteStream } from "fs"
 import * as Global from "../global"
 import { Schema } from "effect"
 import { Glob } from "./glob"
-import { isSensitiveKey, PLACEHOLDER, redactArgv, redactText, redactValue } from "./redaction"
+import {
+  isInternalSessionReference,
+  isSensitiveKey,
+  PLACEHOLDER,
+  redactArgv,
+  redactText,
+  redactValue,
+} from "./redaction"
 
 export const Level = Schema.Literals(["DEBUG", "INFO", "WARN", "ERROR"]).annotate({
   identifier: "LogLevel",
@@ -360,7 +367,7 @@ export function create(tags?: Record<string, any>) {
         if (typeof value === "object") return prefix + JSON.stringify(redactValue(value))
         // Primitive extras are classified by key name too, so `{ DB_PASS: "..." }`
         // cannot slip through just because the value has no object wrapper.
-        if (isSensitiveKey(key)) return prefix + PLACEHOLDER
+        if (isSensitiveKey(key) && !isInternalSessionReference(key, value)) return prefix + PLACEHOLDER
         return prefix + value
       })
       .join(" ")

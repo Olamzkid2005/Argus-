@@ -14,10 +14,12 @@ Key design decisions:
 - Repo scans use REPO_TOOL_SELECTION_SYSTEM_PROMPT automatically
 """
 
+import hashlib
 import logging
 import re
 import time
 import urllib.parse
+import uuid
 from typing import Any
 
 from agent.auth_context import AuthContext
@@ -460,6 +462,10 @@ class ReActAgent:
         self.llm_client = llm_client
         self.decision_repo = decision_repo
         self.engagement_id = engagement_id
+        # DecisionCheckpoint repository used for crash/retry replay. The
+        # read path (get_by_action_id) is consulted before planning each
+        # iteration; it works on PostgreSQL and local SQLite.
+        self._decision_checkpoint_repo: Any = None
         self.governance = governance
         # Already filtered by the Phase 3 invalidation pass in `agent_start`.
         self.continuity_context = str(continuity_context or "")
@@ -1564,6 +1570,9 @@ class ReActAgent:
 
             if tool_name is None:
                 return None
+            if not isinstance(tool_name, str) or not tool_name.strip():
+                raise ValueError(f"Malformed tool name: {tool_name!r}")
+            tool_name = tool_name.strip()
 
             if tool_name == "__done__":
                 return _DONE
@@ -1574,13 +1583,25 @@ class ReActAgent:
                 )
                 raise ValueError(f"Unknown tool: {tool_name}")
 
+            arguments = decision.get("arguments", {})
+            if arguments is None:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                raise ValueError(
+                    f"Malformed arguments for tool '{tool_name}': "
+                    f"expected object, got {type(arguments).__name__}"
+                )
+            reasoning = decision.get("reasoning", "")
+            if not isinstance(reasoning, str):
+                reasoning = "" if reasoning is None else str(reasoning)
+
             return AgentAction(
                 tool=tool_name,
-                arguments=decision.get("arguments", {}),
-                reasoning=decision.get("reasoning", ""),
+                arguments=arguments,
+                reasoning=reasoning,
                 cost_usd=decision.get("cost_usd", 0.0),
                 # Provenance for the audit trail: this tool was chosen by the
-                # LLM, not by the deterministic ordering below.
+                # LLM, not the deterministic ordering below.
                 source="llm",
             )
 
@@ -1642,7 +1663,7 @@ class ReActAgent:
         back to deterministic ordering and the row still said
         `was_fallback=False`.
         """
-        return getattr(action, "source", "") != "llm"
+        return getattr(action, "source", "") not in ("llm", "replay")
 
     def _deterministic_plan(
         self, task: str, tried_tools: set, target: str | None = None
@@ -1706,6 +1727,14 @@ class ReActAgent:
         ``ARGUS_ALLOW_UNSCOPED=1`` development opt-in and the
         ``ARGUS_ALLOWED_TARGETS`` fallback for local (SQLite) engagements.
         """
+        if not isinstance(getattr(action, "arguments", None), dict):
+            logger.warning(
+                "Blocked action for tool '%s': arguments must be an object, got %s",
+                getattr(action, "tool", ""),
+                type(getattr(action, "arguments", None)).__name__,
+            )
+            return False
+
         tool_meta = None
         for t in self.registry.list_tools():
             if t.get("name") == action.tool:
@@ -1733,7 +1762,6 @@ class ReActAgent:
         # Validate target is not internal/SSRF target AND is in engagement scope
         # (SSOT: ScopeValidator). Consolidated from the inline IP/hostname check
         # that was duplicated from tools/scope_validator.py into this method.
-        from urllib.parse import urlparse
 
         _target_params = ["target", "url", "host", "hostname", "domain", "endpoint"]
         _requested_targets = [
@@ -1747,20 +1775,47 @@ class ReActAgent:
         if not _requested_targets:
             return True
 
+        for param_name, target in _requested_targets:
+            if not self._validate_target_scope(action.tool, param_name, target):
+                return False
+
+        return True
+
+    def _validate_target_scope(
+        self, tool_name: str, param_name: str, target: Any
+    ) -> bool:
+        """Authorize one target value against the engagement's scope.
+
+        Fail-closed: an unknown target type, missing engagement, unreadable
+        scope, unavailable validator or refused target all return False. Used
+        by every execution path that contacts a target, including the auth
+        checkpoint restore before the planning loop starts.
+        """
+        if not isinstance(target, str):
+            logger.warning(
+                "Blocked tool '%s': target parameter '%s' must be a string, got %s",
+                tool_name,
+                param_name,
+                type(target).__name__,
+            )
+            return False
+
         # An autonomous action has to name the engagement it is authorized for;
         # without it no scope can be resolved and nothing may execute.
         if not self.engagement_id:
             logger.warning(
                 "Blocked tool '%s': no engagement identity, so no authorized "
                 "scope can be established for target '%s'",
-                action.tool,
-                _requested_targets[0][1],
+                tool_name,
+                target,
             )
             return False
 
-        # Build the validator once per action. A scope that cannot be loaded is
-        # a denial, not a reason to skip validation: the validator itself is
-        # what applies the ARGUS_ALLOW_UNSCOPED / ARGUS_ALLOWED_TARGETS policy.
+        # A scope that cannot be loaded is a denial, not a reason to skip
+        # validation: the validator itself applies the ARGUS_ALLOW_UNSCOPED /
+        # ARGUS_ALLOWED_TARGETS policy.
+        from urllib.parse import urlparse
+
         from tools.scope_validator import ScopeValidator, ScopeViolationError
 
         try:
@@ -1773,7 +1828,7 @@ class ReActAgent:
             logger.warning(
                 "Blocked tool '%s': could not load the authorized scope for "
                 "engagement %s (%s) — failing closed",
-                action.tool,
+                tool_name,
                 self.engagement_id,
                 e,
             )
@@ -1785,65 +1840,63 @@ class ReActAgent:
             logger.warning(
                 "Blocked tool '%s': scope validator unavailable for engagement %s "
                 "(%s) — failing closed",
-                action.tool,
+                tool_name,
                 self.engagement_id,
                 e,
             )
             return False
 
-        for param_name, target in _requested_targets:
-            # Step 1: SSRF / internal target check
-            hostname = urlparse(target).hostname
-            if not hostname:
-                # urlparse treats scheme-less targets (e.g. "169.254.169.254")
-                # as paths — .hostname is None. Use raw split instead.
-                hostname = target.split("/")[0].split(":")[0]
+        # Step 1: SSRF / internal target check
+        hostname = urlparse(target).hostname
+        if not hostname:
+            # urlparse treats scheme-less targets (e.g. "169.254.169.254")
+            # as paths — .hostname is None. Use raw split instead.
+            hostname = target.split("/")[0].split(":")[0]
 
-            # Internal targets are permitted only with BOTH the operator's
-            # explicit opt-in (ARGUS_ALLOW_INTERNAL_TARGETS) and an explicit
-            # scope entry; cloud metadata/link-local stay blocked regardless.
-            # Opt-in alone is not authorization, and the decision travels the
-            # same way as for any other target (the engagement validator).
-            try:
-                _authorized_internal = _scope_validator.is_in_scope(target)
-            except Exception:
-                _authorized_internal = False
-            if ScopeValidator.is_blocked_internal_target(
-                hostname, authorized=_authorized_internal
-            ):
-                logger.warning(
-                    "Blocked internal target '%s' (param=%s) for tool '%s' — "
-                    "requires ARGUS_ALLOW_INTERNAL_TARGETS=1 and an explicit "
-                    "scope entry",
-                    target,
-                    param_name,
-                    action.tool,
-                )
-                return False
+        # Internal targets are permitted only with BOTH the operator's explicit
+        # opt-in (ARGUS_ALLOW_INTERNAL_TARGETS) and an explicit scope entry;
+        # cloud metadata/link-local stay blocked regardless. Opt-in alone is
+        # not authorization, and the decision travels the same way as for any
+        # other target (the engagement validator).
+        try:
+            _authorized_internal = _scope_validator.is_in_scope(target)
+        except Exception:
+            _authorized_internal = False
+        if ScopeValidator.is_blocked_internal_target(
+            hostname, authorized=_authorized_internal
+        ):
+            logger.warning(
+                "Blocked internal target '%s' (param=%s) for tool '%s' — "
+                "requires ARGUS_ALLOW_INTERNAL_TARGETS=1 and an explicit "
+                "scope entry",
+                target,
+                param_name,
+                tool_name,
+            )
+            return False
 
-            # Step 2: Engagement scope validation (fail closed)
-            try:
-                _scope_validator.validate_target(target)
-            except ScopeViolationError as _e:
-                logger.warning(
-                    "Blocked out-of-scope target '%s' (param=%s) for tool '%s': %s",
-                    target,
-                    param_name,
-                    action.tool,
-                    _e,
-                )
-                return False
-            except Exception as e:
-                logger.warning(
-                    "Blocked tool '%s': scope validation failed for '%s' "
-                    "(param=%s): %s — failing closed",
-                    action.tool,
-                    target,
-                    param_name,
-                    e,
-                )
-                return False
-
+        # Step 2: Engagement scope validation (fail closed)
+        try:
+            _scope_validator.validate_target(target)
+        except ScopeViolationError as _e:
+            logger.warning(
+                "Blocked out-of-scope target '%s' (param=%s) for tool '%s': %s",
+                target,
+                param_name,
+                tool_name,
+                _e,
+            )
+            return False
+        except Exception as e:
+            logger.warning(
+                "Blocked tool '%s': scope validation failed for '%s' "
+                "(param=%s): %s — failing closed",
+                tool_name,
+                target,
+                param_name,
+                e,
+            )
+            return False
         return True
 
     def plan_next_phase(
@@ -2596,11 +2649,20 @@ Based on these findings, what capabilities should the next phase use?
                 hypotheses=hypotheses,
             )
             if isinstance(action, _DoneSentinel):
-                # LLM correctly determined work is complete — record as success
-                if self._degradation_awareness is not None:
-                    self._degradation_awareness.record_llm_result(success=True)
-                return None
-            if action is not None:
+                # A model stop is a stop decision, not an override of required
+                # coverage: honour it only when the required capabilities ran,
+                # otherwise defer it and continue with the deterministic plan.
+                stop_decision = self.coverage_policy.can_stop(
+                    True, self.action_policy.executed_tools
+                )
+                self.last_stop_decision = stop_decision
+                if stop_decision.stop:
+                    if self._degradation_awareness is not None:
+                        self._degradation_awareness.record_llm_result(success=True)
+                    return None
+                logger.info("LLM stop deferred: %s", stop_decision.reason)
+                rejection = stop_decision.reason
+            elif action is not None:
                 # Stage 5.1 item 3: dedupe by whole action, not by tool name.
                 # An identical call is refused; the same tool with different
                 # arguments (a newly discovered endpoint) is a legitimate
@@ -2894,13 +2956,97 @@ Based on these findings, what capabilities should the next phase use?
                 e,
             )
 
+    def _decision_checkpoints(self):
+        """Resolve the decision-checkpoint repository for this run."""
+        if self._decision_checkpoint_repo is None:
+            from runtime.decision_checkpoint import DecisionCheckpointRepository
+
+            self._decision_checkpoint_repo = DecisionCheckpointRepository()
+        return self._decision_checkpoint_repo
+
+    def _decision_action_id(
+        self, task: str, context: str, iteration: int
+    ) -> str:
+        """Stable action identity for retry-safe decision replay.
+
+        The key is derived from the engagement, phase, task, iteration and the
+        observation context the decision was made from. A retried attempt at
+        the same point resolves to the same UUID and can retrieve the persisted
+        decision through ``get_by_action_id`` instead of re-prompting the LLM.
+        """
+        material = "|".join(
+            [
+                str(self.engagement_id or ""),
+                str(self._phase or ""),
+                str(task or ""),
+                str(iteration),
+                hashlib.sha256(str(context or "").encode("utf-8")).hexdigest(),
+            ]
+        )
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"argus-decision:{material}"))
+
+    @staticmethod
+    def _decision_replay_available() -> bool:
+        from database.connection import local_mode_active
+
+        if local_mode_active():
+            import os
+
+            return bool(os.getenv("ARGUS_LOCAL_DB"))
+        import os
+
+        return bool(os.getenv("DATABASE_URL"))
+
+    def _replay_decision_checkpoint(self, action_id: str):
+        """Return ``(AgentAction, checkpoint_id)`` for an interrupted decision.
+
+        Only unresolved (``None``) or previously failed (``False``) execution
+        is replayed; a decision that already succeeded is never replayed.
+        """
+        if not self.engagement_id or not action_id:
+            return None
+        if not self._decision_replay_available():
+            return None
+        try:
+            stored = self._decision_checkpoints().get_by_action_id(action_id)
+        except Exception as e:
+            logger.debug("Failed to read DecisionCheckpoint: %s", e)
+            return None
+        if stored is None or str(stored.engagement_id) != str(self.engagement_id):
+            return None
+        if stored.execution_success is True:
+            return None
+        if not self.registry.get_tool(stored.selected_tool):
+            # The tool is no longer available; re-planning is safer than
+            # replaying an action the registry cannot dispatch.
+            return None
+        action = AgentAction(
+            tool=stored.selected_tool,
+            arguments=dict(stored.arguments or {}),
+            reasoning="Replayed persisted decision after interrupted execution",
+            cost_usd=stored.tool_cost_usd,
+            action_id=stored.action_id,
+            source="replay",
+        )
+        logger.info(
+            "Replaying persisted decision %s (%s) after interrupted execution",
+            stored.checkpoint_id,
+            stored.selected_tool,
+        )
+        return action, stored.checkpoint_id
+
     def _persist_decision_checkpoint(
-        self, action: AgentAction, observation_context: str, reasoning: str
+        self,
+        action: AgentAction,
+        observation_context: str,
+        reasoning: str,
+        *,
+        iteration: int = 0,
     ) -> str | None:
         """Persist a DecisionCheckpoint for replay safety.
 
-        This ensures that on Celery retry, the original LLM decision is
-        replayed rather than making a new LLM call.
+        This ensures that on retry, the original decision is replayed rather
+        than making a new LLM call.
 
         Returns:
             checkpoint_id if persisted, None otherwise
@@ -2912,13 +3058,11 @@ Based on these findings, what capabilities should the next phase use?
                 action=action,
                 observation_context=observation_context,
                 reasoning=reasoning or action.reasoning,
-                state_version=0,
+                state_version=iteration,
                 engagement_id=self.engagement_id or "",
             )
-            from runtime.decision_checkpoint import DecisionCheckpointRepository
-
-            repo = DecisionCheckpointRepository()
-            repo.save(checkpoint)
+            if not self._decision_checkpoints().save(checkpoint):
+                return None
             return checkpoint.checkpoint_id
         except Exception as e:
             logger.debug("Failed to persist DecisionCheckpoint: %s", e)
@@ -2942,8 +3086,14 @@ Based on these findings, what capabilities should the next phase use?
         from config.constants import TOOL_TIMEOUT_DEFAULT
 
         tool = action.tool
-        args = action.arguments.copy()
+        args = dict(action.arguments or {}) if isinstance(action.arguments, dict) else {}
         original_timeout = args.pop("timeout", TOOL_TIMEOUT_DEFAULT)
+        try:
+            original_timeout = float(original_timeout)
+        except (TypeError, ValueError):
+            original_timeout = float(TOOL_TIMEOUT_DEFAULT)
+        if original_timeout <= 0:
+            original_timeout = float(TOOL_TIMEOUT_DEFAULT)
         max_retries = 2
 
         last_error = ""
@@ -3029,8 +3179,15 @@ Based on these findings, what capabilities should the next phase use?
                         tool, attempt + 1, exc_msg[:80], timeout,
                     )
                     continue
-                else:
-                    raise
+                logger.warning(
+                    "Tool '%s' failed with non-retryable exception: %s",
+                    tool, exc_msg[:120],
+                )
+                return AgentResult(
+                    tool=tool,
+                    success=False,
+                    error=f"Non-retryable exception: {exc_msg}",
+                )
 
         # Should not reach here, but safeguard
         return AgentResult(
@@ -3167,6 +3324,16 @@ Based on these findings, what capabilities should the next phase use?
 
                 checkpoint = load_auth_checkpoint(self.engagement_id)
                 if checkpoint and checkpoint.email and checkpoint.password:
+                    if not self._validate_target_scope(
+                        "login", "target", initial_target
+                    ):
+                        slog.warning(
+                            "Auth checkpoint restore refused: target %s is not "
+                            "authorized for engagement %s",
+                            initial_target,
+                            self.engagement_id,
+                        )
+                        raise RuntimeError("auth checkpoint target is out of scope")
                     import concurrent.futures
 
                     import requests
@@ -3293,18 +3460,36 @@ Based on these findings, what capabilities should the next phase use?
             # Automatic context compaction before the provider window is full.
             self._maybe_compact_context(task)
 
-            action = self.plan_next_action(
-                task,
-                self.get_context(),
-                # The canonical target, parsed once at the top of run(). The
-                # fallback planner must never receive "scan: <url>" (D3).
-                target=initial_target,
-                **plan_kwargs,
+            observation_context = self.get_context()
+            action_id = (
+                self._decision_action_id(task, observation_context, iteration)
+                if self.engagement_id
+                else None
             )
+            replayed = (
+                self._replay_decision_checkpoint(action_id) if action_id else None
+            )
+            checkpoint_id = None
+            if replayed is not None:
+                action, checkpoint_id = replayed
+            else:
+                action = self.plan_next_action(
+                    task,
+                    observation_context,
+                    # The canonical target, parsed once at the top of run(). The
+                    # fallback planner must never receive "scan: <url>" (D3).
+                    target=initial_target,
+                    **plan_kwargs,
+                )
 
             if action is None:
                 logger.info("Agent: no more actions at iteration %d", iteration)
                 break
+
+            # Bind the chosen action to its stable retry identity before it is
+            # persisted/executed, so a retry at the same point can find it.
+            if action_id and checkpoint_id is None:
+                action.action_id = action_id
 
             # Record what the engine chose, as soon as it has chosen.
             #
@@ -3341,16 +3526,40 @@ Based on these findings, what capabilities should the next phase use?
                         reason,
                         self.engagement_id,
                     )
-                    # Run remaining phase tools deterministically before shutdown
+                    # Run remaining phase tools deterministically before
+                    # shutdown. They still go through the same scope validation
+                    # and bounded execution as any other action — a governance
+                    # stop is not an authorization bypass or a deadline escape.
                     for tool_name in self.PHASE_TOOLS.get(self._phase, []):
                         if (
-                            tool_name not in tried_tools
-                            and self.registry.get_tool(tool_name) is not None
+                            tool_name in tried_tools
+                            or self.registry.get_tool(tool_name) is None
                         ):
-                            result = self.registry.call(
-                                tool_name, target=initial_target
+                            continue
+                        if self.budget.stop_reason(cancelled=self._cancelled):
+                            self.last_budget_stop = self.budget.stop_reason(
+                                cancelled=self._cancelled
                             )
-                            results.append(result)
+                            break
+                        remainder_action = AgentAction(
+                            tool=tool_name,
+                            arguments={"target": initial_target},
+                            reasoning=f"Deterministic remainder: {tool_name}",
+                            source="deterministic",
+                        )
+                        if not self._validate_arguments(remainder_action):
+                            remainder_result = AgentResult(
+                                tool=tool_name,
+                                success=False,
+                                error=f"Blocked by scope validation: {tool_name}",
+                            )
+                        else:
+                            remainder_result = self._execute_with_recovery(
+                                remainder_action
+                            )
+                            self.budget.record_tool_call()
+                        tried_tools.add(tool_name)
+                        results.append(remainder_result)
                     break
 
             # Blocker 4/29 fix: Cost guard applies when Governance is NOT active.
@@ -3392,12 +3601,15 @@ Based on these findings, what capabilities should the next phase use?
             )
 
             # ── Persist DecisionCheckpoint for replay safety (Phase 2) ──
-            observation_context = self.get_context()
-            checkpoint_id = self._persist_decision_checkpoint(
-                action,
-                observation_context,
-                action.reasoning,
-            )
+            # A replayed checkpoint already has a durable row; only new
+            # decisions are inserted.
+            if checkpoint_id is None:
+                checkpoint_id = self._persist_decision_checkpoint(
+                    action,
+                    observation_context,
+                    action.reasoning,
+                    iteration=iteration,
+                )
 
             # Emit agent decision event for frontend reasoning feed
             try:

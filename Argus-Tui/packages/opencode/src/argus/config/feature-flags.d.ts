@@ -18,7 +18,8 @@ export declare enum Feature {
     DETERMINISTIC_FALLBACK = "deterministic_fallback",
     APPROVAL_GATES = "approval_gates",
     LLM_FINDING_ANALYSIS = "llm_finding_analysis",
-    ENCRYPTION_AT_REST = "encryption_at_rest"
+    ENCRYPTION_AT_REST = "encryption_at_rest",
+    SPEC_SELF_LEARNING = "spec_self_learning"
 }
 export declare class FeatureFlags implements IFeatureFlags {
     private flags;

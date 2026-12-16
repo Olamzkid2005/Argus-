@@ -249,6 +249,10 @@ def test_scenario1_bootstrap_reason_explore_end_to_end(cp, delegation):
     assert cp.graph.find_node_by_id(goal["id"])["state"] == "open"
     assert cp.bootstrap_row(engagement_id)["status"] == "concluded"
 
+    # The scripted timeout fences the worker until its process is healthy
+    # again; re-register it to model the next process heartbeat/tick.
+    cp.register_worker(runner.worker_id, sorted(runner.task_types))
+
     assert dispatcher.tick(engagement_id) == "reason"
     assert _counts(cp, engagement_id)["open_intents"] == 2
 

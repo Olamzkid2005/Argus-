@@ -1600,6 +1600,161 @@ def _darwin_argv(pid: int) -> list[str]:
     return argv
 
 
+def _authoritative_browser_scope(
+    engagement_id: str,
+) -> tuple[list[str], str] | None:
+    """Load the authoritative allowlist, or None when no authority is configured.
+
+    The TypeScript driver resolves the operator's scope and passes the result
+    to this process as JSON. That JSON is a *request*, not proof of authority:
+    a buggy or malicious driver could widen it. When an authoritative source is
+    available (the PostgreSQL engagement record when ``DATABASE_URL`` is set,
+    the local SQLite engagement record, or the operator environment allowlist),
+    the supervisor checks the requested allowlist against it before enforcing.
+
+    Returns ``(rules, source)``. Raises :class:`BrowserEgressFailed` when an
+    authoritative record exists but is unreadable, corrupt, or denies
+    everything — an authority failure must not silently fall back to trusting
+    the driver. ``None`` means no authority is configured at all (local unit
+    tests / development), preserving the explicit allowlist behaviour.
+    """
+    import os
+    import uuid
+
+    from tools.scope_config import parse_environment_allowlist
+
+    def rules_from_scope(scope: dict) -> list[str]:
+        domains = [str(item) for item in (scope.get("domains") or []) if str(item).strip()]
+        ranges = [str(item) for item in (scope.get("ipRanges") or []) if str(item).strip()]
+        return domains + ranges
+
+    from database.connection import local_mode_active
+
+    authority_configured = False
+    if local_mode_active():
+        authority_configured = True
+        db_path = os.getenv("ARGUS_LOCAL_DB", "").strip()
+        if not db_path:
+            raise BrowserEgressFailed(
+                "local mode is active but ARGUS_LOCAL_DB is not set; the engagement "
+                "scope cannot be verified, so the driver-supplied allowlist is refused"
+            )
+        try:
+            from database.sqlite_backend import SQLiteEngagementRepo
+
+            row = SQLiteEngagementRepo(db_path).find_by_id(str(engagement_id))
+        except Exception as exc:  # noqa: BLE001 - fail closed on unreadable authority
+            raise BrowserEgressFailed(
+                f"the local engagement scope for {engagement_id} could not be read: {exc}"
+            ) from exc
+        if row:
+            from tools.scope_config import parse_persisted_scope
+
+            raw = row.get("authorized_scope")
+            record = parse_persisted_scope(raw)
+            if record.denies:
+                raise BrowserEgressFailed(
+                    f"the engagement {engagement_id} has an unusable authorization record; "
+                    "refusing the driver-supplied browser allowlist"
+                )
+            if record.valid:
+                rules = rules_from_scope(record.scope)
+                if not rules:
+                    raise BrowserEgressFailed(
+                        f"the engagement {engagement_id} has no authorized scope for browser traffic"
+                    )
+                return rules, "local engagement record"
+    elif os.getenv("DATABASE_URL"):
+        authority_configured = True
+        try:
+            uuid.UUID(str(engagement_id))
+        except (ValueError, TypeError, AttributeError):
+            raise BrowserEgressFailed(
+                f"the engagement id {engagement_id!r} is not valid for the PostgreSQL "
+                "scope authority; refusing the driver-supplied browser allowlist"
+            ) from None
+        from tools.effective_scope import (
+            SOURCE_DENY_ALL,
+            SOURCE_ENVIRONMENT,
+            SOURCE_POSTGRES,
+            SOURCE_UNAVAILABLE,
+            SOURCE_UNSCOPED,
+            resolve_effective_scope,
+        )
+
+        effective = resolve_effective_scope(str(engagement_id))
+        if effective.source == SOURCE_UNAVAILABLE:
+            raise BrowserEgressFailed(
+                "the engagement authorization record could not be read: "
+                f"{effective.error or 'authority unavailable'}"
+            )
+        if effective.source == SOURCE_POSTGRES:
+            rules = rules_from_scope(effective.scope)
+            if not rules:
+                raise BrowserEgressFailed(
+                    f"the engagement {engagement_id} has no authorized scope for browser traffic"
+                )
+            return rules, "engagement record"
+        if effective.source == SOURCE_ENVIRONMENT:
+            rules = rules_from_scope(effective.scope)
+            if rules:
+                return rules, "operator allowlist"
+        if effective.source in (SOURCE_DENY_ALL, SOURCE_UNSCOPED):
+            raise BrowserEgressFailed(
+                f"the engagement {engagement_id} has no usable authorization for browser traffic "
+                f"(source: {effective.source})"
+            )
+
+    environment = parse_environment_allowlist()
+    rules = rules_from_scope(environment)
+    if rules:
+        return rules, "operator allowlist"
+    if authority_configured:
+        raise BrowserEgressFailed(
+            f"the engagement {engagement_id} has no authoritative scope record and no "
+            "operator allowlist; refusing the driver-supplied browser allowlist"
+        )
+    return None
+
+
+def enforce_requested_scope_authority(
+    engagement_id: str,
+    allowed_targets: list[str] | tuple[str, ...] | None,
+    blocked_targets: list[str] | tuple[str, ...] | None = None,
+) -> None:
+    """Refuse a driver-supplied allowlist wider than the authoritative scope."""
+    authority = _authoritative_browser_scope(engagement_id)
+    if authority is None:
+        return
+    rules, source = authority
+    from tools.scope_validator import authorize_target
+
+    for entry in allowed_targets or ():
+        text = str(entry).strip()
+        if not text:
+            continue
+        if "*" in text:
+            if not any(str(rule).strip().lower() == text.lower() for rule in rules):
+                raise BrowserEgressFailed(
+                    f"the driver requested browser target {text!r}, which is wider than "
+                    f"the authoritative scope ({source}); refusing the session"
+                )
+            continue
+        decision = authorize_target(
+            text,
+            None,
+            mode="allowlist",
+            allowed_targets=list(rules),
+            blocked_targets=list(blocked_targets or ()),
+            reject_internal=False,
+        )
+        if not decision.authorized:
+            raise BrowserEgressFailed(
+                f"the driver requested browser target {text!r}, which is not authorized by "
+                f"the authoritative scope ({source}): {decision.reason}"
+            )
+
+
 class BrowserEgressSupervisor:
     """Owns one confined browser launch: profile, proxy, boundary, attestation."""
 
@@ -1765,6 +1920,23 @@ class BrowserEgressSupervisor:
             raise BrowserEgressFailed(
                 "the browser boundary needs an explicit allowlist to enforce"
             )
+        # The request comes from the TypeScript driver. Cross-check it against
+        # the authoritative engagement/operator scope instead of trusting it.
+        try:
+            enforce_requested_scope_authority(
+                self.engagement_id,
+                self.allowed_targets,
+                self.blocked_targets,
+            )
+        except BrowserEgressFailed as exc:
+            state.set_failed(
+                str(exc),
+                engagement_id=self.engagement_id,
+                run_id=self.run_id,
+                slot_id=self.slot_id,
+                proxy_instance_id=self.proxy_instance_id,
+            )
+            raise
         if self._policy_expired():
             state.record_state(
                 state.BrowserEgressState(

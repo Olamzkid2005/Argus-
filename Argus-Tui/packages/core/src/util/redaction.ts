@@ -14,6 +14,30 @@ export * as Redaction from "./redaction"
 
 export const PLACEHOLDER = "__REDACTED__"
 
+/**
+ * Argus session references (`ses_` + the 26-character Identifier tail) are
+ * internal routing identifiers, not credentials. Persisted session parts carry
+ * them in tool metadata (for example a Task tool's `sessionId` for its child
+ * session), and redacting them breaks the UI that opens a subagent session.
+ * Only the exact internal shape is preserved; env-style SESSION_ID values are
+ * still redacted.
+ */
+const INTERNAL_SESSION_REFERENCE = /^ses_[0-9A-Za-z]{26}$/
+const SESSION_REFERENCE_KEY = /^(?:[Pp]arent)?[Ss]ession(?:Id|ID|_id)$/
+
+export function isInternalSessionReference(key: string, value: unknown): boolean {
+  return typeof value === "string" && INTERNAL_SESSION_REFERENCE.test(value) && SESSION_REFERENCE_KEY.test(key)
+}
+
+function scalarText(value: string): string {
+  if (value.length >= 2) {
+    const first = value[0]
+    const last = value[value.length - 1]
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) return value.slice(1, -1)
+  }
+  return value
+}
+
 /** Credential categories, used by redaction and by the historical audit scan. */
 export type SecretKind =
   | "private-key"
@@ -77,7 +101,9 @@ const RULES: ReadonlyArray<Rule> = [
     kind: "structured-credential",
     pattern: /((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,{}\[\]\s]+)/g,
     replacement: (match, prefix, value) => {
-      if (!isSensitiveKey(keyFromMember(prefix))) return match
+      const key = keyFromMember(prefix)
+      if (!isSensitiveKey(key)) return match
+      if (isInternalSessionReference(key, scalarText(value))) return match
       return prefix + maskValue(value)
     },
   },
@@ -161,6 +187,7 @@ const RULES: ReadonlyArray<Rule> = [
     replacement: (match, prefix, name, value) => {
       if (HEADER_KEYS.has(name.toLowerCase().replace(/[^a-z0-9]/g, ""))) return match
       if (!isSensitiveKey(name)) return match
+      if (isInternalSessionReference(name, scalarText(value))) return match
       return prefix + maskValue(value)
     },
   },
@@ -339,7 +366,12 @@ function redactAny(value: unknown, depth: number, seen: WeakSet<object>): unknow
     if (value instanceof Set) return new Set(Array.from(value, (item) => redactAny(item, depth + 1, seen)))
     const out: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(value)) {
-      out[key] = isSensitiveKey(key) && isScalar(item) ? PLACEHOLDER : redactAny(item, depth + 1, seen)
+      out[key] =
+      isSensitiveKey(key) && isScalar(item)
+        ? isInternalSessionReference(key, item)
+          ? item
+          : PLACEHOLDER
+        : redactAny(item, depth + 1, seen)
     }
     // Preserve JSON-visible fields exposed through toJSON (for example SDK
     // error bodies) without invoking the method on the caller's object.

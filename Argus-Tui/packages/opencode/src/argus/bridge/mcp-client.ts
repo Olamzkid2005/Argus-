@@ -9,6 +9,7 @@ import { WorkerSupervisor } from "./supervisor"
 import { ToolListingCache, toolListingKey } from "./tool-listing-cache"
 import { PROJECT_ROOT } from "../shared/path"
 import { scopeEnvironment } from "../shared/target-validator"
+import { workerFeatureEnvironment } from "../config/worker-env"
 import { StderrLineSplitter, stderrLevel } from "../shared/stderr-lines"
 
 interface PendingRequest {
@@ -425,7 +426,10 @@ export class WorkersBridge {
       // created here lives in this process's SQLite store rather than the
       // worker's table. Forward the operator's allowlist so a correctly scoped
       // run is not rejected tool-by-tool with "no authorized_scope configured".
-      env: { ...process.env, ...scopeEnvironment(this.target) },
+      // Feature toggles saved from /config (e.g. SPEC self-learning) are
+      // resolved to the worker's own ARGUS_FF_* variables here so the spawn
+      // honours the file even when the parent shell exported a different value.
+      env: { ...process.env, ...scopeEnvironment(this.target), ...workerFeatureEnvironment() },
     })
     this.process = child
     Log.Default.info("worker started", { pid: child.pid, python: this.pythonPath, target: this.target })
