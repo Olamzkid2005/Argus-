@@ -422,6 +422,7 @@ def test_assessment_orchestrator_propagates_checkpoint_failure(monkeypatch):
 
     monkeypatch.setattr("tools.assessment_orchestrator.get_mcp_server", lambda: _FakeMCP())
     monkeypatch.setattr("database.connection.local_mode_active", lambda: False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://test/test")
     monkeypatch.setattr("checkpoint_manager.CheckpointManager", _FailingCheckpoints)
 
     ctx = ToolContext(
@@ -436,3 +437,35 @@ def test_assessment_orchestrator_propagates_checkpoint_failure(monkeypatch):
     assert not any(item.get("success") for item in observed), (
         "the tool must not be observed as successful after its checkpoint failed"
     )
+
+
+
+def test_assessment_orchestrator_runs_without_configured_database(monkeypatch):
+    """No DATABASE_URL means no persistent checkpoints, not a phase failure."""
+    from tool_core.base import ToolContext
+    from tools.assessment_orchestrator import AssessmentOrchestrator
+
+    class _FakeMCP:
+        def handle_agent_init(self, params):
+            return {"session_id": "s-no-db", "plan": ["nuclei"]}
+
+        def call_tool(self, *args, **kwargs):
+            return {"isError": False, "meta": {"data": {"structured": []}}}
+
+        def handle_agent_observe(self, params):
+            return {}
+
+    monkeypatch.setattr("tools.assessment_orchestrator.get_mcp_server", lambda: _FakeMCP())
+    monkeypatch.setattr("database.connection.local_mode_active", lambda: False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("ARGUS_LOCAL_DB", raising=False)
+
+    ctx = ToolContext(
+        target="https://example.com",
+        engagement_id="test-123",
+        authorized_scope={"domains": ["example.com"]},
+    )
+    ctx._orchestrator_start_phase = "recon"
+    ctx._orchestrator_end_phase = "recon"
+    result = AssessmentOrchestrator().execute(ctx)
+    assert result.status.value == "success"

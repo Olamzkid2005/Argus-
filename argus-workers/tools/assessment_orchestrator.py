@@ -128,9 +128,16 @@ class AssessmentOrchestrator(AbstractTool):
 
                     _cp_mgr = SQLiteCheckpointManager(_local_db)
             else:
-                from checkpoint_manager import CheckpointManager
+                # PostgreSQL checkpoints need a configured database. Without
+                # one (unit/in-process tool calls, no DB-backed worker), run
+                # without persistent checkpoints instead of turning a missing
+                # DATABASE_URL into a hard failure before any tool executes.
+                import os as _os
 
-                _cp_mgr = CheckpointManager()
+                if _os.getenv("DATABASE_URL", "").strip():
+                    from checkpoint_manager import CheckpointManager
+
+                    _cp_mgr = CheckpointManager()
             if _cp_mgr is not None and ctx.engagement_id:
                 # Checkpoint retrieval is authoritative on resume. A read
                 # failure must not look like "nothing was completed" and
