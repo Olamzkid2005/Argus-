@@ -42,8 +42,17 @@ ENGAGEMENT = "eng-browser-boundary"
 
 @pytest.fixture(autouse=True)
 def _isolated_state_registry(tmp_path, monkeypatch):
-    """Every test gets its own session registry; never the operator's."""
+    """Every test gets its own session registry; never the operator's.
+
+    These tests exercise the local/SQLite-less authority path with synthetic
+    engagement ids. A developer's ``.env`` or a DB-enabled test run can export
+    ``DATABASE_URL``, which would switch the authority to PostgreSQL and reject
+    those ids; isolate that explicitly here as well as in conftest.
+    """
     monkeypatch.setenv("ARGUS_BROWSER_EGRESS_STATE_DIR", str(tmp_path / "egress-state"))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("ARGUS_LOCAL_MODE", raising=False)
+    monkeypatch.delenv("ARGUS_LOCAL_DB", raising=False)
 
 
 def _serve(handler):

@@ -398,8 +398,8 @@ def test_sqlite_tool_checkpoints_roundtrip_and_failure(tmp_path):
 
 def test_assessment_orchestrator_propagates_checkpoint_failure(monkeypatch):
     """A checkpoint write failure aborts the phase instead of being ignored."""
-    from tools.assessment_orchestrator import AssessmentOrchestrator
     from tool_core.base import ToolContext
+    from tools.assessment_orchestrator import AssessmentOrchestrator
 
     observed: list[dict] = []
 

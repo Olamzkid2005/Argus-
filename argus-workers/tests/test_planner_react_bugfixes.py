@@ -5,16 +5,14 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
-
+from agent.action_policy import action_signature
 from agent.agent_action import AgentAction
 from agent.agent_result import AgentResult
-from agent.action_policy import action_signature
 from agent.react_agent import ReActAgent
 from agent.session_store import ToolExecution
 from agent.tool_registry import ToolRegistry
-from models.recon_context import ReconContext
 from mcp_server import MCPServer, ToolDefinition
+from models.recon_context import ReconContext
 
 
 def _scan_registry():

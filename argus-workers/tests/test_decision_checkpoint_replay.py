@@ -136,6 +136,7 @@ class TestAgentDecisionReplay:
 
 def test_cmd_resume_auto_selects_postgres_when_database_url_is_set(monkeypatch):
     from types import SimpleNamespace
+
     from cli.cmd import resume as resume_cmd
 
     calls = []

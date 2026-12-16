@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **622**
+- Test modules on disk: **625**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -23,8 +23,8 @@ to the module total.
 
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
-| `orchestrator` | 93 | `make test-orchestrator` | `group_orchestrator` |
-| `agent` | 69 | `make test-agent` | `group_agent` |
+| `orchestrator` | 94 | `make test-orchestrator` | `group_orchestrator` |
+| `agent` | 70 | `make test-agent` | `group_agent` |
 | `swarm` | 11 | `make test-swarm` | `group_swarm` |
 | `workers` | 88 | `make test-workers` | `group_workers` |
 | `tools` | 130 | `make test-tools` | `group_tools` |
@@ -33,9 +33,9 @@ to the module total.
 | `intelligence` | 82 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 86 | `make test-scanning` | `group_scanning` |
-| `security` | 93 | `make test-security` | `group_security` |
+| `security` | 94 | `make test-security` | `group_security` |
 | `reporting` | 35 | `make test-reporting` | `group_reporting` |
-| `continuity` | 60 | `make test-continuity` | `group_continuity` |
+| `continuity` | 61 | `make test-continuity` | `group_continuity` |
 | `integration` | 34 | `make test-integration` | `group_integration` |
 | `e2e` | 13 | `make test-e2e` | `group_e2e` |
 
@@ -123,6 +123,7 @@ to the module total.
 - `tests/test_phases.py`
 - `tests/test_phases_state_machine_parity.py`
 - `tests/test_pipeline_router.py`
+- `tests/test_planner_react_bugfixes.py`
 - `tests/test_pre_gate.py`
 - `tests/test_shadow_mode.py`
 - `tests/test_source_validation_integrity.py`
@@ -165,6 +166,7 @@ to the module total.
 - `tests/test_coordinator.py`
 - `tests/test_custom_models.py`
 - `tests/test_decision_checkpoint.py`
+- `tests/test_decision_checkpoint_replay.py`
 - `tests/test_egress_adversarial.py`
 - `tests/test_engagement_closeout.py`
 - `tests/test_engagement_observations.py`
@@ -778,6 +780,7 @@ to the module total.
 - `tests/test_browser_netns.py`
 - `tests/test_browser_orphan.py`
 - `tests/test_browser_scope.py`
+- `tests/test_browser_scope_authority.py`
 - `tests/test_browser_slots.py`
 - `tests/test_chain_exploit_redaction.py`
 - `tests/test_dual_auth_scanner.py`
@@ -900,6 +903,7 @@ to the module total.
 - `tests/test_continuity_contracts.py`
 - `tests/test_continuity_lifecycle.py`
 - `tests/test_decision_checkpoint.py`
+- `tests/test_decision_checkpoint_replay.py`
 - `tests/test_egress_crash_recovery.py`
 - `tests/test_engagement_budget.py`
 - `tests/test_engagement_closeout.py`

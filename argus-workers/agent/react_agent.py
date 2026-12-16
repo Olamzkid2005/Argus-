@@ -1762,7 +1762,6 @@ class ReActAgent:
         # Validate target is not internal/SSRF target AND is in engagement scope
         # (SSOT: ScopeValidator). Consolidated from the inline IP/hostname check
         # that was duplicated from tools/scope_validator.py into this method.
-        from urllib.parse import urlparse
 
         _target_params = ["target", "url", "host", "hostname", "domain", "endpoint"]
         _requested_targets = [
