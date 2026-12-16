@@ -1509,31 +1509,33 @@ class TestProductionDrainAndFlags:
             (engagement_one,),
         )[0][0] >= 1
 
-    def test_flags_default_off_and_reject_typos(self, monkeypatch):
+    def test_flags_default_on_and_reject_typos(self, monkeypatch):
         for env_name in orchestration_flags.FLAG_ENV_NAMES.values():
             monkeypatch.delenv(env_name, raising=False)
-        assert orchestration_flags.graph_exploration_mode() == "off"
-        assert orchestration_flags.orchestration_mode() == "off"
-        assert orchestration_flags.legacy_rollback_enabled() is True
+        assert orchestration_flags.graph_exploration_mode() == "on"
+        assert orchestration_flags.orchestration_mode() == "on"
+        assert orchestration_flags.legacy_rollback_enabled() is False
+        assert orchestration_flags.planner_loop_enabled() is True
 
         monkeypatch.setenv("ARGUS_GRAPH_EXPLORATION", "yes-please")
         with pytest.raises(ValueError):
             orchestration_flags.graph_exploration_mode()
 
         monkeypatch.setenv("ARGUS_GRAPH_EXPLORATION", "shadow")
-        # The master switch is still off, so the loop does not run yet.
-        assert orchestration_flags.planner_loop_enabled() is False
-
-        monkeypatch.setenv("ARGUS_ORCHESTRATION_V2", "on")
         assert orchestration_flags.effective_mode() == "shadow"
         assert orchestration_flags.planner_loop_enabled() is True
+
+        monkeypatch.setenv("ARGUS_ORCHESTRATION_V2", "off")
+        assert orchestration_flags.effective_mode() == "off"
+        assert orchestration_flags.planner_loop_enabled() is False
+        assert orchestration_flags.legacy_rollback_enabled() is True
 
     def test_shipped_deployment_config_turns_the_loop_on(self):
         """A normal deployment must not need an operator to discover the flags.
 
-        The unset fallback in ``flags.py`` is deliberately ``off`` (per-process
-        rollback), so the deployment configuration is what enables the loop.
-        Without this the drain task is registered but permanently a no-op.
+        The code default and the shipped deployment configuration both enable
+        the loop, so the registered 15-second drain actually does work instead
+        of being a permanent no-op.
         """
         import yaml
 

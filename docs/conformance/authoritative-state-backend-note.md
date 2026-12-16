@@ -346,15 +346,16 @@ rejection (`TestTenantBoundary`).
   while recording one turn and consuming the burst; `off` wrote nothing and
   left the rows queued; flipping back to `on` consumed the same queued rows
   without any data repair.
-- **The deployment turns the loop on (A5).** The unset fallback in `flags.py`
-  stays `off` because it is the per-process rollback switch, but the shipped
-  deployment configuration — `docker-compose.yml` (worker and `celery-beat`),
-  `.env.example` and `start-argus.sh` — sets `ARGUS_ORCHESTRATION_V2=on` and
-  `ARGUS_GRAPH_EXPLORATION=on`, so the registered 15-second drain actually does
-  work in a normal deployment instead of being a permanent no-op. A disabled
-  drain logs the resolved flag values and the variables to set, and
-  `mode_report()` exposes the same resolution for support. Shadow remains the
-  documented first step for an existing deployment.
+- **The deployment turns the loop on (A5).** `flags.py` defaults
+  `ARGUS_ORCHESTRATION_V2` and `ARGUS_GRAPH_EXPLORATION` to `on`, and the
+  shipped deployment configuration — `docker-compose.yml` (worker and
+  `celery-beat`), `.env.example` and `start-argus.sh` — sets the same values,
+  so the registered 15-second drain actually does work in a normal deployment
+  instead of being a permanent no-op. An explicit `off` (or `shadow`) still
+  acts as the per-process rollback; a disabled drain logs the resolved flag
+  values and the variables to set, and `mode_report()` exposes the same
+  resolution for support. Shadow remains the documented first step for an
+  existing deployment.
 
 ## 7. What is still open after this note
 

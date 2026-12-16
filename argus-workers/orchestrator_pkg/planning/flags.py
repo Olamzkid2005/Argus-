@@ -5,14 +5,14 @@ V2 orchestration feature flags and shadow mode (A5).
 ``ARGUS_HIERARCHICAL_DELEGATION`` and ``ARGUS_FACT_INTENT_PROTOCOL`` each accept
 ``off``, ``shadow`` or ``on``.
 
-**Defaults.** A deployment is expected to run the planner loop, so the shipped
-deployment configuration (``docker-compose.yml``, ``.env.example``,
-``start-argus.sh``) sets ``ARGUS_ORCHESTRATION_V2=on`` and
-``ARGUS_GRAPH_EXPLORATION=on``. The unset fallback in this module is ``off``
-on purpose: it is the per-process rollback switch, so a process started
-without the deployment config (a library import, a test, a one-off worker) can
-never mutate a live graph by accident. An unset flag therefore means "this
-process was not configured to run the loop", not "the loop is unshipped".
+**Defaults.** The graph planner loop is on by default in code: with the
+environment unset, ``ARGUS_ORCHESTRATION_V2`` and ``ARGUS_GRAPH_EXPLORATION``
+resolve to ``on``. A deployment can still roll back per process by setting
+either to ``shadow`` (record only) or ``off``; the shipped deployment
+configuration (``docker-compose.yml``, ``.env.example``, ``start-argus.sh``)
+sets the same values so the environment and the code agree. The other two
+flags — ``ARGUS_HIERARCHICAL_DELEGATION`` and ``ARGUS_FACT_INTENT_PROTOCOL`` —
+default to ``off``.
 
 ``shadow`` may read the graph and record planning turns and proposals, but it
 must not persist graph facts or dispatch new work; use it to compare the loop
@@ -38,11 +38,20 @@ FLAG_ENV_NAMES = {
     "fact_intent_protocol": "ARGUS_FACT_INTENT_PROTOCOL",
 }
 
+#: Unset fallback per flag. The planner loop (orchestration + graph exploration)
+#: is on by default in code; the other two switches remain opt-in.
+DEFAULT_MODES = {
+    "orchestration": "on",
+    "graph_exploration": "on",
+    "hierarchical_delegation": "off",
+    "fact_intent_protocol": "off",
+}
 
-def parse_mode(value: str | None, *, name: str = "flag") -> str:
+
+def parse_mode(value: str | None, *, name: str = "flag", default: str = "off") -> str:
     """Parse one flag value, rejecting typos instead of silently disabling."""
     if value is None or value == "":
-        return "off"
+        return default
     mode = value.strip().lower()
     if mode not in MODES:
         raise ValueError(
@@ -52,11 +61,15 @@ def parse_mode(value: str | None, *, name: str = "flag") -> str:
 
 
 def flag_mode(flag: str) -> str:
-    """Return the current mode for a named flag (default ``off``)."""
+    """Return the current mode for a named flag (default per ``DEFAULT_MODES``)."""
     env_name = FLAG_ENV_NAMES.get(flag)
     if env_name is None:
         raise KeyError(f"unknown orchestration flag: {flag}")
-    return parse_mode(os.getenv(env_name), name=env_name)
+    return parse_mode(
+        os.getenv(env_name),
+        name=env_name,
+        default=DEFAULT_MODES.get(flag, "off"),
+    )
 
 
 def graph_exploration_mode() -> str:
