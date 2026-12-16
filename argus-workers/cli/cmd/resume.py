@@ -24,8 +24,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
         argus resume <engagement_id> --db assessments.db
     """
     engagement_id = args.engagement_id
-    if getattr(args, "postgres", False):
-        if getattr(args, "local", False) or getattr(args, "db", None):
+    local_requested = bool(getattr(args, "local", False) or getattr(args, "db", None))
+    if getattr(args, "postgres", False) or (
+        not local_requested and bool(os.getenv("DATABASE_URL"))
+    ):
+        if getattr(args, "postgres", False) and local_requested:
             logger.error("--postgres cannot be combined with --local or --db")
             return 1
         return _cmd_resume_postgres(args)
@@ -208,7 +211,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
 def _cmd_resume_postgres(args: argparse.Namespace) -> int:
     """Resume a PostgreSQL-backed engagement through the shared resume service."""
     if not os.getenv("DATABASE_URL"):
-        logger.error("DATABASE_URL is required for --postgres resume")
+        logger.error("DATABASE_URL is required for PostgreSQL resume")
         return 1
 
     from checkpoint_manager import CheckpointManager
@@ -222,10 +225,11 @@ def _cmd_resume_postgres(args: argparse.Namespace) -> int:
     )
 
     engagement_id = args.engagement_id
+    cp_mgr = CheckpointManager()
     service = PostgresEngagementResumeService(
         engagement_repo=EngagementRepository(),
         finding_repo=FindingRepository(),
-        checkpoint_manager=CheckpointManager(),
+        checkpoint_manager=cp_mgr,
     )
     try:
         state = service.resume(engagement_id)
@@ -243,7 +247,6 @@ def _cmd_resume_postgres(args: argparse.Namespace) -> int:
 
     from orchestrator_pkg.orchestrator import Orchestrator
 
-    cp_mgr = CheckpointManager()
     eng_repo = EngagementRepository()
     finding_repo = FindingRepository()
     target = state.target

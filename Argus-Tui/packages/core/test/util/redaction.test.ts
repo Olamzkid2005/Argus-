@@ -151,6 +151,31 @@ describe("redactValue", () => {
   })
 })
 
+describe("internal session references", () => {
+  const sessionId = "ses_0123456789abcdefghijklmnop"
+
+  test("keeps Argus session references in structured tool metadata", () => {
+    const input = {
+      parentSessionId: sessionId,
+      sessionId: sessionId,
+      model: { modelID: "m", providerID: "p" },
+    }
+    expect(redactValue(input)).toEqual(input)
+  })
+
+  test("keeps session references in JSON and assignment text", () => {
+    expect(redactText(`{"sessionId":"${sessionId}"}`)).toBe(`{"sessionId":"${sessionId}"}`)
+    expect(redactText(`sessionID=${sessionId}`)).toBe(`sessionID=${sessionId}`)
+  })
+
+  test("still redacts env-style SESSION_ID values that are not internal references", () => {
+    expect(redactValue({ SESSION_ID: "synthetic-opaque" })).toEqual({ SESSION_ID: "__REDACTED__" })
+    expect(redactText("SESSION_ID=synthetic-value")).toBe("SESSION_ID=__REDACTED__")
+    // A value that only looks similar to an internal id is still redacted.
+    expect(redactText(`SESSION_ID=${sessionId}`)).toBe("SESSION_ID=__REDACTED__")
+  })
+})
+
 describe("JSON-shaped content", () => {
   test("masks quoted JSON credential members and keeps the document shape", () => {
     expect(redactText('{"password":"synthetic-secret"}')).toBe('{"password":"__REDACTED__"}')

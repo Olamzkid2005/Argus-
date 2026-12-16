@@ -85,6 +85,13 @@ export interface SettingDefinition {
    * CLI). Returns undefined when no override is present.
    */
   env?: () => { value: string; source: ConfigSource } | undefined
+  /**
+   * Value used when no file or explicit env/CLI override sets the setting.
+   * Lets a legacy runtime flag (for example a worker's ARGUS_FF_* variable)
+   * seed the effective value without making the row read-only, so saving a
+   * config file value still overrides it.
+   */
+  fallback?: () => string | undefined
   /** A change to this value can weaken target-scope enforcement. */
   securitySensitive?: boolean
   /** When the change takes effect in the running process. */
@@ -171,6 +178,18 @@ function targetListEnv(name: string): { value: string; source: ConfigSource } | 
 }
 
 /**
+ * The worker's own SPEC switch, read as a default when no config file or
+ * ARGUS_FEATURE_* override decides. A deployment that already enables SPEC
+ * through ARGUS_FF_SPEC_SELF_LEARNING keeps that behaviour on upgrade, while
+ * a value saved from /config still wins.
+ */
+function specWorkerFlagFallback(): string | undefined {
+  const raw = process.env["ARGUS_FF_SPEC_SELF_LEARNING"]?.trim().toLowerCase()
+  if (!raw) return undefined
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on" ? "true" : "false"
+}
+
+/**
  * Every editable setting, in display order within each category.
  *
  * Only entries with a real runtime consumer belong here. `workflow_registry`,
@@ -183,6 +202,17 @@ function targetListEnv(name: string): { value: string; source: ConfigSource } | 
  * The remaining entries mirror the fields of ArgusConfigSchema.
  */
 export const SETTINGS: SettingDefinition[] = [
+  {
+    id: `features.${Feature.SPEC_SELF_LEARNING}`,
+    category: "SPEC",
+    label: "SPEC self-learning",
+    description: "Learn reusable procedures from verified engagements and recall them in later runs",
+    choices: ENABLED_DISABLED,
+    defaultValue: "false",
+    env: featureEnv(Feature.SPEC_SELF_LEARNING),
+    fallback: specWorkerFlagFallback,
+    effect: "next-engagement",
+  },
   {
     id: `features.${Feature.LLM_FINDING_ANALYSIS}`,
     category: "FEATURES",
@@ -317,7 +347,7 @@ export const SETTINGS: SettingDefinition[] = [
 ]
 
 /** Overlay categories in display order. */
-export const SETTING_CATEGORIES = ["FEATURES", "EVIDENCE", "SECURITY", "STORAGE"] as const
+export const SETTING_CATEGORIES = ["SPEC", "FEATURES", "EVIDENCE", "SECURITY", "STORAGE"] as const
 
 /** Settings that hold a free-form comma-separated list rather than fixed choices. */
 export function isListSetting(setting: SettingDefinition): boolean {
@@ -413,7 +443,12 @@ export function resolveSetting(
       return { value: projectValue, source: "project", inheritedSource: userValue !== undefined ? "user" : "default" }
     }
     if (userValue !== undefined) return { value: userValue, source: "user", inheritedSource: "default" }
-    return { value: setting.defaultValue, source: "default", inheritedSource: "default" }
+    const fallback = setting.fallback?.()
+    return {
+      value: fallback ?? setting.defaultValue,
+      source: "default",
+      inheritedSource: "default",
+    }
   })()
 
   const override = setting.env?.()

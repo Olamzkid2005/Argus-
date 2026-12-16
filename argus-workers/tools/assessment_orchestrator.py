@@ -68,6 +68,7 @@ class AssessmentOrchestrator(AbstractTool):
 
         phase_results: dict[str, list[dict[str, Any]]] = {}
         mcp = get_mcp_server()
+        _cp_mgr = None
 
         for phase in planned_phases:
             builder.info(
@@ -111,14 +112,32 @@ class AssessmentOrchestrator(AbstractTool):
                     )
 
             # Phase 4.1.1: Checkpoint manager for mid-phase tool-level checkpointing
-            try:
+            _cp_mgr = None
+            _completed_tools: list[str] = []
+            from database.connection import local_mode_active
+
+            if local_mode_active():
+                # Local mode keeps its state in SQLite. Use the same tool
+                # checkpoint contract so an interrupted local engagement
+                # resumes without repeating completed tools.
+                import os as _os
+
+                _local_db = _os.getenv("ARGUS_LOCAL_DB", "")
+                if _local_db:
+                    from database.sqlite_checkpoint import SQLiteCheckpointManager
+
+                    _cp_mgr = SQLiteCheckpointManager(_local_db)
+            else:
                 from checkpoint_manager import CheckpointManager
+
                 _cp_mgr = CheckpointManager()
-                # Query completed tools for this phase (if resuming)
-                _completed_tools = _cp_mgr.get_completed_tools(ctx.engagement_id, phase) if ctx.engagement_id else []
-            except Exception:
-                _cp_mgr = None
-                _completed_tools = []
+            if _cp_mgr is not None and ctx.engagement_id:
+                # Checkpoint retrieval is authoritative on resume. A read
+                # failure must not look like "nothing was completed" and
+                # re-run every tool; let the persistence error surface.
+                _completed_tools = _cp_mgr.get_completed_tools(
+                    ctx.engagement_id, phase
+                )
 
             phase_tool_results = []
             for tool_name in tool_order:
@@ -137,14 +156,26 @@ class AssessmentOrchestrator(AbstractTool):
                     )
                     phase_tool_results.append(tool_result)
 
-                    # Phase 4.1.2: Save checkpoint after each successful tool execution
+                    # Phase 4.1.2: Save checkpoint after each successful tool execution.
+                    # A failed write is not a valid checkpoint: it propagates as
+                    # a phase failure instead of being silently discarded.
                     if _cp_mgr and ctx.engagement_id and tool_result.get("isError", False) is False:
-                        _cp_mgr.save_tool_checkpoint(
-                            ctx.engagement_id,
-                            phase,
-                            tool_name,
-                            {"status": "completed", "tool": tool_name, "phase": phase},
-                        )
+                        try:
+                            _cp_mgr.save_tool_checkpoint(
+                                ctx.engagement_id,
+                                phase,
+                                tool_name,
+                                {"status": "completed", "tool": tool_name, "phase": phase},
+                            )
+                        except Exception as checkpoint_err:
+                            logger.error(
+                                "Tool checkpoint failed for %s/%s/%s; aborting phase: %s",
+                                ctx.engagement_id,
+                                phase,
+                                tool_name,
+                                checkpoint_err,
+                            )
+                            raise
 
                     # Emit via builder
                     if tool_result.get("meta", {}).get("data", {}).get("structured"):
@@ -173,6 +204,10 @@ class AssessmentOrchestrator(AbstractTool):
                         }
                     )
                 except Exception as tool_err:
+                    from runtime.checkpoint_integrity import CheckpointPersistenceError
+
+                    if isinstance(tool_err, CheckpointPersistenceError):
+                        raise
                     logger.warning(
                         "Tool %s failed in phase %s: %s", tool_name, phase, tool_err
                     )
@@ -244,4 +279,9 @@ class AssessmentOrchestrator(AbstractTool):
         result.findings_count = len(builder.findings)
         result.status = ToolStatus.SUCCESS
         result.mark_finished()
+        # Close a local SQLite checkpoint connection so repeated tool calls
+        # do not leak file descriptors. PostgreSQL releases per operation.
+        close = getattr(_cp_mgr, "close", None)
+        if callable(close):
+            close()
         return result

@@ -18,7 +18,13 @@ import { ConfigDialog } from "../../../../src/argus/tui/config-dialog"
 import { setConfigPaths } from "../../../../src/argus/config/paths"
 
 let dir: string
-let previous: { data?: string; home?: string; scope?: string }
+let previous: {
+  data?: string
+  home?: string
+  scope?: string
+  specWorkerFlag?: string
+  specFeatureFlag?: string
+}
 
 const USER_CONFIG = () => join(dir, "argus-data", "config.yaml")
 const PROJECT_CONFIG = () => join(dir, "project", "argus.config.yaml")
@@ -28,7 +34,13 @@ beforeEach(() => {
   // symlink, and the config writer (correctly) refuses symlinked paths.
   dir = realpathSync(mkdtempSync(join(tmpdir(), "argus-config-dialog-")))
   mkdirSync(join(dir, "project"), { recursive: true })
-  previous = { data: process.env.ARGUS_DATA_DIR, home: process.env.HOME, scope: process.env.ARGUS_SCOPE_MODE }
+  previous = {
+    data: process.env.ARGUS_DATA_DIR,
+    home: process.env.HOME,
+    scope: process.env.ARGUS_SCOPE_MODE,
+    specWorkerFlag: process.env.ARGUS_FF_SPEC_SELF_LEARNING,
+    specFeatureFlag: process.env.ARGUS_FEATURE_SPEC_SELF_LEARNING,
+  }
   process.env.ARGUS_DATA_DIR = join(dir, "argus-data")
   process.env.HOME = join(dir, "home")
   delete process.env.ARGUS_SCOPE_MODE
@@ -41,6 +53,8 @@ afterEach(() => {
     ["ARGUS_DATA_DIR", previous.data],
     ["HOME", previous.home],
     ["ARGUS_SCOPE_MODE", previous.scope],
+    ["ARGUS_FF_SPEC_SELF_LEARNING", previous.specWorkerFlag],
+    ["ARGUS_FEATURE_SPEC_SELF_LEARNING", previous.specFeatureFlag],
   ] as const) {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
@@ -127,6 +141,8 @@ describe("ConfigDialog", () => {
     try {
       const frame = app.captureCharFrame()
       expect(frame).toContain("ARGUS CONFIGURATION")
+      expect(frame).toContain("SPEC")
+      expect(frame).toContain("SPEC self-learning")
       expect(frame).toContain("FEATURES")
       expect(frame).toContain("LLM finding analysis")
       expect(frame).toContain("DEFAULT")
@@ -176,6 +192,8 @@ describe("ConfigDialog", () => {
   test("down moves the selection to the next setting", async () => {
     const app = await mountDialog()
     try {
+      expect(app.captureCharFrame()).toContain("> SPEC self-learning")
+      await press(app, "ARROW_DOWN")
       expect(app.captureCharFrame()).toContain("> LLM finding analysis")
       await press(app, "ARROW_DOWN")
       expect(app.captureCharFrame()).toContain("> Deterministic fallback")
@@ -185,7 +203,7 @@ describe("ConfigDialog", () => {
   })
 
   test("Tab previews the next value without writing the file", async () => {
-    const app = await mountDialog()
+    const app = await mountDialog("llm finding")
     try {
       await press(app, "TAB")
       const frame = app.captureCharFrame()
@@ -198,7 +216,7 @@ describe("ConfigDialog", () => {
   })
 
   test("Shift+Tab cycles backwards", async () => {
-    const app = await mountDialog()
+    const app = await mountDialog("llm finding")
     try {
       await press(app, "TAB", 2)
       expect(app.captureCharFrame()).toContain("[ON*]")
@@ -211,7 +229,7 @@ describe("ConfigDialog", () => {
   })
 
   test("Enter persists the pending value to the user config", async () => {
-    const app = await mountDialog()
+    const app = await mountDialog("llm finding")
     try {
       await press(app, "TAB")
       app.mockInput.pressEnter()
@@ -225,7 +243,7 @@ describe("ConfigDialog", () => {
   })
 
   test("Esc discards an uncommitted change", async () => {
-    const app = await mountDialog()
+    const app = await mountDialog("llm finding")
     try {
       await press(app, "TAB")
       expect(app.captureCharFrame()).toContain("[OFF*]")
@@ -267,7 +285,7 @@ describe("ConfigDialog", () => {
   })
 
   test("scope can be switched to project with ctrl+right", async () => {
-    const app = await mountDialog()
+    const app = await mountDialog("llm finding")
     try {
       app.mockInput.pressKey("ARROW_RIGHT", { ctrl: true })
       await settle(app)
@@ -341,6 +359,43 @@ describe("ConfigDialog", () => {
       spy.mockRestore()
     }
   }, 20000)
+
+  test("SPEC self-learning can be turned on and saved from the overlay", async () => {
+    const app = await mountDialog("spec")
+    try {
+      const frame = app.captureCharFrame()
+      expect(frame).toContain("SPEC")
+      expect(frame).toContain("> SPEC self-learning")
+      expect(frame).toContain("DISABLED")
+      await press(app, "TAB")
+      expect(app.captureCharFrame()).toContain("[ENABLED*]")
+      app.mockInput.pressEnter()
+      await settle(app, "Saved ✓")
+      expect(parse(readFileSync(USER_CONFIG(), "utf-8")).features.spec_self_learning).toBe(true)
+      expect(app.captureCharFrame()).toContain("Saved ✓")
+    } finally {
+      app.cleanup()
+    }
+  })
+
+  test("SPEC self-learning can be turned off over the inherited worker flag", async () => {
+    process.env.ARGUS_FF_SPEC_SELF_LEARNING = "1"
+    const app = await mountDialog("spec")
+    try {
+      // The worker flag seeds the value, but the row stays editable because a
+      // saved config file value overrides it.
+      expect(app.captureCharFrame()).toContain("ENABLED")
+      expect(app.captureCharFrame()).not.toContain("ENVIRONMENT")
+      await press(app, "TAB")
+      expect(app.captureCharFrame()).toContain("[DISABLED*]")
+      app.mockInput.pressEnter()
+      await settle(app, "Saved ✓")
+      expect(parse(readFileSync(USER_CONFIG(), "utf-8")).features.spec_self_learning).toBe(false)
+    } finally {
+      app.cleanup()
+      delete process.env.ARGUS_FF_SPEC_SELF_LEARNING
+    }
+  })
 
   test("Esc cancels a list edit without writing", async () => {
     const app = await mountDialog("allowed targets")

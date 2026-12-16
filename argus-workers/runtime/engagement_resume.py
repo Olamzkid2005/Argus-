@@ -538,8 +538,10 @@ class PostgresEngagementResumeService:
 
             evidence_checker = default_evidence_checker()
         try:
-            checkpoint = cp_mgr.load_latest_phase_checkpoint(
-                engagement_id, evidence_checker=evidence_checker
+            resume_view = cp_mgr.resume_from_checkpoint(
+                engagement_id,
+                evidence_checker=evidence_checker,
+                allow_terminal=True,
             )
             checkpoint_rows = cp_mgr.list_checkpoints(engagement_id)
         except Exception as exc:  # noqa: BLE001 - checkpoint authority failure
@@ -547,11 +549,12 @@ class PostgresEngagementResumeService:
                 f"checkpoints for {engagement_id} could not be loaded: {exc}",
                 code="checkpoint_load_failed",
             ) from exc
-        if not checkpoint:
+        if not resume_view:
             raise ResumeRefused(
                 f"no phase checkpoint recorded for engagement {engagement_id}",
                 code="no_checkpoint",
             )
+        checkpoint = resume_view["checkpoint"]
 
         checkpoint_data = _json_dict(checkpoint.get("data"))
         checkpoint_phase = str(checkpoint.get("phase") or "")

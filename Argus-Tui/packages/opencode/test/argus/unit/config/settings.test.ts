@@ -99,6 +99,41 @@ describe("settings registry", () => {
     }
   })
 
+  it("exposes SPEC self-learning and reads the worker flag as an editable default", () => {
+    process.env["ARGUS_FF_SPEC_SELF_LEARNING"] = "1"
+    try {
+      const resolved = resolveSetting(setting("features.spec_self_learning"), paths())
+      expect(resolved).toEqual({ value: "true", source: "default", inheritedSource: "default" })
+      expect(isReadOnlyInScope(resolved)).toBe(false)
+    } finally {
+      delete process.env["ARGUS_FF_SPEC_SELF_LEARNING"]
+    }
+  })
+
+  it("a saved SPEC setting overrides the inherited worker flag", () => {
+    process.env["ARGUS_FF_SPEC_SELF_LEARNING"] = "1"
+    writeUser("features:\n  spec_self_learning: false\n")
+    try {
+      const resolved = resolveSetting(setting("features.spec_self_learning"), paths())
+      expect(resolved.value).toBe("false")
+      expect(resolved.source).toBe("user")
+    } finally {
+      delete process.env["ARGUS_FF_SPEC_SELF_LEARNING"]
+    }
+  })
+
+  it("an explicit ARGUS_FEATURE_* override wins over the saved SPEC setting", () => {
+    writeProject("features:\n  spec_self_learning: false\n")
+    process.env["ARGUS_FEATURE_SPEC_SELF_LEARNING"] = "true"
+    try {
+      const resolved = resolveSetting(setting("features.spec_self_learning"), paths())
+      expect(resolved.value).toBe("true")
+      expect(resolved.source).toBe("environment")
+    } finally {
+      delete process.env["ARGUS_FEATURE_SPEC_SELF_LEARNING"]
+    }
+  })
+
   it("shows a feature flag spelled as its enum value", () => {
     writeProject("features:\n  approval_gates: false\n")
     const resolved = resolveSetting(setting("features.approval_gates"), paths())
@@ -159,6 +194,13 @@ describe("writeSetting", () => {
     const parsed = parse(readFileSync(paths().project, "utf-8"))
     expect(parsed.storage.encryption.enabled).toBe(false)
     expect(parsed.features.workflow_registry).toBe(true)
+  })
+
+  it("writes the SPEC setting as a boolean feature flag", () => {
+    writeSetting(setting("features.spec_self_learning"), "project", "true", paths().project)
+    const parsed = parse(readFileSync(paths().project, "utf-8"))
+    expect(parsed.features.spec_self_learning).toBe(true)
+    expect(verifyWritten(setting("features.spec_self_learning"), "project", "true", paths().project)).toBe(true)
   })
 
   it("writes numbers as numbers and lists as lists", () => {

@@ -59,6 +59,8 @@ def _apply_local_mode(local: bool, db_path: str) -> str:
             db_dir.mkdir(parents=True, exist_ok=True)
             db_path = str(db_dir / "assessments.db")
         logger.info("Local mode: assessments use SQLite at %s", db_path)
+    if db_path and db_path != ":memory:":
+        os.environ["ARGUS_LOCAL_DB"] = str(db_path)
     return db_path or ":memory:"
 
 
@@ -93,6 +95,8 @@ def _get_orchestrator(
 
     # Override repos with SQLite backends
     if db_path:
+        if db_path != ":memory:":
+            os.environ["ARGUS_LOCAL_DB"] = str(db_path)
         eng_repo, finding_repo = _setup_local_mode(db_path)
         orch.engagement_repo = eng_repo
         orch.finding_repo = finding_repo

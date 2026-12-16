@@ -325,3 +325,114 @@ def test_postgres_phase_checkpoint_requires_available_evidence(pg_url, monkeypat
     assert exc.value.state == "evidence_unavailable"
     with pytest.raises(CheckpointIntegrityError):
         manager.get_resume_plan(engagement_id)
+
+
+# ── Tool checkpoint failure contract ────────────────────────────────
+
+
+def test_postgres_save_tool_checkpoint_failure_raises_and_rolls_back():
+    """A failed tool checkpoint is loud and never returns a fake success."""
+    from checkpoint_manager import CheckpointManager
+
+    mock_conn = MagicMock()
+    mock_cursor = MagicMock()
+    mock_cursor.execute.side_effect = RuntimeError("database connection lost")
+    mock_conn.cursor.return_value = mock_cursor
+    mock_db = MagicMock()
+    mock_db.get_connection.return_value = mock_conn
+    manager = CheckpointManager("postgresql://test/test")
+    with (
+        patch("checkpoint_manager.get_db", return_value=mock_db),
+        pytest.raises(CheckpointPersistenceError, match="Failed to save tool checkpoint"),
+    ):
+        manager.save_tool_checkpoint("ENG-1", "scan", "nuclei", {"status": "done"})
+    mock_conn.rollback.assert_called_once()
+
+
+def test_postgres_save_tool_checkpoint_validates_identity():
+    from checkpoint_manager import CheckpointManager
+
+    manager = CheckpointManager("postgresql://test/test")
+    with pytest.raises(ValueError, match="engagement_id"):
+        manager.save_tool_checkpoint("", "scan", "nuclei", {})
+    with pytest.raises(ValueError, match="phase"):
+        manager.save_tool_checkpoint("ENG-1", "", "nuclei", {})
+    with pytest.raises(ValueError, match="tool_name"):
+        manager.save_tool_checkpoint("ENG-1", "scan", "", {})
+
+
+def test_postgres_completed_tools_read_failure_is_not_empty_success():
+    from checkpoint_manager import CheckpointManager
+
+    mock_conn = MagicMock()
+    mock_cursor = MagicMock()
+    mock_cursor.execute.side_effect = RuntimeError("database unavailable")
+    mock_conn.cursor.return_value = mock_cursor
+    mock_db = MagicMock()
+    mock_db.get_connection.return_value = mock_conn
+    manager = CheckpointManager("postgresql://test/test")
+    with (
+        patch("checkpoint_manager.get_db", return_value=mock_db),
+        pytest.raises(CheckpointPersistenceError, match="Failed to read completed tools"),
+    ):
+        manager.get_completed_tools("ENG-1", "scan")
+
+
+def test_sqlite_tool_checkpoints_roundtrip_and_failure(tmp_path):
+    mgr = SQLiteCheckpointManager(str(tmp_path / "tool.db"))
+    try:
+        first = mgr.save_tool_checkpoint("eng-1", "scan", "nuclei", {"status": "done"})
+        mgr.save_tool_checkpoint("eng-1", "scan", "nuclei", {"status": "done"})
+        mgr.save_tool_checkpoint("eng-1", "scan", "sqlmap", {"status": "done"})
+        assert first
+        assert mgr.get_completed_tools("eng-1", "scan") == ["nuclei", "sqlmap"]
+
+        mgr.close()
+        with pytest.raises(CheckpointPersistenceError, match="closed"):
+            mgr.save_tool_checkpoint("eng-1", "scan", "nuclei", {})
+        with pytest.raises(CheckpointPersistenceError, match="closed"):
+            mgr.get_completed_tools("eng-1", "scan")
+    finally:
+        mgr.close()
+
+
+def test_assessment_orchestrator_propagates_checkpoint_failure(monkeypatch):
+    """A checkpoint write failure aborts the phase instead of being ignored."""
+    from tools.assessment_orchestrator import AssessmentOrchestrator
+    from tool_core.base import ToolContext
+
+    observed: list[dict] = []
+
+    class _FakeMCP:
+        def handle_agent_init(self, params):
+            return {"session_id": "s-1", "plan": ["nuclei"]}
+
+        def call_tool(self, *args, **kwargs):
+            return {"isError": False, "meta": {"data": {"structured": []}}}
+
+        def handle_agent_observe(self, params):
+            observed.append(params)
+
+    class _FailingCheckpoints:
+        def get_completed_tools(self, engagement_id, phase):
+            return []
+
+        def save_tool_checkpoint(self, *args, **kwargs):
+            raise CheckpointPersistenceError("disk full")
+
+    monkeypatch.setattr("tools.assessment_orchestrator.get_mcp_server", lambda: _FakeMCP())
+    monkeypatch.setattr("database.connection.local_mode_active", lambda: False)
+    monkeypatch.setattr("checkpoint_manager.CheckpointManager", _FailingCheckpoints)
+
+    ctx = ToolContext(
+        target="http://lab.local",
+        engagement_id="eng-1",
+        authorized_scope={"domains": ["lab.local"]},
+    )
+    ctx._orchestrator_start_phase = "recon"
+    ctx._orchestrator_end_phase = "recon"
+    with pytest.raises(CheckpointPersistenceError, match="disk full"):
+        AssessmentOrchestrator().execute(ctx)
+    assert not any(item.get("success") for item in observed), (
+        "the tool must not be observed as successful after its checkpoint failed"
+    )

@@ -330,6 +330,88 @@ class SQLiteCheckpointManager:
             reason=f"Unknown phase '{phase}' — restarting from beginning",
         )
 
+    def save_tool_checkpoint(
+        self, engagement_id: str, phase: str, tool_name: str, data: dict
+    ) -> str:
+        """Save a per-tool checkpoint, mirroring the PostgreSQL manager.
+
+        A failure raises :class:`CheckpointPersistenceError`; it never returns
+        an empty id or reports success without a committed row.
+        """
+        from runtime.checkpoint_integrity import (
+            CHECKPOINT_SCHEMA_VERSION,
+            CheckpointPersistenceError,
+            serialize_checkpoint,
+        )
+
+        if not str(engagement_id or "").strip():
+            raise ValueError("engagement_id is required for a tool checkpoint")
+        if not str(phase or "").strip():
+            raise ValueError("phase is required for a tool checkpoint")
+        if not str(tool_name or "").strip():
+            raise ValueError("tool_name is required for a tool checkpoint")
+        data_text, checksum = serialize_checkpoint(data)
+        cp_id = str(uuid.uuid4())
+        now = _now_iso()
+        with self._lock:
+            if self._closed:
+                raise CheckpointPersistenceError(
+                    "checkpoint store is closed; tool checkpoint was not persisted"
+                )
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        """INSERT INTO checkpoints
+                           (id, engagement_id, phase, data, created_at,
+                            schema_version, checksum)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            cp_id,
+                            engagement_id,
+                            f"{phase}:{tool_name}",
+                            data_text,
+                            now,
+                            CHECKPOINT_SCHEMA_VERSION,
+                            checksum,
+                        ),
+                    )
+            except sqlite3.Error as exc:
+                raise CheckpointPersistenceError(
+                    f"Failed to save tool checkpoint for "
+                    f"{engagement_id}/{phase}/{tool_name}: {exc}"
+                ) from exc
+        return cp_id
+
+    def get_completed_tools(self, engagement_id: str, phase: str) -> list[str]:
+        """Return tool names with a committed checkpoint for this phase."""
+        from runtime.checkpoint_integrity import CheckpointPersistenceError
+
+        prefix = f"{phase}:"
+        with self._lock:
+            if self._closed:
+                raise CheckpointPersistenceError(
+                    "checkpoint store is closed; completed tools cannot be read"
+                )
+            try:
+                rows = self._conn.execute(
+                    """SELECT phase FROM checkpoints
+                       WHERE engagement_id = ? AND phase LIKE ?
+                       ORDER BY created_at ASC""",
+                    (engagement_id, f"{phase}:%"),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise CheckpointPersistenceError(
+                    f"Failed to read completed tools for {engagement_id}/{phase}: {exc}"
+                ) from exc
+        completed: list[str] = []
+        for row in rows:
+            full_phase = str(row[0] or "")
+            if full_phase.startswith(prefix):
+                tool_name = full_phase[len(prefix):]
+                if tool_name and tool_name not in completed:
+                    completed.append(tool_name)
+        return completed
+
     def has_checkpoint(self, engagement_id: str) -> bool:
         """Check if any checkpoints exist for an engagement."""
         with self._lock:

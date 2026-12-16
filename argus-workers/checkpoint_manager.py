@@ -471,27 +471,40 @@ class CheckpointManager:
                 get_db().release_connection(conn)
 
     def resume_from_checkpoint(
-        self, engagement_id: str, *, evidence_checker=None
+        self,
+        engagement_id: str,
+        *,
+        evidence_checker=None,
+        allow_terminal: bool = False,
     ) -> dict | None:
         """
-        Resume execution from last checkpoint
+        Resume execution from the newest valid *phase* checkpoint.
+
+        Per-tool checkpoints are intentionally ignored: a ``phase:tool`` row
+        written after a phase checkpoint carries tool output, not the
+        resumable phase payload, and must not hide the phase state. This is
+        the production resume retrieval path used by
+        :class:`runtime.engagement_resume.PostgresEngagementResumeService`.
 
         Args:
             engagement_id: Engagement ID
             evidence_checker: Optional evidence availability checker.
+            allow_terminal: Return terminal checkpoints too (the caller decides
+                whether the engagement can resume) instead of returning None.
 
         Returns:
             Resume data with phase and partial results, or None
         """
-        checkpoint = self.load_checkpoint(
+        checkpoint = self.load_latest_phase_checkpoint(
             engagement_id, evidence_checker=evidence_checker
         )
 
         if not checkpoint:
             return None
 
-        # Don't resume from terminal phases
-        if checkpoint["phase"] in ("complete", "failed"):
+        # Don't resume from terminal phases unless the caller wants a view of
+        # the terminal checkpoint (for example to report it as non-resumable).
+        if not allow_terminal and checkpoint["phase"] in ("complete", "failed"):
             logger.info(
                 "Checkpoint for %s is in terminal phase '%s' — skipping resume",
                 engagement_id,
@@ -519,6 +532,9 @@ class CheckpointManager:
         return {
             "engagement_id": engagement_id,
             "resume_phase": checkpoint["phase"],
+            "phase": checkpoint["phase"],
+            "checkpoint_id": checkpoint.get("id"),
+            "checkpoint": checkpoint,
             "partial_results": checkpoint["data"],
             "checkpoint_timestamp": checkpoint["created_at"].isoformat()
             if checkpoint["created_at"]
@@ -606,11 +622,23 @@ class CheckpointManager:
         """
         from runtime.checkpoint_integrity import (
             CHECKPOINT_SCHEMA_VERSION,
+            CheckpointPersistenceError,
             serialize_checkpoint,
         )
 
+        if not str(engagement_id or "").strip():
+            raise ValueError("engagement_id is required for a tool checkpoint")
+        if not str(phase or "").strip():
+            raise ValueError("phase is required for a tool checkpoint")
+        if not str(tool_name or "").strip():
+            raise ValueError("tool_name is required for a tool checkpoint")
         _text, checksum = serialize_checkpoint(data)
-        self._ensure_db()
+        try:
+            self._ensure_db()
+        except Exception as exc:
+            raise CheckpointPersistenceError(
+                f"Failed to save tool checkpoint for {engagement_id}/{phase}/{tool_name}: {exc}"
+            ) from exc
         conn = None
         cursor = None
         try:
@@ -647,11 +675,13 @@ class CheckpointManager:
         except Exception as e:
             if conn:
                 conn.rollback()
-            logger.warning(
+            logger.error(
                 "Failed to save tool checkpoint for %s/%s/%s: %s",
                 engagement_id, phase, tool_name, e,
             )
-            return ""
+            raise CheckpointPersistenceError(
+                f"Failed to save tool checkpoint for {engagement_id}/{phase}/{tool_name}: {e}"
+            ) from e
         finally:
             if cursor:
                 cursor.close()
@@ -698,11 +728,15 @@ class CheckpointManager:
             return completed
 
         except Exception as e:
-            logger.debug(
+            from runtime.checkpoint_integrity import CheckpointPersistenceError
+
+            logger.error(
                 "Failed to list completed tools for %s/%s: %s",
                 engagement_id, phase, e,
             )
-            return []
+            raise CheckpointPersistenceError(
+                f"Failed to read completed tools for {engagement_id}/{phase}: {e}"
+            ) from e
         finally:
             if cursor:
                 cursor.close()

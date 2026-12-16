@@ -64,6 +64,7 @@ import { DialogForkFromTimeline } from "./dialog-fork-from-timeline"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
 import { Sidebar } from "./sidebar"
 import { SubagentFooter } from "./subagent-footer.tsx"
+import { resolveSubagentSessionID } from "./subagent-session"
 import { LANGUAGE_EXTENSIONS } from "@/lsp/language"
 import parsers from "../../../../../../parsers-config.ts"
 import * as Clipboard from "../../util/clipboard"
@@ -2194,20 +2195,35 @@ function WebSearch(props: ToolProps<typeof WebSearchTool>) {
 function Task(props: ToolProps<typeof TaskTool>) {
   const { theme } = useTheme()
   const { navigate } = useRoute()
+  const ctx = use()
   const sync = useSync()
   const dialog = useDialog()
 
-  onMount(() => {
-    const sessionID = props.metadata.sessionId
-    if (!sessionID || sync.data.message[sessionID]?.length) return
+  const subagentSessionID = createMemo(() =>
+    resolveSubagentSessionID({
+      recorded: props.metadata.sessionId,
+      description: props.input.description,
+      agent: props.input.subagent_type,
+      parentSessionID: ctx.sessionID,
+      sessions: sync.data.session,
+    }),
+  )
+
+  const attemptedPrefetch = new Set<string>()
+  const prefetch = (sessionID: string | undefined) => {
+    if (!sessionID || attemptedPrefetch.has(sessionID) || sync.data.message[sessionID]?.length) return
+    attemptedPrefetch.add(sessionID)
     // Prefetching a subagent must never surface as an unhandled rejection: a
     // child session that is still being created can 404 here.
     void sync.session.sync(sessionID).catch((error) => {
       Log.Default.warn("subagent prefetch failed", { sessionID, error: errorMessage(error) })
     })
-  })
+  }
 
-  const messages = createMemo(() => sync.data.message[props.metadata.sessionId ?? ""] ?? [])
+  onMount(() => prefetch(subagentSessionID()))
+  createEffect(() => prefetch(subagentSessionID()))
+
+  const messages = createMemo(() => sync.data.message[subagentSessionID() ?? ""] ?? [])
 
   const tools = createMemo(() => {
     return messages().flatMap((msg) =>
@@ -2221,7 +2237,7 @@ function Task(props: ToolProps<typeof TaskTool>) {
     tools().findLast((x) => (x.state.status === "running" || x.state.status === "completed") && x.state.title),
   )
 
-  const status = createMemo(() => sync.data.session_status[props.metadata.sessionId ?? ""])
+  const status = createMemo(() => sync.data.session_status[subagentSessionID() ?? ""])
   const isRunning = createMemo(() => {
     const value = status()
     return (
@@ -2280,8 +2296,15 @@ function Task(props: ToolProps<typeof TaskTool>) {
       pending="Delegating..."
       part={props.part}
       onClick={() => {
-        if (props.metadata.sessionId) {
-          navigate({ type: "session", sessionID: props.metadata.sessionId })
+        const sessionID = subagentSessionID()
+        if (sessionID) {
+          navigate({ type: "session", sessionID })
+        } else {
+          void DialogAlert.show(
+            dialog,
+            "Subagent session unavailable",
+            "This task has no usable session reference. Open the subagent from the session list instead.",
+          )
         }
         const status = retry()
         if (status) void DialogAlert.show(dialog, "Retry Error", status.message)

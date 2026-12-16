@@ -14,10 +14,12 @@ Key design decisions:
 - Repo scans use REPO_TOOL_SELECTION_SYSTEM_PROMPT automatically
 """
 
+import hashlib
 import logging
 import re
 import time
 import urllib.parse
+import uuid
 from typing import Any
 
 from agent.auth_context import AuthContext
@@ -460,6 +462,10 @@ class ReActAgent:
         self.llm_client = llm_client
         self.decision_repo = decision_repo
         self.engagement_id = engagement_id
+        # DecisionCheckpoint repository used for crash/retry replay. The
+        # read path (get_by_action_id) is consulted before planning each
+        # iteration; it works on PostgreSQL and local SQLite.
+        self._decision_checkpoint_repo: Any = None
         self.governance = governance
         # Already filtered by the Phase 3 invalidation pass in `agent_start`.
         self.continuity_context = str(continuity_context or "")
@@ -1642,7 +1648,7 @@ class ReActAgent:
         back to deterministic ordering and the row still said
         `was_fallback=False`.
         """
-        return getattr(action, "source", "") != "llm"
+        return getattr(action, "source", "") not in ("llm", "replay")
 
     def _deterministic_plan(
         self, task: str, tried_tools: set, target: str | None = None
@@ -2894,13 +2900,97 @@ Based on these findings, what capabilities should the next phase use?
                 e,
             )
 
+    def _decision_checkpoints(self):
+        """Resolve the decision-checkpoint repository for this run."""
+        if self._decision_checkpoint_repo is None:
+            from runtime.decision_checkpoint import DecisionCheckpointRepository
+
+            self._decision_checkpoint_repo = DecisionCheckpointRepository()
+        return self._decision_checkpoint_repo
+
+    def _decision_action_id(
+        self, task: str, context: str, iteration: int
+    ) -> str:
+        """Stable action identity for retry-safe decision replay.
+
+        The key is derived from the engagement, phase, task, iteration and the
+        observation context the decision was made from. A retried attempt at
+        the same point resolves to the same UUID and can retrieve the persisted
+        decision through ``get_by_action_id`` instead of re-prompting the LLM.
+        """
+        material = "|".join(
+            [
+                str(self.engagement_id or ""),
+                str(self._phase or ""),
+                str(task or ""),
+                str(iteration),
+                hashlib.sha256(str(context or "").encode("utf-8")).hexdigest(),
+            ]
+        )
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"argus-decision:{material}"))
+
+    @staticmethod
+    def _decision_replay_available() -> bool:
+        from database.connection import local_mode_active
+
+        if local_mode_active():
+            import os
+
+            return bool(os.getenv("ARGUS_LOCAL_DB"))
+        import os
+
+        return bool(os.getenv("DATABASE_URL"))
+
+    def _replay_decision_checkpoint(self, action_id: str):
+        """Return ``(AgentAction, checkpoint_id)`` for an interrupted decision.
+
+        Only unresolved (``None``) or previously failed (``False``) execution
+        is replayed; a decision that already succeeded is never replayed.
+        """
+        if not self.engagement_id or not action_id:
+            return None
+        if not self._decision_replay_available():
+            return None
+        try:
+            stored = self._decision_checkpoints().get_by_action_id(action_id)
+        except Exception as e:
+            logger.debug("Failed to read DecisionCheckpoint: %s", e)
+            return None
+        if stored is None or str(stored.engagement_id) != str(self.engagement_id):
+            return None
+        if stored.execution_success is True:
+            return None
+        if not self.registry.get_tool(stored.selected_tool):
+            # The tool is no longer available; re-planning is safer than
+            # replaying an action the registry cannot dispatch.
+            return None
+        action = AgentAction(
+            tool=stored.selected_tool,
+            arguments=dict(stored.arguments or {}),
+            reasoning="Replayed persisted decision after interrupted execution",
+            cost_usd=stored.tool_cost_usd,
+            action_id=stored.action_id,
+            source="replay",
+        )
+        logger.info(
+            "Replaying persisted decision %s (%s) after interrupted execution",
+            stored.checkpoint_id,
+            stored.selected_tool,
+        )
+        return action, stored.checkpoint_id
+
     def _persist_decision_checkpoint(
-        self, action: AgentAction, observation_context: str, reasoning: str
+        self,
+        action: AgentAction,
+        observation_context: str,
+        reasoning: str,
+        *,
+        iteration: int = 0,
     ) -> str | None:
         """Persist a DecisionCheckpoint for replay safety.
 
-        This ensures that on Celery retry, the original LLM decision is
-        replayed rather than making a new LLM call.
+        This ensures that on retry, the original decision is replayed rather
+        than making a new LLM call.
 
         Returns:
             checkpoint_id if persisted, None otherwise
@@ -2912,13 +3002,11 @@ Based on these findings, what capabilities should the next phase use?
                 action=action,
                 observation_context=observation_context,
                 reasoning=reasoning or action.reasoning,
-                state_version=0,
+                state_version=iteration,
                 engagement_id=self.engagement_id or "",
             )
-            from runtime.decision_checkpoint import DecisionCheckpointRepository
-
-            repo = DecisionCheckpointRepository()
-            repo.save(checkpoint)
+            if not self._decision_checkpoints().save(checkpoint):
+                return None
             return checkpoint.checkpoint_id
         except Exception as e:
             logger.debug("Failed to persist DecisionCheckpoint: %s", e)
@@ -3293,18 +3381,36 @@ Based on these findings, what capabilities should the next phase use?
             # Automatic context compaction before the provider window is full.
             self._maybe_compact_context(task)
 
-            action = self.plan_next_action(
-                task,
-                self.get_context(),
-                # The canonical target, parsed once at the top of run(). The
-                # fallback planner must never receive "scan: <url>" (D3).
-                target=initial_target,
-                **plan_kwargs,
+            observation_context = self.get_context()
+            action_id = (
+                self._decision_action_id(task, observation_context, iteration)
+                if self.engagement_id
+                else None
             )
+            replayed = (
+                self._replay_decision_checkpoint(action_id) if action_id else None
+            )
+            checkpoint_id = None
+            if replayed is not None:
+                action, checkpoint_id = replayed
+            else:
+                action = self.plan_next_action(
+                    task,
+                    observation_context,
+                    # The canonical target, parsed once at the top of run(). The
+                    # fallback planner must never receive "scan: <url>" (D3).
+                    target=initial_target,
+                    **plan_kwargs,
+                )
 
             if action is None:
                 logger.info("Agent: no more actions at iteration %d", iteration)
                 break
+
+            # Bind the chosen action to its stable retry identity before it is
+            # persisted/executed, so a retry at the same point can find it.
+            if action_id and checkpoint_id is None:
+                action.action_id = action_id
 
             # Record what the engine chose, as soon as it has chosen.
             #
@@ -3392,12 +3498,15 @@ Based on these findings, what capabilities should the next phase use?
             )
 
             # ── Persist DecisionCheckpoint for replay safety (Phase 2) ──
-            observation_context = self.get_context()
-            checkpoint_id = self._persist_decision_checkpoint(
-                action,
-                observation_context,
-                action.reasoning,
-            )
+            # A replayed checkpoint already has a durable row; only new
+            # decisions are inserted.
+            if checkpoint_id is None:
+                checkpoint_id = self._persist_decision_checkpoint(
+                    action,
+                    observation_context,
+                    action.reasoning,
+                    iteration=iteration,
+                )
 
             # Emit agent decision event for frontend reasoning feed
             try:

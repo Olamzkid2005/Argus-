@@ -11,9 +11,12 @@ Retry Rules:
    or fatal failure.
 """
 
+import contextlib
 import hashlib
 import json
 import logging
+import os
+import sqlite3
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -96,14 +99,114 @@ class DecisionCheckpoint:
         return cls(**data)
 
 
+def _sqlite_backend() -> str | None:
+    """Path of the local SQLite database when decision checkpoints are local.
+
+    ``None`` means the PostgreSQL backend is active. An empty string means
+    local mode is active but no database path was published, so checkpoint
+    replay is disabled (returns no rows, writes are no-ops) instead of trying
+    to reach PostgreSQL.
+    """
+    from database.connection import local_mode_active
+
+    if not local_mode_active():
+        return None
+    return os.getenv("ARGUS_LOCAL_DB", "")
+
+
+def _sqlite_connect(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=5)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS agent_decision_log (
+            id TEXT PRIMARY KEY,
+            engagement_id TEXT NOT NULL,
+            action_id TEXT NOT NULL,
+            observation_hash TEXT NOT NULL,
+            reasoning_hash TEXT NOT NULL,
+            selected_tool TEXT NOT NULL,
+            arguments TEXT DEFAULT '{}',
+            tool_cost_usd REAL DEFAULT 0,
+            state_version INTEGER DEFAULT 0,
+            created_at REAL NOT NULL,
+            execution_success INTEGER,
+            execution_error TEXT DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_decision_log_engagement "
+        "ON agent_decision_log(engagement_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_decision_log_action "
+        "ON agent_decision_log(action_id)"
+    )
+    return conn
+
+
+def _row_to_checkpoint(row: Any) -> DecisionCheckpoint:
+    cols = [
+        "checkpoint_id",
+        "engagement_id",
+        "action_id",
+        "observation_hash",
+        "reasoning_hash",
+        "selected_tool",
+        "arguments",
+        "tool_cost_usd",
+        "state_version",
+        "execution_success",
+        "execution_error",
+        "timestamp",
+    ]
+    data = dict(zip(cols, tuple(row), strict=False))
+    if data.get("execution_success") is not None:
+        data["execution_success"] = bool(data["execution_success"])
+    return DecisionCheckpoint.from_dict(data)
+
+
 class DecisionCheckpointRepository:
-    """Persists and retrieves DecisionCheckpoints from the database."""
+    """Persists and retrieves DecisionCheckpoints from PostgreSQL or local SQLite."""
 
     def __init__(self, connection_string: str | None = None):
         self.connection_string = connection_string
 
     def save(self, checkpoint: DecisionCheckpoint) -> bool:
-        """Persist a checkpoint to the decision_snapshots table."""
+        """Persist a checkpoint to the decision log."""
+        sqlite_path = _sqlite_backend()
+        if sqlite_path is not None:
+            if not sqlite_path:
+                return False
+            try:
+                with contextlib.closing(_sqlite_connect(sqlite_path)) as conn:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO agent_decision_log
+                            (id, engagement_id, action_id, observation_hash,
+                             reasoning_hash, selected_tool, arguments,
+                             tool_cost_usd, state_version, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            checkpoint.checkpoint_id,
+                            checkpoint.engagement_id,
+                            checkpoint.action_id,
+                            checkpoint.observation_hash,
+                            checkpoint.reasoning_hash,
+                            checkpoint.selected_tool,
+                            json.dumps(checkpoint.arguments),
+                            checkpoint.tool_cost_usd,
+                            checkpoint.state_version,
+                            time.time(),
+                        ),
+                    )
+                    conn.commit()
+                return True
+            except Exception as e:
+                logger.warning("Failed to save DecisionCheckpoint: %s", e)
+                return False
         try:
             from database.connection import db_cursor
 
@@ -131,11 +234,37 @@ class DecisionCheckpointRepository:
                 )
             return True
         except Exception as e:
-            logger.warning("Failed to save DecisionCheckpoint: %s", e)
+            from database.connection import log_db_skip
+
+            log_db_skip(logger, "Failed to save DecisionCheckpoint", e)
             return False
 
     def get_by_action_id(self, action_id: str) -> DecisionCheckpoint | None:
         """Retrieve a checkpoint by action_id."""
+        sqlite_path = _sqlite_backend()
+        if sqlite_path is not None:
+            if not sqlite_path:
+                return None
+            try:
+                with contextlib.closing(_sqlite_connect(sqlite_path)) as conn:
+                    row = conn.execute(
+                        """
+                        SELECT id AS checkpoint_id, engagement_id, action_id,
+                               observation_hash, reasoning_hash, selected_tool,
+                               arguments, tool_cost_usd, state_version,
+                               execution_success, execution_error,
+                               created_at AS timestamp
+                        FROM agent_decision_log
+                        WHERE action_id = ?
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        """,
+                        (action_id,),
+                    ).fetchone()
+                return _row_to_checkpoint(row) if row else None
+            except Exception as e:
+                logger.warning("Failed to load DecisionCheckpoint: %s", e)
+                return None
         try:
             from database.connection import db_cursor
 
@@ -156,31 +285,41 @@ class DecisionCheckpointRepository:
                 )
                 row = cursor.fetchone()
                 if row:
-                    cols = [
-                        "checkpoint_id",
-                        "engagement_id",
-                        "action_id",
-                        "observation_hash",
-                        "reasoning_hash",
-                        "selected_tool",
-                        "arguments",
-                        "tool_cost_usd",
-                        "state_version",
-                        "execution_success",
-                        "execution_error",
-                        "timestamp",
-                    ]
-                    return DecisionCheckpoint.from_dict(
-                        dict(zip(cols, row, strict=False))
-                    )
+                    return _row_to_checkpoint(row)
         except Exception as e:
-            logger.warning("Failed to load DecisionCheckpoint: %s", e)
+            from database.connection import log_db_skip
+
+            log_db_skip(logger, "Failed to load DecisionCheckpoint", e)
         return None
 
     def get_latest_for_engagement(
         self, engagement_id: str, limit: int = 20
     ) -> list[DecisionCheckpoint]:
         """Get the most recent checkpoints for an engagement."""
+        sqlite_path = _sqlite_backend()
+        if sqlite_path is not None:
+            if not sqlite_path:
+                return []
+            try:
+                with contextlib.closing(_sqlite_connect(sqlite_path)) as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT id AS checkpoint_id, engagement_id, action_id,
+                               observation_hash, reasoning_hash, selected_tool,
+                               arguments, tool_cost_usd, state_version,
+                               execution_success, execution_error,
+                               created_at AS timestamp
+                        FROM agent_decision_log
+                        WHERE engagement_id = ?
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                        """,
+                        (engagement_id, limit),
+                    ).fetchall()
+                return [_row_to_checkpoint(row) for row in rows]
+            except Exception as e:
+                logger.warning("Failed to load checkpoints for engagement: %s", e)
+                return []
         try:
             from database.connection import db_cursor
 
@@ -199,32 +338,36 @@ class DecisionCheckpointRepository:
                     """,
                     (engagement_id, limit),
                 )
-                cols = [
-                    "checkpoint_id",
-                    "engagement_id",
-                    "action_id",
-                    "observation_hash",
-                    "reasoning_hash",
-                    "selected_tool",
-                    "arguments",
-                    "tool_cost_usd",
-                    "state_version",
-                    "execution_success",
-                    "execution_error",
-                    "timestamp",
-                ]
-                return [
-                    DecisionCheckpoint.from_dict(dict(zip(cols, row, strict=False)))
-                    for row in cursor.fetchall()
-                ]
+                return [_row_to_checkpoint(row) for row in cursor.fetchall()]
         except Exception as e:
-            logger.warning("Failed to load checkpoints for engagement: %s", e)
+            from database.connection import log_db_skip
+
+            log_db_skip(logger, "Failed to load checkpoints for engagement", e)
         return []
 
     def mark_execution_result(
         self, checkpoint_id: str, success: bool, error: str = ""
     ) -> bool:
         """Mark a checkpoint's execution as success or failure."""
+        sqlite_path = _sqlite_backend()
+        if sqlite_path is not None:
+            if not sqlite_path:
+                return False
+            try:
+                with contextlib.closing(_sqlite_connect(sqlite_path)) as conn:
+                    conn.execute(
+                        """
+                        UPDATE agent_decision_log
+                        SET execution_success = ?, execution_error = ?
+                        WHERE id = ?
+                        """,
+                        (1 if success else 0, error[:500], checkpoint_id),
+                    )
+                    conn.commit()
+                return True
+            except Exception as e:
+                logger.warning("Failed to mark checkpoint result: %s", e)
+                return False
         try:
             from database.connection import db_cursor
 
@@ -239,5 +382,7 @@ class DecisionCheckpointRepository:
                 )
             return True
         except Exception as e:
-            logger.warning("Failed to mark checkpoint result: %s", e)
+            from database.connection import log_db_skip
+
+            log_db_skip(logger, "Failed to mark checkpoint result", e)
             return False
