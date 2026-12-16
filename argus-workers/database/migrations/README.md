@@ -9,6 +9,9 @@
 - `055_spec_experiences.sql` — SPEC cross-engagement procedure experience and
   diagnostic history (`spec_experiences`); never an authorization source, and
   separate from the per-engagement continuity memory in `045`
+- `059_incremental_intelligence.sql` — Incremental Intelligence cross-engagement
+  lifecycle (`incremental_intelligence`, append-only `..._versions`, `..._links`,
+  `..._usage`); consumes SPEC-verified discoveries and never grants authorization
 
 ## How to Apply
 

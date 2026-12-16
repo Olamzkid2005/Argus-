@@ -120,6 +120,7 @@ class EngagementIntelligenceRuntime:
         activation: SpecActivation | None = None,
         tracker: SpecEvidenceTracker | None = None,
         max_objectives: int = 5,
+        intelligence_service: Any = None,
     ) -> None:
         self.engagement_id = str(engagement_id or "")
         self.planner = planner
@@ -131,11 +132,15 @@ class EngagementIntelligenceRuntime:
             else None
         )
         self.max_objectives = max(0, int(max_objectives))
+        self.intelligence_service = intelligence_service
         self.last_plan_context: dict[str, Any] = {}
         self._recorded_finding_ids: set[str] = set()
         self._graph_recorded_finding_ids: set[str] = set()
         self._recorded_verifications: set[tuple[str, str, str]] = set()
         self._objectives_by_tool: dict[str, set[str]] = {}
+        # Minimal vulnerability-class context from current findings discovered
+        # through Persistent Investigation Memory / execution. Never raw data.
+        self._finding_context: list[dict[str, str]] = []
 
     @staticmethod
     def _default_graph() -> Any:
@@ -157,6 +162,7 @@ class EngagementIntelligenceRuntime:
         graph: Any = None,
         activation: SpecActivation | None = None,
         max_objectives: int = 5,
+        intelligence_service: Any = None,
     ) -> EngagementIntelligenceRuntime:
         graph_obj = graph if graph is not None else cls._default_graph()
         activator = None
@@ -180,7 +186,162 @@ class EngagementIntelligenceRuntime:
             activator=activator,
             activation=act,
             max_objectives=max_objectives,
+            intelligence_service=intelligence_service,
         )
+
+    # ── Incremental Intelligence ───────────────────────────────────
+
+    def get_intelligence_service(self) -> Any:
+        """Resolve the Incremental Intelligence service once (flag-gated)."""
+        if self.intelligence_service is not None:
+            return self.intelligence_service
+        try:
+            from incremental_intelligence.service import (
+                get_incremental_service,
+                incremental_intelligence_enabled,
+            )
+
+            if not incremental_intelligence_enabled():
+                return None
+            self.intelligence_service = get_incremental_service()
+        except Exception as exc:  # noqa: BLE001 - optional service
+            logger.debug("Incremental Intelligence unavailable: %s", exc)
+            return None
+        return self.intelligence_service
+
+    def build_intelligence_context(
+        self,
+        *,
+        target: str = "",
+        recon_context: Any = None,
+        graph_context: Any = None,
+        findings: list[dict] | None = None,
+        explicit: Any = None,
+    ) -> Any:
+        """Build the current engagement context for retrieval/accumulation."""
+        try:
+            from incremental_intelligence.access import load_engagement_snapshot
+            from incremental_intelligence.context import build_context_profile
+
+            snapshot = None
+            try:
+                snapshot = load_engagement_snapshot(self.engagement_id)
+            except Exception:  # noqa: BLE001 - context source is optional
+                snapshot = None
+            return build_context_profile(
+                engagement_id=self.engagement_id,
+                engagement_record=snapshot,
+                explicit=explicit,
+                recon_context=recon_context,
+                graph_context=graph_context,
+                findings=(
+                    findings if findings is not None else list(self._finding_context)
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Intelligence context unavailable: %s", exc)
+            return None
+
+    def _incremental_planning(
+        self,
+        plan: WorkflowPlan,
+        *,
+        target: str = "",
+        recon_context: Any = None,
+        graph_ctx: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Retrieve context-relevant intelligence and attach hypotheses to plan."""
+        service = self.get_intelligence_service()
+        if service is None:
+            return {
+                "available": False,
+                "reason": "Incremental Intelligence is not enabled or attached",
+                "authorization": {"grants_execution": False},
+            }
+        try:
+            from incremental_intelligence.memory import record_retrieved_hypotheses
+            from incremental_intelligence.planner import (
+                apply_to_plan,
+                graph_hypotheses,
+            )
+
+            context = self.build_intelligence_context(
+                target=target,
+                recon_context=recon_context,
+                graph_context=graph_ctx,
+            )
+            plan_tools = [
+                task.tool_name
+                for phase in plan.phases
+                for task in getattr(phase, "tools", None) or []
+                if getattr(task, "tool_name", "")
+            ]
+            result = service.retrieve(
+                self.engagement_id,
+                objective="",
+                context=context,
+                purpose="planning",
+                limit=5,
+            )
+            brief = apply_to_plan(plan, result)
+            # Record retrieved historical hypotheses in the engagement's
+            # persistent investigation journal (the shared continuity journal
+            # by default, or an explicitly attached journal in tests).
+            journal = self._journal_for_recording()
+            if journal is not None:
+                record_retrieved_hypotheses(journal, self.engagement_id, result)
+            if self.activator is not None:
+                for item in graph_hypotheses(result):
+                    try:
+                        self.activator.record_hypothesis(
+                            item["hypothesis_id"], item["description"]
+                        )
+                    except Exception as exc:  # noqa: BLE001 - graph optional
+                        logger.debug("Intelligence hypothesis graph write skipped: %s", exc)
+            plan_tool_set = {tool.lower() for tool in plan_tools}
+            for evaluation in result.recommendations:
+                record_tools = {
+                    str(tool).lower()
+                    for tool in evaluation.record.tool_sequence
+                    if tool
+                }
+                if record_tools & plan_tool_set:
+                    service.record_usage(
+                        self.engagement_id,
+                        evaluation.record.intelligence_id,
+                        decision="used",
+                        purpose="planning",
+                        detail={"tools": sorted(record_tools & plan_tool_set)},
+                    )
+            return brief
+        except Exception as exc:  # noqa: BLE001 - planning must survive
+            logger.debug("Incremental Intelligence planning skipped: %s", exc)
+            return {
+                "available": False,
+                "reason": str(exc)[:200],
+                "authorization": {"grants_execution": False},
+            }
+
+    def _journal_for_recording(self):
+        """Return the persistent investigation journal, lazily opened.
+
+        Planning must not fail when the journal backend is unavailable; the
+        lookup result is cached so a missing backend is not retried per plan.
+        """
+        explicit = getattr(self, "continuity_journal", None)
+        if explicit is not None:
+            return explicit
+        if getattr(self, "_journal_lookup_done", False):
+            return None
+        self._journal_lookup_done = True
+        try:
+            from agent.continuity_repository import get_continuity_journal
+
+            self.continuity_journal = get_continuity_journal()
+        except Exception as exc:  # noqa: BLE001 - journal is optional
+            logger.debug("Continuity journal unavailable for intelligence: %s", exc)
+            self.continuity_journal = None
+        return self.continuity_journal
 
     # ── Planning ────────────────────────────────────────────────────
 
@@ -336,6 +497,13 @@ class EngagementIntelligenceRuntime:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Graph plan prioritization skipped: %s", exc)
 
+        incremental_brief = self._incremental_planning(
+            plan,
+            target=str(target or ""),
+            recon_context=recon_context,
+            graph_ctx=graph_ctx,
+        )
+
         self._remember_objectives(plan)
         hints = list(graph_ctx.get("suggested_objective_ids") or [])
         if spec_objectives or hints:
@@ -353,6 +521,7 @@ class EngagementIntelligenceRuntime:
             "spec_objective_ids": spec_objectives,
             "graph_available": bool(graph_ctx.get("available")),
             "graph_suggested_objective_ids": hints,
+            "incremental_intelligence": incremental_brief,
             "phase_names": [phase.name for phase in plan.phases],
         }
         return plan
@@ -410,6 +579,15 @@ class EngagementIntelligenceRuntime:
             finding_type = str(
                 finding.get("type") or finding.get("finding_type") or ""
             )
+            if finding_type and not any(
+                item.get("finding_type") == finding_type
+                for item in self._finding_context
+            ):
+                self._finding_context.append(
+                    {"finding_type": finding_type[:160], "type": finding_type[:160]}
+                )
+                if len(self._finding_context) > 50:
+                    del self._finding_context[: len(self._finding_context) - 50]
             source_tool = str(
                 finding.get("source_tool") or finding.get("tool") or ""
             )
@@ -599,11 +777,64 @@ class EngagementIntelligenceRuntime:
             "authorization": context.get("authorization"),
         }
 
+    def _incremental_report(self, target: str) -> dict[str, Any]:
+        """Accumulate this engagement's verified discoveries and summarise."""
+        service = self.get_intelligence_service()
+        if service is None:
+            return {
+                "available": False,
+                "reason": "Incremental Intelligence is not enabled or attached",
+                "authorization": {"grants_execution": False},
+            }
+        try:
+            from incremental_intelligence.planner import planning_brief
+
+            graph_ctx = self.graph_context()
+            context = self.build_intelligence_context(
+                target=target, graph_context=graph_ctx
+            )
+            accumulation = service.accumulate_for_engagement(
+                self.engagement_id,
+                context=context,
+                graph_context=graph_ctx,
+            )
+            summary = service.summary(self.engagement_id)
+            retrieval = service.retrieve(
+                self.engagement_id,
+                objective="",
+                context=context,
+                purpose="reporting",
+                limit=5,
+                record_usage=False,
+            )
+            brief = planning_brief(retrieval)
+            return {
+                "available": bool(accumulation.available or summary.get("available")),
+                "reason": accumulation.reason,
+                "summary": summary,
+                "accumulation": accumulation.to_dict(),
+                "hypotheses": brief.get("hypotheses", []),
+                "avoid": brief.get("avoid", []),
+                "excluded_count": brief.get("excluded_count", 0),
+                "note": (
+                    "Historical intelligence is not a current finding and grants "
+                    "no execution authorization."
+                ),
+                "authorization": {"grants_execution": False},
+            }
+        except Exception as exc:  # noqa: BLE001 - reporting survives
+            return {
+                "available": False,
+                "reason": str(exc)[:200],
+                "authorization": {"grants_execution": False},
+            }
+
     def reporting_snapshot(self, *, target: str = "") -> dict[str, Any]:
-        """Return report-ready SPEC coverage and graph intelligence blocks."""
+        """Return report-ready SPEC, graph and incremental intelligence blocks."""
         return {
             "spec_coverage": self._spec_report(str(target or "")),
             "graph_intelligence": self._graph_report(),
+            "incremental_intelligence": self._incremental_report(str(target or "")),
             "intelligence_plan": dict(self.last_plan_context),
         }
 

@@ -517,6 +517,73 @@ def _step_engagement_state(
     )
 
 
+def _step_incremental_intelligence(
+    engagement_id: str, *, journal: Any | None = None
+) -> StepResult:
+    """Accumulate newly verified discoveries into reusable intelligence.
+
+    This is a lifecycle hook, not verification: only discoveries SPEC already
+    verified (and that re-validate against the authoritative verification
+    store) become intelligence. An unavailable service is reported as skipped
+    and never creates false knowledge or fails the teardown.
+    """
+    try:
+        from incremental_intelligence.service import (
+            get_incremental_service,
+            incremental_intelligence_enabled,
+        )
+
+        if not incremental_intelligence_enabled():
+            return StepResult(
+                "incremental_intelligence",
+                STEP_SKIPPED,
+                {"reason": "Incremental Intelligence is disabled"},
+            )
+        service = get_incremental_service()
+        result = service.accumulate_for_engagement(engagement_id)
+        if result.available and result.authorized:
+            try:
+                from incremental_intelligence.memory import journal_accumulation
+
+                journal_accumulation(journal, engagement_id, result)
+            except Exception:  # noqa: BLE001 - memory audit is non-fatal
+                pass
+    except Exception as exc:  # noqa: BLE001 - optional lifecycle hook
+        return StepResult(
+            "incremental_intelligence",
+            STEP_SKIPPED,
+            {
+                "available": False,
+                "reason": f"intelligence accumulation unavailable: {exc}",
+            },
+        )
+    detail = result.to_dict()
+    if not result.available or not result.authorized:
+        return StepResult(
+            "incremental_intelligence",
+            STEP_SKIPPED,
+            {
+                "available": False,
+                "reason": result.reason,
+                "errors": detail.get("errors", [])[:10],
+            },
+        )
+    return StepResult(
+        "incremental_intelligence",
+        STEP_COMPLETED,
+        {
+            "created": result.created,
+            "updated": result.updated,
+            "duplicate": result.duplicate,
+            "conflicted": result.conflicted,
+            "stale": result.stale,
+            "invalidated": result.invalidated,
+            "skipped": result.skipped,
+            "errors": detail.get("errors", [])[:10],
+        },
+    )
+
+
 # ── the closeout ────────────────────────────────────────────────────────
 
 
@@ -681,6 +748,12 @@ class EngagementCloseout:
                 reason=record.reason,
                 state_machine_factory=self._state_machine_factory,
             )
+        )
+
+        # 7. Incremental Intelligence: accumulate verified discoveries at the
+        # engagement lifecycle boundary (idempotent; never creates proof).
+        steps.append(
+            _step_incremental_intelligence(engagement_id, journal=self._journal)
         )
 
         for step in steps:

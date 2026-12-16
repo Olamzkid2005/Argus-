@@ -474,6 +474,13 @@ class ReActAgent:
         # no authorization and does not replace the agent's own reasoning.
         self.spec_service = spec_service
         self.spec_recall_text: str = ""
+        # Incremental Intelligence: cross-engagement historical hypotheses for
+        # the current objective (attached by ``attach_spec`` alongside SPEC, or
+        # injected directly). Never a finding and never authorization.
+        self.incremental_intelligence: Any = None
+        self.incremental_intelligence_text: str = ""
+        self._incremental_recalled_for: str = ""
+        self._incremental_intelligence_ids: dict[str, Any] = {}
         # The objective SPEC was last consulted for, so one iteration does not
         # re-query the store for the same objective.
         self._spec_recalled_for: str = ""
@@ -2175,9 +2182,14 @@ Based on these findings, what capabilities should the next phase use?
         procedure can be attributed to it, rather than to an unrelated call.
         """
         if self.spec_service is None:
+            objective = str(task or "").strip()
+            if objective != getattr(self, "_incremental_recalled_for", ""):
+                self.spec_recall_text = ""
+            self._incremental_intelligence_recall(task, target)
             return
         objective = str(task or "").strip()
         if not objective or objective == self._spec_recalled_for:
+            self._incremental_intelligence_recall(objective, target)
             return
         self._spec_recalled_for = objective
         # A new objective starts a new action history.
@@ -2211,6 +2223,114 @@ Based on these findings, what capabilities should the next phase use?
         except Exception as exc:  # noqa: BLE001 - experience must never break a run
             logger.debug("SPEC recall failed: %s", exc)
             self.spec_recall_text = ""
+        self._incremental_intelligence_recall(objective, target)
+
+    def _incremental_intelligence_recall(self, task: str, target: str = "") -> None:
+        """Recall relevant historical intelligence for this objective once.
+
+        The packet is appended to ``spec_recall_text`` so the existing
+        selection prompt carries it as historical hypotheses alongside verified
+        SPEC experience. It never changes scope, tool availability or policy.
+        """
+        objective = str(task or "").strip()
+        if not objective or objective == getattr(self, "_incremental_recalled_for", ""):
+            return
+        self._incremental_recalled_for = objective
+        self.incremental_intelligence_text = ""
+        self._incremental_intelligence_ids = {}
+        service = getattr(self, "incremental_intelligence", None)
+        if service is None:
+            return
+        try:
+            environment = self._spec_environment(target)
+            recon = getattr(self, "_recon_context", None)
+            explicit = {
+                "environment": {
+                    "platform": environment.platform,
+                    "operating_system": environment.operating_system,
+                    "service": environment.service,
+                    "service_version": environment.service_version,
+                    "initial_access": environment.initial_access,
+                    "privileges": list(environment.privileges),
+                },
+            }
+            # The agent registry lists agent-level tools (for example AEE
+            # helpers), not every security tool an approved execution can run.
+            # Filtering historical procedures by those names would reject valid
+            # angles; the executor's authorization and policy gates decide what
+            # actually runs.
+            result = service.retrieve(
+                str(self.engagement_id or ""),
+                objective=objective,
+                context=explicit,
+                recon_context=recon,
+                purpose="agent_prompt",
+                limit=3,
+            )
+            if not getattr(result, "packet", ""):
+                return
+            self.incremental_intelligence_text = result.packet
+            for evaluation in getattr(result, "recommendations", []) or []:
+                record = getattr(evaluation, "record", None)
+                if record is not None:
+                    self._incremental_intelligence_ids.setdefault(
+                        record.intelligence_id, record
+                    )
+            if self.spec_recall_text:
+                self.spec_recall_text = (
+                    f"{self.spec_recall_text}\n\n{result.packet}"
+                )
+            else:
+                self.spec_recall_text = result.packet
+            logger.info(
+                "Incremental Intelligence recalled %d historical hypothesis(es) for %r",
+                len(getattr(result, "recommendations", []) or []),
+                objective[:80],
+            )
+        except Exception as exc:  # noqa: BLE001 - intelligence never breaks a run
+            logger.debug("Incremental Intelligence recall failed: %s", exc)
+            self.incremental_intelligence_text = ""
+
+    def _note_incremental_intelligence(
+        self,
+        action: AgentAction,
+        result: AgentResult,
+        outcome: str,
+        *,
+        decision_override: str = "",
+    ) -> None:
+        """Record how a recalled historical hypothesis was used in this run."""
+        service = getattr(self, "incremental_intelligence", None)
+        recalled = getattr(self, "_incremental_intelligence_ids", None) or {}
+        if service is None or not recalled:
+            return
+        tool = str(getattr(action, "tool", "") or "").strip().lower()
+        for intelligence_id, record in recalled.items():
+            tools = {
+                str(entry).strip().lower()
+                for entry in (getattr(record, "tool_sequence", None) or [])
+                if str(entry).strip()
+            }
+            if not tool or tool not in tools:
+                continue
+            decision = decision_override or (
+                "attempted_failed" if outcome == "FAILED" else "applied"
+            )
+            try:
+                service.record_usage(
+                    str(self.engagement_id or ""),
+                    intelligence_id,
+                    decision=decision,
+                    purpose="agent",
+                    detail={
+                        "tool": tool,
+                        "phase": self._phase,
+                        "outcome": outcome,
+                        "success": bool(getattr(result, "success", False)),
+                    },
+                )
+            except Exception:  # noqa: BLE001 - usage is non-fatal
+                logger.debug("Incremental Intelligence usage could not be recorded")
 
     def _spec_record_step(
         self, action: AgentAction, result: AgentResult
@@ -2364,6 +2484,13 @@ Based on these findings, what capabilities should the next phase use?
         The learner decides whether the outcome is verified; this method never
         marks anything successful.
         """
+        try:
+            outcome_for_intelligence = classify_experiment(result)
+            self._note_incremental_intelligence(
+                action, result, outcome_for_intelligence
+            )
+        except Exception:  # noqa: BLE001 - usage history is non-fatal
+            pass
         if self.spec_service is None:
             return
         try:
@@ -2448,6 +2575,18 @@ Based on these findings, what capabilities should the next phase use?
                 tenant_id=tenant_id,
                 recalled_experience_id=self._spec_recalled_experience_id,
             )
+            # The historical hypothesis, if any, was independently verified in
+            # THIS engagement; record usage only (the new knowledge itself is
+            # accumulated later from the SPEC record).
+            try:
+                self._note_incremental_intelligence(
+                    action,
+                    result,
+                    outcome,
+                    decision_override="independently_verified_in_engagement",
+                )
+            except Exception:  # noqa: BLE001 - usage history is non-fatal
+                pass
         except Exception as exc:  # noqa: BLE001 - learning is off the critical path
             logger.debug("SPEC learning submission failed: %s", exc)
 

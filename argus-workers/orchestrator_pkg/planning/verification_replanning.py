@@ -96,6 +96,8 @@ class ReplanDecision:
     replan_count: int = 0
     objectives_completed: list[str] = field(default_factory=list)
     task_state: dict | None = None
+    #: Historical hypotheses retrieved for the replan (never authorization).
+    intelligence_hypotheses: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -111,6 +113,7 @@ class ReplanDecision:
             "replan_count": self.replan_count,
             "objectives_completed": list(self.objectives_completed),
             "task_state": copy.deepcopy(self.task_state),
+            "intelligence_hypotheses": list(self.intelligence_hypotheses),
         }
 
 
@@ -181,6 +184,9 @@ class VerificationReplanController:
         scope_check: Callable[[str], bool] | None = None,
         metrics_feedback: Any | None = None,
         clock: Callable[[], float] | None = None,
+        intelligence_service: Any | None = None,
+        intelligence_context: Any | None = None,
+        intelligence_objective: str = "",
     ) -> None:
         self.planner = planner
         self.plan = plan
@@ -199,6 +205,9 @@ class VerificationReplanController:
         self.policy_gate = policy_gate
         self.scope_check = scope_check
         self.metrics_feedback = metrics_feedback
+        self.intelligence_service = intelligence_service
+        self.intelligence_context = intelligence_context
+        self.intelligence_objective = str(intelligence_objective or "")
         self._clock = clock or time.monotonic
         self._started = self._clock()
 
@@ -306,6 +315,10 @@ class VerificationReplanController:
             except Exception as exc:  # noqa: BLE001 - advice never blocks a replan
                 logger.debug("Metrics tool selection skipped: %s", exc)
 
+        alternatives, intelligence_brief = self._apply_intelligence(
+            alternatives, base_phase, event
+        )
+
         replan_number = self.replan_count + 1
         new_phase = TestingPhase(
             name=f"{base_phase}_replan_{replan_number}",
@@ -330,12 +343,68 @@ class VerificationReplanController:
             target_url=self.target,
             total_phases=1,
             activated_phases=1,
+            intelligence_hypotheses=list(intelligence_brief.get("hypotheses") or []),
+            intelligence_brief=dict(intelligence_brief),
         )
         try:
             AdaptivePlanExecutor.validate_plan(revised)
         except Exception as exc:  # noqa: BLE001 - invalid revised plan stops safely
             return None, f"invalid revised plan: {exc}"
         return revised, ""
+
+    def _apply_intelligence(
+        self, alternatives: list[ToolTask], base_phase: str, event: VerificationEvent
+    ) -> tuple[list[ToolTask], dict[str, Any]]:
+        """Order alternative tasks using historical intelligence (advisory).
+
+        The list is never shortened and no task is authorized here: the
+        executor's unchanged policy and scope gates decide every action.
+        """
+        if self.intelligence_service is None:
+            return alternatives, {}
+        try:
+            from incremental_intelligence.planner import (
+                planning_brief,
+                rank_alternatives,
+            )
+
+            result = self.intelligence_service.retrieve(
+                self.engagement_id,
+                objective=self.intelligence_objective,
+                context=self.intelligence_context,
+                purpose="replanning",
+                limit=5,
+            )
+            brief = planning_brief(result)
+            ordered = rank_alternatives(alternatives, result)
+            for index, task in enumerate(ordered):
+                task.priority = index
+            available_tools = {
+                str(getattr(task, "tool_name", "") or "").lower()
+                for task in alternatives
+            }
+            for evaluation in result.recommendations:
+                record_tools = {
+                    str(tool).lower()
+                    for tool in evaluation.record.tool_sequence
+                    if tool
+                }
+                if record_tools & available_tools:
+                    self.intelligence_service.record_usage(
+                        self.engagement_id,
+                        evaluation.record.intelligence_id,
+                        decision="used",
+                        purpose="replanning",
+                        detail={
+                            "tools": sorted(record_tools & available_tools),
+                            "phase": base_phase,
+                            "event_outcome": event.outcome,
+                        },
+                    )
+            return ordered, brief
+        except Exception as exc:  # noqa: BLE001 - intelligence never blocks replan
+            logger.debug("Replanning intelligence skipped: %s", exc)
+            return alternatives, {}
 
     # ── feedback processing ─────────────────────────────────────────
 
@@ -605,6 +674,9 @@ class VerificationReplanController:
             revised_plan=revised_plan,
             replan_count=self.replan_count,
             task_state=task_state,
+            intelligence_hypotheses=list(
+                getattr(revised_plan, "intelligence_hypotheses", None) or []
+            ),
         )
 
     def mark_plan_attempted(

@@ -1227,6 +1227,23 @@ class Orchestrator:
             if metrics_feedback is not None
             else getattr(self, "metrics_feedback", None)
         )
+        intel_runtime = getattr(self, "_intelligence_runtime", None)
+        intel_service = None
+        intel_context = None
+        if intel_runtime is not None:
+            try:
+                intel_service = intel_runtime.get_intelligence_service()
+                if intel_service is not None:
+                    recon = getattr(planner, "_last_recon_context", None)
+                    intel_context = intel_runtime.build_intelligence_context(
+                        target=target, recon_context=recon
+                    )
+            except Exception as intel_err:  # noqa: BLE001 - planning data
+                logger.debug(
+                    "Adaptive execution intelligence context skipped: %s", intel_err
+                )
+                intel_service = None
+                intel_context = None
         executor = AdaptivePlanExecutor(
             planner,
             runner if runner is not None else self.tool_runner,
@@ -1240,6 +1257,12 @@ class Orchestrator:
             evidence_recorder=_record_evidence,
             metrics_feedback=feedback,
             fencing_check=self._check_resume_lease,
+            intelligence_service=intel_service,
+            intelligence_context=intel_context,
+            # The plan summary is not a security objective; contextual and
+            # policy gates filter relevance. Passing summary text as an
+            # objective would wrongly exclude relevant angles.
+            intelligence_objective="",
         )
         execution = executor.run(active_plan)
         self._check_resume_lease()
@@ -2704,6 +2727,22 @@ class Orchestrator:
             target = str(getattr(active_plan, "target_url", "") or "")
 
         feedback = getattr(self, "metrics_feedback", None)
+        intel_runtime = getattr(self, "_intelligence_runtime", None)
+        intelligence_service = None
+        intelligence_context = None
+        if intel_runtime is not None:
+            try:
+                intelligence_service = intel_runtime.get_intelligence_service()
+                if intelligence_service is not None:
+                    intelligence_context = intel_runtime.build_intelligence_context(
+                        target=target, recon_context=recon_context
+                    )
+            except Exception as intel_err:  # noqa: BLE001 - replanning data
+                logger.debug(
+                    "Verification replanning intelligence skipped: %s", intel_err
+                )
+                intelligence_service = None
+                intelligence_context = None
         controller = VerificationReplanController(
             planner,
             active_plan,
@@ -2712,6 +2751,11 @@ class Orchestrator:
             max_replans=int(job.get("verification_max_replans", 3)),
             tool_catalog=catalog,
             metrics_feedback=feedback,
+            intelligence_service=intelligence_service,
+            intelligence_context=intelligence_context,
+            intelligence_objective=str(
+                job.get("objective") or job.get("task") or ""
+            ).strip(),
         )
         decisions: list[dict] = []
         executions: list[dict] = []

@@ -138,6 +138,10 @@ class WorkflowPlan:
     #: be indistinguishable from a plan whose recorded history was searched and
     #: found clean.
     pre_gate: dict[str, Any] | None = None
+    #: Historical hypotheses retrieved from prior engagements (planning data
+    #: only; they never authorize a task).
+    intelligence_hypotheses: list[dict[str, Any]] = field(default_factory=list)
+    intelligence_brief: dict[str, Any] = field(default_factory=dict)
 
     def record_pre_gate(self, outcome: Mapping[str, Any]) -> dict[str, Any]:
         """Record the pre-gate evaluation outcome, replacing the previous one.

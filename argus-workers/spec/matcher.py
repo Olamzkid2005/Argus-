@@ -399,6 +399,22 @@ def match_experience(
     )
 
 
+def environment_verdicts(
+    stored: EnvironmentProfile, current: EnvironmentProfile
+) -> tuple[list[str], list[str], list[str]]:
+    """Public wrapper over the one environment-compatibility implementation.
+
+    Incremental Intelligence reuses SPEC's prerequisite-aware environment
+    verdicts instead of maintaining a second compatibility rule set.
+    """
+    return _environment_verdicts(stored, current)
+
+
+def objective_terms(text: str) -> set[str]:
+    """Public wrapper over the canonical objective tokenizer."""
+    return _terms(text)
+
+
 def rank_experiences(
     records: list[ExperienceRecord],
     query: RecallQuery,

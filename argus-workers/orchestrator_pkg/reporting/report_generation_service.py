@@ -48,6 +48,7 @@ class ReportGenerationService:
         for key in (
             "spec_coverage",
             "graph_intelligence",
+            "incremental_intelligence",
             "intelligence_plan",
             "metrics_snapshot",
         ):

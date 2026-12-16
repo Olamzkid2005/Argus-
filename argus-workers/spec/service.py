@@ -490,6 +490,15 @@ def attach_spec(agent: Any) -> Any:
         agent.spec_service = get_spec_service()
     except Exception as exc:  # noqa: BLE001 - experience is an optimisation
         logger.debug("SPEC could not be attached: %s", exc)
+    # Incremental Intelligence follows the same construction path: flag-gated,
+    # optional, and attached once alongside SPEC. It only contributes
+    # historical hypotheses; SPEC remains the within-engagement learner.
+    try:
+        from incremental_intelligence.service import attach_incremental_intelligence
+
+        attach_incremental_intelligence(agent)
+    except Exception as exc:  # noqa: BLE001 - intelligence is an optimisation
+        logger.debug("Incremental Intelligence could not be attached: %s", exc)
     return agent
 
 

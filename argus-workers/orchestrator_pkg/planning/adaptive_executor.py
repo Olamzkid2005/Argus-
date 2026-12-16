@@ -132,6 +132,9 @@ class AdaptivePlanExecutor:
         clock: Callable[[], float] | None = None,
         metrics_feedback: Any | None = None,
         fencing_check: Callable[[], None] | None = None,
+        intelligence_service: Any | None = None,
+        intelligence_context: Any | None = None,
+        intelligence_objective: str = "",
     ) -> None:
         self.planner = planner
         self.runner = runner
@@ -151,6 +154,11 @@ class AdaptivePlanExecutor:
         # recorded. It raises ``ResumeLeaseLost`` when another worker took the
         # execution generation.
         self.fencing_check = fencing_check
+        # Historical intelligence is advisory planning data: it can change task
+        # priority and is reported as usage, never authorization.
+        self.intelligence_service = intelligence_service
+        self.intelligence_context = intelligence_context
+        self.intelligence_objective = str(intelligence_objective or "")
         self._clock = clock or time.monotonic
 
     def _check_fence(self) -> None:
@@ -373,6 +381,27 @@ class AdaptivePlanExecutor:
             except Exception as exc:  # noqa: BLE001 - metrics never block execution
                 logger.warning("Metrics plan prioritization failed: %s", exc)
 
+        intelligence_tools: dict[str, str] = {}
+        if self.intelligence_service is not None:
+            try:
+                from incremental_intelligence.planner import apply_to_plan
+
+                intel_result = self.intelligence_service.retrieve(
+                    self.engagement_id,
+                    objective=self.intelligence_objective,
+                    context=self.intelligence_context,
+                    purpose="execution",
+                    limit=5,
+                )
+                apply_to_plan(plan, intel_result)
+                for evaluation in intel_result.recommendations:
+                    for tool in evaluation.record.tool_sequence:
+                        intelligence_tools.setdefault(
+                            str(tool).lower(), evaluation.record.intelligence_id
+                        )
+            except Exception as exc:  # noqa: BLE001 - intelligence never blocks
+                logger.debug("Execution intelligence skipped: %s", exc)
+
         started = self._clock()
         task_limit = self._max_tasks()
         seconds_limit = self._max_seconds()
@@ -580,6 +609,9 @@ class AdaptivePlanExecutor:
                     if task.required:
                         phase_had_required_failure = True
                 result.outcomes.append(outcome)
+                self._note_intelligence_use(
+                    intelligence_tools, phase, task, outcome.status
+                )
 
             if stop:
                 break
@@ -657,6 +689,36 @@ class AdaptivePlanExecutor:
         if result.status == "completed" and result.stop_reason:
             result.status = "stopped"
         return result
+
+    def _note_intelligence_use(
+        self,
+        intelligence_tools: dict[str, str],
+        phase: TestingPhase,
+        task: ToolTask,
+        status: str,
+    ) -> None:
+        """Record that a recommended historical angle was actually attempted."""
+        if self.intelligence_service is None or not intelligence_tools:
+            return
+        intelligence_id = intelligence_tools.get(str(task.tool_name or "").lower())
+        if not intelligence_id:
+            return
+        if status in ("unauthorized", "blocked", "skipped", "policy_denied"):
+            return
+        try:
+            self.intelligence_service.record_usage(
+                self.engagement_id,
+                intelligence_id,
+                decision="applied",
+                purpose="execution",
+                detail={
+                    "tool": task.tool_name,
+                    "phase": phase.name,
+                    "status": status,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - usage is non-fatal
+            logger.debug("Intelligence usage recording skipped: %s", exc)
 
     def _record_metrics(self, result: AdaptiveExecutionResult) -> None:
         """Persist task outcomes and replans; metrics failure never fails a run."""
