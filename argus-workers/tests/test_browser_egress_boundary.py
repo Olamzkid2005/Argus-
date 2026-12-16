@@ -47,7 +47,7 @@ def _isolated_state_registry(tmp_path, monkeypatch):
     These tests exercise the local/SQLite-less authority path with synthetic
     engagement ids. A developer's ``.env`` or a DB-enabled test run can export
     ``DATABASE_URL``, which would switch the authority to PostgreSQL and reject
-    those ids; isolate that explicitly here as well as in conftest.
+    those ids; isolate that explicitly here.
     """
     monkeypatch.setenv("ARGUS_BROWSER_EGRESS_STATE_DIR", str(tmp_path / "egress-state"))
     monkeypatch.delenv("DATABASE_URL", raising=False)
