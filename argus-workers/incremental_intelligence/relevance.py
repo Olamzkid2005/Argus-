@@ -85,9 +85,10 @@ def _environment_meaningful_match(entry: str) -> bool:
             "privilege available",
             "prerequisite satisfied",
             "configuration assumption satisfied",
-            "all required tools",
         )
     )
+    # Tool availability is an operational prerequisite, not evidence that two
+    # target environments or architectures are similar.
 
 
 def _recency(record: IntelligenceRecord, now: datetime) -> float:

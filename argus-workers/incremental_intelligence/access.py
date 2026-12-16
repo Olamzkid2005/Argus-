@@ -10,13 +10,17 @@ decided deterministically from the authoritative engagement record:
 * a source engagement can opt out of sharing its discoveries with other
   engagements (``metadata.intelligence_sharing`` / ``share_intelligence`` /
   ``allow_cross_engagement_intelligence``);
+* a read engagement is not automatically allowed to change shared knowledge;
+  mutations require the source engagement itself or an explicit
+  ``intelligence_mutation`` / ``manage_intelligence`` governance permission;
 * an optional ``project_id`` in engagement metadata or authorized scope
   isolates intelligence to the same project. A record that declares a project
   is never visible to an engagement without the same project id.
 
 Defaults are "enabled within the same tenant", matching SPEC's established
-cross-engagement model. Explicit controls always win, and an unreadable or
-malformed explicit control fails closed.
+cross-engagement model. Conflicting explicit controls deny (deny-overrides),
+conflicting project ids fail closed, and an unreadable or malformed explicit
+control fails closed.
 """
 
 from __future__ import annotations
@@ -46,6 +50,12 @@ _ACCESS_KEYS = (
     "use_shared_intelligence",
     "allow_incremental_intelligence",
 )
+_MUTATION_KEYS = (
+    "intelligence_mutation",
+    "manage_intelligence",
+    "allow_intelligence_mutation",
+    "intelligence_governance",
+)
 _PROJECT_KEYS = ("project_id", "project", "intelligence_project_id")
 
 
@@ -60,6 +70,8 @@ class EngagementAccess:
     project_id: str = ""
     share_enabled: bool = True
     read_enabled: bool = True
+    mutation_enabled: bool = False
+    mutation_explicit: bool = False
     reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -68,6 +80,8 @@ class EngagementAccess:
             "project_id": self.project_id,
             "share_enabled": self.share_enabled,
             "read_enabled": self.read_enabled,
+            "mutation_enabled": self.mutation_enabled,
+            "mutation_explicit": self.mutation_explicit,
             "reason": self.reason,
         }
 
@@ -94,22 +108,40 @@ def _parse_explicit_object(value: Any) -> tuple[dict[str, Any], bool]:
 def _read_bool_gate(
     metadata: dict[str, Any], scope: dict[str, Any], keys: tuple[str, ...]
 ) -> tuple[bool, bool, str]:
-    """Return ``(present, allowed, reason)`` for the first explicit gate key."""
+    """Return ``(present, allowed, reason)`` with deny-overrides resolution.
+
+    Every explicit gate in metadata and authorized scope is evaluated. If any
+    explicit control denies, or has an unintelligible value, the gate is denied
+    even when another control allows it.
+    """
+    decisions: list[tuple[str, bool | None]] = []
     for source_name, source in (("metadata", metadata), ("authorized_scope", scope)):
         for key in keys:
             if key not in source or source.get(key) is None:
                 continue
             raw = source.get(key)
             if isinstance(raw, bool):
-                return True, raw, f"{source_name}.{key}={raw}"
+                decisions.append((f"{source_name}.{key}={raw}", raw))
+                continue
             text = str(raw).strip().lower()
             if text in _TRUE_WORDS:
-                return True, True, f"{source_name}.{key}={text}"
-            if text in _FALSE_WORDS:
-                return True, False, f"{source_name}.{key}={text}"
-            # An explicit control with an unintelligible value fails closed.
-            return True, False, f"{source_name}.{key} is not a valid boolean"
-    return False, True, ""
+                decisions.append((f"{source_name}.{key}={text}", True))
+            elif text in _FALSE_WORDS:
+                decisions.append((f"{source_name}.{key}={text}", False))
+            else:
+                decisions.append(
+                    (f"{source_name}.{key} is not a valid boolean", None)
+                )
+    if not decisions:
+        return False, True, ""
+    denials = [label for label, value in decisions if value is not True]
+    allows = [label for label, value in decisions if value is True]
+    if denials:
+        reason = "denied by " + ", ".join(denials)
+        if allows:
+            reason += "; deny overrides " + ", ".join(allows)
+        return True, False, reason
+    return True, True, "allowed by " + ", ".join(allows)
 
 
 def _load_engagement_record(engagement_id: str) -> dict[str, Any] | None:
@@ -199,24 +231,57 @@ def access_from_record(engagement_id: str, record: dict[str, Any]) -> Engagement
     read_present, read_allowed, read_reason = _read_bool_gate(
         metadata, scope, _ACCESS_KEYS
     )
-    project_id = ""
-    for source in (metadata, scope):
+    mutation_present, mutation_allowed, mutation_reason = _read_bool_gate(
+        metadata, scope, _MUTATION_KEYS
+    )
+    project_values: list[tuple[str, str]] = []
+    invalid_projects: list[str] = []
+    for source_name, source in (("metadata", metadata), ("authorized_scope", scope)):
         for key in _PROJECT_KEYS:
+            if key not in source:
+                continue
             value = source.get(key)
-            if value not in (None, ""):
-                text = str(value).strip()
-                if text:
-                    project_id = text
-                    break
-        if project_id:
-            break
-    reasons = [item for item in (share_reason, read_reason) if item]
+            if value is None or value == "":
+                continue
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                invalid_projects.append(f"{source_name}.{key}")
+                continue
+            text = str(value).strip()
+            if text:
+                project_values.append((f"{source_name}.{key}", text))
+    distinct_projects = {value for _label, value in project_values}
+    if invalid_projects or len(distinct_projects) > 1:
+        detail = (
+            "invalid project id in " + ", ".join(invalid_projects)
+            if invalid_projects
+            else "conflicting project ids: "
+            + ", ".join(
+                f"{label}={value}" for label, value in project_values
+            )
+        )
+        return EngagementAccess(
+            engagement_id=engagement_id,
+            tenant_id=tenant_id,
+            share_enabled=False,
+            read_enabled=False,
+            mutation_enabled=False,
+            mutation_explicit=True,
+            reason=f"{detail}; failing closed",
+        )
+    project_id = next(iter(distinct_projects), "")
+    reasons = [
+        item
+        for item in (share_reason, read_reason, mutation_reason)
+        if item
+    ]
     return EngagementAccess(
         engagement_id=engagement_id,
         tenant_id=tenant_id,
         project_id=project_id,
         share_enabled=bool(not share_present or share_allowed),
         read_enabled=bool(not read_present or read_allowed),
+        mutation_enabled=bool(mutation_present and mutation_allowed),
+        mutation_explicit=bool(mutation_present),
         reason="; ".join(reasons),
     )
 

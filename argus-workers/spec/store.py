@@ -66,6 +66,10 @@ _SQLITE_SCHEMA = f"""
         ON {TABLE}(procedure_digest);
     CREATE INDEX IF NOT EXISTS idx_{TABLE}_org
         ON {TABLE}(org_id);
+    CREATE INDEX IF NOT EXISTS idx_{TABLE}_org_source
+        ON {TABLE}(org_id, source_engagement_id);
+    CREATE INDEX IF NOT EXISTS idx_{TABLE}_org_evidence
+        ON {TABLE}(org_id, evidence_engagement_id);
 """
 
 
@@ -204,7 +208,9 @@ class SpecStore:
         record_kind: str = "",
         states: tuple[str, ...] = (),
         procedure_digest: str = "",
+        source_engagement_id: str = "",
         limit: int = 50,
+        offset: int = 0,
     ) -> list[Any]:
         raise NotImplementedError
 
@@ -644,7 +650,9 @@ class _SQLiteSpecStore(SpecStore):
         record_kind: str = "",
         states: tuple[str, ...] = (),
         procedure_digest: str = "",
+        source_engagement_id: str = "",
         limit: int = 50,
+        offset: int = 0,
     ) -> list[Any]:
         if not tenant_id:
             return []
@@ -665,11 +673,17 @@ class _SQLiteSpecStore(SpecStore):
         if procedure_digest:
             clauses.append("procedure_digest = ?")
             params.append(procedure_digest)
+        if source_engagement_id:
+            clauses.append(
+                "(source_engagement_id = ? OR evidence_engagement_id = ?)"
+            )
+            params.extend([source_engagement_id, source_engagement_id])
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, int(limit)))
+        params.append(max(0, int(offset)))
         rows = self._execute(
             f"SELECT experience_id, record FROM {TABLE}{where} "
-            "ORDER BY updated_at DESC LIMIT ?",
+            "ORDER BY updated_at DESC, experience_id ASC LIMIT ? OFFSET ?",
             tuple(params),
         )
         return [_record_from_row(row) for row in rows]
@@ -894,7 +908,9 @@ class _PostgresSpecStore(SpecStore):
         record_kind: str = "",
         states: tuple[str, ...] = (),
         procedure_digest: str = "",
+        source_engagement_id: str = "",
         limit: int = 50,
+        offset: int = 0,
     ) -> list[Any]:
         if not tenant_id:
             return []
@@ -915,12 +931,18 @@ class _PostgresSpecStore(SpecStore):
         if procedure_digest:
             clauses.append("procedure_digest = %s")
             params.append(procedure_digest)
+        if source_engagement_id:
+            clauses.append(
+                "(source_engagement_id = %s OR evidence_engagement_id = %s)"
+            )
+            params.extend([source_engagement_id, source_engagement_id])
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, int(limit)))
+        params.append(max(0, int(offset)))
         with self._cursor() as cursor:
             cursor.execute(
                 f"SELECT experience_id, record FROM {TABLE}{where} "
-                "ORDER BY updated_at DESC LIMIT %s",
+                "ORDER BY updated_at DESC, experience_id ASC LIMIT %s OFFSET %s",
                 tuple(params),
             )
             rows = cursor.fetchall()

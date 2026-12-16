@@ -116,13 +116,16 @@ def _engagement(db_path, extra=None, tenant=TENANT) -> str:
     )
 
 
-def _task(name: str, priority: int = 0) -> ToolTask:
+def _task(
+    name: str, priority: int = 0, *, depends_on: list[str] | None = None
+) -> ToolTask:
     return ToolTask(
         tool_name=name,
         description=name,
         priority=priority,
         timeout=10,
         args_template=["{target}"],
+        depends_on=list(depends_on or []),
     )
 
 
@@ -261,6 +264,196 @@ def test_planner_prioritizes_recommended_and_demotes_ineffective_without_removin
     ) == 1
     assert plan.intelligence_hypotheses == brief["hypotheses"]
     assert plan.intelligence_brief == brief
+
+
+def test_planner_preserves_dependencies_for_recommended_tasks(
+    db_path, spec, contract, intelligence
+):
+    eng_a = _engagement(db_path)
+    eng_b = _engagement(db_path)
+    _seed_verified(intelligence, spec, contract, eng_a)
+    engine_result = intelligence.retrieve(
+        eng_b, objective=OBJECTIVE, category=CATEGORY, limit=5
+    )
+    assert engine_result.recommended_tools() == ["httpx", "hydra"]
+
+    # Recommended httpx depends on neutral nmap; recommended hydra depends on
+    # recommended httpx. Historical prioritization must not invert either.
+    plan = WorkflowPlan(
+        phases=[
+            TestingPhase(
+                name="one",
+                description="one",
+                activation_reason="test",
+                order=10,
+                tools=[
+                    _task("httpx", 0, depends_on=["nmap"]),
+                    _task("hydra", 1, depends_on=["httpx"]),
+                    _task("nmap", 10),
+                ],
+            )
+        ],
+        target_url="https://app.example.com",
+        total_phases=1,
+        activated_phases=1,
+        summary="test",
+    )
+    first = apply_to_plan(plan, engine_result)
+    tools = [task.tool_name for task in plan.phases[0].tools]
+    assert tools == ["nmap", "httpx", "hydra"]
+    assert [task.priority for task in plan.phases[0].tools] == [0, 1, 2]
+    second = apply_to_plan(plan, engine_result)
+    assert first == second
+    assert [task.tool_name for task in plan.phases[0].tools] == tools
+    assert [task.priority for task in plan.phases[0].tools] == [0, 1, 2]
+    assert len(plan.phases[0].tools) == 3
+    assert "[prioritized by historical hypothesis]" in (
+        plan.phases[0].tools[1].description
+    )
+    assert "[prioritized by historical hypothesis]" in (
+        plan.phases[0].tools[2].description
+    )
+
+
+def test_planner_keeps_ineffective_prerequisite_before_dependent(
+    db_path, spec, contract, intelligence
+):
+    eng_a = _engagement(db_path)
+    eng_b = _engagement(db_path)
+    _seed_verified(intelligence, spec, contract, eng_a)
+    failed = OutcomeSubmission(
+        engagement_id=eng_a,
+        action_id="dep-sqlmap",
+        category=CATEGORY,
+        objective=OBJECTIVE,
+        tool="sqlmap",
+        tool_sequence=["sqlmap"],
+        environment=helper.default_environment(),
+        error="sqlmap could not find an injectable parameter",
+        failed=True,
+    )
+    support.persist(failed)
+    spec.learn_now(tenant_id=TENANT, submission=failed)
+    assert intelligence.accumulate_for_engagement(eng_a).created == 1
+    engine_result = intelligence.retrieve(
+        eng_b, objective=OBJECTIVE, category=CATEGORY, limit=5
+    )
+    assert engine_result.ineffective_tools() == ["sqlmap"]
+
+    plan = WorkflowPlan(
+        phases=[
+            TestingPhase(
+                name="one",
+                description="one",
+                activation_reason="test",
+                order=10,
+                tools=[
+                    _task("nmap", 0, depends_on=["sqlmap"]),
+                    _task("httpx", 1),
+                    _task("sqlmap", 2),
+                ],
+            )
+        ],
+        target_url="https://app.example.com",
+        total_phases=1,
+        activated_phases=1,
+        summary="test",
+    )
+    apply_to_plan(plan, engine_result)
+    tools = [task.tool_name for task in plan.phases[0].tools]
+    # sqlmap is demoted, but nmap depends on it, so sqlmap must run first.
+    assert tools == ["httpx", "sqlmap", "nmap"]
+    assert tools.index("sqlmap") < tools.index("nmap")
+
+
+def test_verification_replanning_preserves_task_dependencies(
+    db_path, spec, contract, intelligence
+):
+    eng_a = _engagement(db_path)
+    eng_b = _engagement(db_path)
+    _seed_verified(intelligence, spec, contract, eng_a)
+    catalog = {
+        "one": [
+            _task("primary_tool"),
+            _task("nmap"),
+            _task("hydra"),
+            _task("httpx", depends_on=["nmap"]),
+        ]
+    }
+    controller = VerificationReplanController(
+        AdaptiveWorkflowPlanner([]),
+        _plan(("primary_tool", 0)),
+        engagement_id=eng_b,
+        target="https://app.example.com",
+        tool_catalog=catalog,
+        objectives=[{"id": "obj-1", "status": "pending"}],
+        policy_gate=lambda tool, target, eng: True,
+        scope_check=lambda target: True,
+        intelligence_service=intelligence,
+        intelligence_objective=OBJECTIVE,
+    )
+    decision = controller.process(
+        {
+            "status": "FAILED",
+            "finding_id": "f-1",
+            "failed_assumption": "default credentials are rejected",
+        },
+        phase_name="one",
+        task=_task("primary_tool"),
+    )
+    assert decision.action == "replan"
+    assert decision.revised_plan is not None
+    planned = [task.tool_name for task in decision.revised_plan.phases[0].tools]
+    assert set(planned) == {"httpx", "hydra", "nmap"}
+    assert planned.index("nmap") < planned.index("httpx")
+    runner = _Runner()
+    execution = controller.execute_revised_plan(
+        decision,
+        runner,
+        policy_gate=lambda tool, target, eng: True,
+        scope_check=lambda target: True,
+    )
+    assert execution is not None
+    assert execution.status == "completed", execution.to_dict()
+    assert runner.calls == planned
+    assert all(outcome.status == "completed" for outcome in execution.outcomes)
+
+
+def test_executor_preserves_dependencies_when_priorities_are_inverted(
+    db_path,
+):
+    eng = _engagement(db_path)
+    plan = WorkflowPlan(
+        phases=[
+            TestingPhase(
+                name="one",
+                description="one",
+                activation_reason="test",
+                order=10,
+                tools=[
+                    _task("dependent", 0, depends_on=["bootstrap"]),
+                    _task("bootstrap", 10),
+                ],
+            )
+        ],
+        target_url="https://app.example.com",
+        total_phases=1,
+        activated_phases=1,
+        summary="test",
+    )
+    runner = _Runner()
+    executor = AdaptivePlanExecutor(
+        AdaptiveWorkflowPlanner([]),
+        runner,
+        engagement_id=eng,
+        target="https://app.example.com",
+        policy_gate=lambda tool, target, eng: True,
+        scope_check=lambda target: True,
+    )
+    execution = executor.run(plan)
+    assert execution.status == "completed", execution.to_dict()
+    assert runner.calls == ["bootstrap", "dependent"]
+    assert all(outcome.status == "completed" for outcome in execution.outcomes)
 
 
 def test_rank_alternatives_orders_but_never_shortens(db_path, spec, contract, intelligence):

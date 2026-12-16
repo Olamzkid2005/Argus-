@@ -113,22 +113,26 @@ def canonical_intelligence_key(
     category: str,
     objective: str,
     procedure_digest: str,
+    project_id: str = "",
 ) -> str:
-    """Stable identity of one reusable lesson per tenant.
+    """Stable identity of one reusable lesson inside its isolation boundary.
 
-    Equivalent discoveries from different engagements (same kind, category,
-    objective and redacted procedure) map to the same logical record, so they
-    are deduplicated into versions and independent provenance instead of
-    duplicate rows.
+    Equivalent discoveries from different engagements in the same tenant and
+    project scope (same kind, category, objective and redacted procedure) map
+    to the same logical record. Discoveries from different project scopes
+    never share a key, so they cannot merge or exchange provenance.
     """
-    material = "|".join(
-        (
+    project = str(project_id or "").strip()
+    scope = f"project:{project}" if project else "tenant"
+    material = _canonical(
+        [
             str(tenant_id or "").strip(),
+            scope,
             str(kind or "").strip().lower(),
             str(category or "").strip().lower(),
             str(objective or "").strip().lower(),
             str(procedure_digest or "").strip().lower(),
-        )
+        ]
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
@@ -324,6 +328,7 @@ class IntelligenceRecord:
     intelligence_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     version: int = 0
     tenant_id: str = ""
+    project_id: str = ""
     intelligence_key: str = ""
     kind: str = KIND_VERIFIED_ANGLE
     state: str = STATE_CURRENT
@@ -348,9 +353,14 @@ class IntelligenceRecord:
     change_reason: str = ""
     superseded_by: str = ""
     conflict_details: list[dict[str, Any]] = field(default_factory=list)
+    #: Append-only state-change audit events (actor, reason, evidence basis).
+    #: Kept apart from verification provenance so lifecycle events never count
+    #: as independent verified discoveries in confidence calculations.
+    lifecycle_events: list[dict[str, Any]] = field(default_factory=list)
     schema_version: int = 1
 
     def __post_init__(self) -> None:
+        self.project_id = str(self.project_id or "").strip()
         self.kind = str(self.kind or KIND_VERIFIED_ANGLE)
         if self.kind not in KINDS:
             self.kind = KIND_VERIFIED_ANGLE
@@ -364,6 +374,9 @@ class IntelligenceRecord:
             self.verification_status = VERIFICATION_DIAGNOSTIC
         self.tool_sequence = _clean_list(self.tool_sequence)
         self.known_limitations = _clean_list(self.known_limitations)
+        self.lifecycle_events = [
+            dict(item) for item in (self.lifecycle_events or []) if isinstance(item, dict)
+        ]
         provenance: list[Provenance] = []
         for item in self.provenance or []:
             provenance.append(
@@ -436,6 +449,8 @@ class IntelligenceRecord:
     def authoritative_verified_at(self) -> str:
         candidates: list[tuple[datetime, str]] = []
         for item in self.provenance:
+            if item.verification_status != VERIFICATION_VERIFIED:
+                continue
             parsed = _parse_instant(item.verified_at)
             if parsed is not None:
                 candidates.append((parsed, item.verified_at))
@@ -526,6 +541,13 @@ class IntelligenceRecord:
             "change_reason": self.change_reason,
             "superseded_by": self.superseded_by,
             "conflict_details": [dict(item) for item in self.conflict_details],
+            "lifecycle_events": [
+                {
+                    **dict(item),
+                    "evidence_refs": list(item.get("evidence_refs") or []),
+                }
+                for item in self.lifecycle_events
+            ],
             "historical": True,
             "requires_independent_verification": True,
             "is_current_verified_finding": False,
@@ -538,6 +560,7 @@ class IntelligenceRecord:
             "intelligence_id": self.intelligence_id,
             "version": self.version,
             "tenant_id": self.tenant_id,
+            "project_id": self.project_id,
             "intelligence_key": self.intelligence_key,
             "kind": self.kind,
             "state": self.state,
@@ -559,6 +582,7 @@ class IntelligenceRecord:
             "change_reason": self.change_reason,
             "superseded_by": self.superseded_by,
             "conflict_details": [dict(item) for item in self.conflict_details],
+            "lifecycle_events": [dict(item) for item in self.lifecycle_events],
             "schema_version": self.schema_version,
         }
 
@@ -584,16 +608,36 @@ class IntelligenceRecord:
         return record
 
 
+def _is_verified_provenance(item: Provenance) -> bool:
+    return bool(
+        item.verification_status == VERIFICATION_VERIFIED
+        and item.source_engagement_id
+        and item.source_experience_id
+        and item.verification_result_id
+        and item.evidence_refs
+        and item.verified_at
+    )
+
+
 def compute_confidence(provenance: list[Provenance], *, kind: str) -> tuple[float, str]:
-    """Deterministic confidence from independent evidence, never from a model."""
+    """Deterministic confidence from independent verified evidence only."""
+    if kind == KIND_INEFFECTIVE_APPROACH:
+        usable = [
+            item
+            for item in provenance
+            if item.verification_status == VERIFICATION_DIAGNOSTIC
+            and (item.source_engagement_id or item.source_experience_id)
+        ]
+    else:
+        usable = [item for item in provenance if _is_verified_provenance(item)]
     sources = {
         (item.source_engagement_id, item.source_experience_id)
-        for item in provenance
+        for item in usable
         if item.source_engagement_id or item.source_experience_id
     }
     evidence_engagements = {
         item.evidence_engagement_id or item.source_engagement_id
-        for item in provenance
+        for item in usable
         if item.evidence_engagement_id or item.source_engagement_id
     }
     if kind == KIND_INEFFECTIVE_APPROACH:

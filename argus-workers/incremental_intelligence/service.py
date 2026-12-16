@@ -354,6 +354,24 @@ def _sanitize_intelligence(record: IntelligenceRecord) -> IntelligenceRecord:
         sanitize_value(conflict) if isinstance(conflict, dict) else conflict
         for conflict in cleaned.conflict_details
     ]
+    lifecycle_events: list[dict[str, Any]] = []
+    for event in cleaned.lifecycle_events:
+        if not isinstance(event, dict):
+            continue
+        safe = dict(event)
+        safe["reason"] = sanitize_text(str(safe.get("reason") or ""))[:500]
+        refs = safe.get("evidence_refs")
+        if isinstance(refs, list):
+            safe["evidence_refs"] = [
+                str(ref).strip()[:500]
+                for ref in refs
+                if str(ref or "").strip()
+            ]
+        for key in ("actor_engagement_id", "superseded_by"):
+            if key in safe:
+                safe[key] = str(safe.get(key) or "").strip()
+        lifecycle_events.append(safe)
+    cleaned.lifecycle_events = lifecycle_events
     if not cleaned.confidence_basis:
         cleaned.confidence, cleaned.confidence_basis = compute_confidence(
             cleaned.provenance, kind=cleaned.kind
@@ -600,22 +618,142 @@ class IncrementalIntelligenceService:
         cache[source_engagement_id] = access
         return access
 
+    def _query_all_heads(
+        self,
+        tenant_id: str,
+        *,
+        states: tuple[str, ...] = (),
+        kinds: tuple[str, ...] = (),
+    ) -> tuple[list[IntelligenceRecord], list[str]]:
+        """Read every matching head through bounded pages (no silent cap)."""
+        if not tenant_id:
+            return [], []
+        page_size = 500
+        offset = 0
+        heads: list[IntelligenceRecord] = []
+        errors: list[str] = []
+        previous: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        while True:
+            try:
+                page, page_errors = self.store.query_heads_reporting(
+                    tenant_id,
+                    states=states,
+                    kinds=kinds,
+                    limit=page_size,
+                    offset=offset,
+                )
+            except TypeError as exc:
+                if offset != 0 or "offset" not in str(exc):
+                    raise
+                page, page_errors = self.store.query_heads_reporting(
+                    tenant_id,
+                    states=states,
+                    kinds=kinds,
+                    limit=1000,
+                )
+                return list(page), list(page_errors)
+            heads.extend(page)
+            errors.extend(page_errors)
+            raw_count = len(page) + len(page_errors)
+            if raw_count < page_size:
+                break
+            fingerprint = (
+                tuple(record.intelligence_id for record in page),
+                tuple(page_errors),
+            )
+            if previous is not None and fingerprint == previous:
+                errors.append(
+                    "intelligence pagination did not advance; remaining rows "
+                    "could not be read"
+                )
+                break
+            previous = fingerprint
+            offset += page_size
+        return heads, errors
+
     def _can_view(
         self,
         boundary: _Boundary,
         record: IntelligenceRecord,
         cache: dict[str, EngagementAccess | str],
     ) -> tuple[bool, str]:
-        source_id = record.source_engagement_id
-        if not source_id:
+        """Authorize the record and every contributing provenance source."""
+        record_project = str(getattr(record, "project_id", "") or "").strip()
+        boundary_project = str(boundary.access.project_id or "").strip()
+        if record_project != boundary_project:
+            if not record_project or not boundary_project:
+                return False, "project isolation: project id is missing on one side"
+            return (
+                False,
+                "project isolation: record scope does not match the current engagement",
+            )
+        if not record.provenance:
             return False, "intelligence record has no verifiable source engagement"
-        if source_id == boundary.engagement_id:
-            return True, "same engagement"
-        source_access = self._access_for_source(source_id, cache)
-        if source_access is None:
-            return False, "source engagement ownership could not be verified"
-        return can_view_intelligence(
-            boundary.access, source_access, tenant_id=boundary.tenant_id
+        verified_any = False
+        for item in record.provenance:
+            source_id = str(item.source_engagement_id or "").strip()
+            if not source_id:
+                return (
+                    False,
+                    "intelligence record has a provenance entry without a source engagement",
+                )
+            if source_id == boundary.engagement_id:
+                source_access = boundary.access
+            else:
+                source_access = self._access_for_source(source_id, cache)
+                if source_access is None:
+                    return (
+                        False,
+                        "a contributing source engagement could not be verified",
+                    )
+            if str(source_access.project_id or "").strip() != record_project:
+                return (
+                    False,
+                    "project isolation: a contributing source has a different scope",
+                )
+            allowed, why = can_view_intelligence(
+                boundary.access, source_access, tenant_id=boundary.tenant_id
+            )
+            if not allowed:
+                return False, why
+            verified_any = True
+        if not verified_any:
+            return False, "intelligence record has no verifiable source engagement"
+        return True, "all contributing sources are authorized"
+
+    def _can_mutate(
+        self,
+        boundary: _Boundary,
+        record: IntelligenceRecord,
+        *,
+        require_explicit: bool = False,
+    ) -> tuple[bool, str]:
+        """Authorize a state change separately from read visibility."""
+        access = boundary.access
+        if access.mutation_explicit and not access.mutation_enabled:
+            return False, "intelligence mutation is explicitly disabled for this engagement"
+        if require_explicit:
+            if access.mutation_enabled:
+                return True, "explicit intelligence mutation permission granted"
+            return (
+                False,
+                "supersession requires explicit intelligence mutation permission "
+                "(project-level approval)",
+            )
+        if access.mutation_enabled:
+            return True, "intelligence mutation permission granted"
+        sources = {
+            str(item.source_engagement_id or "").strip()
+            for item in record.provenance
+            if str(item.source_engagement_id or "").strip()
+        }
+        if boundary.engagement_id in sources:
+            return True, "source engagement mutating its own intelligence"
+        return (
+            False,
+            "read access does not permit modifying intelligence; an authorized "
+            "source engagement or project-level intelligence mutation permission "
+            "is required",
         )
 
     # ── retrieval ──────────────────────────────────────────────────────
@@ -663,9 +801,7 @@ class IncrementalIntelligenceService:
         moment = self._now(now)
 
         try:
-            heads, malformed = self.store.query_heads_reporting(
-                boundary.tenant_id, limit=1000
-            )
+            heads, malformed = self._query_all_heads(boundary.tenant_id)
         except Exception as exc:  # noqa: BLE001 - retrieval failure is non-fatal
             result.available = False
             result.reason = f"intelligence store unavailable: {exc}"
@@ -839,29 +975,60 @@ class IncrementalIntelligenceService:
             from spec.store import get_spec_store
 
             spec_store = get_spec_store()
-        experiences = spec_store.query(
-            tenant_id, record_kind=RECORD_KIND_EXPERIENCE, limit=2000
-        )
-        diagnostics = spec_store.query(
-            tenant_id, record_kind=RECORD_KIND_DIAGNOSTIC, limit=2000
-        )
+        page_size = 500
         records: list[ExperienceRecord] = []
-        for record in [*experiences, *diagnostics]:
-            if not isinstance(record, ExperienceRecord):
-                continue
-            source = str(
-                record.source_engagement_id or record.evidence_engagement_id or ""
-            ).strip()
-            if source != engagement_id:
-                continue
-            records.append(record)
+        errors: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for record_kind in (RECORD_KIND_EXPERIENCE, RECORD_KIND_DIAGNOSTIC):
+            offset = 0
+            previous: tuple[str, ...] | None = None
+            while True:
+                batch = spec_store.query(
+                    tenant_id,
+                    record_kind=record_kind,
+                    source_engagement_id=engagement_id,
+                    limit=page_size,
+                    offset=offset,
+                )
+                if not batch:
+                    break
+                fingerprint = tuple(
+                    str(getattr(item, "experience_id", "") or "")
+                    for item in batch
+                )
+                if previous is not None and fingerprint == previous:
+                    errors.append(
+                        f"SPEC {record_kind} pagination did not advance; "
+                        "remaining records could not be read"
+                    )
+                    break
+                previous = fingerprint
+                for record in batch:
+                    if not isinstance(record, ExperienceRecord):
+                        continue
+                    source = str(
+                        record.source_engagement_id or record.evidence_engagement_id or ""
+                    ).strip()
+                    if source != engagement_id:
+                        continue
+                    identity = (
+                        str(record.experience_id or ""),
+                        str(record.record_kind or ""),
+                    )
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                    records.append(record)
+                if len(batch) < page_size:
+                    break
+                offset += page_size
         records.sort(
             key=lambda item: (
                 str(item.experience_id or ""),
                 str(item.record_kind or ""),
             )
         )
-        return records, []
+        return records, errors
 
     def _build_verified_candidate(
         self,
@@ -872,6 +1039,7 @@ class IncrementalIntelligenceService:
         finding_references: dict[str, str],
         state: str = STATE_CURRENT,
         change_reason: str = "",
+        project_id: str = "",
     ) -> IntelligenceRecord:
         applicability = build_applicability(
             environment=record.environment,
@@ -918,13 +1086,19 @@ class IncrementalIntelligenceService:
         procedure_digest = record.procedure_digest()
         confidence, basis = compute_confidence([provenance], kind=kind)
         key = canonical_intelligence_key(
-            tenant_id, kind, record.category, record.objective, procedure_digest
+            tenant_id,
+            kind,
+            record.category,
+            record.objective,
+            procedure_digest,
+            project_id=project_id,
         )
         return _sanitize_intelligence(
             IntelligenceRecord(
                 intelligence_id=str(uuid.uuid4()),
                 version=0,
                 tenant_id=tenant_id,
+                project_id=project_id,
                 intelligence_key=key,
                 kind=kind,
                 state=state,
@@ -954,6 +1128,7 @@ class IncrementalIntelligenceService:
         tenant_id: str,
         base_context: ContextProfile,
         finding_references: dict[str, str],
+        project_id: str = "",
     ) -> IntelligenceRecord | None:
         if record.record_kind != RECORD_KIND_DIAGNOSTIC:
             return None
@@ -1004,13 +1179,19 @@ class IncrementalIntelligenceService:
         procedure_digest = record.procedure_digest()
         confidence, basis = compute_confidence([provenance], kind=kind)
         key = canonical_intelligence_key(
-            tenant_id, kind, record.category, record.objective, procedure_digest
+            tenant_id,
+            kind,
+            record.category,
+            record.objective,
+            procedure_digest,
+            project_id=project_id,
         )
         return _sanitize_intelligence(
             IntelligenceRecord(
                 intelligence_id=str(uuid.uuid4()),
                 version=0,
                 tenant_id=tenant_id,
+                project_id=project_id,
                 intelligence_key=key,
                 kind=kind,
                 state=STATE_CURRENT,
@@ -1061,6 +1242,8 @@ class IncrementalIntelligenceService:
         self, head: IntelligenceRecord, candidate: IntelligenceRecord
     ) -> IntelligenceRecord:
         merged = IntelligenceRecord.from_dict(copy.deepcopy(head.to_dict()))
+        if str(merged.project_id or "").strip() != str(candidate.project_id or "").strip():
+            raise ValueError("intelligence records from different project scopes cannot merge")
         incoming = candidate.primary_provenance
         if incoming is not None:
             merged.provenance = self._merge_provenance(merged.provenance, incoming)
@@ -1092,11 +1275,13 @@ class IncrementalIntelligenceService:
     ) -> None:
         try:
             if spec_record is not None and spec_record.variant_of:
-                siblings, _errors = self.store.query_heads_reporting(
-                    tenant_id, limit=1000
-                )
+                siblings, _errors = self._query_all_heads(tenant_id)
                 for sibling in siblings:
                     if sibling.intelligence_id == saved.intelligence_id:
+                        continue
+                    if str(sibling.project_id or "").strip() != str(
+                        saved.project_id or ""
+                    ).strip():
                         continue
                     if any(
                         item.source_experience_id == spec_record.variant_of
@@ -1178,6 +1363,14 @@ class IncrementalIntelligenceService:
                     "skipped",
                     head,
                     "intelligence key collides with a different record kind",
+                )
+            if str(head.project_id or "").strip() != str(
+                candidate.project_id or ""
+            ).strip():
+                return (
+                    "skipped",
+                    head,
+                    "intelligence key collides with a different project scope",
                 )
 
             incoming = candidate.primary_provenance
@@ -1422,14 +1615,22 @@ class IncrementalIntelligenceService:
                 + (f" ({boundary.access.reason})" if boundary.access.reason else "")
             )
             return result
+        if not boundary.access.share_enabled:
+            result.authorized = False
+            result.reason = (
+                "intelligence sharing is disabled for this engagement"
+                + (f" ({boundary.access.reason})" if boundary.access.reason else "")
+            )
+            return result
         try:
-            records, _errors = self._spec_records_for_engagement(
+            records, spec_errors = self._spec_records_for_engagement(
                 boundary.tenant_id, boundary.engagement_id
             )
         except Exception as exc:  # noqa: BLE001 - unavailable SPEC store
             result.available = False
             result.reason = f"SPEC store unavailable: {exc}"
             return result
+        result.errors.extend(spec_errors)
 
         moment = self._now(now)
         references = dict(finding_references or {})
@@ -1453,6 +1654,7 @@ class IncrementalIntelligenceService:
                         change_reason=(
                             "" if fresh else f"source SPEC experience is stale: {freshness_reason}"
                         ),
+                        project_id=boundary.access.project_id,
                     )
                     if fresh:
                         error = _validate_spec_provenance(
@@ -1485,6 +1687,7 @@ class IncrementalIntelligenceService:
                         finding_references=references,
                         state=state,
                         change_reason=f"source SPEC experience is {state}",
+                        project_id=boundary.access.project_id,
                     )
                     action, saved, detail = self._upsert_candidate(
                         candidate, spec_record=record, allow_create=False
@@ -1498,6 +1701,7 @@ class IncrementalIntelligenceService:
                         tenant_id=boundary.tenant_id,
                         base_context=base_context,
                         finding_references=references,
+                        project_id=boundary.access.project_id,
                     )
                     if candidate is None:
                         result.skipped += 1
@@ -1651,6 +1855,11 @@ class IncrementalIntelligenceService:
             return IntelligenceDecision(
                 False, "a reason is required to change intelligence state"
             )
+        cleaned_evidence_refs: list[str] = []
+        for ref in evidence_refs or []:
+            text = str(ref or "").strip()[:500]
+            if text and text not in cleaned_evidence_refs:
+                cleaned_evidence_refs.append(text)
         identifier = str(intelligence_id or "").strip()
         if not identifier:
             return IntelligenceDecision(False, "an intelligence id is required")
@@ -1672,6 +1881,13 @@ class IncrementalIntelligenceService:
             allowed, why = self._can_view(boundary, head, cache)
             if not allowed:
                 return IntelligenceDecision(False, why)
+            mutate_allowed, mutate_reason = self._can_mutate(
+                boundary,
+                head,
+                require_explicit=new_state == STATE_SUPERSEDED,
+            )
+            if not mutate_allowed:
+                return IntelligenceDecision(False, mutate_reason)
             if head.state == new_state:
                 return IntelligenceDecision(
                     True,
@@ -1707,25 +1923,34 @@ class IncrementalIntelligenceService:
                         False,
                         f"superseding intelligence is {target.state!r}, not current",
                     )
-            invalidation = Provenance(
-                source_engagement_id=boundary.engagement_id,
-                source_experience_id="",
-                verification_result_id="",
-                evidence_engagement_id=boundary.engagement_id,
-                original_reference=target_id,
-                discovered_at=moment,
-                verified_at="",
-                verification_status=f"{new_state}_record",
-                evidence_refs=[str(ref) for ref in (evidence_refs or []) if ref],
-                limitations=[cleaned_reason],
-                confidence=1.0,
-            )
+            if new_state == STATE_INVALIDATED:
+                basis = (
+                    "evidence_backed_invalidation"
+                    if cleaned_evidence_refs
+                    else "operator_requested_invalidation"
+                )
+            elif new_state == STATE_STALE:
+                basis = "operator_requested_staleness"
+            else:
+                basis = "approved_supersession"
+            event = {
+                "event_type": "state_change",
+                "previous_state": head.state,
+                "new_state": new_state,
+                "actor_engagement_id": boundary.engagement_id,
+                "reason": cleaned_reason,
+                "basis": basis,
+                "evidence_backed": bool(cleaned_evidence_refs),
+                "evidence_refs": list(cleaned_evidence_refs),
+                "superseded_by": target_id,
+                "recorded_at": moment,
+            }
             new = IntelligenceRecord.from_dict(copy.deepcopy(head.to_dict()))
             new.state = new_state
             new.change_reason = cleaned_reason
             if target_id:
                 new.superseded_by = target_id
-            new.provenance = [*new.provenance, _sanitize_provenance(invalidation)]
+            new.lifecycle_events = [*new.lifecycle_events, event]
             try:
                 saved, appended = self._append_version_loop(
                     tenant_id=boundary.tenant_id, head=head, new_record=new
@@ -1755,8 +1980,8 @@ class IncrementalIntelligenceService:
         if not boundary.access.read_enabled:
             return []
         try:
-            heads, _errors = self.store.query_heads_reporting(
-                boundary.tenant_id, states=(STATE_CURRENT,), limit=1000
+            heads, _errors = self._query_all_heads(
+                boundary.tenant_id, states=(STATE_CURRENT,)
             )
         except Exception:  # noqa: BLE001
             return []
@@ -1882,9 +2107,7 @@ class IncrementalIntelligenceService:
         if not boundary.access.read_enabled:
             return []
         try:
-            heads, _errors = self.store.query_heads_reporting(
-                boundary.tenant_id, limit=1000
-            )
+            heads, _errors = self._query_all_heads(boundary.tenant_id)
         except Exception:  # noqa: BLE001
             return []
         cache: dict[str, EngagementAccess | str] = {}
@@ -1913,9 +2136,7 @@ class IncrementalIntelligenceService:
             base["reason"] = "intelligence access is disabled for this engagement"
             return base
         try:
-            heads, errors = self.store.query_heads_reporting(
-                boundary.tenant_id, limit=2000
-            )
+            heads, errors = self._query_all_heads(boundary.tenant_id)
         except Exception as exc:  # noqa: BLE001 - reporting survives
             base["reason"] = f"intelligence store unavailable: {exc}"
             return base

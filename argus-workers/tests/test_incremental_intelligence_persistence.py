@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import threading
+import uuid
 from collections import deque
 
 import pytest
@@ -300,6 +303,157 @@ def test_sqlite_store_unavailable_path_is_reported(db_path, tmp_path):
         _SQLiteIncrementalIntelligenceStore(bad_path)
 
 
+def test_retrieval_and_listing_paginate_beyond_1000_records(
+    db_path, contract
+):
+    eng_a = helper.new_engagement(
+        db_path, org_id=TENANT, metadata=helper.login_context_metadata()
+    )
+    eng_b = helper.new_engagement(
+        db_path, org_id=TENANT, metadata=helper.login_context_metadata()
+    )
+    spec = SpecService(_SQLiteSpecStore(db_path))
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="page-intel-target",
+    )
+    spec.stop()
+    store, service = _open(db_path)
+    try:
+        acc = service.accumulate_for_engagement(eng_a)
+        assert acc.created == 1, acc.to_dict()
+        intel_id = acc.records[0]["intelligence_id"]
+        head = store.get_head(TENANT, intel_id).to_dict()
+        rows = []
+        for index in range(1005):
+            clone = json.loads(json.dumps(head))
+            dummy_id = str(
+                uuid.uuid5(uuid.NAMESPACE_URL, f"dummy-intel-{index}")
+            )
+            clone["intelligence_id"] = dummy_id
+            clone["intelligence_key"] = f"dummy-key-{index}"
+            clone["category"] = "dns-enumeration"
+            clone["objective"] = "enumerate DNS subdomains and zone transfers"
+            rows.append(
+                (
+                    dummy_id,
+                    TENANT,
+                    clone["intelligence_key"],
+                    1,
+                    clone["kind"],
+                    "current",
+                    "verified",
+                    eng_a,
+                    "",
+                    json.dumps(clone, sort_keys=True),
+                    head["created_at"],
+                    "2030-01-01T00:00:00+00:00",
+                )
+            )
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executemany(
+                "INSERT INTO incremental_intelligence "
+                "(intelligence_id, org_id, intelligence_key, version, kind, "
+                "state, verification_status, source_engagement_id, "
+                "source_experience_id, record, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        # The relevant record is older than 1000 newer rows but must still be
+        # found (the old fixed LIMIT 1000 silently hid it).
+        result = service.retrieve(
+            eng_b, objective=OBJECTIVE, category=CATEGORY, limit=5
+        )
+        assert result.available and result.authorized
+        assert result.recommended_ids() == [intel_id]
+        listed = service.list_intelligence(eng_b)
+        assert len(listed) == 1006
+        assert any(item["intelligence_id"] == intel_id for item in listed)
+        summary = service.summary(eng_b)
+        assert summary["totals"]["records"] == 1006
+    finally:
+        store.close()
+
+
+def test_spec_accumulation_paginates_beyond_2000_records(
+    db_path, contract
+):
+    eng = helper.new_engagement(
+        db_path, org_id=TENANT, metadata=helper.login_context_metadata()
+    )
+    spec_store = _SQLiteSpecStore(db_path)
+    spec = SpecService(spec_store)
+    learned = helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng,
+        contract=contract,
+        action_id="page-spec-target",
+    )
+    spec.stop()
+    payload = spec_store.get(TENANT, learned.experience_id).to_dict()
+    conn = sqlite3.connect(db_path)
+    try:
+        cursor = conn.execute(
+            "SELECT * FROM spec_experiences WHERE experience_id = ?",
+            (learned.experience_id,),
+        )
+        columns = [item[0] for item in cursor.description]
+        template = dict(zip(columns, cursor.fetchone()))
+        rows = []
+        for index in range(2005):
+            dummy_payload = json.loads(json.dumps(payload))
+            dummy_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"dummy-spec-{index}"))
+            dummy_payload["experience_id"] = dummy_id
+            dummy_payload["submission_key"] = ""
+            dummy_payload["state"] = "observed"
+            dummy_payload["outcome"] = "attempted"
+            dummy_payload["independently_verified"] = False
+            dummy_payload["proof_status"] = ""
+            dummy_payload["evidence_refs"] = []
+            dummy_payload["verification_result_id"] = ""
+            row = [template[column] for column in columns]
+            values = {
+                "experience_id": dummy_id,
+                "submission_key": "",
+                "state": "observed",
+                "outcome": "attempted",
+                "independently_verified": 0,
+                "record": json.dumps(dummy_payload, sort_keys=True),
+                "created_at": template["created_at"],
+                "updated_at": "2030-01-01T00:00:00+00:00",
+            }
+            for column, value in values.items():
+                row[columns.index(column)] = value
+            rows.append(tuple(row))
+        conn.executemany(
+            f"INSERT INTO spec_experiences ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    store, service = _open(db_path)
+    try:
+        acc = service.accumulate_for_engagement(eng)
+        assert acc.created == 1, acc.to_dict()
+        assert acc.errors == []
+        intel_id = acc.records[0]["intelligence_id"]
+        head = service.get_intelligence(eng, intel_id)
+        assert head is not None
+        assert head.source_experience_id == learned.experience_id
+    finally:
+        store.close()
+
+
 # ── PostgreSQL store SQL alignment (recording fake cursor) ─────────────
 
 
@@ -443,6 +597,18 @@ def test_postgres_store_sql_placeholders_tenant_scope_and_casts(monkeypatch):
     assert isinstance(usage_params[8], str)
     assert store.usage_for("", intelligence_id="x") == []
 
+    # Head pagination uses LIMIT/OFFSET with the tenant predicate.
+    cursor = _RecordingCursor(responses=[[]])
+    _install_fake_pg(monkeypatch, cursor)
+    heads, head_errors = store.query_heads_reporting(
+        TENANT, limit=500, offset=500
+    )
+    assert heads == [] and head_errors == []
+    query_sql, query_params = cursor.statements[0]
+    assert "WHERE org_id = %s" in query_sql
+    assert "ORDER BY updated_at DESC, intelligence_id ASC LIMIT %s OFFSET %s" in query_sql
+    assert query_params == (TENANT, 500, 500)
+
 
 def test_migration_059_matches_store_and_is_structural():
     from pathlib import Path
@@ -475,6 +641,8 @@ def test_migration_059_matches_store_and_is_structural():
         "FROM engagements",
         "BEFORE INSERT OR UPDATE ON incremental_intelligence",
         "Rollback",
+        "idx_spec_experiences_org_source",
+        "idx_spec_experiences_org_evidence",
     ):
         assert needle in migration
     # The delete trigger's function must be declared before the trigger uses

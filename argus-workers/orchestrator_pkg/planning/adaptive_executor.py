@@ -448,6 +448,14 @@ class AdaptivePlanExecutor:
                 continue
 
             tasks = sorted(phase.tools, key=lambda t: t.priority)
+            try:
+                from incremental_intelligence.planner import (
+                    order_tasks_by_dependencies,
+                )
+
+                tasks = order_tasks_by_dependencies(tasks, phase_name=phase.name)
+            except Exception:  # noqa: BLE001 - keep priority order if helper fails
+                pass
             phase_findings: list[dict] = []
             phase_had_failure = False
             phase_had_required_failure = False

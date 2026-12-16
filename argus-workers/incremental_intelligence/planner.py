@@ -8,6 +8,7 @@ authority for every action.
 
 from __future__ import annotations
 
+import heapq
 from typing import Any
 
 from incremental_intelligence.service import RetrievalResult
@@ -81,6 +82,75 @@ def planning_brief(result: RetrievalResult | None) -> dict[str, Any]:
     }
 
 
+def order_tasks_by_dependencies(
+    tasks: list[Any],
+    *,
+    rank_key: Any = None,
+    phase_name: str = "",
+) -> list[Any]:
+    """Topologically order tasks, using *rank_key(priority index, task)* as tie-break.
+
+    Dependencies between tasks in the same phase always win over historical
+    priority: a recommended task waits for its prerequisite, and a prerequisite
+    marked ineffective still runs before its dependent. Unknown, external or
+    cyclic dependencies do not drop tasks: unresolved tasks fall back to a
+    stable key order.
+    """
+    items = list(tasks)
+    if len(items) <= 1:
+        return items
+    by_tool: dict[str, int] = {}
+    for index, task in enumerate(items):
+        name = str(getattr(task, "tool_name", "") or "")
+        if name and name not in by_tool:
+            by_tool[name] = index
+    dependencies: list[set[int]] = [set() for _ in items]
+    dependents: list[list[int]] = [[] for _ in items]
+    for index, task in enumerate(items):
+        for raw in getattr(task, "depends_on", None) or []:
+            dependency = str(raw or "").strip()
+            if not dependency:
+                continue
+            prereq: int | None = None
+            if phase_name and dependency.startswith(phase_name + ":"):
+                prereq = by_tool.get(dependency[len(phase_name) + 1 :])
+            elif dependency in by_tool:
+                prereq = by_tool[dependency]
+            if prereq is not None and prereq != index:
+                dependencies[index].add(prereq)
+    for index, prereqs in enumerate(dependencies):
+        for prereq in prereqs:
+            dependents[prereq].append(index)
+
+    def key(index: int) -> tuple:
+        if rank_key is None:
+            return (index,)
+        return (*tuple(rank_key(index, items[index])), index)
+
+    indegree = [len(prereqs) for prereqs in dependencies]
+    ready: list[tuple[tuple, int]] = [
+        (key(index), index) for index, degree in enumerate(indegree) if degree == 0
+    ]
+    heapq.heapify(ready)
+    ordered_indices: list[int] = []
+    placed: set[int] = set()
+    while ready:
+        _task_key, index = heapq.heappop(ready)
+        ordered_indices.append(index)
+        placed.add(index)
+        for dependent in dependents[index]:
+            indegree[dependent] -= 1
+            if indegree[dependent] == 0:
+                heapq.heappush(ready, (key(dependent), dependent))
+    if len(ordered_indices) < len(items):
+        remaining = sorted(
+            (index for index in range(len(items)) if index not in placed),
+            key=key,
+        )
+        ordered_indices.extend(remaining)
+    return [items[index] for index in ordered_indices]
+
+
 def apply_to_plan(plan: Any, result: RetrievalResult | None) -> dict[str, Any]:
     """Attach the planning brief and reprioritize tasks on *plan* in place."""
     brief = planning_brief(result)
@@ -103,29 +173,26 @@ def apply_to_plan(plan: Any, result: RetrievalResult | None) -> dict[str, Any]:
         tasks = list(getattr(phase, "tools", None) or [])
         if not tasks:
             continue
-        indexed = list(enumerate(tasks))
-        rec_group: list[tuple[int, int, Any]] = []
-        neutral_group: list[tuple[int, int, Any]] = []
-        avoid_group: list[tuple[int, int, Any]] = []
-        for index, task in indexed:
+        def rank_key(index: int, task: Any) -> tuple[int, int, int, int]:
             tool = str(getattr(task, "tool_name", "") or "").lower()
             priority = int(getattr(task, "priority", 0) or 0)
             if tool in recommended:
-                rec_group.append((recommended[tool], index, task))
-            elif tool in ineffective:
-                avoid_group.append((priority, index, task))
-            else:
-                neutral_group.append((priority, index, task))
-        rec_group.sort(key=lambda item: (item[0], item[1]))
-        neutral_group.sort(key=lambda item: (item[0], item[1]))
-        avoid_group.sort(key=lambda item: (item[0], item[1]))
-        ordered = [
-            item[2] for item in (*rec_group, *neutral_group, *avoid_group)
-        ]
-        # Recompute priorities from the ordered groups so the ordering is
-        # stable and idempotent (calling apply_to_plan twice keeps the same
-        # priorities) and so recommended tasks come before neutral tasks even
-        # when those already had priority 0.
+                return (0, recommended[tool], priority, index)
+            if tool in ineffective:
+                return (2, 0, priority, index)
+            return (1, 0, priority, index)
+
+        # Dependency-aware ordering: recommended/neutral/ineffective groups
+        # only break ties among tasks whose prerequisites are satisfied.
+        ordered = order_tasks_by_dependencies(
+            tasks,
+            rank_key=rank_key,
+            phase_name=str(getattr(phase, "name", "") or ""),
+        )
+        # Recompute priorities from the ordered tasks so the order is stable
+        # and idempotent (calling apply_to_plan twice keeps the same priorities)
+        # and so recommended tasks come before neutral tasks even when those
+        # already had priority 0.
         for rank, task in enumerate(ordered):
             task.priority = rank
             tool = str(getattr(task, "tool_name", "") or "").lower()
@@ -139,7 +206,10 @@ def apply_to_plan(plan: Any, result: RetrievalResult | None) -> dict[str, Any]:
 
 
 def rank_alternatives(
-    alternatives: list[Any], result: RetrievalResult | None
+    alternatives: list[Any],
+    result: RetrievalResult | None,
+    *,
+    phase_name: str = "",
 ) -> list[Any]:
     """Stable ordering of alternative tasks using a retrieval result.
 
@@ -154,10 +224,7 @@ def rank_alternatives(
         for index, tool in enumerate(result.recommended_tools())
     }
     ineffective = {tool.lower() for tool in result.ineffective_tools()}
-    indexed = list(enumerate(alternatives))
-
-    def key(item: tuple[int, Any]) -> tuple[int, int, int, int]:
-        index, task = item
+    def rank_key(index: int, task: Any) -> tuple[int, int, int, int]:
         tool = str(getattr(task, "tool_name", "") or "").lower()
         if tool in recommended_rank:
             group = 0
@@ -168,9 +235,11 @@ def rank_alternatives(
         else:
             group = 1
             rank = 0
-        return (group, rank, int(getattr(task, "priority", 100)), index)
+        return (group, rank, int(getattr(task, "priority", 100) or 0), index)
 
-    return [task for _index, task in sorted(indexed, key=key)]
+    return order_tasks_by_dependencies(
+        alternatives, rank_key=rank_key, phase_name=phase_name
+    )
 
 
 def graph_hypotheses(
@@ -207,6 +276,7 @@ __all__ = [
     "HYPOTHESIS_STATUS",
     "apply_to_plan",
     "graph_hypotheses",
+    "order_tasks_by_dependencies",
     "planning_brief",
     "rank_alternatives",
 ]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -11,6 +12,7 @@ from incremental_intelligence.access import (
     access_from_record,
     resolve_engagement_access,
 )
+from incremental_intelligence.models import STATE_CURRENT
 from incremental_intelligence.service import (
     IncrementalIntelligenceService,
     reset_incremental_service,
@@ -250,20 +252,65 @@ def test_links_usage_and_versions_are_append_only(db_path, spec, contract, intel
 def test_explicit_access_and_sharing_controls_fail_closed(
     db_path, spec, contract, intelligence
 ):
-    # Source engagement opts out of sharing.
+    # Source engagement opts out of sharing: accumulation is refused so its
+    # discovery never enters the shared store at all.
     eng_private = _eng(
         db_path, extra={"intelligence_sharing": False}
     )
-    acc = _seed(intelligence, spec, contract, eng_private, action_id="priv-1")
-    intel_id = acc.records[0]["intelligence_id"]
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_private,
+        contract=contract,
+        action_id="priv-1",
+    )
+    acc = intelligence.accumulate_for_engagement(eng_private)
+    assert acc.available is True and acc.authorized is False
+    assert "sharing is disabled" in acc.reason
+    assert acc.created == 0 and acc.records == []
+    assert intelligence.store.query_heads_reporting(TENANT_A)[0] == []
     reader = _eng(db_path)
     result = intelligence.retrieve(
         reader, objective=OBJECTIVE, category=CATEGORY
     )
     assert result.recommendations == []
+    assert result.packet == ""
+
+    # Sharing turned off after accumulation hides the record from readers;
+    # every contributing source is checked live.
+    eng_shared = _eng(db_path)
+    shared = _seed(
+        intelligence, spec, contract, eng_shared, action_id="share-live"
+    )
+    intel_id = shared.records[0]["intelligence_id"]
+    visible = intelligence.retrieve(
+        reader, objective=OBJECTIVE, category=CATEGORY
+    )
+    assert visible.recommended_ids() == [intel_id]
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE engagements SET metadata = ? WHERE id = ?",
+            (
+                json.dumps(
+                    helper.login_context_metadata(
+                        extra={"intelligence_sharing": False}
+                    )
+                ),
+                eng_shared,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    revoked = intelligence.retrieve(
+        reader, objective=OBJECTIVE, category=CATEGORY
+    )
+    assert revoked.recommendations == []
+    assert revoked.packet == ""
     assert any(
         "does not share intelligence" in " ".join(item.exclusions)
-        for item in result.excluded
+        for item in revoked.excluded
     )
     assert intelligence.get_intelligence(reader, intel_id) is None
     assert intelligence.history(reader, intel_id) == []
@@ -304,6 +351,7 @@ def test_explicit_access_and_sharing_controls_fail_closed(
     )
     assert malformed.read_enabled is False
     assert malformed.share_enabled is False
+    assert malformed.mutation_enabled is False
     assert "malformed" in malformed.reason
     non_object = access_from_record(
         "eng-non-object",
@@ -491,3 +539,442 @@ def test_secret_in_finding_reference_is_sanitized(db_path, spec, contract, intel
         eng_a, intelligence.list_intelligence(eng_a)[0]["intelligence_id"]
     )
     assert "eyJhbGciOiJIUzI1NiJ9" not in json.dumps(head.to_dict(), default=str)
+
+
+def test_same_key_discoveries_across_projects_never_merge_or_leak(
+    db_path, spec, contract, intelligence
+):
+    eng_alpha = _eng(db_path, extra={"project_id": "proj-alpha"})
+    eng_beta = _eng(db_path, extra={"project_id": "proj-beta"})
+    alpha_ref = f"evidence/{eng_alpha}/alpha-proof.json"
+    beta_ref = f"evidence/{eng_beta}/beta-proof.json"
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_alpha,
+        contract=contract,
+        action_id="project-alpha",
+        evidence_refs=[alpha_ref],
+    )
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_beta,
+        contract=contract,
+        action_id="project-beta",
+        evidence_refs=[beta_ref],
+    )
+    acc_alpha = intelligence.accumulate_for_engagement(eng_alpha)
+    acc_beta = intelligence.accumulate_for_engagement(eng_beta)
+    assert acc_alpha.created == 1 and acc_alpha.updated == 0
+    assert acc_beta.created == 1 and acc_beta.updated == 0
+    alpha_id = acc_alpha.records[0]["intelligence_id"]
+    beta_id = acc_beta.records[0]["intelligence_id"]
+    assert alpha_id != beta_id
+    head_alpha = intelligence.get_intelligence(eng_alpha, alpha_id)
+    head_beta = intelligence.get_intelligence(eng_beta, beta_id)
+    assert head_alpha.project_id == "proj-alpha"
+    assert head_beta.project_id == "proj-beta"
+    assert head_alpha.intelligence_key != head_beta.intelligence_key
+    assert [p.source_engagement_id for p in head_alpha.provenance] == [eng_alpha]
+    assert [p.source_engagement_id for p in head_beta.provenance] == [eng_beta]
+    heads = intelligence.store.query_heads_reporting(TENANT_A)[0]
+    assert len(heads) == 2
+
+    alpha_reader = _eng(db_path, extra={"project_id": "proj-alpha"})
+    result_alpha = intelligence.retrieve(
+        alpha_reader, objective=OBJECTIVE, category=CATEGORY
+    )
+    assert result_alpha.recommended_ids() == [alpha_id]
+    assert alpha_ref in result_alpha.packet
+    assert eng_beta not in result_alpha.packet and beta_ref not in result_alpha.packet
+    beta_reader = _eng(db_path, extra={"project_id": "proj-beta"})
+    result_beta = intelligence.retrieve(
+        beta_reader, objective=OBJECTIVE, category=CATEGORY
+    )
+    assert result_beta.recommended_ids() == [beta_id]
+    assert beta_ref in result_beta.packet
+    assert eng_alpha not in result_beta.packet and alpha_ref not in result_beta.packet
+    assert [item["intelligence_id"] for item in intelligence.list_intelligence(alpha_reader)] == [
+        alpha_id
+    ]
+    assert [item["intelligence_id"] for item in intelligence.list_intelligence(beta_reader)] == [
+        beta_id
+    ]
+
+
+def test_same_key_discovery_from_non_sharing_source_never_enters_record(
+    db_path, spec, contract, intelligence
+):
+    eng_shared = _eng(db_path)
+    eng_private = _eng(db_path, extra={"intelligence_sharing": False})
+    shared_ref = f"evidence/{eng_shared}/shared-proof.json"
+    private_ref = f"evidence/{eng_private}/private-proof.json"
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_shared,
+        contract=contract,
+        action_id="share-key-a",
+        evidence_refs=[shared_ref],
+    )
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_private,
+        contract=contract,
+        action_id="share-key-b",
+        evidence_refs=[private_ref],
+    )
+    acc_shared = intelligence.accumulate_for_engagement(eng_shared)
+    acc_private = intelligence.accumulate_for_engagement(eng_private)
+    assert acc_shared.created == 1
+    assert acc_private.authorized is False and acc_private.created == 0
+    assert "sharing is disabled" in acc_private.reason
+    shared_id = acc_shared.records[0]["intelligence_id"]
+    heads = intelligence.store.query_heads_reporting(TENANT_A)[0]
+    assert [head.intelligence_id for head in heads] == [shared_id]
+    head = intelligence.get_intelligence(eng_shared, shared_id)
+    assert [p.source_engagement_id for p in head.provenance] == [eng_shared]
+    reader = _eng(db_path)
+    result = intelligence.retrieve(
+        reader, objective=OBJECTIVE, category=CATEGORY
+    )
+    assert result.recommended_ids() == [shared_id]
+    assert shared_ref in result.packet
+    assert eng_private not in result.packet and private_ref not in result.packet
+
+
+def test_aggregated_record_hidden_when_any_contributor_loses_sharing(
+    db_path, spec, contract, intelligence
+):
+    eng_a = _eng(db_path, extra={"project_id": "proj-shared"})
+    eng_b = _eng(db_path, extra={"project_id": "proj-shared"})
+    eng_c = _eng(db_path, extra={"project_id": "proj-shared"})
+    ref_a = f"evidence/{eng_a}/a.json"
+    ref_b = f"evidence/{eng_b}/b.json"
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="agg-a",
+        evidence_refs=[ref_a],
+    )
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_b,
+        contract=contract,
+        action_id="agg-b",
+        evidence_refs=[ref_b],
+    )
+    acc_a = intelligence.accumulate_for_engagement(eng_a)
+    acc_b = intelligence.accumulate_for_engagement(eng_b)
+    assert acc_a.created == 1
+    assert acc_b.updated == 1
+    intel_id = acc_a.records[0]["intelligence_id"]
+    head = intelligence.get_intelligence(eng_c, intel_id)
+    assert {p.source_engagement_id for p in head.provenance} == {eng_a, eng_b}
+    before = intelligence.retrieve(
+        eng_c, objective=OBJECTIVE, category=CATEGORY
+    )
+    assert before.recommended_ids() == [intel_id]
+    assert ref_a in before.packet and ref_b in before.packet
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE engagements SET metadata = ? WHERE id = ?",
+            (
+                json.dumps(
+                    helper.login_context_metadata(
+                        extra={
+                            "project_id": "proj-shared",
+                            "intelligence_sharing": False,
+                        }
+                    )
+                ),
+                eng_b,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    after = intelligence.retrieve(
+        eng_c, objective=OBJECTIVE, category=CATEGORY
+    )
+    assert after.recommendations == []
+    assert after.packet == ""
+    assert any(
+        "does not share intelligence" in " ".join(item.exclusions)
+        for item in after.excluded
+    )
+    assert intelligence.get_intelligence(eng_c, intel_id) is None
+    assert intelligence.history(eng_c, intel_id) == []
+    assert ref_a not in json.dumps(after.to_dict(), default=str)
+    assert ref_b not in json.dumps(after.to_dict(), default=str)
+
+
+def test_tampered_mixed_project_provenance_record_is_rejected(
+    db_path, spec, contract, intelligence
+):
+    eng_alpha = _eng(db_path, extra={"project_id": "proj-alpha"})
+    eng_beta = _eng(db_path, extra={"project_id": "proj-beta"})
+    alpha_ref = f"evidence/{eng_alpha}/alpha.json"
+    beta_ref = f"evidence/{eng_beta}/beta.json"
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_alpha,
+        contract=contract,
+        action_id="tamper-a",
+        evidence_refs=[alpha_ref],
+    )
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_beta,
+        contract=contract,
+        action_id="tamper-b",
+        evidence_refs=[beta_ref],
+    )
+    alpha_id = intelligence.accumulate_for_engagement(eng_alpha).records[0][
+        "intelligence_id"
+    ]
+    beta_id = intelligence.accumulate_for_engagement(eng_beta).records[0][
+        "intelligence_id"
+    ]
+    alpha_record = intelligence.store.get_head(TENANT_A, alpha_id).to_dict()
+    beta_record = intelligence.store.get_head(TENANT_A, beta_id).to_dict()
+    alpha_record["provenance"] = [
+        *alpha_record["provenance"],
+        *beta_record["provenance"],
+    ]
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE incremental_intelligence SET record = ?, "
+            "version = version + 1 WHERE org_id = ? AND intelligence_id = ?",
+            (json.dumps(alpha_record, sort_keys=True), TENANT_A, alpha_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    alpha_reader = _eng(db_path, extra={"project_id": "proj-alpha"})
+    result_alpha = intelligence.retrieve(
+        alpha_reader, objective=OBJECTIVE, category=CATEGORY
+    )
+    assert alpha_id not in result_alpha.recommended_ids()
+    assert result_alpha.packet == ""
+    assert any(
+        "project isolation" in " ".join(item.exclusions)
+        for item in result_alpha.excluded
+    )
+    assert intelligence.get_intelligence(alpha_reader, alpha_id) is None
+    assert beta_ref not in json.dumps(result_alpha.to_dict(), default=str)
+    beta_reader = _eng(db_path, extra={"project_id": "proj-beta"})
+    result_beta = intelligence.retrieve(
+        beta_reader, objective=OBJECTIVE, category=CATEGORY
+    )
+    assert result_beta.recommended_ids() == [beta_id]
+    assert alpha_id not in result_beta.recommended_ids()
+    assert alpha_ref not in result_beta.packet and eng_alpha not in result_beta.packet
+
+
+def test_read_access_does_not_allow_mutation_or_supersession(
+    db_path, spec, contract, intelligence
+):
+    eng_owner = _eng(db_path)
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_owner,
+        contract=contract,
+        action_id="ro-a",
+    )
+    acc_a = intelligence.accumulate_for_engagement(eng_owner)
+    assert acc_a.created == 1
+    intel_a = acc_a.records[0]["intelligence_id"]
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=eng_owner,
+        contract=contract,
+        action_id="ro-b",
+        tool_sequence=["httpx", "curl"],
+        evidence_refs=[f"evidence/{eng_owner}/alt.json"],
+    )
+    acc_b = intelligence.accumulate_for_engagement(eng_owner)
+    intel_b = next(
+        row["intelligence_id"]
+        for row in acc_b.records
+        if row["action"] == "created"
+    )
+    assert intel_b != intel_a
+
+    reader = _eng(db_path)
+    reader_access = resolve_engagement_access(reader)
+    assert reader_access.read_enabled is True
+    assert reader_access.mutation_enabled is False
+    denied_invalidate = intelligence.invalidate_intelligence(
+        reader, intel_a, reason="read-only attempt"
+    )
+    assert not denied_invalidate.recorded
+    assert "read access does not permit" in denied_invalidate.reason
+    denied_stale = intelligence.mark_stale_intelligence(
+        reader, intel_a, reason="read-only stale attempt"
+    )
+    assert not denied_stale.recorded
+    assert "read access does not permit" in denied_stale.reason
+    denied_supersede = intelligence.mark_superseded(
+        reader, intel_a, superseded_by=intel_b, reason="read-only supersession"
+    )
+    assert not denied_supersede.recorded
+    assert "mutation permission" in denied_supersede.reason
+    assert intelligence.apply_staleness(
+        reader, now=datetime.now(UTC) + timedelta(days=400)
+    ) == []
+    unchanged = intelligence.get_intelligence(reader, intel_a)
+    assert unchanged.state == STATE_CURRENT
+    assert unchanged.version == 1
+    assert unchanged.lifecycle_events == []
+
+    governance = _eng(db_path, extra={"intelligence_mutation": True})
+    backed = intelligence.invalidate_intelligence(
+        governance,
+        intel_a,
+        reason="evidence showed the endpoint was removed",
+        evidence_refs=["evidence/removal-check"],
+    )
+    assert backed.recorded and backed.record is not None
+    assert len(backed.record.provenance) == 1
+    backed_event = backed.record.lifecycle_events[-1]
+    assert backed_event["actor_engagement_id"] == governance
+    assert backed_event["reason"] == "evidence showed the endpoint was removed"
+    assert backed_event["basis"] == "evidence_backed_invalidation"
+    assert backed_event["evidence_backed"] is True
+    assert backed_event["evidence_refs"] == ["evidence/removal-check"]
+    operator = intelligence.invalidate_intelligence(
+        governance,
+        intel_b,
+        reason="operator removed the knowledge",
+    )
+    assert operator.recorded and operator.record is not None
+    operator_event = operator.record.lifecycle_events[-1]
+    assert operator_event["actor_engagement_id"] == governance
+    assert operator_event["basis"] == "operator_requested_invalidation"
+    assert operator_event["evidence_backed"] is False
+    assert operator_event["evidence_refs"] == []
+
+    # An explicit mutation deny also blocks the source engagement itself.
+    owner_read_only = _eng(db_path, extra={"intelligence_mutation": False})
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=owner_read_only,
+        contract=contract,
+        action_id="ro-owner",
+        tool_sequence=["httpx", "ffuf"],
+        evidence_refs=[f"evidence/{owner_read_only}/ro.json"],
+    )
+    owned = intelligence.accumulate_for_engagement(owner_read_only)
+    assert owned.created == 1
+    owned_id = owned.records[0]["intelligence_id"]
+    own_attempt = intelligence.invalidate_intelligence(
+        owner_read_only, owned_id, reason="owner read-only attempt"
+    )
+    assert not own_attempt.recorded
+    assert "explicitly disabled" in own_attempt.reason
+    assert (
+        intelligence.get_intelligence(owner_read_only, owned_id).state
+        == STATE_CURRENT
+    )
+
+
+def test_conflicting_controls_deny_and_conflicting_projects_fail_closed():
+    read_conflict = access_from_record(
+        "eng-read-conflict",
+        {
+            "org_id": TENANT_A,
+            "metadata": {"intelligence_access": True},
+            "authorized_scope": {"intelligence_access": False},
+        },
+    )
+    assert read_conflict.read_enabled is False
+    assert "deny overrides" in read_conflict.reason
+    reverse_read_conflict = access_from_record(
+        "eng-read-conflict-2",
+        {
+            "org_id": TENANT_A,
+            "metadata": {"intelligence_access": False},
+            "authorized_scope": {"intelligence_access": True},
+        },
+    )
+    assert reverse_read_conflict.read_enabled is False
+    alias_conflict = access_from_record(
+        "eng-alias-conflict",
+        {
+            "org_id": TENANT_A,
+            "metadata": {
+                "intelligence_access": True,
+                "use_shared_intelligence": False,
+            },
+        },
+    )
+    assert alias_conflict.read_enabled is False
+    share_conflict = access_from_record(
+        "eng-share-conflict",
+        {
+            "org_id": TENANT_A,
+            "metadata": {"intelligence_sharing": True},
+            "authorized_scope": {"share_intelligence": "no"},
+        },
+    )
+    assert share_conflict.share_enabled is False
+    mutation_conflict = access_from_record(
+        "eng-mutation-conflict",
+        {
+            "org_id": TENANT_A,
+            "metadata": {"intelligence_mutation": True},
+            "authorized_scope": {"intelligence_mutation": False},
+        },
+    )
+    assert mutation_conflict.mutation_enabled is False
+
+    project_conflict = access_from_record(
+        "eng-project-conflict",
+        {
+            "org_id": TENANT_A,
+            "metadata": {"project_id": "proj-alpha"},
+            "authorized_scope": {"project_id": "proj-beta"},
+        },
+    )
+    assert project_conflict.read_enabled is False
+    assert project_conflict.share_enabled is False
+    assert project_conflict.mutation_enabled is False
+    assert project_conflict.project_id == ""
+    assert "conflicting project ids" in project_conflict.reason
+    invalid_project = access_from_record(
+        "eng-project-invalid",
+        {
+            "org_id": TENANT_A,
+            "metadata": {"project_id": ["proj-alpha"]},
+        },
+    )
+    assert invalid_project.read_enabled is False
+    assert "invalid project id" in invalid_project.reason
+    matching_project = access_from_record(
+        "eng-project-match",
+        {
+            "org_id": TENANT_A,
+            "metadata": {"project_id": "proj-alpha", "intelligence_access": True},
+            "authorized_scope": {"project_id": "proj-alpha", "intelligence_access": True},
+        },
+    )
+    assert matching_project.project_id == "proj-alpha"
+    assert matching_project.read_enabled is True
+    assert matching_project.share_enabled is True
+    assert matching_project.mutation_enabled is False

@@ -288,6 +288,7 @@ class IncrementalIntelligenceStore:
         states: tuple[str, ...] = (),
         kinds: tuple[str, ...] = (),
         limit: int = 500,
+        offset: int = 0,
     ) -> tuple[list[IntelligenceRecord], list[str]]:
         raise NotImplementedError
 
@@ -536,6 +537,7 @@ class _SQLiteIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         states: tuple[str, ...] = (),
         kinds: tuple[str, ...] = (),
         limit: int = 500,
+        offset: int = 0,
     ) -> tuple[list[IntelligenceRecord], list[str]]:
         if not tenant_id:
             return [], []
@@ -548,10 +550,11 @@ class _SQLiteIncrementalIntelligenceStore(IncrementalIntelligenceStore):
             clauses.append(f"kind IN ({', '.join('?' for _ in kinds)})")
             params.extend(kinds)
         params.append(max(1, int(limit)))
+        params.append(max(0, int(offset)))
         rows = self._execute(
             f"SELECT intelligence_id, version, record FROM {HEAD_TABLE} "
             f"WHERE {' AND '.join(clauses)} "
-            "ORDER BY updated_at DESC, intelligence_id ASC LIMIT ?",
+            "ORDER BY updated_at DESC, intelligence_id ASC LIMIT ? OFFSET ?",
             tuple(params),
         )
         records: list[IntelligenceRecord] = []
@@ -898,6 +901,7 @@ class _PostgresIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         states: tuple[str, ...] = (),
         kinds: tuple[str, ...] = (),
         limit: int = 500,
+        offset: int = 0,
     ) -> tuple[list[IntelligenceRecord], list[str]]:
         if not tenant_id:
             return [], []
@@ -910,11 +914,12 @@ class _PostgresIncrementalIntelligenceStore(IncrementalIntelligenceStore):
             clauses.append(f"kind IN ({', '.join('%s' for _ in kinds)})")
             params.extend(kinds)
         params.append(max(1, int(limit)))
+        params.append(max(0, int(offset)))
         with self._cursor() as cursor:
             cursor.execute(
                 f"SELECT intelligence_id, version, record FROM {HEAD_TABLE} "
                 f"WHERE {' AND '.join(clauses)} "
-                "ORDER BY updated_at DESC, intelligence_id ASC LIMIT %s",
+                "ORDER BY updated_at DESC, intelligence_id ASC LIMIT %s OFFSET %s",
                 tuple(params),
             )
             rows = cursor.fetchall()

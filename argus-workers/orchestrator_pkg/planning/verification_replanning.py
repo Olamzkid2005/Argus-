@@ -300,16 +300,31 @@ class VerificationReplanController:
                     self.engagement_id,
                 )
                 if chosen:
-                    indexed = list(enumerate(alternatives))
-                    ordered = sorted(
-                        indexed,
-                        key=lambda item: (
-                            0 if item[1].tool_name == chosen else 1,
-                            item[1].priority,
-                            item[0],
-                        ),
-                    )
-                    alternatives = [task for _index, task in ordered]
+                    try:
+                        from incremental_intelligence.planner import (
+                            order_tasks_by_dependencies,
+                        )
+
+                        alternatives = order_tasks_by_dependencies(
+                            alternatives,
+                            rank_key=lambda index, task: (
+                                0 if task.tool_name == chosen else 1,
+                                task.priority,
+                                index,
+                            ),
+                            phase_name=base_phase,
+                        )
+                    except Exception:  # noqa: BLE001 - fallback keeps all tasks
+                        indexed = list(enumerate(alternatives))
+                        ordered = sorted(
+                            indexed,
+                            key=lambda item: (
+                                0 if item[1].tool_name == chosen else 1,
+                                item[1].priority,
+                                item[0],
+                            ),
+                        )
+                        alternatives = [task for _index, task in ordered]
                     for position, task in enumerate(alternatives):
                         task.priority = position
             except Exception as exc:  # noqa: BLE001 - advice never blocks a replan
@@ -376,7 +391,9 @@ class VerificationReplanController:
                 limit=5,
             )
             brief = planning_brief(result)
-            ordered = rank_alternatives(alternatives, result)
+            ordered = rank_alternatives(
+                alternatives, result, phase_name=base_phase
+            )
             for index, task in enumerate(ordered):
                 task.priority = index
             available_tools = {

@@ -130,7 +130,9 @@ def test_a_to_b_to_c_learning_cycle(db_path, spec_store, contract, intelligence)
     eng_c = helper.new_engagement(
         db_path,
         org_id=TENANT,
-        metadata=helper.login_context_metadata(),
+        metadata=helper.login_context_metadata(
+            extra={"intelligence_mutation": True}
+        ),
     )
 
     # ── Engagement A: SPEC verifies a reusable procedure ─────────────────
@@ -345,6 +347,10 @@ def test_a_to_b_to_c_learning_cycle(db_path, spec_store, contract, intelligence)
     assert decision.recorded and decision.record is not None
     assert decision.record.state == "invalidated"
     assert decision.record.version == 2
+    assert decision.record.lifecycle_events[-1]["actor_engagement_id"] == eng_c
+    assert decision.record.lifecycle_events[-1]["basis"] == (
+        "operator_requested_invalidation"
+    )
     history = intelligence.history(eng_c, intel_a_id)
     assert [item.version for item in history] == [1, 2]
     assert history[0].state == "current"

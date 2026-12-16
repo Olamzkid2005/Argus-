@@ -266,6 +266,58 @@ def test_same_technology_with_materially_different_context_is_distinguished(
     )
 
 
+def test_tool_availability_alone_is_not_contextual_similarity(
+    db_path, spec, contract, intelligence
+):
+    tools_environment = {"available_tools": ["httpx", "hydra"]}
+    eng_a = helper.new_engagement(
+        db_path,
+        org_id=TENANT,
+        metadata={
+            "intelligence_context": {"environment": tools_environment}
+        },
+    )
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="tools-only",
+        environment=helper.default_environment(
+            platform="",
+            operating_system="",
+            service="",
+            service_version="",
+            initial_access="",
+            privileges=[],
+            available_tools=["httpx", "hydra"],
+        ),
+    )
+    acc = intelligence.accumulate_for_engagement(eng_a)
+    assert acc.created == 1, acc.to_dict()
+    eng_b = helper.new_engagement(
+        db_path,
+        org_id=TENANT,
+        metadata={
+            "intelligence_context": {"environment": tools_environment}
+        },
+    )
+    result = intelligence.retrieve(eng_b, objective=OBJECTIVE, category="")
+    assert result.available and result.authorized
+    assert result.recommendations == []
+    assert result.packet == ""
+    reasons = " ".join(
+        " ".join(item.exclusions) for item in result.excluded
+    )
+    assert "no contextual similarity confirmed" in reasons
+    matched = [
+        match
+        for item in result.excluded
+        for match in item.matched_context
+    ]
+    assert "all required tools are available" in matched
+
+
 def test_multiple_previous_engagements_contribute_useful_knowledge(
     db_path, spec, contract, intelligence
 ):
@@ -442,7 +494,7 @@ def test_stale_knowledge_is_identified_marked_and_excluded(
     db_path, spec, contract, intelligence
 ):
     eng_a = _engagement(db_path)
-    eng_b = _engagement(db_path)
+    eng_b = _engagement(db_path, extra={"intelligence_mutation": True})
     helper.learn_verified(
         spec,
         tenant_id=TENANT,
@@ -477,7 +529,7 @@ def test_invalidated_knowledge_is_excluded_and_history_preserved(
     db_path, spec, contract, intelligence
 ):
     eng_a = _engagement(db_path)
-    eng_b = _engagement(db_path)
+    eng_b = _engagement(db_path, extra={"intelligence_mutation": True})
     helper.learn_verified(
         spec,
         tenant_id=TENANT,
@@ -497,7 +549,14 @@ def test_invalidated_knowledge_is_excluded_and_history_preserved(
     assert decision.recorded and decision.record.state == STATE_INVALIDATED
     assert decision.record.version == 2
     assert decision.record.primary_provenance.source_engagement_id == eng_a
-    assert decision.record.provenance[-1].verification_status == "invalidated_record"
+    assert len(decision.record.provenance) == 1
+    event = decision.record.lifecycle_events[-1]
+    assert event["new_state"] == STATE_INVALIDATED
+    assert event["actor_engagement_id"] == eng_b
+    assert event["reason"] == "the endpoint was removed"
+    assert event["basis"] == "evidence_backed_invalidation"
+    assert event["evidence_backed"] is True
+    assert event["evidence_refs"] == ["evidence/removal-check"]
     # Duplicate invalidation is idempotent.
     again = intelligence.invalidate_intelligence(
         eng_b, intel_id, reason="the endpoint was removed"
@@ -537,7 +596,7 @@ def test_superseded_knowledge_points_forward_and_is_not_current(
 ):
     eng_a = _engagement(db_path)
     eng_b = _engagement(db_path)
-    eng_c = _engagement(db_path)
+    eng_c = _engagement(db_path, extra={"intelligence_mutation": True})
     helper.learn_verified(
         spec,
         tenant_id=TENANT,
@@ -587,6 +646,11 @@ def test_superseded_knowledge_points_forward_and_is_not_current(
     assert decision.record.state == STATE_SUPERSEDED
     assert decision.record.superseded_by == intel_b
     assert decision.record.version == 2
+    supersede_event = decision.record.lifecycle_events[-1]
+    assert supersede_event["actor_engagement_id"] == eng_c
+    assert supersede_event["reason"] == "a more efficient procedure replaced it"
+    assert supersede_event["basis"] == "approved_supersession"
+    assert supersede_event["superseded_by"] == intel_b
     result = _retrieve(intelligence, eng_c, limit=5)
     assert intel_a not in result.recommended_ids()
     assert intel_b in result.recommended_ids()
@@ -604,7 +668,7 @@ def test_ineffective_approach_is_diagnostic_only_and_never_verified(
     db_path, spec, contract, intelligence
 ):
     eng_a = _engagement(db_path)
-    eng_b = _engagement(db_path)
+    eng_b = _engagement(db_path, extra={"intelligence_mutation": True})
     # A failed diagnostic SPEC record for this engagement (never verified).
     from spec.learner import OutcomeSubmission
 
@@ -839,3 +903,69 @@ def test_store_unavailable_is_safe_for_retrieval_and_accumulation(
     assert acc.available is False
     assert "unavailable" in acc.reason
     assert acc.created == 0
+
+
+def test_lifecycle_state_events_do_not_inflate_verified_confidence(
+    db_path, spec, contract, intelligence
+):
+    eng_a = _engagement(db_path)
+    eng_b = _engagement(db_path, extra={"intelligence_mutation": True})
+    eng_c = _engagement(db_path)
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="conf-a",
+    )
+    acc_a = intelligence.accumulate_for_engagement(eng_a)
+    assert acc_a.created == 1
+    intel_id = acc_a.records[0]["intelligence_id"]
+    original = intelligence.get_intelligence(eng_a, intel_id)
+    assert original.confidence == 0.6
+    assert "1 independent source discovery" in original.confidence_basis
+
+    # Engagement B changes lifecycle state; that event is an audit record,
+    # not another verified discovery.
+    marked = intelligence.mark_stale_intelligence(
+        eng_b, intel_id, reason="B review marked it stale"
+    )
+    assert marked.recorded and marked.record is not None
+    assert marked.record.state == STATE_STALE
+    assert len(marked.record.provenance) == 1
+    assert marked.record.confidence == original.confidence
+    event = marked.record.lifecycle_events[-1]
+    assert event["actor_engagement_id"] == eng_b
+    assert event["reason"] == "B review marked it stale"
+    assert event["basis"] == "operator_requested_staleness"
+
+    # The same discovery from A revalidates the stale head; B's stale event
+    # must not increase the independent verification count.
+    revalidated = intelligence.accumulate_for_engagement(eng_a)
+    assert revalidated.updated == 1, revalidated.to_dict()
+    head = intelligence.get_intelligence(eng_a, intel_id)
+    assert head.state == STATE_CURRENT
+    assert len(head.provenance) == 1
+    assert head.confidence == 0.6
+    assert "1 independent source discovery" in head.confidence_basis
+    assert [
+        item["actor_engagement_id"] for item in head.lifecycle_events
+    ] == [eng_b]
+
+    # A new verified discovery from C increases the count to exactly 2.
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng_c,
+        contract=contract,
+        action_id="conf-c",
+        evidence_refs=[f"evidence/{eng_c}/conf-c.json"],
+    )
+    merged = intelligence.accumulate_for_engagement(eng_c)
+    assert merged.updated == 1, merged.to_dict()
+    head = intelligence.get_intelligence(eng_c, intel_id)
+    assert {p.source_engagement_id for p in head.provenance} == {eng_a, eng_c}
+    assert eng_b not in {p.source_engagement_id for p in head.provenance}
+    assert head.confidence == 0.72
+    assert "2 independent source discovery" in head.confidence_basis
+    assert "3 independent source discovery" not in head.confidence_basis

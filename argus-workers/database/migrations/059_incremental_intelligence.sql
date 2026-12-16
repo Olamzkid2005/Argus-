@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS incremental_intelligence (
 COMMENT ON TABLE incremental_intelligence IS
     'Current head of one cross-engagement intelligence record; history is in incremental_intelligence_versions.';
 COMMENT ON COLUMN incremental_intelligence.intelligence_key IS
-    'Tenant-scoped deduplication key (kind + category + objective + redacted procedure digest).';
+    'Isolation-scoped deduplication key (tenant + project scope + kind + category + objective + redacted procedure digest).';
 COMMENT ON COLUMN incremental_intelligence.verification_status IS
     'verified only for SPEC-verified provenance; diagnostic_unverified is never recommended as verified.';
 COMMENT ON COLUMN incremental_intelligence.record IS
@@ -128,6 +128,13 @@ CREATE INDEX IF NOT EXISTS idx_incremental_intelligence_usage_engagement
     ON incremental_intelligence_usage(org_id, engagement_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_incremental_intelligence_usage_record
     ON incremental_intelligence_usage(org_id, intelligence_id, created_at DESC);
+
+-- Indexes for the SPEC source-engagement pagination used by accumulation -------
+
+CREATE INDEX IF NOT EXISTS idx_spec_experiences_org_source
+    ON spec_experiences(org_id, source_engagement_id);
+CREATE INDEX IF NOT EXISTS idx_spec_experiences_org_evidence
+    ON spec_experiences(org_id, evidence_engagement_id);
 
 -- Tenant and ownership consistency for the intelligence head ------------------
 
