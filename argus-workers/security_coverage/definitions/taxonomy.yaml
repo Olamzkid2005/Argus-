@@ -464,9 +464,9 @@ domains:
             description: >-
               Test file and path parameters for traversal outside the intended
               directory.
-            status: planned
+            status: supported
             applies_to: [web]
-            required_capabilities: []
+            required_capabilities: [vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
@@ -476,6 +476,7 @@ domains:
                 required: true
             verification_categories: [lfi]
             finding_families: [LFI]
+            finding_types: [PATH_TRAVERSAL, PATH_TRAVERSAL_IN_FILENAME, LFI, DIRECTORY_TRAVERSAL]
             frameworks:
               - framework: owasp-wstg
                 ref: WSTG-ATHZ-01
@@ -771,14 +772,15 @@ domains:
             description: >-
               Verify that lower-privileged identities cannot invoke
               administrative or higher-privileged operations.
-            status: planned
-            applies_to: [api]
-            required_capabilities: []
+            status: supported
+            applies_to: [api, web]
+            required_capabilities: [api_probing]
             evidence:
               - kind: execution
                 required: true
               - kind: finding
                 required: true
+            finding_types: [BOLA, IDOR, MASS_ASSIGNMENT]
             frameworks:
               - framework: owasp-api-top10
                 ref: API5:2023
@@ -798,14 +800,15 @@ domains:
             description: >-
               Verify that fields which an identity may not read or write are
               not exposed or mass-assignable through API objects.
-            status: planned
-            applies_to: [api]
-            required_capabilities: []
+            status: supported
+            applies_to: [api, web]
+            required_capabilities: [api_probing]
             evidence:
               - kind: execution
                 required: true
               - kind: finding
                 required: true
+            finding_types: [SENSITIVE_FIELD_EXPOSURE, MASS_ASSIGNMENT, MASS_ASSIGNMENT_CARD_LIMITS, CARD_DETAILS_EXPOSED]
             frameworks:
               - framework: owasp-api-top10
                 ref: API3:2023
@@ -862,14 +865,15 @@ domains:
             description: >-
               Assess minimum length, complexity, reuse and expiry policy at
               registration and password change.
-            status: planned
+            status: supported
             applies_to: [web, api]
-            required_capabilities: []
+            required_capabilities: [vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
               - kind: finding
                 required: true
+            finding_types: [WEAK_RESET_TOKEN, SHORT_RESET_TOKEN, DEFAULT_CREDENTIALS]
             frameworks:
               - framework: owasp-wstg
                 ref: WSTG-ATHN-07
@@ -889,14 +893,15 @@ domains:
             description: >-
               Test whether responses reveal which accounts or email addresses
               exist.
-            status: planned
+            status: supported
             applies_to: [web, api]
-            required_capabilities: []
+            required_capabilities: [vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
               - kind: finding
                 required: true
+            finding_types: [EMAIL_DISCLOSURE, ACCOUNT_ENUMERATION]
             frameworks:
               - framework: owasp-wstg
                 ref: WSTG-IDNT-04
@@ -1047,9 +1052,9 @@ domains:
             description: >-
               Verify that state-changing requests require a token or other
               non-forgeable proof of user intent.
-            status: planned
+            status: supported
             applies_to: [web]
-            required_capabilities: []
+            required_capabilities: [vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
@@ -1058,6 +1063,7 @@ domains:
               - kind: verification
                 required: true
             verification_categories: [csrf]
+            finding_types: [MISSING_CSRF_TOKEN]
             frameworks:
               - framework: owasp-wstg
                 ref: WSTG-SESS-05
@@ -1077,12 +1083,13 @@ domains:
             description: >-
               Check that logout invalidates the session server-side and that
               idle and absolute timeouts are enforced.
-            status: unsupported
-            applies_to: [web]
-            required_capabilities: []
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [api_probing]
             evidence:
               - kind: execution
                 required: true
+            finding_types: [NO_SERVER_SIDE_TOKEN_INVALIDATION, NO_TOKEN_EXPIRATION, EXCESSIVE_TOKEN_LIFETIME]
             frameworks:
               - framework: owasp-wstg
                 ref: WSTG-SESS-06
@@ -1209,14 +1216,15 @@ domains:
             description: >-
               Check API and page responses for unintended exposure of personal
               or sensitive fields.
-            status: planned
+            status: supported
             applies_to: [web, api]
-            required_capabilities: []
+            required_capabilities: [api_probing]
             evidence:
               - kind: execution
                 required: true
               - kind: finding
                 required: true
+            finding_types: [SENSITIVE_FIELD_EXPOSURE, CARD_DETAILS_EXPOSED, SERVER_INFO_DISCLOSURE, INTERNAL_IP_DISCLOSURE]
             frameworks:
               - framework: cwe
                 ref: CWE-200
@@ -1591,14 +1599,15 @@ domains:
             description: >-
               Test whether intended workflows can be repeated, reordered or
               automated beyond their intended use.
-            status: planned
+            status: supported
             applies_to: [web, api]
-            required_capabilities: []
+            required_capabilities: [api_probing]
             evidence:
               - kind: execution
                 required: true
               - kind: finding
                 required: true
+            finding_types: [NEGATIVE_AMOUNT_ACCEPTED, NO_TRANSACTION_LIMIT, RACE_CONDITION, REPLAY_VULNERABLE, PREDICTABLE_IDENTIFIERS, PREDICTABLE_CARD_NUMBER, NO_TRANSACTION_VERIFICATION, LACK_OF_CARD_ACTIVITY_MONITORING]
             frameworks:
               - framework: owasp-api-top10
                 ref: API6:2023
@@ -1618,14 +1627,15 @@ domains:
             description: >-
               Test whether uploaded files are validated for type, size and
               content and stored outside executable paths.
-            status: planned
+            status: supported
             applies_to: [web]
-            required_capabilities: []
+            required_capabilities: [vulnerability_scanning]
             evidence:
               - kind: execution
                 required: true
               - kind: finding
                 required: true
+            finding_types: [UNRESTRICTED_FILE_UPLOAD, PATH_TRAVERSAL_IN_FILENAME]
             frameworks:
               - framework: owasp-wstg
                 ref: WSTG-BUSL-08

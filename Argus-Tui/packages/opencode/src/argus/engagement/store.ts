@@ -1108,9 +1108,13 @@ export class EngagementStore implements IEngagementStore {
         // Best-effort on exit
       }
     }
+    // Close only when the process is actually exiting. Closing on SIGINT/SIGTERM
+    // raced the cooperative cancellation path: the CLI sets a stop flag and keeps
+    // running to the phase boundary and final persistence, so a synchronous
+    // close here left the runner writing to a closed SQLite handle
+    // ("Cannot use a closed database", VulnBank 2026-12-17). The CLI's stop
+    // handler records the outcome; this handler only cleans up at process exit.
     process.on("exit", handler)
-    process.on("SIGINT", handler)
-    process.on("SIGTERM", handler)
   }
 
   // ── Table creation ──

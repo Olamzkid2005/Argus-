@@ -30,6 +30,8 @@ Argus findings, and do not treat it as a persisted run. See
 - [00:41:38 — BOLA subagents launch](run-02-vulnbank-bola-subagents-2026-12-12/screenshots/03-0041-38-bola-subagents-launch.jpeg)
 - [01:14:23 — admin settings review (password masked)](run-02-vulnbank-bola-subagents-2026-12-12/screenshots/04-0114-23-admin-settings-review-redacted.jpeg)
 
+- `run-04-vulnbank-llm-cli-2026-12-17.md` — **RUN 4 (PARTIAL)** — 2026-12-17 15:27–16:58 local — target `www.vulnbank.org` — **first LLM-planned `argus assess` run after fixes**. Planner LLM `refuseless/qwen4-35b-abliterated`; initial 9 phases grew to 26 via replan; 32 findings in memory, 24 persisted, 0 verified, outcome PARTIAL. Auto-provisioned attacker/victim credentials; authenticated web_scanner then proved 32 classes on a direct re-check (BOLA, RACE_CONDITION, CARD_DETAILS_EXPOSED, GRAPHQL introspection, NO_TOKEN_EXPIRATION, sensitive fields, merchant key leak…). Documents all 15 fixes (api-spec discovery, auto-credentials, web_scanner paths/BOLA, login/register fast JSON paths, graceful shutdown, taxonomy/mappings, Doctor+sqlmap, 500k auto-compaction ceiling) and remaining gaps. Engagement `ENG-mxrnkzkb-2i`; raw log `/tmp/argus-llm-vulnbank.log`.
+
 ## Tool-layer tests
 
 - `TOOL-TEST-2026-12-04.md` — manual exercise of every recon/scan tool against

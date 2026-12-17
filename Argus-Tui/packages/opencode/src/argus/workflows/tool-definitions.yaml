@@ -752,8 +752,7 @@ tools:
     scoring:
       confidence_score: 70
       coverage_score: 60
-    consumes:
-      - http_endpoints
+    consumes: []
     provides:
       - ai_surfaces
       - ai_endpoints

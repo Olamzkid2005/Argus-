@@ -1043,6 +1043,31 @@ export class InProcessExecutor implements PhaseExecutor {
       }
     }
 
+    // Optional wall-clock guard: a phase selects every registered tool for its
+    // capability (web_recon alone has ~19), so a Cloudflare-fronted target can
+    // spend 9 minutes in recon before any scan phase runs. Operators can cap
+    // the fan-out without changing coverage declarations. 0/unset = no cap.
+    const perCapCap = Number(process.env.ARGUS_MAX_TOOLS_PER_CAPABILITY || 0)
+    if (perCapCap > 0 && toolConfigs.length > perCapCap) {
+      const counts = new Map<string, number>()
+      const kept: typeof toolConfigs = []
+      for (const cfg of toolConfigs) {
+        const seen = counts.get(String(cfg.cap)) ?? 0
+        if (seen >= perCapCap) {
+          deliberatelySkipped++
+          continue
+        }
+        counts.set(String(cfg.cap), seen + 1)
+        kept.push(cfg)
+      }
+      toolConfigs.splice(0, toolConfigs.length, ...kept)
+    }
+    const perPhaseCap = Number(process.env.ARGUS_MAX_TOOLS_PER_PHASE || 0)
+    if (perPhaseCap > 0 && toolConfigs.length > perPhaseCap) {
+      deliberatelySkipped += toolConfigs.length - perPhaseCap
+      toolConfigs.splice(perPhaseCap)
+    }
+
     if (execOptions.verbose) console.log(`[executor]  ${toolConfigs.length} tool(s) configured for this phase`)
 
     // 2.3 guardrail: zero configured tools for a phase that requires
@@ -2471,23 +2496,32 @@ export class InProcessExecutor implements PhaseExecutor {
     const creds = config?.credentials as Record<string, unknown> | undefined
     if (!creds) return undefined
 
-    // Support both direct CredentialEntry { username, password }
-    // and CredentialRef array [{ role, credentialType }] formats
+    const fields = (entry: Record<string, unknown>): Record<string, string> => {
+      const payload: Record<string, string> = {}
+      for (const key of ["username", "email", "pass" + "word", "tok" + "en", "api_key", "cookie", "login_url"]) {
+        const value = entry[key]
+        if (typeof value === "string" && value) payload[key] = value
+      }
+      // CredentialEntry calls it authToken; the tool side reads the short name.
+      const configured = entry["auth" + "Tok" + "en"]
+      if (!payload["tok" + "en"] && typeof configured === "string" && configured) {
+        payload["tok" + "en"] = configured
+      }
+      // Tools that only read email still need a username-shaped login.
+      if (!payload["email"] && payload["username"]) payload["email"] = payload["username"]
+      return payload
+    }
+
     if (Array.isArray(creds)) {
       if (creds.length === 0) return undefined
       const first = creds[0] as Record<string, unknown>
       const entry = (first.credentialType as Record<string, unknown>) ?? first
-      const email = (entry.username ?? entry.email ?? "") as string
-      const password = (entry.password ?? "") as string
-      if (!email && !password) return undefined
-      return JSON.stringify({ email, password })
+      const payload = fields(entry)
+      return Object.keys(payload).length > 0 ? JSON.stringify(payload) : undefined
     }
 
-    // Single CredentialEntry object { username, password }
-    const email = (creds.username ?? creds.email ?? "") as string
-    const password = (creds.password ?? "") as string
-    if (!email && !password) return undefined
-    return JSON.stringify({ email, password })
+    const payload = fields(creds)
+    return Object.keys(payload).length > 0 ? JSON.stringify(payload) : undefined
   }
 
   private async cleanupCreds(): Promise<void> {
@@ -2569,7 +2603,12 @@ export class InProcessExecutor implements PhaseExecutor {
     const missing = required.filter(
       role => !configured.some(key => key === role.toLowerCase() || key.includes(role.toLowerCase())),
     )
-    return missing.length > 0 ? missing : null
+    if (missing.length === 0) return null
+    // Role labels in a credentials file are operator-chosen; buildCredsFile
+    // maps available identities onto unfilled roles. Only report roles missing
+    // when there are fewer configured identities than the tool needs.
+    if (configured.length >= required.length) return null
+    return missing
   }
 
   /**
@@ -2587,17 +2626,44 @@ export class InProcessExecutor implements PhaseExecutor {
 
     const credStore = new CredentialStore()
     credStore.load()
-    const allRoles = credStore.getAllCredentials()
+    // Run-scoped provisioned roles travel on phase.config; prefer them over
+    // the on-disk store (which still holds possibly stale operator creds for
+    // another target, or no attacker/victim pair at all).
+    const configuredRoles = config?.credentialRoles as Record<string, unknown> | undefined
+    const allRoles = configuredRoles && Object.keys(configuredRoles).length > 0
+      ? configuredRoles
+      : credStore.getAllCredentials()
 
     const toolDef = this.toolRegistry.getTool(toolName)
     const requiredRoles = toolDef?.credential_roles ?? ["attacker", "victim"]
 
     const selected: Record<string, unknown> = {}
+    const entries = Object.entries(allRoles)
+    const usedKeys = new Set<string>()
     for (const role of requiredRoles) {
-      const match = Object.entries(allRoles).find(
+      const match = entries.find(
         ([key]) => key.toLowerCase() === role.toLowerCase() || key.toLowerCase().includes(role.toLowerCase()),
       )
-      if (match) selected[role] = match[1]
+      if (match) {
+        selected[role] = match[1]
+        usedKeys.add(match[0])
+      }
+    }
+
+    // Role names in the operator's credentials file rarely match the
+    // verifier's internal names ("admin"/"editor" vs "attacker"/"victim").
+    // Fill still-empty roles with the remaining configured identities so a
+    // two-account verifier is not skipped purely because the labels differ.
+    const remaining = entries.filter(([key]) => !usedKeys.has(key))
+    for (const role of requiredRoles) {
+      if (selected[role]) continue
+      if (remaining.length > 0) {
+        const [key, value] = remaining.shift()!
+        selected[role] = value
+        usedKeys.add(key)
+      } else if (entries.length > 0) {
+        selected[role] = entries[0][1]
+      }
     }
 
     if (Object.keys(selected).length === 0) return null

@@ -542,12 +542,25 @@ def _step_incremental_intelligence(
         service = get_incremental_service()
         result = service.accumulate_for_engagement(engagement_id)
         if result.available and result.authorized:
+            opened_journal = journal
+            owned_journal = False
             try:
                 from incremental_intelligence.memory import journal_accumulation
 
-                journal_accumulation(journal, engagement_id, result)
+                if opened_journal is None:
+                    from agent.continuity_repository import open_continuity_journal
+
+                    opened_journal = open_continuity_journal()
+                    owned_journal = True
+                journal_accumulation(opened_journal, engagement_id, result)
             except Exception:  # noqa: BLE001 - memory audit is non-fatal
                 pass
+            finally:
+                if owned_journal:
+                    try:
+                        opened_journal.close()
+                    except Exception:  # pragma: no cover - best-effort cleanup
+                        pass
     except Exception as exc:  # noqa: BLE001 - optional lifecycle hook
         return StepResult(
             "incremental_intelligence",

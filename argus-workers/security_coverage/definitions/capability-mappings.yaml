@@ -419,7 +419,7 @@ mappings:
   - objective: API.SPEC.DOCUMENTATION_EXPOSURE
     capability: api_docs_analysis
     relationship: primary
-    tools: [api-spec, arjun, nuclei]
+    tools: [api-spec, arjun]
     tests: Reachable OpenAPI/Swagger and related specification documents.
     preconditions: [API base URL in scope]
     target_kinds: [api]
@@ -712,3 +712,134 @@ mappings:
     limitations:
       - Model behaviour is non-deterministic; a single run is not proof of a stable defence.
     reviewed_at: "2026-12-06"
+
+  # ------------------------------------------- banking / logic classes (2026-12-17)
+  - objective: WEB.INJECTION.PATH_TRAVERSAL
+    capability: vulnerability_scanning
+    relationship: primary
+    tools: [web_scanner]
+    tests: Path and filename parameters are probed for traversal sequences; LFI URLs are checked for inclusion.
+    preconditions: [Reachable HTTP service]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Heuristic payloads may miss targets that require a specific parameter or encoding; the finding is a candidate until verified.
+    reviewed_at: "2026-12-17"
+
+  - objective: API.AUTHZ.BROKEN_FUNCTION_LEVEL_AUTHORIZATION
+    capability: api_probing
+    relationship: primary
+    tools: [web_scanner]
+    tests: Authenticated API probes look for objects and privileged operations reachable by a lower-privileged identity.
+    preconditions: [Authenticated session]
+    target_kinds: [api, web]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding]
+    limitations:
+      - Findings depend on supplied credentials; without them the check is skipped.
+    reviewed_at: "2026-12-17"
+
+  - objective: API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION
+    capability: api_probing
+    relationship: primary
+    tools: [web_scanner]
+    tests: Authenticated responses are scanned for sensitive fields, and registration/update bodies are tested for accepted mass-assignment keys.
+    preconditions: [Authenticated session]
+    target_kinds: [api, web]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding]
+    limitations:
+      - Field-name heuristics; a 200 response alone does not prove a property changed persistently.
+    reviewed_at: "2026-12-17"
+
+  - objective: AUTHN.CREDENTIALS.WEAK_PASSWORD_POLICY
+    capability: vulnerability_scanning
+    relationship: contributing
+    tools: [web_scanner]
+    tests: Password-reset token strength and default-credential probes expose weak authentication controls.
+    preconditions: [Reachable HTTP service]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Contributes token/credential observations; full password-policy assessment is not implemented.
+    reviewed_at: "2026-12-17"
+
+  - objective: AUTHN.CREDENTIALS.ACCOUNT_ENUMERATION
+    capability: vulnerability_scanning
+    relationship: contributing
+    tools: [web_scanner]
+    tests: Error/disclosure responses reveal whether an account or identifier exists.
+    preconditions: [Reachable HTTP service]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Observations are candidate findings; differential timing is not modelled.
+    reviewed_at: "2026-12-17"
+
+  - objective: SESS.LIFECYCLE.CSRF
+    capability: vulnerability_scanning
+    relationship: primary
+    tools: [web_scanner]
+    tests: State-changing forms are checked for a CSRF token and SameSite/Origin controls.
+    preconditions: [Reachable HTTP service]
+    target_kinds: [web]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding, verification]
+    limitations:
+      - Missing-token heuristics can flag tokenless JSON APIs where CSRF is not applicable.
+    reviewed_at: "2026-12-17"
+
+  - objective: SESS.LIFECYCLE.LOGOUT_AND_TIMEOUT
+    capability: api_probing
+    relationship: primary
+    tools: [web_scanner]
+    tests: Tokens are inspected for expiry/jti and replayed after a logout attempt to detect missing server-side invalidation.
+    preconditions: [Authenticated session carrying a token or cookie]
+    target_kinds: [web, api]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding]
+    limitations:
+      - A target with no logout endpoint is reported as a weaker gap rather than a confirmed replay.
+    reviewed_at: "2026-12-17"
+
+  - objective: DATA.PROTECTION.SENSITIVE_DATA_EXPOSURE
+    capability: api_probing
+    relationship: primary
+    tools: [web_scanner]
+    tests: JSON responses are scanned for password/PAN/CVV/secret fields and debug server information.
+    preconditions: [Reachable HTTP service]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution, finding]
+    limitations:
+      - Sensitive-field names are a curated list; bespoke field names may be missed.
+    reviewed_at: "2026-12-17"
+
+  - objective: BIZ.LOGIC.BUSINESS_FLOW_ABUSE
+    capability: api_probing
+    relationship: primary
+    tools: [web_scanner]
+    tests: Amount-accepting endpoints are probed with negative/zero/large/replayed values, concurrent requests, and predictable identifiers.
+    preconditions: [Money-moving endpoint reachable; authenticated session for state checks]
+    target_kinds: [web, api]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding]
+    limitations:
+      - Business-flow checks are route-name heuristics and may mutate balances; verify on an authorised lab or disposable account.
+    reviewed_at: "2026-12-17"
+
+  - objective: BIZ.LOGIC.FILE_UPLOAD_HANDLING
+    capability: vulnerability_scanning
+    relationship: primary
+    tools: [web_scanner]
+    tests: Upload endpoints are probed with disallowed extensions and marker payloads; stored paths are checked for traversal.
+    preconditions: [Upload endpoint discovered]
+    target_kinds: [web]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding]
+    limitations:
+      - Only benign marker files are uploaded; acceptance is a candidate until content execution is verified.
+    reviewed_at: "2026-12-17"

@@ -3,6 +3,10 @@ command: ffuf
 description: "Web fuzzing tool for directory and parameter discovery"
 args:
   - "-json"
+  - "-t"
+  - "100"
+  - "-timeout"
+  - "5"
 parameters:
   - name: target
     type: string
@@ -26,7 +30,7 @@ signal_quality: CANDIDATE
 risk_level: medium
 priority: 70
 cost: medium
-timeout: 300
+timeout: 120
 phases:
   - recon
   - scan
