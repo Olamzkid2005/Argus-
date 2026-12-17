@@ -422,7 +422,14 @@ def rank_experiences(
     """Match every candidate and return applicable matches first, best first."""
     matches = [match_experience(record, query) for record in records]
     matches.sort(
-        key=lambda m: (1 if m.applicable else 0, m.score, m.record.verified_environment_count),
+        key=lambda m: (
+            1 if m.applicable else 0,
+            m.score,
+            m.record.verified_environment_count,
+            # On an exact tie prefer the canonical parent over its recorded
+            # instance/variant, so recall is independent of storage page order.
+            1 if not m.record.variant_of else 0,
+        ),
         reverse=True,
     )
     return matches

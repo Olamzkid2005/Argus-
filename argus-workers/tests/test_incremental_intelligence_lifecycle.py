@@ -21,6 +21,7 @@ from incremental_intelligence.models import (
     STATE_STALE,
     STATE_SUPERSEDED,
 )
+from incremental_intelligence.planner import planning_brief
 from incremental_intelligence.service import (
     IncrementalIntelligenceService,
     reset_incremental_service,
@@ -926,6 +927,233 @@ def test_incomplete_head_read_is_exposed_and_not_reported_as_malformed(
     assert retrieved.malformed == ["malformed row fixture"]
     assert retrieved.incomplete
     assert retrieved.to_dict()["complete"] is False
+
+
+def test_failed_head_pages_mark_results_incomplete(
+    db_path, spec, contract, intelligence
+):
+    eng_a = _engagement(db_path)
+    eng_b = _engagement(db_path)
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="page-failure-base",
+    )
+    acc = intelligence.accumulate_for_engagement(eng_a)
+    assert acc.created == 1
+    intel_id = acc.records[0]["intelligence_id"]
+    real_head = intelligence.store.get_head(TENANT, intel_id)
+    assert real_head is not None
+
+    class FailingPageStore(IncrementalIntelligenceStore):
+        backend = "failing-pages"
+
+        def __init__(self, fail_after_first: bool):
+            self.fail_after_first = fail_after_first
+            self.calls = 0
+
+        def get_head(self, tenant_id, intelligence_id):
+            return intelligence.store.get_head(tenant_id, intelligence_id)
+
+        def query_heads_reporting_page(self, *args, **kwargs):
+            self.calls += 1
+            if not self.fail_after_first or self.calls == 1:
+                if self.fail_after_first:
+                    return (
+                        [real_head] * 500,
+                        [],
+                        ("2026-12-01T00:00:00+00:00", "cursor-1"),
+                    )
+            raise RuntimeError("page read exploded")
+
+        def usage_for(self, *args, **kwargs):
+            return []
+
+    for fail_after_first in (False, True):
+        service = IncrementalIntelligenceService(
+            store=FailingPageStore(fail_after_first), spec_store=spec
+        )
+        result = service.retrieve(
+            eng_b, objective=OBJECTIVE, category=CATEGORY, record_usage=False
+        )
+        assert result.available is False
+        assert result.complete is False
+        assert result.incomplete
+        assert "unavailable" in " ".join(result.incomplete)
+        assert result.to_dict()["complete"] is False
+
+        brief = planning_brief(result)
+        assert brief["available"] is False
+        assert brief["complete"] is False
+        assert brief["incomplete_count"] == len(result.incomplete)
+
+        service.store.calls = 0
+        listed = service.list_intelligence(eng_b)
+        assert listed.available is False
+        assert listed.complete is False
+        assert listed.incomplete
+        if fail_after_first:
+            assert len(listed) == 500
+
+        service.store.calls = 0
+        summary = service.summary(eng_b)
+        assert summary["available"] is False
+        assert summary.get("incomplete") is True
+        assert summary["incomplete_errors"]
+
+
+def test_summary_and_usage_history_expose_usage_read_failures(
+    db_path, spec, contract, intelligence, monkeypatch
+):
+    eng_a = _engagement(db_path)
+    eng_b = _engagement(db_path)
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="usage-failure-base",
+    )
+    acc = intelligence.accumulate_for_engagement(eng_a)
+    assert acc.created == 1
+
+    def failing_usage_for(*args, **kwargs):
+        raise RuntimeError("usage store exploded")
+
+    monkeypatch.setattr(intelligence.store, "usage_for", failing_usage_for)
+    summary = intelligence.summary(eng_b)
+    assert summary["available"] is True
+    assert summary["incomplete"] is True
+    assert any(
+        "usage history" in error for error in summary["incomplete_errors"]
+    )
+    assert summary["usage"]["events_for_engagement"] == 0
+
+    history = intelligence.usage_history(eng_b)
+    assert history == []
+    assert history.available is False
+    assert history.complete is False
+    assert history.incomplete
+    assert any("usage store exploded" in error for error in history.incomplete)
+
+
+def test_usage_page_failures_on_first_and_later_pages_are_exposed(
+    db_path, spec, contract, intelligence
+):
+    eng_a = _engagement(db_path)
+    eng_b = _engagement(db_path)
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="usage-page-failure-base",
+    )
+    acc = intelligence.accumulate_for_engagement(eng_a)
+    assert acc.created == 1
+    intel_id = acc.records[0]["intelligence_id"]
+
+    class FailingUsagePageStore(IncrementalIntelligenceStore):
+        backend = "failing-usage-pages"
+
+        def __init__(self, fail_after_first: bool):
+            self.fail_after_first = fail_after_first
+            self.calls = 0
+
+        def get_head(self, tenant_id, intelligence_id):
+            return intelligence.store.get_head(tenant_id, intelligence_id)
+
+        def query_heads_reporting_page(self, *args, **kwargs):
+            return intelligence.store.query_heads_reporting_page(*args, **kwargs)
+
+        def usage_for(self, *args, **kwargs):
+            self.calls += 1
+            if self.fail_after_first and self.calls == 1:
+                return [
+                    {
+                        "usage_id": index + 1,
+                        "intelligence_id": intel_id,
+                        "engagement_id": eng_b,
+                        "purpose": "retrieval",
+                        "decision": "retrieved",
+                        "created_at": "2026-12-01T00:00:00+00:00",
+                    }
+                    for index in range(500)
+                ]
+            raise RuntimeError("usage page exploded")
+
+    for fail_after_first in (False, True):
+        service = IncrementalIntelligenceService(
+            store=FailingUsagePageStore(fail_after_first), spec_store=spec
+        )
+        history = service.usage_history(eng_b, limit=1000)
+        assert history.available is False
+        assert history.complete is False
+        assert any("usage page exploded" in error for error in history.incomplete)
+
+        summary = service.summary(eng_b)
+        assert summary["available"] is True
+        assert summary["incomplete"] is True
+        assert any(
+            "usage history could not be read" in error
+            for error in summary["incomplete_errors"]
+        )
+
+
+def test_legacy_usage_store_partial_history_is_marked_incomplete(
+    db_path, spec, contract, intelligence
+):
+    eng_a = _engagement(db_path)
+    eng_b = _engagement(db_path)
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="legacy-usage-base",
+    )
+    acc = intelligence.accumulate_for_engagement(eng_a)
+    assert acc.created == 1
+    intel_id = acc.records[0]["intelligence_id"]
+
+    class LegacyUsageStore(IncrementalIntelligenceStore):
+        backend = "legacy-usage"
+
+        def get_head(self, tenant_id, intelligence_id):
+            return intelligence.store.get_head(tenant_id, intelligence_id)
+
+        def usage_for(
+            self,
+            tenant_id,
+            *,
+            engagement_id="",
+            intelligence_id="",
+            limit=100,
+        ):
+            events = []
+            for index in range(min(max(1, int(limit)), 500)):
+                events.append(
+                    {
+                        "usage_id": index + 1,
+                        "intelligence_id": intel_id,
+                        "engagement_id": eng_b,
+                        "purpose": "retrieval",
+                        "decision": "retrieved",
+                        "created_at": f"2026-12-01T00:00:{index:02d}+00:00",
+                    }
+                )
+            return events
+
+    service = IncrementalIntelligenceService(
+        store=LegacyUsageStore(), spec_store=spec
+    )
+    history = service.usage_history(eng_b, limit=1000)
+    assert len(history) == 500
+    assert history.complete is False
+    assert history.available is True
+    assert any("keyset" in error for error in history.incomplete)
 
 
 def test_store_unavailable_is_safe_for_retrieval_and_accumulation(

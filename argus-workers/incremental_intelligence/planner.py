@@ -73,7 +73,7 @@ def planning_brief(result: RetrievalResult | None) -> dict[str, Any]:
         "excluded_count": len(result.excluded),
         "malformed_count": len(result.malformed),
         "incomplete_count": len(result.incomplete),
-        "complete": not result.incomplete,
+        "complete": result.available and not result.incomplete,
         "authorization": {
             "grants_execution": False,
             "note": (

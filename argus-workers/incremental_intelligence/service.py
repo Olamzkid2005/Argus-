@@ -117,6 +117,7 @@ class _HeadRead:
     heads: list[Any] = field(default_factory=list)
     malformed: list[str] = field(default_factory=list)
     incomplete: list[str] = field(default_factory=list)
+    failed: bool = False
 
 
 def _method_overridden(instance: Any, method_name: str, base_class: Any) -> bool:
@@ -141,14 +142,35 @@ class IntelligenceList(list):
         *,
         malformed: list[str] | None = None,
         incomplete: list[str] | None = None,
+        available: bool = True,
     ) -> None:
         super().__init__(values)
         self.malformed = list(malformed or [])
         self.incomplete = list(incomplete or [])
+        self.available = bool(available)
 
     @property
     def complete(self) -> bool:
-        return not self.incomplete
+        return self.available and not self.incomplete
+
+
+class UsageHistory(list):
+    """List of visible usage events with read-completeness state."""
+
+    def __init__(
+        self,
+        values: Any = (),
+        *,
+        incomplete: list[str] | None = None,
+        available: bool = True,
+    ) -> None:
+        super().__init__(values)
+        self.incomplete = list(incomplete or [])
+        self.available = bool(available)
+
+    @property
+    def complete(self) -> bool:
+        return self.available and not self.incomplete
 
 
 @dataclass
@@ -173,7 +195,7 @@ class RetrievalResult:
 
     @property
     def complete(self) -> bool:
-        return not self.incomplete
+        return self.available and not self.incomplete
 
     def recommended_ids(self) -> list[str]:
         return [item.record.intelligence_id for item in self.recommendations]
@@ -741,25 +763,40 @@ class IncrementalIntelligenceService:
                 except NotImplementedError:
                     supports_keyset = False
                     if cursor is not None:
+                        result.failed = True
                         result.incomplete.append(
                             "intelligence keyset pagination became unavailable; "
                             "remaining rows could not be read"
                         )
                         break
                     continue
+                except Exception as exc:  # noqa: BLE001 - report incomplete read
+                    result.failed = True
+                    result.incomplete.append(
+                        f"intelligence store unavailable: {exc}"
+                    )
+                    break
             else:
                 if not callable(getattr(self.store, "query_heads_reporting", None)):
+                    result.failed = True
                     result.incomplete.append(
                         "intelligence store does not support keyset pagination; "
                         "remaining rows could not be read"
                     )
                     break
-                page, page_errors = self.store.query_heads_reporting(
-                    tenant_id,
-                    states=states,
-                    kinds=kinds,
-                    limit=page_size,
-                )
+                try:
+                    page, page_errors = self.store.query_heads_reporting(
+                        tenant_id,
+                        states=states,
+                        kinds=kinds,
+                        limit=page_size,
+                    )
+                except Exception as exc:  # noqa: BLE001 - report incomplete read
+                    result.failed = True
+                    result.incomplete.append(
+                        f"intelligence store unavailable: {exc}"
+                    )
+                    break
                 next_cursor = None
             result.heads.extend(page)
             result.malformed.extend(page_errors)
@@ -930,10 +967,19 @@ class IncrementalIntelligenceService:
         except Exception as exc:  # noqa: BLE001 - retrieval failure is non-fatal
             result.available = False
             result.reason = f"intelligence store unavailable: {exc}"
+            result.incomplete.append(result.reason)
             return result
-        heads = read.heads
         result.malformed = list(read.malformed)
         result.incomplete = list(read.incomplete)
+        if read.failed:
+            result.available = False
+            result.reason = (
+                read.incomplete[0]
+                if read.incomplete
+                else "intelligence store unavailable"
+            )
+            return result
+        heads = read.heads
 
         prohibited = _prohibited_methods(boundary.engagement_id)
         tools = list(available_tools or ())
@@ -2164,6 +2210,8 @@ class IncrementalIntelligenceService:
             )
         except Exception:  # noqa: BLE001
             return []
+        if read.failed:
+            return []
         heads = read.heads
         moment = self._now(now)
         cache: dict[str, EngagementAccess | str] = {}
@@ -2479,27 +2527,34 @@ class IncrementalIntelligenceService:
         *,
         intelligence_id: str = "",
         limit: int = 100,
-    ) -> list[dict[str, Any]]:
+    ) -> UsageHistory:
         """Visible retrieval/usage history for this engagement."""
         try:
             boundary = self._resolve_boundary(engagement_id)
         except _BoundaryError:
-            return []
+            return UsageHistory()
         if not boundary.access.read_enabled:
-            return []
+            return UsageHistory()
         record_id = str(intelligence_id or "").strip()
         if record_id:
             head = self.get_intelligence(engagement_id, record_id)
             if head is None:
-                return []
+                return UsageHistory()
+        incomplete: list[str] = []
         try:
-            return self._visible_usage_events(
+            events = self._visible_usage_events(
                 boundary,
                 intelligence_id=record_id,
                 limit=max(1, int(limit)),
+                errors=incomplete,
             )
-        except Exception:  # noqa: BLE001 - usage history is optional
-            return []
+        except Exception as exc:  # noqa: BLE001 - usage history is optional
+            return UsageHistory(
+                [],
+                incomplete=[f"usage history could not be read: {exc}"],
+                available=False,
+            )
+        return UsageHistory(events, incomplete=incomplete)
 
     def list_intelligence(self, engagement_id: str) -> IntelligenceList:
         try:
@@ -2510,10 +2565,11 @@ class IncrementalIntelligenceService:
             return IntelligenceList()
         try:
             read = self._read_all_heads(boundary.tenant_id)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             return IntelligenceList(
                 [],
-                incomplete=["intelligence store unavailable"],
+                incomplete=[f"intelligence store unavailable: {exc}"],
+                available=False,
             )
         cache: dict[str, EngagementAccess | str] = {}
         visible: list[dict[str, Any]] = []
@@ -2525,6 +2581,7 @@ class IncrementalIntelligenceService:
             visible,
             malformed=read.malformed,
             incomplete=read.incomplete,
+            available=not read.failed,
         )
 
     def summary(self, engagement_id: str) -> dict[str, Any]:
@@ -2547,7 +2604,21 @@ class IncrementalIntelligenceService:
         try:
             read = self._read_all_heads(boundary.tenant_id)
         except Exception as exc:  # noqa: BLE001 - reporting survives
-            base["reason"] = f"intelligence store unavailable: {exc}"
+            reason = f"intelligence store unavailable: {exc}"
+            base["reason"] = reason
+            base["incomplete"] = True
+            base["incomplete_errors"] = [reason]
+            return base
+        if read.failed:
+            reason = (
+                read.incomplete[0]
+                if read.incomplete
+                else "intelligence store unavailable"
+            )
+            base["reason"] = reason
+            base["malformed_rows"] = len(read.malformed)
+            base["incomplete"] = True
+            base["incomplete_errors"] = list(read.incomplete)
             return base
         heads = read.heads
         malformed = read.malformed
@@ -2594,8 +2665,9 @@ class IncrementalIntelligenceService:
                 purpose = str(event.get("purpose") or "")
                 usage_counts[decision] = usage_counts.get(decision, 0) + 1
                 purpose_counts[purpose] = purpose_counts.get(purpose, 0) + 1
-        except Exception:  # noqa: BLE001 - usage history is optional in summary
+        except Exception as exc:  # noqa: BLE001 - usage history is optional in summary
             usage = []
+            incomplete_errors.append(f"usage history could not be read: {exc}")
         base.update(
             {
                 "available": True,
@@ -2669,6 +2741,7 @@ __all__ = [
     "IntelligenceDecision",
     "IntelligenceList",
     "RetrievalResult",
+    "UsageHistory",
     "attach_incremental_intelligence",
     "get_incremental_service",
     "incremental_intelligence_enabled",
