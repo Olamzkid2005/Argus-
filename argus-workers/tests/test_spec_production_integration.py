@@ -211,6 +211,58 @@ def test_incremental_intelligence_flag_defaults_on(monkeypatch):
         _clear_flag_cache()
 
 
+def test_llm_refiner_agent_attaches_spec_and_incremental_intelligence(monkeypatch):
+    """The local-mode refiner is a production ReActAgent site too."""
+    import llm_client
+    import reporting.llm_refiner as refiner
+    from agent import react_agent
+    from tool_core import registry as registry_module
+
+    captured: dict[str, object] = {}
+
+    class FakeLLM:
+        def is_available(self):
+            return True
+
+    class FakeRegistry:
+        pass
+
+    class FakeAgent:
+        def __init__(self, *args, **kwargs):
+            captured["agent"] = self
+
+        def plan_next_phase(self, **kwargs):
+            return {"next_capabilities": [], "stop": True}
+
+    monkeypatch.setattr(llm_client, "LLMClient", FakeLLM)
+    monkeypatch.setattr(registry_module, "ToolRegistry", FakeRegistry)
+    monkeypatch.setattr(react_agent, "ReActAgent", FakeAgent)
+
+    spec_sentinel = object()
+    intelligence_sentinel = object()
+    monkeypatch.setattr("spec.service.get_spec_service", lambda: spec_sentinel)
+    monkeypatch.setattr(
+        "incremental_intelligence.service.get_incremental_service",
+        lambda: intelligence_sentinel,
+    )
+    monkeypatch.setenv("ARGUS_FF_SPEC_SELF_LEARNING", "1")
+    monkeypatch.setenv("ARGUS_FF_INCREMENTAL_INTELLIGENCE", "1")
+    _clear_flag_cache()
+    try:
+        result = refiner.llm_replan_from_findings(
+            engagement_id="ENG-demo-1",
+            phase="scan",
+            target="https://example.com",
+            findings=[{"id": "f1"}],
+        )
+        assert result["stop"] is True
+        agent = captured["agent"]
+        assert agent.spec_service is spec_sentinel
+        assert agent.incremental_intelligence is intelligence_sentinel
+    finally:
+        _clear_flag_cache()
+
+
 def test_spec_and_incremental_intelligence_switches_are_independent(monkeypatch):
     """Turning one off must not silently disable the other."""
     from types import SimpleNamespace

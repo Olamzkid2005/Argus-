@@ -93,6 +93,15 @@ def llm_replan_from_findings(
             engagement_id=engagement_id,
             phase=phase,
         )
+        # Same flag-gated construction path as the MCP planning and
+        # AgentRuntime agents: attach SPEC (and Incremental Intelligence)
+        # without letting an unavailable store break the refiner.
+        try:
+            from spec.service import attach_spec
+
+            attach_spec(agent)
+        except Exception as exc:  # noqa: BLE001 - experience is an optimisation
+            logger.debug("SPEC could not be attached to the refiner agent: %s", exc)
 
         result = agent.plan_next_phase(
             findings=findings,
