@@ -16,6 +16,7 @@ import type { PlaywrightEngine } from "../../../src/argus/browser/engine"
 import type { CredentialStore } from "../../../src/argus/engagement/credentials"
 import type { EvidenceCollector } from "../../../src/argus/evidence/collector"
 import type { ConfidenceEngine } from "../../../src/argus/engagement/confidence"
+import { Confidence, ProofStatus } from "../../../src/argus/shared/types"
 
 let dbDir: string
 let store: EngagementStore
@@ -298,6 +299,75 @@ describe("verifyCommand full-pipeline integration", () => {
 
     expect(output).toContain("No matching verifier found")
     expect(output).toContain("custom-scanner")
+  })
+
+  test("submits a contract-shaped browser proof to the Python ledger", async () => {
+    const eng = store.createEngagement("https://bola-ledger.com", "assessment")
+    const findingId = `find-bola-ledger-${Date.now()}`
+    store.saveFindings(eng.id, [{
+      id: findingId,
+      title: "BOLA ledger test",
+      severity: 3,
+      confidence: 2,
+      status: "PENDING",
+      description: "https://bola-ledger.com/api/resource",
+      url: "https://bola-ledger.com/api/resource",
+      subtype: "bola",
+      tool: "bola-detector",
+      phase: "phase-1",
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }])
+
+    const recorded: any[] = []
+    const bridgeOverride = {
+      recordVerification: mock(async (proof: any) => {
+        recorded.push(proof)
+        return { persisted: true, verification_result_id: "vr-123", error: "" }
+      }),
+    }
+    const runnerOverride: any = {
+      run: mock(async () => ({
+        passed: true,
+        proofStatus: ProofStatus.REPRODUCED,
+        confidence: Confidence.HIGH,
+        confidenceScore: 0.9,
+        evidence: [{
+          packageId: "pkg-1",
+          findingId,
+          artifacts: [{ path: "evidence/bola/owner.html", type: "response", hash: "abc" }],
+          packageHash: "hash",
+          createdAt: new Date().toISOString(),
+        }],
+        controls: [{ kind: "second-identity", description: "attacker denied", reference: "control/bola.txt" }],
+        identity: [
+          { role: "victim", username: "alice" },
+          { role: "attacker", username: "mallory" },
+        ],
+        summary: "BOLA confirmed",
+      })),
+    }
+
+    const { verifyCommand } = await import("../../../src/argus/commands/verify")
+    const output = await verifyCommand(findingId, {
+      storeOverride: store,
+      engineOverride: mockEngine as PlaywrightEngine,
+      credStoreOverride: mockCredStore as CredentialStore,
+      collectorOverride: mockCollector as EvidenceCollector,
+      confidenceOverride: mockConfidence as ConfidenceEngine,
+      runnerOverride,
+      bridgeOverride,
+    })
+
+    expect(output).toContain("Verification proof persisted: vr-123")
+    expect(recorded).toHaveLength(1)
+    expect(recorded[0].contractId).toBe("bola-object-access")
+    expect(recorded[0].verifierId).toBe("bola.BOLAVerifier")
+    expect(recorded[0].identity).toEqual([
+      { role: "victim", username: "alice" },
+      { role: "attacker", username: "mallory" },
+    ])
+    expect(recorded[0].evidence.evidenceRefs).toEqual(["evidence/bola/owner.html"])
   })
 
   test("evidence is captured after verification", async () => {

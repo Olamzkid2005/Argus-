@@ -644,7 +644,7 @@ Legend used below:
 | **Existing implementation** | `security_coverage/` (`taxonomy`, `capabilities`, `engine`, `aggregation`, `evidence`, `findings`, `planner`, `repository`, `reporting`, `scope`, `service`); `security_coverage/definitions/{taxonomy,capabilities,frameworks}.yaml`; `database/migrations/049_coverage_objective_states.sql`; `cli/cmd/coverage.py`; `mcp_server` `coverage_report`; `agent/bugbounty_knowledge/`; `tasks/bugbounty.py`; `tools/bugbounty_report_generator.py` |
 | **Execution path** | `CoverageService` → repository rows (`tool_metrics`, `findings`, `verification_results`, annotations) → `CoverageEngine` → four separate dimensions (capability/execution/evidence/verified) → CLI/MCP/report. Planner context: `security_coverage.planner.build_planner_context` (no caller). Bounty: static knowledge files plus report generator; no submission/outcome store. |
 | **Current status** | **Partial.** The 14-domain/59-objective taxonomy and four-dimensional engine are complete and tested. The six S11 failure modes, planner consumption, negative/browser evidence, CVE evidence, bounty accounting and SQLite ledger are missing or partial. |
-| **Outstanding gaps** | (a) six agentic failure modes are documented but not mapped; (b) planner context is dead code; (c) negative scan evidence is not persisted for most scanners; (d) browser verification proofs are outside the Python ledger; (e) CVE validation has no coverage integration; (f) bounty outcomes have no records; (g) dashboard has no coverage presentation; (h) local SQLite has no coverage ledger. |
+| **Outstanding gaps** | (a) six agentic failure modes are documented but not mapped; (b) planner context is dead code; (c) negative scan evidence is not persisted for most scanners; (d) browser verification proofs had no Python persistence path (closed later by W1.3 `verification_record`); (e) CVE validation has no coverage integration; (f) bounty outcomes have no records; (g) dashboard has no coverage presentation; (h) local SQLite has no coverage ledger. |
 | **Root cause** | Phase 9 was scoped to derive coverage from existing rows and deliberately not to add new evidence stores. The failure-mode taxonomy and bounty accounting require new data that does not exist. |
 | **Proposed fix** | Add one deterministic `security_coverage/agentic_failure_modes.py` with six mode definitions and a mapping to existing controls, each with `supported/partial/unsupported` and evidence references. Add a separate report section; do not fold it into the four-dimensional score. Wire `build_planner_context` into the planner as descriptive context only. For negative evidence, persist a `scan_evidence` row (tool, target, success, output digest, limitations) only if a real producer exists; otherwise keep the stated limitation. Do not invent browser or bounty records. If bounty accounting is added, require an explicit submission id, platform, status and external reference; a finding without a submission is `unsubmitted`, never `paid`. |
 | **Dependencies** | Phase 2 (technique interface), Phase 5 (metrics), Phase 7 (planner), Phase 10 (verification evidence). |
@@ -677,11 +677,14 @@ Legend used below:
   reporting-only. Do not create a second planner.
 
 **P9-3 — Browser verification and negative scans are not persisted.**
+(W1.3 later added the browser submission path; negative scan artifacts remain
+unpersisted.)
 
 - `security_coverage/engine.py` records `verifications_negative` only from
   `verification_results` rows.
-- `docs/architecture/phase-9-security-coverage-taxonomy.md:329-341` records the limitations:
-  browser proofs are outside the Python ledger; negative scan results are not persisted.
+- `docs/architecture/phase-9-security-coverage-taxonomy.md` records the
+  remaining limitation: negative scan results are not persisted. Browser
+  proofs were later added to the ledger through MCP `verification_record`.
 - **No code change can close this** without a producer writing the rows. The honest status is
   `unsupported` with a named reason, not `verified`.
 

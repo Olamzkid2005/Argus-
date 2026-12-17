@@ -190,10 +190,13 @@ def test_a_failed_attach_is_reported_and_never_looks_like_a_clean_run(store, mon
     assert "could not attach the run" in stderr.getvalue()
 
 
-def test_no_engagement_means_no_attach_and_a_clean_exit(store, monkeypatch):
+def test_no_engagement_is_refused_before_running(store, monkeypatch):
     import delegate_shim as ds
 
-    monkeypatch.setitem(ds.RUNNERS, "ai-surface", lambda tool, target: [_attach_finding()])
+    def must_not_run(_tool, _target):
+        raise AssertionError("an unbound delegate must not execute")
+
+    monkeypatch.setitem(ds.RUNNERS, "ai-surface", must_not_run)
     monkeypatch.delenv("ARGUS_ENGAGEMENT_ID", raising=False)
     monkeypatch.setattr(
         sys,
@@ -204,8 +207,9 @@ def test_no_engagement_means_no_attach_and_a_clean_exit(store, monkeypatch):
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(sys, "stderr", err)
 
-    assert ds.main() == 0
-    assert "could not attach" not in err.getvalue()
+    assert ds.main() == 2
+    assert out.getvalue() == ""
+    assert "refusing to run 'ai-surface' without an engagement id" in err.getvalue()
 
 
 def test_attach_writes_the_evidence_file_before_the_rows_so_evidence_always_resolves(store):

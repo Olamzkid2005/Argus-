@@ -233,6 +233,12 @@ def run_register(
                         ctx.register_url = register_url
                         ctx.login_url = login_result.get("login_url")
                         ctx.cookie_string = _extract_cookie_string(http_session)
+                        # A token-based API may return the session as a JWT
+                        # cookie; capture it as the bearer so later tools can
+                        # use the registered identity through header transport.
+                        from agent.tools.login_tool import _extract_jwt
+
+                        ctx.authorization = _extract_jwt(http_session)
 
                         result_data["status"] = "registered_and_logged_in"
                         result_data["email"] = email

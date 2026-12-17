@@ -934,6 +934,8 @@ describe("formatFindingsSummary", () => {
         "finding_verifier",
         expect.objectContaining({ finding_type: "sqli" }),
         expect.any(Number),
+        undefined,
+        expect.any(String),
       )
     })
 
@@ -1177,6 +1179,8 @@ describe("formatFindingsSummary", () => {
         "finding_verifier",
         expect.objectContaining({ finding_type: "xss" }),
         expect.any(Number),
+        undefined,
+        "ENG-test-001",
       )
     })
 
@@ -1266,6 +1270,39 @@ describe("formatFindingsSummary", () => {
       expect(updated[0].verificationResult?.proofStatus).toBe(ProofStatus.UNSUPPORTED)
       expect(updated[0].verificationResult?.summary).toContain("no discovered endpoint")
       expect(updated[0].verificationResult?.error?.name).toBe("ObjectAccessPlanError")
+    })
+
+    test("an unsupported object-access proof is still submitted to the Python ledger", async () => {
+      const { WorkflowRunner } = await import("../../../src/argus/workflow-runner")
+      const { deps } = makeDeps()
+      const proofCalls: any[] = []
+      ;(deps.bridge as any).recordVerification = mock(async (proof: any) => {
+        proofCalls.push(proof)
+        return { persisted: true, verification_result_id: "vr-unsupported", error: "" }
+      })
+      const runner = new WorkflowRunner(deps)
+      const finding = bolaFinding()
+
+      const updated = await (runner as any).verifyFindings(
+        [finding],
+        "https://example.com",
+        { username: "alice", password: "alice-real-pass" },
+        "ENG-bola-ledger",
+        () => {},
+        {
+          credentialRoles: {
+            victim: { username: "alice", password: "alice-real-pass" },
+            attacker: { username: "mallory", password: "mallory-real-pass" },
+          },
+        },
+      )
+
+      expect(proofCalls).toHaveLength(1)
+      expect(proofCalls[0].result.proofStatus).toBe(ProofStatus.UNSUPPORTED)
+      expect(proofCalls[0].contractId).toBe("bola-object-access")
+      expect(proofCalls[0].verifierId).toBe("bola.BOLAVerifier")
+      expect(proofCalls[0].findingId).toBe("find-bola-1")
+      expect(updated[0].verificationResult?.verificationResultId).toBe("vr-unsupported")
     })
 
     test("a single supplied identity is unsupported — no fabricated second user", async () => {

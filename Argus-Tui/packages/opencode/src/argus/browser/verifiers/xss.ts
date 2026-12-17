@@ -403,6 +403,10 @@ export class StoredXSSVerifier implements VerificationScenario {
       evidence: [],
       summary: input.summary,
       controls: input.controls,
+      identity: [
+        { role: "victim", context: "separate victim browser context" },
+        { role: "injector", context: "injection browser context" },
+      ],
       ...(input.error ? { error: input.error } : {}),
     }
   }

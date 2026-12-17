@@ -240,6 +240,7 @@ export class SSRFVerifier implements VerificationScenario {
         : Confidence.INFORMATIONAL,
       confidenceScore: this.computeConfidence(passed),
       evidence: [],
+      identity: [{ role: "anonymous", context: "unauthenticated browser session" }],
       summary,
     }
   }

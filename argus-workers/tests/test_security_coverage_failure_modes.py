@@ -30,11 +30,13 @@ def test_six_failure_modes_are_reported_with_honest_support():
                 assert mode["aggregate_support"] == "unsupported"
 
 
-def test_an_unsupported_control_cannot_be_hidden_by_supported_ones():
+def test_browser_proof_ingestion_is_a_supported_control():
     automation = next(m for m in FAILURE_MODES if m.mode_id == "automation_bias")
-    assert automation.support == "unsupported"
+    assert automation.support == "supported"
+    assert not any(control.support == "unsupported" for control in automation.controls)
     assert any(
-        control.support == "unsupported" for control in automation.controls
+        control.name == "Browser proof ingestion" and control.support == "supported"
+        for control in automation.controls
     )
 
 

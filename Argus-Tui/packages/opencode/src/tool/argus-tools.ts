@@ -957,9 +957,25 @@ function augmentedNativePath(parentPath: string, extraPathValue: string | undefi
 
 /** Shims that accept `--engagement-id` on the command line. */
 function acceptsEngagementFlag(spec: RegistryToolSpec): boolean {
-  return spec.args.some(
-    (arg) => arg.endsWith("delegate_shim.py") || arg.endsWith("run_agent_tool.py"),
-  )
+  if (spec.args.some((arg) => arg.endsWith("delegate_shim.py") || arg.endsWith("run_agent_tool.py"))) {
+    return true
+  }
+  return spec.params.some((param) => param.name === "engagement_id" && param.flag === "--engagement-id")
+}
+
+/** Remove any caller-supplied engagement flag so the run binding is authoritative. */
+function stripEngagementFlag(argv: string[]): string[] {
+  const out: string[] = []
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === "--engagement-id") {
+      i++
+      continue
+    }
+    if (arg.startsWith("--engagement-id=")) continue
+    out.push(arg)
+  }
+  return out
 }
 
 /**
@@ -967,25 +983,36 @@ function acceptsEngagementFlag(spec: RegistryToolSpec): boolean {
  *
  * A native tool used to run with no engagement identity, so its findings had
  * nowhere to be stored and its evidence was never written. The run's engagement
- * is opened once per target (see `engagementForRun`) and passed two ways: the
- * shims take `--engagement-id`, and every child receives `ARGUS_ENGAGEMENT_ID`
- * so a nested process can resolve the same engagement.
+ * is opened once per run (see `engagementForRun`) and passed two ways: the
+ * shims that accept it take `--engagement-id`, and every child receives
+ * `ARGUS_ENGAGEMENT_ID` so a nested process can resolve the same engagement.
+ * Model-supplied engagement ids are stripped: the run binding is authoritative.
  *
- * A path-only tool analyses a local artifact, not a target, so it is not bound
- * to a run. When no engagement can be opened the invocation still runs, exactly
- * as before: scope authorization never depended on it.
+ * All tools, including path-only tools, need an engagement. If none can be
+ * opened the call fails closed before spawning anything.
  */
 function bindRunEngagement(
   spec: RegistryToolSpec,
   params: Record<string, unknown>,
   argv: string[],
-): { argv: string[]; env: Record<string, string> } {
-  const engagementId = spec.targetKind === "path" ? undefined : engagementForRun(params["target"])
+): { argv: string[]; env: Record<string, string>; error?: string } {
   const env = buildNativeToolEnv(spec)
-  if (!engagementId) return { argv, env }
+  const engagementId = engagementForRun(params["target"])
+  if (!engagementId) {
+    return {
+      argv,
+      env,
+      error:
+        `refusing to run ${spec.id}: no engagement is bound to this run. ` +
+        "Start an assessment with /assess, /recon, or /blitz, or set ARGUS_ENGAGEMENT_ID.",
+    }
+  }
   env["ARGUS_ENGAGEMENT_ID"] = engagementId
-  if (!argv.includes("--engagement-id") && acceptsEngagementFlag(spec)) {
-    argv.push("--engagement-id", engagementId)
+  if (acceptsEngagementFlag(spec)) {
+    return {
+      argv: [...stripEngagementFlag(argv), "--engagement-id", engagementId],
+      env,
+    }
   }
   return { argv, env }
 }
@@ -1122,6 +1149,9 @@ export function runRegistryInvocation(
     params,
     isolateBunEnvironment(spec.command, buildRegistryArgv(spec, params)),
   )
+  if (binding.error) {
+    return { success: false, data: "", error: binding.error, durationMs: Date.now() - start }
+  }
   const launcher = isLauncherTool(spec)
   try {
     const stdout = execFileSync(spec.command, binding.argv, {
@@ -1204,6 +1234,14 @@ export function runRegistryInvocationAsync(
     params,
     isolateBunEnvironment(spec.command, buildRegistryArgv(spec, params)),
   )
+  if (binding.error) {
+    return Promise.resolve({
+      success: false,
+      data: "",
+      error: binding.error,
+      durationMs: Date.now() - start,
+    })
+  }
   const launcher = isLauncherTool(spec)
   return new Promise((resolve) => {
     const child = execFile(

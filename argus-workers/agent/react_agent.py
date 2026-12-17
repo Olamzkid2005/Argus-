@@ -56,7 +56,13 @@ from .agent_prompts import (
     build_tool_selection_prompt,
 )
 from .agent_result import AgentResult
-from .auth_sessions import EngagementAuthSessions, redact_arguments
+from .auth_sessions import (
+    AuthExpiredError,
+    EngagementAuthSessions,
+    get_engagement_sessions,
+    persist_auth_context,
+    redact_arguments,
+)
 from .engagement_observations import extract_observations, get_observation_store
 from .tool_arguments import build_tool_argv
 from .tool_registry import ToolRegistry
@@ -535,7 +541,13 @@ class ReActAgent:
         # a real engagement has a store; tests inject an in-memory ledger.
         self.budget = budget_ledger or self._build_budget_ledger(engagement_id)
         # Stage 5.2: identity-scoped sessions, never one shared AuthContext.
-        self.auth_sessions = EngagementAuthSessions()
+        # The per-engagement store is process-wide so a login performed by a
+        # wrapper tool is visible to the next tool call in this process.
+        self.auth_sessions = (
+            get_engagement_sessions(engagement_id)
+            if engagement_id
+            else EngagementAuthSessions()
+        )
         # Phase 6: publish the registry so the engagement policy can read a *safe
         # snapshot* of the session state (identity and timing only, never a token)
         # when it decides whether authenticated testing may start.
@@ -664,66 +676,21 @@ class ReActAgent:
 
         Stage 5.2: when an engagement and identity are known the context is
         stored identity-scoped, so a second login does not replace the first
-        and a tool can be handed exactly one user's session.
+        and a tool can be handed exactly one user's session. The same helper
+        the AbstractTool wrappers use does the store and subprocess-env
+        publication, so both login paths behave identically and never write
+        credentials to ``os.environ``.
         """
         identity = identity or getattr(ctx, "email", "") or "default"
         self._current_identity = identity
         self._auth_context = ctx
-        if self.engagement_id:
-            self.auth_sessions.store(self.engagement_id, identity, ctx)
-        # Register the identity-scoped session for subprocess shims. This
-        # deliberately does NOT write os.environ: the environment is shared by
-        # the whole process, so a second login would overwrite the first
-        # user's exported credentials and an action taken as Alice could run
-        # with Bob's session. Instead each identity keeps its own entry, and
-        # run_tool hands the matching one to the child process only.
-        try:
-            from agent import auth_env as _auth_env
-
-            headers: dict[str, str] = {}
-            cookies: dict[str, str] = {}
-            bearer = ""
-            authorization = getattr(ctx, "authorization", "") or ""
-            cookie_string = getattr(ctx, "cookie_string", "") or ""
-            if authorization.lower().startswith("bearer "):
-                bearer = authorization[7:].strip()
-            else:
-                if authorization:
-                    headers["Authorization"] = authorization
-            if cookie_string:
-                headers["Cookie"] = cookie_string
-                for part in cookie_string.split(";"):
-                    name, _, value = part.strip().partition("=")
-                    if name and value:
-                        cookies[name] = value
-            # Cookies may live only on the live requests.Session (e.g. set by
-            # the login POST) rather than in cookie_string.
-            session = getattr(ctx, "session", None)
-            if session is not None:
-                try:
-                    for name, value in session.cookies.items():
-                        cookies.setdefault(name, value)
-                except Exception:
-                    logger.debug("Could not read session cookies", exc_info=True)
-                try:
-                    auth_header = session.headers.get("Authorization", "")
-                    if auth_header and "Authorization" not in headers:
-                        headers["Authorization"] = auth_header
-                        if auth_header.lower().startswith("bearer "):
-                            bearer = bearer or auth_header[7:].strip()
-                except Exception:
-                    logger.debug("Could not read session headers", exc_info=True)
-            _auth_env.register_identity(
-                identity,
-                headers=headers,
-                cookies=cookies,
-                bearer=bearer,
-                csrf_token=getattr(ctx, "csrf_token", "") or "",
-                engagement_id=self.engagement_id or "",
-            )
-        except Exception:
-            logger.debug("Auth env registration failed — shims run unauthenticated",
-                         exc_info=True)
+        persist_auth_context(
+            self.engagement_id or "",
+            ctx,
+            identity=identity,
+            sessions=self.auth_sessions,
+            save_checkpoint=False,
+        )
 
     def current_auth_identity(self, identity: str | None = None) -> str:
         """The identity whose session this action may use ('' when untagged).
@@ -747,9 +714,15 @@ class ReActAgent:
         """
         identity = identity or getattr(self, "_active_identity", "") or self._current_identity
         if self.engagement_id and identity:
-            scoped = self.auth_sessions.context_for(self.engagement_id, identity)
-            if scoped is not None:
-                return scoped
+            session = self.auth_sessions.get(self.engagement_id, identity)
+            if session is not None:
+                if session.expired:
+                    raise AuthExpiredError(
+                        self.engagement_id,
+                        identity,
+                        "session is marked expired",
+                    )
+                return session.context
         return self._auth_context
 
     @staticmethod
@@ -1276,11 +1249,16 @@ class ReActAgent:
                         )
                     if ctx and ctx.is_authenticated():
                         self.set_auth_context(ctx)
-                        # Persist for Celery retry resilience
+                        # Persist identity-scoped for Celery retry resilience
+                        # and for a sibling process (checkpoint hydration).
                         if self.engagement_id:
                             from agent.auth_checkpoint import save_auth_checkpoint
 
-                            save_auth_checkpoint(self.engagement_id, ctx)
+                            save_auth_checkpoint(
+                                self.engagement_id,
+                                ctx,
+                                identity=getattr(ctx, "email", "") or self._current_identity,
+                            )
                     return result
 
                 run_auth_tool.__name__ = tn
@@ -1351,6 +1329,12 @@ class ReActAgent:
             try:
                 auth_ctx = self.auth_context_for()
                 session = getattr(auth_ctx, "session", None)
+            except AuthExpiredError as exc:
+                return AgentResult(
+                    tool="web_scanner",
+                    success=False,
+                    error=str(exc),
+                )
             except Exception:
                 session = None
             tech_stack = list(

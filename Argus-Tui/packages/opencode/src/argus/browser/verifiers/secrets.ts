@@ -256,6 +256,7 @@ export class SecretsExposureVerifier implements VerificationScenario {
         : Confidence.INFORMATIONAL,
       confidenceScore: this.computeConfidence(highConfSecrets.length, allSecrets.length),
       evidence: [],
+      identity: [{ role: "anonymous", context: "unauthenticated browser session" }],
       summary,
     }
   }

@@ -1,17 +1,32 @@
 """Tests for identity-scoped auth sessions and secret hygiene (Stage 5.2)."""
 
+import os
+
 import pytest
 
+from agent import auth_env
 from agent.auth_context import AuthContext
 from agent.auth_sessions import (
     REDACTED,
     AuthExpiredError,
     AuthSessionError,
     EngagementAuthSessions,
+    clear_engagement_sessions,
     collects_secrets,
+    get_engagement_sessions,
+    persist_auth_context,
     redact_arguments,
     redact_text,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clean_process_auth():
+    auth_env.clear()
+    clear_engagement_sessions()
+    yield
+    auth_env.clear()
+    clear_engagement_sessions()
 
 
 def make_context(email: str, cookie: str, authorization: str | None = None) -> AuthContext:
@@ -146,3 +161,124 @@ class TestSecretHygiene:
     def test_collects_secrets_detects_leaks(self):
         assert collects_secrets("password=hunter2", ["hunter2"]) is True
         assert collects_secrets("nothing here", ["hunter2"]) is False
+
+
+class TestAuthTransport:
+    def test_shared_store_is_scoped_by_engagement(self):
+        first = get_engagement_sessions("eng-shared-1")
+        again = get_engagement_sessions("eng-shared-1")
+        other = get_engagement_sessions("eng-shared-2")
+        assert first is again
+        assert first is not other
+
+    def test_persist_publishes_to_identity_scoped_subprocess_env(self):
+        context = make_context(
+            "alice@example.com", "sid=alice", "Bearer alice-token"
+        )
+        persist_auth_context("eng-persist", context)
+
+        stored = get_engagement_sessions("eng-persist").context_for(
+            "eng-persist", "alice@example.com"
+        )
+        assert stored is not None
+        assert stored.cookie_string == "sid=alice"
+        assert stored.authorization == "Bearer alice-token"
+        overlay = auth_env.env_for("alice@example.com", "eng-persist")
+        assert '"sid": "alice"' in overlay["ARGUS_AUTH_COOKIES"]
+        assert overlay["ARGUS_AUTH_BEARER"] == "alice-token"
+        assert (
+            overlay["ARGUS_API_AUTH_HEADER"]
+            == "Authorization: Bearer alice-token"
+        )
+        assert "ARGUS_AUTH_HEADERS" not in os.environ
+        assert "sid=alice" not in os.environ.get("ARGUS_AUTH_HEADERS", "")
+
+    def test_persist_ignores_unauthenticated_context(self):
+        unauthenticated = AuthContext(email="alice@example.com", password="pw")
+        persist_auth_context("eng-unauth", unauthenticated)
+        assert get_engagement_sessions("eng-unauth").identities("eng-unauth") == []
+        assert auth_env.env_for("alice@example.com", "eng-unauth") == {}
+
+    def test_two_identities_never_share_subprocess_env(self):
+        persist_auth_context(
+            "eng-two", make_context("alice@example.com", "sid=alice")
+        )
+        persist_auth_context(
+            "eng-two", make_context("bob@example.com", "sid=bob")
+        )
+        alice = auth_env.env_for("alice@example.com", "eng-two")
+        bob = auth_env.env_for("bob@example.com", "eng-two")
+        assert '"sid": "alice"' in alice["ARGUS_AUTH_COOKIES"]
+        assert '"sid": "bob"' in bob["ARGUS_AUTH_COOKIES"]
+        assert "bob" not in str(alice)
+        # Untagged resolution is ambiguous with two sessions open.
+        assert auth_env.env_for_invocation("", "eng-two") == {}
+
+    def test_expired_session_raises_instead_of_continuing_anonymously(self):
+        sessions = EngagementAuthSessions()
+        sessions.store(
+            "eng-expired", "alice@example.com", make_context("alice@example.com", "sid=alice")
+        )
+        sessions.invalidate("eng-expired", "alice@example.com")
+
+        with pytest.raises(AuthExpiredError, match="pause"):
+            auth_env.env_for("alice@example.com", "eng-expired")
+        with pytest.raises(AuthExpiredError, match="pause"):
+            auth_env.env_for_invocation("", "eng-expired")
+
+    def test_release_forgets_the_engagement_credentials(self):
+        sessions = EngagementAuthSessions()
+        sessions.store(
+            "eng-release", "alice@example.com", make_context("alice@example.com", "sid=alice")
+        )
+        assert auth_env.env_for("alice@example.com", "eng-release")
+        sessions.release("eng-release")
+        assert auth_env.env_for("alice@example.com", "eng-release") == {}
+        assert auth_env.known_identities("eng-release") == []
+
+    def test_hydrate_from_checkpoints_registers_each_identity(self, monkeypatch):
+        monkeypatch.setenv("DATABASE_URL", "postgresql://test")
+        monkeypatch.setenv("AUTH_CHECKPOINT_KEY", "test-key-present")
+        monkeypatch.delenv("ARGUS_LOCAL_MODE", raising=False)
+        monkeypatch.setattr(
+            "agent.auth_checkpoint.load_auth_checkpoints",
+            lambda _engagement: [
+                ("alice@example.com", make_context("alice@example.com", "sid=alice")),
+                ("bob@example.com", make_context("bob@example.com", "sid=bob")),
+            ],
+        )
+
+        loaded = auth_env.hydrate_from_checkpoints("eng-hydrate")
+
+        assert loaded == ["alice@example.com", "bob@example.com"]
+        assert '"sid": "alice"' in auth_env.env_for(
+            "alice@example.com", "eng-hydrate"
+        )["ARGUS_AUTH_COOKIES"]
+        assert '"sid": "bob"' in auth_env.env_for(
+            "bob@example.com", "eng-hydrate"
+        )["ARGUS_AUTH_COOKIES"]
+
+
+def test_auth_env_allowlist_covers_tools_that_read_credentials():
+    for name in (
+        "llm_polyglot",
+        "sqli_polyglot",
+        "llm_exploit_sample",
+        "playwright-xss",
+        "sqlmap",
+        "api-spec",
+        "graphql",
+    ):
+        assert auth_env.tool_accepts_auth(name), name
+    assert not auth_env.tool_accepts_auth("nmap")
+    assert not auth_env.tool_accepts_auth("semgrep")
+
+
+def test_api_spec_auth_header_is_derived_from_session_authorization():
+    auth_env.register_identity(
+        "alice@example.com",
+        headers={"Authorization": "Basic dXNlcjpwdw=="},
+        engagement_id="eng-api",
+    )
+    env = auth_env.env_for("alice@example.com", "eng-api")
+    assert env["ARGUS_API_AUTH_HEADER"] == "Authorization: Basic dXNlcjpwdw=="

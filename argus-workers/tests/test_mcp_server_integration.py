@@ -191,6 +191,39 @@ class TestRealMCPServerCallTool:
                 proc.kill()
                 proc.wait()
 
+    def test_call_tool_without_engagement_is_refused_on_real_server(self):
+        """A real MCP tool call with no engagement is refused before execution."""
+        proc = subprocess.Popen(
+            [sys.executable, _MCP_SERVER],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        try:
+            _send_request(proc, {
+                "jsonrpc": "2.0",
+                "id": "1",
+                "method": "call_tool",
+                "params": {
+                    "name": "nuclei",
+                    "arguments": {"target": "https://example.com"},
+                },
+            })
+            resp = _read_response(proc)
+            assert resp["id"] == "1"
+            result = resp["result"]
+            assert result["isError"] is True
+            assert "without an engagement_id" in result["content"][0]["text"]
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
     def test_list_tools_on_real_server_returns_tools(self):
         """Real MCP server returns a non-empty tool list."""
         proc = subprocess.Popen(

@@ -16,9 +16,12 @@ import { ProofStatus } from "../../../../src/argus/shared/types"
 import { Confidence } from "../../../../src/argus/shared/types"
 import { VerificationRunner } from "../../../../src/argus/browser/verifiers/runner"
 import {
+  browserProofFrom,
+  browserProofPayload,
   proofStatusFor,
   verificationResultFrom,
 } from "../../../../src/argus/browser/proof"
+import { verificationContractFor } from "../../../../src/argus/browser/contracts"
 import type { VerificationScenario, VerifierResult } from "../../../../src/argus/browser/types"
 
 function baseResult(overrides: Partial<VerifierResult> = {}): VerifierResult {
@@ -218,5 +221,80 @@ describe("verificationResultFrom", () => {
     })
 
     expect(stored.cleanup).toEqual({ ok: true, detail: "browser closed" })
+  })
+})
+
+describe("browserProofFrom", () => {
+  test("emits contract provenance, identity and evidence for Python submission", () => {
+    const contract = verificationContractFor("bola", "typescript")
+    if (!contract) throw new Error("expected a TypeScript BOLA contract")
+    const evidence = {
+      packageId: "pkg-bola",
+      findingId: "find-bola-1",
+      artifacts: [
+        { path: "evidence/bola/owner.txt", type: "response" as const },
+      ],
+      packageHash: "hash",
+      createdAt: new Date(0).toISOString(),
+    }
+    const proof = browserProofFrom({
+      engagementId: "ENG-1",
+      findingId: "find-bola-1",
+      findingType: "bola",
+      target: "https://example.com/api/invoices/42",
+      verifier: "bola.BOLAVerifier",
+      contract,
+      result: baseResult({
+        proofStatus: ProofStatus.REPRODUCED,
+        confidenceScore: 0.9,
+        evidence: [evidence],
+        controls: [
+          { kind: "second-identity", description: "attacker denied access", reference: "control/second.txt" },
+        ],
+        identity: [
+          { role: "victim", username: "alice" },
+          { role: "attacker", username: "mallory" },
+        ],
+      }),
+      verifiedAt: new Date("2026-01-01T00:00:00.000Z"),
+    })
+
+    expect(proof.contractId).toBe(contract.contractId)
+    expect(proof.verifierId).toBe(contract.verifierId)
+    expect(proof.identity).toEqual([
+      { role: "victim", username: "alice" },
+      { role: "attacker", username: "mallory" },
+    ])
+    expect(proof.evidence.evidenceRefs).toEqual(["evidence/bola/owner.txt"])
+    expect(proof.evidence.controlRefs).toEqual(["second-identity:control/second.txt"])
+
+    const payload = browserProofPayload(proof)
+    expect(payload.engagement_id).toBe("ENG-1")
+    expect(payload.proof_status).toBe(ProofStatus.REPRODUCED)
+    expect(payload.contract_id).toBe(contract.contractId)
+    expect(payload.contract_version).toBe(contract.version)
+    expect(payload.verifier_id).toBe(contract.verifierId)
+    expect(payload.verifier_version).toBe(contract.verifierVersion)
+    expect(payload.identity).toEqual(proof.identity)
+    expect(payload.evidence).toEqual({
+      evidence_refs: ["evidence/bola/owner.txt"],
+      control_refs: ["second-identity:control/second.txt"],
+      artifacts: [{ path: "evidence/bola/owner.txt", type: "response" }],
+    })
+  })
+
+  test("a failed run keeps its negative status without contract promotion", () => {
+    const proof = browserProofFrom({
+      findingId: "find-1",
+      target: "https://example.com/api/invoices/42",
+      result: baseResult({
+        passed: false,
+        proofStatus: ProofStatus.NOT_REPRODUCED,
+        summary: "accessor denied",
+      }),
+    })
+    expect(proof.result.proofStatus).toBe(ProofStatus.NOT_REPRODUCED)
+    expect(proof.contractId).toBe("")
+    expect(proof.result.passed).toBe(false)
   })
 })

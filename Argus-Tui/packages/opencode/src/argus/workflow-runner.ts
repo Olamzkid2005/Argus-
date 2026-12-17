@@ -60,7 +60,7 @@ async function targetResponds(target: string, timeoutMs: number): Promise<boolea
 import { join, resolve } from "path"
 import { Capability, guessCapability } from "./planner/capabilities"
 import type { NormalizedFinding, VerificationResult, EvidencePackage } from "./shared/types"
-import { ProofStatus, Severity } from "./shared/types"
+import { Confidence, ProofStatus, Severity } from "./shared/types"
 import type { PhaseRecord } from "./engagement/types"
 import {
   buildCheckpoint,
@@ -73,7 +73,9 @@ import type { WorkerBudgetStatus } from "./bridge/mcp-client"
 import { VerificationRunner } from "./browser/verifiers/runner"
 import { openManagedBrowser } from "./browser/engagement-egress"
 import { scopeEntriesFor } from "./browser/scope-guard"
-import { verificationResultFrom } from "./browser/proof"
+import { browserProofFrom, verificationResultFrom } from "./browser/proof"
+import type { BrowserProof } from "./browser/proof"
+import type { VerifierResult } from "./browser/types"
 import { verificationContractFor } from "./browser/contracts"
 import { StoredXSSVerifier } from "./browser/verifiers/xss"
 import { XssProbeError } from "./browser/verifiers/xss-probe"
@@ -757,17 +759,59 @@ export class WorkflowRunner {
           findingSubtype: finding.subtype,
         })
         const result = await runner.run(scenario)
+        const contract = verificationContractFor(finding.subtype, "typescript")
+        // W1.3: the browser proof is contract-shaped and submitted to the
+        // Python verification ledger. Only a persisted row may back a
+        // reproduced/verified claim.
+        const proof = browserProofFrom({
+          engagementId,
+          findingId: finding.id,
+          findingType: finding.subtype,
+          target: finding.url ?? target,
+          verifier: scenario.name,
+          result,
+          contract,
+        })
+        const persistence = await this.persistBrowserProof(proof, emit)
         // One conversion from verifier result to stored claim: status, controls
         // and (when a step threw) the verifier's error detail.
-        const verificationResult: VerificationResult = verificationResultFrom({
+        let verificationResult: VerificationResult = verificationResultFrom({
           verifier: scenario.name,
           result,
           // P6: the stored claim names the versioned contract that ran, so a
           // later reader can audit what the verifier actually proved.
-          contract: verificationContractFor(finding.subtype, "typescript"),
+          contract,
         })
 
-        if (result.passed) {
+        if (verificationResult.proofStatus === ProofStatus.REPRODUCED) {
+          if (persistence.persisted && persistence.verificationResultId) {
+            verificationResult = {
+              ...verificationResult,
+              verificationResultId: persistence.verificationResultId,
+            }
+          } else {
+            // A proof the authoritative ledger refused is not a verification:
+            // keep the claim below VERIFIED and preserve the persistence error.
+            verificationResult = {
+              ...verificationResult,
+              passed: false,
+              proofStatus: ProofStatus.INCONCLUSIVE,
+              summary: `${verificationResult.summary} — not persisted to the Python verification ledger: ${persistence.error}`,
+              error: {
+                step: "collectEvidence",
+                name: "VerificationPersistenceError",
+                message: persistence.error,
+              },
+            }
+          }
+        } else if (persistence.persisted && persistence.verificationResultId) {
+          verificationResult = {
+            ...verificationResult,
+            verificationResultId: persistence.verificationResultId,
+          }
+        }
+
+        if (verificationResult.passed) {
           verifierPassed++
         } else {
           verifierFailed++
@@ -788,24 +832,44 @@ export class WorkflowRunner {
             ? verificationEvidence
             : finding.evidence,  // Keep original evidence if verifier returned none
         })
-        emit(`✓ Verification ${result.passed ? "passed" : "failed"} for ${finding.title}`)
+        emit(`✓ Verification ${verificationResult.passed ? "passed" : "failed"} for ${finding.title}`)
       } catch (error) {
         verifierFailed++
         if (error instanceof XssProbeError || error instanceof XssPlanError) {
           // Stage 4.3: a payload that cannot prove execution (or a context that
           // cannot observe it) is unsupported, never a silent "not vulnerable".
+          const failure: VerifierResult = {
+            passed: false,
+            proofStatus: ProofStatus.UNSUPPORTED,
+            confidence: Confidence.INFORMATIONAL,
+            confidenceScore: 0,
+            evidence: [],
+            summary: `XSS verification unsupported: ${error.message}`,
+            controls: [],
+            identity: [],
+            error: { step: "setup", name: error.name, message: error.message },
+          }
+          const contract = verificationContractFor(finding.subtype, "typescript")
+          const proof = browserProofFrom({
+            engagementId,
+            findingId: finding.id,
+            findingType: finding.subtype,
+            target: finding.url ?? target,
+            verifier: "xss",
+            result: failure,
+            contract,
+          })
+          const persistence = await this.persistBrowserProof(proof, emit)
+          const verificationResult = verificationResultFrom({
+            verifier: "xss",
+            result: failure,
+            contract,
+          })
           updated.push({
             ...finding,
-            verificationResult: {
-              passed: false,
-              proofStatus: ProofStatus.UNSUPPORTED,
-              confidence: 0,
-              summary: `XSS verification unsupported: ${error.message}`,
-              verifier: "xss",
-              verifiedAt: new Date().toISOString(),
-              controls: [],
-              error: { step: "setup", name: error.name, message: error.message },
-            },
+            verificationResult: persistence.persisted && persistence.verificationResultId
+              ? { ...verificationResult, verificationResultId: persistence.verificationResultId }
+              : verificationResult,
           })
           emit(`⚠ XSS verification unsupported for ${finding.title}: ${error.message}`)
           continue
@@ -814,18 +878,38 @@ export class WorkflowRunner {
           // The check could not be set up honestly (no second identity or no
           // discovered resource). Record it as unsupported, never as observed.
           const detail = error as ObjectAccessPlanError
+          const failure: VerifierResult = {
+            passed: false,
+            proofStatus: ProofStatus.UNSUPPORTED,
+            confidence: Confidence.INFORMATIONAL,
+            confidenceScore: 0,
+            evidence: [],
+            summary: `Object-access verification unsupported: ${detail.message}`,
+            controls: [],
+            identity: [],
+            error: { step: "setup", name: detail.name, message: detail.message },
+          }
+          const contract = verificationContractFor(finding.subtype, "typescript")
+          const proof = browserProofFrom({
+            engagementId,
+            findingId: finding.id,
+            findingType: finding.subtype,
+            target: finding.url ?? target,
+            verifier: "bola",
+            result: failure,
+            contract,
+          })
+          const persistence = await this.persistBrowserProof(proof, emit)
+          const verificationResult = verificationResultFrom({
+            verifier: "bola",
+            result: failure,
+            contract,
+          })
           updated.push({
             ...finding,
-            verificationResult: {
-              passed: false,
-              proofStatus: ProofStatus.UNSUPPORTED,
-              confidence: 0,
-              summary: `Object-access verification unsupported: ${detail.message}`,
-              verifier: "bola",
-              verifiedAt: new Date().toISOString(),
-              controls: [],
-              error: { step: "setup", name: detail.name, message: detail.message },
-            },
+            verificationResult: persistence.persisted && persistence.verificationResultId
+              ? { ...verificationResult, verificationResultId: persistence.verificationResultId }
+              : verificationResult,
           })
           emit(`⚠ Object-access verification unsupported for ${finding.title}: ${detail.message}`)
           continue
@@ -854,6 +938,52 @@ export class WorkflowRunner {
       return updated
     } finally {
       await managed.stop()
+    }
+  }
+
+  /**
+   * Write one contract-shaped browser proof to the authoritative Python ledger.
+   * A browser result is only a verified claim when the Python store returned
+   * a row id for it.
+   */
+  private async persistBrowserProof(
+    proof: BrowserProof,
+    emit: (event: ProgressEvent | string) => void,
+  ): Promise<{ persisted: boolean; verificationResultId?: string; error: string }> {
+    const bridge = (this.executorBridge ?? this.deps?.bridge) as
+      | (WorkersBridge & {
+          recordVerification?: (proof: BrowserProof) => Promise<{
+            persisted?: boolean
+            verification_result_id?: string
+            error?: string
+          }>
+        })
+      | undefined
+    if (!bridge || typeof bridge.recordVerification !== "function") {
+      const error =
+        "MCP bridge unavailable; the browser proof cannot be written to the Python verification ledger"
+      emit(`⚠ Browser proof not persisted for ${proof.findingId}: ${error}`)
+      return { persisted: false, error }
+    }
+    try {
+      const result = await bridge.recordVerification(proof)
+      const resultId =
+        typeof result?.verification_result_id === "string"
+          ? result.verification_result_id.trim()
+          : ""
+      if (result?.persisted === true && resultId) {
+        return { persisted: true, verificationResultId: resultId, error: "" }
+      }
+      const error =
+        typeof result?.error === "string" && result.error.trim()
+          ? result.error.trim()
+          : "Python verification ledger refused the browser proof"
+      emit(`⚠ Browser proof not persisted for ${proof.findingId}: ${error}`)
+      return { persisted: false, error }
+    } catch (err) {
+      const error = `browser proof submission failed: ${(err as Error).message}`
+      emit(`⚠ ${error}`)
+      return { persisted: false, error }
     }
   }
 
@@ -1053,6 +1183,8 @@ export class WorkflowRunner {
                   engagement_id: engagementId,
                 },
                 60000,  // 60s timeout
+                undefined,
+                engagementId,
               ) as { success: boolean; data?: { verified?: boolean; confidence?: string; reason?: string } }
             }
           } catch (bridgeErr) {

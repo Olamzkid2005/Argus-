@@ -18,7 +18,6 @@
  *   /tools     — Show registered MCP tools and capabilities
  *   /workflows — Show loaded workflow definitions
  *   /config    — Open the interactive configuration editor
- *   /scan      — Alias for /assess
  *   /status    — Show system status
  */
 
@@ -65,7 +64,7 @@ const commands: ArgusTuiCommand[] = [
     name: "assess",
     title: "Run security assessment",
     description: "Run a full autonomous security assessment against a target URL",
-    slashes: ["assess", "scan"],
+    slashes: ["assess"],
     needsTarget: true,
     handler: async (args: string) => {
       const { target, cacheMode } = parseAssessmentArgs(args)

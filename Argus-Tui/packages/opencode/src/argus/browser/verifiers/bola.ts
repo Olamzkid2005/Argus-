@@ -276,6 +276,10 @@ export class BOLAVerifier implements VerificationScenario {
       evidence: [],
       summary: input.summary,
       controls: input.controls,
+      identity: [
+        { role: this.plan.owner.role, username: this.plan.owner.credentials.username },
+        { role: this.plan.accessor.role, username: this.plan.accessor.credentials.username },
+      ],
       ...(input.error ? { error: input.error } : {}),
     }
   }

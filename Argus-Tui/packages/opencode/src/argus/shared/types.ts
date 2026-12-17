@@ -78,6 +78,14 @@ export enum ProofStatus {
   BLOCKED = "blocked",
 }
 
+/** Non-secret identity label used by a verification (never a password/token). */
+export interface ProofIdentity {
+  role: string
+  username?: string
+  label?: string
+  context?: string
+}
+
 /** A comparison the verifier held fixed while testing (baseline/secure twin/etc.). */
 export interface ControlReference {
   /** What kind of control this is, e.g. `control-request`, `second-identity`. */
@@ -117,6 +125,7 @@ export interface VerificationResult {
   /** The versioned contract that ran, when the result was built by P6 code. */
   contractId?: string
   contractVersion?: string
+  verifierId?: string
   verifierVersion?: string
   /** Present only when the verification could not complete. */
   error?: VerifierErrorDetail
@@ -124,6 +133,10 @@ export interface VerificationResult {
   blockedReason?: string
   /** What happened to the resources the verification opened (Stage 4.3). */
   cleanup?: CleanupOutcome
+  /** Identities the verifier used, without credentials (W1.3). */
+  identity?: ProofIdentity[]
+  /** Authoritative Python verification_results row id (W1.3). */
+  verificationResultId?: string
 }
 
 // Note: This file uses camelCase for in-memory/API transfer.

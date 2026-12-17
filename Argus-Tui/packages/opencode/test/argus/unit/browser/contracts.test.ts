@@ -113,6 +113,7 @@ describe("stored results carry contract provenance", () => {
     expect(stored.proofStatus).toBe(ProofStatus.REPRODUCED)
     expect(stored.contractId).toBe(xssContract?.contractId)
     expect(stored.contractVersion).toBe(xssContract?.version)
+    expect(stored.verifierId).toBe(xssContract?.verifierId)
     expect(stored.verifierVersion).toBe(xssContract?.verifierVersion)
     expect(verificationResultIsProven(stored)).toBe(true)
   })

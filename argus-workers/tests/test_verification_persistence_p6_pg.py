@@ -219,3 +219,54 @@ def test_identical_replays_are_idempotent_but_a_changed_result_is_kept(database)
 
     rows = repo.load_for_finding(engagement_id, finding_id)
     assert {row["proof_status"] for row in rows} == {"reproduced", "not_reproduced"}
+
+
+def test_a_browser_proof_is_persisted_with_contract_provenance_and_evidence(database):
+    from tools.verification.browser_submission import persist_browser_proof
+    from tools.verification.contracts import contract_by_id
+
+    contract = contract_by_id("bola-object-access")
+    assert contract is not None
+    engagement_id = _engagement()
+    finding_id = str(uuid.uuid4())
+
+    result = persist_browser_proof(
+        {
+            "engagement_id": engagement_id,
+            "finding_id": finding_id,
+            "finding_type": "bola",
+            "target": "https://example.com/api/invoices/42",
+            "contract_id": contract.contract_id,
+            "contract_version": contract.version,
+            "verifier_id": contract.verifier_id,
+            "verifier_version": contract.verifier_version,
+            "verifier": contract.verifier_id,
+            "proof_status": "reproduced",
+            "passed": True,
+            "summary": "accessor received owner's data",
+            "verified_at": "2026-01-01T00:00:00+00:00",
+            "identity": [
+                {"role": "victim", "username": "alice"},
+                {"role": "attacker", "username": "mallory"},
+            ],
+            "evidence": {
+                "evidence_refs": ["evidence/bola/owner-response.html"],
+                "control_refs": ["second-identity:attacker denied"],
+                "artifacts": [
+                    {"path": "evidence/bola/owner-response.html", "type": "response"}
+                ],
+            },
+        },
+        repo=VerificationRepository(),
+    )
+    assert result["persisted"] is True
+    assert result["verification_result_id"]
+
+    reset_connection_pool()
+    stored = VerificationRepository().latest_for_finding(engagement_id, finding_id)
+    assert stored is not None
+    assert stored["proof_status"] == "reproduced"
+    assert stored["contract_id"] == contract.contract_id
+    assert stored["verifier_id"] == contract.verifier_id
+    assert stored["evidence_refs"] == ["evidence/bola/owner-response.html"]
+    assert stored["evidence"]["verification_contract_id"] == contract.contract_id

@@ -16,6 +16,8 @@ prompts, decision arguments, reports and caches.
 from __future__ import annotations
 
 import copy
+import logging
+import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -26,6 +28,8 @@ from agent.auth_context import AuthContext
 from utils.logging_utils import REDACTED as _CANONICAL_REDACTED
 from utils.logging_utils import _is_sensitive_key as _canonical_is_secret_key
 from utils.logging_utils import redact_tool_arguments as _canonical_redact_arguments
+
+logger = logging.getLogger(__name__)
 
 
 def _now() -> str:
@@ -143,6 +147,106 @@ def collects_secrets(text: str, secrets: list[str] | tuple[str, ...] | None = No
     return any(secret and str(secret) in text for secret in (secrets or ()))
 
 
+#: Process-wide registry of engagement session stores. A wrapper tool and the
+#: agent loop run in the same process (for example under the MCP server); they
+#: must read and write the same identity-scoped store or a session established
+#: by one would be invisible to the next tool call. The store is keyed by
+#: engagement, so two engagements never share a session either.
+_PROCESS_SESSIONS: dict[str, EngagementAuthSessions] = {}
+_PROCESS_SESSIONS_LOCK = threading.Lock()
+
+
+def get_engagement_sessions(engagement_id: str) -> EngagementAuthSessions:
+    """The shared identity-scoped session store for one engagement."""
+    if not engagement_id:
+        raise AuthSessionError(
+            "engagement-required", "an auth session store must belong to an engagement"
+        )
+    with _PROCESS_SESSIONS_LOCK:
+        store = _PROCESS_SESSIONS.get(engagement_id)
+        if store is None:
+            store = EngagementAuthSessions()
+            _PROCESS_SESSIONS[engagement_id] = store
+        return store
+
+
+def clear_engagement_sessions(engagement_id: str | None = None) -> None:
+    """Drop the process registry entries (tests and ended engagements)."""
+    with _PROCESS_SESSIONS_LOCK:
+        if engagement_id is None:
+            _PROCESS_SESSIONS.clear()
+        else:
+            _PROCESS_SESSIONS.pop(engagement_id, None)
+
+
+def _publish_session(session: IdentitySession) -> None:
+    """Mirror a stored identity session into its isolated subprocess env."""
+    try:
+        from agent import auth_env
+
+        auth_env.register_context(
+            session.identity, session.context, session.engagement_id
+        )
+    except Exception:  # noqa: BLE001 - transport failure must not drop the store
+        logger.debug("Could not publish auth session to subprocess env", exc_info=True)
+
+
+def _mark_session_expired(session: IdentitySession) -> None:
+    """Make an expired session unavailable to every transport."""
+    try:
+        from agent import auth_env
+
+        auth_env.mark_expired(session.identity, session.engagement_id)
+    except Exception:  # noqa: BLE001 - expiry state is still held by the store
+        logger.debug("Could not mark auth env expired", exc_info=True)
+
+
+def persist_auth_context(
+    engagement_id: str,
+    context: AuthContext | None,
+    identity: str | None = None,
+    sessions: EngagementAuthSessions | None = None,
+    save_checkpoint: bool = False,
+):
+    """Persist an authenticated context into the identity-scoped store.
+
+    Shared by the agent's auth tools and the AbstractTool wrappers so both
+    paths record the session the same way. Only an authenticated context is
+    persisted; a failed login has no session to hand to the next tool call.
+    """
+    if context is None:
+        return None
+    is_authenticated = getattr(context, "is_authenticated", None)
+    if callable(is_authenticated) and not is_authenticated():
+        return None
+    identity = identity or getattr(context, "email", "") or "default"
+    stored = None
+    if engagement_id:
+        store = sessions if sessions is not None else get_engagement_sessions(engagement_id)
+        stored = store.store(engagement_id, identity, context)
+    else:
+        try:
+            from agent import auth_env
+
+            auth_env.register_context(identity, context, "")
+        except Exception:  # noqa: BLE001 - persistence is best effort here
+            logger.debug("Could not publish auth context", exc_info=True)
+    if (
+        save_checkpoint
+        and engagement_id
+        and os.environ.get("AUTH_CHECKPOINT_KEY")
+        and os.environ.get("DATABASE_URL")
+        and os.environ.get("ARGUS_LOCAL_MODE", "").lower() not in ("1", "true")
+    ):
+        try:
+            from agent.auth_checkpoint import save_auth_checkpoint
+
+            save_auth_checkpoint(engagement_id, context, identity=identity)
+        except Exception:  # noqa: BLE001 - the live session remains usable
+            logger.debug("Could not save auth checkpoint", exc_info=True)
+    return stored
+
+
 class EngagementAuthSessions:
     """Sessions per engagement and identity, isolated from each other."""
 
@@ -167,6 +271,7 @@ class EngagementAuthSessions:
         )
         with self._lock:
             self._sessions[(engagement_id, identity)] = session
+        _publish_session(session)
         return session
 
     def get(self, engagement_id: str, identity: str) -> IdentitySession | None:
@@ -224,10 +329,12 @@ class EngagementAuthSessions:
             session.expired = False
             session.last_verified_at = _now()
             self._replace(session)
+            _publish_session(session)
             return session
 
         session.expired = True
         self._replace(session)
+        _mark_session_expired(session)
 
         if refresh is None:
             raise AuthExpiredError(engagement_id, identity, "protected check failed and no refresh is configured")
@@ -244,6 +351,7 @@ class EngagementAuthSessions:
         if not check(refreshed_context):
             session.expired = True
             self._replace(session)
+            _mark_session_expired(session)
             raise AuthExpiredError(
                 engagement_id,
                 identity,
@@ -254,6 +362,7 @@ class EngagementAuthSessions:
         session.expired = False
         session.last_verified_at = _now()
         self._replace(session)
+        _publish_session(session)
         return session
 
     def release(self, engagement_id: str) -> int:
@@ -272,13 +381,21 @@ class EngagementAuthSessions:
             keys = [key for key in self._sessions if key[0] == engagement_id]
             for key in keys:
                 del self._sessions[key]
-            return len(keys)
+            released = len(keys)
+        try:
+            from agent import auth_env
+
+            auth_env.forget_engagement(engagement_id)
+        except Exception:  # noqa: BLE001 - release still completed in the store
+            logger.debug("Could not clear auth env for released engagement", exc_info=True)
+        return released
 
     def invalidate(self, engagement_id: str, identity: str) -> None:
         session = self.get(engagement_id, identity)
         if session is not None:
             session.expired = True
             self._replace(session)
+            _mark_session_expired(session)
 
     def snapshot(self, engagement_id: str) -> list[dict[str, Any]]:
         with self._lock:

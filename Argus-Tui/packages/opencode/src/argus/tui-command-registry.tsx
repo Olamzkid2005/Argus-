@@ -16,9 +16,8 @@ export function ArgusCommandRegistry() {
   const promptRef = usePromptRef()
   const keymap = useKeymap()
 
-  // Register each slash alias as a separate command entry so that typing /scan
-  // inserts "/scan " (not "/assess "). Previously slashes[0] was always used,
-  // funneling users who memorized "/scan" to "/assess".
+  // Register each slash alias as a separate command entry so that typing an
+  // alias inserts that alias instead of always using slashes[0].
   const argusCommands = getArgusTuiCommands().flatMap((cmd) => {
     const needsTarget =
       cmd.name === "assess" ||

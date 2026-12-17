@@ -28,18 +28,8 @@ describe("assess/recon command handlers", () => {
     expect(output).toContain("Assessment completed")
   })
 
-  it("/scan uses the same path as /assess", async () => {
-    const calls: AssessmentRequest[] = []
-    setAssessmentLauncher(async (request) => {
-      calls.push(request)
-      return outcome()
-    })
-
-    const output = await findArgusTuiCommand("scan")!.handler("https://lab.example")
-
-    expect(calls).toHaveLength(1)
-    expect(calls[0]!.mode).toBe("assess")
-    expect(output).toContain("Assessment completed")
+  it("/scan is not a registered pipeline starter", () => {
+    expect(findArgusTuiCommand("scan")).toBeUndefined()
   })
 
   it("/recon launches recon mode", async () => {

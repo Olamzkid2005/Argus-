@@ -98,13 +98,18 @@ def _decrypt_payload(encrypted: str) -> dict:
     return json.loads(payload_bytes.decode("utf-8"))
 
 
-def save_auth_checkpoint(engagement_id: str, ctx: AuthContext) -> bool:
+def save_auth_checkpoint(
+    engagement_id: str, ctx: AuthContext, identity: str | None = None
+) -> bool:
     """Persist the AuthContext to a checkpoint.
 
     The entire serializable state (email, password, cookie_string,
     authorization tokens, CSRF token, etc.) is encrypted with
     AES-256-GCM via Fernet before storage. The live
     ``requests.Session`` is excluded (cannot be serialized).
+
+    ``identity`` scopes the checkpoint so two identities in one engagement
+    never load each other's session. It defaults to the context's email.
 
     Requires ``AUTH_CHECKPOINT_KEY`` to be set. Fails loudly if
     missing — credentials and session tokens must never be stored
@@ -113,6 +118,7 @@ def save_auth_checkpoint(engagement_id: str, ctx: AuthContext) -> bool:
     Args:
         engagement_id: The engagement UUID.
         ctx: The AuthContext to persist.
+        identity: Optional identity label for this session.
 
     Returns:
         True if saved successfully.
@@ -123,6 +129,7 @@ def save_auth_checkpoint(engagement_id: str, ctx: AuthContext) -> bool:
 
     data = ctx.to_dict()
     data["_checkpoint_type"] = "auth_context"
+    data["_identity"] = identity or ctx.email
 
     # Encrypt the entire payload — not just the password field.
     # cookie_string, authorization, and csrf_token are also highly
@@ -167,7 +174,61 @@ def save_auth_checkpoint(engagement_id: str, ctx: AuthContext) -> bool:
         return False
 
 
-def load_auth_checkpoint(engagement_id: str) -> AuthContext | None:
+def _decode_auth_checkpoint(
+    encrypted_blob: str,
+) -> tuple[str, AuthContext] | None:
+    if not encrypted_blob:
+        return None
+    data = _decrypt_payload(encrypted_blob)
+    if data.get("_checkpoint_type") != "auth_context":
+        return None
+    ctx = AuthContext.from_dict(data)
+    identity = str(data.get("_identity") or ctx.email or "default")
+    return identity, ctx
+
+
+def load_auth_checkpoints(engagement_id: str) -> list[tuple[str, AuthContext]]:
+    """All identity-scoped checkpoints for an engagement, newest first per identity."""
+    try:
+        from database.connection import db_cursor
+
+        with db_cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT arguments FROM agent_decision_log
+                WHERE engagement_id = %s
+                  AND action_id = %s
+                  AND execution_success = true
+                ORDER BY created_at DESC
+                """,
+                (engagement_id, AUTH_CHECKPOINT_ACTION_ID),
+            )
+            rows = cursor.fetchall() or []
+    except Exception as exc:
+        logger.warning("Failed to load auth checkpoints: %s", exc)
+        return []
+
+    loaded: list[tuple[str, AuthContext]] = []
+    seen: set[str] = set()
+    for row in rows:
+        try:
+            decoded = _decode_auth_checkpoint(row[0])
+        except Exception as exc:
+            logger.debug("Skipping unreadable auth checkpoint: %s", exc)
+            continue
+        if decoded is None:
+            continue
+        identity, ctx = decoded
+        if identity in seen:
+            continue
+        seen.add(identity)
+        loaded.append((identity, ctx))
+    return loaded
+
+
+def load_auth_checkpoint(
+    engagement_id: str, identity: str | None = None
+) -> AuthContext | None:
     """Load the most recent AuthContext checkpoint for an engagement.
 
     The entire stored payload is encrypted with Fernet; on load it
@@ -175,12 +236,31 @@ def load_auth_checkpoint(engagement_id: str) -> AuthContext | None:
     have ``session=None`` — the caller must re-establish the session
     via login() with the stored email/password.
 
+    When ``identity`` is given, only that identity's checkpoint is returned,
+    so a second user's login can never be restored as the first.
+
     Args:
         engagement_id: The engagement UUID.
+        identity: Optional identity whose checkpoint to load.
 
     Returns:
         AuthContext with stored credentials, or None if not found.
     """
+    if identity is not None:
+        for loaded_identity, ctx in load_auth_checkpoints(engagement_id):
+            if loaded_identity == identity:
+                logger.info(
+                    "Auth checkpoint loaded for engagement %s (identity=%s)",
+                    engagement_id,
+                    loaded_identity,
+                )
+                return ctx
+        logger.debug(
+            "Auth checkpoint: no checkpoint for identity %s in %s",
+            identity,
+            engagement_id,
+        )
+        return None
     try:
         from database.connection import db_cursor
 
@@ -201,17 +281,10 @@ def load_auth_checkpoint(engagement_id: str) -> AuthContext | None:
                 logger.debug("Auth checkpoint: not found for %s", engagement_id)
                 return None
 
-            encrypted_blob = row[0]
-            if not encrypted_blob:
+            decoded = _decode_auth_checkpoint(row[0])
+            if decoded is None:
                 return None
-
-            # Decrypt the entire payload
-            data = _decrypt_payload(encrypted_blob)
-
-            if data.get("_checkpoint_type") != "auth_context":
-                return None
-
-            ctx = AuthContext.from_dict(data)
+            _identity, ctx = decoded
             logger.info(
                 "Auth checkpoint loaded for engagement %s (email=%s)",
                 engagement_id,

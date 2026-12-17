@@ -169,10 +169,10 @@ Not run in this environment:
 
 ## E. Known limitations and deferred work
 
-- Browser verification proofs are outside the Python verification ledger, so
-  XSS/SSRF/BOLA/privilege-escalation objectives report
-  `verification_contract_not_persisted_by_python_ledger` rather than
-  unverifiable passes.
+- Browser verification proofs are persisted through MCP `verification_record`
+  into `verification_results`; a reproduced proof with contract provenance,
+  identity and evidence can verify XSS/SSRF/BOLA/privilege-escalation
+  objectives without an unverifiable pass.
 - `run_id` scopes annotations only; execution/finding/verification rows have no
   run column. Time-window scoping is deferred.
 - Negative scan artifacts are not persisted, so clean scans are executions and

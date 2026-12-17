@@ -16,11 +16,12 @@ describe("tui-commands", () => {
     expect(names).toContain("help")
   })
 
-  it("findArgusTuiCommand() finds by slash alias", async () => {
+  it("findArgusTuiCommand() finds /assess but not the removed /scan alias", async () => {
     const { findArgusTuiCommand } = await import("../../../src/argus/tui-commands")
-    const cmd = findArgusTuiCommand("scan")
+    const cmd = findArgusTuiCommand("assess")
     expect(cmd).toBeDefined()
     expect(cmd!.name).toBe("assess")
+    expect(findArgusTuiCommand("scan")).toBeUndefined()
   })
 
   it("findArgusTuiCommand() finds by name", async () => {
@@ -58,12 +59,11 @@ describe("tui-commands", () => {
     }
   })
 
-  it('/assess has slashes ["assess", "scan"] so both /assess and /scan work', async () => {
+  it('/assess has only the /assess slash alias', async () => {
     const { getArgusTuiCommands } = await import("../../../src/argus/tui-commands")
     const assess = getArgusTuiCommands().find((c) => c.name === "assess")
     expect(assess).toBeDefined()
-    expect(assess!.slashes).toContain("assess")
-    expect(assess!.slashes).toContain("scan")
+    expect(assess!.slashes).toEqual(["assess"])
   })
 
   it('/doctor has slashes ["doctor", "health"]', async () => {

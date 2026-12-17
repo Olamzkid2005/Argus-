@@ -11,6 +11,7 @@ import { PROJECT_ROOT } from "../shared/path"
 import { scopeEnvironment } from "../shared/target-validator"
 import { workerFeatureEnvironment } from "../config/worker-env"
 import { StderrLineSplitter, stderrLevel } from "../shared/stderr-lines"
+import { browserProofPayload, type BrowserProof } from "../browser/proof"
 
 interface PendingRequest {
   resolve: (value: unknown) => void
@@ -87,6 +88,18 @@ export function resolveAgentPlanningTimeoutMs(env: NodeJS.ProcessEnv = process.e
  * stuck request for the ten minutes a security tool is allowed.
  */
 const ENGINE_ANALYSIS_TIMEOUT_MS = 300_000
+
+/** Result of submitting a browser proof to the Python verification ledger. */
+export interface VerificationRecordResult {
+  persisted: boolean
+  verification_result_id?: string
+  proof_status?: string
+  contract_id?: string
+  contract_version?: string
+  verifier_id?: string
+  verifier_version?: string
+  error?: string
+}
 
 /** Authoritative worker execution ledger for one engagement. */
 export interface WorkerBudgetStatus {
@@ -1386,6 +1399,20 @@ export class WorkersBridge {
    * tool calls do not appear there. Callers reconcile—not replace—their
    * local usage count with this ledger.
    */
+  /**
+   * Submit a contract-shaped browser proof to the authoritative Python ledger.
+   *
+   * Python validates the contract/provenance and writes the
+   * ``verification_results`` row; only a returned row id proves persistence.
+   */
+  async recordVerification(proof: BrowserProof | Record<string, unknown>): Promise<VerificationRecordResult> {
+    const payload =
+      typeof (proof as BrowserProof).result === "object" && (proof as BrowserProof).evidence
+        ? browserProofPayload(proof as BrowserProof)
+        : (proof as Record<string, unknown>)
+    return this.sendRequest("verification_record", payload) as Promise<VerificationRecordResult>
+  }
+
   async budgetStatus(engagementId: string): Promise<WorkerBudgetStatus> {
     const status = await this.sendRequest("agent_budget", { engagement_id: engagementId }, ENGINE_ANALYSIS_TIMEOUT_MS) as Partial<WorkerBudgetStatus> & { error?: string }
     if (status?.error) throw new Error(status.error)

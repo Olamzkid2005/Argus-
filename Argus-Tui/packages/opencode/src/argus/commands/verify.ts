@@ -14,16 +14,28 @@ import { LFIVerifier } from "../browser/verifiers/lfi"
 import { JWTVerifier } from "../browser/verifiers/jwt"
 import { SecretsExposureVerifier } from "../browser/verifiers/secrets"
 import { VerificationRunner } from "../browser/verifiers/runner"
+import { browserProofFrom, type BrowserProof } from "../browser/proof"
+import { verificationContractFor } from "../browser/contracts"
+import { acquireSharedWorker } from "../bridge/shared-worker"
 import { EngagementStore } from "../engagement/store"
 import { ConfigLoader } from "../config/loader"
 import type { IEngagementStore } from "../engagement/types"
 import { CredentialStore } from "../engagement/credentials"
 import { EvidenceCollector } from "../evidence/collector"
 import { ConfidenceEngine } from "../engagement/confidence"
-import { Confidence } from "../shared/types"
+import { Confidence, ProofStatus } from "../shared/types"
+import type { VerifierResult } from "../browser/types"
 import { homedir } from "os"
 import { join } from "path"
 import { StoragePaths } from "../storage/paths"
+
+export interface VerificationProofBridge {
+  recordVerification(proof: BrowserProof): Promise<{
+    persisted?: boolean
+    verification_result_id?: string
+    error?: string
+  }>
+}
 
 export async function verifyCommand(
   findingId: string,
@@ -36,6 +48,7 @@ export async function verifyCommand(
     collectorOverride?: EvidenceCollector
     confidenceOverride?: ConfidenceEngine
     runnerOverride?: VerificationRunner
+    bridgeOverride?: VerificationProofBridge
   },
 ): Promise<string> {
   const store = options?.storeOverride ?? new EngagementStore()
@@ -84,6 +97,54 @@ export async function verifyCommand(
   lines.push(`[Argus] Re-running verification for finding: ${finding.id}`)
   lines.push(`[Argus] Tool: ${finding.tool}, Target: ${targetUrl}`)
 
+  // W1.3: a browser proof is only authoritative once the Python ledger stores
+  // it. Production /verify uses the shared worker; tests may inject a bridge.
+  // An injected mock engine without a bridge keeps the old offline test path.
+  let proofBridge = options?.bridgeOverride
+  if (!proofBridge && !options?.engineOverride) {
+    proofBridge = await acquireSharedWorker().catch(() => undefined)
+  }
+  const persistProof = async (
+    findingType: string | undefined,
+    verifierName: string,
+    result: VerifierResult,
+  ): Promise<void> => {
+    if (!proofBridge) {
+      if (result.proofStatus === ProofStatus.REPRODUCED) {
+        lines.push(
+          "[Argus] Browser proof not persisted: MCP bridge unavailable; the reproduced claim is not verified in the Python ledger",
+        )
+      }
+      return
+    }
+    const contract = verificationContractFor(findingType, "typescript")
+    const proof = browserProofFrom({
+      engagementId,
+      findingId: finding.id,
+      findingType,
+      target: finding.url ?? targetUrl,
+      verifier: verifierName,
+      result,
+      contract,
+    })
+    try {
+      const persisted = await proofBridge.recordVerification(proof)
+      const id = typeof persisted?.verification_result_id === "string"
+        ? persisted.verification_result_id.trim()
+        : ""
+      if (persisted?.persisted === true && id) {
+        lines.push(`[Argus] Verification proof persisted: ${id}`)
+        return
+      }
+      const error = typeof persisted?.error === "string" && persisted.error.trim()
+        ? persisted.error.trim()
+        : "Python verification ledger refused the browser proof"
+      lines.push(`[Argus] Browser proof not persisted: ${error}`)
+    } catch (error) {
+      lines.push(`[Argus] Browser proof not persisted: ${(error as Error).message}`)
+    }
+  }
+
   // NOTE: Verifiers are purpose-built for four role archetypes:
   // attacker, victim, user, admin. Custom role names that don't
   // match one of these (even via substring) will silently skip
@@ -131,10 +192,22 @@ export async function verifyCommand(
         )
         const verifier = new BOLAVerifier(engine, targetUrl, plan, evidenceCollector, engagementId, findingId)
         const result = await runner.run(verifier)
+        await persistProof(finding.subtype ?? "bola", verifier.name, result)
         lines.push(`[BOLA] ${result.summary} (proof: ${result.proofStatus}, confidence: ${result.confidence})`)
       } catch (error) {
         if (error instanceof ObjectAccessPlanError) {
           lines.push(`[BOLA] unsupported: ${error.message}`)
+          await persistProof(finding.subtype ?? "bola", "bola", {
+            passed: false,
+            proofStatus: ProofStatus.UNSUPPORTED,
+            confidence: Confidence.INFORMATIONAL,
+            confidenceScore: 0,
+            evidence: [],
+            summary: `Object-access verification unsupported: ${error.message}`,
+            controls: [],
+            identity: [],
+            error: { step: "setup", name: error.name, message: error.message },
+          })
         } else {
           throw error
         }
@@ -148,10 +221,22 @@ export async function verifyCommand(
         const plan = xssInjectionPointForFinding(finding, targetUrl)
         const verifier = new StoredXSSVerifier(engine, plan, evidenceCollector, engagementId, findingId)
         const result = await runner.run(verifier)
+        await persistProof(finding.subtype ?? "xss", verifier.name, result)
         lines.push(`[XSS] ${result.summary} (proof: ${result.proofStatus}, confidence: ${result.confidence})`)
       } catch (error) {
         if (error instanceof XssPlanError) {
           lines.push(`[XSS] unsupported: ${error.message}`)
+          await persistProof(finding.subtype ?? "xss", "xss", {
+            passed: false,
+            proofStatus: ProofStatus.UNSUPPORTED,
+            confidence: Confidence.INFORMATIONAL,
+            confidenceScore: 0,
+            evidence: [],
+            summary: `XSS verification unsupported: ${error.message}`,
+            controls: [],
+            identity: [],
+            error: { step: "setup", name: error.name, message: error.message },
+          })
         } else {
           throw error
         }
@@ -159,27 +244,32 @@ export async function verifyCommand(
     } else if ((finding.tool?.includes("priv-esc") || finding.subtype === "privilege_escalation" || finding.subtype === "privesc") && userRole) {
       const verifier = new PrivilegeEscalationVerifier(engine, targetUrl, ["/admin"], userRole, evidenceCollector, engagementId, findingId)
       const result = await runner.run(verifier)
+      await persistProof(finding.subtype ?? "privesc", verifier.name, result)
       lines.push(`[PrivEsc] ${result.summary} (proof: ${result.proofStatus}, confidence: ${result.confidence})`)
     } else if ((finding.tool?.includes("ssrf") || finding.subtype === "ssrf") && targetUrl) {
       const ssrfEndpoint = finding.description?.match(/\/\S+/)?.[0] ?? "/"
       const verifier = new SSRFVerifier(engine, targetUrl, ssrfEndpoint, evidenceCollector, engagementId, findingId)
       const result = await runner.run(verifier)
+      await persistProof(finding.subtype ?? "ssrf", verifier.name, result)
       lines.push(`[SSRF] ${result.summary} (proof: ${result.proofStatus}, confidence: ${result.confidence})`)
     } else if ((finding.tool?.includes("lfi") || finding.tool?.includes("path_traversal") || finding.subtype === "lfi" || finding.subtype === "path_traversal") && targetUrl) {
       const lfiParam = finding.description?.match(/(?:file|page|include|path|template|load|read|document|folder|root|preview|view|dir|show|url|lang|cat)\s*[:=]\s*\S+/i)?.[0] ?? finding.description?.match(/(\/[^\s,]+)/)?.[1] ?? "file"
       const verifier = new LFIVerifier(engine, targetUrl, lfiParam.startsWith("/") ? lfiParam : `?${lfiParam}=`, evidenceCollector, engagementId, findingId)
       const result = await runner.run(verifier)
+      await persistProof(finding.subtype ?? "lfi", verifier.name, result)
       lines.push(`[LFI] ${result.summary} (proof: ${result.proofStatus}, confidence: ${result.confidence})`)
     } else if ((finding.tool?.includes("jwt") || finding.subtype === "jwt" || finding.subtype === "jwt_tampering" || finding.subtype === "jwt_none_algorithm") && targetUrl) {
       const protectedEndpoint = finding.description?.match(/(\/[^\s,]+)/)?.[1] ?? "/admin"
       const jwtMatch = finding.description?.match(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/)
       const verifier = new JWTVerifier(engine, targetUrl, protectedEndpoint, jwtMatch?.[0], evidenceCollector, engagementId, findingId)
       const result = await runner.run(verifier)
+      await persistProof(finding.subtype ?? "jwt", verifier.name, result)
       lines.push(`[JWT] ${result.summary} (proof: ${result.proofStatus}, confidence: ${result.confidence})`)
     } else if ((finding.tool?.includes("secrets") || finding.subtype === "secrets" || finding.subtype === "exposed_secrets" || finding.subtype === "exposed_credentials") && targetUrl) {
       const scanEndpoint = finding.description?.match(/(\/[^\s,]+)/)?.[1] ?? "/"
       const verifier = new SecretsExposureVerifier(engine, targetUrl, scanEndpoint, evidenceCollector, engagementId, findingId)
       const result = await runner.run(verifier)
+      await persistProof(finding.subtype ?? "secrets", verifier.name, result)
       lines.push(`[Secrets] ${result.summary} (proof: ${result.proofStatus}, confidence: ${result.confidence})`)
     } else {
       lines.push(`[Argus] No matching verifier found for tool: ${finding.tool}`)

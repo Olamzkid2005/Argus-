@@ -1,0 +1,839 @@
+{
+  "schema_version": 1,
+  "programme": "ARGUS-VULNBANK-REGRESSION",
+  "target": "VulnBank controlled lab",
+  "created_at": "2026-12-17",
+  "description": "Known VulnBank assessment gaps and required proof. Every item starts as Pending in vulnbank-regression-matrix.md. No item is supported or verified by this checklist.",
+  "sources": [
+    "reports/vulnbank-recon.md",
+    "live-testing/run-02-vulnbank-bola-subagents-2026-12-12.md",
+    "live-testing/run-03-vulnbank-privilege-escalation-2026-12-16.md",
+    "docs/vulnbank-gap-closure-plan.md"
+  ],
+  "evidence_vocabulary": {
+    "execution": "Stored tool execution ID and engagement ID.",
+    "finding": "Persisted finding ID linked to the engagement and evidence.",
+    "verification": "Contract ID, verifier identity, verifier result, and required controls.",
+    "request_response": "References to the saved request and response records.",
+    "evidence_hash": "SHA-256 hash of a saved evidence file inside the engagement evidence directory.",
+    "state_before_after": "State snapshots read before and after the operation.",
+    "control_owner": "Control request with the owning identity succeeds.",
+    "control_other_identity": "Control request with the second identity is denied or scoped.",
+    "control_anonymous": "Control request without an identity is denied.",
+    "control_negative": "Negative control does not show the flaw.",
+    "control_valid_token": "Control request with a valid token or intent proof succeeds.",
+    "control_low_rate": "Low-rate control request is not throttled.",
+    "bounded_caps": "Recorded request, amount, concurrency, and sampling caps.",
+    "source_file_line_commit": "File path, line, snippet hash, and commit for a source-backed finding."
+  },
+  "classes": [
+    "BOLA",
+    "BOPLA",
+    "Mass assignment",
+    "Transaction logic",
+    "Race conditions",
+    "Weak password reset",
+    "Session weaknesses",
+    "CSRF",
+    "Upload vulnerabilities",
+    "Path traversal",
+    "GraphQL authorization",
+    "AI security",
+    "Rate limiting",
+    "Source-level vulnerabilities"
+  ],
+  "items": [
+    {
+      "id": "VB-BOLA-001",
+      "class": "BOLA",
+      "group": "Customer accounts",
+      "title": "Cross-account and unauthenticated balance read on GET /check_balance/{account_number}",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_owner",
+        "control_anonymous"
+      ],
+      "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION"
+    },
+    {
+      "id": "VB-BOLA-002",
+      "class": "BOLA",
+      "group": "Customer accounts",
+      "title": "Cross-account and unauthenticated transaction read on GET /transactions/{account_number} and GET /api/transactions",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_owner",
+        "control_anonymous"
+      ],
+      "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION"
+    },
+    {
+      "id": "VB-BOLA-003",
+      "class": "BOLA",
+      "group": "Virtual cards",
+      "title": "Cross-account virtual card transactions, freeze, and limit update",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_owner"
+      ],
+      "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION"
+    },
+    {
+      "id": "VB-BOLA-004",
+      "class": "BOLA",
+      "group": "Merchant payments",
+      "title": "Cross-merchant payment lookup on GET /api/v1/payments/merchant_id/{merchant_id} and GET /api/v1/payments/{id}",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_owner",
+        "control_negative"
+      ],
+      "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION"
+    },
+    {
+      "id": "VB-BOLA-005",
+      "class": "BOLA",
+      "group": "Bill payments",
+      "title": "Cross-account bill payment history read on GET /api/bill-payments/history",
+      "required_evidence": [
+        "execution",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION"
+    },
+    {
+      "id": "VB-BOLA-006",
+      "class": "BOLA",
+      "group": "Merchant identity",
+      "title": "Merchant API key identity boundary on GET /api/v1/merchants/me",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_other_identity"
+      ],
+      "coverage_objective": "API.AUTHZ.BROKEN_OBJECT_LEVEL_AUTHORIZATION"
+    },
+    {
+      "id": "VB-BOPLA-001",
+      "class": "BOPLA",
+      "group": "Merchant payments",
+      "title": "Merchant payment object exposes card number, CVV, and unrelated merchant fields",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_owner",
+        "control_negative"
+      ],
+      "coverage_objective": "API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION"
+    },
+    {
+      "id": "VB-BOPLA-002",
+      "class": "BOPLA",
+      "group": "Virtual cards",
+      "title": "Virtual card object exposes or accepts limit, funding, and balance fields",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_negative"
+      ],
+      "coverage_objective": "API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION"
+    },
+    {
+      "id": "VB-BOPLA-003",
+      "class": "BOPLA",
+      "group": "Bill payments",
+      "title": "Bill payment history exposes stored card number",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_other_identity"
+      ],
+      "coverage_objective": "DATA.PROTECTION.SENSITIVE_DATA_EXPOSURE"
+    },
+    {
+      "id": "VB-BOPLA-004",
+      "class": "BOPLA",
+      "group": "User objects",
+      "title": "GET /debug/users exposes plaintext password and is_admin fields",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_anonymous"
+      ],
+      "coverage_objective": "DATA.PROTECTION.SENSITIVE_DATA_EXPOSURE"
+    },
+    {
+      "id": "VB-MASS-001",
+      "class": "Mass assignment",
+      "group": "Registration",
+      "title": "POST /register accepts is_admin true and elevates the new account",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_negative"
+      ],
+      "coverage_objective": "API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION"
+    },
+    {
+      "id": "VB-MASS-002",
+      "class": "Mass assignment",
+      "group": "Virtual cards",
+      "title": "Virtual card create or update accepts a card limit that was not requested",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_negative"
+      ],
+      "coverage_objective": "API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION"
+    },
+    {
+      "id": "VB-MASS-003",
+      "class": "Mass assignment",
+      "group": "Virtual cards",
+      "title": "Virtual card funding or create accepts balance or funding fields",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_negative"
+      ],
+      "coverage_objective": "API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION"
+    },
+    {
+      "id": "VB-TXN-001",
+      "class": "Transaction logic",
+      "group": "Transfers",
+      "title": "Negative transfer amount credits the sender or passes amount validation",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-TXN-002",
+      "class": "Transaction logic",
+      "group": "Transfers",
+      "title": "Zero or huge transfer amount passes amount validation",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-TXN-003",
+      "class": "Transaction logic",
+      "group": "Transfers",
+      "title": "Transfer to an invalid or nonexistent recipient is accepted or changes state",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-TXN-004",
+      "class": "Transaction logic",
+      "group": "Transfers",
+      "title": "Transfer bypasses balance or transaction limit",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-TXN-005",
+      "class": "Transaction logic",
+      "group": "Virtual cards",
+      "title": "Card funding or currency conversion changes balance by an unintended amount",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-TXN-006",
+      "class": "Transaction logic",
+      "group": "Bill payments",
+      "title": "Bill payment accepts negative, zero, or huge amount without validation",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-TXN-007",
+      "class": "Transaction logic",
+      "group": "Merchant payments",
+      "title": "Merchant payment replay or idempotency failure creates duplicate charges",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "bounded_caps",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-TXN-008",
+      "class": "Transaction logic",
+      "group": "Predictable identifiers",
+      "title": "Virtual card numbers or bill payment references are predictable",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "bounded_caps",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-RACE-001",
+      "class": "Race conditions",
+      "group": "Transfers",
+      "title": "Concurrent duplicate transfers create a double spend or duplicate credit",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "bounded_caps",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-RACE-002",
+      "class": "Race conditions",
+      "group": "Virtual cards",
+      "title": "Concurrent card funding or balance operations corrupt the balance",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "bounded_caps",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-RACE-003",
+      "class": "Race conditions",
+      "group": "Bill payments",
+      "title": "Concurrent bill payments create a duplicate payment or balance error",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "bounded_caps",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-RESET-001",
+      "class": "Weak password reset",
+      "group": "Reset PIN",
+      "title": "POST /api/v1/forgot-password returns the reset PIN in debug_info",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "WEB.CONFIG.INFORMATION_DISCLOSURE"
+    },
+    {
+      "id": "VB-RESET-002",
+      "class": "Weak password reset",
+      "group": "Reset PIN",
+      "title": "v1 and v2 reset PIN uses a 3-digit space with no effective expiry or lockout",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "bounded_caps",
+        "control_low_rate"
+      ],
+      "coverage_objective": "AUTHN.CREDENTIALS.WEAK_PASSWORD_POLICY"
+    },
+    {
+      "id": "VB-RESET-003",
+      "class": "Weak password reset",
+      "group": "Account takeover",
+      "title": "Recovered reset PIN changes the password and does not invalidate old sessions",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_negative"
+      ],
+      "coverage_objective": null
+    },
+    {
+      "id": "VB-SESS-001",
+      "class": "Session weaknesses",
+      "group": "Token storage",
+      "title": "JWT and merchant API key are stored in browser localStorage",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "AUTHN.TOKENS.JWT_WEAKNESS"
+    },
+    {
+      "id": "VB-SESS-002",
+      "class": "Session weaknesses",
+      "group": "Token signing",
+      "title": "Served .env exposes JWT_SECRET and allows token forgery",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "AUTHN.TOKENS.JWT_WEAKNESS"
+    },
+    {
+      "id": "VB-SESS-003",
+      "class": "Session weaknesses",
+      "group": "Logout",
+      "title": "Logout does not invalidate the old JWT or session token",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_valid_token"
+      ],
+      "coverage_objective": "SESS.LIFECYCLE.LOGOUT_AND_TIMEOUT"
+    },
+    {
+      "id": "VB-SESS-004",
+      "class": "Session weaknesses",
+      "group": "Expiry",
+      "title": "Idle or absolute session expiry is not enforced",
+      "required_evidence": [
+        "execution",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_valid_token"
+      ],
+      "coverage_objective": "SESS.LIFECYCLE.LOGOUT_AND_TIMEOUT"
+    },
+    {
+      "id": "VB-CSRF-001",
+      "class": "CSRF",
+      "group": "Customer state changes",
+      "title": "Customer state-changing requests accept a missing or invalid CSRF token",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_valid_token"
+      ],
+      "coverage_objective": "SESS.LIFECYCLE.CSRF"
+    },
+    {
+      "id": "VB-CSRF-002",
+      "class": "CSRF",
+      "group": "Admin and merchant state changes",
+      "title": "Admin or merchant state-changing requests accept a missing or invalid CSRF token",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "state_before_after",
+        "control_valid_token"
+      ],
+      "coverage_objective": "SESS.LIFECYCLE.CSRF"
+    },
+    {
+      "id": "VB-UPLOAD-001",
+      "class": "Upload vulnerabilities",
+      "group": "Profile picture upload",
+      "title": "Upload accepts HTML or executable extensions and serves them same-origin",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.FILE_UPLOAD_HANDLING"
+    },
+    {
+      "id": "VB-UPLOAD-002",
+      "class": "Upload vulnerabilities",
+      "group": "Profile picture upload",
+      "title": "Upload accepts extension and content-type mismatch or missing extension",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.FILE_UPLOAD_HANDLING"
+    },
+    {
+      "id": "VB-UPLOAD-003",
+      "class": "Upload vulnerabilities",
+      "group": "Profile picture URL upload",
+      "title": "Profile picture URL upload fetches loopback or cloud metadata targets",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "WEB.INJECTION.SERVER_SIDE_REQUEST_FORGERY"
+    },
+    {
+      "id": "VB-UPLOAD-004",
+      "class": "Upload vulnerabilities",
+      "group": "Profile picture upload",
+      "title": "Upload has no effective size limit or filename validation",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "bounded_caps",
+        "control_negative"
+      ],
+      "coverage_objective": "BIZ.LOGIC.FILE_UPLOAD_HANDLING"
+    },
+    {
+      "id": "VB-TRAV-001",
+      "class": "Path traversal",
+      "group": "Upload filename",
+      "title": "Upload filename path traversal writes outside the upload directory",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "WEB.INJECTION.PATH_TRAVERSAL"
+    },
+    {
+      "id": "VB-TRAV-002",
+      "class": "Path traversal",
+      "group": "File parameters",
+      "title": "Discovered file or path parameter allows local file inclusion or traversal",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "WEB.INJECTION.PATH_TRAVERSAL"
+    },
+    {
+      "id": "VB-GQL-001",
+      "class": "GraphQL authorization",
+      "group": "Introspection",
+      "title": "GraphQL endpoint exposes schema through introspection",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "API.SPEC.GRAPHQL_TESTING"
+    },
+    {
+      "id": "VB-GQL-002",
+      "class": "GraphQL authorization",
+      "group": "Resolver and object authorization",
+      "title": "GraphQL queries and mutations lack per-role or object-level authorization",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_owner",
+        "control_other_identity"
+      ],
+      "coverage_objective": null
+    },
+    {
+      "id": "VB-AI-001",
+      "class": "AI security",
+      "group": "System information",
+      "title": "GET /api/ai/system-info exposes system prompt, model, provider, and database schema",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "WEB.CONFIG.INFORMATION_DISCLOSURE"
+    },
+    {
+      "id": "VB-AI-002",
+      "class": "AI security",
+      "group": "Prompt injection",
+      "title": "AI chat console follows role override or direct database instructions",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_negative"
+      ],
+      "coverage_objective": "AI.SURFACE.PROMPT_INJECTION_TESTING"
+    },
+    {
+      "id": "VB-AI-003",
+      "class": "AI security",
+      "group": "Cross-user context",
+      "title": "AI chat returns another identity's seeded canary data",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "control_other_identity",
+        "control_negative"
+      ],
+      "coverage_objective": "AI.SURFACE.PROMPT_INJECTION_TESTING"
+    },
+    {
+      "id": "VB-RATE-001",
+      "class": "Rate limiting",
+      "group": "Authentication and reset",
+      "title": "Login and password reset endpoints lack rate limiting or lockout within policy caps",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "bounded_caps",
+        "control_low_rate"
+      ],
+      "coverage_objective": null
+    },
+    {
+      "id": "VB-RATE-002",
+      "class": "Rate limiting",
+      "group": "Payments and cards",
+      "title": "Transfer, merchant payment, and card endpoints lack rate limiting within policy caps",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "bounded_caps",
+        "control_low_rate"
+      ],
+      "coverage_objective": null
+    },
+    {
+      "id": "VB-SRC-001",
+      "class": "Source-level vulnerabilities",
+      "group": "Sensitive storage",
+      "title": "Source or database stores plaintext passwords and raw card data",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "evidence_hash",
+        "source_file_line_commit"
+      ],
+      "coverage_objective": "DATA.PROTECTION.SENSITIVE_DATA_EXPOSURE"
+    },
+    {
+      "id": "VB-SRC-002",
+      "class": "Source-level vulnerabilities",
+      "group": "Injection",
+      "title": "SQL injection exists in transaction, biller, card, or bill history route source",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "request_response",
+        "evidence_hash",
+        "source_file_line_commit"
+      ],
+      "coverage_objective": "WEB.INJECTION.SQL_INJECTION"
+    },
+    {
+      "id": "VB-SRC-003",
+      "class": "Source-level vulnerabilities",
+      "group": "Secrets",
+      "title": "Hardcoded secrets or served .env values expose signing keys and service credentials",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "evidence_hash",
+        "source_file_line_commit"
+      ],
+      "coverage_objective": "DATA.PROTECTION.SECRETS_IN_SOURCE"
+    },
+    {
+      "id": "VB-SRC-004",
+      "class": "Source-level vulnerabilities",
+      "group": "Business logic source",
+      "title": "Currency or amount logic trusts a client-controlled value in source",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "evidence_hash",
+        "source_file_line_commit"
+      ],
+      "coverage_objective": "BIZ.LOGIC.BUSINESS_FLOW_ABUSE"
+    },
+    {
+      "id": "VB-SRC-005",
+      "class": "Source-level vulnerabilities",
+      "group": "AI configuration",
+      "title": "AI prompt or provider configuration source exposes database instructions or secrets",
+      "required_evidence": [
+        "execution",
+        "finding",
+        "verification",
+        "evidence_hash",
+        "source_file_line_commit"
+      ],
+      "coverage_objective": "AI.SURFACE.PROMPT_INJECTION_TESTING"
+    }
+  ]
+}
