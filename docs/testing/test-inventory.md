@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **625**
+- Test modules on disk: **630**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -30,14 +30,14 @@ to the module total.
 | `tools` | 130 | `make test-tools` | `group_tools` |
 | `mcp` | 28 | `make test-mcp` | `group_mcp` |
 | `database` | 57 | `make test-database` | `group_database` |
-| `intelligence` | 82 | `make test-intelligence` | `group_intelligence` |
+| `intelligence` | 87 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 86 | `make test-scanning` | `group_scanning` |
 | `security` | 94 | `make test-security` | `group_security` |
 | `reporting` | 35 | `make test-reporting` | `group_reporting` |
 | `continuity` | 61 | `make test-continuity` | `group_continuity` |
-| `integration` | 34 | `make test-integration` | `group_integration` |
-| `e2e` | 13 | `make test-e2e` | `group_e2e` |
+| `integration` | 35 | `make test-integration` | `group_integration` |
+| `e2e` | 14 | `make test-e2e` | `group_e2e` |
 
 ## Inventory
 
@@ -571,6 +571,11 @@ to the module total.
 - `tests/test_hypothesis_pipeline.py` — needs PostgreSQL
 - `tests/test_hypothesis_planning_bridge.py`
 - `tests/test_hypothesis_repository.py`
+- `tests/test_incremental_intelligence_e2e.py`
+- `tests/test_incremental_intelligence_integration.py`
+- `tests/test_incremental_intelligence_lifecycle.py`
+- `tests/test_incremental_intelligence_persistence.py`
+- `tests/test_incremental_intelligence_security.py`
 - `tests/test_intelligence_engine.py`
 - `tests/test_intelligence_engine_enhanced.py`
 - `tests/test_intelligence_engine_order.py`
@@ -971,6 +976,7 @@ to the module total.
 - `tests/test_egress_crash_recovery.py`
 - `tests/test_execution_boundary_integration.py`
 - `tests/test_hypothesis_e2e_integration.py`
+- `tests/test_incremental_intelligence_integration.py`
 - `tests/test_lab_fixture_contract.py`
 - `tests/test_live_llm_integration.py`
 - `tests/test_mcp_server_integration.py`
@@ -998,6 +1004,7 @@ to the module total.
 - `tests/test_fixture_pipeline.py`
 - `tests/test_full_scan_pipeline_e2e.py`
 - `tests/test_hypothesis_e2e_integration.py`
+- `tests/test_incremental_intelligence_e2e.py`
 - `tests/test_lab_fixture_contract.py`
 - `tests/test_livefire_harness_assertions.py`
 - `tests/test_mcp_bridge_e2e.py`

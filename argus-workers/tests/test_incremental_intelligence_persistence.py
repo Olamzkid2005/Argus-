@@ -406,7 +406,7 @@ def test_spec_accumulation_paginates_beyond_2000_records(
             (learned.experience_id,),
         )
         columns = [item[0] for item in cursor.description]
-        template = dict(zip(columns, cursor.fetchone()))
+        template = dict(zip(columns, cursor.fetchone(), strict=False))
         rows = []
         for index in range(2005):
             dummy_payload = json.loads(json.dumps(payload))
@@ -554,7 +554,7 @@ def test_keyset_pagination_survives_concurrent_updated_at_changes(
             "SELECT * FROM spec_experiences WHERE experience_id = ?",
             (learned.experience_id,),
         ).fetchone()
-        template = dict(zip(spec_columns, template_row))
+        template = dict(zip(spec_columns, template_row, strict=False))
         spec_rows = []
         dummy_spec_ids = set()
         for index in range(8):

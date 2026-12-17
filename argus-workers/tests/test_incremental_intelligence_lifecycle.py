@@ -959,13 +959,12 @@ def test_failed_head_pages_mark_results_incomplete(
 
         def query_heads_reporting_page(self, *args, **kwargs):
             self.calls += 1
-            if not self.fail_after_first or self.calls == 1:
-                if self.fail_after_first:
-                    return (
-                        [real_head] * 500,
-                        [],
-                        ("2026-12-01T00:00:00+00:00", "cursor-1"),
-                    )
+            if self.fail_after_first and self.calls == 1:
+                return (
+                    [real_head] * 500,
+                    [],
+                    ("2026-12-01T00:00:00+00:00", "cursor-1"),
+                )
             raise RuntimeError("page read exploded")
 
         def usage_for(self, *args, **kwargs):

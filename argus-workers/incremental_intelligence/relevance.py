@@ -25,7 +25,11 @@ from incremental_intelligence.models import (
     ContextProfile,
     IntelligenceRecord,
 )
-from spec.matcher import environment_verdicts, method_categories_for_tools, objective_terms
+from spec.matcher import (
+    environment_verdicts,
+    method_categories_for_tools,
+    objective_terms,
+)
 from spec.models import EnvironmentProfile
 
 _DEFAULT_WINDOW_DAYS = 180
