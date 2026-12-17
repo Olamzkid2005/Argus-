@@ -156,6 +156,15 @@ class FakeGraph:
         self.anchors.append(row)
         return row
 
+    def merge_node_payload(self, engagement_id, node_id, payload):
+        node = self.nodes.get(node_id)
+        if node is None or node["engagement_id"] != engagement_id:
+            return None
+        merged = copy.deepcopy(node.get("payload") or {})
+        merged.update(copy.deepcopy(payload))
+        node["payload"] = merged
+        return copy.deepcopy(node)
+
 
 def _empty_evidence(target_kinds=("web",)):
     return CoverageEvidence(
@@ -466,6 +475,288 @@ def test_graph_state_persists_and_restores_in_new_activator_instance():
     assert any(n["id"] == finding["id"] for n in context["investigation_nodes"])
     assert context["suggested_objective_ids"] == [SQLI]
     assert len(context["investigation_edges"]) >= 1
+
+
+def test_spec_zero_and_negative_objective_limits_select_nothing(spec_service):
+    activation = SpecActivation(spec_service)
+    evidence = _empty_evidence()
+    assert activation.select_objectives(evidence, max_objectives=0) == []
+    assert activation.select_objectives(evidence, max_objectives=-3) == []
+    assert activation.build_plan(evidence, max_objectives=0).phases == []
+
+
+def test_spec_does_not_plan_objectives_without_usable_tools():
+    from security_coverage.service import CoverageService
+
+    activation = SpecActivation(CoverageService.load(availability=lambda _name: False))
+    evidence = _empty_evidence()
+    assert activation.select_objectives(evidence, max_objectives=100) == []
+    plan = activation.build_plan(evidence, max_objectives=100)
+    assert plan.phases == []
+
+
+def test_spec_objective_status_uses_same_target_kinds_for_evidence_refs(
+    spec_service,
+):
+    tracker = SpecEvidenceTracker(spec_service, "eng-code")
+    tracker.record_execution("trivy", success=True)
+    tracker.record_finding(
+        "f-dep",
+        "VULNERABLE_DEPENDENCY",
+        source_tool="trivy",
+        evidence_present=True,
+        evidence_refs=["artifact:sbom.json"],
+    )
+    status = tracker.objective_status(
+        "CODE.DEPS.VULNERABLE_DEPENDENCIES", target_kinds=("code",)
+    )
+    assert status["finding_ids"] == ["f-dep"]
+    assert status["evidence_refs"] == ["artifact:sbom.json"]
+    assert tracker.objective_status("UNKNOWN.OBJECTIVE")["status"] == "unknown"
+
+
+def test_graph_prioritization_is_idempotent_and_ignores_verified_hypotheses():
+    graph = FakeGraph()
+    activator = DualGraphActivator(graph, "eng-prio")
+    activator.record_hypothesis("h-1", "hypothesis", suggested_objective_ids=[SQLI])
+    plan = WorkflowPlan(
+        phases=[
+            TestingPhase(
+                name="o",
+                tools=[ToolTask(tool_name="t", priority=50, objective_id=SQLI)],
+                objective_id=SQLI,
+            )
+        ]
+    )
+    activator.prioritize_plan(plan)
+    activator.prioritize_plan(plan)
+    description = plan.phases[0].tools[0].description
+    assert description.count("[prioritized by graph hypothesis]") == 1
+    assert plan.phases[0].tools[0].priority == 0
+
+    for node in graph.nodes.values():
+        if node["payload"].get("hypothesis_id") == "h-1":
+            node["payload"]["verification_state"] = "verified"
+    activator.record_hypothesis("h-1", "hypothesis", suggested_objective_ids=[SQLI])
+    context = activator.query_for_planner()
+    assert context["suggested_objective_ids"] == []
+    assert context["hypotheses"][0]["verification_state"] == "verified"
+
+
+def test_graph_coverage_gap_hint_is_not_an_investigation_hypothesis():
+    graph = FakeGraph()
+    activator = DualGraphActivator(graph, "eng-hints")
+    activator.record_hypothesis("h-real", "real hypothesis", suggested_objective_ids=[SQLI])
+    graph.create_node(
+        "eng-hints",
+        "hint",
+        payload={
+            "objective": "test discovered assets",
+            "gap_type": "untested_asset_class",
+            "coverage_gap_key": "untested_asset_class:endpoint",
+        },
+    )
+    context = activator.query_for_planner()
+    assert [h["hypothesis_id"] for h in context["hypotheses"]] == ["h-real"]
+    assert context["suggested_objective_ids"] == [SQLI]
+    assert len(context["investigation_nodes"]) == 2
+
+
+def test_graph_updates_do_not_duplicate_nodes_or_outdated_relationships():
+    graph = FakeGraph()
+    activator = DualGraphActivator(graph, "eng-dedupe")
+    finding = activator.record_finding(
+        "f-1", "title", evidence_refs=["evidence:1"], verification_status="unverified"
+    )
+    updated = activator.record_finding(
+        "f-1",
+        "title",
+        evidence_refs=["evidence:1", "evidence:2"],
+        verification_status="reproduced",
+    )
+    assert updated["id"] == finding["id"]
+    finding_nodes = [n for n in graph.nodes.values() if n["kind"] == "finding"]
+    assert len(finding_nodes) == 1
+    assert finding_nodes[0]["payload"]["verification_state"] == "reproduced"
+    assert finding_nodes[0]["payload"]["evidence_refs"] == [
+        "evidence:1",
+        "evidence:2",
+    ]
+    assert len(graph.edges) == 2
+
+    hypothesis = activator.record_hypothesis(
+        "h-1", "hyp", suggested_objective_ids=[SQLI], evidence_refs=["evidence:1"]
+    )
+    assert any(
+        edge["target_node_id"] == hypothesis["id"]
+        and edge["edge_type"] == "supports"
+        for edge in graph.edges
+    )
+    again = activator.record_hypothesis(
+        "h-1",
+        "hyp",
+        suggested_objective_ids=[SQLI],
+        evidence_refs=["evidence:1", "evidence:2"],
+    )
+    assert again["id"] == hypothesis["id"]
+    assert sum(1 for n in graph.nodes.values() if n["kind"] == "hint") == 1
+
+    activator.record_asset_relationship(
+        "example.test", "root_domain", "api.example.test", "subdomain"
+    )
+    activator.record_asset_relationship(
+        "example.test",
+        "root_domain",
+        "api.example.test",
+        "subdomain",
+        evidence_ref="evidence:rel-1",
+    )
+    relationships = activator.query_for_planner()["asset_relationships"]
+    assert len(relationships) == 1
+    assert relationships[0]["evidence_refs"] == ["evidence:rel-1"]
+    assert activator.find_outdated_relationships() == []
+
+
+def test_graph_finding_anchors_to_all_asset_types():
+    graph = FakeGraph()
+    activator = DualGraphActivator(graph, "eng-anchor")
+    activator.record_recon_asset("ip", "203.0.113.10")
+    activator.record_finding("f-ip", "finding", asset_key="203.0.113.10")
+    assert graph.anchors
+    assert graph.anchors[-1]["role"] == "observed_on"
+
+
+def test_engagement_runtime_merges_later_evidence_and_repeats_plan_safely(
+    spec_service,
+):
+    from orchestrator_pkg.planning.adaptive_planner import AdaptiveWorkflowPlanner
+    from orchestrator_pkg.planning.engagement_intelligence import (
+        EngagementIntelligenceRuntime,
+    )
+
+    runtime = EngagementIntelligenceRuntime(
+        "eng-merge",
+        AdaptiveWorkflowPlanner(),
+        activation=SpecActivation(spec_service),
+        max_objectives=2,
+    )
+    runtime.record_findings(
+        [
+            {
+                "id": "f-1",
+                "type": "SQL_INJECTION",
+                "source_tool": "sqlmap",
+                "endpoint": TARGET,
+            }
+        ]
+    )
+    assert runtime.tracker.findings[0].evidence_present is False
+    runtime.record_findings(
+        [
+            {
+                "id": "f-1",
+                "type": "SQL_INJECTION",
+                "source_tool": "sqlmap",
+                "endpoint": TARGET,
+                "evidence_refs": ["artifact:sqli"],
+            }
+        ]
+    )
+    assert len(runtime.tracker.findings) == 1
+    assert runtime.tracker.findings[0].evidence_present is True
+    assert runtime.tracker.evidence_by_finding["f-1"] == ["artifact:sqli"]
+
+    runtime.record_verification_outcome(
+        "f-1",
+        proof_status="reproduced",
+        finding={"artifact_refs": "artifact:single"},
+        evidence_refs=["evidence:1"],
+    )
+    assert runtime.tracker.verifications[-1].artifact_paths == ("artifact:single",)
+    runtime.record_verification_outcome(
+        "f-1",
+        proof_status="reproduced",
+        finding={"artifact_refs": ["artifact:second"]},
+        evidence_refs=["evidence:2"],
+    )
+    assert len(runtime.tracker.verifications) == 1
+    verification = runtime.tracker.verifications[0]
+    assert verification.evidence_refs == ("evidence:1", "evidence:2")
+    assert verification.artifact_paths == ("artifact:single", "artifact:second")
+
+    plan = runtime.prepare_plan(None, target=TARGET)
+    first_ids = list(runtime.last_plan_context["spec_objective_ids"])
+    first_summary = plan.summary
+    assert first_ids
+    again = runtime.prepare_plan(plan, target=TARGET)
+    assert runtime.last_plan_context["spec_objective_ids"] == first_ids
+    assert again.summary == first_summary
+
+
+def test_engagement_runtime_reports_persisted_and_local_coverage_evidence(
+    spec_service, monkeypatch
+):
+    from orchestrator_pkg.planning.adaptive_planner import AdaptiveWorkflowPlanner
+    from orchestrator_pkg.planning.engagement_intelligence import (
+        EngagementIntelligenceRuntime,
+    )
+    from security_coverage.evidence import (
+        CoverageEvidence,
+        FindingRecord,
+        ToolExecution,
+        VerificationRecord,
+    )
+
+    def fake_load_evidence(engagement_id, **kwargs):
+        return CoverageEvidence(
+            engagement_id=engagement_id,
+            target=kwargs.get("target", ""),
+            target_kinds=tuple(kwargs.get("target_kinds") or ("web",)),
+            tool_executions=(ToolExecution(tool_name="sqlmap", success=True),),
+            findings=(
+                FindingRecord(
+                    id="f-sqli-ledger",
+                    finding_type="SQL_INJECTION",
+                    source_tool="sqlmap",
+                    endpoint=TARGET,
+                    evidence_present=True,
+                ),
+            ),
+            verifications=(
+                VerificationRecord(
+                    finding_id="f-sqli-ledger",
+                    contract_id="sql-injection-differential-response",
+                    contract_version="1",
+                    proof_status="reproduced",
+                    evidence_refs=("evidence/req-1",),
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(
+        "security_coverage.repository.load_evidence", fake_load_evidence
+    )
+    runtime = EngagementIntelligenceRuntime(
+        "eng-ledger",
+        AdaptiveWorkflowPlanner(),
+        activation=SpecActivation(spec_service),
+    )
+    runtime.tracker.record_finding(
+        "f-xss-local",
+        "XSS",
+        source_tool="dalfox",
+        evidence_present=True,
+        evidence_refs=["artifact:xss"],
+    )
+    report = runtime.reporting_snapshot(target=TARGET)["spec_coverage"]
+    assert report["available"] is True
+    sqli = next(
+        record
+        for record in report["objectives"]
+        if record["objective_id"] == SQLI
+    )
+    assert sqli["verified"] is True
+    assert sqli["completed"] is True
 
 
 # ── Orchestrator runtime integration ───────────────────────────────────

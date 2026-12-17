@@ -240,6 +240,20 @@ class DispatcherGraph:
             raise GraphMutationError("node_id and state are required")
         return self._repo.update_node_state(node_id, state)
 
+    @dispatcher_owned
+    def merge_node_payload(
+        self,
+        engagement_id: str,
+        node_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Merge fields into one engagement's exploration node payload."""
+        if not engagement_id or not node_id or not isinstance(payload, dict):
+            raise GraphMutationError(
+                "engagement_id, node_id and payload are required"
+            )
+        return self._repo.merge_node_payload(engagement_id, node_id, payload)
+
     # ----- anchors + coverage -----
 
     @dispatcher_owned

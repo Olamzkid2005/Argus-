@@ -54,6 +54,33 @@ def _field(source: Any, name: str, default: Any = None) -> Any:
     return getattr(source, name, default)
 
 
+def _as_string_list(value: Any) -> list[str]:
+    """Normalise one ref/artifact value (string, scalar, list or mapping)."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, (list, tuple, set)):
+        return [str(value)]
+    items: list[str] = []
+    for item in value:
+        if isinstance(item, dict):
+            item = (
+                item.get("path")
+                or item.get("artifact")
+                or item.get("ref")
+                or item.get("id")
+            )
+        if item in (None, ""):
+            continue
+        text = str(item)
+        if text not in items:
+            items.append(text)
+    return items
+
+
 def _evidence_refs(finding: dict) -> list[str]:
     evidence = finding.get("evidence")
     if isinstance(evidence, str):
@@ -75,15 +102,9 @@ def _evidence_refs(finding: dict) -> list[str]:
             "control_refs",
             "artifacts",
         ):
-            value = source.get(key)
-            if isinstance(value, (list, tuple)):
-                for item in value:
-                    if isinstance(item, dict):
-                        item = item.get("path") or item.get("ref") or item.get("id")
-                    if item not in (None, "") and str(item) not in refs:
-                        refs.append(str(item))
-            elif value not in (None, "") and str(value) not in refs:
-                refs.append(str(value))
+            for ref in _as_string_list(source.get(key)):
+                if ref not in refs:
+                    refs.append(ref)
     return refs
 
 
@@ -136,7 +157,8 @@ class EngagementIntelligenceRuntime:
         self.last_plan_context: dict[str, Any] = {}
         self._recorded_finding_ids: set[str] = set()
         self._graph_recorded_finding_ids: set[str] = set()
-        self._recorded_verifications: set[tuple[str, str, str]] = set()
+        self._graph_finding_fingerprints: dict[str, tuple[tuple, ...]] = {}
+        self._recorded_verifications: set[tuple[str, str, str, str]] = set()
         self._objectives_by_tool: dict[str, set[str]] = {}
         # Minimal vulnerability-class context from current findings discovered
         # through Persistent Investigation Memory / execution. Never raw data.
@@ -396,7 +418,14 @@ class EngagementIntelligenceRuntime:
                 if not isinstance(items, (list, tuple)):
                     continue
                 for item in list(items)[:25]:
-                    if not str(item or "").strip():
+                    if isinstance(item, dict):
+                        item = (
+                            item.get("url")
+                            or item.get("endpoint")
+                            or item.get("host")
+                            or item.get("value")
+                        )
+                    if item is None or not str(item).strip():
                         continue
                     self.activator.record_recon_asset(
                         asset_type,
@@ -412,11 +441,14 @@ class EngagementIntelligenceRuntime:
             return
         mapping: dict[str, set[str]] = {}
         for phase in getattr(plan, "phases", None) or []:
-            objective_id = str(getattr(phase, "objective_id", "") or "")
-            if not objective_id:
-                continue
+            phase_objective = str(getattr(phase, "objective_id", "") or "")
             for task in getattr(phase, "tools", None) or []:
-                tool_name = str(getattr(task, "tool_name", "") or "")
+                objective_id = str(
+                    getattr(task, "objective_id", "") or phase_objective
+                )
+                if not objective_id:
+                    continue
+                tool_name = str(getattr(task, "tool_name", "") or "").lower()
                 if tool_name:
                     mapping.setdefault(tool_name, set()).add(objective_id)
         if mapping:
@@ -457,15 +489,17 @@ class EngagementIntelligenceRuntime:
                     target=str(target or ""),
                     target_kinds=target_kinds,
                 )
+                objective_limit = self.max_objectives
+                if max_objectives is not None:
+                    try:
+                        objective_limit = max(0, int(max_objectives))
+                    except (TypeError, ValueError):
+                        objective_limit = self.max_objectives
                 spec_plan = self.activation.build_plan(
                     evidence,
                     target=str(target or ""),
                     objective_ids=objective_ids,
-                    max_objectives=(
-                        self.max_objectives
-                        if max_objectives is None
-                        else max(0, int(max_objectives))
-                    ),
+                    max_objectives=objective_limit,
                     graph_context=graph_ctx,
                 )
                 existing_names = {p.name for p in plan.phases}
@@ -474,14 +508,14 @@ class EngagementIntelligenceRuntime:
                     for phase in spec_plan.phases
                     if phase.name not in existing_names
                 ]
+                spec_objectives = [
+                    str(getattr(phase, "objective_id", "") or phase.name)
+                    for phase in spec_plan.phases
+                ]
                 if added:
                     # SPEC objectives drive the opt-in plan first; existing
                     # recon-driven phases remain available after them.
                     plan.phases = added + list(plan.phases)
-                    spec_objectives = [
-                        str(getattr(phase, "objective_id", "") or phase.name)
-                        for phase in added
-                    ]
                     plan.total_phases = len(plan.phases)
                     plan.activated_phases = len(plan.phases)
             except Exception as exc:  # noqa: BLE001 - SPEC planning is optional
@@ -505,16 +539,36 @@ class EngagementIntelligenceRuntime:
         )
 
         self._remember_objectives(plan)
-        hints = list(graph_ctx.get("suggested_objective_ids") or [])
-        if spec_objectives or hints:
-            bits = []
-            if plan.summary and plan.summary != "no phases activated":
-                bits.append(plan.summary)
+        raw_hints = graph_ctx.get("suggested_objective_ids")
+        if isinstance(raw_hints, str):
+            hints = [raw_hints] if raw_hints else []
+        elif isinstance(raw_hints, (list, tuple)):
+            hints = [str(item) for item in raw_hints if item]
+        else:
+            hints = []
+        raw_summary = str(plan.summary or "")
+        parts = [part.strip() for part in raw_summary.split(";") if part.strip()]
+        generated = [
+            part
+            for part in parts
+            if part.startswith(("SPEC objectives:", "Graph focus:"))
+        ]
+        if spec_objectives or hints or generated:
+            existing_bits = [
+                part
+                for part in parts
+                if part != "no phases activated"
+                and not part.startswith(("SPEC objectives:", "Graph focus:"))
+            ]
             if spec_objectives:
-                bits.append("SPEC objectives: " + ", ".join(spec_objectives))
+                existing_bits.append(
+                    "SPEC objectives: " + ", ".join(spec_objectives)
+                )
             if hints:
-                bits.append("Graph focus: " + ", ".join(str(h) for h in hints))
-            plan.summary = "; ".join(bits)
+                existing_bits.append(
+                    "Graph focus: " + ", ".join(str(h) for h in hints)
+                )
+            plan.summary = "; ".join(existing_bits) or "no phases activated"
         self.last_plan_context = {
             "target": str(target or ""),
             "spec_available": self.activation is not None,
@@ -580,7 +634,8 @@ class EngagementIntelligenceRuntime:
                 finding.get("type") or finding.get("finding_type") or ""
             )
             if finding_type and not any(
-                item.get("finding_type") == finding_type
+                str(item.get("finding_type") or "").lower()
+                == finding_type.lower()
                 for item in self._finding_context
             ):
                 self._finding_context.append(
@@ -600,7 +655,9 @@ class EngagementIntelligenceRuntime:
             )
             proof = _proof_status(finding)
             try:
-                if self.tracker is not None and finding_id not in self._recorded_finding_ids:
+                if self.tracker is not None:
+                    # Re-recording an existing id merges new evidence refs and
+                    # the updated evidence_present state instead of dropping it.
                     self.tracker.record_finding(
                         finding_id,
                         finding_type,
@@ -612,28 +669,35 @@ class EngagementIntelligenceRuntime:
                         evidence_refs=refs,
                     )
                     for objective_id in sorted(
-                        self._objectives_by_tool.get(source_tool, set())
+                        self._objectives_by_tool.get(source_tool.lower(), set())
                     ):
                         if refs:
                             self.tracker.link_evidence(
                                 objective_id, finding_id, refs
                             )
                     self._recorded_finding_ids.add(finding_id)
-                if self.activator is not None and finding_id not in self._graph_recorded_finding_ids:
-                    self.activator.record_finding(
-                        finding_id,
-                        str(
-                            finding.get("title")
-                            or finding.get("name")
-                            or finding_type
-                            or finding_id
-                        ),
-                        evidence_refs=refs,
-                        source_tool=source_tool,
-                        verification_status=proof or "unverified",
-                        asset_key=endpoint or None,
-                    )
-                    self._graph_recorded_finding_ids.add(finding_id)
+                if self.activator is not None:
+                    fingerprint = tuple(sorted(refs)) + (proof, endpoint)
+                    if (
+                        finding_id not in self._graph_recorded_finding_ids
+                        or self._graph_finding_fingerprints.get(finding_id)
+                        != fingerprint
+                    ):
+                        self.activator.record_finding(
+                            finding_id,
+                            str(
+                                finding.get("title")
+                                or finding.get("name")
+                                or finding_type
+                                or finding_id
+                            ),
+                            evidence_refs=refs,
+                            source_tool=source_tool,
+                            verification_status=proof or "unverified",
+                            asset_key=endpoint or None,
+                        )
+                        self._graph_recorded_finding_ids.add(finding_id)
+                        self._graph_finding_fingerprints[finding_id] = fingerprint
                 self.record_verification_outcome(
                     finding_id,
                     proof_status=proof,
@@ -667,25 +731,131 @@ class EngagementIntelligenceRuntime:
             or finding.get("verification_contract_id")
             or f"{finding.get('type') or 'finding'}-verification"
         )
-        key = (finding_id, contract_id, proof_status)
-        if key in self._recorded_verifications:
-            return
-        refs = list(evidence_refs if evidence_refs is not None else _evidence_refs(finding))
-        artifacts = list(
-            verification.get("artifact_paths")
-            or finding.get("artifact_refs")
-            or ()
+        contract_version = str(
+            verification.get("contract_version")
+            or finding.get("verification_contract_version")
+            or "1"
         )
+        key = (finding_id, contract_id, contract_version, proof_status)
+        refs = (
+            _as_string_list(evidence_refs)
+            if evidence_refs is not None
+            else _evidence_refs(finding)
+        )
+        artifacts = (
+            _as_string_list(verification.get("artifact_paths"))
+            or _as_string_list(finding.get("artifact_refs"))
+            or _as_string_list(finding.get("artifacts"))
+        )
+        if key in self._recorded_verifications:
+            # A repeated verdict with newly captured evidence extends the one
+            # recorded attempt rather than being dropped or double-counted.
+            for index, existing in enumerate(self.tracker.verifications):
+                if (
+                    existing.finding_id,
+                    existing.contract_id,
+                    existing.contract_version,
+                    existing.proof_status,
+                ) != key:
+                    continue
+                merged_refs = tuple(
+                    dict.fromkeys((*existing.evidence_refs, *refs))
+                )
+                merged_artifacts = tuple(
+                    dict.fromkeys((*existing.artifact_paths, *artifacts))
+                )
+                if (
+                    merged_refs != existing.evidence_refs
+                    or merged_artifacts != existing.artifact_paths
+                ):
+                    from dataclasses import replace
+
+                    self.tracker.verifications[index] = replace(
+                        existing,
+                        evidence_refs=merged_refs,
+                        artifact_paths=merged_artifacts,
+                    )
+                return
+            return
         self.tracker.record_verification(
             finding_id,
             contract_id,
             proof_status,
+            contract_version=contract_version,
             evidence_refs=refs,
             artifact_paths=artifacts,
         )
         self._recorded_verifications.add(key)
 
     # ── Reporting ───────────────────────────────────────────────────
+
+    @staticmethod
+    def _merge_coverage_evidence(
+        persisted: CoverageEvidence, tracker: CoverageEvidence
+    ) -> CoverageEvidence:
+        """Union persisted ledger rows with this run's in-memory evidence."""
+        findings: dict[str, Any] = {f.id: f for f in persisted.findings}
+        for finding in tracker.findings:
+            existing = findings.get(finding.id)
+            if existing is not None and existing.evidence_present and not finding.evidence_present:
+                continue
+            findings[finding.id] = finding
+        verifications: dict[tuple[str, str, str, str], Any] = {
+            (
+                v.finding_id,
+                v.contract_id,
+                v.contract_version,
+                v.proof_status,
+            ): v
+            for v in persisted.verifications
+        }
+        for verification in tracker.verifications:
+            key = (
+                verification.finding_id,
+                verification.contract_id,
+                verification.contract_version,
+                verification.proof_status,
+            )
+            existing = verifications.get(key)
+            if existing is not None:
+                from dataclasses import replace
+
+                verification = replace(
+                    verification,
+                    evidence_refs=tuple(
+                        dict.fromkeys(
+                            (*existing.evidence_refs, *verification.evidence_refs)
+                        )
+                    ),
+                    artifact_paths=tuple(
+                        dict.fromkeys(
+                            (*existing.artifact_paths, *verification.artifact_paths)
+                        )
+                    ),
+                    created_at=existing.created_at or verification.created_at,
+                )
+            verifications[key] = verification
+        annotations: dict[tuple[str, str], Any] = {
+            (a.objective_id, a.taxonomy_version): a
+            for a in persisted.annotations
+        }
+        for annotation in tracker.annotations:
+            annotations[(annotation.objective_id, annotation.taxonomy_version)] = (
+                annotation
+            )
+        return CoverageEvidence(
+            engagement_id=persisted.engagement_id or tracker.engagement_id,
+            target=tracker.target or persisted.target,
+            target_kinds=tracker.target_kinds or persisted.target_kinds,
+            run_id=tracker.run_id or persisted.run_id,
+            tool_executions=(*persisted.tool_executions, *tracker.tool_executions),
+            findings=tuple(findings.values()),
+            verifications=tuple(verifications.values()),
+            annotations=tuple(annotations.values()),
+            limitations=tuple(
+                dict.fromkeys([*persisted.limitations, *tracker.limitations])
+            ),
+        )
 
     def _coverage_evidence(self, target: str) -> CoverageEvidence:
         if self.activation is None:
@@ -695,20 +865,15 @@ class EngagementIntelligenceRuntime:
             if target
             else ("web",)
         )
-        if self.tracker is not None and (
-            self.tracker.executions
-            or self.tracker.findings
-            or self.tracker.verifications
-            or self.tracker.annotations
-        ):
-            return self.tracker.evidence(
-                target=target,
-                target_kinds=target_kinds,
-            )
+        tracker_evidence = (
+            self.tracker.evidence(target=target, target_kinds=target_kinds)
+            if self.tracker is not None
+            else None
+        )
         try:
             from security_coverage.repository import load_evidence
 
-            return load_evidence(
+            persisted = load_evidence(
                 self.engagement_id,
                 target=target,
                 target_kinds=target_kinds,
@@ -716,8 +881,13 @@ class EngagementIntelligenceRuntime:
             )
         except Exception as exc:  # noqa: BLE001 - local/unavailable ledger
             logger.debug("Persisted coverage ledger unavailable: %s", exc)
-        if self.tracker is not None:
-            return self.tracker.evidence(target=target, target_kinds=target_kinds)
+            persisted = None
+        if persisted is not None and tracker_evidence is not None:
+            return self._merge_coverage_evidence(persisted, tracker_evidence)
+        if persisted is not None:
+            return persisted
+        if tracker_evidence is not None:
+            return tracker_evidence
         return CoverageEvidence(
             engagement_id=self.engagement_id,
             target=target,
