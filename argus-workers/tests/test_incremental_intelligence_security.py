@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -681,6 +682,10 @@ def test_aggregated_record_hidden_when_any_contributor_loses_sharing(
     )
     assert before.recommended_ids() == [intel_id]
     assert ref_a in before.packet and ref_b in before.packet
+    assert any(
+        event["intelligence_id"] == intel_id
+        for event in intelligence.usage_history(eng_c)
+    )
 
     conn = sqlite3.connect(db_path)
     try:
@@ -713,6 +718,12 @@ def test_aggregated_record_hidden_when_any_contributor_loses_sharing(
     )
     assert intelligence.get_intelligence(eng_c, intel_id) is None
     assert intelligence.history(eng_c, intel_id) == []
+    assert intelligence.usage_history(eng_c) == []
+    assert intelligence.usage_history(eng_c, intelligence_id=intel_id) == []
+    summary_after = intelligence.summary(eng_c)
+    assert summary_after["usage"]["events_for_engagement"] == 0
+    assert summary_after["usage"]["by_decision"] == {}
+    assert summary_after["usage"]["by_purpose"] == {}
     assert ref_a not in json.dumps(after.to_dict(), default=str)
     assert ref_b not in json.dumps(after.to_dict(), default=str)
 
@@ -843,11 +854,20 @@ def test_read_access_does_not_allow_mutation_or_supersession(
     assert unchanged.lifecycle_events == []
 
     governance = _eng(db_path, extra={"intelligence_mutation": True})
+    governance_proof = helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=governance,
+        contract=contract,
+        action_id="ro-governance-proof",
+        tool_sequence=["httpx", "gobuster"],
+        evidence_refs=["evidence/removal-check.json"],
+    )
     backed = intelligence.invalidate_intelligence(
         governance,
         intel_a,
         reason="evidence showed the endpoint was removed",
-        evidence_refs=["evidence/removal-check"],
+        evidence_refs=list(governance_proof.evidence_refs),
     )
     assert backed.recorded and backed.record is not None
     assert len(backed.record.provenance) == 1
@@ -856,7 +876,10 @@ def test_read_access_does_not_allow_mutation_or_supersession(
     assert backed_event["reason"] == "evidence showed the endpoint was removed"
     assert backed_event["basis"] == "evidence_backed_invalidation"
     assert backed_event["evidence_backed"] is True
-    assert backed_event["evidence_refs"] == ["evidence/removal-check"]
+    assert backed_event["evidence_refs"] == list(governance_proof.evidence_refs)
+    assert backed_event["validated_evidence_refs"] == list(
+        governance_proof.evidence_refs
+    )
     operator = intelligence.invalidate_intelligence(
         governance,
         intel_b,
@@ -892,6 +915,92 @@ def test_read_access_does_not_allow_mutation_or_supersession(
         intelligence.get_intelligence(owner_read_only, owned_id).state
         == STATE_CURRENT
     )
+
+
+def test_invalidation_evidence_requires_actor_authority_and_is_sanitized(
+    db_path, spec, contract, intelligence
+):
+    owner = _eng(db_path)
+    governance = _eng(db_path, extra={"intelligence_mutation": True})
+    intel_ids: list[str] = []
+    for action, tools, ref in (
+        ("ev-valid", ["httpx", "hydra"], f"evidence/{owner}/ev-valid.json"),
+        ("ev-fake", ["httpx", "curl"], f"evidence/{owner}/ev-fake.json"),
+        ("ev-foreign", ["httpx", "ffuf"], f"evidence/{owner}/ev-foreign.json"),
+    ):
+        helper.learn_verified(
+            spec,
+            tenant_id=TENANT_A,
+            engagement_id=owner,
+            contract=contract,
+            action_id=action,
+            tool_sequence=tools,
+            evidence_refs=[ref],
+        )
+        acc = intelligence.accumulate_for_engagement(owner)
+        created = next(
+            row["intelligence_id"]
+            for row in acc.records
+            if row["action"] == "created"
+        )
+        intel_ids.append(created)
+    governance_proof = helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=governance,
+        contract=contract,
+        action_id="ev-governance",
+        tool_sequence=["httpx", "gobuster"],
+        evidence_refs=["evidence/governance-removal.json"],
+    )
+
+    valid = intelligence.invalidate_intelligence(
+        governance,
+        intel_ids[0],
+        reason="authoritative evidence shows removal",
+        evidence_refs=list(governance_proof.evidence_refs),
+    )
+    assert valid.recorded and valid.record is not None
+    valid_event = valid.record.lifecycle_events[-1]
+    assert valid_event["basis"] == "evidence_backed_invalidation"
+    assert valid_event["evidence_backed"] is True
+    assert valid_event["validated_evidence_refs"] == list(
+        governance_proof.evidence_refs
+    )
+
+    secret_ref = "https://user:supersecret@example.com/evidence?token=topsecret123"
+    fabricated = intelligence.invalidate_intelligence(
+        governance,
+        intel_ids[1],
+        reason="fabricated check",
+        evidence_refs=[secret_ref],
+    )
+    assert fabricated.recorded and fabricated.record is not None
+    fake_event = fabricated.record.lifecycle_events[-1]
+    assert fake_event["basis"] == "operator_requested_invalidation"
+    assert fake_event["evidence_backed"] is False
+    assert fake_event["validated_evidence_refs"] == []
+    assert "supersecret" not in json.dumps(fake_event)
+    assert "topsecret123" not in json.dumps(fake_event)
+    assert "supersecret" not in json.dumps(fabricated.record.to_public_dict())
+    # Even an older unsanitized event is redacted when exposed publicly.
+    legacy = copy.deepcopy(fabricated.record)
+    legacy.lifecycle_events[-1]["evidence_refs"] = [secret_ref]
+    legacy_public = legacy.to_public_dict()
+    assert "supersecret" not in json.dumps(legacy_public)
+    assert "topsecret123" not in json.dumps(legacy_public)
+
+    foreign = intelligence.invalidate_intelligence(
+        governance,
+        intel_ids[2],
+        reason="owner evidence is not the actor's evidence",
+        evidence_refs=[f"evidence/{owner}/ev-foreign.json"],
+    )
+    assert foreign.recorded and foreign.record is not None
+    foreign_event = foreign.record.lifecycle_events[-1]
+    assert foreign_event["basis"] == "operator_requested_invalidation"
+    assert foreign_event["evidence_backed"] is False
+    assert foreign_event["validated_evidence_refs"] == []
 
 
 def test_conflicting_controls_deny_and_conflicting_projects_fail_closed():

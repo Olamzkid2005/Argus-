@@ -454,6 +454,173 @@ def test_spec_accumulation_paginates_beyond_2000_records(
         store.close()
 
 
+def test_keyset_pagination_survives_concurrent_updated_at_changes(
+    db_path, contract
+):
+    eng = helper.new_engagement(
+        db_path, org_id=TENANT, metadata=helper.login_context_metadata()
+    )
+    spec_store = _SQLiteSpecStore(db_path)
+    spec = SpecService(spec_store)
+    learned = helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng,
+        contract=contract,
+        action_id="keyset-base",
+    )
+    spec.stop()
+    store, service = _open(db_path)
+    try:
+        acc = service.accumulate_for_engagement(eng)
+        assert acc.created == 1, acc.to_dict()
+        intel_real_id = acc.records[0]["intelligence_id"]
+        head = store.get_head(TENANT, intel_real_id).to_dict()
+        intel_rows = []
+        for index in range(8):
+            clone = json.loads(json.dumps(head))
+            dummy_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"keyset-intel-{index}"))
+            clone["intelligence_id"] = dummy_id
+            clone["intelligence_key"] = f"keyset-intel-key-{index}"
+            intel_rows.append(
+                (
+                    dummy_id,
+                    TENANT,
+                    clone["intelligence_key"],
+                    1,
+                    clone["kind"],
+                    "current",
+                    "verified",
+                    eng,
+                    "",
+                    json.dumps(clone, sort_keys=True),
+                    f"2026-12-01T00:00:{index:02d}+00:00",
+                    "2030-01-01T00:00:00+00:00",
+                )
+            )
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executemany(
+                "INSERT INTO incremental_intelligence "
+                "(intelligence_id, org_id, intelligence_key, version, kind, "
+                "state, verification_status, source_engagement_id, "
+                "source_experience_id, record, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                intel_rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        all_intel_ids = {row[0] for row in intel_rows} | {intel_real_id}
+        first, errors, cursor = store.query_heads_reporting_page(TENANT, limit=3)
+        assert not errors and cursor is not None
+        seen = [item.intelligence_id for item in first]
+        unseen = sorted(all_intel_ids - set(seen))
+        assert unseen
+        target = unseen[len(unseen) // 2]
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "UPDATE incremental_intelligence SET updated_at = ?, "
+                "version = version + 1 WHERE org_id = ? AND intelligence_id = ?",
+                ("2031-01-01T00:00:00+00:00", TENANT, target),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        while cursor is not None:
+            page, page_errors, cursor = store.query_heads_reporting_page(
+                TENANT,
+                limit=3,
+                after_created_at=cursor[0],
+                after_intelligence_id=cursor[1],
+            )
+            assert not page_errors
+            seen.extend(item.intelligence_id for item in page)
+        assert len(seen) == len(set(seen)) == len(all_intel_ids)
+        assert set(seen) == all_intel_ids
+
+        # The SPEC source scan follows the same immutable keyset ordering.
+        learned_payload = spec_store.get(TENANT, learned.experience_id).to_dict()
+        conn = sqlite3.connect(db_path)
+        spec_columns = [
+            item[0]
+            for item in conn.execute(
+                "SELECT * FROM spec_experiences WHERE experience_id = ? LIMIT 0",
+                (learned.experience_id,),
+            ).description
+        ]
+        template_row = conn.execute(
+            "SELECT * FROM spec_experiences WHERE experience_id = ?",
+            (learned.experience_id,),
+        ).fetchone()
+        template = dict(zip(spec_columns, template_row))
+        spec_rows = []
+        dummy_spec_ids = set()
+        for index in range(8):
+            dummy_payload = json.loads(json.dumps(learned_payload))
+            dummy_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"keyset-spec-{index}"))
+            dummy_spec_ids.add(dummy_id)
+            dummy_payload["experience_id"] = dummy_id
+            dummy_payload["submission_key"] = ""
+            row_values = dict(template)
+            row_values.update(
+                {
+                    "experience_id": dummy_id,
+                    "submission_key": "",
+                    "record": json.dumps(dummy_payload, sort_keys=True),
+                    "created_at": f"2026-12-01T00:00:{index:02d}+00:00",
+                    "updated_at": "2030-01-01T00:00:00+00:00",
+                }
+            )
+            spec_rows.append(tuple(row_values[column] for column in spec_columns))
+        try:
+            conn.executemany(
+                f"INSERT INTO spec_experiences ({', '.join(spec_columns)}) "
+                f"VALUES ({', '.join('?' for _ in spec_columns)})",
+                spec_rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        all_spec_ids = dummy_spec_ids | {learned.experience_id}
+        first_spec, spec_cursor = spec_store.query_page(
+            TENANT,
+            record_kind="experience",
+            source_engagement_id=eng,
+            limit=3,
+        )
+        assert spec_cursor is not None
+        seen_spec = [item.experience_id for item in first_spec]
+        unseen_spec = sorted(all_spec_ids - set(seen_spec))
+        assert unseen_spec
+        spec_target = unseen_spec[len(unseen_spec) // 2]
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "UPDATE spec_experiences SET updated_at = ? "
+                "WHERE org_id = ? AND experience_id = ?",
+                ("2031-01-01T00:00:00+00:00", TENANT, spec_target),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        while spec_cursor is not None:
+            page, spec_cursor = spec_store.query_page(
+                TENANT,
+                record_kind="experience",
+                source_engagement_id=eng,
+                limit=3,
+                after_created_at=spec_cursor[0],
+                after_experience_id=spec_cursor[1],
+            )
+            seen_spec.extend(item.experience_id for item in page)
+        assert len(seen_spec) == len(set(seen_spec)) == len(all_spec_ids)
+        assert set(seen_spec) == all_spec_ids
+    finally:
+        store.close()
+
+
 # ── PostgreSQL store SQL alignment (recording fake cursor) ─────────────
 
 
@@ -597,17 +764,36 @@ def test_postgres_store_sql_placeholders_tenant_scope_and_casts(monkeypatch):
     assert isinstance(usage_params[8], str)
     assert store.usage_for("", intelligence_id="x") == []
 
-    # Head pagination uses LIMIT/OFFSET with the tenant predicate.
+    # Head pagination uses stable keyset cursor with the tenant predicate.
     cursor = _RecordingCursor(responses=[[]])
     _install_fake_pg(monkeypatch, cursor)
     heads, head_errors = store.query_heads_reporting(
-        TENANT, limit=500, offset=500
+        TENANT,
+        limit=500,
+        after_created_at="2026-12-01T00:00:00+00:00",
+        after_intelligence_id="intel-b",
     )
     assert heads == [] and head_errors == []
     query_sql, query_params = cursor.statements[0]
     assert "WHERE org_id = %s" in query_sql
-    assert "ORDER BY updated_at DESC, intelligence_id ASC LIMIT %s OFFSET %s" in query_sql
-    assert query_params == (TENANT, 500, 500)
+    assert "ORDER BY created_at DESC, intelligence_id ASC LIMIT %s" in query_sql
+    assert "OFFSET" not in query_sql
+    assert "(created_at < %s OR (created_at = %s AND intelligence_id > %s))" in query_sql
+    assert query_params == (
+        TENANT,
+        "2026-12-01T00:00:00+00:00",
+        "2026-12-01T00:00:00+00:00",
+        "intel-b",
+        500,
+    )
+
+    # Usage history paginates with a stable predicate order and offset.
+    cursor = _RecordingCursor(responses=[[]])
+    _install_fake_pg(monkeypatch, cursor)
+    assert store.usage_for(TENANT, engagement_id="eng-pg", limit=10, offset=20) == []
+    usage_sql, usage_params = cursor.statements[0]
+    assert "ORDER BY created_at DESC, usage_id DESC LIMIT %s OFFSET %s" in usage_sql
+    assert usage_params == (TENANT, "eng-pg", 10, 20)
 
 
 def test_migration_059_matches_store_and_is_structural():
@@ -643,6 +829,8 @@ def test_migration_059_matches_store_and_is_structural():
         "Rollback",
         "idx_spec_experiences_org_source",
         "idx_spec_experiences_org_evidence",
+        "idx_incremental_intelligence_org_created",
+        "idx_spec_experiences_org_created",
     ):
         assert needle in migration
     # The delete trigger's function must be declared before the trigger uses

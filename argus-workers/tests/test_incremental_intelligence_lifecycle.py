@@ -554,9 +554,12 @@ def test_invalidated_knowledge_is_excluded_and_history_preserved(
     assert event["new_state"] == STATE_INVALIDATED
     assert event["actor_engagement_id"] == eng_b
     assert event["reason"] == "the endpoint was removed"
-    assert event["basis"] == "evidence_backed_invalidation"
-    assert event["evidence_backed"] is True
+    # A caller-supplied reference with no authoritative row is preserved as
+    # an operator-requested invalidation, not an evidence-backed one.
+    assert event["basis"] == "operator_requested_invalidation"
+    assert event["evidence_backed"] is False
     assert event["evidence_refs"] == ["evidence/removal-check"]
+    assert event["validated_evidence_refs"] == []
     # Duplicate invalidation is idempotent.
     again = intelligence.invalidate_intelligence(
         eng_b, intel_id, reason="the endpoint was removed"

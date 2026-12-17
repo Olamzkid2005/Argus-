@@ -56,6 +56,8 @@ CREATE INDEX IF NOT EXISTS idx_incremental_intelligence_org_kind
     ON {HEAD_TABLE}(org_id, kind, state);
 CREATE INDEX IF NOT EXISTS idx_incremental_intelligence_source
     ON {HEAD_TABLE}(org_id, source_engagement_id);
+CREATE INDEX IF NOT EXISTS idx_incremental_intelligence_org_created
+    ON {HEAD_TABLE}(org_id, created_at DESC, intelligence_id);
 
 CREATE TABLE IF NOT EXISTS {VERSIONS_TABLE} (
     org_id TEXT NOT NULL,
@@ -288,8 +290,22 @@ class IncrementalIntelligenceStore:
         states: tuple[str, ...] = (),
         kinds: tuple[str, ...] = (),
         limit: int = 500,
-        offset: int = 0,
+        after_created_at: Any = None,
+        after_intelligence_id: str = "",
     ) -> tuple[list[IntelligenceRecord], list[str]]:
+        raise NotImplementedError
+
+    def query_heads_reporting_page(
+        self,
+        tenant_id: str,
+        *,
+        states: tuple[str, ...] = (),
+        kinds: tuple[str, ...] = (),
+        limit: int = 500,
+        after_created_at: Any = None,
+        after_intelligence_id: str = "",
+    ) -> tuple[list[IntelligenceRecord], list[str], tuple[Any, str] | None]:
+        """Return one keyset page and the cursor for the next page."""
         raise NotImplementedError
 
     def create_head(
@@ -327,6 +343,7 @@ class IncrementalIntelligenceStore:
         engagement_id: str = "",
         intelligence_id: str = "",
         limit: int = 100,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         raise NotImplementedError
 
@@ -537,10 +554,31 @@ class _SQLiteIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         states: tuple[str, ...] = (),
         kinds: tuple[str, ...] = (),
         limit: int = 500,
-        offset: int = 0,
+        after_created_at: Any = None,
+        after_intelligence_id: str = "",
     ) -> tuple[list[IntelligenceRecord], list[str]]:
+        records, errors, _cursor = self.query_heads_reporting_page(
+            tenant_id,
+            states=states,
+            kinds=kinds,
+            limit=limit,
+            after_created_at=after_created_at,
+            after_intelligence_id=after_intelligence_id,
+        )
+        return records, errors
+
+    def query_heads_reporting_page(
+        self,
+        tenant_id: str,
+        *,
+        states: tuple[str, ...] = (),
+        kinds: tuple[str, ...] = (),
+        limit: int = 500,
+        after_created_at: Any = None,
+        after_intelligence_id: str = "",
+    ) -> tuple[list[IntelligenceRecord], list[str], tuple[Any, str] | None]:
         if not tenant_id:
-            return [], []
+            return [], [], None
         clauses = ["org_id = ?"]
         params: list[Any] = [tenant_id]
         if states:
@@ -549,31 +587,43 @@ class _SQLiteIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         if kinds:
             clauses.append(f"kind IN ({', '.join('?' for _ in kinds)})")
             params.extend(kinds)
+        if after_created_at is not None and after_intelligence_id:
+            clauses.append(
+                "(created_at < ? OR (created_at = ? AND intelligence_id > ?))"
+            )
+            params.extend([
+                after_created_at,
+                after_created_at,
+                after_intelligence_id,
+            ])
         params.append(max(1, int(limit)))
-        params.append(max(0, int(offset)))
         rows = self._execute(
-            f"SELECT intelligence_id, version, record FROM {HEAD_TABLE} "
+            f"SELECT intelligence_id, version, record, created_at FROM {HEAD_TABLE} "
             f"WHERE {' AND '.join(clauses)} "
-            "ORDER BY updated_at DESC, intelligence_id ASC LIMIT ? OFFSET ?",
+            "ORDER BY created_at DESC, intelligence_id ASC LIMIT ?",
             tuple(params),
         )
         records: list[IntelligenceRecord] = []
         errors: list[str] = []
+        cursor: tuple[Any, str] | None = None
         for row in rows:
+            created_at = row[3] if len(row) > 3 else ""
             try:
-                records.append(
-                    _decode_record(
-                        row[2],
-                        tenant_id=tenant_id,
-                        intelligence_id=str(row[0]),
-                        version=int(row[1]),
-                    )
+                record = _decode_record(
+                    row[2],
+                    tenant_id=tenant_id,
+                    intelligence_id=str(row[0]),
+                    version=int(row[1]),
                 )
+                records.append(record)
+                if len(row) <= 3:
+                    created_at = record.created_at
             except MalformedIntelligenceRecord as exc:
                 errors.append(
                     f"intelligence row {row[0]!r} v{row[1]} is malformed: {exc}"
                 )
-        return records, errors
+            cursor = (created_at, str(row[0]))
+        return records, errors, cursor
 
     def create_head(
         self, record: IntelligenceRecord
@@ -789,6 +839,7 @@ class _SQLiteIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         engagement_id: str = "",
         intelligence_id: str = "",
         limit: int = 100,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         if not tenant_id:
             return []
@@ -800,12 +851,12 @@ class _SQLiteIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         if intelligence_id:
             clauses.append("intelligence_id = ?")
             params.append(intelligence_id)
-        params.append(max(1, int(limit)))
+        params.extend([max(1, int(limit)), max(0, int(offset))])
         rows = self._execute(
             f"SELECT usage_id, org_id, intelligence_id, intelligence_version, "
             "engagement_id, purpose, decision, objective, context_digest, detail, "
             f"created_at FROM {USAGE_TABLE} WHERE {' AND '.join(clauses)} "
-            "ORDER BY created_at DESC, usage_id DESC LIMIT ?",
+            "ORDER BY created_at DESC, usage_id DESC LIMIT ? OFFSET ?",
             tuple(params),
         )
         columns = [
@@ -901,10 +952,31 @@ class _PostgresIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         states: tuple[str, ...] = (),
         kinds: tuple[str, ...] = (),
         limit: int = 500,
-        offset: int = 0,
+        after_created_at: Any = None,
+        after_intelligence_id: str = "",
     ) -> tuple[list[IntelligenceRecord], list[str]]:
+        records, errors, _cursor = self.query_heads_reporting_page(
+            tenant_id,
+            states=states,
+            kinds=kinds,
+            limit=limit,
+            after_created_at=after_created_at,
+            after_intelligence_id=after_intelligence_id,
+        )
+        return records, errors
+
+    def query_heads_reporting_page(
+        self,
+        tenant_id: str,
+        *,
+        states: tuple[str, ...] = (),
+        kinds: tuple[str, ...] = (),
+        limit: int = 500,
+        after_created_at: Any = None,
+        after_intelligence_id: str = "",
+    ) -> tuple[list[IntelligenceRecord], list[str], tuple[Any, str] | None]:
         if not tenant_id:
-            return [], []
+            return [], [], None
         clauses = ["org_id = %s"]
         params: list[Any] = [tenant_id]
         if states:
@@ -913,33 +985,45 @@ class _PostgresIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         if kinds:
             clauses.append(f"kind IN ({', '.join('%s' for _ in kinds)})")
             params.extend(kinds)
+        if after_created_at is not None and after_intelligence_id:
+            clauses.append(
+                "(created_at < %s OR (created_at = %s AND intelligence_id > %s))"
+            )
+            params.extend([
+                after_created_at,
+                after_created_at,
+                after_intelligence_id,
+            ])
         params.append(max(1, int(limit)))
-        params.append(max(0, int(offset)))
         with self._cursor() as cursor:
             cursor.execute(
-                f"SELECT intelligence_id, version, record FROM {HEAD_TABLE} "
+                f"SELECT intelligence_id, version, record, created_at FROM {HEAD_TABLE} "
                 f"WHERE {' AND '.join(clauses)} "
-                "ORDER BY updated_at DESC, intelligence_id ASC LIMIT %s OFFSET %s",
+                "ORDER BY created_at DESC, intelligence_id ASC LIMIT %s",
                 tuple(params),
             )
             rows = cursor.fetchall()
         records: list[IntelligenceRecord] = []
         errors: list[str] = []
+        next_cursor: tuple[Any, str] | None = None
         for row in rows:
+            created_at = row[3] if len(row) > 3 else ""
             try:
-                records.append(
-                    _decode_record(
-                        row[2],
-                        tenant_id=tenant_id,
-                        intelligence_id=str(row[0]),
-                        version=int(row[1]),
-                    )
+                record = _decode_record(
+                    row[2],
+                    tenant_id=tenant_id,
+                    intelligence_id=str(row[0]),
+                    version=int(row[1]),
                 )
+                records.append(record)
+                if len(row) <= 3:
+                    created_at = record.created_at
             except MalformedIntelligenceRecord as exc:
                 errors.append(
                     f"intelligence row {row[0]!r} v{row[1]} is malformed: {exc}"
                 )
-        return records, errors
+            next_cursor = (created_at, str(row[0]))
+        return records, errors, next_cursor
 
     def create_head(
         self, record: IntelligenceRecord
@@ -1161,6 +1245,7 @@ class _PostgresIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         engagement_id: str = "",
         intelligence_id: str = "",
         limit: int = 100,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         if not tenant_id:
             return []
@@ -1172,13 +1257,13 @@ class _PostgresIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         if intelligence_id:
             clauses.append("intelligence_id = %s")
             params.append(intelligence_id)
-        params.append(max(1, int(limit)))
+        params.extend([max(1, int(limit)), max(0, int(offset))])
         with self._cursor() as cursor:
             cursor.execute(
                 "SELECT usage_id, org_id, intelligence_id, intelligence_version, "
                 "engagement_id, purpose, decision, objective, context_digest, detail, "
                 f"created_at FROM {USAGE_TABLE} WHERE {' AND '.join(clauses)} "
-                "ORDER BY created_at DESC, usage_id DESC LIMIT %s",
+                "ORDER BY created_at DESC, usage_id DESC LIMIT %s OFFSET %s",
                 tuple(params),
             )
             rows = cursor.fetchall()

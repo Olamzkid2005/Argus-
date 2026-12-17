@@ -21,6 +21,7 @@ and never blocks an otherwise authorized engagement.
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import threading
 import uuid
@@ -323,6 +324,46 @@ def _sanitize_provenance(provenance: Provenance) -> Provenance:
     return cleaned
 
 
+def _sanitize_evidence_ref(value: Any) -> str:
+    """Sanitize caller-supplied evidence references before storage/exposure."""
+    return sanitize_text(str(value or "")).strip()[:500]
+
+
+def _captured_verification_refs(row: Any) -> set[str]:
+    """Authoritative references captured by one verification row."""
+    if not isinstance(row, dict):
+        return set()
+    captured: set[str] = set()
+    for field_name in ("evidence_refs", "control_refs"):
+        value = row.get(field_name)
+        if isinstance(value, str) and value.strip():
+            try:
+                value = json.loads(value)
+            except ValueError:
+                value = []
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                text = str(item or "").strip()
+                if text:
+                    captured.add(text)
+    artifacts = row.get("artifacts")
+    if isinstance(artifacts, str) and artifacts.strip():
+        try:
+            artifacts = json.loads(artifacts)
+        except ValueError:
+            artifacts = []
+    if isinstance(artifacts, (list, tuple)):
+        for artifact in artifacts:
+            if isinstance(artifact, dict):
+                path = str(artifact.get("path") or "").strip()
+                if path:
+                    captured.add(path)
+    identifier = str(row.get("id") or "").strip()
+    if identifier:
+        captured.add(identifier)
+    return captured
+
+
 def _sanitize_intelligence(record: IntelligenceRecord) -> IntelligenceRecord:
     cleaned = IntelligenceRecord.from_dict(copy.deepcopy(record.to_dict()))
     cleaned.category = sanitize_text(cleaned.category)[:160]
@@ -360,13 +401,14 @@ def _sanitize_intelligence(record: IntelligenceRecord) -> IntelligenceRecord:
             continue
         safe = dict(event)
         safe["reason"] = sanitize_text(str(safe.get("reason") or ""))[:500]
-        refs = safe.get("evidence_refs")
-        if isinstance(refs, list):
-            safe["evidence_refs"] = [
-                str(ref).strip()[:500]
-                for ref in refs
-                if str(ref or "").strip()
-            ]
+        for ref_key in ("evidence_refs", "validated_evidence_refs"):
+            refs = safe.get(ref_key)
+            if isinstance(refs, list):
+                safe[ref_key] = [
+                    cleaned
+                    for cleaned in (_sanitize_evidence_ref(ref) for ref in refs)
+                    if cleaned
+                ]
         for key in ("actor_engagement_id", "superseded_by"):
             if key in safe:
                 safe[key] = str(safe.get(key) or "").strip()
@@ -625,50 +667,55 @@ class IncrementalIntelligenceService:
         states: tuple[str, ...] = (),
         kinds: tuple[str, ...] = (),
     ) -> tuple[list[IntelligenceRecord], list[str]]:
-        """Read every matching head through bounded pages (no silent cap)."""
+        """Read every matching head through stable keyset pages."""
         if not tenant_id:
             return [], []
         page_size = 500
-        offset = 0
+        cursor: tuple[Any, str] | None = None
         heads: list[IntelligenceRecord] = []
         errors: list[str] = []
-        previous: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        page_method = getattr(self.store, "query_heads_reporting_page", None)
+        supports_keyset = callable(page_method)
         while True:
-            try:
+            if supports_keyset:
+                page, page_errors, next_cursor = page_method(
+                    tenant_id,
+                    states=states,
+                    kinds=kinds,
+                    limit=page_size,
+                    after_created_at=cursor[0] if cursor is not None else None,
+                    after_intelligence_id=cursor[1] if cursor is not None else "",
+                )
+            else:
                 page, page_errors = self.store.query_heads_reporting(
                     tenant_id,
                     states=states,
                     kinds=kinds,
                     limit=page_size,
-                    offset=offset,
                 )
-            except TypeError as exc:
-                if offset != 0 or "offset" not in str(exc):
-                    raise
-                page, page_errors = self.store.query_heads_reporting(
-                    tenant_id,
-                    states=states,
-                    kinds=kinds,
-                    limit=1000,
-                )
-                return list(page), list(page_errors)
+                next_cursor = None
             heads.extend(page)
             errors.extend(page_errors)
             raw_count = len(page) + len(page_errors)
+            if raw_count == 0:
+                break
+            if not supports_keyset:
+                if raw_count >= page_size:
+                    errors.append(
+                        "intelligence store does not support keyset pagination; "
+                        "remaining rows could not be read"
+                    )
+                break
+            if next_cursor is None or next_cursor == cursor:
+                if raw_count >= page_size:
+                    errors.append(
+                        "intelligence pagination did not advance; remaining rows "
+                        "could not be read"
+                    )
+                break
+            cursor = next_cursor
             if raw_count < page_size:
                 break
-            fingerprint = (
-                tuple(record.intelligence_id for record in page),
-                tuple(page_errors),
-            )
-            if previous is not None and fingerprint == previous:
-                errors.append(
-                    "intelligence pagination did not advance; remaining rows "
-                    "could not be read"
-                )
-                break
-            previous = fingerprint
-            offset += page_size
         return heads, errors
 
     def _can_view(
@@ -979,30 +1026,30 @@ class IncrementalIntelligenceService:
         records: list[ExperienceRecord] = []
         errors: list[str] = []
         seen: set[tuple[str, str]] = set()
+        page_method = getattr(spec_store, "query_page", None)
+        supports_keyset = callable(page_method)
         for record_kind in (RECORD_KIND_EXPERIENCE, RECORD_KIND_DIAGNOSTIC):
-            offset = 0
-            previous: tuple[str, ...] | None = None
+            cursor: tuple[Any, str] | None = None
             while True:
-                batch = spec_store.query(
-                    tenant_id,
-                    record_kind=record_kind,
-                    source_engagement_id=engagement_id,
-                    limit=page_size,
-                    offset=offset,
-                )
+                if supports_keyset:
+                    batch, next_cursor = page_method(
+                        tenant_id,
+                        record_kind=record_kind,
+                        source_engagement_id=engagement_id,
+                        limit=page_size,
+                        after_created_at=cursor[0] if cursor is not None else None,
+                        after_experience_id=cursor[1] if cursor is not None else "",
+                    )
+                else:
+                    batch = spec_store.query(
+                        tenant_id,
+                        record_kind=record_kind,
+                        source_engagement_id=engagement_id,
+                        limit=page_size,
+                    )
+                    next_cursor = None
                 if not batch:
                     break
-                fingerprint = tuple(
-                    str(getattr(item, "experience_id", "") or "")
-                    for item in batch
-                )
-                if previous is not None and fingerprint == previous:
-                    errors.append(
-                        f"SPEC {record_kind} pagination did not advance; "
-                        "remaining records could not be read"
-                    )
-                    break
-                previous = fingerprint
                 for record in batch:
                     if not isinstance(record, ExperienceRecord):
                         continue
@@ -1019,9 +1066,23 @@ class IncrementalIntelligenceService:
                         continue
                     seen.add(identity)
                     records.append(record)
+                if not supports_keyset:
+                    if len(batch) >= page_size:
+                        errors.append(
+                            f"SPEC {record_kind} store does not support keyset "
+                            "pagination; remaining records could not be read"
+                        )
+                    break
+                if next_cursor is None or next_cursor == cursor:
+                    if len(batch) >= page_size:
+                        errors.append(
+                            f"SPEC {record_kind} pagination did not advance; "
+                            "remaining records could not be read"
+                        )
+                    break
+                cursor = next_cursor
                 if len(batch) < page_size:
                     break
-                offset += page_size
         records.sort(
             key=lambda item: (
                 str(item.experience_id or ""),
@@ -1855,11 +1916,16 @@ class IncrementalIntelligenceService:
             return IntelligenceDecision(
                 False, "a reason is required to change intelligence state"
             )
-        cleaned_evidence_refs: list[str] = []
+        raw_evidence_refs: list[str] = []
         for ref in evidence_refs or []:
             text = str(ref or "").strip()[:500]
-            if text and text not in cleaned_evidence_refs:
-                cleaned_evidence_refs.append(text)
+            if text and text not in raw_evidence_refs:
+                raw_evidence_refs.append(text)
+        cleaned_evidence_refs: list[str] = []
+        for ref in raw_evidence_refs:
+            cleaned = _sanitize_evidence_ref(ref)
+            if cleaned and cleaned not in cleaned_evidence_refs:
+                cleaned_evidence_refs.append(cleaned)
         identifier = str(intelligence_id or "").strip()
         if not identifier:
             return IntelligenceDecision(False, "an intelligence id is required")
@@ -1923,10 +1989,25 @@ class IncrementalIntelligenceService:
                         False,
                         f"superseding intelligence is {target.state!r}, not current",
                     )
+            validated_evidence_refs: list[str] = []
+            evidence_backed = False
             if new_state == STATE_INVALIDATED:
+                if raw_evidence_refs:
+                    validated_raw = self._validated_invalidation_refs(
+                        boundary, raw_evidence_refs
+                    )
+                    evidence_backed = len(validated_raw) == len(raw_evidence_refs)
+                    validated_sanitized = {
+                        _sanitize_evidence_ref(ref) for ref in validated_raw
+                    }
+                    validated_evidence_refs = [
+                        ref
+                        for ref in cleaned_evidence_refs
+                        if ref in validated_sanitized
+                    ]
                 basis = (
                     "evidence_backed_invalidation"
-                    if cleaned_evidence_refs
+                    if evidence_backed
                     else "operator_requested_invalidation"
                 )
             elif new_state == STATE_STALE:
@@ -1940,8 +2021,9 @@ class IncrementalIntelligenceService:
                 "actor_engagement_id": boundary.engagement_id,
                 "reason": cleaned_reason,
                 "basis": basis,
-                "evidence_backed": bool(cleaned_evidence_refs),
+                "evidence_backed": evidence_backed,
                 "evidence_refs": list(cleaned_evidence_refs),
+                "validated_evidence_refs": list(validated_evidence_refs),
                 "superseded_by": target_id,
                 "recorded_at": moment,
             }
@@ -1951,6 +2033,7 @@ class IncrementalIntelligenceService:
             if target_id:
                 new.superseded_by = target_id
             new.lifecycle_events = [*new.lifecycle_events, event]
+            new = _sanitize_intelligence(new)
             try:
                 saved, appended = self._append_version_loop(
                     tenant_id=boundary.tenant_id, head=head, new_record=new
@@ -2071,6 +2154,159 @@ class IncrementalIntelligenceService:
         except Exception:  # noqa: BLE001
             return []
 
+    def _validated_invalidation_refs(
+        self, boundary: _Boundary, raw_refs: list[str]
+    ) -> set[str]:
+        """Return references backed by an authoritative row of this actor."""
+        wanted = {str(ref).strip() for ref in raw_refs if str(ref or "").strip()}
+        if not wanted:
+            return set()
+        rows: dict[str, dict[str, Any]] = {}
+
+        def consider(row: Any, expected_id: str = "") -> None:
+            if not isinstance(row, dict):
+                return
+            if str(row.get("engagement_id") or "").strip() != boundary.engagement_id:
+                return
+            authorization = row.get("authorization_context")
+            if isinstance(authorization, str) and authorization.strip():
+                try:
+                    authorization = json.loads(authorization)
+                except ValueError:
+                    authorization = None
+            if isinstance(authorization, dict) and authorization.get("authorized") is False:
+                return
+            if row.get("completed") is False:
+                return
+            row_id = str(row.get("id") or expected_id or "").strip()
+            key = row_id or f"row-{len(rows)}"
+            rows[key] = row
+
+        load = None
+        try:
+            from spec.verification_authority import load_verification_record
+
+            load = load_verification_record
+        except Exception:  # noqa: BLE001 - unavailable authority fails closed
+            load = None
+        if load is not None:
+            for ref in wanted:
+                try:
+                    consider(load(ref), ref)
+                except Exception:  # noqa: BLE001
+                    continue
+            try:
+                records, _errors = self._spec_records_for_engagement(
+                    boundary.tenant_id, boundary.engagement_id
+                )
+            except Exception:  # noqa: BLE001
+                records = []
+            for record in records:
+                row_id = str(
+                    getattr(record, "verification_result_id", "") or ""
+                ).strip()
+                if not row_id:
+                    continue
+                try:
+                    consider(load(row_id), row_id)
+                except Exception:  # noqa: BLE001
+                    continue
+        try:
+            from database.connection import local_mode_active
+
+            local_mode = bool(local_mode_active())
+        except Exception:  # noqa: BLE001
+            local_mode = True
+        if not local_mode:
+            try:
+                from database.repositories.verification_repository import (
+                    VerificationRepository,
+                )
+
+                for row in VerificationRepository().load_for_engagement(
+                    boundary.engagement_id, limit=1000
+                ):
+                    consider(row)
+            except Exception:  # noqa: BLE001 - optional repository
+                pass
+        validated: set[str] = set()
+        for row in rows.values():
+            validated |= wanted & _captured_verification_refs(row)
+        return validated
+
+    def _visible_usage_events(
+        self,
+        boundary: _Boundary,
+        *,
+        intelligence_id: str = "",
+        limit: int | None = 100,
+        visible_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return usage events only for currently visible intelligence."""
+        batch_size = 500
+        offset = 0
+        collected: list[dict[str, Any]] = []
+        head_cache: dict[str, IntelligenceRecord | None] = {}
+        access_cache: dict[str, EngagementAccess | str] = {}
+        previous: tuple[tuple[str, str], ...] | None = None
+
+        def event_visible(event: dict[str, Any]) -> bool:
+            record_id = str(event.get("intelligence_id") or "").strip()
+            if not record_id:
+                return False
+            if visible_ids is not None:
+                return record_id in visible_ids
+            if record_id not in head_cache:
+                try:
+                    head_cache[record_id] = self.store.get_head(
+                        boundary.tenant_id, record_id
+                    )
+                except Exception:  # noqa: BLE001 - hidden on lookup failure
+                    head_cache[record_id] = None
+            head = head_cache[record_id]
+            if head is None:
+                return False
+            allowed, _reason = self._can_view(boundary, head, access_cache)
+            return allowed
+
+        while True:
+            try:
+                batch = self.store.usage_for(
+                    boundary.tenant_id,
+                    engagement_id=boundary.engagement_id,
+                    intelligence_id=intelligence_id,
+                    limit=batch_size,
+                    offset=offset,
+                )
+            except TypeError as exc:
+                if offset != 0 or "offset" not in str(exc):
+                    raise
+                batch = self.store.usage_for(
+                    boundary.tenant_id,
+                    engagement_id=boundary.engagement_id,
+                    intelligence_id=intelligence_id,
+                    limit=batch_size,
+                )
+            if not batch:
+                break
+            for event in batch:
+                if event_visible(event):
+                    collected.append(event)
+                    if limit is not None and len(collected) >= limit:
+                        return collected[:limit]
+            fingerprint = tuple(
+                (
+                    str(event.get("usage_id") or ""),
+                    str(event.get("created_at") or ""),
+                )
+                for event in batch
+            )
+            if len(batch) < batch_size or fingerprint == previous:
+                break
+            previous = fingerprint
+            offset += batch_size
+        return collected if limit is None else collected[:limit]
+
     def usage_history(
         self,
         engagement_id: str,
@@ -2085,16 +2321,16 @@ class IncrementalIntelligenceService:
             return []
         if not boundary.access.read_enabled:
             return []
-        if intelligence_id:
-            head = self.get_intelligence(engagement_id, intelligence_id)
+        record_id = str(intelligence_id or "").strip()
+        if record_id:
+            head = self.get_intelligence(engagement_id, record_id)
             if head is None:
                 return []
         try:
-            return self.store.usage_for(
-                boundary.tenant_id,
-                engagement_id=boundary.engagement_id,
-                intelligence_id=str(intelligence_id or "").strip(),
-                limit=limit,
+            return self._visible_usage_events(
+                boundary,
+                intelligence_id=record_id,
+                limit=max(1, int(limit)),
             )
         except Exception:  # noqa: BLE001 - usage history is optional
             return []
@@ -2151,10 +2387,12 @@ class IncrementalIntelligenceService:
             "superseded": 0,
         }
         by_kind: dict[str, int] = {}
+        visible_ids: set[str] = set()
         for head in heads:
             allowed, _ = self._can_view(boundary, head, cache)
             if not allowed:
                 continue
+            visible_ids.add(head.intelligence_id)
             totals["records"] += 1
             by_kind[head.kind] = by_kind.get(head.kind, 0) + 1
             if head.state == STATE_CURRENT:
@@ -2168,8 +2406,8 @@ class IncrementalIntelligenceService:
         purpose_counts: dict[str, int] = {}
         usage_events = 0
         try:
-            usage = self.store.usage_for(
-                boundary.tenant_id, engagement_id=boundary.engagement_id, limit=1000
+            usage = self._visible_usage_events(
+                boundary, limit=None, visible_ids=visible_ids
             )
             usage_events = len(usage)
             for event in usage:

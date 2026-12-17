@@ -70,6 +70,8 @@ _SQLITE_SCHEMA = f"""
         ON {TABLE}(org_id, source_engagement_id);
     CREATE INDEX IF NOT EXISTS idx_{TABLE}_org_evidence
         ON {TABLE}(org_id, evidence_engagement_id);
+    CREATE INDEX IF NOT EXISTS idx_{TABLE}_org_created
+        ON {TABLE}(org_id, created_at DESC, experience_id);
 """
 
 
@@ -210,8 +212,26 @@ class SpecStore:
         procedure_digest: str = "",
         source_engagement_id: str = "",
         limit: int = 50,
-        offset: int = 0,
+        after_created_at: Any = None,
+        after_experience_id: str = "",
     ) -> list[Any]:
+        raise NotImplementedError
+
+    def query_page(
+        self,
+        tenant_id: str,
+        *,
+        category: str = "",
+        objective: str = "",
+        record_kind: str = "",
+        states: tuple[str, ...] = (),
+        procedure_digest: str = "",
+        source_engagement_id: str = "",
+        limit: int = 50,
+        after_created_at: Any = None,
+        after_experience_id: str = "",
+    ) -> tuple[list[Any], tuple[Any, str] | None]:
+        """Return one keyset page and the cursor for the next page."""
         raise NotImplementedError
 
     def list_all(
@@ -652,10 +672,39 @@ class _SQLiteSpecStore(SpecStore):
         procedure_digest: str = "",
         source_engagement_id: str = "",
         limit: int = 50,
-        offset: int = 0,
+        after_created_at: Any = None,
+        after_experience_id: str = "",
     ) -> list[Any]:
+        records, _cursor = self.query_page(
+            tenant_id,
+            category=category,
+            objective=objective,
+            record_kind=record_kind,
+            states=states,
+            procedure_digest=procedure_digest,
+            source_engagement_id=source_engagement_id,
+            limit=limit,
+            after_created_at=after_created_at,
+            after_experience_id=after_experience_id,
+        )
+        return records
+
+    def query_page(
+        self,
+        tenant_id: str,
+        *,
+        category: str = "",
+        objective: str = "",
+        record_kind: str = "",
+        states: tuple[str, ...] = (),
+        procedure_digest: str = "",
+        source_engagement_id: str = "",
+        limit: int = 50,
+        after_created_at: Any = None,
+        after_experience_id: str = "",
+    ) -> tuple[list[Any], tuple[Any, str] | None]:
         if not tenant_id:
-            return []
+            return [], None
         clauses: list[str] = ["org_id = ?"]
         params: list[Any] = [tenant_id]
         if category:
@@ -678,15 +727,28 @@ class _SQLiteSpecStore(SpecStore):
                 "(source_engagement_id = ? OR evidence_engagement_id = ?)"
             )
             params.extend([source_engagement_id, source_engagement_id])
+        if after_created_at is not None and after_experience_id:
+            clauses.append(
+                "(created_at < ? OR (created_at = ? AND experience_id > ?))"
+            )
+            params.extend([
+                after_created_at,
+                after_created_at,
+                after_experience_id,
+            ])
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, int(limit)))
-        params.append(max(0, int(offset)))
         rows = self._execute(
-            f"SELECT experience_id, record FROM {TABLE}{where} "
-            "ORDER BY updated_at DESC, experience_id ASC LIMIT ? OFFSET ?",
+            f"SELECT experience_id, record, created_at FROM {TABLE}{where} "
+            "ORDER BY created_at DESC, experience_id ASC LIMIT ?",
             tuple(params),
         )
-        return [_record_from_row(row) for row in rows]
+        records: list[Any] = []
+        cursor: tuple[Any, str] | None = None
+        for row in rows:
+            records.append(_record_from_row(row))
+            cursor = (row[2], str(row[0]))
+        return records, cursor
 
     def list_all(
         self, tenant_id: str, *, limit: int = 100, offset: int = 0
@@ -910,10 +972,39 @@ class _PostgresSpecStore(SpecStore):
         procedure_digest: str = "",
         source_engagement_id: str = "",
         limit: int = 50,
-        offset: int = 0,
+        after_created_at: Any = None,
+        after_experience_id: str = "",
     ) -> list[Any]:
+        records, _cursor = self.query_page(
+            tenant_id,
+            category=category,
+            objective=objective,
+            record_kind=record_kind,
+            states=states,
+            procedure_digest=procedure_digest,
+            source_engagement_id=source_engagement_id,
+            limit=limit,
+            after_created_at=after_created_at,
+            after_experience_id=after_experience_id,
+        )
+        return records
+
+    def query_page(
+        self,
+        tenant_id: str,
+        *,
+        category: str = "",
+        objective: str = "",
+        record_kind: str = "",
+        states: tuple[str, ...] = (),
+        procedure_digest: str = "",
+        source_engagement_id: str = "",
+        limit: int = 50,
+        after_created_at: Any = None,
+        after_experience_id: str = "",
+    ) -> tuple[list[Any], tuple[Any, str] | None]:
         if not tenant_id:
-            return []
+            return [], None
         clauses: list[str] = ["org_id = %s"]
         params: list[Any] = [tenant_id]
         if category:
@@ -936,17 +1027,30 @@ class _PostgresSpecStore(SpecStore):
                 "(source_engagement_id = %s OR evidence_engagement_id = %s)"
             )
             params.extend([source_engagement_id, source_engagement_id])
+        if after_created_at is not None and after_experience_id:
+            clauses.append(
+                "(created_at < %s OR (created_at = %s AND experience_id > %s))"
+            )
+            params.extend([
+                after_created_at,
+                after_created_at,
+                after_experience_id,
+            ])
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, int(limit)))
-        params.append(max(0, int(offset)))
         with self._cursor() as cursor:
             cursor.execute(
-                f"SELECT experience_id, record FROM {TABLE}{where} "
-                "ORDER BY updated_at DESC, experience_id ASC LIMIT %s OFFSET %s",
+                f"SELECT experience_id, record, created_at FROM {TABLE}{where} "
+                "ORDER BY created_at DESC, experience_id ASC LIMIT %s",
                 tuple(params),
             )
             rows = cursor.fetchall()
-        return [_record_from_row(row) for row in rows]
+        records: list[Any] = []
+        next_cursor: tuple[Any, str] | None = None
+        for row in rows:
+            records.append(_record_from_row(row))
+            next_cursor = (row[2], str(row[0]))
+        return records, next_cursor
 
     def list_all(
         self, tenant_id: str, *, limit: int = 100, offset: int = 0

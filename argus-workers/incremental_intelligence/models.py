@@ -543,8 +543,21 @@ class IntelligenceRecord:
             "conflict_details": [dict(item) for item in self.conflict_details],
             "lifecycle_events": [
                 {
-                    **dict(item),
-                    "evidence_refs": list(item.get("evidence_refs") or []),
+                    **{
+                        key: value
+                        for key, value in item.items()
+                        if key not in ("evidence_refs", "validated_evidence_refs")
+                    },
+                    "evidence_refs": [
+                        _redact_lifecycle_ref(ref)
+                        for ref in (item.get("evidence_refs") or [])
+                        if str(ref or "").strip()
+                    ],
+                    "validated_evidence_refs": [
+                        _redact_lifecycle_ref(ref)
+                        for ref in (item.get("validated_evidence_refs") or [])
+                        if str(ref or "").strip()
+                    ],
                 }
                 for item in self.lifecycle_events
             ],
@@ -606,6 +619,12 @@ class IntelligenceRecord:
         if not record.intelligence_id:
             raise ValueError("intelligence record has no id")
         return record
+
+
+def _redact_lifecycle_ref(value: Any) -> str:
+    from spec.redaction import sanitize_text
+
+    return sanitize_text(str(value or "")).strip()[:500]
 
 
 def _is_verified_provenance(item: Provenance) -> bool:
