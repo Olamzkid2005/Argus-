@@ -25,8 +25,11 @@ Adding a tool means adding a spec entry, not writing a new verifier block.
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import shutil
+import tempfile
 import time
 from dataclasses import dataclass
 from enum import StrEnum
@@ -644,6 +647,24 @@ TOOL_SPECS: dict[str, ToolSpec] = build_specs()
 
 _RUN_CACHE: dict[str, tuple[int, str, str]] = {}
 
+#: Every live tool run is bound to one throwaway engagement in an isolated
+#: store. W1.1 refuses an unbound security-tool call, so the verifier supplies
+#: the same binding the production runners do — without writing evidence or
+#: findings into the user's ~/.argus store or database.
+_VERIFICATION_ENGAGEMENT_ID = "eng-tool-verification"
+_VERIFICATION_STORE = tempfile.mkdtemp(prefix="argus-tool-verification-")
+atexit.register(shutil.rmtree, _VERIFICATION_STORE, True)
+_VERIFICATION_DB = os.path.join(_VERIFICATION_STORE, "assessments.db")
+_VERIFICATION_ENV = {
+    "ARGUS_ENGAGEMENT_ID": _VERIFICATION_ENGAGEMENT_ID,
+    "ARGUS_SPEC_DB": _VERIFICATION_DB,
+    "ARGUS_CONTINUITY_DB": _VERIFICATION_DB,
+    "ARGUS_LOCAL_DB": _VERIFICATION_DB,
+    "ARGUS_RUN_DB": _VERIFICATION_DB,
+    "ARGUS_DATA_DIR": os.path.join(_VERIFICATION_STORE, "data"),
+    "ARGUS_LOCAL_MODE": "1",
+}
+
 
 def _target_argv(tool) -> list[str]:
     """The argv fragment that passes a target URL to this tool."""
@@ -677,12 +698,15 @@ def _run_live(spec: ToolSpec) -> tuple[int, str, str] | None:
     if not available:
         return None
 
+    overlay = dict(_VERIFICATION_ENV)
+    if spec.name in _LLM_PINNED:
+        overlay.update(_LLM_FAST_FALLBACK)
     result = tool.run(
         *_target_argv(tool),
         spec.target(),
         *spec.extra_args,
         timeout=spec.live_timeout,
-        env_overlay=dict(_LLM_FAST_FALLBACK) if spec.name in _LLM_PINNED else None,
+        env_overlay=overlay,
     )
     if result is None:
         return None
@@ -831,8 +855,10 @@ class ToolRunVerifier:
         findings = parse_tool_output(self.tool_name, output)
         if not findings:
             # A tool parser may not recognise the normalized records a shim
-            # emits; fall back to the records themselves.
-            records = _structured_result(output)
+            # emits; fall back to the records themselves. A shim also writes
+            # its engagement-attach log line to stderr, so a JSON stdout
+            # contract is judged on stdout alone before the run is called empty.
+            records = _structured_result(output) or _structured_result(stdout)
             if records:
                 return self._judge(records, "live run", "live run -> normalized record")
             if findings is None:

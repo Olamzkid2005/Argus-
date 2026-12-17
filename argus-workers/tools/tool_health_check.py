@@ -98,6 +98,24 @@ BROWSER_VERIFIERS = (
 )
 
 
+def _module_available(module_name: str) -> bool:
+    """Whether *module_name* is an installed importable dependency.
+
+    A test process can leave a stub entry in ``sys.modules`` with no
+    ``__spec__``; ``importlib.util.find_spec`` raises ``ValueError`` for that
+    entry instead of returning ``None``. A stub is not an installed package,
+    so it counts as unavailable rather than crashing the health check.
+    """
+    if module_name in sys.modules:
+        module = sys.modules[module_name]
+        if module is None or getattr(module, "__spec__", None) is None:
+            return False
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -267,7 +285,7 @@ def check_registry_tool(
     dependency_problem = tool_unavailability_reason(tool_name)
     if dependency_problem is None:
         for module_name in RUNTIME_PYTHON_MODULES.get(tool_name, ()):
-            if importlib.util.find_spec(module_name) is None:
+            if not _module_available(module_name):
                 dependency_problem = f"python module {module_name!r} is not installed"
                 break
     return assess_tool(

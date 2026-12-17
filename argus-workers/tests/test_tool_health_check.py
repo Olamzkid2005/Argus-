@@ -128,6 +128,20 @@ def test_evidence_with_wrong_engagement_or_tool_stays_at_level_four(tmp_path):
     assert "does not match" in wrong_tool["next_requirement"]
 
 
+def test_a_stubbed_module_without_a_spec_is_not_an_installed_dependency(monkeypatch):
+    """A test stub in sys.modules must not crash the dependency probe."""
+    import types
+
+    stub = types.ModuleType("playwright")
+    stub.__spec__ = None
+    monkeypatch.setitem(sys.modules, "playwright", stub)
+
+    assert health._module_available("playwright") is False
+    result = health.check_registry_tool("playwright-bola")
+    assert result["level"] <= 2
+    assert "playwright" in result["next_requirement"]
+
+
 def test_report_names_every_level_and_tool():
     results = health.check_all()
     report = health.render_report(
