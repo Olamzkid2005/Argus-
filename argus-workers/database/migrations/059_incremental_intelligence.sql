@@ -69,8 +69,6 @@ CREATE INDEX IF NOT EXISTS idx_incremental_intelligence_org_kind
     ON incremental_intelligence(org_id, kind, state);
 CREATE INDEX IF NOT EXISTS idx_incremental_intelligence_source
     ON incremental_intelligence(org_id, source_engagement_id);
-CREATE INDEX IF NOT EXISTS idx_incremental_intelligence_org_created
-    ON incremental_intelligence(org_id, created_at DESC, intelligence_id);
 
 CREATE TABLE IF NOT EXISTS incremental_intelligence_versions (
     org_id UUID NOT NULL,
@@ -137,8 +135,6 @@ CREATE INDEX IF NOT EXISTS idx_spec_experiences_org_source
     ON spec_experiences(org_id, source_engagement_id);
 CREATE INDEX IF NOT EXISTS idx_spec_experiences_org_evidence
     ON spec_experiences(org_id, evidence_engagement_id);
-CREATE INDEX IF NOT EXISTS idx_spec_experiences_org_created
-    ON spec_experiences(org_id, created_at DESC, experience_id);
 
 -- Tenant and ownership consistency for the intelligence head ------------------
 

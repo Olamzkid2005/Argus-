@@ -72,6 +72,8 @@ def planning_brief(result: RetrievalResult | None) -> dict[str, Any]:
         "ineffective_tools": result.ineffective_tools(),
         "excluded_count": len(result.excluded),
         "malformed_count": len(result.malformed),
+        "incomplete_count": len(result.incomplete),
+        "complete": not result.incomplete,
         "authorization": {
             "grants_execution": False,
             "note": (

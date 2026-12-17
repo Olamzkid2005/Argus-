@@ -113,6 +113,45 @@ class _BoundaryError(RuntimeError):
 
 
 @dataclass
+class _HeadRead:
+    heads: list[Any] = field(default_factory=list)
+    malformed: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
+
+
+def _method_overridden(instance: Any, method_name: str, base_class: Any) -> bool:
+    """Whether *instance* implements *method_name* itself (not the base stub)."""
+    method = getattr(instance, method_name, None)
+    if not callable(method):
+        return False
+    base = getattr(base_class, method_name, None) if base_class is not None else None
+    if base is None:
+        return True
+    method_impl = getattr(method, "__func__", method)
+    base_impl = getattr(base, "__func__", base)
+    return method_impl is not base_impl
+
+
+class IntelligenceList(list):
+    """List of visible intelligence records with read-completeness state."""
+
+    def __init__(
+        self,
+        values: Any = (),
+        *,
+        malformed: list[str] | None = None,
+        incomplete: list[str] | None = None,
+    ) -> None:
+        super().__init__(values)
+        self.malformed = list(malformed or [])
+        self.incomplete = list(incomplete or [])
+
+    @property
+    def complete(self) -> bool:
+        return not self.incomplete
+
+
+@dataclass
 class RetrievalResult:
     engagement_id: str
     available: bool = True
@@ -122,6 +161,7 @@ class RetrievalResult:
     avoid: list[CandidateEvaluation] = field(default_factory=list)
     excluded: list[CandidateEvaluation] = field(default_factory=list)
     malformed: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
     packet: str = ""
     usage_recorded: bool = False
     usage_error: str = ""
@@ -130,6 +170,10 @@ class RetrievalResult:
     @property
     def applicable(self) -> list[CandidateEvaluation]:
         return list(self.recommendations)
+
+    @property
+    def complete(self) -> bool:
+        return not self.incomplete
 
     def recommended_ids(self) -> list[str]:
         return [item.record.intelligence_id for item in self.recommendations]
@@ -181,6 +225,8 @@ class RetrievalResult:
                 for item in self.excluded
             ],
             "malformed": list(self.malformed),
+            "incomplete": list(self.incomplete),
+            "complete": self.complete,
             "packet": self.packet,
             "usage_recorded": self.usage_recorded,
             "usage_error": self.usage_error,
@@ -329,6 +375,13 @@ def _sanitize_evidence_ref(value: Any) -> str:
     return sanitize_text(str(value or "")).strip()[:500]
 
 
+def _explicit_true(value: Any) -> bool:
+    """Return True only for an explicit true boolean (or SQLite integer 1)."""
+    if value is True:
+        return True
+    return isinstance(value, int) and not isinstance(value, bool) and value == 1
+
+
 def _captured_verification_refs(row: Any) -> set[str]:
     """Authoritative references captured by one verification row."""
     if not isinstance(row, dict):
@@ -358,9 +411,6 @@ def _captured_verification_refs(row: Any) -> set[str]:
                 path = str(artifact.get("path") or "").strip()
                 if path:
                     captured.add(path)
-    identifier = str(row.get("id") or "").strip()
-    if identifier:
-        captured.add(identifier)
     return captured
 
 
@@ -660,33 +710,50 @@ class IncrementalIntelligenceService:
         cache[source_engagement_id] = access
         return access
 
-    def _query_all_heads(
+    def _read_all_heads(
         self,
         tenant_id: str,
         *,
         states: tuple[str, ...] = (),
         kinds: tuple[str, ...] = (),
-    ) -> tuple[list[IntelligenceRecord], list[str]]:
-        """Read every matching head through stable keyset pages."""
+    ) -> _HeadRead:
+        """Read matching heads through stable keyset pages when available."""
+        result = _HeadRead()
         if not tenant_id:
-            return [], []
+            return result
         page_size = 500
         cursor: tuple[Any, str] | None = None
-        heads: list[IntelligenceRecord] = []
-        errors: list[str] = []
         page_method = getattr(self.store, "query_heads_reporting_page", None)
-        supports_keyset = callable(page_method)
+        supports_keyset = _method_overridden(
+            self.store, "query_heads_reporting_page", IncrementalIntelligenceStore
+        )
         while True:
             if supports_keyset:
-                page, page_errors, next_cursor = page_method(
-                    tenant_id,
-                    states=states,
-                    kinds=kinds,
-                    limit=page_size,
-                    after_created_at=cursor[0] if cursor is not None else None,
-                    after_intelligence_id=cursor[1] if cursor is not None else "",
-                )
+                try:
+                    page, page_errors, next_cursor = page_method(
+                        tenant_id,
+                        states=states,
+                        kinds=kinds,
+                        limit=page_size,
+                        after_created_at=cursor[0] if cursor is not None else None,
+                        after_intelligence_id=cursor[1] if cursor is not None else "",
+                    )
+                except NotImplementedError:
+                    supports_keyset = False
+                    if cursor is not None:
+                        result.incomplete.append(
+                            "intelligence keyset pagination became unavailable; "
+                            "remaining rows could not be read"
+                        )
+                        break
+                    continue
             else:
+                if not callable(getattr(self.store, "query_heads_reporting", None)):
+                    result.incomplete.append(
+                        "intelligence store does not support keyset pagination; "
+                        "remaining rows could not be read"
+                    )
+                    break
                 page, page_errors = self.store.query_heads_reporting(
                     tenant_id,
                     states=states,
@@ -694,21 +761,21 @@ class IncrementalIntelligenceService:
                     limit=page_size,
                 )
                 next_cursor = None
-            heads.extend(page)
-            errors.extend(page_errors)
+            result.heads.extend(page)
+            result.malformed.extend(page_errors)
             raw_count = len(page) + len(page_errors)
             if raw_count == 0:
                 break
             if not supports_keyset:
                 if raw_count >= page_size:
-                    errors.append(
+                    result.incomplete.append(
                         "intelligence store does not support keyset pagination; "
                         "remaining rows could not be read"
                     )
                 break
             if next_cursor is None or next_cursor == cursor:
                 if raw_count >= page_size:
-                    errors.append(
+                    result.incomplete.append(
                         "intelligence pagination did not advance; remaining rows "
                         "could not be read"
                     )
@@ -716,7 +783,18 @@ class IncrementalIntelligenceService:
             cursor = next_cursor
             if raw_count < page_size:
                 break
-        return heads, errors
+        return result
+
+    def _query_all_heads(
+        self,
+        tenant_id: str,
+        *,
+        states: tuple[str, ...] = (),
+        kinds: tuple[str, ...] = (),
+    ) -> tuple[list[IntelligenceRecord], list[str]]:
+        """Compatibility wrapper returning heads and all read errors."""
+        result = self._read_all_heads(tenant_id, states=states, kinds=kinds)
+        return result.heads, [*result.malformed, *result.incomplete]
 
     def _can_view(
         self,
@@ -848,12 +926,14 @@ class IncrementalIntelligenceService:
         moment = self._now(now)
 
         try:
-            heads, malformed = self._query_all_heads(boundary.tenant_id)
+            read = self._read_all_heads(boundary.tenant_id)
         except Exception as exc:  # noqa: BLE001 - retrieval failure is non-fatal
             result.available = False
             result.reason = f"intelligence store unavailable: {exc}"
             return result
-        result.malformed = list(malformed)
+        heads = read.heads
+        result.malformed = list(read.malformed)
+        result.incomplete = list(read.incomplete)
 
         prohibited = _prohibited_methods(boundary.engagement_id)
         tools = list(available_tools or ())
@@ -1027,19 +1107,35 @@ class IncrementalIntelligenceService:
         errors: list[str] = []
         seen: set[tuple[str, str]] = set()
         page_method = getattr(spec_store, "query_page", None)
-        supports_keyset = callable(page_method)
+        try:
+            from spec.store import SpecStore as _SpecStoreBase
+        except Exception:  # noqa: BLE001 - duck-typed stores still work
+            _SpecStoreBase = None
+        supports_keyset = _method_overridden(
+            spec_store, "query_page", _SpecStoreBase
+        )
         for record_kind in (RECORD_KIND_EXPERIENCE, RECORD_KIND_DIAGNOSTIC):
             cursor: tuple[Any, str] | None = None
             while True:
                 if supports_keyset:
-                    batch, next_cursor = page_method(
-                        tenant_id,
-                        record_kind=record_kind,
-                        source_engagement_id=engagement_id,
-                        limit=page_size,
-                        after_created_at=cursor[0] if cursor is not None else None,
-                        after_experience_id=cursor[1] if cursor is not None else "",
-                    )
+                    try:
+                        batch, next_cursor = page_method(
+                            tenant_id,
+                            record_kind=record_kind,
+                            source_engagement_id=engagement_id,
+                            limit=page_size,
+                            after_created_at=cursor[0] if cursor is not None else None,
+                            after_experience_id=cursor[1] if cursor is not None else "",
+                        )
+                    except NotImplementedError:
+                        supports_keyset = False
+                        if cursor is not None:
+                            errors.append(
+                                f"SPEC {record_kind} keyset pagination became "
+                                "unavailable; remaining records could not be read"
+                            )
+                            break
+                        continue
                 else:
                     batch = spec_store.query(
                         tenant_id,
@@ -1336,8 +1432,8 @@ class IncrementalIntelligenceService:
     ) -> None:
         try:
             if spec_record is not None and spec_record.variant_of:
-                siblings, _errors = self._query_all_heads(tenant_id)
-                for sibling in siblings:
+                read = self._read_all_heads(tenant_id)
+                for sibling in read.heads:
                     if sibling.intelligence_id == saved.intelligence_id:
                         continue
                     if str(sibling.project_id or "").strip() != str(
@@ -2063,11 +2159,12 @@ class IncrementalIntelligenceService:
         if not boundary.access.read_enabled:
             return []
         try:
-            heads, _errors = self._query_all_heads(
+            read = self._read_all_heads(
                 boundary.tenant_id, states=(STATE_CURRENT,)
             )
         except Exception:  # noqa: BLE001
             return []
+        heads = read.heads
         moment = self._now(now)
         cache: dict[str, EngagementAccess | str] = {}
         stale: list[dict[str, Any]] = []
@@ -2169,14 +2266,20 @@ class IncrementalIntelligenceService:
             if str(row.get("engagement_id") or "").strip() != boundary.engagement_id:
                 return
             authorization = row.get("authorization_context")
-            if isinstance(authorization, str) and authorization.strip():
+            if isinstance(authorization, str):
+                if not authorization.strip():
+                    return
                 try:
                     authorization = json.loads(authorization)
-                except ValueError:
-                    authorization = None
-            if isinstance(authorization, dict) and authorization.get("authorized") is False:
+                except (TypeError, ValueError):
+                    return
+            if not isinstance(authorization, dict):
                 return
-            if row.get("completed") is False:
+            if authorization.get("authorized") is not True:
+                return
+            if not _explicit_true(row.get("completed")):
+                return
+            if not _captured_verification_refs(row):
                 return
             row_id = str(row.get("id") or expected_id or "").strip()
             key = row_id or f"row-{len(rows)}"
@@ -2241,14 +2344,17 @@ class IncrementalIntelligenceService:
         intelligence_id: str = "",
         limit: int | None = 100,
         visible_ids: set[str] | None = None,
+        errors: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Return usage events only for currently visible intelligence."""
         batch_size = 500
-        offset = 0
+        cursor: tuple[Any, Any] | None = None
         collected: list[dict[str, Any]] = []
         head_cache: dict[str, IntelligenceRecord | None] = {}
         access_cache: dict[str, EngagementAccess | str] = {}
-        previous: tuple[tuple[str, str], ...] | None = None
+        supports_keyset = _method_overridden(
+            self.store, "usage_for", IncrementalIntelligenceStore
+        )
 
         def event_visible(event: dict[str, Any]) -> bool:
             record_id = str(event.get("intelligence_id") or "").strip()
@@ -2269,24 +2375,73 @@ class IncrementalIntelligenceService:
             allowed, _reason = self._can_view(boundary, head, access_cache)
             return allowed
 
+        def record_error(message: str) -> None:
+            if errors is not None:
+                errors.append(message)
+
         while True:
-            try:
-                batch = self.store.usage_for(
-                    boundary.tenant_id,
-                    engagement_id=boundary.engagement_id,
-                    intelligence_id=intelligence_id,
-                    limit=batch_size,
-                    offset=offset,
-                )
-            except TypeError as exc:
-                if offset != 0 or "offset" not in str(exc):
-                    raise
-                batch = self.store.usage_for(
-                    boundary.tenant_id,
-                    engagement_id=boundary.engagement_id,
-                    intelligence_id=intelligence_id,
-                    limit=batch_size,
-                )
+            legacy_page = False
+            if supports_keyset:
+                try:
+                    batch = self.store.usage_for(
+                        boundary.tenant_id,
+                        engagement_id=boundary.engagement_id,
+                        intelligence_id=intelligence_id,
+                        limit=batch_size,
+                        after_created_at=(
+                            cursor[0] if cursor is not None else None
+                        ),
+                        after_usage_id=(
+                            cursor[1] if cursor is not None else ""
+                        ),
+                    )
+                except NotImplementedError:
+                    supports_keyset = False
+                    if cursor is not None:
+                        record_error(
+                            "usage keyset pagination became unavailable; "
+                            "remaining events could not be read"
+                        )
+                        break
+                    legacy_page = True
+                    batch = self.store.usage_for(
+                        boundary.tenant_id,
+                        engagement_id=boundary.engagement_id,
+                        intelligence_id=intelligence_id,
+                        limit=batch_size,
+                    )
+                except TypeError as exc:
+                    if "after_" not in str(exc):
+                        raise
+                    supports_keyset = False
+                    if cursor is not None:
+                        record_error(
+                            "usage store does not support keyset pagination; "
+                            "remaining events could not be read"
+                        )
+                        break
+                    legacy_page = True
+                    batch = self.store.usage_for(
+                        boundary.tenant_id,
+                        engagement_id=boundary.engagement_id,
+                        intelligence_id=intelligence_id,
+                        limit=batch_size,
+                    )
+            else:
+                legacy_page = True
+                try:
+                    batch = self.store.usage_for(
+                        boundary.tenant_id,
+                        engagement_id=boundary.engagement_id,
+                        intelligence_id=intelligence_id,
+                        limit=batch_size,
+                    )
+                except NotImplementedError:
+                    record_error(
+                        "usage store does not support pagination; remaining "
+                        "events could not be read"
+                    )
+                    break
             if not batch:
                 break
             for event in batch:
@@ -2294,17 +2449,28 @@ class IncrementalIntelligenceService:
                     collected.append(event)
                     if limit is not None and len(collected) >= limit:
                         return collected[:limit]
-            fingerprint = tuple(
-                (
-                    str(event.get("usage_id") or ""),
-                    str(event.get("created_at") or ""),
-                )
-                for event in batch
-            )
-            if len(batch) < batch_size or fingerprint == previous:
+            if legacy_page:
+                if len(batch) >= batch_size:
+                    record_error(
+                        "usage store does not support keyset pagination; "
+                        "remaining events could not be read"
+                    )
                 break
-            previous = fingerprint
-            offset += batch_size
+            if len(batch) < batch_size:
+                break
+            last = batch[-1]
+            next_cursor = (last.get("created_at"), last.get("usage_id"))
+            if (
+                next_cursor == cursor
+                or not next_cursor[0]
+                or next_cursor[1] in (None, "")
+            ):
+                record_error(
+                    "usage pagination did not advance; remaining events "
+                    "could not be read"
+                )
+                break
+            cursor = next_cursor
         return collected if limit is None else collected[:limit]
 
     def usage_history(
@@ -2335,24 +2501,31 @@ class IncrementalIntelligenceService:
         except Exception:  # noqa: BLE001 - usage history is optional
             return []
 
-    def list_intelligence(self, engagement_id: str) -> list[dict[str, Any]]:
+    def list_intelligence(self, engagement_id: str) -> IntelligenceList:
         try:
             boundary = self._resolve_boundary(engagement_id)
         except _BoundaryError:
-            return []
+            return IntelligenceList()
         if not boundary.access.read_enabled:
-            return []
+            return IntelligenceList()
         try:
-            heads, _errors = self._query_all_heads(boundary.tenant_id)
+            read = self._read_all_heads(boundary.tenant_id)
         except Exception:  # noqa: BLE001
-            return []
+            return IntelligenceList(
+                [],
+                incomplete=["intelligence store unavailable"],
+            )
         cache: dict[str, EngagementAccess | str] = {}
         visible: list[dict[str, Any]] = []
-        for head in heads:
+        for head in read.heads:
             allowed, _ = self._can_view(boundary, head, cache)
             if allowed:
                 visible.append(head.to_public_dict())
-        return visible
+        return IntelligenceList(
+            visible,
+            malformed=read.malformed,
+            incomplete=read.incomplete,
+        )
 
     def summary(self, engagement_id: str) -> dict[str, Any]:
         base: dict[str, Any] = {
@@ -2372,10 +2545,13 @@ class IncrementalIntelligenceService:
             base["reason"] = "intelligence access is disabled for this engagement"
             return base
         try:
-            heads, errors = self._query_all_heads(boundary.tenant_id)
+            read = self._read_all_heads(boundary.tenant_id)
         except Exception as exc:  # noqa: BLE001 - reporting survives
             base["reason"] = f"intelligence store unavailable: {exc}"
             return base
+        heads = read.heads
+        malformed = read.malformed
+        incomplete_errors = list(read.incomplete)
         cache: dict[str, EngagementAccess | str] = {}
         totals = {
             "records": 0,
@@ -2407,7 +2583,10 @@ class IncrementalIntelligenceService:
         usage_events = 0
         try:
             usage = self._visible_usage_events(
-                boundary, limit=None, visible_ids=visible_ids
+                boundary,
+                limit=None,
+                visible_ids=visible_ids,
+                errors=incomplete_errors,
             )
             usage_events = len(usage)
             for event in usage:
@@ -2423,7 +2602,9 @@ class IncrementalIntelligenceService:
                 "engagement_id": boundary.engagement_id,
                 "totals": totals,
                 "by_kind": by_kind,
-                "malformed_rows": len(errors),
+                "malformed_rows": len(malformed),
+                "incomplete": bool(incomplete_errors),
+                "incomplete_errors": list(incomplete_errors),
                 "usage": {
                     "events_for_engagement": usage_events,
                     "by_decision": usage_counts,
@@ -2486,6 +2667,7 @@ __all__ = [
     "INCREMENTAL_INTELLIGENCE_FEATURE_FLAG",
     "IncrementalIntelligenceService",
     "IntelligenceDecision",
+    "IntelligenceList",
     "RetrievalResult",
     "attach_incremental_intelligence",
     "get_incremental_service",

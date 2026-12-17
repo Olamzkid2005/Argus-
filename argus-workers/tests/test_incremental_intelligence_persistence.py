@@ -621,6 +621,88 @@ def test_keyset_pagination_survives_concurrent_updated_at_changes(
         store.close()
 
 
+def test_usage_keyset_pagination_survives_concurrent_insert(
+    db_path, contract, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    eng_a = helper.new_engagement(
+        db_path, org_id=TENANT, metadata=helper.login_context_metadata()
+    )
+    eng_b = helper.new_engagement(
+        db_path, org_id=TENANT, metadata=helper.login_context_metadata()
+    )
+    spec = SpecService(_SQLiteSpecStore(db_path))
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="usage-page-base",
+    )
+    spec.stop()
+    store, service = _open(db_path)
+    try:
+        acc = service.accumulate_for_engagement(eng_a)
+        assert acc.created == 1, acc.to_dict()
+        intel_id = acc.records[0]["intelligence_id"]
+        base = datetime(2026, 12, 1, tzinfo=UTC)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executemany(
+                "INSERT INTO incremental_intelligence_usage "
+                "(org_id, intelligence_id, intelligence_version, engagement_id, "
+                "purpose, decision, objective, context_digest, detail, created_at) "
+                "VALUES (?, ?, 1, ?, 'retrieval', 'retrieved', '', '', '{}', ?)",
+                [
+                    (
+                        TENANT,
+                        intel_id,
+                        eng_b,
+                        (base + timedelta(seconds=index)).isoformat(),
+                    )
+                    for index in range(600)
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        original_usage_for = store.usage_for
+        inserted: set[str] = set()
+
+        def injecting_usage_for(*args, **kwargs):
+            batch = original_usage_for(*args, **kwargs)
+            if not inserted:
+                inserted.add("new")
+                conn = sqlite3.connect(db_path)
+                try:
+                    conn.execute(
+                        "INSERT INTO incremental_intelligence_usage "
+                        "(org_id, intelligence_id, intelligence_version, engagement_id, "
+                        "purpose, decision, objective, context_digest, detail, created_at) "
+                        "VALUES (?, ?, 1, ?, 'retrieval', 'retrieved', '', '', '{}', ?)",
+                        (TENANT, intel_id, eng_b, "2030-01-01T00:00:00+00:00"),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            return batch
+
+        monkeypatch.setattr(store, "usage_for", injecting_usage_for)
+        events = service.usage_history(eng_b, intelligence_id=intel_id, limit=1000)
+        assert inserted
+        ids = [event["usage_id"] for event in events]
+        assert len(ids) == len(set(ids)) == 600
+        assert all(event["created_at"] < "2030-01-01T00:00:00+00:00" for event in events)
+        # A fresh summary read sees every event, including the concurrent one.
+        assert not service.summary(eng_b)["incomplete"]
+        summary = service.summary(eng_b)
+        assert summary["usage"]["events_for_engagement"] == 601
+    finally:
+        store.close()
+
+
 # ── PostgreSQL store SQL alignment (recording fake cursor) ─────────────
 
 
@@ -787,13 +869,31 @@ def test_postgres_store_sql_placeholders_tenant_scope_and_casts(monkeypatch):
         500,
     )
 
-    # Usage history paginates with a stable predicate order and offset.
+    # Usage history paginates with the same stable keyset predicate, no OFFSET.
     cursor = _RecordingCursor(responses=[[]])
     _install_fake_pg(monkeypatch, cursor)
-    assert store.usage_for(TENANT, engagement_id="eng-pg", limit=10, offset=20) == []
+    assert (
+        store.usage_for(
+            TENANT,
+            engagement_id="eng-pg",
+            limit=10,
+            after_created_at="2026-12-01T00:00:00+00:00",
+            after_usage_id="usage-b",
+        )
+        == []
+    )
     usage_sql, usage_params = cursor.statements[0]
-    assert "ORDER BY created_at DESC, usage_id DESC LIMIT %s OFFSET %s" in usage_sql
-    assert usage_params == (TENANT, "eng-pg", 10, 20)
+    assert "ORDER BY created_at DESC, usage_id DESC LIMIT %s" in usage_sql
+    assert "OFFSET" not in usage_sql
+    assert "(created_at < %s OR (created_at = %s AND usage_id < %s))" in usage_sql
+    assert usage_params == (
+        TENANT,
+        "eng-pg",
+        "2026-12-01T00:00:00+00:00",
+        "2026-12-01T00:00:00+00:00",
+        "usage-b",
+        10,
+    )
 
 
 def test_migration_059_matches_store_and_is_structural():
@@ -829,10 +929,12 @@ def test_migration_059_matches_store_and_is_structural():
         "Rollback",
         "idx_spec_experiences_org_source",
         "idx_spec_experiences_org_evidence",
-        "idx_incremental_intelligence_org_created",
-        "idx_spec_experiences_org_created",
     ):
         assert needle in migration
+    # Migration 059 was already applied in existing environments; the new
+    # keyset indexes must live in a later migration instead of being edited in.
+    assert "idx_incremental_intelligence_org_created" not in migration
+    assert "idx_spec_experiences_org_created" not in migration
     # The delete trigger's function must be declared before the trigger uses
     # it (PostgreSQL resolves the function at CREATE TRIGGER time).
     assert migration.index(
@@ -847,3 +949,87 @@ def test_migration_059_matches_store_and_is_structural():
     assert "record JSONB NOT NULL" in migration
     assert "org_id UUID NOT NULL" in migration
     assert "UNIQUE (org_id, intelligence_key)" in migration
+
+
+def test_migration_060_adds_keyset_indexes_for_upgraded_databases(monkeypatch):
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from database.migrations import runner as migration_runner
+
+    migrations_dir = (
+        Path(__file__).resolve().parents[1] / "database" / "migrations"
+    )
+    migration_059 = (migrations_dir / "059_incremental_intelligence.sql").read_text()
+    migration_060 = (
+        migrations_dir / "060_incremental_intelligence_keyset_indexes.sql"
+    ).read_text()
+    assert "idx_incremental_intelligence_org_created" not in migration_059
+    assert "idx_spec_experiences_org_created" not in migration_059
+    for index_name, table in (
+        ("idx_incremental_intelligence_org_created", "incremental_intelligence"),
+        ("idx_spec_experiences_org_created", "spec_experiences"),
+    ):
+        assert f"CREATE INDEX IF NOT EXISTS {index_name}" in migration_060
+        assert f"ON {table}(org_id, created_at DESC," in migration_060
+    assert "BEGIN;" not in migration_060
+    assert "COMMIT;" not in migration_060
+
+    # Simulate a database where 059 was already applied: rerunning migrations
+    # must apply 060 and issue its CREATE INDEX statements.
+    all_files = [path.name for path in migration_runner._get_migration_files()]
+    applied = [name for name in all_files if name != "060_incremental_intelligence_keyset_indexes.sql"]
+    executed: list[str] = []
+
+    class _Cursor:
+        def __init__(self):
+            self.rows: list[tuple] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params=()):
+            text = str(sql)
+            executed.append(text)
+            if "SELECT filename FROM _migrations" in text:
+                self.rows = [(name,) for name in applied]
+            elif "SELECT to_regclass" in text:
+                self.rows = [("organizations",)]
+            elif "information_schema.columns" in text:
+                self.rows = [("status",)]
+            else:
+                self.rows = []
+
+        def fetchone(self):
+            return self.rows[0] if self.rows else None
+
+        def fetchall(self):
+            return list(self.rows)
+
+    class _Connection:
+        def cursor(self):
+            return _Cursor()
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+        def close(self):
+            return None
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psycopg2",
+        SimpleNamespace(connect=lambda *args, **kwargs: _Connection()),
+    )
+    applied_now = migration_runner.run_migrations("postgresql://fake/argus")
+    assert applied_now == ["060_incremental_intelligence_keyset_indexes.sql"]
+    joined = "\n".join(executed)
+    assert "CREATE INDEX IF NOT EXISTS idx_incremental_intelligence_org_created" in joined
+    assert "CREATE INDEX IF NOT EXISTS idx_spec_experiences_org_created" in joined

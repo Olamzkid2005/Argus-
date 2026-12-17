@@ -1003,6 +1003,120 @@ def test_invalidation_evidence_requires_actor_authority_and_is_sanitized(
     assert foreign_event["validated_evidence_refs"] == []
 
 
+def test_invalidation_evidence_requires_positive_attestation_and_real_refs(
+    db_path, spec, contract, intelligence
+):
+    owner = _eng(db_path)
+
+    def make_target(label: str) -> str:
+        helper.learn_verified(
+            spec,
+            tenant_id=TENANT_A,
+            engagement_id=owner,
+            contract=contract,
+            action_id=f"positive-{label}",
+            objective=f"{OBJECTIVE} {label}",
+            category=CATEGORY,
+            tool_sequence=["httpx", "hydra"],
+            evidence_refs=[f"evidence/{owner}/{label}.json"],
+        )
+        acc = intelligence.accumulate_for_engagement(owner)
+        return next(
+            row["intelligence_id"]
+            for row in acc.records
+            if row["action"] == "created"
+        )
+
+    def checker(label: str, mutate, *, expect_backed: bool = False):
+        target_id = make_target(label)
+        governance = _eng(db_path, extra={"intelligence_mutation": True})
+        proof = helper.learn_verified(
+            spec,
+            tenant_id=TENANT_A,
+            engagement_id=governance,
+            contract=contract,
+            action_id=f"gov-{label}",
+            tool_sequence=["httpx", "gobuster"],
+            evidence_refs=[f"evidence/{governance}/{label}.json"],
+        )
+        row = support.RECORDS[proof.verification_result_id]
+        mutate(row)
+        decision = intelligence.invalidate_intelligence(
+            governance,
+            target_id,
+            reason=f"positive attestation case {label}",
+            evidence_refs=list(proof.evidence_refs),
+        )
+        assert decision.recorded and decision.record is not None, decision
+        event = decision.record.lifecycle_events[-1]
+        expected = (
+            "evidence_backed_invalidation"
+            if expect_backed
+            else "operator_requested_invalidation"
+        )
+        assert event["basis"] == expected, (label, event)
+        assert event["evidence_backed"] is expect_backed, (label, event)
+        return proof, event
+
+    # Positive control: SQLite's integer boolean 1 and JSON-string
+    # authorization are normalized as explicit true attestations.
+    _, valid_event = checker(
+        "sqlite-valid",
+        lambda row: row.update(
+            {
+                "completed": 1,
+                "authorization_context": json.dumps({"authorized": True}),
+            }
+        ),
+        expect_backed=True,
+    )
+    assert valid_event["validated_evidence_refs"]
+
+    cases = {
+        "missing-auth": lambda row: row.pop("authorization_context", None),
+        "none-auth": lambda row: row.update({"authorization_context": None}),
+        "empty-auth": lambda row: row.update({"authorization_context": {}}),
+        "malformed-auth": lambda row: row.update(
+            {"authorization_context": "{not-json"}
+        ),
+        "unauthorized": lambda row: row.update(
+            {"authorization_context": {"authorized": False}}
+        ),
+        "missing-completed": lambda row: row.pop("completed", None),
+        "none-completed": lambda row: row.update({"completed": None}),
+        "false-completed": lambda row: row.update({"completed": False}),
+        "sqlite-zero-completed": lambda row: row.update({"completed": 0}),
+    }
+    for label, mutate in cases.items():
+        checker(label, mutate, expect_backed=False)
+
+    # A verification record ID must not substitute for an actual captured
+    # evidence reference, even when the row itself has captured references.
+    bare_id_target = make_target("bare-verification-id")
+    bare_governance = _eng(db_path, extra={"intelligence_mutation": True})
+    bare_proof = helper.learn_verified(
+        spec,
+        tenant_id=TENANT_A,
+        engagement_id=bare_governance,
+        contract=contract,
+        action_id="gov-bare-verification-id",
+        tool_sequence=["httpx", "gobuster"],
+        evidence_refs=[f"evidence/{bare_governance}/bare.json"],
+    )
+    assert support.RECORDS[bare_proof.verification_result_id]["evidence_refs"]
+    bare = intelligence.invalidate_intelligence(
+        bare_governance,
+        bare_id_target,
+        reason="bare verification id is not evidence",
+        evidence_refs=[bare_proof.verification_result_id],
+    )
+    assert bare.recorded and bare.record is not None
+    bare_event = bare.record.lifecycle_events[-1]
+    assert bare_event["basis"] == "operator_requested_invalidation"
+    assert bare_event["evidence_backed"] is False
+    assert bare_event["validated_evidence_refs"] == []
+
+
 def test_conflicting_controls_deny_and_conflicting_projects_fail_closed():
     read_conflict = access_from_record(
         "eng-read-conflict",

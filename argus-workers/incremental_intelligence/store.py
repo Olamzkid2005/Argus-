@@ -343,7 +343,8 @@ class IncrementalIntelligenceStore:
         engagement_id: str = "",
         intelligence_id: str = "",
         limit: int = 100,
-        offset: int = 0,
+        after_created_at: Any = None,
+        after_usage_id: Any = "",
     ) -> list[dict[str, Any]]:
         raise NotImplementedError
 
@@ -839,7 +840,8 @@ class _SQLiteIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         engagement_id: str = "",
         intelligence_id: str = "",
         limit: int = 100,
-        offset: int = 0,
+        after_created_at: Any = None,
+        after_usage_id: Any = "",
     ) -> list[dict[str, Any]]:
         if not tenant_id:
             return []
@@ -851,12 +853,17 @@ class _SQLiteIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         if intelligence_id:
             clauses.append("intelligence_id = ?")
             params.append(intelligence_id)
-        params.extend([max(1, int(limit)), max(0, int(offset))])
+        if after_created_at is not None and after_usage_id not in (None, ""):
+            clauses.append(
+                "(created_at < ? OR (created_at = ? AND usage_id < ?))"
+            )
+            params.extend([after_created_at, after_created_at, after_usage_id])
+        params.append(max(1, int(limit)))
         rows = self._execute(
             f"SELECT usage_id, org_id, intelligence_id, intelligence_version, "
             "engagement_id, purpose, decision, objective, context_digest, detail, "
             f"created_at FROM {USAGE_TABLE} WHERE {' AND '.join(clauses)} "
-            "ORDER BY created_at DESC, usage_id DESC LIMIT ? OFFSET ?",
+            "ORDER BY created_at DESC, usage_id DESC LIMIT ?",
             tuple(params),
         )
         columns = [
@@ -1245,7 +1252,8 @@ class _PostgresIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         engagement_id: str = "",
         intelligence_id: str = "",
         limit: int = 100,
-        offset: int = 0,
+        after_created_at: Any = None,
+        after_usage_id: Any = "",
     ) -> list[dict[str, Any]]:
         if not tenant_id:
             return []
@@ -1257,13 +1265,18 @@ class _PostgresIncrementalIntelligenceStore(IncrementalIntelligenceStore):
         if intelligence_id:
             clauses.append("intelligence_id = %s")
             params.append(intelligence_id)
-        params.extend([max(1, int(limit)), max(0, int(offset))])
+        if after_created_at is not None and after_usage_id not in (None, ""):
+            clauses.append(
+                "(created_at < %s OR (created_at = %s AND usage_id < %s))"
+            )
+            params.extend([after_created_at, after_created_at, after_usage_id])
+        params.append(max(1, int(limit)))
         with self._cursor() as cursor:
             cursor.execute(
                 "SELECT usage_id, org_id, intelligence_id, intelligence_version, "
                 "engagement_id, purpose, decision, objective, context_digest, detail, "
                 f"created_at FROM {USAGE_TABLE} WHERE {' AND '.join(clauses)} "
-                "ORDER BY created_at DESC, usage_id DESC LIMIT %s OFFSET %s",
+                "ORDER BY created_at DESC, usage_id DESC LIMIT %s",
                 tuple(params),
             )
             rows = cursor.fetchall()

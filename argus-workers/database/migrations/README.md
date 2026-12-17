@@ -12,6 +12,8 @@
 - `059_incremental_intelligence.sql` — Incremental Intelligence cross-engagement
   lifecycle (`incremental_intelligence`, append-only `..._versions`, `..._links`,
   `..._usage`); consumes SPEC-verified discoveries and never grants authorization
+- `060_incremental_intelligence_keyset_indexes.sql` — keyset pagination indexes
+  for Incremental Intelligence heads and SPEC experiences on upgraded databases
 
 ## How to Apply
 

@@ -26,6 +26,7 @@ from incremental_intelligence.service import (
     reset_incremental_service,
 )
 from incremental_intelligence.store import (
+    IncrementalIntelligenceStore,
     IncrementalIntelligenceStoreUnavailable,
     MalformedIntelligenceRecord,
     _SQLiteIncrementalIntelligenceStore,
@@ -842,6 +843,12 @@ def test_malformed_stored_record_is_reported_and_skipped(
     assert result.recommendations == []
     assert result.malformed
     assert intel_id in " ".join(result.malformed)
+    assert result.incomplete == []
+    assert result.complete is True
+    summary = intelligence.summary(eng_b)
+    assert summary["malformed_rows"] == 1
+    assert summary["incomplete"] is False
+    assert summary["incomplete_errors"] == []
     with pytest.raises(MalformedIntelligenceRecord):
         intelligence.store.get_head(TENANT, intel_id)
     assert intelligence.get_intelligence(eng_b, intel_id) is None
@@ -851,6 +858,74 @@ def test_malformed_stored_record_is_reported_and_skipped(
     assert acc.created == 0 and acc.updated == 0
     assert acc.errors
     assert "malformed" in " ".join(acc.errors).lower()
+
+
+def test_incomplete_head_read_is_exposed_and_not_reported_as_malformed(
+    db_path, spec, contract, intelligence
+):
+    eng_a = _engagement(db_path)
+    eng_b = _engagement(db_path)
+    helper.learn_verified(
+        spec,
+        tenant_id=TENANT,
+        engagement_id=eng_a,
+        contract=contract,
+        action_id="incomplete-base",
+    )
+    acc = intelligence.accumulate_for_engagement(eng_a)
+    assert acc.created == 1
+    intel_id = acc.records[0]["intelligence_id"]
+    real_head = intelligence.store.get_head(TENANT, intel_id)
+    assert real_head is not None
+
+    class LegacyHeadStore(IncrementalIntelligenceStore):
+        """Implements legacy paging only; inherits the page stub unchanged."""
+
+        backend = "legacy"
+
+        def get_head(self, tenant_id, intelligence_id):
+            return intelligence.store.get_head(tenant_id, intelligence_id)
+
+        def query_heads_reporting(
+            self,
+            tenant_id,
+            *,
+            states=(),
+            kinds=(),
+            limit=500,
+            after_created_at=None,
+            after_intelligence_id="",
+        ):
+            return [real_head] * 500, ["malformed row fixture"]
+
+        def usage_for(self, *args, **kwargs):
+            return []
+
+    service = IncrementalIntelligenceService(
+        store=LegacyHeadStore(), spec_store=spec
+    )
+    listed = service.list_intelligence(eng_b)
+    assert len(listed) == 500
+    assert listed.complete is False
+    assert listed.malformed == ["malformed row fixture"]
+    assert listed.incomplete
+    assert "keyset" in " ".join(listed.incomplete)
+
+    summary = service.summary(eng_b)
+    assert summary["available"] is True
+    assert summary["totals"]["records"] == 500
+    assert summary["malformed_rows"] == 1
+    assert summary["incomplete"] is True
+    assert summary["incomplete_errors"]
+
+    retrieved = service.retrieve(
+        eng_b, objective=OBJECTIVE, category=CATEGORY, record_usage=False
+    )
+    assert retrieved.available and retrieved.authorized
+    assert retrieved.complete is False
+    assert retrieved.malformed == ["malformed row fixture"]
+    assert retrieved.incomplete
+    assert retrieved.to_dict()["complete"] is False
 
 
 def test_store_unavailable_is_safe_for_retrieval_and_accumulation(
