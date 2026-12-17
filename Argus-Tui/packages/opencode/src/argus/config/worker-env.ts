@@ -15,6 +15,7 @@ import { SETTINGS, resolveSetting } from "./settings"
 /** argus.config.yaml `features.<key>` → Python worker environment variable. */
 export const WORKER_FEATURE_ENV: Readonly<Record<string, string>> = {
   spec_self_learning: "ARGUS_FF_SPEC_SELF_LEARNING",
+  incremental_intelligence: "ARGUS_FF_INCREMENTAL_INTELLIGENCE",
 }
 
 /**

@@ -18,6 +18,8 @@ describe("FeatureFlags", () => {
     expect(flags.isEnabled(Feature.APPROVAL_GATES)).toBe(true)
     expect(flags.isEnabled(Feature.LLM_FINDING_ANALYSIS)).toBe(true)
     expect(flags.isEnabled(Feature.ENCRYPTION_AT_REST)).toBe(false)
+    expect(flags.isEnabled(Feature.SPEC_SELF_LEARNING)).toBe(true)
+    expect(flags.isEnabled(Feature.INCREMENTAL_INTELLIGENCE)).toBe(true)
   })
 
   test("DETERMINISTIC_FALLBACK defaults to true (auto-fallback)", () => {

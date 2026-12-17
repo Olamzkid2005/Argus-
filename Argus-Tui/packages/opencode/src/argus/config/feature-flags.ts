@@ -25,6 +25,7 @@ export enum Feature {
   LLM_FINDING_ANALYSIS = "llm_finding_analysis",
   ENCRYPTION_AT_REST = "encryption_at_rest",
   SPEC_SELF_LEARNING = "spec_self_learning",
+  INCREMENTAL_INTELLIGENCE = "incremental_intelligence",
 }
 
 const DEFAULT_FEATURES: Record<Feature, boolean> = {
@@ -37,6 +38,9 @@ const DEFAULT_FEATURES: Record<Feature, boolean> = {
   // On by default; /config exposes it as features.spec_self_learning and the
   // worker receives the resolved value as ARGUS_FF_SPEC_SELF_LEARNING.
   [Feature.SPEC_SELF_LEARNING]: true,
+  // On by default; /config exposes it as features.incremental_intelligence and
+  // the worker receives the resolved value as ARGUS_FF_INCREMENTAL_INTELLIGENCE.
+  [Feature.INCREMENTAL_INTELLIGENCE]: true,
 }
 
 export class FeatureFlags implements IFeatureFlags {

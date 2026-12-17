@@ -190,3 +190,67 @@ def test_flag_defaults_on_without_explicit_enable(monkeypatch):
         assert spec_enabled() is True
     finally:
         _clear_flag_cache()
+
+
+def test_incremental_intelligence_flag_defaults_on(monkeypatch):
+    """Incremental Intelligence is on by default; an explicit 0 disables it."""
+    from incremental_intelligence.service import incremental_intelligence_enabled
+
+    monkeypatch.delenv("ARGUS_FF_INCREMENTAL_INTELLIGENCE", raising=False)
+    monkeypatch.delenv("ARGUS_AUTONOMOUS", raising=False)
+    _clear_flag_cache()
+    try:
+        assert incremental_intelligence_enabled() is True
+        monkeypatch.setenv("ARGUS_FF_INCREMENTAL_INTELLIGENCE", "0")
+        _clear_flag_cache()
+        assert incremental_intelligence_enabled() is False
+        monkeypatch.setenv("ARGUS_FF_INCREMENTAL_INTELLIGENCE", "1")
+        _clear_flag_cache()
+        assert incremental_intelligence_enabled() is True
+    finally:
+        _clear_flag_cache()
+
+
+def test_spec_and_incremental_intelligence_switches_are_independent(monkeypatch):
+    """Turning one off must not silently disable the other."""
+    from types import SimpleNamespace
+
+    from spec.service import attach_spec
+
+    spec_sentinel = object()
+    intelligence_sentinel = object()
+    monkeypatch.setattr("spec.service.get_spec_service", lambda: spec_sentinel)
+    monkeypatch.setattr(
+        "incremental_intelligence.service.get_incremental_service",
+        lambda: intelligence_sentinel,
+    )
+    monkeypatch.delenv("ARGUS_AUTONOMOUS", raising=False)
+    monkeypatch.delenv("ARGUS_FF_INCREMENTAL_INTELLIGENCE", raising=False)
+    monkeypatch.delenv("ARGUS_FF_SPEC_SELF_LEARNING", raising=False)
+
+    def attach(spec_on: bool, incremental_on: bool) -> SimpleNamespace:
+        monkeypatch.setenv("ARGUS_FF_SPEC_SELF_LEARNING", "1" if spec_on else "0")
+        monkeypatch.setenv("ARGUS_FF_INCREMENTAL_INTELLIGENCE", "1" if incremental_on else "0")
+        _clear_flag_cache()
+        agent = SimpleNamespace()
+        attach_spec(agent)
+        return agent
+
+    try:
+        both = attach(True, True)
+        assert both.spec_service is spec_sentinel
+        assert both.incremental_intelligence is intelligence_sentinel
+
+        only_spec = attach(True, False)
+        assert only_spec.spec_service is spec_sentinel
+        assert getattr(only_spec, "incremental_intelligence", None) is None
+
+        only_incremental = attach(False, True)
+        assert getattr(only_incremental, "spec_service", None) is None
+        assert only_incremental.incremental_intelligence is intelligence_sentinel
+
+        neither = attach(False, False)
+        assert getattr(neither, "spec_service", None) is None
+        assert getattr(neither, "incremental_intelligence", None) is None
+    finally:
+        _clear_flag_cache()

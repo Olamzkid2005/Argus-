@@ -134,6 +134,41 @@ describe("settings registry", () => {
     }
   })
 
+  it("exposes Incremental Intelligence and reads the worker flag as an editable default", () => {
+    process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"] = "0"
+    try {
+      const resolved = resolveSetting(setting("features.incremental_intelligence"), paths())
+      expect(resolved).toEqual({ value: "false", source: "default", inheritedSource: "default" })
+      expect(isReadOnlyInScope(resolved)).toBe(false)
+    } finally {
+      delete process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"]
+    }
+  })
+
+  it("a saved Incremental Intelligence setting overrides the inherited worker flag", () => {
+    process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"] = "0"
+    writeUser("features:\n  incremental_intelligence: true\n")
+    try {
+      const resolved = resolveSetting(setting("features.incremental_intelligence"), paths())
+      expect(resolved.value).toBe("true")
+      expect(resolved.source).toBe("user")
+    } finally {
+      delete process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"]
+    }
+  })
+
+  it("an explicit ARGUS_FEATURE_* override wins over the saved Incremental Intelligence setting", () => {
+    writeProject("features:\n  incremental_intelligence: false\n")
+    process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"] = "true"
+    try {
+      const resolved = resolveSetting(setting("features.incremental_intelligence"), paths())
+      expect(resolved.value).toBe("true")
+      expect(resolved.source).toBe("environment")
+    } finally {
+      delete process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"]
+    }
+  })
+
   it("shows a feature flag spelled as its enum value", () => {
     writeProject("features:\n  approval_gates: false\n")
     const resolved = resolveSetting(setting("features.approval_gates"), paths())
@@ -201,6 +236,13 @@ describe("writeSetting", () => {
     const parsed = parse(readFileSync(paths().project, "utf-8"))
     expect(parsed.features.spec_self_learning).toBe(true)
     expect(verifyWritten(setting("features.spec_self_learning"), "project", "true", paths().project)).toBe(true)
+  })
+
+  it("writes the Incremental Intelligence setting as a boolean feature flag", () => {
+    writeSetting(setting("features.incremental_intelligence"), "project", "false", paths().project)
+    const parsed = parse(readFileSync(paths().project, "utf-8"))
+    expect(parsed.features.incremental_intelligence).toBe(false)
+    expect(verifyWritten(setting("features.incremental_intelligence"), "project", "false", paths().project)).toBe(true)
   })
 
   it("writes numbers as numbers and lists as lists", () => {

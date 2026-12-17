@@ -178,15 +178,17 @@ function targetListEnv(name: string): { value: string; source: ConfigSource } | 
 }
 
 /**
- * The worker's own SPEC switch, read as a default when no config file or
- * ARGUS_FEATURE_* override decides. A deployment that already enables SPEC
- * through ARGUS_FF_SPEC_SELF_LEARNING keeps that behaviour on upgrade, while
- * a value saved from /config still wins.
+ * A worker feature switch (ARGUS_FF_*), read as a default when no config file
+ * or ARGUS_FEATURE_* override decides. A deployment that already sets the
+ * worker variable keeps that behaviour on upgrade, while a value saved from
+ * /config still wins.
  */
-function specWorkerFlagFallback(): string | undefined {
-  const raw = process.env["ARGUS_FF_SPEC_SELF_LEARNING"]?.trim().toLowerCase()
-  if (!raw) return undefined
-  return raw === "1" || raw === "true" || raw === "yes" || raw === "on" ? "true" : "false"
+function workerFlagFallback(envName: string): () => string | undefined {
+  return () => {
+    const raw = process.env[envName]?.trim().toLowerCase()
+    if (!raw) return undefined
+    return raw === "1" || raw === "true" || raw === "yes" || raw === "on" ? "true" : "false"
+  }
 }
 
 /**
@@ -210,7 +212,18 @@ export const SETTINGS: SettingDefinition[] = [
     choices: ENABLED_DISABLED,
     defaultValue: "true",
     env: featureEnv(Feature.SPEC_SELF_LEARNING),
-    fallback: specWorkerFlagFallback,
+    fallback: workerFlagFallback("ARGUS_FF_SPEC_SELF_LEARNING"),
+    effect: "next-engagement",
+  },
+  {
+    id: `features.${Feature.INCREMENTAL_INTELLIGENCE}`,
+    category: "INTELLIGENCE",
+    label: "Incremental Intelligence",
+    description: "Recall and accumulate verified cross-engagement intelligence",
+    choices: ENABLED_DISABLED,
+    defaultValue: "true",
+    env: featureEnv(Feature.INCREMENTAL_INTELLIGENCE),
+    fallback: workerFlagFallback("ARGUS_FF_INCREMENTAL_INTELLIGENCE"),
     effect: "next-engagement",
   },
   {
@@ -347,7 +360,7 @@ export const SETTINGS: SettingDefinition[] = [
 ]
 
 /** Overlay categories in display order. */
-export const SETTING_CATEGORIES = ["SPEC", "FEATURES", "EVIDENCE", "SECURITY", "STORAGE"] as const
+export const SETTING_CATEGORIES = ["SPEC", "INTELLIGENCE", "FEATURES", "EVIDENCE", "SECURITY", "STORAGE"] as const
 
 /** Settings that hold a free-form comma-separated list rather than fixed choices. */
 export function isListSetting(setting: SettingDefinition): boolean {

@@ -24,6 +24,8 @@ let previous: {
   scope?: string
   specWorkerFlag?: string
   specFeatureFlag?: string
+  incrementalWorkerFlag?: string
+  incrementalFeatureFlag?: string
 }
 
 const USER_CONFIG = () => join(dir, "argus-data", "config.yaml")
@@ -40,6 +42,8 @@ beforeEach(() => {
     scope: process.env.ARGUS_SCOPE_MODE,
     specWorkerFlag: process.env.ARGUS_FF_SPEC_SELF_LEARNING,
     specFeatureFlag: process.env.ARGUS_FEATURE_SPEC_SELF_LEARNING,
+    incrementalWorkerFlag: process.env.ARGUS_FF_INCREMENTAL_INTELLIGENCE,
+    incrementalFeatureFlag: process.env.ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE,
   }
   process.env.ARGUS_DATA_DIR = join(dir, "argus-data")
   process.env.HOME = join(dir, "home")
@@ -55,6 +59,8 @@ afterEach(() => {
     ["ARGUS_SCOPE_MODE", previous.scope],
     ["ARGUS_FF_SPEC_SELF_LEARNING", previous.specWorkerFlag],
     ["ARGUS_FEATURE_SPEC_SELF_LEARNING", previous.specFeatureFlag],
+    ["ARGUS_FF_INCREMENTAL_INTELLIGENCE", previous.incrementalWorkerFlag],
+    ["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE", previous.incrementalFeatureFlag],
   ] as const) {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
@@ -143,6 +149,8 @@ describe("ConfigDialog", () => {
       expect(frame).toContain("ARGUS CONFIGURATION")
       expect(frame).toContain("SPEC")
       expect(frame).toContain("SPEC self-learning")
+      expect(frame).toContain("INTELLIGENCE")
+      expect(frame).toContain("Incremental Intelligence")
       expect(frame).toContain("FEATURES")
       expect(frame).toContain("LLM finding analysis")
       expect(frame).toContain("DEFAULT")
@@ -193,6 +201,8 @@ describe("ConfigDialog", () => {
     const app = await mountDialog()
     try {
       expect(app.captureCharFrame()).toContain("> SPEC self-learning")
+      await press(app, "ARROW_DOWN")
+      expect(app.captureCharFrame()).toContain("> Incremental Intelligence")
       await press(app, "ARROW_DOWN")
       expect(app.captureCharFrame()).toContain("> LLM finding analysis")
       await press(app, "ARROW_DOWN")
@@ -394,6 +404,41 @@ describe("ConfigDialog", () => {
     } finally {
       app.cleanup()
       delete process.env.ARGUS_FF_SPEC_SELF_LEARNING
+    }
+  })
+
+  test("Incremental Intelligence is on by default and can be turned off from the overlay", async () => {
+    const app = await mountDialog("incremental")
+    try {
+      const frame = app.captureCharFrame()
+      expect(frame).toContain("INTELLIGENCE")
+      expect(frame).toContain("> Incremental Intelligence")
+      expect(frame).toContain("ENABLED")
+      await press(app, "TAB")
+      expect(app.captureCharFrame()).toContain("[DISABLED*]")
+      app.mockInput.pressEnter()
+      await settle(app, "Saved ✓")
+      expect(parse(readFileSync(USER_CONFIG(), "utf-8")).features.incremental_intelligence).toBe(false)
+      expect(app.captureCharFrame()).toContain("Saved ✓")
+    } finally {
+      app.cleanup()
+    }
+  })
+
+  test("Incremental Intelligence can be turned off over the inherited worker flag", async () => {
+    process.env.ARGUS_FF_INCREMENTAL_INTELLIGENCE = "1"
+    const app = await mountDialog("incremental")
+    try {
+      expect(app.captureCharFrame()).toContain("ENABLED")
+      expect(app.captureCharFrame()).not.toContain("ENVIRONMENT")
+      await press(app, "TAB")
+      expect(app.captureCharFrame()).toContain("[DISABLED*]")
+      app.mockInput.pressEnter()
+      await settle(app, "Saved ✓")
+      expect(parse(readFileSync(USER_CONFIG(), "utf-8")).features.incremental_intelligence).toBe(false)
+    } finally {
+      app.cleanup()
+      delete process.env.ARGUS_FF_INCREMENTAL_INTELLIGENCE
     }
   })
 

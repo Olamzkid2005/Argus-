@@ -19,7 +19,8 @@ export declare enum Feature {
     APPROVAL_GATES = "approval_gates",
     LLM_FINDING_ANALYSIS = "llm_finding_analysis",
     ENCRYPTION_AT_REST = "encryption_at_rest",
-    SPEC_SELF_LEARNING = "spec_self_learning"
+    SPEC_SELF_LEARNING = "spec_self_learning",
+    INCREMENTAL_INTELLIGENCE = "incremental_intelligence"
 }
 export declare class FeatureFlags implements IFeatureFlags {
     private flags;

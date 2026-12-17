@@ -482,17 +482,17 @@ def attach_spec(agent: Any) -> Any:
     experience is an optimisation and must never weaken tool authorization or
     the engagement policy.
     """
-    if agent is None or getattr(agent, "spec_service", None) is not None:
+    if agent is None:
         return agent
-    if not spec_enabled():
-        return agent
-    try:
-        agent.spec_service = get_spec_service()
-    except Exception as exc:  # noqa: BLE001 - experience is an optimisation
-        logger.debug("SPEC could not be attached: %s", exc)
-    # Incremental Intelligence follows the same construction path: flag-gated,
-    # optional, and attached once alongside SPEC. It only contributes
-    # historical hypotheses; SPEC remains the within-engagement learner.
+    if getattr(agent, "spec_service", None) is None and spec_enabled():
+        try:
+            agent.spec_service = get_spec_service()
+        except Exception as exc:  # noqa: BLE001 - experience is an optimisation
+            logger.debug("SPEC could not be attached: %s", exc)
+    # Incremental Intelligence has its own feature flag and is attached
+    # independently so turning SPEC off does not silently disable it (and vice
+    # versa). It only contributes historical hypotheses; SPEC remains the
+    # within-engagement learner.
     try:
         from incremental_intelligence.service import attach_incremental_intelligence
 
