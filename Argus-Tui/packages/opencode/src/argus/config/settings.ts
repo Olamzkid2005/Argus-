@@ -187,7 +187,12 @@ function workerFlagFallback(envName: string): () => string | undefined {
   return () => {
     const raw = process.env[envName]?.trim().toLowerCase()
     if (!raw) return undefined
-    return raw === "1" || raw === "true" || raw === "yes" || raw === "on" ? "true" : "false"
+    // Match the Python worker's feature_flags bool parsing: known true/false
+    // spellings map to the boolean, and anything unrecognised falls back to
+    // the built-in default instead of being coerced to false.
+    if (["1", "true", "yes", "on", "enabled"].includes(raw)) return "true"
+    if (["0", "false", "no", "off", "disabled"].includes(raw)) return "false"
+    return undefined
   }
 }
 
@@ -219,7 +224,7 @@ export const SETTINGS: SettingDefinition[] = [
     id: `features.${Feature.INCREMENTAL_INTELLIGENCE}`,
     category: "INTELLIGENCE",
     label: "Incremental Intelligence",
-    description: "Recall and accumulate verified cross-engagement intelligence",
+    description: "Recall verified cross-engagement intelligence (new collection requires SPEC self-learning)",
     choices: ENABLED_DISABLED,
     defaultValue: "true",
     env: featureEnv(Feature.INCREMENTAL_INTELLIGENCE),

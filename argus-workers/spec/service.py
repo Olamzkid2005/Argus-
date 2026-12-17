@@ -490,9 +490,10 @@ def attach_spec(agent: Any) -> Any:
         except Exception as exc:  # noqa: BLE001 - experience is an optimisation
             logger.debug("SPEC could not be attached: %s", exc)
     # Incremental Intelligence has its own feature flag and is attached
-    # independently so turning SPEC off does not silently disable it (and vice
-    # versa). It only contributes historical hypotheses; SPEC remains the
-    # within-engagement learner.
+    # independently so turning SPEC off still allows recall of existing
+    # intelligence (new accumulation is collected from SPEC learning, so it
+    # needs SPEC on). It only contributes historical hypotheses; SPEC remains
+    # the within-engagement learner.
     try:
         from incremental_intelligence.service import attach_incremental_intelligence
 

@@ -145,6 +145,21 @@ describe("settings registry", () => {
     }
   })
 
+  it("parses worker flag spellings the same way the Python worker does", () => {
+    try {
+      process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"] = "enabled"
+      expect(resolveSetting(setting("features.incremental_intelligence"), paths()).value).toBe("true")
+      process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"] = "disabled"
+      expect(resolveSetting(setting("features.incremental_intelligence"), paths()).value).toBe("false")
+      // An unrecognised value leaves the built-in default in effect instead of
+      // coercing the toggle to OFF.
+      process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"] = "ture"
+      expect(resolveSetting(setting("features.incremental_intelligence"), paths()).value).toBe("true")
+    } finally {
+      delete process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"]
+    }
+  })
+
   it("a saved Incremental Intelligence setting overrides the inherited worker flag", () => {
     process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"] = "0"
     writeUser("features:\n  incremental_intelligence: true\n")

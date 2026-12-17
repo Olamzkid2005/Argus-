@@ -212,7 +212,8 @@ def test_incremental_intelligence_flag_defaults_on(monkeypatch):
 
 
 def test_spec_and_incremental_intelligence_switches_are_independent(monkeypatch):
-    """Turning one off must not silently disable the other."""
+    """Each switch gates attachment/recall independently (collection still
+    follows SPEC learning, which the docs state explicitly)."""
     from types import SimpleNamespace
 
     from spec.service import attach_spec

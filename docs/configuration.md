@@ -73,7 +73,7 @@ reports success, and only then refreshes the in-process caches.
 | --- | --- |
 | `features.*` | `FeatureFlags` (autonomous profile, LLM analysis, approval gates) |
 | `features.spec_self_learning` | Python workers' `SPEC_SELF_LEARNING` flag — resolved value is passed as `ARGUS_FF_SPEC_SELF_LEARNING` on worker spawn; an inherited `ARGUS_FF_SPEC_SELF_LEARNING` seeds the default until a config file sets it |
-| `features.incremental_intelligence` | Python workers' `INCREMENTAL_INTELLIGENCE` flag — resolved value is passed as `ARGUS_FF_INCREMENTAL_INTELLIGENCE` on worker spawn; an inherited `ARGUS_FF_INCREMENTAL_INTELLIGENCE` seeds the default until a config file sets it |
+| `features.incremental_intelligence` | Python workers' `INCREMENTAL_INTELLIGENCE` flag — resolved value is passed as `ARGUS_FF_INCREMENTAL_INTELLIGENCE` on worker spawn; an inherited `ARGUS_FF_INCREMENTAL_INTELLIGENCE` seeds the default until a config file sets it. New intelligence records are accumulated from SPEC-verified discoveries, so turning `features.spec_self_learning` off still allows recall of existing intelligence but stops new collection |
 | `evidence.capture_threshold` | `EvidenceCollector.shouldCapture()` — gates evidence capture in `verify.ts` and every browser verifier |
 | `evidence.capture_video` | `EvidenceCollector.capturesVideo` → Playwright `recordVideo` → `EvidenceCollector.saveVideo()` |
 | `evidence.capture_har` | `EvidenceCollector.capturesHar` → Playwright `recordHar` |

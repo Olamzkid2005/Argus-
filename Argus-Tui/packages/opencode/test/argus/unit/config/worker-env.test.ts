@@ -74,6 +74,19 @@ describe("workerFeatureEnvironment", () => {
     })
   })
 
+  it("treats an unrecognised inherited worker flag as the default instead of forcing it off", () => {
+    process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"] = "ture"
+    expect(workerFeatureEnvironment()).toEqual(defaults)
+  })
+
+  it("forwards Python-accepted boolean spellings", () => {
+    process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"] = "disabled"
+    expect(workerFeatureEnvironment()).toEqual({
+      ARGUS_FF_SPEC_SELF_LEARNING: "1",
+      ARGUS_FF_INCREMENTAL_INTELLIGENCE: "0",
+    })
+  })
+
   it("ignores a malformed config file instead of blocking the worker spawn", () => {
     writeFileSync(paths().project, "features: [not, a, map\n")
     expect(workerFeatureEnvironment()).toEqual({})
