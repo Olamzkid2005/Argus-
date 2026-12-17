@@ -87,6 +87,19 @@ describe("workerFeatureEnvironment", () => {
     })
   })
 
+  it("treats numeric worker flags the way Python bool(number) does", () => {
+    process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"] = "0.0"
+    expect(workerFeatureEnvironment()).toEqual({
+      ARGUS_FF_SPEC_SELF_LEARNING: "1",
+      ARGUS_FF_INCREMENTAL_INTELLIGENCE: "0",
+    })
+    process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"] = "2"
+    expect(workerFeatureEnvironment()).toEqual({
+      ARGUS_FF_SPEC_SELF_LEARNING: "1",
+      ARGUS_FF_INCREMENTAL_INTELLIGENCE: "1",
+    })
+  })
+
   it("ignores a malformed config file instead of blocking the worker spawn", () => {
     writeFileSync(paths().project, "features: [not, a, map\n")
     expect(workerFeatureEnvironment()).toEqual({})

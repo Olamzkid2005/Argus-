@@ -17,6 +17,25 @@ import { parse as YAML } from "yaml"
 import { projectConfigPath, userConfigPath } from "./paths"
 import type { IFeatureFlags } from "@opencode/runtime"
 
+/**
+ * Parse a boolean environment variable the same way the Python worker's
+ * ``feature_flags._parse_value`` does: known true/false spellings, plus
+ * numeric values where Python's ``bool(number)`` applies. Unknown or empty
+ * values return undefined so the caller keeps its built-in default.
+ */
+export function parseEnvBoolean(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) return undefined
+  const value = raw.trim().toLowerCase()
+  if (!value) return undefined
+  if (["1", "true", "yes", "on", "enabled"].includes(value)) return true
+  if (["0", "false", "no", "off", "disabled"].includes(value)) return false
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value)) {
+    const numeric = Number(value)
+    if (Number.isFinite(numeric)) return numeric !== 0
+  }
+  return undefined
+}
+
 export enum Feature {
   WORKFLOW_REGISTRY = "workflow_registry",
   ENGAGEMENT_STORE = "engagement_store",
@@ -78,8 +97,8 @@ export class FeatureFlags implements IFeatureFlags {
     for (const feature of Object.values(Feature)) {
       const envKey = `ARGUS_FEATURE_${feature.toUpperCase().replace(/-/g, "_")}`
       const envVal = process.env[envKey]
-      if (envVal !== undefined) {
-        const value = envVal.toLowerCase() === "true" || envVal === "1"
+      const value = parseEnvBoolean(envVal)
+      if (value !== undefined) {
         this.flags.set(feature, value)
         this.sources.set(feature, "env")
       }
@@ -87,8 +106,7 @@ export class FeatureFlags implements IFeatureFlags {
 
     // ARGUS_AUTONOMOUS profile: enables autonomy features unless already
     // overridden by individual ARGUS_FEATURE_* env vars (processed above).
-    const autonomous = process.env["ARGUS_AUTONOMOUS"]
-    const isAutonomous = autonomous?.toLowerCase() === "true" || autonomous === "1"
+    const isAutonomous = parseEnvBoolean(process.env["ARGUS_AUTONOMOUS"]) === true
     if (isAutonomous) {
       const autonomousFeatures: Feature[] = [
         Feature.WORKFLOW_REGISTRY,
@@ -110,8 +128,7 @@ export class FeatureFlags implements IFeatureFlags {
 
   /** Returns true when running in autonomous mode (ARGUS_AUTONOMOUS=1) */
   isAutonomousMode(): boolean {
-    const autonomous = process.env["ARGUS_AUTONOMOUS"]
-    return autonomous?.toLowerCase() === "true" || autonomous === "1"
+    return parseEnvBoolean(process.env["ARGUS_AUTONOMOUS"]) === true
   }
 
   /**
@@ -160,7 +177,7 @@ export class FeatureFlags implements IFeatureFlags {
     const unknown = Object.keys(configObj).filter(k => !known.has(k))
     if (unknown.length > 0) {
       const msg = `[argus] Unknown config keys: ${unknown.join(", ")}. Valid keys: ${Object.values(Feature).join(", ")}`
-      if (process.env.ARGUS_AUTONOMOUS === "1" || process.env.ARGUS_AUTONOMOUS === "true") {
+      if (parseEnvBoolean(process.env.ARGUS_AUTONOMOUS) === true) {
         throw new Error(msg)
       }
       console.warn(msg)

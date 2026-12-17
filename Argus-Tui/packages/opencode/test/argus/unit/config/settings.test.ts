@@ -160,6 +160,24 @@ describe("settings registry", () => {
     }
   })
 
+  it("parses ARGUS_FEATURE_* boolean spellings and numbers like the Python worker", () => {
+    try {
+      process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"] = "yes"
+      let resolved = resolveSetting(setting("features.incremental_intelligence"), paths())
+      expect(resolved).toEqual({ value: "true", source: "environment", inheritedSource: "default" })
+      process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"] = "0.0"
+      resolved = resolveSetting(setting("features.incremental_intelligence"), paths())
+      expect(resolved.value).toBe("false")
+      // Unknown values do not become a read-only OFF override.
+      process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"] = "ture"
+      resolved = resolveSetting(setting("features.incremental_intelligence"), paths())
+      expect(resolved).toEqual({ value: "true", source: "default", inheritedSource: "default" })
+      expect(isReadOnlyInScope(resolved)).toBe(false)
+    } finally {
+      delete process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"]
+    }
+  })
+
   it("a saved Incremental Intelligence setting overrides the inherited worker flag", () => {
     process.env["ARGUS_FF_INCREMENTAL_INTELLIGENCE"] = "0"
     writeUser("features:\n  incremental_intelligence: true\n")

@@ -35,7 +35,7 @@ import {
 import { randomBytes } from "crypto"
 import { dirname, join, resolve } from "path"
 import { parseDocument, type Document } from "yaml"
-import { Feature } from "./feature-flags"
+import { Feature, parseEnvBoolean } from "./feature-flags"
 import { projectConfigPath, userConfigPath } from "./paths"
 import { Confidence } from "../shared/types"
 import { SCOPE_MODE_ENV_VAR, ALLOWED_TARGETS_ENV_VAR, BLOCKED_TARGETS_ENV_VAR } from "../shared/target-validator"
@@ -145,12 +145,11 @@ function featureEnvVar(feature: Feature): string {
 /** A feature flag overridden by ARGUS_FEATURE_<NAME>, with the autonomous profile below it. */
 function featureEnv(feature: Feature): SettingDefinition["env"] {
   return () => {
-    const raw = process.env[featureEnvVar(feature)]
-    if (raw !== undefined) {
-      return { value: String(raw.toLowerCase() === "true" || raw === "1"), source: "environment" }
+    const parsed = parseEnvBoolean(process.env[featureEnvVar(feature)])
+    if (parsed !== undefined) {
+      return { value: String(parsed), source: "environment" }
     }
-    const autonomous = process.env["ARGUS_AUTONOMOUS"]
-    const isAutonomous = autonomous?.toLowerCase() === "true" || autonomous === "1"
+    const isAutonomous = parseEnvBoolean(process.env["ARGUS_AUTONOMOUS"]) === true
     if (!isAutonomous) return undefined
     const profileFeatures = [
       Feature.WORKFLOW_REGISTRY,
@@ -185,14 +184,8 @@ function targetListEnv(name: string): { value: string; source: ConfigSource } | 
  */
 function workerFlagFallback(envName: string): () => string | undefined {
   return () => {
-    const raw = process.env[envName]?.trim().toLowerCase()
-    if (!raw) return undefined
-    // Match the Python worker's feature_flags bool parsing: known true/false
-    // spellings map to the boolean, and anything unrecognised falls back to
-    // the built-in default instead of being coerced to false.
-    if (["1", "true", "yes", "on", "enabled"].includes(raw)) return "true"
-    if (["0", "false", "no", "off", "disabled"].includes(raw)) return "false"
-    return undefined
+    const parsed = parseEnvBoolean(process.env[envName])
+    return parsed === undefined ? undefined : String(parsed)
   }
 }
 

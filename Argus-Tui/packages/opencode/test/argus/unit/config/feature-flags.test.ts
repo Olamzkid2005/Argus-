@@ -63,6 +63,27 @@ describe("FeatureFlags", () => {
     delete process.env["ARGUS_FEATURE_ENCRYPTION_AT_REST"]
   })
 
+  test("loadFromEnv parses the same boolean spellings as the Python worker", () => {
+    process.env["ARGUS_FEATURE_SPEC_SELF_LEARNING"] = "enabled"
+    process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"] = "0.0"
+    process.env["ARGUS_FEATURE_ENCRYPTION_AT_REST"] = "ture"
+    process.env["ARGUS_FEATURE_APPROVAL_GATES"] = "2"
+    try {
+      flags.loadFromEnv()
+      expect(flags.isEnabled(Feature.SPEC_SELF_LEARNING)).toBe(true)
+      expect(flags.isEnabled(Feature.INCREMENTAL_INTELLIGENCE)).toBe(false)
+      // Unknown value leaves the built-in default (false) in place.
+      expect(flags.isEnabled(Feature.ENCRYPTION_AT_REST)).toBe(false)
+      expect(flags.dump()["encryption_at_rest"].source).toBe("default")
+      expect(flags.isEnabled(Feature.APPROVAL_GATES)).toBe(true)
+    } finally {
+      delete process.env["ARGUS_FEATURE_SPEC_SELF_LEARNING"]
+      delete process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"]
+      delete process.env["ARGUS_FEATURE_ENCRYPTION_AT_REST"]
+      delete process.env["ARGUS_FEATURE_APPROVAL_GATES"]
+    }
+  })
+
   test("loadFromConfig reads feature config object", () => {
     flags.loadFromConfig({ "workflow_registry": true })
     expect(flags.isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(true)
