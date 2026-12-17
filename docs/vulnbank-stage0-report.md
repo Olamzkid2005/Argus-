@@ -4,7 +4,7 @@
 - Branch: `feat/vulnbank-gap-closure`
 - Worktree: `.worktrees/vulnbank-gap-closure` (base `master` at `6ee84d93`)
 - Workstreams: W0.1, W0.2, W0.3
-- Status: Stage 0 complete, pending independent code review. No commit or push.
+- Status: Stage 0 complete. Independent code review completed 2026-12-18 against the plan's acceptance criteria. Committed on the branch; not pushed.
 
 ## Reuse audit
 

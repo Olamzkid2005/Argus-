@@ -8,8 +8,7 @@ Continue the VulnBank gap-closure programme in the Argus repository on the exist
 
 Repository and worktree:
 - Main repository: `/Users/mac/Documents/Argus-`
-- Worktree to edit: `/Users/mac/Documents/Argus-/.worktrees/vulnbank-gap-closure`
-- Branch: `feat/vulnbank-gap-closure` (already pushed to `origin`)
+- Branch: `feat/vulnbank-gap-closure` (already pushed to `origin`; edit in the repository checkout unless a dedicated worktree exists)
 - Plan: `docs/vulnbank-gap-closure-plan.md`
 - Current stage: **Stage 1 — Trust foundation**
 
@@ -34,7 +33,7 @@ W1.4 goal and acceptance:
 - Do not start Stage 2 work until W1.4 and its review are complete.
 
 Constraints:
-- Work only in the worktree unless told otherwise. Do not revert unrelated changes in the main repository.
+- Work in the repository checkout unless told otherwise. Do not revert unrelated uncommitted changes.
 - Preserve scope checks, egress policy, approval checks, engagement binding, and secret-redaction helpers.
 - Every workstream needs an independent code-review pass before merge, checking scope, egress, approval, secret redaction, and evidence honesty.
 - Run Bun tests from `/Users/mac/Documents/Argus-/.worktrees/vulnbank-gap-closure/Argus-Tui/packages/opencode` using `--timeout 30000` when needed.

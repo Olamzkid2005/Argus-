@@ -4,7 +4,7 @@
 - Branch: `feat/vulnbank-gap-closure`
 - Worktree: `.worktrees/vulnbank-gap-closure`
 - Workstream: W1.3
-- Status: implementation and focused checks complete, pending independent code review and live lab check. No commit or push.
+- Status: implementation and focused checks complete; independent code review completed 2026-12-18; live lab check still pending. Committed on the branch; not pushed.
 
 ## Reuse audit
 
@@ -75,4 +75,4 @@
 - PostgreSQL integration tests (including the new browser-proof persistence test) were skipped locally because no test database is configured; they are written to run in CI with PostgreSQL.
 - `verification_record` trusts an authenticated MCP caller for the engagement/finding linkage; it validates proof provenance but does not independently re-run browser evidence retrieval. It is a write of proof metadata, not an execution surface.
 - `argus-workers/security_coverage/engine.py` keeps the legacy name `default_python_contract_categories` for compatibility, although it now covers both Python and TypeScript contracts.
-- No commit or push was made.
+- Committed on the branch; not pushed.

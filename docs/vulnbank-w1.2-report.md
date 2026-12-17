@@ -4,7 +4,7 @@
 - Branch: `feat/vulnbank-gap-closure`
 - Worktree: `.worktrees/vulnbank-gap-closure`
 - Workstream: W1.2
-- Status: implementation and focused checks complete, pending independent code review and live lab check. No commit or push.
+- Status: implementation and focused checks complete; independent code review completed 2026-12-18; live lab check still pending. Committed on the branch; not pushed.
 
 ## Reuse audit
 
@@ -66,4 +66,4 @@
 - Live lab check was not run: no authorized target or operator identities were used, so the two-identity live acceptance item is unverified.
 - Native TUI direct tool spawns outside the MCP server (for example a chat `llm_polyglot` call after a native `login`) do not hydrate checkpoints in the TypeScript parent yet. Login/register through the native runner persists the encrypted checkpoint and MCP pipeline calls hydrate it; the direct native-script path needs a TS runner follow-up.
 - Checkpoint persistence requires Postgres (non-local mode) plus `AUTH_CHECKPOINT_KEY`; in local mode the in-process identity-scoped store and subprocess env still work, but a sibling process cannot restore the session.
-- No commit or push was made.
+- Committed on the branch; not pushed.
