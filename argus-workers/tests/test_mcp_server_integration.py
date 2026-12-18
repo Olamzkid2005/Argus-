@@ -207,7 +207,7 @@ class TestRealMCPServerCallTool:
                 "id": "1",
                 "method": "call_tool",
                 "params": {
-                    "name": "nuclei",
+                    "name": "web_scanner",
                     "arguments": {"target": "https://example.com"},
                 },
             })

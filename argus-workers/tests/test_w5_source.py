@@ -374,8 +374,47 @@ def test_static_contract_categories_are_registered():
 
 
 def test_semgrep_runs_through_tool_runner_parses_findings_and_reports_partial_errors(monkeypatch):
+    from tool_core.result import ToolStatus, UnifiedToolResult
+
     target = "https://source-lab.example"
     engagement_id = run_engagement.create_engagement(target)
+    semgrep_stdout = json.dumps(
+        {
+            "results": [
+                {
+                    "check_id": "argus.test.hardcoded-secret",
+                    "path": str((SOURCE_REPO / "app.py").resolve()),
+                    "start": {"line": 1},
+                    "extra": {
+                        "severity": "ERROR",
+                        "lines": "SECRET = 'test'",
+                        "message": "Hardcoded secret in source",
+                    },
+                }
+            ],
+            "errors": [],
+        }
+    )
+
+    def semgrep_run(self, *args, **kwargs):
+        completed = UnifiedToolResult(
+            tool_name="semgrep",
+            stdout=semgrep_stdout,
+            stderr="",
+            exit_code=0,
+            status=ToolStatus.SUCCESS,
+        )
+        completed.mark_finished()
+        return completed
+
+    # The ToolRunner path is exercised with a controlled result so the test does
+    # not depend on whether semgrep is installed on the host.
+    monkeypatch.setattr(
+        source_mode.shutil,
+        "which",
+        lambda name: "/usr/bin/semgrep" if name == "semgrep" else None,
+    )
+    monkeypatch.setattr("tools.tool_runner.ToolRunner.run", semgrep_run)
     result = source_mode.run_source_scan(
         engagement_id,
         target=target,
@@ -384,20 +423,19 @@ def test_semgrep_runs_through_tool_runner_parses_findings_and_reports_partial_er
         attach=False,
     )
     assert "semgrep" in result["source_tools_run"]
-    if result["semgrep_available"] and "semgrep_incomplete" not in result["source_tools_run"]:
-        assert result["incomplete_reason"] == ""
-        semgrep_findings = [
-            finding for finding in result["findings"] if str(finding["type"]).startswith("SEMGREP_")
-        ]
-        assert semgrep_findings
-        finding = semgrep_findings[0]
-        assert finding["evidence"]["file"]
-        assert finding["evidence"]["line"] > 0
-        assert finding["evidence"]["rule_id"]
-        assert finding.get("requires_verification") is True
+    assert result["semgrep_available"] is True
+    assert result["incomplete_reason"] == ""
+    semgrep_findings = [
+        finding for finding in result["findings"] if str(finding["type"]).startswith("SEMGREP_")
+    ]
+    assert semgrep_findings
+    finding = semgrep_findings[0]
+    assert finding["evidence"]["file"]
+    assert finding["evidence"]["line"] > 0
+    assert finding["evidence"]["rule_id"]
+    assert finding.get("requires_verification") is True
 
     # A scope/policy refusal from ToolRunner is reported as incomplete, not clean.
-    from tool_core.result import ToolStatus, UnifiedToolResult
 
     def blocked_run(self, *args, **kwargs):
         blocked = UnifiedToolResult(
