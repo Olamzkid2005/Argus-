@@ -131,6 +131,8 @@ describe("tool.registry", () => {
       expect(ids).not.toContain("assessment-orchestrator")
       // Individual tools remain available to the conversation.
       expect(ids).toContain("httpx")
+      // The free-form intelligence brief is available to the conversation.
+      expect(ids).toContain("argus-intelligence")
       // The definition is still registered (the pipeline/registry can use it).
       expect(yield* registry.ids()).toContain("assessment-orchestrator")
     }),

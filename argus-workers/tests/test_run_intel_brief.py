@@ -1,0 +1,193 @@
+"""Free-form intelligence brief helper tests."""
+
+from __future__ import annotations
+
+import sqlite3
+
+from database.sqlite_backend import SQLiteFindingRepo
+from orchestrator_pkg.planning.spec_graph_activation import (
+    DualGraphActivator,
+    SpecActivation,
+)
+from tests.test_spec_graph_activation import FakeGraph
+from tools.run_intel_brief import _suggested_todos, build_brief
+
+
+class TodoGraph(FakeGraph):
+    def __init__(self, todos):
+        super().__init__()
+        self._todos = list(todos)
+
+    def find_todos_for_engagement(self, engagement_id, **kwargs):
+        return [dict(row, engagement_id=engagement_id) for row in self._todos]
+
+
+def _activation():
+    return SpecActivation.load(availability=lambda _name: True)
+
+
+def _seed_db(tmp_path):
+    db_path = tmp_path / "assessments.db"
+    findings = SQLiteFindingRepo(str(db_path))
+    try:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                """INSERT INTO engagements (id, org_id, target, target_url, status)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    "eng-brief",
+                    "local",
+                    "https://app.example.test",
+                    "https://app.example.test",
+                    "active",
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        findings.create_finding(
+            "eng-brief",
+            "xss",
+            "MEDIUM",
+            "https://app.example.test/search",
+            {"evidence_file": "/tmp/evidence/xss.json"},
+            0.8,
+            "nuclei",
+            title="Reflected XSS",
+        )
+    finally:
+        findings.close()
+    return db_path
+
+
+def test_build_brief_exposes_spec_and_suggested_todos(tmp_path):
+    db_path = _seed_db(tmp_path)
+
+    brief = build_brief(
+        "eng-brief",
+        db_path=db_path,
+        graph=None,
+        activation=_activation(),
+        max_objectives=3,
+    )
+
+    assert brief["available"] is True
+    assert brief["engagement_id"] == "eng-brief"
+    assert brief["target"] == "https://app.example.test"
+    assert brief["local_findings_count"] == 1
+    assert brief["spec"]["available"] is True
+    assert brief["spec"]["summary"]["applicable_count"] > 0
+    objectives = brief["spec"]["outstanding_objectives"]
+    assert 1 <= len(objectives) <= 3
+    assert all(item["usable_tools"] for item in objectives)
+    todos = brief["suggested_todos"]
+    assert todos
+    assert any(todo["content"].startswith("SPEC ") for todo in todos)
+    assert all(todo["status"] == "pending" for todo in todos)
+    assert brief["authorization"]["grants_execution"] is False
+
+
+def test_build_brief_attaches_local_findings_to_available_graph(tmp_path):
+    db_path = _seed_db(tmp_path)
+    graph = TodoGraph([])
+
+    brief = build_brief(
+        "eng-brief",
+        db_path=db_path,
+        graph=graph,
+        activation=_activation(),
+        max_objectives=2,
+    )
+
+    assert brief["graph"]["available"] is True
+    assert brief["graph"]["finding_count"] == 1
+    findings = brief["graph"]["findings"]
+    assert findings[0]["title"] == "Reflected XSS"
+    assert findings[0]["source_tool"] == "nuclei"
+    assert findings[0]["evidence_refs"] == ["/tmp/evidence/xss.json"]
+    assert brief["local_findings_count"] == 1
+
+
+def test_build_brief_prioritizes_graph_hypotheses_and_planner_todos():
+    graph = TodoGraph(
+        [
+            {
+                "status": "open",
+                "todo_type": "coverage_gap",
+                "payload": {"objective": "Verify exposed admin panel"},
+            }
+        ]
+    )
+    activator = DualGraphActivator(graph, "eng-graph")
+    activator.record_hypothesis(
+        "H-1",
+        "Login may be vulnerable to SQL injection",
+        suggested_objective_ids=["WEB.INJECTION.SQL_INJECTION"],
+    )
+
+    brief = build_brief(
+        "eng-graph",
+        target="https://app.example.test",
+        objective="quick recon",
+        db_path="/nonexistent/assessments.db",
+        graph=graph,
+        activation=_activation(),
+        max_objectives=2,
+    )
+
+    assert brief["focus"] == "quick recon"
+    assert brief["graph"]["available"] is True
+    assert brief["graph"]["hypothesis_count"] == 1
+    assert brief["graph"]["suggested_objective_ids"] == [
+        "WEB.INJECTION.SQL_INJECTION"
+    ]
+    assert brief["planner_todos"][0]["content"] == "Verify exposed admin panel"
+    todos = brief["suggested_todos"]
+    assert todos[0]["content"].startswith("Test hypothesis H-1")
+    assert todos[0]["priority"] == "high"
+    assert any(todo["content"] == "Verify exposed admin panel" for todo in todos)
+    # The graph-hinted objective should be first among SPEC objectives.
+    spec = brief["spec"]["outstanding_objectives"]
+    assert spec and spec[0]["objective_id"] == "WEB.INJECTION.SQL_INJECTION"
+
+
+def test_build_brief_requires_engagement_id():
+    brief = build_brief("", graph=None)
+    assert brief["available"] is False
+    assert brief["reason"] == "engagement_id is required"
+
+
+def test_suggested_todos_dedupes_and_caps():
+    hypotheses = [
+        {
+            "hypothesis_id": f"H-{i}",
+            "description": "same" if i else "Check XSS",
+            "verification_state": "unverified",
+        }
+        for i in range(20)
+    ]
+    todos = _suggested_todos(
+        hypotheses=hypotheses,
+        selected_objectives=[
+            {"objective_id": "OBJ-1", "name": "SQL injection", "usable_tools": ["sqlmap"]}
+        ],
+        planner_todos=[{"content": "Check XSS", "status": "pending", "priority": "medium"}],
+    )
+    assert len(todos) <= 12
+    contents = [todo["content"] for todo in todos]
+    assert "Check XSS" not in contents  # hypothesis content is prefixed and kept once
+    assert len(contents) == len(set(contents))
+    # A verified hypothesis is planning data already handled, not a new todo.
+    verified = _suggested_todos(
+        hypotheses=[
+            {
+                "hypothesis_id": "H-OK",
+                "description": "Already confirmed",
+                "verification_state": "verified",
+            }
+        ],
+        selected_objectives=[],
+        planner_todos=[],
+    )
+    assert verified == []

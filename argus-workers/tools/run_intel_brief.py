@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""Build the free-form (chat) Argus intelligence brief for one engagement.
+
+The conversational TUI path calls native Argus tools directly instead of going
+through the orchestrator, so the model never saw SPEC coverage, the dual-graph
+planner context or the planner's outstanding work. This helper builds one
+bounded, read-mostly JSON brief from those existing services so the
+``argus-intelligence`` native tool can return it to the model and seed the
+session todo list.
+
+Planning data only: nothing here authorizes execution, widens scope or turns a
+hypothesis into a verified finding.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any
+
+_WORKERS_DIR = str(Path(__file__).resolve().parent.parent)
+if _WORKERS_DIR not in sys.path:
+    sys.path.insert(0, _WORKERS_DIR)
+
+_UNSET = object()
+_VERIFIED_STATES = frozenset({"verified", "confirmed", "reproduced"})
+_MAX_TODOS = 12
+
+
+def _default_db_path() -> Path:
+    for name in (
+        "ARGUS_SPEC_DB",
+        "ARGUS_CONTINUITY_DB",
+        "ARGUS_LOCAL_DB",
+        "ARGUS_RUN_DB",
+    ):
+        configured = (os.getenv(name) or "").strip()
+        if configured:
+            return Path(configured)
+    return Path.home() / ".argus" / "assessments" / "assessments.db"
+
+
+def _engagement_target(engagement_id: str, db_path: Path | None = None) -> str:
+    path = db_path or _default_db_path()
+    if not path.exists():
+        return ""
+    try:
+        conn = sqlite3.connect(str(path))
+        try:
+            row = conn.execute(
+                "SELECT target, target_url FROM engagements WHERE id = ?",
+                (engagement_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return ""
+    if not row:
+        return ""
+    return str(row[1] or row[0] or "").strip()
+
+
+def _local_findings(
+    engagement_id: str, db_path: Path | None = None
+) -> list[dict[str, Any]]:
+    path = db_path or _default_db_path()
+    if not path.exists():
+        return []
+    repo = None
+    try:
+        from database.sqlite_backend import SQLiteFindingRepo
+
+        repo = SQLiteFindingRepo(str(path))
+        findings, _total = repo.get_findings_by_engagement(
+            engagement_id, limit=200
+        )
+        return [row for row in findings if isinstance(row, dict)]
+    except Exception:
+        return []
+    finally:
+        if repo is not None:
+            try:
+                repo.close()
+            except Exception:
+                pass
+
+
+def _evidence_refs(finding: dict[str, Any]) -> list[str]:
+    evidence = finding.get("evidence")
+    if isinstance(evidence, str):
+        try:
+            evidence = json.loads(evidence)
+        except (TypeError, ValueError):
+            evidence = {}
+    if not isinstance(evidence, dict):
+        return []
+    refs: list[str] = []
+    for key in ("evidence_file", "artifact_refs", "evidence_refs", "artifacts"):
+        value = evidence.get(key)
+        if isinstance(value, (list, tuple)):
+            items = value
+        else:
+            items = [value]
+        for item in items:
+            if item in (None, ""):
+                continue
+            text = str(item)
+            if text not in refs:
+                refs.append(text)
+    return refs
+
+
+def _hydrate_tracker_from_local_findings(
+    runtime: Any, findings: list[dict[str, Any]]
+) -> None:
+    """Feed local SQLite findings into the in-memory SPEC tracker."""
+    tracker = getattr(runtime, "tracker", None)
+    if tracker is None:
+        return
+    seen_tools: set[str] = set()
+    for finding in findings:
+        finding_id = str(finding.get("id") or "").strip()
+        if not finding_id:
+            continue
+        finding_type = str(finding.get("type") or finding.get("finding_type") or "")
+        source_tool = str(
+            finding.get("source_tool") or finding.get("tool") or ""
+        ).strip()
+        endpoint = str(finding.get("endpoint") or finding.get("url") or "").strip()
+        refs = _evidence_refs(finding)
+        evidence = finding.get("evidence")
+        tracker.record_finding(
+            finding_id,
+            finding_type,
+            source_tool=source_tool,
+            endpoint=endpoint,
+            evidence_present=bool(evidence),
+            evidence_refs=refs,
+        )
+        if source_tool and source_tool.lower() not in seen_tools:
+            seen_tools.add(source_tool.lower())
+            tracker.record_execution(source_tool, success=True)
+
+
+def _hydrate_graph_from_local_findings(
+    runtime: Any, findings: list[dict[str, Any]]
+) -> None:
+    """Attach local findings to the investigation graph when it is available."""
+    activator = getattr(runtime, "activator", None)
+    if activator is None:
+        return
+    for finding in findings:
+        finding_id = str(finding.get("id") or "").strip()
+        if not finding_id:
+            continue
+        finding_type = str(finding.get("type") or finding.get("finding_type") or "")
+        source_tool = str(
+            finding.get("source_tool") or finding.get("tool") or ""
+        ).strip()
+        endpoint = str(finding.get("endpoint") or finding.get("url") or "").strip()
+        status = str(finding.get("status") or "").strip().lower()
+        proof = "reproduced" if status in _VERIFIED_STATES else "unverified"
+        try:
+            activator.record_finding(
+                finding_id,
+                str(finding.get("title") or finding_type or finding_id),
+                evidence_refs=_evidence_refs(finding),
+                source_tool=source_tool,
+                verification_status=proof,
+                asset_key=endpoint or None,
+            )
+        except Exception:
+            # Graph writes are optional planning data; never fail the brief.
+            pass
+
+
+def _planner_todos(runtime: Any, engagement_id: str) -> list[dict[str, str]]:
+    activator = getattr(runtime, "activator", None)
+    if activator is None:
+        return []
+    try:
+        repo = activator._repo()
+    except Exception:
+        repo = None
+    finder = getattr(repo, "find_todos_for_engagement", None)
+    if not callable(finder):
+        return []
+    todos: list[dict[str, str]] = []
+    try:
+        rows = finder(engagement_id)
+    except Exception:
+        return []
+    for row in list(rows or [])[:50]:
+        if not isinstance(row, dict):
+            continue
+        raw_status = str(row.get("status") or "open").strip().lower()
+        if raw_status in {"done", "cancelled"}:
+            continue
+        payload = row.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+        content = str(
+            payload.get("objective")
+            or payload.get("coverage_gap_key")
+            or row.get("todo_type")
+            or "planner task"
+        ).strip()
+        if not content:
+            continue
+        todos.append(
+            {
+                "content": " ".join(content.split())[:180],
+                "status": "in_progress" if raw_status == "in_progress" else "pending",
+                "priority": "medium",
+            }
+        )
+    return todos
+
+
+def _suggested_todos(
+    *,
+    hypotheses: list[dict[str, Any]],
+    selected_objectives: list[dict[str, Any]],
+    planner_todos: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    todos: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add(content: Any, priority: str) -> None:
+        if len(todos) >= _MAX_TODOS:
+            return
+        text = " ".join(str(content or "").split())[:180]
+        if not text or text.lower() in seen:
+            return
+        seen.add(text.lower())
+        todos.append(
+            {"content": text, "status": "pending", "priority": priority}
+        )
+
+    for hypothesis in hypotheses:
+        if not isinstance(hypothesis, dict):
+            continue
+        if (
+            str(hypothesis.get("verification_state") or "").strip().lower()
+            in _VERIFIED_STATES
+        ):
+            continue
+        hypothesis_id = str(hypothesis.get("hypothesis_id") or "").strip()
+        description = str(hypothesis.get("description") or "").strip()
+        label = f"{hypothesis_id}: {description}".strip(": ").strip()
+        if not label:
+            continue
+        suggested_ids = hypothesis.get("suggested_objective_ids") or []
+        add(
+            f"Test hypothesis {label}",
+            "high" if suggested_ids else "medium",
+        )
+
+    for index, record in enumerate(selected_objectives):
+        objective_id = str(record.get("objective_id") or "").strip()
+        name = str(record.get("name") or "").strip()
+        tools = [
+            str(tool)
+            for tool in record.get("usable_tools") or []
+            if str(tool).strip()
+        ]
+        if not objective_id and not name:
+            continue
+        label = objective_id or name
+        if name and name != objective_id:
+            label = f"{label} ({name})"
+        tool_text = f" — run {', '.join(tools[:4])}" if tools else ""
+        add(
+            f"SPEC {label}{tool_text}",
+            "high" if index < 2 else "medium",
+        )
+
+    for todo in planner_todos:
+        add(todo.get("content"), todo.get("priority") or "medium")
+
+    return todos
+
+
+def build_brief(
+    engagement_id: str,
+    *,
+    target: str = "",
+    objective: str = "",
+    max_objectives: int = 5,
+    db_path: Path | str | None = None,
+    graph: Any = _UNSET,
+    activation: Any = _UNSET,
+) -> dict[str, Any]:
+    """Build the bounded planning brief for one engagement."""
+    engagement_id = str(engagement_id or "").strip()
+    if not engagement_id:
+        return {
+            "available": False,
+            "reason": "engagement_id is required",
+            "authorization": {"grants_execution": False},
+        }
+
+    from orchestrator_pkg.planning.adaptive_planner import AdaptiveWorkflowPlanner
+    from orchestrator_pkg.planning.engagement_intelligence import (
+        EngagementIntelligenceRuntime,
+    )
+    from orchestrator_pkg.planning.spec_graph_activation import (
+        DualGraphActivator,
+        SpecActivation,
+    )
+
+    limit = max(0, int(max_objectives or 0))
+    path = Path(db_path) if db_path else _default_db_path()
+    target_value = str(target or "").strip() or _engagement_target(
+        engagement_id, path
+    )
+
+    if graph is _UNSET:
+        try:
+            graph_obj = EngagementIntelligenceRuntime._default_graph()
+        except Exception:
+            graph_obj = None
+    else:
+        graph_obj = graph
+    activator = None
+    if graph_obj is not None:
+        try:
+            activator = DualGraphActivator(graph_obj, engagement_id)
+        except Exception:
+            activator = None
+
+    if activation is _UNSET:
+        act = None
+        try:
+            from spec.service import spec_enabled
+
+            if spec_enabled():
+                act = SpecActivation.load()
+        except Exception:
+            act = None
+    else:
+        act = activation
+
+    runtime = EngagementIntelligenceRuntime(
+        engagement_id,
+        AdaptiveWorkflowPlanner(),
+        activator=activator,
+        activation=act,
+        max_objectives=limit,
+    )
+
+    findings = _local_findings(engagement_id, path)
+    _hydrate_tracker_from_local_findings(runtime, findings)
+
+    graph_context = runtime.graph_context()
+    graph_available = bool(graph_context.get("available"))
+    if graph_available and findings:
+        _hydrate_graph_from_local_findings(runtime, findings)
+        graph_context = runtime.graph_context()
+        graph_available = bool(graph_context.get("available"))
+    hypotheses = [
+        item
+        for item in (graph_context.get("hypotheses") or [])
+        if isinstance(item, dict)
+    ]
+    assets = [
+        item
+        for item in (graph_context.get("assets") or [])
+        if isinstance(item, dict)
+    ]
+    findings_graph = [
+        item
+        for item in (graph_context.get("findings") or [])
+        if isinstance(item, dict)
+    ]
+
+    spec_block: dict[str, Any] = {
+        "available": False,
+        "reason": "SPEC activation is unavailable",
+    }
+    selected_objectives: list[dict[str, Any]] = []
+    if act is not None:
+        try:
+            evidence = runtime._coverage_evidence(target_value)
+            coverage = act.coverage_report(evidence)
+            selected = act.select_objectives(
+                evidence,
+                max_objectives=limit,
+                graph_context=graph_context,
+            )
+            selected_objectives = [
+                {
+                    "objective_id": record.get("objective_id"),
+                    "name": record.get("name"),
+                    "availability": record.get("availability"),
+                    "usable_tools": list(record.get("usable_tools") or [])[:8],
+                    "required_evidence": list(record.get("required_evidence") or []),
+                    "finding_ids": list(record.get("finding_ids") or [])[:10],
+                    "reasons": list(record.get("reasons") or [])[:4],
+                }
+                for record in selected
+            ]
+            spec_block = {
+                "available": True,
+                "taxonomy_version": coverage.get("taxonomy_version", ""),
+                "summary": {
+                    "applicable_count": coverage.get("applicable_count", 0),
+                    "completed_count": coverage.get("completed_count", 0),
+                    "verified_count": coverage.get("verified_count", 0),
+                    "coverage_pct": coverage.get("coverage_pct", 0.0),
+                    "objective_count": len(coverage.get("objectives") or []),
+                },
+                "outstanding_objectives": selected_objectives,
+                "covered_objective_ids": list(
+                    coverage.get("covered_objective_ids") or []
+                )[:20],
+                "verified_objective_ids": list(
+                    coverage.get("verified_objective_ids") or []
+                )[:20],
+                "uncovered_objective_ids": list(
+                    coverage.get("uncovered_objective_ids") or []
+                )[:30],
+            }
+        except Exception as exc:  # noqa: BLE001 - brief must survive
+            spec_block = {
+                "available": False,
+                "reason": str(exc)[:200],
+            }
+
+    planner_todos = _planner_todos(runtime, engagement_id)
+    suggested = _suggested_todos(
+        hypotheses=hypotheses,
+        selected_objectives=selected_objectives,
+        planner_todos=planner_todos,
+    )
+
+    graph_block: dict[str, Any] = {
+        "available": graph_available,
+        "reason": graph_context.get("reason", ""),
+        "asset_count": len(assets),
+        "assets": [
+            {
+                "canonical_key": asset.get("canonical_key"),
+                "asset_type": asset.get("asset_type"),
+                "display_value": asset.get("display_value"),
+            }
+            for asset in assets[:25]
+        ],
+        "hypothesis_count": len(hypotheses),
+        "hypotheses": hypotheses[:20],
+        "finding_count": len(findings_graph),
+        "findings": [
+            {
+                "finding_id": (
+                    (item.get("payload") or {}).get("finding_id")
+                    or item.get("id")
+                ),
+                "title": (item.get("payload") or {}).get("title", ""),
+                "source_tool": (item.get("payload") or {}).get("source_tool", ""),
+                "verification_state": (item.get("payload") or {}).get(
+                    "verification_state", "unverified"
+                ),
+                "evidence_refs": list(
+                    (item.get("payload") or {}).get("evidence_refs") or []
+                )[:5],
+            }
+            for item in findings_graph[:20]
+        ],
+        "suggested_objective_ids": list(
+            graph_context.get("suggested_objective_ids") or []
+        ),
+        "contradictions": list(graph_context.get("contradictions") or [])[:10],
+        "outdated_relationships": list(
+            graph_context.get("outdated_relationships") or []
+        )[:10],
+        "authorization": graph_context.get(
+            "authorization", {"grants_execution": False}
+        ),
+    }
+
+    return {
+        "available": True,
+        "engagement_id": engagement_id,
+        "target": target_value,
+        "focus": str(objective or "").strip(),
+        "spec": spec_block,
+        "graph": graph_block,
+        "planner_todos": planner_todos[:10],
+        "suggested_todos": suggested,
+        "local_findings_count": len(findings),
+        "guidance": (
+            "Native Argus security tools are attached in this session. "
+            "SPEC objectives, graph hypotheses and todos are planning data "
+            "only: stay in engagement scope, verify before claiming a finding, "
+            "and keep todowrite aligned with suggested_todos."
+        ),
+        "authorization": {"grants_execution": False},
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Build the Argus free-form intelligence brief."
+    )
+    parser.add_argument("--engagement-id", required=True)
+    parser.add_argument("--target", default="")
+    parser.add_argument("--objective", default="")
+    parser.add_argument("--max-objectives", type=int, default=5)
+    parser.add_argument("--db", default="")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+
+    brief = build_brief(
+        args.engagement_id,
+        target=args.target,
+        objective=args.objective,
+        max_objectives=args.max_objectives,
+        db_path=args.db or None,
+    )
+    print(json.dumps(brief, indent=2, sort_keys=True, default=str))
+    return 0 if brief.get("available") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

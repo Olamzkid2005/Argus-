@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **630**
+- Test modules on disk: **631**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -23,13 +23,13 @@ to the module total.
 
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
-| `orchestrator` | 94 | `make test-orchestrator` | `group_orchestrator` |
+| `orchestrator` | 95 | `make test-orchestrator` | `group_orchestrator` |
 | `agent` | 70 | `make test-agent` | `group_agent` |
 | `swarm` | 11 | `make test-swarm` | `group_swarm` |
 | `workers` | 88 | `make test-workers` | `group_workers` |
-| `tools` | 130 | `make test-tools` | `group_tools` |
+| `tools` | 131 | `make test-tools` | `group_tools` |
 | `mcp` | 28 | `make test-mcp` | `group_mcp` |
-| `database` | 57 | `make test-database` | `group_database` |
+| `database` | 58 | `make test-database` | `group_database` |
 | `intelligence` | 87 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
 | `scanning` | 86 | `make test-scanning` | `group_scanning` |
@@ -125,6 +125,7 @@ to the module total.
 - `tests/test_pipeline_router.py`
 - `tests/test_planner_react_bugfixes.py`
 - `tests/test_pre_gate.py`
+- `tests/test_run_intel_brief.py`
 - `tests/test_shadow_mode.py`
 - `tests/test_source_validation_integrity.py`
 - `tests/test_spec_graph_activation.py`
@@ -396,6 +397,7 @@ to the module total.
 - `tests/test_register.py`
 - `tests/test_reproduction_engine.py`
 - `tests/test_response_check.py`
+- `tests/test_run_intel_brief.py`
 - `tests/test_runtime.py` — needs Redis
 - `tests/test_sandbox.py` — needs Docker
 - `tests/test_security_coverage_mappings.py`
@@ -514,6 +516,7 @@ to the module total.
 - `tests/test_report_repository.py`
 - `tests/test_repositories_base.py`
 - `tests/test_run_engagement.py`
+- `tests/test_run_intel_brief.py`
 - `tests/test_runner.py`
 - `tests/test_runtime_logging_schema.py`
 - `tests/test_security_coverage_repository.py`
@@ -1109,6 +1112,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_reproduction_engine.py` — tools
 - `tests/test_response_check.py` — tools
 - `tests/test_run_engagement.py` — continuity, database, intelligence
+- `tests/test_run_intel_brief.py` — database, orchestrator, tools
 - `tests/test_runner.py` — database
 - `tests/test_runtime.py` — tools
 - `tests/test_sandbox.py` — tools

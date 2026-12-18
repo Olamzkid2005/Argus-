@@ -1236,7 +1236,9 @@ class Orchestrator:
                 if intel_service is not None:
                     recon = getattr(planner, "_last_recon_context", None)
                     intel_context = intel_runtime.build_intelligence_context(
-                        target=target, recon_context=recon
+                        target=target,
+                        recon_context=recon,
+                        graph_context=intel_runtime.graph_context(),
                     )
             except Exception as intel_err:  # noqa: BLE001 - planning data
                 logger.debug(
@@ -2735,7 +2737,9 @@ class Orchestrator:
                 intelligence_service = intel_runtime.get_intelligence_service()
                 if intelligence_service is not None:
                     intelligence_context = intel_runtime.build_intelligence_context(
-                        target=target, recon_context=recon_context
+                        target=target,
+                        recon_context=recon_context,
+                        graph_context=intel_runtime.graph_context(),
                     )
             except Exception as intel_err:  # noqa: BLE001 - replanning data
                 logger.debug(

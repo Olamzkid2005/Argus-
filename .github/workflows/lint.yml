@@ -134,8 +134,15 @@ jobs:
           # minutes with no junit and no summary before the runner was shut
           # down. Every other integration and e2e test that used to run here
           # still runs here (the terminal e2e self-skips on a CI runner).
+          # bun test shuffles the file order between runs and shares one
+          # process/global object unless --isolate is set. Leaked env vars,
+          # cwd or timers from one file (e.g. a test that times out) then
+          # randomly blank the TUI renderer in config-dialog.test.tsx or make
+          # crash-window child processes inherit a different HOME/config.
+          # --isolate gives every test file a fresh global, env and cwd so the
+          # suite is deterministic regardless of shuffle order.
           shopt -s extglob
-          timeout --signal=TERM 900 bun test --timeout 30000 \
+          timeout --signal=TERM 900 bun test --isolate --timeout 30000 \
             test/argus/unit test/argus/regression test/argus/smoke.test.ts \
             test/argus/integration/!(browser-egress-production).test.ts \
             test/argus/e2e \

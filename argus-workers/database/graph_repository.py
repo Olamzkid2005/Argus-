@@ -670,6 +670,33 @@ class ExplorationGraphRepository(BaseRepository):
         require_graph_write_owner("update_node_state")
         return self.update_by_id(node_id, {"state": state})
 
+    def merge_node_payload(
+        self,
+        engagement_id: str,
+        node_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Merge fields into one exploration node's payload within its engagement."""
+        require_graph_write_owner("merge_node_payload")
+        if not engagement_id or not node_id or not isinstance(payload, dict):
+            raise GraphMutationError(
+                "engagement_id, node_id and payload are required"
+            )
+        with self.db_operation(
+            commit=True, cursor_factory=RealDictCursor
+        ) as (conn, cursor):
+            cursor.execute(
+                """
+                UPDATE graph_nodes
+                SET payload = payload || %s::jsonb, updated_at = NOW()
+                WHERE id = %s AND engagement_id = %s
+                RETURNING *
+                """,
+                (Json(payload), node_id, engagement_id),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
     # --- anchors + coverage ---
 
     def attach_anchor_scope(
