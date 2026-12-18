@@ -394,9 +394,7 @@ def verify_bopla(
                 controls["anonymous_denial_failed"] = True
                 anonymous["denied"] = None
                 anonymous["reason"] = "anonymous request was not denied"
-        controls["anonymous"] = anonymous_by_endpoint.get(
-            next(iter(anonymous_by_endpoint), ""), {}
-        )
+        controls["anonymous"] = anonymous
         controls["anonymous_by_endpoint"] = anonymous_by_endpoint
         # ── Read direction: does the other identity see sensitive properties? ──
         try:
