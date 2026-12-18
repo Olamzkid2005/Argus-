@@ -307,6 +307,67 @@ def _static_source_findings(root: Path) -> list[dict[str, Any]]:
     return unique
 
 
+_SEMGREP_SEVERITY = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
+
+
+def _semgrep_configs(root: Path) -> list[str]:
+    rules_root = Path(__file__).resolve().parent.parent / "semgrep_rules"
+    configs: list[str] = []
+    for subdir in ("secrets", "injection", "auth"):
+        candidate = rules_root / subdir
+        if candidate.is_dir():
+            configs.append(str(candidate))
+    if not configs and (rules_root / "rules.yaml").is_file():
+        configs.append(str(rules_root / "rules.yaml"))
+    return configs
+
+
+def _parse_semgrep_findings(stdout: str, root: Path) -> list[dict[str, Any]]:
+    try:
+        payload = json.loads(stdout or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return []
+    findings: list[dict[str, Any]] = []
+    for item in payload.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        check_id = str(item.get("check_id") or "semgrep")
+        raw_path = str(item.get("path") or "")
+        try:
+            rel = str(Path(raw_path).resolve().relative_to(root.resolve()))
+        except (ValueError, OSError):
+            rel = raw_path
+        start = item.get("start") or {}
+        line = int(start.get("line") or 0) if isinstance(start, dict) else 0
+        extra = item.get("extra") or {}
+        severity = _SEMGREP_SEVERITY.get(
+            str(extra.get("severity") or "").upper(), str(extra.get("severity") or "MEDIUM").upper()
+        )
+        if severity not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
+            severity = "MEDIUM"
+        snippet = str(extra.get("lines") or "") if isinstance(extra, dict) else ""
+        rule_slug = re.sub(r"[^A-Za-z0-9]+", "_", check_id).strip("_").upper()
+        findings.append(
+            {
+                "type": f"SEMGREP_{rule_slug}"[:80],
+                "severity": severity,
+                "endpoint": f"file://{rel}:{line}",
+                "title": str((extra.get("message") if isinstance(extra, dict) else "") or f"Semgrep rule {check_id}"),
+                "confidence": 0.75,
+                "requires_verification": True,
+                "evidence": {
+                    "file": rel,
+                    "line": line,
+                    "check": "semgrep",
+                    "rule_id": check_id,
+                    "message": str((extra.get("message") if isinstance(extra, dict) else "") or ""),
+                    "snippet": snippet[:500],
+                },
+            }
+        )
+    return findings
+
+
 def run_source_scan(
     engagement_id: str,
     *,
@@ -315,6 +376,8 @@ def run_source_scan(
     allowed_roots: list[str | Path] | None = None,
     approved_by: str = "",
     attach: bool = True,
+    live_findings: list[dict[str, Any]] | None = None,
+    object_map: Any = None,
 ) -> dict[str, Any]:
     """Run source checks for an engagement with honest not-assessable results."""
     state = source_state(
@@ -341,21 +404,70 @@ def run_source_scan(
     findings = _static_source_findings(root)
     tools_run = ["static_source_checks"]
     semgrep_available = bool(shutil.which("semgrep"))
+    incomplete_reason = ""
     if semgrep_available:
-        # Semgrep runs only through the already-authorized local checkout.
+        # Semgrep is a local-path tool: run it through the normal ToolRunner
+        # policy/scope/egress gate against only the authorized checkout, with
+        # local rule configs (no registry network fetch).
+        configs = _semgrep_configs(root)
+        command = ["--quiet"]
+        for config in configs:
+            command.extend(["--config", config])
+        command.append(str(root))
         try:
-            result = subprocess.run(
-                ["semgrep", "--json", "--quiet", "--config", "auto", str(root)],
-                capture_output=True,
-                text=True,
+            from cache import CacheMode
+            from tools.tool_runner import ToolRunner
+
+            runner = ToolRunner(engagement_id=engagement_id or None)
+            # Keep the worker venv's PYTHONPATH out of the semgrep child: on
+            # hosts where semgrep is installed under a different Python, the
+            # mixed site-packages breaks its protobuf import.
+            result = runner.run(
+                "semgrep",
+                command,
                 timeout=180,
+                cache_mode=CacheMode.NO_CACHE,
+                env_overlay={"PYTHONPATH": ""},
             )
             tools_run.append("semgrep")
-            if result.returncode not in (0, 1):
+            status_value = getattr(result.status, "value", str(result.status))
+            if result.exit_code in (0, 1) and status_value == "success":
+                semgrep_findings = _parse_semgrep_findings(result.stdout, root)
+                existing = {
+                    (
+                        str((f.get("evidence") or {}).get("file")),
+                        int((f.get("evidence") or {}).get("line") or 0),
+                        str(f.get("type")),
+                    )
+                    for f in findings
+                }
+                for finding in semgrep_findings:
+                    key = (
+                        str((finding.get("evidence") or {}).get("file")),
+                        int((finding.get("evidence") or {}).get("line") or 0),
+                        str(finding.get("type")),
+                    )
+                    if key not in existing:
+                        existing.add(key)
+                        findings.append(finding)
+                if isinstance(result.stdout, str):
+                    try:
+                        parsed_payload = json.loads(result.stdout)
+                        if parsed_payload.get("errors"):
+                            tools_run.append("semgrep_incomplete")
+                            incomplete_reason = "semgrep reported scan errors; SAST coverage is partial"
+                    except (json.JSONDecodeError, TypeError, AttributeError):
+                        tools_run.append("semgrep_incomplete")
+                        incomplete_reason = "semgrep output could not be fully parsed"
+            else:
                 tools_run.append("semgrep_incomplete")
-        except Exception:  # noqa: BLE001
+                incomplete_reason = (
+                    f"semgrep was refused or failed ({status_value}, exit {result.exit_code}); "
+                    "SAST coverage is partial"
+                )
+        except Exception as exc:  # noqa: BLE001
             tools_run.append("semgrep_failed")
-    incomplete_reason = ""
+            incomplete_reason = f"semgrep could not run ({type(exc).__name__}); SAST coverage is partial"
     if not semgrep_available:
         incomplete_reason = "semgrep is unavailable; SAST coverage is partial"
     attachment = None
@@ -368,6 +480,63 @@ def run_source_scan(
             target,
             findings,
         )
+
+    # Always correlate with the runtime surface/object map so real scan
+    # findings carry route provenance and unmatched items are clearly source-only.
+    correlation: dict[str, Any] = {}
+    correlation_file = ""
+    try:
+        from security_verification.object_map import load_object_map
+        from security_verification.route_correlation import correlate_findings
+
+        runtime_map = object_map
+        if runtime_map is None and engagement_id:
+            runtime_map = load_object_map(engagement_id)
+        correlation = correlate_findings(
+            root,
+            findings,
+            list(live_findings or []),
+            commit=str(state.get("commit") or ""),
+            object_map=runtime_map,
+        )
+        if engagement_id:
+            directory = _engagement_dir(engagement_id) / "correlations"
+            directory.mkdir(parents=True, exist_ok=True)
+            artifact = directory / (
+                f"route-correlation-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}.json"
+            )
+            artifact.write_text(
+                json.dumps(correlation, indent=2, sort_keys=True, default=str) + "\n",
+                encoding="utf-8",
+            )
+            correlation_file = str(artifact)
+        # Attach route provenance to the matching source findings so consumers
+        # that persist finding evidence/source_context keep the correlation.
+        by_finding: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        for item in correlation.get("items") or []:
+            if item.get("correlation_status") not in {"correlated", "source_only"}:
+                continue
+            key = (str(item.get("file") or ""), int(item.get("line") or 0))
+            by_finding.setdefault(key, []).append(item)
+        for finding in findings:
+            evidence = finding.get("evidence")
+            if not isinstance(evidence, dict):
+                continue
+            key = (str(evidence.get("file") or ""), int(evidence.get("line") or 0))
+            matches = by_finding.get(key)
+            if not matches:
+                continue
+            match = matches[0]
+            evidence["route_correlation"] = {
+                "correlation_status": match.get("correlation_status"),
+                "provenance": match.get("provenance"),
+                "live_finding_id": match.get("live_finding_id"),
+                "runtime_object": match.get("runtime_object"),
+                "snippet_sha256": match.get("snippet_sha256"),
+            }
+    except Exception as exc:  # noqa: BLE001
+        correlation = {"error": f"route correlation failed: {type(exc).__name__}"}
+
     return {
         "state": "authorized",
         "coverage_status": "findings_bound" if findings else "completed",
@@ -380,6 +549,8 @@ def run_source_scan(
         "languages": state.get("languages", []),
         "findings": findings,
         "attachment": attachment,
+        "correlation": correlation,
+        "correlation_file": correlation_file,
         "coverage": source_coverage_states(
             engagement_id,
             target=target,

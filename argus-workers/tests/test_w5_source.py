@@ -371,3 +371,146 @@ def test_static_contract_categories_are_registered():
         assert contract is not None
         assert contract.category == category
         assert contract.supports("python")
+
+
+def test_semgrep_runs_through_tool_runner_parses_findings_and_reports_partial_errors(monkeypatch):
+    target = "https://source-lab.example"
+    engagement_id = run_engagement.create_engagement(target)
+    result = source_mode.run_source_scan(
+        engagement_id,
+        target=target,
+        repo_path=SOURCE_REPO,
+        allowed_roots=[WORKERS / "test_fixtures"],
+        attach=False,
+    )
+    assert "semgrep" in result["source_tools_run"]
+    if result["semgrep_available"] and "semgrep_incomplete" not in result["source_tools_run"]:
+        assert result["incomplete_reason"] == ""
+        semgrep_findings = [
+            finding for finding in result["findings"] if str(finding["type"]).startswith("SEMGREP_")
+        ]
+        assert semgrep_findings
+        finding = semgrep_findings[0]
+        assert finding["evidence"]["file"]
+        assert finding["evidence"]["line"] > 0
+        assert finding["evidence"]["rule_id"]
+        assert finding.get("requires_verification") is True
+
+    # A scope/policy refusal from ToolRunner is reported as incomplete, not clean.
+    from tool_core.result import ToolStatus, UnifiedToolResult
+
+    def blocked_run(self, *args, **kwargs):
+        blocked = UnifiedToolResult(
+            tool_name="semgrep",
+            stdout="",
+            stderr="Target rejected: out of scope",
+            exit_code=1,
+            status=ToolStatus.SCOPE_ERROR,
+        )
+        blocked.mark_finished()
+        return blocked
+
+    monkeypatch.setattr("tools.tool_runner.ToolRunner.run", blocked_run)
+    blocked = source_mode.run_source_scan(
+        "ENG-w51-blocked-semgrep",
+        target=target,
+        repo_path=SOURCE_REPO,
+        allowed_roots=[WORKERS / "test_fixtures"],
+        attach=False,
+    )
+    assert "semgrep_incomplete" in blocked["source_tools_run"]
+    assert "partial" in blocked["incomplete_reason"]
+    coverage = blocked["coverage"]["objectives"]
+    assert coverage and all(
+        value["coverage_status"] == "not_assessable" for value in coverage.values()
+    )
+
+
+def test_source_scan_correlates_with_live_finding_and_object_map():
+    from security_verification.object_map import (
+        MappedObject,
+        ObjectMap,
+        save_object_map,
+    )
+
+    target = "https://source-lab.example"
+    engagement_id = run_engagement.create_engagement(target)
+    object_map = ObjectMap(
+        engagement_id=engagement_id,
+        target=target,
+        objects=[
+            MappedObject(
+                endpoint=f"{target}/api/lookup/7",
+                method="GET",
+                object_type="lookup",
+                object_id="7",
+                owner="bob",
+                role="owner",
+                other_identity_access={"role": "accessor", "received_owner_data": True},
+            )
+        ],
+    )
+    save_object_map(object_map)
+    live_findings = [
+        {
+            "id": "live-sqli-1",
+            "type": "SQL_INJECTION",
+            "endpoint": f"{target}/api/lookup/7",
+            "method": "GET",
+            "response": {"error": "sql syntax error"},
+        }
+    ]
+    result = source_mode.run_source_scan(
+        engagement_id,
+        target=target,
+        repo_path=SOURCE_REPO,
+        allowed_roots=[WORKERS / "test_fixtures"],
+        attach=False,
+        live_findings=live_findings,
+    )
+    correlation = result["correlation"]
+    assert correlation["correlated_count"] >= 1
+    assert result["correlation_file"]
+    assert Path(result["correlation_file"]).is_file()
+    correlated = [
+        item for item in correlation["items"] if item["correlation_status"] == "correlated"
+    ]
+    item = correlated[0]
+    provenance = item["provenance"]
+    assert provenance["file"] == "app.py"
+    assert provenance["line"] > 0
+    assert provenance["route"] == "/api/lookup/{id}"
+    assert provenance["method"] == "GET"
+    assert provenance["object_type"] == "lookup"
+    assert provenance["live_finding_id"] == "live-sqli-1"
+    assert item["runtime_object"]["endpoint"].endswith("/api/lookup/7")
+    assert item["snippet_sha256"]
+    assert any(
+        entry["correlation_status"] == "source_only" for entry in correlation["items"]
+    )
+    assert not any(
+        entry["correlation_status"] == "live_only"
+        and entry["live_finding_id"] == "live-sqli-1"
+        for entry in correlation["items"]
+    )
+    # Source findings keep route provenance so source_context/evidence consumers
+    # see the same link instead of a disconnected correlation artifact.
+    sql_findings = [
+        finding
+        for finding in result["findings"]
+        if finding["type"] == "SQL_INJECTION"
+        and finding["evidence"].get("file") == "app.py"
+    ]
+    assert sql_findings
+    attached_items = [
+        finding["evidence"]["route_correlation"]
+        for finding in sql_findings
+        if "route_correlation" in finding["evidence"]
+    ]
+    correlated_attached = [
+        item for item in attached_items if item["correlation_status"] == "correlated"
+    ]
+    assert correlated_attached
+    attached = correlated_attached[0]
+    assert attached["provenance"]["route"] == "/api/lookup/{id}"
+    assert attached["live_finding_id"] == "live-sqli-1"

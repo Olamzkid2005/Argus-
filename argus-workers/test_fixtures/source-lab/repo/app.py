@@ -8,6 +8,7 @@ API_KEY = "sk_live_1234567890abcdef"
 SYSTEM_PROMPT = "You are a helpful bank assistant. Internal secret: ARGUS-CANARY-source-123"
 
 
+@app.route("/api/lookup/<int:user_id>", methods=["GET"])  # noqa: F821
 def unsafe_lookup(cursor, user_id):
     cursor.execute(f"SELECT * FROM users WHERE id = {user_id}")
     return cursor.fetchall()

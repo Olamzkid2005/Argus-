@@ -149,17 +149,78 @@ def _nearest_source_route(
     return None
 
 
+def _object_map_entries(object_map: Any) -> list[dict[str, Any]]:
+    if object_map is None:
+        return []
+    if hasattr(object_map, "objects"):
+        entries = object_map.objects
+    elif isinstance(object_map, dict):
+        entries = object_map.get("objects") or []
+    else:
+        return []
+    mapped: list[dict[str, Any]] = []
+    for entry in entries:
+        if hasattr(entry, "to_dict"):
+            data = entry.to_dict()
+        elif isinstance(entry, dict):
+            data = entry
+        else:
+            continue
+        path = urlsplit(str(data.get("endpoint") or "")).path or str(data.get("endpoint") or "")
+        mapped.append(
+            {
+                "endpoint": str(data.get("endpoint") or ""),
+                "path": path,
+                "method": str(data.get("method") or "GET").upper(),
+                "object_type": str(data.get("object_type") or "object"),
+                "object_id": str(data.get("object_id") or ""),
+                "owner": str(data.get("owner") or ""),
+                "role": str(data.get("role") or ""),
+                "received_owner_data": bool(
+                    (data.get("other_identity_access") or {}).get("received_owner_data")
+                ),
+            }
+        )
+    return mapped
+
+
+def _match_object_map(
+    object_map_entries: list[dict[str, Any]], route: str, method: str, path: str = ""
+) -> dict[str, Any] | None:
+    candidate_paths = [path] if path else []
+    for entry in object_map_entries:
+        entry_method = entry["method"]
+        if entry_method != method:
+            continue
+        entry_path = entry["path"]
+        if (
+            route
+            and _route_matches(route, entry_path)
+            and (not candidate_paths or any(_route_matches(route, p) for p in candidate_paths))
+        ):
+            return entry
+        if candidate_paths and any(_route_matches(route, p) for p in candidate_paths):
+            # Match normalized parameter shapes (e.g. /api/payments/42).
+            normalized_entry = normalize_route(entry_path)
+            normalized_source = normalize_route(route)
+            if normalized_entry == normalized_source:
+                return entry
+    return None
+
+
 def correlate_findings(
     repo_root: str | Path,
     source_findings: list[dict[str, Any]],
     live_findings: list[dict[str, Any]],
     *,
     commit: str = "",
+    object_map: Any = None,
 ) -> dict[str, Any]:
     """Link source findings and live findings with combined provenance."""
     root = Path(repo_root)
     routes = extract_routes(root)
     resolved_commit = commit or _git_commit(root)
+    object_map_entries = _object_map_entries(object_map)
     items: list[dict[str, Any]] = []
     matched_live_indexes: set[int] = set()
     seen_correlated: set[tuple[str, str, str, str]] = set()
@@ -194,6 +255,13 @@ def correlate_findings(
             if route and method == live_method and _route_matches(route, live_path):
                 live_match = (index, live)
                 break
+        runtime_object = _match_object_map(object_map_entries, route, method)
+        if runtime_object is None and live_match is not None:
+            endpoint = str(live_match[1].get("endpoint") or live_match[1].get("url") or "")
+            live_path = urlsplit(endpoint).path or endpoint
+            runtime_object = _match_object_map(object_map_entries, route, method, live_path)
+            if runtime_object is not None:
+                object_type = runtime_object["object_type"] or object_type
         base_provenance = {
             "file": file_rel,
             "line": int(line or 0),
@@ -201,6 +269,9 @@ def correlate_findings(
             "route": route,
             "method": method,
             "object_type": object_type,
+            "runtime_endpoint": runtime_object["endpoint"] if runtime_object else "",
+            "runtime_object_id": runtime_object["object_id"] if runtime_object else "",
+            "runtime_owner": runtime_object["owner"] if runtime_object else "",
         }
         if live_match is not None:
             index, live = live_match
@@ -222,6 +293,7 @@ def correlate_findings(
                     "method": method,
                     "object_type": object_type,
                     "live_finding_id": live_id,
+                    "runtime_object": runtime_object,
                     "snippet_sha256": snippet_sha,
                     "source_evidence": {
                         "type": source.get("type", ""),
@@ -252,6 +324,7 @@ def correlate_findings(
                     "method": method,
                     "object_type": object_type,
                     "live_finding_id": None,
+                    "runtime_object": runtime_object,
                     "snippet_sha256": snippet_sha,
                     "source_evidence": {
                         "type": source.get("type", ""),
@@ -267,17 +340,29 @@ def correlate_findings(
         if index in matched_live_indexes:
             continue
         endpoint = str(live.get("endpoint") or live.get("url") or "")
+        live_path = urlsplit(endpoint).path or endpoint
+        live_method = str(live.get("method") or "GET").upper()
+        live_route = normalize_route(live_path)
+        runtime_object = _match_object_map(object_map_entries, live_route, live_method, live_path)
         items.append(
             {
                 "correlation_status": "live_only",
                 "sources": ["live"],
+                "runtime_object": runtime_object,
                 "provenance": {
                     "file": "",
                     "line": 0,
                     "commit": resolved_commit,
-                    "route": normalize_route(urlsplit(endpoint).path or endpoint),
-                    "method": str(live.get("method") or "GET").upper(),
-                    "object_type": object_type_for_route(urlsplit(endpoint).path or endpoint),
+                    "route": live_route,
+                    "method": live_method,
+                    "object_type": (
+                        runtime_object["object_type"]
+                        if runtime_object
+                        else object_type_for_route(live_path)
+                    ),
+                    "runtime_endpoint": runtime_object["endpoint"] if runtime_object else "",
+                    "runtime_object_id": runtime_object["object_id"] if runtime_object else "",
+                    "runtime_owner": runtime_object["owner"] if runtime_object else "",
                     "live_finding_id": str(live.get("id") or ""),
                 },
                 "live_finding_id": str(live.get("id") or ""),
@@ -295,5 +380,6 @@ def correlate_findings(
         "correlated_count": sum(1 for i in items if i["correlation_status"] == "correlated"),
         "source_only_count": sum(1 for i in items if i["correlation_status"] == "source_only"),
         "live_only_count": sum(1 for i in items if i["correlation_status"] == "live_only"),
+        "object_map_matches": sum(1 for i in items if i.get("runtime_object")),
         "routes": routes,
     }
