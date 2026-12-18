@@ -1,0 +1,53 @@
+{
+  "control": {
+    "kind": "read-only baseline",
+    "readback": "accounts.alice.balance"
+  },
+  "description": "Concurrent card funding/balance operations must not corrupt the balance.",
+  "expected_rule": "Concurrent card funding/balance operations must not corrupt the balance.",
+  "id": "card-balance-race",
+  "identities": {
+    "alice": "alice@test.com",
+    "bob": "bob@test.com"
+  },
+  "lab_only": true,
+  "limits": {
+    "max_amount_cents": 1000000,
+    "max_attempts": 2,
+    "max_parallel": 2,
+    "max_requests": 24
+  },
+  "name": "Card balance concurrency race",
+  "regression_item_id": "VB-RACE-002",
+  "steps": [
+    {
+      "concurrency": 2,
+      "identity": "alice",
+      "name": "card-fund-race",
+      "readback": {
+        "identity": "alice",
+        "json_path": "balance",
+        "method": "GET",
+        "path": "/api/virtual-cards/1"
+      },
+      "request": {
+        "json": {
+          "amount": 500,
+          "currency": "NGN"
+        },
+        "method": "POST",
+        "path": "/api/virtual-cards/1/fund"
+      },
+      "rule": {
+        "accepted_statuses": [
+          200,
+          201,
+          202,
+          204
+        ],
+        "kind": "forbidden_transition",
+        "state_change_required": true
+      }
+    }
+  ]
+}

@@ -42,6 +42,7 @@ import { resetTargetValidator } from "../../../../src/argus/shared/target-valida
 
 const ZWORD_ENV_VARS = [
   "ARGUS_DATA_DIR",
+  "ARGUS_ENGAGEMENT_ID",
   "ARGUS_ZWORD_BIN",
   "ARGUS_ZWORD_MCP_BIN",
   "ARGUS_ZWORD_DISABLED",
@@ -90,6 +91,7 @@ function useScratchEnv(extra: Record<string, string | undefined> = {}): string {
   mkdirSync(data, { recursive: true })
   const env: Record<string, string | undefined> = {
     ARGUS_DATA_DIR: data,
+    ARGUS_ENGAGEMENT_ID: "ENG-NATIVE",
     ARGUS_ZWORD_BIN: undefined,
     ARGUS_ZWORD_MCP_BIN: undefined,
     ARGUS_ZWORD_DISABLED: undefined,

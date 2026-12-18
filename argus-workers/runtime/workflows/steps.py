@@ -79,6 +79,10 @@ class DiscoverOwnedResourcesStep(WorkflowStep):
             rate_limit=0.3,
             verify=True,
         )
+        if ctx.engagement_id:
+            DualAuthScanner.ensure_object_map(
+                ctx.engagement_id, ctx.target, ctx.session_a, ctx.session_b
+            )
         owned = scanner._discover_owned_resources(ctx.session_a)
         ctx.owned_resources = owned
 

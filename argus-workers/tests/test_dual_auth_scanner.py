@@ -200,45 +200,67 @@ class TestCrossAccountAccess:
     """_test_cross_account_access flags confirmed/potential BOLA."""
 
     def test_confirmed_bola(self, scanner):
-        """200 with substantial content = confirmed BOLA."""
+        """Only an owner-response match confirms BOLA, with both responses."""
         session_b = Mock()
-        # Only GET succeeds; PUT returns 403 (no finding)
-        def _req(method, url, **kw):
-            if method == "GET":
-                return Mock(
-                    status_code=200,
-                    text='{"id":123,"name":"confidential_admin_resource_owned_by_administrator_user"}',
-                )
-            return Mock(status_code=403, text="Forbidden")
-        session_b.request.side_effect = _req
+        owner_body = '{"id":123,"name":"confidential_admin_resource_owned_by_administrator_user"}'
+        session_b.request.side_effect = lambda method, url, **kw: (
+            Mock(status_code=200, text=owner_body)
+            if method == "GET"
+            else Mock(status_code=403, text="Forbidden")
+        )
+        session_a = Mock()
+        session_a.request.return_value = Mock(status_code=200, text=owner_body)
 
-        findings = scanner._test_cross_account_access(session_b, {
-            "accounts": ["1"],
-        })
+        findings = scanner._test_cross_account_access(
+            session_b, {"accounts": ["1"]}, session_a=session_a
+        )
 
         assert len(findings) == 1
         assert findings[0]["type"] == "CONFIRMED_BOLA"
         assert findings[0]["severity"] == "CRITICAL"
+        assert "owner_response" in findings[0]["evidence"]
+        assert "accessor_response" in findings[0]["evidence"]
 
-    def test_potential_bola(self, scanner):
-        """200 with access-denied indicators = potential BOLA."""
+    def test_without_owner_comparison_is_not_confirmed(self, scanner):
+        """A 200 alone can never produce a confirmed finding."""
         session_b = Mock()
-        def _req(method, url, **kw):
-            if method == "GET":
-                return Mock(
-                    status_code=200,
-                    text="access denied — you do not have permission",
-                )
-            return Mock(status_code=403, text="Forbidden")
-        session_b.request.side_effect = _req
+        session_b.request.side_effect = lambda method, url, **kw: (
+            Mock(status_code=200, text='{"id":123,"name":"some long resource body"}')
+            if method == "GET"
+            else Mock(status_code=403, text="Forbidden")
+        )
 
-        findings = scanner._test_cross_account_access(session_b, {
-            "accounts": ["1"],
-        })
+        findings = scanner._test_cross_account_access(
+            session_b, {"accounts": ["1"]}
+        )
 
-        assert len(findings) == 1
-        assert findings[0]["type"] == "POTENTIAL_BOLA"
-        assert findings[0]["severity"] == "MEDIUM"
+        assert all(f["type"] != "CONFIRMED_BOLA" for f in findings)
+        assert findings and findings[0]["type"] == "POTENTIAL_BOLA"
+        assert findings[0].get("requires_verification") is True
+
+    def test_unrelated_public_200_is_not_a_finding(self, scanner):
+        """A 200 with content that does not match the owner's object is ignored."""
+        session_b = Mock()
+        session_b.request.return_value = Mock(status_code=200, text='{"public": "welcome page"}')
+        session_a = Mock()
+        session_a.request.return_value = Mock(status_code=200, text='{"id": 7, "owner": "alice"}')
+
+        findings = scanner._test_cross_account_access(
+            session_b, {"accounts": ["7"]}, session_a=session_a
+        )
+
+        assert findings == []
+
+    def test_access_denied_text_is_not_a_finding(self, scanner):
+        """A 200 page saying access denied is not evidence of access."""
+        session_b = Mock()
+        session_b.request.return_value = Mock(
+            status_code=200, text="access denied — you do not have permission"
+        )
+
+        findings = scanner._test_cross_account_access(session_b, {"accounts": ["1"]})
+
+        assert findings == []
 
     def test_403_no_finding(self, scanner):
         """403 response = proper access control, no finding."""

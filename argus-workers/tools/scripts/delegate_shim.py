@@ -830,24 +830,33 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.tool not in SAST_PACKS and args.tool != "pip-audit" and args.tool not in RUNNERS:
+        print(f"delegate_shim: no delegate for '{args.tool}'", file=sys.stderr)
+        return 2
+
+    engagement_id = str(args.engagement_id or "").strip()
+    if not engagement_id:
+        print(
+            f"delegate_shim: refusing to run '{args.tool}' without an engagement id. "
+            "Start an assessment with /assess, /recon, or /blitz, or pass --engagement-id.",
+            file=sys.stderr,
+        )
+        return 2
+
     if args.tool in SAST_PACKS:
         findings = run_sast(args.tool, args.target)
     elif args.tool == "pip-audit":
         findings = run_sca(args.tool, args.target)
-    elif args.tool in RUNNERS:
-        findings = RUNNERS[args.tool](args.tool, args.target)
     else:
-        print(f"delegate_shim: no delegate for '{args.tool}'", file=sys.stderr)
-        return 2
-
-    attached = attach_to_engagement(args.engagement_id, args.tool, args.target, findings)
+        findings = RUNNERS[args.tool](args.tool, args.target)
+    attached = attach_to_engagement(engagement_id, args.tool, args.target, findings)
     print(json.dumps(findings))
     # A scan this run cannot attach to its engagement is a completed scan with
     # a failed persistence step, not a failed scan. Exit 3 says exactly that:
     # the TUI keeps the result a success and surfaces the stderr reason, so a
     # lost run can never look like a recorded one. Exiting 0 here (BUG-004)
     # made the two outcomes indistinguishable.
-    if str(args.engagement_id or "").strip() and attached is None:
+    if attached is None:
         return 3
     return 0
 

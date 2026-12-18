@@ -292,6 +292,42 @@ class ToolRunner:
             )
         return None
 
+    def authorize_http_request(
+        self, url: str, *, allowed_targets: list[str] | None = None
+    ) -> str | None:
+        """Authorize one verifier HTTP request through the ToolRunner gate.
+
+        Uses the engagement scope or an explicit verifier allowlist, plus the
+        egress policy. Returns None when allowed, else the refusal reason.
+        """
+        from tools.egress_policy import authorize_tool_egress
+        from tools.scope_validator import authorize_target
+
+        def _target_check(candidate: str) -> str | None:
+            if allowed_targets:
+                from security_verification.common import is_test_environment
+
+                decision = authorize_target(
+                    candidate,
+                    self.engagement_id or None,
+                    mode="allowlist",
+                    allowed_targets=list(allowed_targets),
+                    reject_internal=not is_test_environment(),
+                )
+                if decision.authorized:
+                    return None
+                return decision.reason or "target is outside authorized scope"
+            return self._scope_block_reason(candidate)
+
+        decision = authorize_tool_egress(
+            "web_scanner", [url], target_check=_target_check
+        )
+        if not decision.allowed:
+            return decision.reason
+        if not decision.targets:
+            return _target_check(url)
+        return None
+
     def _egress_block(self, tool: str, args: list[str]):
         """Egress-policy verdict for this invocation (Stage 3.2 item 3).
 
@@ -715,6 +751,14 @@ class ToolRunner:
             if _val:
                 env[_var] = _val
 
+        # The run's engagement binding travels to every child so a shim that
+        # refuses an unbound security-tool call (delegate_shim,
+        # run_agent_tool) is still runnable from here. It comes from this
+        # runner's own engagement, never from the parent environment: an
+        # ambient ARGUS_ENGAGEMENT_ID must not bind a tool to another run.
+        if self.engagement_id:
+            env["ARGUS_ENGAGEMENT_ID"] = str(self.engagement_id)
+
         # Declared process credentials are copied only for the tool that names
         # them. This is deliberately separate from the per-identity
         # ARGUS_AUTH_* overlay: a provider token is process-wide, while a login
@@ -739,6 +783,23 @@ class ToolRunner:
             env["no_proxy"] = "*"  # belt-and-suspenders
 
         return env
+
+    @staticmethod
+    def _shim_attach_failure(tool: str, returncode: int | None) -> bool:
+        """Whether a delegate shim ran the scan but could not attach it.
+
+        ``delegate_shim.py`` exits 3 when the findings are complete on stdout
+        and only the persistence step failed. The scan is a success with a
+        visible persistence warning, matching the MCP and native runners;
+        treating it as a failed scan would hide real findings.
+        """
+        if returncode != 3:
+            return False
+        declared = ToolRunner._declared_tool(tool)
+        return any(
+            str(part).endswith("delegate_shim.py")
+            for part in (getattr(declared, "default_args", ()) or ())
+        )
 
     def _validate_tool_name(self, tool: str) -> str:
         """Validate tool name does not contain path traversal or shell metacharacters."""
@@ -1180,6 +1241,7 @@ class ToolRunner:
                 success = (
                     proc_result.returncode == 0
                     or proc_result.returncode in findings_exit_codes.get(tool, set())
+                    or self._shim_attach_failure(tool, proc_result.returncode)
                 )
 
                 # Record tool metrics (Requirement 22.1)
@@ -1218,6 +1280,7 @@ class ToolRunner:
                     if (
                         proc_result.returncode == 0
                         or proc_result.returncode in findings_exit_codes.get(tool, set())
+                        or self._shim_attach_failure(tool, proc_result.returncode)
                     )
                     else ToolStatus.NONZERO_EXIT,
                     stdout=proc_result.stdout,
@@ -1241,8 +1304,10 @@ class ToolRunner:
                 # Cache only successful runs: a killed or failed result (for
                 # example a process stopped by cancel-during-call, exit -15)
                 # must never be replayed to a later run.
-                _cacheable = proc_result.returncode == 0 or (
-                    proc_result.returncode in findings_exit_codes.get(tool, set())
+                _cacheable = (
+                    proc_result.returncode == 0
+                    or proc_result.returncode in findings_exit_codes.get(tool, set())
+                    or self._shim_attach_failure(tool, proc_result.returncode)
                 )
                 if cache_mode != CacheMode.NO_CACHE and _cacheable:
                     cache.set(cache_key, tool_result.to_legacy_dict(), ttl=300)
@@ -1675,14 +1740,17 @@ class ToolRunner:
         returncode = proc.returncode if proc.returncode is not None else -1
         duration_ms = int((time.time() - start) * 1000)
 
-        slog.tool_complete(tool, success=returncode == 0, duration_ms=duration_ms)
+        streaming_success = returncode == 0 or self._shim_attach_failure(
+            tool, returncode
+        )
+        slog.tool_complete(tool, success=streaming_success, duration_ms=duration_ms)
         return UnifiedToolResult(
             tool_name=tool,
             command=[tool_path] + redact_tool_arguments(args),
             status=ToolStatus.TIMEOUT
             if timed_out
             else ToolStatus.SUCCESS
-            if returncode == 0
+            if streaming_success
             else ToolStatus.NONZERO_EXIT,
             stdout=stdout,
             exit_code=returncode,

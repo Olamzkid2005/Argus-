@@ -78,8 +78,8 @@ DIMENSION_METHODOLOGY = {
     "verified": (
         "Objectives with a persisted reproduced verification attempt carrying "
         "an auditable request/response/artifact reference, divided by in-scope "
-        "objectives. Claims, finding statuses and browser proofs outside the "
-        "Python verification ledger are not counted."
+        "objectives. Claims and finding statuses without such a ledger row are "
+        "not counted."
     ),
 }
 

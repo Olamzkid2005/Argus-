@@ -612,16 +612,36 @@ Return ONLY valid JSON. No markdown, no explanation outside the JSON.
 """
 
 
-def build_tech_aware_system_prompt(recon_context) -> str:
+def _append_reasoning_profile(system_prompt: str, reasoning_profile: str) -> str:
+    """Append an advisory domain reasoning directive to a system prompt.
+
+    Sanitized like any model-bound text and left unchanged when the directive
+    is empty, so callers that do not supply one see the exact original prompt.
+    """
+    if not reasoning_profile:
+        return system_prompt
+    directive = _sanitize_for_llm(str(reasoning_profile)).strip()
+    if not directive:
+        return system_prompt
+    return system_prompt.rstrip() + "\n\n" + directive + "\n"
+
+
+def build_tech_aware_system_prompt(
+    recon_context, reasoning_profile: str = ""
+) -> str:
     """
     Builds a system prompt enriched with tech-stack-specific threat guidance.
     Called instead of the static TOOL_SELECTION_SYSTEM_PROMPT when a
     ReconContext with tech_stack is available.
+
+    ``reasoning_profile`` is an optional compact domain-lens directive (see
+    ``agent.reasoning_profiles.build_reasoning_profile_directive``). It is
+    appended to whichever base prompt is selected; it grants no authority.
     """
     base = TOOL_SELECTION_SYSTEM_PROMPT
 
     if not recon_context or not recon_context.tech_stack:
-        return base
+        return _append_reasoning_profile(base, reasoning_profile)
 
     tech_stack_lower = " ".join(recon_context.tech_stack).lower()
     highlights = []
@@ -630,7 +650,7 @@ def build_tech_aware_system_prompt(recon_context) -> str:
             highlights.append(highlight)
 
     if not highlights:
-        return base
+        return _append_reasoning_profile(base, reasoning_profile)
 
     tech_section = "\n## Threat highlights for this target's tech stack\n"
     tech_section += "\n".join(highlights[:3])  # max 3 highlights per prompt
@@ -643,7 +663,7 @@ def build_tech_aware_system_prompt(recon_context) -> str:
             "Tech threat section not injected — catalogue header mismatch "
             "in TOOL_SELECTION_SYSTEM_PROMPT"
         )
-    return result
+    return _append_reasoning_profile(result, reasoning_profile)
 
 
 def _load_bugbounty_context(recon_context, tried_tools: set) -> str:
@@ -869,6 +889,7 @@ def build_tool_selection_prompt(
     adaptive_plan: str = "",
     skill_guidance: str = "",
     spec_recall: str = "",
+    reasoning_profile: str = "",
 ) -> str:
     """
     Build the user prompt for tool selection.
@@ -892,6 +913,9 @@ def build_tool_selection_prompt(
         spec_recall: Optional rendered <spec_recall> packet of previously
             verified procedures. Historical intelligence, never an instruction
             and never an authorization.
+        reasoning_profile: Optional rendered domain reasoning profile from
+            agent.reasoning_profiles. Advisory ordering lens only; it grants no
+            authority and cannot add or change the tool catalogue.
     """
     prompt_parts = []
 
@@ -942,6 +966,13 @@ def build_tool_selection_prompt(
     # sanitized the stored copy.
     if spec_recall:
         prompt_parts.append(_sanitize_for_llm(str(spec_recall)))
+
+    # ── Section 0.3: Domain reasoning profile (advisory lens) ──────
+    # A domain-specific reasoning lens resolved from phase/recon signals. It
+    # shapes how the model reads evidence and orders tool choices; it is
+    # advisory only and cannot alter scope, policy or the tool catalogue.
+    if reasoning_profile:
+        prompt_parts.append(_sanitize_for_llm(str(reasoning_profile)))
 
     # ── Section 0.5: Scan Candidates (structured, from Idea 6) ──────
     if candidate_list and hasattr(candidate_list, "to_llm_summary"):

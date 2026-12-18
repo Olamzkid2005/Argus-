@@ -655,7 +655,7 @@ def stub_server():
     server.shutdown()
 
 
-def test_launcher_end_to_end(stub_server):
+def test_launcher_end_to_end(stub_server, tmp_path):
     """Test 10: the real run_agent_tool.py path reaches the finder over HTTP."""
     workers = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ)
@@ -664,6 +664,11 @@ def test_launcher_end_to_end(stub_server):
     env["KEV_CATALOG_URL"] = stub_server + "/kev.json"
     env["CVE_FINDER_NO_THROTTLE"] = "1"
     env["NVD_API_KEY"] = ""
+    db = tmp_path / "assessments.db"
+    for name in ("ARGUS_SPEC_DB", "ARGUS_CONTINUITY_DB", "ARGUS_LOCAL_DB", "ARGUS_RUN_DB"):
+        env[name] = str(db)
+    env["ARGUS_DATA_DIR"] = str(tmp_path / "data")
+    env["ARGUS_LOCAL_MODE"] = "1"
     extra = json.dumps({"products": [LOG4J_PRODUCT]})
     proc = subprocess.run(
         [
@@ -672,6 +677,8 @@ def test_launcher_end_to_end(stub_server):
             "vulnerability_knowledge_engine",
             "--target",
             "https://example.com",
+            "--engagement-id",
+            "eng-cve-test",
             "--extra",
             extra,
         ],

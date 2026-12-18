@@ -221,9 +221,10 @@ states. `verified` is terminal: a later failed attempt does not revoke a proof.
   a clean exit code, because Argus does not persist negative scan artifacts.
 - **Verified coverage** — a persisted `verification_results` row with
   `proof_status = 'reproduced'` and an auditable reference, whose contract
-  category is declared on the objective. BOLA/XSS/SSRF browser proofs and any
-  finding status (`CONFIRMED`, `VERIFIED`) are **not** counted; only the Python
-  verification ledger is.
+  category is declared on the objective. Python verifiers and the TypeScript
+  browser verifier (through MCP `verification_record`) both write that row.
+  Finding status alone (`CONFIRMED`, `VERIFIED`) is **not** counted; only the
+  Python verification ledger is.
 
 Findings are attributed only through the taxonomy's whitelist selectors.
 Unknown findings are not attributed to anything, and unmatched verification
@@ -326,11 +327,11 @@ tool_metrics or verification_results.
 
 ## 11. Known limitations
 
-1. **Browser verification is outside the Python ledger.** BOLA/XSS/SSRF and
-   privilege-escalation browser proofs are not written to
-   `verification_results`, so objectives whose only contracts are TypeScript
-   implementations cannot reach `verified` here. They report
-   `verification_contract_not_persisted_by_python_ledger`.
+1. **Browser verification is persisted through the submission path.** BOLA/XSS,
+   SSRF and privilege-escalation browser proofs are validated against the shared
+   contract and written to `verification_results` through MCP
+   `verification_record`, so TypeScript-contract objectives can reach
+   `verified` when a persisted reproduced proof carries evidence references.
 2. **No assessment-run identity.** `tool_metrics`, `findings` and
    `verification_results` have no run column. `run_id` scopes annotations only;
    time-window scoping is not implemented. This is reported as a limitation.

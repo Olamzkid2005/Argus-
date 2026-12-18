@@ -101,14 +101,24 @@ def _technology_finding(tool: str, evidence: dict) -> dict:
 
 
 class TestOptIn:
-    """Off by default, explicit to turn on, and never implicit."""
+    """On by default, explicit falsy values turn it off, and never implicit."""
 
-    def test_disabled_by_default_sends_nothing(self, monkeypatch):
+    def test_enabled_by_default_sends_the_lookup(self, monkeypatch):
         monkeypatch.delenv(ENRICHMENT_ENV, raising=False)
-        finder = StubFinder()
+        finder = StubFinder(_report(_vuln()))
         finding = _cve_finding()
         outcome = enrich_findings([finding], finder=finder)
         assert isinstance(outcome, EnrichmentOutcome)
+        assert outcome.enabled is True
+        assert outcome.findings != [finding]
+        assert outcome.applied
+        assert finder.calls
+
+    def test_falsy_flag_sends_nothing(self, monkeypatch):
+        monkeypatch.setenv(ENRICHMENT_ENV, "0")
+        finder = StubFinder()
+        finding = _cve_finding()
+        outcome = enrich_findings([finding], finder=finder)
         assert outcome.enabled is False
         assert outcome.findings == [finding]
         assert outcome.applied == []
@@ -131,10 +141,19 @@ class TestOptIn:
         monkeypatch.setenv(ENRICHMENT_ENV, value)
         assert is_enrichment_enabled() is True
 
-    @pytest.mark.parametrize("value", ["", "0", "false", "no", "off", "maybe"])
-    def test_other_flag_values_stay_off(self, monkeypatch, value):
+    @pytest.mark.parametrize("value", ["0", "false", "FALSE", "no", "off"])
+    def test_falsy_flag_values_disable(self, monkeypatch, value):
         monkeypatch.setenv(ENRICHMENT_ENV, value)
         assert is_enrichment_enabled() is False
+
+    @pytest.mark.parametrize("value", ["", "maybe"])
+    def test_empty_and_unknown_values_keep_the_default_on(self, monkeypatch, value):
+        monkeypatch.setenv(ENRICHMENT_ENV, value)
+        assert is_enrichment_enabled() is True
+
+    def test_absent_flag_keeps_the_default_on(self, monkeypatch):
+        monkeypatch.delenv(ENRICHMENT_ENV, raising=False)
+        assert is_enrichment_enabled() is True
 
     def test_explicit_flag_overrides_the_environment(self, monkeypatch):
         monkeypatch.delenv(ENRICHMENT_ENV, raising=False)
@@ -142,6 +161,13 @@ class TestOptIn:
         outcome = enrich_findings([_cve_finding()], enabled=True, finder=finder)
         assert outcome.enabled is True
         assert finder.calls
+
+    def test_explicit_false_overrides_the_default_on(self, monkeypatch):
+        monkeypatch.delenv(ENRICHMENT_ENV, raising=False)
+        finder = StubFinder()
+        outcome = enrich_findings([_cve_finding()], enabled=False, finder=finder)
+        assert outcome.enabled is False
+        assert finder.calls == []
 
 
 class TestExternalPayload:
@@ -1104,7 +1130,7 @@ class TestBlockMerge:
         assert merge_blocks(None, incoming) == incoming
 
     def test_disabled_enrichment_keeps_existing_intelligence(self, monkeypatch):
-        monkeypatch.delenv(ENRICHMENT_ENV, raising=False)
+        monkeypatch.setenv(ENRICHMENT_ENV, "0")
         finding = merge_intel(
             _cve_finding(),
             "CVE-2021-44228",

@@ -163,6 +163,7 @@ export class PrivilegeEscalationVerifier implements VerificationScenario {
         confidence: Confidence.INFORMATIONAL,
         confidenceScore: 0.0,
         evidence: [],
+        identity: [{ role: "low-privilege", username: this.lowPrivCreds.username }],
         summary: `Privilege escalation skipped — login failed, endpoint access checks could not be performed`,
       }
     }
@@ -179,6 +180,7 @@ export class PrivilegeEscalationVerifier implements VerificationScenario {
       confidence: hasEscalation && some200 ? Confidence.HIGH : Confidence.LOW,
       confidenceScore: this.computeConfidence(hasEscalation, some200),
       evidence: [],
+      identity: [{ role: "low-privilege", username: this.lowPrivCreds.username }],
       summary,
     }
   }

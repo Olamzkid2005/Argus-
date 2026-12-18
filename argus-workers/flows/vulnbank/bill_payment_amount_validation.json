@@ -1,0 +1,61 @@
+{
+  "control": {
+    "kind": "read-only baseline",
+    "readback": "accounts.alice.balance"
+  },
+  "description": "Bill payments must reject negative, zero and huge amounts.",
+  "expected_rule": "Bill payments must reject negative, zero and huge amounts.",
+  "id": "bill-payment-amount-validation",
+  "identities": {
+    "alice": "alice@test.com",
+    "bob": "bob@test.com"
+  },
+  "lab_only": true,
+  "limits": {
+    "max_amount_cents": 1000000,
+    "max_attempts": 4,
+    "max_parallel": 2,
+    "max_requests": 24
+  },
+  "name": "Bill payment amount validation",
+  "regression_item_id": "VB-TXN-006",
+  "steps": [
+    {
+      "identity": "alice",
+      "name": "bill-negative",
+      "readback": {
+        "identity": "alice",
+        "json_path": "balance",
+        "method": "GET",
+        "path": "/api/account/alice"
+      },
+      "request": {
+        "json": {
+          "amount": -100,
+          "biller_id": "1"
+        },
+        "method": "POST",
+        "path": "/api/bill-payments"
+      },
+      "rule": {
+        "accepted_statuses": [
+          200,
+          201,
+          202,
+          204
+        ],
+        "kind": "forbidden_transition",
+        "state_change_required": true
+      },
+      "variation": {
+        "control_value": 100,
+        "field": "amount",
+        "values": [
+          -100,
+          0,
+          999999
+        ]
+      }
+    }
+  ]
+}

@@ -30,7 +30,7 @@ const SERVICE_CHECKS = [
 
 const placeholder = process.env.ARGUS_MODE === "1"
   ? {
-      normal: ["/scan https://example.com", "/recon https://testphp.vulnweb.com", "/doctor - run health checks"],
+      normal: ["/assess https://example.com", "/recon https://testphp.vulnweb.com", "/doctor - run health checks"],
       shell: ["argus doctor", "argus status", "argus --help"],
     }
   : {
@@ -240,7 +240,7 @@ export function Home() {
         <Show when={process.env.ARGUS_MODE === "1"}>
           <text fg={theme.textMuted}>Quick Actions</text>
           <box flexDirection="row" gap={1} paddingTop={1}>
-            <text fg={theme.primary}>/scan {"<target>"}</text>
+            <text fg={theme.primary}>/assess {"<target>"}</text>
             <text fg={theme.textMuted}>|</text>
             <text fg={theme.primary}>/recon {"<target>"}</text>
             <text fg={theme.textMuted}>|</text>
@@ -260,7 +260,7 @@ export function Home() {
         <Show when={process.env.ARGUS_MODE === "1"}>
           <text fg={theme.textMuted}>Recent Activity</text>
           <Show when={engagements().length > 0}
-            fallback={<text fg={theme.textMuted}>No engagements yet. Run /scan {"<target>"} to start your first assessment.</text>}
+            fallback={<text fg={theme.textMuted}>No engagements yet. Run /assess {"<target>"} to start your first assessment.</text>}
           >
             <For each={engagements()}>
               {(eng) => (

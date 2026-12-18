@@ -31,13 +31,26 @@ import {
   type RegistryToolSpec,
 } from "../../../../src/tool/argus-tools"
 import { resetTargetValidator } from "../../../../src/argus/shared/target-validator"
+import { engagementForRun, resetRunEngagement } from "../../../../src/argus/engagement/run-context"
+
+const ORIGINAL_ENGAGEMENT_ID = process.env["ARGUS_ENGAGEMENT_ID"]
 
 // The scope gate reads the process-wide validator singleton, which caches the
 // first scope it loads. These tests assert against the *default* unconfigured
 // scope (warn, no allowlist), so they start from a freshly loaded one instead
 // of inheriting whatever an earlier test file cached and forgot to reset.
-beforeEach(() => resetTargetValidator())
-afterEach(() => resetTargetValidator())
+beforeEach(() => {
+  resetTargetValidator()
+  resetRunEngagement()
+  // Bound native calls: tests that need an unbound call delete this var.
+  process.env["ARGUS_ENGAGEMENT_ID"] = "ENG-native-test"
+})
+afterEach(() => {
+  resetTargetValidator()
+  resetRunEngagement()
+  if (ORIGINAL_ENGAGEMENT_ID === undefined) delete process.env["ARGUS_ENGAGEMENT_ID"]
+  else process.env["ARGUS_ENGAGEMENT_ID"] = ORIGINAL_ENGAGEMENT_ID
+})
 
 const KATANA_LIKE: RegistryToolSpec = {
   id: "katana",
@@ -739,6 +752,134 @@ describe("native child I/O and environment boundaries", () => {
 
     expect(result.success).toBe(true)
     expect(result.data.split(delimiter)).toContain(join(findProjectRoot(), "argus-workers", "venv", "bin"))
+  })
+})
+
+describe("engagement binding", () => {
+  test("an unbound native call is refused before spawning", () => {
+    resetRunEngagement()
+    const marker = markerPath()
+    const previous = process.env["ARGUS_ENGAGEMENT_ID"]
+    const scratch = mkdtempSync(join(tmpdir(), "argus-no-engagement-"))
+    delete process.env["ARGUS_ENGAGEMENT_ID"]
+    try {
+      withEnv(
+        {
+          [MARKER_VAR]: marker,
+          ARGUS_PYTHON: "argus-no-such-python-xyz",
+          ARGUS_DATA_DIR: scratch,
+        },
+        () => {
+          const result = runRegistryInvocation(envFixtureSpec({ optionalEnv: [MARKER_VAR] }), {
+            target: FIXTURE_TARGET,
+          })
+          expect(result.success).toBe(false)
+          expect(result.error).toContain("no engagement is bound")
+          expect(result.error).toContain("/assess")
+          expect(existsSync(marker)).toBe(false)
+        },
+      )
+    } finally {
+      if (previous === undefined) delete process.env["ARGUS_ENGAGEMENT_ID"]
+      else process.env["ARGUS_ENGAGEMENT_ID"] = previous
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  test("an unbound path tool is refused before spawning", () => {
+    resetRunEngagement()
+    const marker = markerPath()
+    const previous = process.env["ARGUS_ENGAGEMENT_ID"]
+    const scratch = mkdtempSync(join(tmpdir(), "argus-no-engagement-path-"))
+    delete process.env["ARGUS_ENGAGEMENT_ID"]
+    try {
+      withEnv(
+        {
+          [MARKER_VAR]: marker,
+          ARGUS_PYTHON: "argus-no-such-python-xyz",
+          ARGUS_DATA_DIR: scratch,
+        },
+        () => {
+          const result = runRegistryInvocation(
+            envFixtureSpec({ targetKind: "path", optionalEnv: [MARKER_VAR] }),
+            { target: ENV_FIXTURE },
+          )
+          expect(result.success).toBe(false)
+          expect(result.error).toContain("no engagement is bound")
+          expect(existsSync(marker)).toBe(false)
+        },
+      )
+    } finally {
+      if (previous === undefined) delete process.env["ARGUS_ENGAGEMENT_ID"]
+      else process.env["ARGUS_ENGAGEMENT_ID"] = previous
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  test("every child receives the run engagement id", () => {
+    const result = runRegistryInvocation(envFixtureSpec(), { target: FIXTURE_TARGET })
+    expect(result.success).toBe(true)
+    expect(childEnvOf(result.data)["ARGUS_ENGAGEMENT_ID"]).toBe("ENG-native-test")
+  })
+
+  test("a path-only tool is bound to the run engagement", () => {
+    const result = runRegistryInvocation(envFixtureSpec({ targetKind: "path" }), {
+      target: ENV_FIXTURE,
+    })
+    expect(result.success).toBe(true)
+    expect(childEnvOf(result.data)["ARGUS_ENGAGEMENT_ID"]).toBe("ENG-native-test")
+  })
+
+  test("a model-supplied engagement id cannot replace the run binding", () => {
+    const spec = envFixtureSpec({
+      params: [
+        { name: "target", flag: null },
+        { name: "engagement_id", flag: "--engagement-id" },
+      ],
+    })
+    const result = runRegistryInvocation(spec, {
+      target: FIXTURE_TARGET,
+      engagement_id: "ENG-model-supplied",
+    })
+    expect(result.success).toBe(true)
+    const body = JSON.parse(result.data) as { argv: string[]; env: Record<string, string> }
+    expect(body.argv).toContain("--engagement-id")
+    expect(body.argv[body.argv.indexOf("--engagement-id") + 1]).toBe("ENG-native-test")
+    expect(body.argv).not.toContain("ENG-model-supplied")
+    expect(body.env["ARGUS_ENGAGEMENT_ID"]).toBe("ENG-native-test")
+  })
+
+  test("one engagement is opened and reused for every target in a run", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "argus-run-context-"))
+    const log = join(scratch, "calls.log")
+    const fakePython = join(scratch, "python-helper.sh")
+    writeFileSync(
+      fakePython,
+      '#!/bin/sh\necho call >> "$ARGUS_FAKE_CALL_LOG"\nprintf \'{"engagement_id":"ENG-run-first"}\'\n',
+    )
+    chmodSync(fakePython, 0o755)
+    const previous = process.env["ARGUS_ENGAGEMENT_ID"]
+    delete process.env["ARGUS_ENGAGEMENT_ID"]
+    resetRunEngagement()
+    try {
+      withEnv(
+        {
+          ARGUS_PYTHON: fakePython,
+          ARGUS_DATA_DIR: scratch,
+          ARGUS_FAKE_CALL_LOG: log,
+        },
+        () => {
+          expect(engagementForRun("https://first.example")).toBe("ENG-run-first")
+          expect(engagementForRun("https://second.example")).toBe("ENG-run-first")
+          expect(readFileSync(log, "utf-8").trim().split("\n")).toHaveLength(1)
+        },
+      )
+    } finally {
+      if (previous === undefined) delete process.env["ARGUS_ENGAGEMENT_ID"]
+      else process.env["ARGUS_ENGAGEMENT_ID"] = previous
+      resetRunEngagement()
+      rmSync(scratch, { recursive: true, force: true })
+    }
   })
 })
 

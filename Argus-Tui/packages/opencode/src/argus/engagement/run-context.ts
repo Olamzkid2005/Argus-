@@ -5,16 +5,15 @@
  * with no engagement identity at all: the tool ran, its findings went back to
  * the model, and nothing was written under an engagement or its evidence
  * directory. `/assess` always created one; this is the same decision for the
- * other run path, made once per target.
+ * other run path, made once per run.
  *
  * The id is created in the Python store, not a second TypeScript one: that is
  * the file the CLI, the findings repository and SPEC's tenant resolver read, so
  * a run cannot own an engagement that only half of Argus can see.
  *
- * Creation is best-effort. A run still executes if the store is unavailable —
- * the scope gate is the authorization boundary and does not depend on this —
- * but the caller gets no id, so nothing is silently attributed to a fabricated
- * engagement.
+ * Creation is mandatory. If the store is unavailable the caller gets no id and
+ * the native runner refuses the tool call, so an unbound scan cannot run and no
+ * finding can be attributed to a fabricated engagement.
  */
 
 import { execFileSync } from "child_process"
@@ -54,16 +53,17 @@ function pythonCommand(): string {
 /**
  * The engagement for *target*, created on first use.
  *
- * One engagement per target per process: a second tool call in the same run
- * reuses the id instead of opening another engagement. An operator-supplied
- * `ARGUS_ENGAGEMENT_ID` (for example a resumed run) wins and is never replaced.
+ * One engagement per run/process: once opened, every tool in the run (including
+ * path-only tools and calls against another target) reuses the same id instead
+ * of opening another engagement. An operator-supplied `ARGUS_ENGAGEMENT_ID`
+ * (for example a resumed run) wins and is never replaced.
  */
 export function engagementForRun(target: unknown): string | undefined {
   if (typeof target !== "string" || target.trim().length === 0) return undefined
   const explicit = (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
   if (explicit) return explicit
+  if (current) return current.engagementId
   const wanted = target.trim()
-  if (current && current.target === wanted) return current.engagementId
 
   try {
     const script = join(workersDir(), "tools", "run_engagement.py")

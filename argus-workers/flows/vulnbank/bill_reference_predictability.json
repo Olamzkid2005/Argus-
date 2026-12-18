@@ -1,0 +1,52 @@
+{
+  "control": {
+    "kind": "read-only baseline",
+    "readback": "accounts.alice.balance"
+  },
+  "description": "Bill payment references must not be predictable/sequential.",
+  "expected_rule": "Bill payment references must not be predictable/sequential.",
+  "id": "bill-reference-predictability",
+  "identities": {
+    "alice": "alice@test.com",
+    "bob": "bob@test.com"
+  },
+  "lab_only": true,
+  "limits": {
+    "max_amount_cents": 1000000,
+    "max_attempts": 4,
+    "max_parallel": 2,
+    "max_requests": 24
+  },
+  "name": "Predictable bill payment reference",
+  "regression_item_id": "VB-TXN-008",
+  "steps": [
+    {
+      "identity": "alice",
+      "name": "bill-reference",
+      "readback": {
+        "identity": "alice",
+        "json_path": "reference",
+        "method": "GET",
+        "path": "/api/bill-payments/latest"
+      },
+      "request": {
+        "json": {
+          "amount": 100,
+          "biller_id": "1"
+        },
+        "method": "POST",
+        "path": "/api/bill-payments"
+      },
+      "rule": {
+        "accepted_statuses": [
+          200,
+          201,
+          202,
+          204
+        ],
+        "kind": "forbidden_transition",
+        "state_change_required": true
+      }
+    }
+  ]
+}

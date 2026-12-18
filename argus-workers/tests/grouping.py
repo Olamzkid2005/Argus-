@@ -90,6 +90,7 @@ IMPORT_GROUPS: dict[str, tuple[str, ...]] = {
     "celery_app": ("workers",),
     "tools": ("tools",),
     "tool_core": ("tools",),
+    "security_verification": ("security", "tools"),
     "mcp": ("mcp",),
     "mcp_server": ("mcp",),
     "database": ("database",),
@@ -137,6 +138,15 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_security_coverage_engine.py": ("security", "reporting"),
     "test_security_coverage_aggregation.py": ("reporting",),
     "test_security_coverage_security.py": ("security",),
+    # Stage 2-5 verification workstream tests: each exercises verification
+    # oracles plus their security boundaries.
+    "test_w1_4_trust_chain.py": ("tools", "security", "integration"),
+    "test_w2_authorization.py": ("tools", "security"),
+    "test_w3_business_flows.py": ("tools", "security"),
+    "test_w4_session_upload_csrf.py": ("tools", "security"),
+    "test_w4_graphql_ai_mass_rate.py": ("tools", "security"),
+    "test_w5_source.py": ("tools", "security"),
+    "test_w6_coverage_gate.py": ("tools", "security", "reporting"),
     # Source-map discovery is recon; extraction and artifact integrity are
     # tool execution concerns. The parser feeds the scan pipeline.
     "test_source_map_extraction.py": ("tools", "recon"),

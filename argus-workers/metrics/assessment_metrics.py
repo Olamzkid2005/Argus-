@@ -15,11 +15,12 @@ What this module deliberately does not do:
   reason, and a report that cannot be computed is itself unavailable;
 * it counts ``verified`` only for a ``reproduced`` attempt that names its
   contract and verifier, even though migration 048 enforces that with a CHECK;
-* it counts ``verified`` as **agent-path verified**: only ``VerificationAgent``
-  persists attempts. The HTTP probe pass, ``argus verify``, local
-  auto-verification, the MCP ``finding_verifier`` wrapper and the TypeScript
-  browser verifier do not, so their verdicts stay claims — ``suspected`` plus the
-  visibility counters — and are never folded into verified.
+* it counts ``verified`` only for persisted ``reproduced`` attempts:
+  ``VerificationAgent`` and the TypeScript browser verifier submission path both
+  write ``verification_results``. The HTTP probe pass, ``argus verify``, local
+  auto-verification and the MCP ``finding_verifier`` wrapper do not persist, so
+  their verdicts stay claims — ``suspected`` plus the visibility counters — and
+  are never folded into verified.
 
 ``findings.status`` is reported separately (``status_counts``,
 ``claims_without_attempt``, ``unverified_rejected_claims``). This module never
@@ -46,10 +47,11 @@ logger = logging.getLogger(__name__)
 #: number, or a reader assumes the count covers every verification Argus ran.
 AGENT_PATH_SCOPE = "agent_path"
 AGENT_PATH_NOTE = (
-    "Counts only verification_results written by VerificationAgent._persist_result. "
-    "The HTTP probe pass, `argus verify`, local auto-verification, the MCP "
-    "finding_verifier wrapper and the TypeScript browser verifier do not persist "
-    "attempts, so their verdicts are not included."
+    "Counts verification_results written by VerificationAgent._persist_result and "
+    "by the TypeScript browser verifier submission path (verification_record). "
+    "The HTTP probe pass, `argus verify`, local auto-verification and the MCP "
+    "finding_verifier wrapper do not persist attempts, so their verdicts are not "
+    "included."
 )
 
 REASON_LOCAL_MODE = "local_mode_has_no_verification_results"

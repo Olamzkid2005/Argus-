@@ -495,13 +495,33 @@ class TestP615NoPlaceholderProof:
         assert result["proof_status"] == ProofStatus.UNSUPPORTED.value
 
     def test_python_only_supports_categories_with_a_real_oracle(self):
-        assert set(supported_categories("python")) == {
+        from tools.verification.verifier_registry import has_real_verifier
+
+        categories = set(supported_categories("python"))
+        assert {
             "sql_injection",
             "open_redirect",
             "lfi",
             "jwt",
             "csrf",
-        }
+        } <= categories
+        assert {
+            "bola",
+            "bopla",
+            "business_flow",
+            "session_lifecycle",
+            "upload",
+            "graphql_authz",
+            "ai_prompt_injection",
+            "mass_assignment",
+            "rate_limit",
+            "static_secret",
+            "static_code_sqli",
+            "static_credential_storage",
+            "static_client_currency",
+            "static_ai_config",
+        } <= categories
+        assert all(has_real_verifier(category, "python") for category in categories)
 
     def test_the_new_python_contracts_name_real_verifier_identities(self):
         for contract in (LFI_CONTRACT, JWT_CONTRACT, CSRF_CONTRACT):

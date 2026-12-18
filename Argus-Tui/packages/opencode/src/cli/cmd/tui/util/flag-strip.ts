@@ -2,7 +2,7 @@
  * Strips CLI flags (tokens starting with `--`) from a target argument string.
  *
  * Used by the TUI prompt to remove flags like `--no-cache` and `--refresh-cache`
- * from `/assess`, `/scan`, and `/recon` commands so they don't become part of
+ * from `/assess` and `/recon` commands so they don't become part of
  * the engagement's target URL in SQLite.
  *
  * @example

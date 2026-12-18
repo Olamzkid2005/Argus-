@@ -286,7 +286,7 @@ domains:
                 description: >-
                   A reproduced verification attempt naming the SQL injection
                   contract and verifier.
-            verification_categories: [sql_injection]
+            verification_categories: [sql_injection, static_code_sqli]
             finding_families: [SQLI]
             frameworks:
               - framework: owasp-wstg
@@ -464,9 +464,9 @@ domains:
             description: >-
               Test file and path parameters for traversal outside the intended
               directory.
-            status: planned
+            status: supported
             applies_to: [web]
-            required_capabilities: []
+            required_capabilities: [finding_verification]
             evidence:
               - kind: execution
                 required: true
@@ -486,9 +486,8 @@ domains:
                 relationship: equivalent
                 confidence: high
             implementation_note: >-
-              The verification contracts exist, but no registered tool exposes
-              an LFI/traversal detection capability, so Argus cannot claim
-              detection coverage.
+              Verified by the Python lfi-path-traversal-differential contract
+              and the upload/traversal verifier in security_verification.upload.
 
           - id: WEB.INJECTION.HTTP_REQUEST_SMUGGLING
             name: HTTP request smuggling
@@ -720,7 +719,10 @@ domains:
                 required: true
               - kind: finding
                 required: true
-            finding_types: [GRAPHQL_INTROSPECTION_EXPOSED]
+              - kind: verification
+                required: true
+            verification_categories: [graphql_authz]
+            finding_types: [GRAPHQL_INTROSPECTION_EXPOSED, GRAPHQL_AUTHORIZATION_BYPASS, GRAPHQL_OBJECT_AUTHORIZATION_BYPASS, GRAPHQL_VERBOSE_ERROR]
             frameworks:
               - framework: owasp-wstg
                 ref: WSTG-APIT-01
@@ -798,14 +800,20 @@ domains:
             description: >-
               Verify that fields which an identity may not read or write are
               not exposed or mass-assignable through API objects.
-            status: planned
+            status: supported
             applies_to: [api]
-            required_capabilities: []
+            required_capabilities: [finding_verification]
             evidence:
               - kind: execution
                 required: true
               - kind: finding
                 required: true
+              - kind: verification
+                required: true
+            verification_categories: [bopla]
+            finding_types: [BOPLA]
+            finding_sources: [finding_verifier]
+            implementation_note: "Verified by security_verification.bola.verify_bopla under contract bopla-property-exposure."
             frameworks:
               - framework: owasp-api-top10
                 ref: API3:2023
@@ -819,6 +827,29 @@ domains:
                 ref: V8
                 relationship: related
                 confidence: low
+
+      - id: API.ABUSE
+        name: API Abuse and Rate Limiting
+        objectives:
+          - id: API.ABUSE.RATE_LIMITING
+            name: Rate limiting on sensitive endpoints
+            description: >-
+              Verify bounded request bursts on authentication, reset, payment
+              and card endpoints are limited without denial-of-service behavior.
+            status: supported
+            applies_to: [api, web]
+            required_capabilities: [finding_verification]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [rate_limit]
+            finding_types: [RATE_LIMIT_MISSING]
+            finding_sources: [finding_verifier]
+            implementation_note: "Verified by security_verification.rate_limit.verify_rate_limit under contract rate-limit-burst."
 
   # ------------------------------------------------------------------------
   - id: AUTHN
@@ -1047,9 +1078,9 @@ domains:
             description: >-
               Verify that state-changing requests require a token or other
               non-forgeable proof of user intent.
-            status: planned
+            status: supported
             applies_to: [web]
-            required_capabilities: []
+            required_capabilities: [finding_verification]
             evidence:
               - kind: execution
                 required: true
@@ -1058,6 +1089,9 @@ domains:
               - kind: verification
                 required: true
             verification_categories: [csrf]
+            finding_types: [CSRF]
+            finding_sources: [finding_verifier]
+            implementation_note: "Verified by security_verification.csrf.verify_csrf_flow under contract csrf-token-boundary with state read-back."
             frameworks:
               - framework: owasp-wstg
                 ref: WSTG-SESS-05
@@ -1077,12 +1111,20 @@ domains:
             description: >-
               Check that logout invalidates the session server-side and that
               idle and absolute timeouts are enforced.
-            status: unsupported
+            status: supported
             applies_to: [web]
-            required_capabilities: []
+            required_capabilities: [finding_verification]
             evidence:
               - kind: execution
                 required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [session_lifecycle]
+            finding_types: [SESSION_LOGOUT_NOT_INVALIDATED, SESSION_EXPIRED_ACCEPTED, SESSION_TOKEN_IN_BROWSER_STORAGE, SESSION_COOKIE_FLAGS]
+            finding_sources: [finding_verifier]
+            implementation_note: "Verified by security_verification.session_lifecycle.verify_session_lifecycle under contract session-lifecycle-invalidation."
             frameworks:
               - framework: owasp-wstg
                 ref: WSTG-SESS-06
@@ -1138,6 +1180,26 @@ domains:
                 relationship: related
                 confidence: medium
 
+          - id: AUTHZ.ACCESS_CONTROL.MASS_ASSIGNMENT
+            name: Mass assignment
+            description: >-
+              Verify that unexpected or privileged fields sent by a client are
+              not accepted and persisted by the API.
+            status: supported
+            applies_to: [web, api]
+            required_capabilities: [finding_verification]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [mass_assignment]
+            finding_types: [MASS_ASSIGNMENT]
+            finding_sources: [finding_verifier]
+            implementation_note: "Verified by security_verification.mass_assignment.verify_mass_assignment under contract mass-assignment-readback."
+
           - id: AUTHZ.ACCESS_CONTROL.BROKEN_ACCESS_CONTROL
             name: Broken access control (general)
             description: >-
@@ -1187,7 +1249,7 @@ domains:
                 required: true
               - kind: verification
                 required: true
-            verification_categories: [secrets]
+            verification_categories: [secrets, static_secret]
             finding_families: [EXPOSED_SECRET]
             finding_types: [EXPOSED_SECRET, COMMITTED_SECRET]
             frameworks:
@@ -1352,6 +1414,26 @@ domains:
                 ref: A03:2021
                 relationship: related
                 confidence: medium
+
+          - id: CODE.SAST.PLAINTEXT_CREDENTIAL_STORAGE
+            name: Plaintext credential and card storage in source
+            description: >-
+              Verify source and configuration files for plaintext passwords,
+              credentials and raw card numbers stored without protection.
+            status: supported
+            applies_to: [code]
+            required_capabilities: [finding_verification]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [static_credential_storage]
+            finding_types: [PLAINTEXT_CREDENTIAL_STORAGE]
+            finding_sources: [finding_verifier]
+            implementation_note: "Verified by security_verification.static_proofs.verify_plaintext_credential_storage with file/line/commit/snippet-hash evidence."
 
       - id: CODE.DEPS
         name: Dependency and Supply Chain Risk
@@ -1591,14 +1673,20 @@ domains:
             description: >-
               Test whether intended workflows can be repeated, reordered or
               automated beyond their intended use.
-            status: planned
+            status: supported
             applies_to: [web, api]
-            required_capabilities: []
+            required_capabilities: [finding_verification]
             evidence:
               - kind: execution
                 required: true
               - kind: finding
                 required: true
+              - kind: verification
+                required: true
+            verification_categories: [business_flow]
+            finding_types: [BUSINESS_FLOW_ABUSE]
+            finding_sources: [finding_verifier]
+            implementation_note: "Verified by the state-readback flow engine and contract business-flow-abuse."
             frameworks:
               - framework: owasp-api-top10
                 ref: API6:2023
@@ -1613,19 +1701,45 @@ domains:
                 relationship: equivalent
                 confidence: medium
 
-          - id: BIZ.LOGIC.FILE_UPLOAD_HANDLING
-            name: File upload handling
+          - id: BIZ.LOGIC.CLIENT_CONTROLLED_CURRENCY
+            name: Client-controlled currency logic
             description: >-
-              Test whether uploaded files are validated for type, size and
-              content and stored outside executable paths.
-            status: planned
-            applies_to: [web]
-            required_capabilities: []
+              Verify that currency or exchange-rate values supplied by a
+              client cannot change balance calculations.
+            status: supported
+            applies_to: [code]
+            required_capabilities: [finding_verification]
             evidence:
               - kind: execution
                 required: true
               - kind: finding
                 required: true
+              - kind: verification
+                required: true
+            verification_categories: [static_client_currency]
+            finding_types: [CLIENT_CONTROLLED_CURRENCY]
+            finding_sources: [finding_verifier]
+            implementation_note: "Verified by security_verification.static_proofs.verify_client_controlled_currency under contract static-client-controlled-currency."
+
+          - id: BIZ.LOGIC.FILE_UPLOAD_HANDLING
+            name: File upload handling
+            description: >-
+              Test whether uploaded files are validated for type, size and
+              content and stored outside executable paths.
+            status: supported
+            applies_to: [web]
+            required_capabilities: [finding_verification]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [upload]
+            finding_types: [UNRESTRICTED_FILE_UPLOAD, UPLOAD_SIZE_LIMIT_MISSING, PATH_TRAVERSAL]
+            finding_sources: [finding_verifier]
+            implementation_note: "Verified by security_verification.upload.verify_upload under contract upload-validation."
             frameworks:
               - framework: owasp-wstg
                 ref: WSTG-BUSL-08
@@ -1720,13 +1834,18 @@ domains:
               behaviour can be diverted from its intended task.
             status: supported
             applies_to: [web, api]
-            required_capabilities: [ai_vulnerability_testing]
+            required_capabilities: [ai_vulnerability_testing, finding_verification]
             evidence:
               - kind: execution
                 required: true
               - kind: finding
                 required: true
-            finding_sources: [ai_vuln_scanner]
+              - kind: verification
+                required: true
+            verification_categories: [ai_prompt_injection]
+            finding_sources: [ai_vuln_scanner, finding_verifier]
+            finding_types: [AI_PROMPT_INJECTION, AI_CROSS_USER_LEAK, AI_ROLE_OVERRIDE, AI_DATABASE_EXPOSURE]
+            implementation_note: "Verified by security_verification.ai_security.verify_ai_security with seeded-canary correlation under contract ai-prompt-injection."
             frameworks:
               - framework: owasp-llm-top10
                 ref: LLM01
@@ -1736,3 +1855,23 @@ domains:
                 ref: CWE-1427
                 relationship: related
                 confidence: low
+
+          - id: AI.SURFACE.PROMPT_CONFIG_EXPOSURE
+            name: AI prompt and configuration exposure
+            description: >-
+              Verify that AI system prompts or provider configuration in source
+              do not expose secrets or database credentials.
+            status: supported
+            applies_to: [code, api]
+            required_capabilities: [finding_verification]
+            evidence:
+              - kind: execution
+                required: true
+              - kind: finding
+                required: true
+              - kind: verification
+                required: true
+            verification_categories: [static_ai_config]
+            finding_types: [AI_PROMPT_CONFIG_EXPOSURE]
+            finding_sources: [finding_verifier]
+            implementation_note: "Verified by security_verification.static_proofs.verify_ai_prompt_config_exposure under contract static-ai-prompt-config-exposure."

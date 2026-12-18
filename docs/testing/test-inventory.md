@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **631**
+- Test modules on disk: **643**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -24,19 +24,19 @@ to the module total.
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
 | `orchestrator` | 95 | `make test-orchestrator` | `group_orchestrator` |
-| `agent` | 70 | `make test-agent` | `group_agent` |
+| `agent` | 73 | `make test-agent` | `group_agent` |
 | `swarm` | 11 | `make test-swarm` | `group_swarm` |
 | `workers` | 88 | `make test-workers` | `group_workers` |
-| `tools` | 131 | `make test-tools` | `group_tools` |
+| `tools` | 140 | `make test-tools` | `group_tools` |
 | `mcp` | 28 | `make test-mcp` | `group_mcp` |
-| `database` | 58 | `make test-database` | `group_database` |
-| `intelligence` | 87 | `make test-intelligence` | `group_intelligence` |
+| `database` | 59 | `make test-database` | `group_database` |
+| `intelligence` | 88 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
-| `scanning` | 86 | `make test-scanning` | `group_scanning` |
-| `security` | 94 | `make test-security` | `group_security` |
-| `reporting` | 35 | `make test-reporting` | `group_reporting` |
-| `continuity` | 61 | `make test-continuity` | `group_continuity` |
-| `integration` | 35 | `make test-integration` | `group_integration` |
+| `scanning` | 87 | `make test-scanning` | `group_scanning` |
+| `security` | 102 | `make test-security` | `group_security` |
+| `reporting` | 36 | `make test-reporting` | `group_reporting` |
+| `continuity` | 62 | `make test-continuity` | `group_continuity` |
+| `integration` | 36 | `make test-integration` | `group_integration` |
 | `e2e` | 14 | `make test-e2e` | `group_e2e` |
 
 ## Inventory
@@ -185,6 +185,7 @@ to the module total.
 - `tests/test_llm_retry_classification.py`
 - `tests/test_llm_run_config.py`
 - `tests/test_llm_service.py`
+- `tests/test_login.py`
 - `tests/test_login_tool.py`
 - `tests/test_mcp_agent_methods.py`
 - `tests/test_mcp_agentic_plan.py`
@@ -200,6 +201,8 @@ to the module total.
 - `tests/test_phase11_redaction_boundaries.py`
 - `tests/test_phase7_wiring.py`
 - `tests/test_react_agent.py`
+- `tests/test_reasoning_profiles.py`
+- `tests/test_register.py`
 - `tests/test_register_tool.py`
 - `tests/test_run_agent_tool.py`
 - `tests/test_skill_guidance.py`
@@ -327,6 +330,7 @@ to the module total.
 - `tests/test_aee_backend.py`
 - `tests/test_api_check.py`
 - `tests/test_args.py`
+- `tests/test_browser_proof_submission.py`
 - `tests/test_browser_security_operator.py`
 - `tests/test_chain_sandbox_network.py`
 - `tests/test_circuit_breaker.py`
@@ -432,6 +436,7 @@ to the module total.
 - `tests/test_tool_definitions.py`
 - `tests/test_tool_ffuf_scanner.py`
 - `tests/test_tool_finding_verifier.py`
+- `tests/test_tool_health_check.py`
 - `tests/test_tool_metrics_engagement_binding.py`
 - `tests/test_tool_metrics_repository.py`
 - `tests/test_tool_missing_binary.py`
@@ -444,6 +449,13 @@ to the module total.
 - `tests/test_tool_verification_generic.py`
 - `tests/test_types.py`
 - `tests/test_utils_result.py`
+- `tests/test_w1_4_trust_chain.py`
+- `tests/test_w2_authorization.py`
+- `tests/test_w3_business_flows.py`
+- `tests/test_w4_graphql_ai_mass_rate.py`
+- `tests/test_w4_session_upload_csrf.py`
+- `tests/test_w5_source.py`
+- `tests/test_w6_coverage_gate.py`
 - `tests/test_wiring_logging.py`
 - `tests/test_yaml_circuit_breaker_override.py`
 - `tests/test_zword_backend.py`
@@ -525,6 +537,7 @@ to the module total.
 - `tests/test_source_validation_integrity.py`
 - `tests/test_spec_cli.py`
 - `tests/test_spec_cross_engagement.py`
+- `tests/test_spec_deterministic.py`
 - `tests/test_spec_experience.py`
 - `tests/test_spec_graph_activation.py`
 - `tests/test_spec_intent.py`
@@ -605,6 +618,7 @@ to the module total.
 - `tests/test_shared_intelligence_pg.py` — needs PostgreSQL
 - `tests/test_spec_cli.py`
 - `tests/test_spec_cross_engagement.py`
+- `tests/test_spec_deterministic.py`
 - `tests/test_spec_experience.py`
 - `tests/test_spec_identity.py`
 - `tests/test_spec_intent.py`
@@ -752,6 +766,7 @@ to the module total.
 - `tests/test_trivy.py`
 - `tests/test_trufflehog.py`
 - `tests/test_update_nuclei_templates.py`
+- `tests/test_vulnbank_regression.py`
 - `tests/test_vulnerability_knowledge_engine.py`
 - `tests/test_web_scanner.py`
 - `tests/test_web_scanner_auth_bola.py`
@@ -819,6 +834,7 @@ to the module total.
 - `tests/test_phase11_redaction_boundaries.py`
 - `tests/test_phase4_cli_scope_memory_commands.py`
 - `tests/test_pre_gate.py`
+- `tests/test_register.py`
 - `tests/test_resume_scope_authorization.py`
 - `tests/test_review_failclosed.py`
 - `tests/test_rollout_scope.py`
@@ -857,6 +873,13 @@ to the module total.
 - `tests/test_utils_validation.py`
 - `tests/test_validation.py`
 - `tests/test_validator.py`
+- `tests/test_w1_4_trust_chain.py`
+- `tests/test_w2_authorization.py`
+- `tests/test_w3_business_flows.py`
+- `tests/test_w4_graphql_ai_mass_rate.py`
+- `tests/test_w4_session_upload_csrf.py`
+- `tests/test_w5_source.py`
+- `tests/test_w6_coverage_gate.py`
 - `tests/test_web_scanner_auth_bola.py`
 - `tests/test_zword_source_authorization.py`
 
@@ -897,6 +920,7 @@ to the module total.
 - `tests/test_tool_bugbounty_report_generator.py`
 - `tests/test_tool_metrics_engagement_binding.py`
 - `tests/test_tool_metrics_repository.py`
+- `tests/test_w6_coverage_gate.py`
 
 ### continuity
 
@@ -945,6 +969,7 @@ to the module total.
 - `tests/test_snapshot_service.py`
 - `tests/test_spec_cli.py`
 - `tests/test_spec_cross_engagement.py`
+- `tests/test_spec_deterministic.py`
 - `tests/test_spec_experience.py`
 - `tests/test_spec_identity.py`
 - `tests/test_spec_intent.py`
@@ -996,6 +1021,7 @@ to the module total.
 - `tests/test_target_egress_linux.py`
 - `tests/test_test_grouping.py`
 - `tests/test_test_tooling.py`
+- `tests/test_w1_4_trust_chain.py`
 - `tests/test_websocket_scanner_integration.py`
 - `tests/test_worker_crash_integration.py`
 - `tests/test_zword_mcp_integration.py`
@@ -1032,6 +1058,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_args.py` — tools
 - `tests/test_automatic_context_compaction.py` — agent
 - `tests/test_blitz_service.py` — agent, mcp
+- `tests/test_browser_proof_submission.py` — tools
 - `tests/test_browser_security_operator.py` — tools
 - `tests/test_budget_persistence_service.py` — orchestrator
 - `tests/test_bugbounty.py` — workers
@@ -1080,7 +1107,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_llm_detector.py` — tools
 - `tests/test_llm_review.py` — workers
 - `tests/test_llm_review_task.py` — workers
-- `tests/test_login.py` — tools
+- `tests/test_login.py` — agent, tools
 - `tests/test_login_tool.py` — agent
 - `tests/test_maintenance.py` — workers
 - `tests/test_metric_counters.py` — database
@@ -1106,7 +1133,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_progress_tracker.py` — workers
 - `tests/test_proof_status.py` — tools
 - `tests/test_redirect_check.py` — tools
-- `tests/test_register.py` — tools
+- `tests/test_register.py` — agent, security, tools
 - `tests/test_register_tool.py` — agent
 - `tests/test_replay.py` — workers
 - `tests/test_reproduction_engine.py` — tools
@@ -1122,6 +1149,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_source_validation_integrity.py` — database, orchestrator, tools
 - `tests/test_spec_cli.py` — continuity, database, intelligence, tools
 - `tests/test_spec_cross_engagement.py` — continuity, database, intelligence, tools
+- `tests/test_spec_deterministic.py` — continuity, database, intelligence
 - `tests/test_spec_experience.py` — continuity, database, intelligence, tools
 - `tests/test_spec_graph_activation.py` — database, orchestrator
 - `tests/test_spec_identity.py` — continuity, intelligence

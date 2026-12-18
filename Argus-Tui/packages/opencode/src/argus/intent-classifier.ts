@@ -26,7 +26,7 @@ export type ClassifiedIntent =
  * Extended at startup by scanning registered TUI commands.
  */
 export const SLASH_COMMANDS = new Set([
-  "assess", "scan",
+  "assess",
   "doctor", "health",
   "recon",
   "verify",

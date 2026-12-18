@@ -133,13 +133,18 @@ def default_contract_category(contract_id: str) -> str | None:
 
 
 def default_python_contract_categories() -> frozenset[str]:
-    """Contract categories the Python ledger can actually persist."""
+    """Contract categories the Python verification ledger can actually persist.
+
+    Python contracts are written by ``VerificationAgent._persist_result`` and
+    TypeScript browser contracts by the browser proof submission path into the
+    same ``verification_results`` store, so both implementations count.
+    """
     try:
-        from tools.verification.contracts import supported_categories
+        from tools.verification.contracts import contracts
     except Exception:  # noqa: BLE001
         return frozenset()
     try:
-        return frozenset(supported_categories("python"))
+        return frozenset(contract.category for contract in contracts())
     except Exception:  # noqa: BLE001
         return frozenset()
 

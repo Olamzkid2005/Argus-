@@ -51,7 +51,7 @@ describe("bare Argus terminal", () => {
           const text = decoder.decode(bytes, { stream: true })
           chunks.push(text)
           window = (window + text).slice(-32_768)
-          if (!dying && !resolved && window.includes("/scan")) {
+          if (!dying && !resolved && window.includes("/assess")) {
             resolved = true
             ready()
           }
@@ -120,7 +120,7 @@ describe("bare Argus terminal", () => {
         terminal.write("\r")
         expect(await child.exited).toBe(0)
         const output = chunks.join("")
-        expect(output).toContain("/scan")
+        expect(output).toContain("/assess")
         expect(output).not.toContain("Starting assessment")
         expect(output).not.toContain("ErrorBoundary")
       } finally {

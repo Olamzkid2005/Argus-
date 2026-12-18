@@ -1629,3 +1629,23 @@ def execute_repo_scan(
     )
 
     return all_findings
+
+
+def execute_source_scan(orchestrator, target: str, repo_path: str | None = None, **kwargs) -> dict:
+    """Authorized source target entry point for repo scans (W5.1).
+
+    A local checkout must be explicitly authorized for the engagement. A
+    URL-only engagement or missing/unsupported source returns an honest
+    ``not_assessable``/``unsupported`` state instead of a clean result.
+    """
+    from security_verification.source_mode import run_source_scan
+
+    engagement_id = getattr(orchestrator, "engagement_id", "") or kwargs.pop(
+        "engagement_id", ""
+    )
+    return run_source_scan(
+        engagement_id,
+        target=target,
+        repo_path=repo_path,
+        **kwargs,
+    )

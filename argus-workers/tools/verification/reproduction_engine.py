@@ -504,7 +504,31 @@ class ReproductionEngine:
             if contract.category == "jwt":
                 return await self._reproduce_jwt(contract, finding, endpoint, guard)
             if contract.category == "csrf":
+                evidence_in = finding.get("evidence") or {}
+                if finding.get("readback_url") or evidence_in.get("readback_url"):
+                    from tools.verification.extended_oracles import reproduce_extended
+
+                    extended = reproduce_extended(
+                        contract,
+                        finding,
+                        endpoint,
+                        guard,
+                        bounded_allow_internal=self._allow_internal,
+                    )
+                    if extended is not None:
+                        return extended
                 return await self._reproduce_csrf(contract, finding, endpoint, guard)
+            from tools.verification.extended_oracles import reproduce_extended
+
+            extended = reproduce_extended(
+                contract,
+                finding,
+                endpoint,
+                guard,
+                bounded_allow_internal=self._allow_internal,
+            )
+            if extended is not None:
+                return extended
         except VerificationBlocked as exc:
             return self._blocked(contract, exc.reason, endpoint)
         except Exception as exc:  # a failed attempt is never a negative

@@ -725,6 +725,48 @@ class TestStage5AuthSessions:
             agent.auth_headers_for("alice@example.com")
         assert AuthSessionError  # exported error type is part of the contract
 
+    def test_wrapper_persisted_session_is_visible_to_the_agent(self):
+        from agent import auth_env
+        from agent.auth_sessions import (
+            clear_engagement_sessions,
+            persist_auth_context,
+        )
+
+        engagement = "ENG-AUTH-WRAPPER"
+        try:
+            agent = ReActAgent(ToolRegistry(), engagement_id=engagement)
+            persist_auth_context(
+                engagement,
+                self._context("alice@example.com", "sid=wrapper"),
+            )
+            assert (
+                agent.auth_context_for("alice@example.com").cookie_string
+                == "sid=wrapper"
+            )
+            assert '"sid": "wrapper"' in auth_env.env_for(
+                "alice@example.com", engagement
+            )["ARGUS_AUTH_COOKIES"]
+        finally:
+            auth_env.clear()
+            clear_engagement_sessions(engagement)
+
+    def test_expired_scoped_session_blocks_context_resolution(self):
+        from agent import auth_env
+        from agent.auth_sessions import AuthExpiredError, clear_engagement_sessions
+
+        engagement = "ENG-AUTH-EXPIRED"
+        try:
+            agent = ReActAgent(ToolRegistry(), engagement_id=engagement)
+            agent.set_auth_context(
+                self._context("alice@example.com", "sid=stale")
+            )
+            agent.auth_sessions.invalidate(engagement, "alice@example.com")
+            with pytest.raises(AuthExpiredError, match="pause"):
+                agent.auth_context_for("alice@example.com")
+        finally:
+            auth_env.clear()
+            clear_engagement_sessions(engagement)
+
 
 # ── Stage 6.1: cumulative budget, deadline and LLM accounting ──
 

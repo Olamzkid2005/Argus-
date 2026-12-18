@@ -222,7 +222,11 @@ def main():
     parser = argparse.ArgumentParser(description="Run an agent-internal tool")
     parser.add_argument("tool_name", help="Name of the tool to run")
     parser.add_argument("--target", required=True, help="Target URL or scope")
-    parser.add_argument("--engagement-id", default="", help="Engagement ID")
+    parser.add_argument(
+        "--engagement-id",
+        default=os.environ.get("ARGUS_ENGAGEMENT_ID", ""),
+        help="Engagement ID (default: ARGUS_ENGAGEMENT_ID)",
+    )
     parser.add_argument(
         "--extra",
         default="{}",
@@ -249,6 +253,28 @@ def main():
     )
     args = parser.parse_args()
 
+    engagement_id = str(args.engagement_id or "").strip()
+    if not engagement_id:
+        message = (
+            f"run_agent_tool: refusing to run '{args.tool_name}' without an engagement id. "
+            "Start an assessment with /assess, /recon, or /blitz, or pass --engagement-id "
+            "(or set ARGUS_ENGAGEMENT_ID)."
+        )
+        print(message, file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "success": False,
+                    "data": "",
+                    "findings": [],
+                    "findings_count": 0,
+                    "engagement_attachment": None,
+                    "error": message,
+                }
+            )
+        )
+        sys.exit(2)
+
     extra = json.loads(args.extra)
     start = time.time()
 
@@ -271,7 +297,7 @@ def main():
     # entirely, including the ``_<key>`` mirror below.
     ctx = ToolContext(
         target=args.target,
-        engagement_id=args.engagement_id,
+        engagement_id=engagement_id,
         goal_node_id=goal_node_id,
         intent_node_id=intent_node_id,
         tech_stack=extra.get("tech_stack", []),
@@ -374,8 +400,52 @@ def main():
     )
 
     attachment = _attach_to_engagement(
-        args.engagement_id, args.tool_name, args.target, result.findings
+        engagement_id, args.tool_name, args.target, result.findings
     )
+
+    # ── Strict SPEC learning for verified free-form runs ──
+    # Free-form tool calls never pass through the ReAct loop or the
+    # deterministic phase executor, so a verified finding here had no path to
+    # SPEC. The same stricter rule applies: only a canonical reproduced proof
+    # attributed to this exact tool, with an authoritative tenant. A clean or
+    # unverified tool run writes nothing.
+    try:
+        from spec.deterministic import (
+            record_deterministic_step,
+            submit_deterministic_outcome,
+        )
+
+        _objective = str(
+            extra.get("objective")
+            or extra.get("phase")
+            or os.getenv("ARGUS_SPEC_OBJECTIVE")
+            or ""
+        ).strip()
+        if not _objective:
+            _objective = (
+                "verification"
+                if args.tool_name == "verification_agent"
+                else str(args.tool_name or "assessment")
+            )
+        if result.findings:
+            record_deterministic_step(
+                engagement_id,
+                _objective,
+                args.tool_name,
+                {"target": args.target},
+                result.findings,
+                str(result.output or ""),
+            )
+            submit_deterministic_outcome(
+                engagement_id,
+                _objective,
+                args.tool_name,
+                result.findings,
+                str(result.output or ""),
+                str(extra.get("capability") or "").strip(),
+            )
+    except Exception as exc:  # noqa: BLE001 - learning is off the critical path
+        logger.debug("free-form SPEC learning failed: %s", exc)
 
     output = {
         "success": result.status.is_ok,

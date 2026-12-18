@@ -20,9 +20,9 @@ describe("detectSlashCommand", () => {
     expect(result).toEqual({ type: "slash_command", command: "assess", args: "https://example.com" })
   })
 
-  test("recognises /scan without arguments", () => {
+  test("does not recognise /scan as a slash command", () => {
     const result = detectSlashCommand("/scan")
-    expect(result).toEqual({ type: "slash_command", command: "scan", args: "" })
+    expect(result).toBeNull()
   })
 
   test("recognises /recon with target", () => {
@@ -335,7 +335,7 @@ describe("classify — edge cases", () => {
 describe("SLASH_COMMANDS set", () => {
   test("contains all expected commands", () => {
     const expected = [
-      "assess", "scan", "doctor", "health", "recon", "verify",
+      "assess", "doctor", "health", "recon", "verify",
       "report", "resume", "evidence", "findings", "engagements",
       "tools", "workflows", "config", "status",
     ]
@@ -345,6 +345,6 @@ describe("SLASH_COMMANDS set", () => {
   })
 
   test("size matches expected count", () => {
-    expect(SLASH_COMMANDS.size).toBe(21)
+    expect(SLASH_COMMANDS.size).toBe(20)
   })
 })

@@ -261,8 +261,19 @@ class DualAuthScanner(AbstractTool):
                     logger.warning("User B authentication failed: %s", e)
 
                 if session_b:
+                    self.ensure_object_map(
+                        self.engagement_id,
+                        self.target_url,
+                        session_a,
+                        session_b,
+                    )
                     slog.tool_start("cross_account_access")
-                    bola_findings = self._test_cross_account_access(session_b, owned_resources)
+                    mapped = self._objects_from_map()
+                    if mapped:
+                        owned_resources = mapped
+                    bola_findings = self._test_cross_account_access(
+                        session_b, owned_resources, session_a=session_a
+                    )
                     for bf in bola_findings:
                         self._builder.add(
                             bf["type"], bf["severity"], bf["endpoint"],
@@ -352,6 +363,103 @@ class DualAuthScanner(AbstractTool):
             logger.debug("DualAuth request failed: %s", e)
             return None
 
+    @staticmethod
+    def _session_identity_headers(session: requests.Session) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        try:
+            authorization = session.headers.get("Authorization") or session.headers.get(
+                "authorization"
+            )
+            if authorization:
+                headers["Authorization"] = str(authorization)
+        except Exception:  # noqa: BLE001 - a session without headers is valid
+            pass
+        try:
+            cookie = "; ".join(f"{item.name}={item.value}" for item in session.cookies)
+            if cookie:
+                headers["Cookie"] = cookie
+        except Exception:  # noqa: BLE001 - a session without cookies is valid
+            pass
+        return headers
+
+    @classmethod
+    def ensure_object_map(
+        cls,
+        engagement_id: str,
+        target: str,
+        session_a: requests.Session | None,
+        session_b: requests.Session | None = None,
+    ):
+        """Build and persist the engagement object map (W2.2 production caller).
+
+        Only real ``requests.Session`` instances are used: unit tests and
+        callers without authenticated sessions never trigger discovery.
+        """
+        if not engagement_id or not target or session_a is None:
+            return None
+        if not isinstance(session_a, requests.Session):
+            return None
+        if session_b is not None and not isinstance(session_b, requests.Session):
+            session_b = None
+        try:
+            from security_verification.common import build_guard
+            from security_verification.object_map import (
+                discover_object_map,
+                load_object_map,
+            )
+
+            existing = load_object_map(engagement_id)
+            if existing is not None:
+                return existing
+            identities: dict[str, dict[str, str]] = {}
+            owner_headers = cls._session_identity_headers(session_a)
+            if owner_headers:
+                identities["user_a"] = owner_headers
+            if session_b is not None:
+                accessor_headers = cls._session_identity_headers(session_b)
+                if accessor_headers:
+                    identities["user_b"] = accessor_headers
+            if not identities:
+                return None
+            guard = build_guard(
+                engagement_id=engagement_id, allowed_targets=[target]
+            )
+            return discover_object_map(
+                engagement_id,
+                target,
+                identities,
+                client=session_a,
+                guard=guard,
+                max_requests=24,
+                persist=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - map discovery is best effort
+            logger.debug("Object map discovery failed: %s", type(exc).__name__)
+            return None
+
+    def _objects_from_map(self) -> dict[str, list[str]]:
+        """Read the engagement object map when one exists (W2.2/W2.3).
+
+        The map is the shared discovery source; regex crawling stays only as a
+        fallback for engagements that have not built one yet.
+        """
+        if not getattr(self, "engagement_id", ""):
+            return {}
+        try:
+            from security_verification.object_map import load_object_map
+
+            object_map = load_object_map(self.engagement_id)
+        except Exception:  # noqa: BLE001 - a missing map is a fallback, not a crash
+            return {}
+        if object_map is None:
+            return {}
+        mapped: dict[str, list[str]] = {}
+        for item in object_map.objects:
+            if not item.object_id:
+                continue
+            mapped.setdefault(item.object_type, []).append(item.object_id)
+        return {k: sorted(set(v)) for k, v in mapped.items()}
+
     def _discover_owned_resources(self, session: requests.Session) -> dict[str, list[str]]:
         """Crawl target as User A and discover resource IDs owned by this user."""
         discovered: dict[str, list[str]] = {}
@@ -437,15 +545,51 @@ class DualAuthScanner(AbstractTool):
             for item in data[:10]:
                 self._extract_ids_from_json(item, discovered)
 
+    @staticmethod
+    def _owner_data_confirmed(owner_resp, accessor_resp) -> bool:
+        """True only when the accessor received the owner's actual object."""
+        if owner_resp is None or accessor_resp is None:
+            return False
+        if owner_resp.status_code != 200 or accessor_resp.status_code not in (200, 201):
+            return False
+        accessor_text = (accessor_resp.text or "").lower()
+        if any(ind in accessor_text for ind in DualAuthScanner.ACCESS_DENIED_INDICATORS):
+            return False
+        try:
+            owner_data = owner_resp.json()
+            accessor_data = accessor_resp.json()
+        except Exception:
+            owner_data = accessor_data = None
+        if isinstance(owner_data, dict) and isinstance(accessor_data, dict):
+            shared = set(owner_data) & set(accessor_data)
+            if "id" in shared and owner_data.get("id") == accessor_data.get("id"):
+                return True
+            matching = [
+                key
+                for key in shared
+                if key.lower() not in {"status", "message"}
+                and owner_data.get(key) not in (None, "")
+                and owner_data.get(key) == accessor_data.get(key)
+            ]
+            return bool(matching)
+        owner_text = (owner_resp.text or "").strip()
+        return bool(owner_text) and owner_text in (accessor_resp.text or "")
+
     def _test_cross_account_access(
         self,
         session_b: requests.Session,
         owned_resources: dict[str, list[str]],
+        session_a: requests.Session | None = None,
     ) -> list[dict]:
-        """Test whether User B can access resources owned by User A."""
+        """Test whether User B can access resources owned by User A.
+
+        With an owner session (the product path) access is confirmed only when
+        User B's response contains User A's own data; a 200 with unrelated
+        public content is not a finding. Without an owner comparison, a 200 is
+        at most an unverified candidate, never ``CONFIRMED_BOLA``.
+        """
         findings = []
 
-        # Build a map of resource type → URL template
         resource_urls = {
             "accounts": "/api/accounts/{}",
             "users": "/api/users/{}",
@@ -456,72 +600,99 @@ class DualAuthScanner(AbstractTool):
             "profiles": "/api/profiles/{}",
             "documents": "/api/documents/{}",
             "invoices": "/api/invoices/{}",
+            "account": "/api/accounts/{}",
+            "user": "/api/users/{}",
+            "card": "/api/cards/{}",
+            "payment": "/api/payments/{}",
+            "transaction": "/api/transactions/{}",
+            "order": "/api/orders/{}",
+            "data": "/api/data/{}",
         }
 
         tested = 0
+        max_requests = 30
         for resource_type, ids in owned_resources.items():
             template = resource_urls.get(resource_type)
             if not template:
                 continue
 
-            for resource_id in ids[:3]:  # Limit to 3 IDs per type
+            for resource_id in ids:
                 for method in self.TEST_METHODS:
                     url = urljoin(self.target_url, template.format(resource_id))
                     tested += 1
-                    if tested > 30:  # Safety cap
+                    if tested > max_requests:  # Bounded safety cap
                         return findings
 
+                    owner_resp = None
+                    if session_a is not None and method == "GET":
+                        owner_resp = self._safe_request(method, url, session=session_a)
+                    elif session_a is not None and method == "PUT":
+                        owner_resp = self._safe_request("GET", url, session=session_a)
                     kwargs = {}
-                    if method in ("PUT",):
+                    if method == "PUT":
                         kwargs["json"] = {"test": "bola_check"}
                         kwargs["headers"] = {"Content-Type": "application/json"}
 
                     resp = self._safe_request(method, url, session=session_b, **kwargs)
                     if not resp:
                         continue
+                    if resp.status_code not in (200, 201):
+                        continue
+                    response_text = resp.text.lower()
+                    if any(ind in response_text for ind in self.ACCESS_DENIED_INDICATORS):
+                        continue
 
-                    # Check if User B successfully accessed User A's resource
-                    if resp.status_code in (200, 201):
-                        response_text = resp.text.lower()
-                        is_access_denied = any(
-                            indicator in response_text
-                            for indicator in self.ACCESS_DENIED_INDICATORS
-                        )
-
-                        if not is_access_denied and len(resp.text) > 50:
-                            # Confirmed BOLA — User B can see/use User A's resource
-                            findings.append({
-                                "type": "CONFIRMED_BOLA",
-                                "severity": "CRITICAL",
-                                "endpoint": url,
-                                "evidence": {
-                                    "resource_type": resource_type,
-                                    "resource_id": resource_id,
-                                    "method": method,
-                                    "response_status": resp.status_code,
-                                    "response_preview": resp.text[:200],
-                                    "message": f"User B successfully accessed User A's {resource_type} resource via {method}",
-                                },
-                                "confidence": 0.9,
-                            })
-                            break  # One confirmed BOLA per resource is enough
-                        elif resp.status_code == 200:
-                            # Potential BOLA — response exists but unclear if access was granted
-                            findings.append({
-                                "type": "POTENTIAL_BOLA",
-                                "severity": "MEDIUM",
-                                "endpoint": url,
-                                "evidence": {
-                                    "resource_type": resource_type,
-                                    "resource_id": resource_id,
-                                    "method": method,
-                                    "response_status": resp.status_code,
-                                    "response_size": len(resp.text),
-                                    "message": f"User B received 200 for User A's {resource_type} — response ambiguous",
-                                },
-                                "confidence": 0.5,
-                            })
-
+                    if session_a is not None:
+                        if method == "PUT":
+                            readback = self._safe_request("GET", url, session=session_a)
+                            before = owner_resp.text if owner_resp is not None else ""
+                            if (
+                                owner_resp is None
+                                or owner_resp.status_code != 200
+                                or readback is None
+                                or readback.status_code != 200
+                            ):
+                                continue
+                            if readback.text == before:
+                                # PUT reported success but the owner read-back did not change.
+                                continue
+                        elif not self._owner_data_confirmed(owner_resp, resp):
+                            continue
+                        findings.append({
+                            "type": "CONFIRMED_BOLA",
+                            "severity": "CRITICAL",
+                            "endpoint": url,
+                            "evidence": {
+                                "resource_type": resource_type,
+                                "resource_id": resource_id,
+                                "method": method,
+                                "response_status": resp.status_code,
+                                "owner_response": (owner_resp.text[:300] if owner_resp is not None else ""),
+                                "accessor_response": resp.text[:300],
+                                "message": f"User B accessed User A's {resource_type} resource via {method}",
+                            },
+                            "confidence": 0.9,
+                        })
+                    else:
+                        findings.append({
+                            "type": "POTENTIAL_BOLA",
+                            "severity": "LOW",
+                            "endpoint": url,
+                            "requires_verification": True,
+                            "evidence": {
+                                "resource_type": resource_type,
+                                "resource_id": resource_id,
+                                "method": method,
+                                "response_status": resp.status_code,
+                                "response_size": len(resp.text),
+                                "message": (
+                                    f"User B received {resp.status_code} for a {resource_type} "
+                                    "resource without an owner-response comparison; not confirmed"
+                                ),
+                            },
+                            "confidence": 0.3,
+                        })
+                    break
         return findings
 
     def _check_bopla(self, session: requests.Session, role_label: str) -> list[dict]:

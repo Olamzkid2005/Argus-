@@ -702,10 +702,10 @@ class TestOptInThreatIntelEnrichment:
 
     @patch("streaming.StreamingFindingEmitter")
     @patch("database.services.embedding_service.EmbeddingService")
-    def test_off_by_default_never_builds_a_finder(
+    def test_disabled_flag_never_builds_a_finder(
         self, _embed, _emitter, svc, monkeypatch
     ):
-        monkeypatch.delenv("ARGUS_THREAT_INTEL_CVE_ENRICHMENT", raising=False)
+        monkeypatch.setenv("ARGUS_THREAT_INTEL_CVE_ENRICHMENT", "0")
 
         def _explode():
             raise AssertionError("no finder may be built when the flag is off")

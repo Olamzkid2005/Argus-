@@ -3,6 +3,7 @@ import type {
   CleanupOutcome,
   ControlReference,
   EvidencePackage,
+  ProofIdentity,
   ProofStatus,
   VerifierErrorDetail,
 } from "../shared/types"
@@ -37,6 +38,8 @@ export interface VerifierResult {
   summary: string
   /** Comparisons held fixed while testing (baseline, secure twin, second identity). */
   controls?: ControlReference[]
+  /** Identities the verifier used, without credentials. */
+  identity?: ProofIdentity[]
   /** Set by the runner when a step throws; makes the outcome `inconclusive`. */
   error?: VerifierErrorDetail
   /** Teardown outcome, attached by the runner after `cleanup()`. */

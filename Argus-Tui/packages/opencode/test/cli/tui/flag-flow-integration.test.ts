@@ -4,7 +4,7 @@
  * These tests verify that `stripFlags` and `detectCacheMode` work correctly
  * *together*, as they are called by the TUI prompt handler in prompt/index.tsx.
  *
- * The TUI handler for `/assess`, `/scan`, and `/recon` commands:
+ * The TUI handler for `/assess` and `/recon` commands:
  * 1. Reads the raw `arg` string (everything after the command word)
  * 2. Calls `stripFlags(arg)` to get the clean target URL
  * 3. Calls `detectCacheMode(arg)` to get the cache mode
@@ -145,7 +145,7 @@ describe("TUI /assess flag flow integration", () => {
     expect(result.verbose).toBe(false)
   })
 
-  test("/scan target --refresh-cache uses same flow as /assess", () => {
+  test("/assess target --refresh-cache uses the assessment flow", () => {
     const result = parseTuiAssessInput("https://example.com --refresh-cache")
     expect(result.target).toBe("https://example.com")
     expect(result.cacheMode).toBe("refresh")
@@ -251,7 +251,7 @@ describe("TUI /assess flag flow integration", () => {
     expect(runnerOptions.cacheMode).toBe("refresh")
   })
 
-  test("full round-trip: /scan https://example.com (no flags)", () => {
+  test("full round-trip: /assess https://example.com (no flags)", () => {
     const rawArg = "https://example.com"
 
     const cleanedTarget = stripFlags(rawArg)
@@ -348,7 +348,7 @@ describe("TUI /assess flag flow integration", () => {
     })
   })
 
-  test("/scan example.com --verbose (recon command uses verbose too)", () => {
+  test("/assess example.com --verbose (recon command uses verbose too)", () => {
     const result = parseTuiAssessInput("example.com --verbose")
     expect(result.target).toBe("example.com")
     expect(result.cacheMode).toBeUndefined()

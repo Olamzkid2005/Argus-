@@ -198,9 +198,10 @@ FAILURE_MODES: tuple[FailureMode, ...] = (
             ),
             FailureModeControl(
                 "Browser proof ingestion",
-                "TypeScript verifier + Python ledger",
-                "unsupported",
-                "browser proofs are not persisted in the Python verification ledger",
+                "Argus-Tui browser verifier -> MCP verification_record -> verification_results",
+                "supported",
+                "browser proofs are validated against the shared contract and persisted "
+                "in the Python verification ledger",
             ),
         ),
     ),

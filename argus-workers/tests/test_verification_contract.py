@@ -360,6 +360,8 @@ def test_real_worker_subprocess_handles_empty_and_invalid_input_explicitly():
         "verification_agent",
         "--target",
         "http://lab.local",
+        "--engagement-id",
+        "eng-d2-empty",
         "--findings",
         "[]",
     )
@@ -369,6 +371,8 @@ def test_real_worker_subprocess_handles_empty_and_invalid_input_explicitly():
         "verification_agent",
         "--target",
         "http://lab.local",
+        "--engagement-id",
+        "eng-d2-invalid",
         "--findings",
         json.dumps({"not": "a list"}),
     )

@@ -39,7 +39,7 @@ except ImportError:  # python-dotenv is optional at runtime
     pass
 
 from agent.action_policy import CoveragePolicy, check_action
-from agent.auth_sessions import redact_arguments
+from agent.auth_sessions import AuthExpiredError, redact_arguments
 from agent.engagement_observations import (
     EngagementObservationStore,
     extract_observations,
@@ -1978,12 +1978,30 @@ class MCPServer:
                 from agent import auth_env as _auth_env
 
                 if _auth_env.tool_accepts_auth(name):
+                    _split_identity = str((arguments or {}).get("identity") or "")
+                    if engagement_id and _split_identity not in _auth_env.known_identities(
+                        engagement_id
+                    ):
+                        # A login/register tool ran in its own process; its
+                        # encrypted checkpoint is the state the next tool call
+                        # has to hydrate before resolving this identity.
+                        _auth_env.hydrate_from_checkpoints(engagement_id)
                     _env.update(
                         _auth_env.env_for_invocation(
-                            str((arguments or {}).get("identity") or ""),
-                            engagement_id or "",
+                            _split_identity, engagement_id or ""
                         )
                     )
+            except AuthExpiredError as exc:
+                # An expired session pauses for operator credentials instead
+                # of running the tool anonymously under an authenticated plan.
+                self._execution_stats[name]["failures"] += 1
+                return MCPToolResult(
+                    success=False,
+                    error=str(exc),
+                    duration_ms=int((time.time() - start) * 1000),
+                    tool=name,
+                    signal_quality=tool_signal_quality,
+                ).to_dict()
             except Exception:  # pragma: no cover - auth is optional
                 logger.debug("Auth env resolution failed for %s", name, exc_info=True)
 
@@ -2075,6 +2093,15 @@ class MCPServer:
                 wall_limited = (time.time() - start) >= 0.6 * _wall
             if wall_limited:
                 success = True
+            if success and engagement_id and name in ("login", "register"):
+                try:
+                    from agent import auth_env as _auth_env
+
+                    _auth_env.hydrate_from_checkpoints(engagement_id)
+                except Exception:  # pragma: no cover - auth is optional
+                    logger.debug(
+                        "Auth checkpoint hydration failed after %s", name, exc_info=True
+                    )
             # ... and it must stay success. The check below demotes any non-zero
             # exit whose parser found nothing, which turned every bounded run
             # into "dalfox failed after 1 retry" and made the phase look broken.
@@ -3837,6 +3864,18 @@ class MCPServer:
             )
             return self._fallback_phase_complete(phase, findings)
 
+    def handle_verification_record(self, params: dict) -> dict:
+        """Persist a TypeScript browser proof in the Python verification ledger.
+
+        The browser verifier emits a contract-shaped proof; this is the
+        authoritative write path. Validation and persistence live in
+        ``tools.verification.browser_submission`` so no browser result can
+        bypass the catalogue check or write a bare ``passed: true`` claim.
+        """
+        from tools.verification.browser_submission import persist_browser_proof
+
+        return persist_browser_proof(params or {})
+
     # ── Phase 7: context and lifecycle surface ────────────────────────────
 
     def handle_engagement_pre_gate(self, params: dict) -> dict:
@@ -4694,8 +4733,36 @@ def main():
         arguments = params.get("arguments", {})
         timeout = params.get("timeout")
         cache_mode = params.get("cache_mode")
-        engagement_id = params.get("engagement_id", "")
+        engagement_id = str(params.get("engagement_id") or "").strip()
         worker_id = params.get("worker_id", "")
+        phase_name = str(params.get("phase") or "").strip()
+        phase_capability = str(params.get("capability") or "").strip()
+        # Preserve the existing unknown/disabled tool result before the binding
+        # refusal, so a bad name is still reported as an unknown tool.
+        from aee.mcp_api import AEE_TOOL_NAMES
+
+        tool_def = server.get_tool(name)
+        if name not in AEE_TOOL_NAMES and (
+            tool_def is None or getattr(tool_def, "disabled_reason", None)
+        ):
+            return server.call_tool(
+                name,
+                arguments,
+                timeout,
+                cache_mode,
+                engagement_id=engagement_id,
+            )
+        if not engagement_id:
+            message = (
+                f"Refusing to call tool '{name}' without an engagement_id. "
+                "Start an assessment with /assess, /recon, or /blitz and call "
+                "tools under its engagement."
+            )
+            return {
+                "content": [{"type": "text", "text": message}],
+                "isError": True,
+                "meta": {"tool": name, "success": False},
+            }
         # Stage 3 dispatch correlation: the driver passes the action id it was
         # issued. Recording "this action actually started" here is what lets a
         # recovery tell a selected-but-never-dispatched action from an
@@ -4852,6 +4919,60 @@ def main():
                     meta["durability_uncertain"] = True
                     meta["durability_error"] = str(exc)[:300]
                     result["meta"] = meta
+
+        # ── Deterministic phase SPEC learning (strict rule) ──
+        # Only the driver's deterministic phase executor sends a phase and no
+        # action id. The hybrid ReAct loop learns in its own observe path, so
+        # this must not run for it (that would double-submit). Strictness lives
+        # in spec.deterministic: a verified canonical proof attributed to this
+        # exact tool, with no diagnostic rows for clean/unverified tool runs.
+        if engagement_id and phase_name and not action_id:
+            try:
+                from spec.deterministic import (
+                    record_deterministic_step,
+                    submit_deterministic_outcome,
+                )
+
+                meta = result.get("meta") if isinstance(result, dict) else {}
+                meta = meta if isinstance(meta, dict) else {}
+                data = meta.get("data") if isinstance(meta, dict) else {}
+                data = data if isinstance(data, dict) else {}
+                structured = data.get("structured")
+                findings = (
+                    structured if isinstance(structured, list) else []
+                )
+                text = ""
+                try:
+                    text = str(result["content"][0]["text"] or "")
+                except Exception:  # noqa: BLE001 - output is optional
+                    text = ""
+                if meta.get("success"):
+                    record_deterministic_step(
+                        engagement_id,
+                        phase_name,
+                        name,
+                        arguments if isinstance(arguments, dict) else {},
+                        findings,
+                        text,
+                    )
+                    recorded = submit_deterministic_outcome(
+                        engagement_id,
+                        phase_name,
+                        name,
+                        findings,
+                        text,
+                        phase_capability,
+                    )
+                    if recorded:
+                        logger.info(
+                            "Session %s: deterministic phase %s learned a "
+                            "verified %s outcome",
+                            engagement_id,
+                            phase_name,
+                            name,
+                        )
+            except Exception as exc:  # noqa: BLE001 - learning is off the critical path
+                logger.debug("deterministic SPEC learning failed: %s", exc)
         return result
 
     transport.register("list_tools", handle_list_tools)
@@ -4950,6 +5071,11 @@ def main():
         return server.handle_phase_complete(params)
 
     transport.register("phase_complete", handle_phase_complete)
+
+    def handle_verification_record(params):
+        return server.handle_verification_record(params)
+
+    transport.register("verification_record", handle_verification_record)
 
     def handle_blitz_phase(params):
         return server.handle_blitz_phase(params)

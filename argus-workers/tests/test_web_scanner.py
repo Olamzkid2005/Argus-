@@ -830,3 +830,110 @@ class TestFindingSchema:
 
         for f in result.findings:
             assert f["endpoint"], f"Finding {f['type']} has empty endpoint"
+
+
+class TestW4ScannerWiring:
+    """Scanner checks delegate to the W4 verifier modules."""
+
+    def test_mass_assignment_delegates_to_schema_driven_check(self):
+        scanner = WebScanner()
+        scanner.target_url = "https://example.com"
+
+        def fake_check(target_url, session, findings, **_kwargs):
+            assert target_url == "https://example.com"
+            findings.append(
+                {
+                    "type": "MASS_ASSIGNMENT",
+                    "severity": "HIGH",
+                    "endpoint": target_url + "/api/cards",
+                    "evidence": {"field": "credit_limit", "after": 999999},
+                    "confidence": 0.9,
+                }
+            )
+
+        with patch(
+            "tools.web_scanner_checks.api_check._check_mass_assignment",
+            side_effect=fake_check,
+        ) as mocked:
+            scanner.check_mass_assignment()
+
+        assert mocked.called
+        assert scanner.findings[-1]["type"] == "MASS_ASSIGNMENT"
+        assert scanner.findings[-1]["evidence"]["field"] == "credit_limit"
+
+    def test_file_upload_delegates_to_upload_verifier(self):
+        from security_verification.common import Verdict
+
+        scanner = WebScanner()
+        scanner.target_url = "http://127.0.0.1:9999"
+        action = scanner.target_url + "/upload"
+        form = {"action": action, "field": "file", "source": "html-form"}
+        verdict = Verdict(
+            reproduced=True,
+            completed=True,
+            findings=[
+                {
+                    "type": "UNRESTRICTED_FILE_UPLOAD",
+                    "severity": "HIGH",
+                    "endpoint": action,
+                    "evidence": {"case": "extension_mismatch_php"},
+                    "confidence": 0.9,
+                }
+            ],
+        )
+        with (
+            patch(
+                "security_verification.upload.discover_upload_forms",
+                return_value=[form],
+            ),
+            patch(
+                "security_verification.upload.verify_upload",
+                return_value=verdict,
+            ) as mocked,
+        ):
+            scanner.check_file_upload()
+
+        assert mocked.call_count == 1
+        assert mocked.call_args.kwargs["field"] == "file"
+        assert scanner.findings[-1]["type"] == "UNRESTRICTED_FILE_UPLOAD"
+
+    def test_rate_limit_uses_approval_gate_and_maps_findings(
+        self, monkeypatch, tmp_path
+    ):
+        from security_verification.common import Verdict
+
+        monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+        no_approval = WebScanner(engagement_id="ENG-w47-noapproval")
+        no_approval.target_url = "https://example.com"
+        with patch.object(no_approval, "_safe_request") as request_mock:
+            no_approval.check_rate_limiting()
+        request_mock.assert_not_called()
+        assert not any(
+            finding["type"] == "RATE_LIMIT_MISSING"
+            for finding in no_approval.findings
+        )
+
+        scanner = WebScanner(engagement_id="ENG-w47-scanner")
+        scanner.target_url = "https://example.com"
+        verdict = Verdict(
+            reproduced=True,
+            completed=True,
+            findings=[
+                {
+                    "type": "RATE_LIMIT_MISSING",
+                    "severity": "MEDIUM",
+                    "endpoint": "https://example.com/login",
+                    "evidence": {"policy_cap": 10},
+                    "confidence": 0.8,
+                }
+            ],
+        )
+        with patch(
+            "security_verification.rate_limit.verify_rate_limit",
+            return_value=verdict,
+        ) as mocked:
+            scanner.check_rate_limiting()
+
+        assert mocked.call_count >= 1
+        assert mocked.call_args.kwargs["engagement_id"] == "ENG-w47-scanner"
+        assert scanner.findings[-1]["type"] == "RATE_LIMIT_MISSING"

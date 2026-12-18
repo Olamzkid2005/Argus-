@@ -44,6 +44,15 @@ def test_every_allowed_tool_resolves_to_a_tool_class():
         assert issubclass(cls, AbstractTool), name
 
 
+def _isolate_store(tmp_path, monkeypatch):
+    db = tmp_path / "assessments.db"
+    for name in ("ARGUS_SPEC_DB", "ARGUS_CONTINUITY_DB", "ARGUS_LOCAL_DB", "ARGUS_RUN_DB"):
+        monkeypatch.setenv(name, str(db))
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    return db
+
+
 class TestMain:
     """Tests for the main function."""
 
@@ -57,10 +66,11 @@ class TestMain:
         with pytest.raises(SystemExit):
             main()
 
-    def test_stamps_the_claimed_intent_goal_on_findings(self, monkeypatch, capsys):
+    def test_stamps_the_claimed_intent_goal_on_findings(self, tmp_path, monkeypatch, capsys):
         """The intent worker's tool run attributes its findings to the goal."""
         import json
 
+        _isolate_store(tmp_path, monkeypatch)
         from tool_core.base import AbstractTool
         from tool_core.result import ToolStatus, UnifiedToolResult
 
@@ -94,6 +104,8 @@ class TestMain:
                 "fake_tool",
                 "--target",
                 "https://t.example.com",
+                "--engagement-id",
+                "eng-intent-1",
                 "--goal-node-id",
                 "goal-1",
                 "--intent-node-id",
@@ -112,10 +124,11 @@ class TestMain:
         assert finding["evidence"]["goal_node_id"] == "goal-1"
         assert payload["goal_node_id"] == "goal-1"
 
-    def test_attribution_can_arrive_in_extra(self, monkeypatch, capsys):
+    def test_attribution_can_arrive_in_extra(self, tmp_path, monkeypatch, capsys):
         """Callers that cannot add flags still attribute through --extra."""
         import json
 
+        _isolate_store(tmp_path, monkeypatch)
         from tool_core.base import AbstractTool
         from tool_core.result import ToolStatus, UnifiedToolResult
 
@@ -142,6 +155,8 @@ class TestMain:
                 "fake_tool",
                 "--target",
                 "https://t.example.com",
+                "--engagement-id",
+                "eng-intent-2",
                 "--extra",
                 json.dumps({"goal_node_id": "goal-2"}),
             ],
@@ -280,14 +295,16 @@ class TestAttachesNativeToolFindings:
         assert payload["engagement_attachment"] is None
         assert not db.exists()
 
-    def test_no_engagement_id_means_no_attach(self, tmp_path, monkeypatch, capsys):
+    def test_no_engagement_id_is_refused_before_running(self, tmp_path, monkeypatch, capsys):
         import json
 
         db = self._isolated_store(tmp_path, monkeypatch)
-        monkeypatch.setattr(
-            "tools.run_agent_tool.resolve_tool_class",
-            lambda _name: self._fake_tool([self._finding()]),
-        )
+        monkeypatch.delenv("ARGUS_ENGAGEMENT_ID", raising=False)
+
+        def must_not_run(_name):
+            raise AssertionError("an unbound tool must not be resolved or executed")
+
+        monkeypatch.setattr("tools.run_agent_tool.resolve_tool_class", must_not_run)
         monkeypatch.setattr(
             "sys.argv",
             ["run_agent_tool.py", "fake_tool", "--target", "https://t.example.com"],
@@ -296,8 +313,12 @@ class TestAttachesNativeToolFindings:
         with pytest.raises(SystemExit) as exit_info:
             main()
 
-        assert exit_info.value.code == 0
-        payload = json.loads(capsys.readouterr().out)
+        assert exit_info.value.code == 2
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out)
+        assert payload["success"] is False
+        assert "without an engagement id" in payload["error"]
+        assert "refusing" in captured.err
         assert payload["engagement_attachment"] is None
         assert not db.exists()
 

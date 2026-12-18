@@ -172,6 +172,7 @@ export class JWTVerifier implements VerificationScenario {
         : Confidence.INFORMATIONAL,
       confidenceScore: this.computeConfidence(passed),
       evidence: [],
+      identity: [{ role: "attacker", context: "forged token request" }],
       summary,
     }
   }
