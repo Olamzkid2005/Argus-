@@ -101,8 +101,14 @@ backend evidence. Facts only — no credentials are recorded.
 - [live-testing/](live-testing/README.md) — run index
   - **Run 1 (failed):** TUI fatal `TextNodeRenderable` crash at phase 5/18. This is the **first persisted run**: engagement `ENG-mx6pa12j-29` kept a 108-finding report, with **0 verified findings and 0 evidence artifacts**.
   - **Run 2 (complete):** two parallel BOLA subagents plus upload/takeover — cross-account BOLA on balances, transactions and virtual cards, a merchant payment BOLA exposing card data, missing-auth bypass, exposed `.env`, `/debug/users`, SSRF to cloud metadata and an open Werkzeug console. No engagement, findings or evidence were stored; deface goal not reached.
+  - **Run 3 (privilege escalation):** direct tool-layer probes escalated to admin through BOPLA mass assignment and a leaked-PIN reset; no Argus engagement was created. Secrets masked as `[REDACTED]`.
+  - **Run 4 (partial):** first LLM-planned `argus assess` run (`ENG-mxrnkzkb-2i`); 24 findings persisted, 0 verified, 0 evidence packages. Auto-provisioned credentials and authenticated `web_scanner` worked; fixes and remaining gaps are recorded.
+  - **Verification capture (2026-12-18):** unauthenticated BOLA on VulnBank balance and transactions, plus a public `.env` exposing secrets. Redacted HTTP captures in `live-testing/verify-bola-apikey-20261218/`.
 - [First proven run record](live-testing/FIRST-PROVEN-RUN.md) — what the artifact store actually proves, with hashes, and what is not proven. Start here before citing any live-testing number.
 - [Run 2 report](live-testing/run-02-vulnbank-bola-subagents-2026-12-12.md) — full session notes and screenshots.
+- [Run 3 report](live-testing/run-03-vulnbank-privilege-escalation-2026-12-16.md) — privilege-escalation chains and redacted evidence.
+- [Run 4 report](live-testing/run-04-vulnbank-llm-cli-2026-12-17.md) — LLM CLI run outcome, fixes and gaps.
+- [Verification capture](live-testing/verify-bola-apikey-20261218/notes.md) — BOLA and `.env` exposure notes with redacted captures.
 - [docs/live-testing/](docs/live-testing/README.md) — session logs and recon artifacts.
 
 ## Architecture
