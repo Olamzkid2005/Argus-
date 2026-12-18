@@ -30,6 +30,11 @@ from .agent_result import AgentResult
 from .agent_runtime import AgentRuntime
 from .coordinator import CoordinatorAgent, create_phase_agent
 from .react_agent import ReActAgent
+from .reasoning_profiles import (
+    ReasoningProfile,
+    build_reasoning_profile_guidance,
+    select_reasoning_profile,
+)
 from .tool_registry import ToolRegistry
 
 __all__ = [
@@ -55,4 +60,7 @@ __all__ = [
     "build_tool_selection_prompt",
     "build_synthesis_prompt",
     "build_report_prompt",
+    "ReasoningProfile",
+    "build_reasoning_profile_guidance",
+    "select_reasoning_profile",
 ]

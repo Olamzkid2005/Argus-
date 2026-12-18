@@ -49,6 +49,7 @@ from .agent_action import AgentAction
 from .agent_prompts import (
     BUGBOUNTY_TOOL_SELECTION_SYSTEM_PROMPT,
     REPO_TOOL_SELECTION_SYSTEM_PROMPT,
+    _append_reasoning_profile,
     _load_bugbounty_context,
     _sanitize_for_llm,
     build_observation_summary,
@@ -64,6 +65,11 @@ from .auth_sessions import (
     redact_arguments,
 )
 from .engagement_observations import extract_observations, get_observation_store
+from .reasoning_profiles import (
+    build_reasoning_profile_directive,
+    build_reasoning_profile_guidance,
+    select_reasoning_profile,
+)
 from .tool_arguments import build_tool_argv
 from .tool_registry import ToolRegistry
 
@@ -528,6 +534,16 @@ class ReActAgent:
         # Untrusted methodology guidance selected by the planner for this phase.
         # Rendered into the selection prompt as delimited reference data only.
         self._skill_guidance: str = ""
+        # Domain-specific reasoning profile resolved from phase/recon signals
+        # before tool selection. Advisory lens only: it grants no authority and
+        # cannot add or change the tool catalogue.
+        self._reasoning_profile_text: str = ""
+        # Compact system-prompt directive naming the same active lens. The
+        # system prompt and the user selection prompt share one advisory stance
+        # without duplicating the full profile block.
+        self._reasoning_profile_directive: str = ""
+        self._reasoning_profile_override: str = ""
+        self.reasoning_profile_id: str = ""
         # Stage 5.1: whole-action identity, bounded revisits and coverage.
         self.action_policy = ActionPolicy()
         self.coverage_policy = CoveragePolicy()
@@ -770,6 +786,128 @@ class ReActAgent:
         added to the system prompt and cannot alter the tool catalogue.
         """
         self._skill_guidance = guidance or ""
+
+    def set_reasoning_profile(self, guidance: str) -> None:
+        """Attach an explicit, pre-rendered domain reasoning profile.
+
+        Advisory only. ``agent.reasoning_profiles.build_reasoning_profile_guidance``
+        renders the standard block; a caller may supply its own text. When set,
+        it takes precedence over automatic phase/recon resolution.
+        """
+        self._reasoning_profile_override = guidance or ""
+        self._reasoning_profile_text = self._reasoning_profile_override
+        self._reasoning_profile_directive = self._reasoning_profile_override
+        self.reasoning_profile_id = ""
+
+    def _registry_capabilities(self) -> list[str]:
+        """Capability labels declared by the tools currently in the registry."""
+        values: list[str] = []
+        try:
+            for entry in self.registry.list_tools():
+                caps = entry.get("capabilities") if isinstance(entry, dict) else None
+                if isinstance(caps, str):
+                    values.append(caps)
+                elif isinstance(caps, (list, tuple, set)):
+                    values.extend(str(cap) for cap in caps if cap)
+        except Exception:  # pragma: no cover - diagnostic only
+            pass
+        return values
+
+    @staticmethod
+    def _recon_reasoning_signals(recon_context: Any) -> list[str]:
+        """Translate structured recon facts into domain-selection signals.
+
+        Only facts already present on ``ReconContext`` are used; nothing is
+        inferred from prose or from tools that did not run.
+        """
+        if recon_context is None:
+            return []
+
+        def present(name: str) -> bool:
+            try:
+                return bool(getattr(recon_context, name, None))
+            except Exception:  # pragma: no cover - defensive
+                return False
+
+        signals: list[str] = []
+        if present("has_api") or present("api_endpoints"):
+            signals += ["api", "endpoint"]
+        if present("has_login_page") or present("auth_endpoints"):
+            signals += ["login", "authentication"]
+        if present("has_file_upload"):
+            signals += ["file upload"]
+        if present("parameter_bearing_urls"):
+            signals += ["injection", "parameter"]
+        if present("open_ports"):
+            signals += ["port", "service", "network"]
+        if present("subdomains"):
+            signals += ["subdomain"]
+        if str(getattr(recon_context, "scan_type", "") or "").lower() == "repo":
+            signals += ["repository", "source", "code"]
+        if any(
+            present(name)
+            for name in (
+                "has_ai_chatbot",
+                "ai_endpoints",
+                "llm_provider_detected",
+                "ai_surface_categories",
+                "has_mcp_servers",
+                "has_agent_frameworks",
+                "has_vector_stores",
+            )
+        ):
+            signals += ["ai", "llm"]
+        if present("has_hardcoded_secrets"):
+            signals += ["secrets"]
+        if present("dependency_vulns_count"):
+            signals += ["dependency"]
+        if present("has_source_access"):
+            signals += ["source"]
+        return signals
+
+    def refresh_reasoning_profile(
+        self, task: str = "", recon_context: Any = None
+    ) -> str:
+        """Resolve the domain reasoning profile for the next selection.
+
+        Deterministic and advisory: phase affinity plus objective, technology,
+        capability and recon signals. Never raises into the selection loop and
+        never changes tool eligibility, scope or governance. An explicit
+        override from :meth:`set_reasoning_profile` always wins.
+        """
+        if self._reasoning_profile_override:
+            self._reasoning_profile_text = self._reasoning_profile_override
+            return self._reasoning_profile_text
+        try:
+            phase = self._phase or parse_task_target(task)[0]
+            tech_stack = (
+                list(getattr(recon_context, "tech_stack", None) or [])
+                if recon_context is not None
+                else []
+            )
+            selection = select_reasoning_profile(
+                phase=phase,
+                objective=task,
+                tech_stack=tech_stack,
+                capabilities=self._registry_capabilities(),
+                recon_signals=self._recon_reasoning_signals(recon_context),
+            )
+            if selection is None:
+                self._reasoning_profile_text = ""
+                self._reasoning_profile_directive = ""
+                self.reasoning_profile_id = ""
+                return ""
+            self.reasoning_profile_id = selection.profile.id
+            self._reasoning_profile_text = build_reasoning_profile_guidance(
+                selection
+            )
+            self._reasoning_profile_directive = build_reasoning_profile_directive(
+                selection
+            )
+            return self._reasoning_profile_text
+        except Exception as exc:
+            logger.debug("Reasoning profile resolution skipped: %s", exc)
+            return self._reasoning_profile_text
 
     def set_required_coverage(self, tools: list[str]) -> None:
         self.coverage_policy = CoveragePolicy(tools)
@@ -1387,25 +1525,37 @@ class ReActAgent:
             },
         )
 
-    def _get_system_prompt(self, recon_context: Any = None) -> str:
+    def _get_system_prompt(
+        self, recon_context: Any = None, reasoning_profile: str = ""
+    ) -> str:
         """
         Return the correct system prompt based on scan type and mode.
         - bugbounty mode → Bug-Reaper ROI-ordered methodology
         - repo scans → SAST-focused prompt
         - default → standard webapp scanning prompt with tech-stack highlights
+
+        An optional compact ``reasoning_profile`` directive is appended to
+        every variant, so the advisory domain lens applies to the system
+        prompt too. Empty leaves the prompt unchanged.
         """
         # Bug-Reaper mode takes priority
         if self._mode == "bugbounty":
-            return BUGBOUNTY_TOOL_SELECTION_SYSTEM_PROMPT
+            return _append_reasoning_profile(
+                BUGBOUNTY_TOOL_SELECTION_SYSTEM_PROMPT, reasoning_profile
+            )
 
         if (
             recon_context
             and hasattr(recon_context, "scan_type")
             and recon_context.scan_type == "repo"
         ):
-            return REPO_TOOL_SELECTION_SYSTEM_PROMPT
+            return _append_reasoning_profile(
+                REPO_TOOL_SELECTION_SYSTEM_PROMPT, reasoning_profile
+            )
 
-        return build_tech_aware_system_prompt(recon_context)
+        return build_tech_aware_system_prompt(
+            recon_context, reasoning_profile=reasoning_profile
+        )
 
     def _call_llm_for_action(
         self,
@@ -1522,6 +1672,10 @@ class ReActAgent:
                 except Exception as e:
                     logger.debug("Failed to load hypotheses from state: %s", e)
 
+        # Resolve the domain reasoning profile for this selection. Advisory
+        # lens only; it cannot add tools or alter scope/governance.
+        self.refresh_reasoning_profile(task=_task, recon_context=recon_context)
+
         user_prompt = build_tool_selection_prompt(
             recon_section,
             self.registry.list_tools(),
@@ -1535,9 +1689,12 @@ class ReActAgent:
             adaptive_plan=self._adaptive_plan_text,
             skill_guidance=self._skill_guidance,
             spec_recall=self.spec_recall_text,
+            reasoning_profile=self._reasoning_profile_text,
         )
 
-        system_prompt = self._get_system_prompt(recon_context)
+        system_prompt = self._get_system_prompt(
+            recon_context, reasoning_profile=self._reasoning_profile_directive
+        )
 
         try:
             decision = llm_service.chat_json(
