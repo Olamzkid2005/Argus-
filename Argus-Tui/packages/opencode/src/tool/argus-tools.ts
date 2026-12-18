@@ -955,6 +955,124 @@ function augmentedNativePath(parentPath: string, extraPathValue: string | undefi
   return out.join(delimiter)
 }
 
+const AUTH_HYDRATION_ENV_VARS: readonly string[] = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "DATABASE_URL",
+  "AUTH_CHECKPOINT_KEY",
+  "ARGUS_LOCAL_MODE",
+  "ARGUS_DATA_DIR",
+  "PGHOST",
+  "PGPORT",
+  "PGUSER",
+  "PGPASSWORD",
+  "PGDATABASE",
+  "PGSSLMODE",
+]
+
+/** Resolve the worker Python that owns the auth checkpoint helper. */
+function resolveWorkerPython(root: string): string {
+  for (const candidate of [
+    join(root, "argus-workers", ".venv", "bin", "python"),
+    join(root, "argus-workers", "venv", "bin", "python"),
+  ]) {
+    try {
+      accessSync(candidate, constants.X_OK)
+      return candidate
+    } catch {
+      // try the next interpreter
+    }
+  }
+  return resolveOnPath("python3") ?? "python3"
+}
+
+/**
+ * Load a saved auth checkpoint for the native direct-spawn path.
+ *
+ * The helper process reads the encrypted checkpoint and prints only the
+ * identity-scoped `ARGUS_AUTH_*` values. Nothing is logged, written to argv,
+ * or exposed to tools that do not consume auth.
+ */
+function loadAuthCheckpointEnv(
+  engagementId: string,
+  spec: RegistryToolSpec,
+  params: Record<string, unknown>,
+): { env: Record<string, string>; error?: string } {
+  const parent = process.env
+  if (!parent.DATABASE_URL || !parent.AUTH_CHECKPOINT_KEY) return { env: {} }
+  const localMode = (parent.ARGUS_LOCAL_MODE ?? "").trim().toLowerCase()
+  if (localMode === "1" || localMode === "true") return { env: {} }
+  const root = findProjectRoot()
+  if (!root) return { env: {} }
+  const helperEnv: Record<string, string> = {}
+  for (const name of AUTH_HYDRATION_ENV_VARS) {
+    const value = parent[name]
+    if (value !== undefined && value !== "") helperEnv[name] = value
+  }
+  const args = [
+    "-m",
+    "agent.auth_env",
+    "--engagement-id",
+    engagementId,
+    "--tool",
+    spec.toolName,
+  ]
+  if (typeof params.identity === "string" && params.identity.trim()) {
+    args.push("--identity", params.identity.trim())
+  }
+  try {
+    const stdout = execFileSync(resolveWorkerPython(root), args, {
+      cwd: join(root, "argus-workers"),
+      env: helperEnv,
+      encoding: "utf-8",
+      timeout: 15000,
+      maxBuffer: 1024 * 1024,
+      input: "",
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    const parsed = JSON.parse(stdout || "{}")
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { env: {} }
+    }
+    const env: Record<string, string> = {}
+    for (const [name, value] of Object.entries(parsed)) {
+      if (typeof value !== "string") continue
+      if (
+        !name.startsWith("ARGUS_AUTH_") &&
+        name !== "ARGUS_CSRF_TOKEN" &&
+        name !== "ARGUS_API_AUTH_HEADER"
+      ) {
+        continue
+      }
+      env[name] = value
+    }
+    return { env }
+  } catch (error: any) {
+    const status = typeof error?.status === "number" ? error.status : undefined
+    const stderr = error?.stderr === undefined ? "" : String(error.stderr)
+    if (status === 4 || /auth session expired/i.test(stderr)) {
+      return {
+        env: {},
+        error: `refusing to run ${spec.id}: the saved authentication session expired. Provide fresh operator credentials before retrying.`,
+      }
+    }
+    if (status === 2 || /auth checkpoint hydration failed/i.test(stderr)) {
+      return {
+        env: {},
+        error: `refusing to run ${spec.id}: saved authentication checkpoints could not be loaded.`,
+      }
+    }
+    return { env: {} }
+  }
+}
+
 /** Shims that accept `--engagement-id` on the command line. */
 function acceptsEngagementFlag(spec: RegistryToolSpec): boolean {
   if (spec.args.some((arg) => arg.endsWith("delegate_shim.py") || arg.endsWith("run_agent_tool.py"))) {
@@ -1008,6 +1126,11 @@ function bindRunEngagement(
     }
   }
   env["ARGUS_ENGAGEMENT_ID"] = engagementId
+  const checkpoint = loadAuthCheckpointEnv(engagementId, spec, params)
+  if (checkpoint.error) {
+    return { argv, env, error: checkpoint.error }
+  }
+  Object.assign(env, checkpoint.env)
   if (acceptsEngagementFlag(spec)) {
     return {
       argv: [...stripEngagementFlag(argv), "--engagement-id", engagementId],

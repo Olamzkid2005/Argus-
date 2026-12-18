@@ -319,3 +319,50 @@ def clear() -> None:
     with _LOCK:
         _CREDENTIALS.clear()
         _EXPIRED.clear()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print the isolated auth environment for one native tool invocation.
+
+    Used by the TUI direct-spawn path so a saved encrypted checkpoint is
+    hydrated into this short-lived helper process only. Credentials go to
+    stdout as JSON and never appear in argv, prompts or logs. Exit code 4
+    means the stored session expired and the caller must pause for operator
+    credentials.
+    """
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(
+        description="Resolve ARGUS_AUTH_* values for one tool invocation."
+    )
+    parser.add_argument("--engagement-id", default="")
+    parser.add_argument("--tool", default="")
+    parser.add_argument("--identity", default="")
+    args = parser.parse_args(argv)
+
+    if not tool_accepts_auth(args.tool):
+        print("{}")
+        return 0
+    try:
+        hydrate_from_checkpoints(args.engagement_id)
+        env = env_for_invocation(args.identity or None, args.engagement_id or None)
+    except Exception as exc:  # noqa: BLE001 - classify expiry without echoing secrets
+        from agent.auth_sessions import AuthExpiredError
+
+        if isinstance(exc, AuthExpiredError):
+            print(f"auth session expired: {exc}", file=sys.stderr)
+            return 4
+        print(
+            f"auth checkpoint hydration failed: {type(exc).__name__}",
+            file=sys.stderr,
+        )
+        return 2
+    print(json.dumps(env, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(main())

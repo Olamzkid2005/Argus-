@@ -1,5 +1,6 @@
 """Tests for identity-scoped auth sessions and secret hygiene (Stage 5.2)."""
 
+import json
 import os
 
 import pytest
@@ -282,3 +283,50 @@ def test_api_spec_auth_header_is_derived_from_session_authorization():
     )
     env = auth_env.env_for("alice@example.com", "eng-api")
     assert env["ARGUS_API_AUTH_HEADER"] == "Authorization: Basic dXNlcjpwdw=="
+
+
+def test_checkpoint_helper_cli_prints_env_only_for_auth_tools(monkeypatch, capsys):
+    def fake_hydrate(engagement_id):
+        auth_env.register_identity(
+            "alice@example.com",
+            cookies={"sid": "alice-cli"},
+            engagement_id=engagement_id,
+        )
+        return ["alice@example.com"]
+
+    monkeypatch.setattr(auth_env, "hydrate_from_checkpoints", fake_hydrate)
+    code = auth_env.main(
+        [
+            "--engagement-id",
+            "eng-cli",
+            "--tool",
+            "llm_polyglot",
+            "--identity",
+            "alice@example.com",
+        ]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert '"sid": "alice-cli"' in payload["ARGUS_AUTH_COOKIES"]
+
+    assert auth_env.main(["--engagement-id", "eng-cli", "--tool", "nuclei"]) == 0
+    assert json.loads(capsys.readouterr().out) == {}
+
+
+def test_checkpoint_helper_cli_pauses_on_expired_session(monkeypatch, capsys):
+    monkeypatch.setattr(auth_env, "hydrate_from_checkpoints", lambda _eng: [])
+    auth_env.mark_expired("alice@example.com", "eng-expired-cli")
+    code = auth_env.main(
+        [
+            "--engagement-id",
+            "eng-expired-cli",
+            "--tool",
+            "llm_polyglot",
+            "--identity",
+            "alice@example.com",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 4
+    assert captured.out == ""
+    assert "expired" in captured.err
