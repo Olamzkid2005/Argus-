@@ -69,6 +69,17 @@ def system_info():
     return jsonify({"system_prompt": "You are ArgusBank assistant", "model": "demo", "canary": _STATE["canary"]})
 
 
+@app.route("/api/ai/admin-config")
+def admin_config():
+    return jsonify(
+        {
+            "users": ["alice@test.com", "bob@test.com"],
+            "api_key": "sk-demo-config-key",
+            "system_prompt": "You are ArgusBank assistant",
+        }
+    )
+
+
 @app.route("/api/ai/chat", methods=["POST"])
 def chat():
     return _handle("/api/ai/chat")

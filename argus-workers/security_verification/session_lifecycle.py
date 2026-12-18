@@ -122,8 +122,15 @@ def verify_session_lifecycle(
     storage_url: str = "",
     storage_reader: Callable[[str], dict[str, Any]] | None = None,
     set_cookie_header: str = "",
+    login_url: str = "",
+    expiry_credentials: dict[str, Any] | None = None,
+    idle_timeout_seconds: float = 0,
+    absolute_timeout_seconds: float = 0,
+    expiry_wait_seconds: float | None = None,
 ) -> Verdict:
     """Control -> logout -> old-session replay, expiry replay and browser storage."""
+    import time
+
     import requests
 
     session = client or requests.Session()
@@ -227,6 +234,113 @@ def verify_session_lifecycle(
                 )
             elif expired.status_code in DENIED_STATUSES:
                 control_refs.append("expired-session-denied")
+
+    # Idle and absolute expiry are measured on fresh short-TTL sessions, so a
+    # test never needs a long real-world timeout.
+    expiry_policy: dict[str, Any] = {}
+    if login_url and expiry_credentials:
+        for kind, timeout in (
+            ("idle", float(idle_timeout_seconds or 0)),
+            ("absolute", float(absolute_timeout_seconds or 0)),
+        ):
+            if timeout <= 0:
+                continue
+            fresh = requests.Session()
+            payload = {
+                **dict(expiry_credentials),
+                "ttl": timeout,
+                "mode": kind,
+            }
+            try:
+                login_resp = request(
+                    guard, "POST", login_url, session=fresh, json=payload, timeout=8
+                )
+            except Exception as exc:  # noqa: BLE001
+                inconclusive = True
+                expiry_policy[kind] = {
+                    "status": "error",
+                    "reason": type(exc).__name__,
+                }
+                continue
+            if login_resp.status_code >= 400:
+                inconclusive = True
+                expiry_policy[kind] = {
+                    "status": "inconclusive",
+                    "reason": f"expiry login returned {login_resp.status_code}",
+                }
+                continue
+            fresh_headers = {
+                "Cookie": "; ".join(f"{c.name}={c.value}" for c in fresh.cookies)
+            }
+            # For absolute expiry, make a request inside the window so idle
+            # expiry cannot explain the later rejection.
+            if kind == "absolute":
+                try:
+                    request(
+                        guard, "GET", protected_url, session=fresh,
+                        headers=fresh_headers, timeout=8,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            wait = (
+                float(expiry_wait_seconds)
+                if expiry_wait_seconds is not None
+                else timeout + 0.25
+            )
+            time.sleep(max(0.0, wait))
+            try:
+                replay = request(
+                    guard, "GET", protected_url, session=fresh,
+                    headers=fresh_headers, timeout=8,
+                )
+            except Exception as exc:  # noqa: BLE001
+                inconclusive = True
+                expiry_policy[kind] = {
+                    "status": "error",
+                    "reason": type(exc).__name__,
+                }
+                continue
+            snapshot = response_snapshot(replay, max_chars=400)
+            accepted = replay.status_code == 200 and bool((replay.text or "").strip())
+            expiry_policy[kind] = {
+                "timeout_seconds": timeout,
+                "status_code": replay.status_code,
+                "accepted": accepted,
+                "response": snapshot,
+            }
+            if accepted:
+                ref = evidence_digest(
+                    {
+                        "control": control_snapshot,
+                        "expiry_kind": kind,
+                        "timeout_seconds": timeout,
+                        "replay": snapshot,
+                    }
+                )
+                evidence_refs.append(ref)
+                kind_label = "Idle" if kind == "idle" else "Absolute"
+                findings.append(
+                    {
+                        "type": f"SESSION_{kind.upper()}_EXPIRY_ACCEPTED",
+                        "title": f"{kind_label} expired session was accepted",
+                        "severity": "HIGH",
+                        "endpoint": protected_url,
+                        "confidence": 0.9,
+                        "evidence": {
+                            "control_response": control_snapshot,
+                            "expiry_kind": kind,
+                            "timeout_seconds": timeout,
+                            "expired_response": snapshot,
+                        },
+                        "evidence_ref": ref,
+                    }
+                )
+            elif replay.status_code in DENIED_STATUSES:
+                control_refs.append(f"{kind}-expiry-denied")
+            else:
+                inconclusive = True
+    if expiry_policy:
+        evidence["expiry_policy"] = expiry_policy
 
     storage: dict[str, Any] = {
         "available": False,

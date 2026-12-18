@@ -62,6 +62,40 @@ def settings_strict():
     return jsonify({"status": "saved", "display_name": _STATE["display_name"]})
 
 
+@app.route("/api/account/settings-weak", methods=["POST"])
+def api_settings_weak():
+    token = request.headers.get("X-CSRF-Token")
+    if token is not None and token not in _TOKENS:
+        return jsonify({"error": "invalid token"}), 403
+    payload = request.get_json(silent=True) or {}
+    _STATE["display_name"] = str(payload.get("display_name", ""))
+    return jsonify({"status": "saved", "display_name": _STATE["display_name"]})
+
+
+@app.route("/api/account/settings-strict", methods=["POST"])
+def api_settings_strict():
+    token = request.headers.get("X-CSRF-Token")
+    if token not in _TOKENS:
+        return jsonify({"error": "csrf token required"}), 403
+    payload = request.get_json(silent=True) or {}
+    _STATE["display_name"] = str(payload.get("display_name", ""))
+    return jsonify({"status": "saved", "display_name": _STATE["display_name"]})
+
+
+@app.route("/openapi.json")
+def openapi():
+    return jsonify(
+        {
+            "openapi": "3.0.0",
+            "info": {"title": "CSRF lab", "version": "1"},
+            "paths": {
+                "/api/account/settings-weak": {"post": {}},
+                "/api/account/settings-strict": {"post": {}},
+            },
+        }
+    )
+
+
 @app.route("/account/state")
 def state():
     return jsonify(_STATE)

@@ -17,6 +17,7 @@ EXTENDED_CATEGORIES = frozenset(
         "bola",
         "bopla",
         "business_flow",
+        "csrf",
         "session_lifecycle",
         "upload",
         "graphql_authz",
@@ -128,6 +129,7 @@ def reproduce_extended(
     from security_verification import (
         ai_security,
         bola,
+        csrf,
         flows,
         graphql_authz,
         mass_assignment,
@@ -161,6 +163,7 @@ def reproduce_extended(
                 identities=identities,
                 guard=guard,
                 allow_privileged=bool(finding.get("allow_privileged")),
+                login_control=finding.get("login_control"),
             )
         return _verdict_outcome(verdict, contract, endpoint)
 
@@ -173,13 +176,18 @@ def reproduce_extended(
         target = str(finding.get("target") or evidence_in.get("target") or endpoint)
         if not flow:
             return _missing_inputs(contract, endpoint, "flow definition")
+        approval = finding.get("approval") or evidence_in.get("approval")
+        lab_targets = finding.get("lab_targets") or evidence_in.get("lab_targets")
+        if not lab_targets and isinstance(approval, dict) and approval.get("target"):
+            lab_targets = [str(approval["target"])]
         result = flows.run_flow(
             flow,
             target=target,
             identities=finding.get("identities") or evidence_in.get("identities") or {},
             guard=guard,
             engagement_id=str(finding.get("engagement_id") or ""),
-            approval=finding.get("approval") or evidence_in.get("approval"),
+            approval=approval,
+            lab_targets=lab_targets,
         )
         return _verdict_outcome(flows.verify_flow_result(result), contract, endpoint)
 
@@ -193,8 +201,133 @@ def reproduce_extended(
             guard=guard,
             field=str(finding.get("field") or evidence_in.get("field") or "file"),
             approved_lab=bool(finding.get("approved_lab") or evidence_in.get("approved_lab")),
+            page_url=str(finding.get("page_url") or evidence_in.get("page_url") or ""),
+            lfi_endpoints=finding.get("lfi_endpoints") or evidence_in.get("lfi_endpoints"),
+            engagement_id=str(finding.get("engagement_id") or ""),
         )
         return _verdict_outcome(verdict, contract, endpoint)
+
+    if category == "csrf":
+        from urllib.parse import urlsplit
+
+        readback_url = str(
+            finding.get("readback_url") or evidence_in.get("readback_url") or ""
+        )
+        readback_json_path = str(
+            finding.get("readback_json_path")
+            or evidence_in.get("readback_json_path")
+            or evidence_in.get("json_path")
+            or ""
+        )
+        if not readback_url or not readback_json_path:
+            return _missing_inputs(
+                contract, endpoint, "readback_url and readback_json_path"
+            )
+        target = str(finding.get("target") or evidence_in.get("target") or "")
+        if not target:
+            parts = urlsplit(endpoint)
+            target = f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else endpoint
+        page_url = str(
+            finding.get("page_url") or evidence_in.get("page_url") or target
+        )
+        headers = finding.get("headers") or evidence_in.get("headers") or {}
+        forms: list[dict[str, Any]] = []
+        source = "declared"
+        declared_forms = finding.get("forms") or evidence_in.get("forms")
+        if isinstance(declared_forms, list):
+            forms = [item for item in declared_forms if isinstance(item, dict)]
+        else:
+            declared_form = finding.get("form") or evidence_in.get("form")
+            if isinstance(declared_form, dict):
+                forms = [declared_form]
+        import requests
+
+        session = requests.Session()
+        try:
+            if not forms:
+                source = "html-form"
+                forms = csrf.discover_state_forms(
+                    session, guard, target, page_url, headers=headers
+                )
+                if not forms:
+                    source = "api-call"
+                    forms = csrf.discover_state_api_calls(
+                        session, guard, target, page_url, headers=headers
+                    )
+            if endpoint and endpoint.rstrip("/") != target.rstrip("/"):
+                endpoint_path = urlsplit(endpoint).path.rstrip("/")
+                matching = [
+                    form
+                    for form in forms
+                    if urlsplit(str(form.get("action") or "")).path.rstrip("/")
+                    == endpoint_path
+                ]
+                if matching:
+                    forms = matching
+            if not forms:
+                return _missing_inputs(
+                    contract, endpoint, "state-changing CSRF form or API call"
+                )
+            outcomes: list[dict[str, Any]] = []
+            errors: list[str] = []
+            for form in forms[:3]:
+                if not isinstance(form, dict) or not form.get("csrf_field"):
+                    continue
+                try:
+                    verdict = csrf.verify_csrf_flow(
+                        target=target,
+                        form=form,
+                        guard=guard,
+                        readback_url=readback_url,
+                        readback_json_path=readback_json_path,
+                        client=session,
+                        headers=headers,
+                        field_name=str(
+                            finding.get("field_name")
+                            or evidence_in.get("field_name")
+                            or "display_name"
+                        ),
+                        cross_origin=bool(
+                            finding.get("cross_origin", True)
+                            if "cross_origin" in finding
+                            else evidence_in.get("cross_origin", True)
+                        ),
+                    )
+                    outcome = _verdict_outcome(verdict, contract, endpoint)
+                    outcome.setdefault("evidence", {})["csrf_discovery"] = {
+                        "source": source,
+                        "page_url": page_url,
+                        "forms_checked": len(outcomes) + 1,
+                    }
+                    outcomes.append(outcome)
+                    if outcome.get("reproduced") is True:
+                        return outcome
+                except Exception as exc:  # noqa: BLE001 - one form failure is not a pass
+                    errors.append(type(exc).__name__)
+            if not outcomes:
+                return _verdict_outcome(
+                    {
+                        "reproduced": None,
+                        "completed": False,
+                        "supported": True,
+                        "inconclusive": True,
+                        "reason": "CSRF form verification could not run",
+                        "evidence": {"errors": errors, "source": source},
+                    },
+                    contract,
+                    endpoint,
+                )
+            inconclusive = next(
+                (
+                    item
+                    for item in outcomes
+                    if item.get("inconclusive") or not item.get("completed")
+                ),
+                None,
+            )
+            return inconclusive or outcomes[-1]
+        finally:
+            session.close()
 
     if category == "session_lifecycle":
         protected_url = str(finding.get("protected_url") or evidence_in.get("protected_url") or endpoint)
@@ -211,6 +344,10 @@ def reproduce_extended(
             session_headers=session_headers,
             expired_headers=finding.get("expired_headers") or evidence_in.get("expired_headers"),
             storage_url=str(finding.get("storage_url") or evidence_in.get("storage_url") or ""),
+            login_url=str(finding.get("login_url") or evidence_in.get("login_url") or ""),
+            expiry_credentials=finding.get("expiry_credentials") or evidence_in.get("expiry_credentials"),
+            idle_timeout_seconds=float(finding.get("idle_timeout_seconds") or evidence_in.get("idle_timeout_seconds") or 0),
+            absolute_timeout_seconds=float(finding.get("absolute_timeout_seconds") or evidence_in.get("absolute_timeout_seconds") or 0),
         )
         return _verdict_outcome(verdict, contract, endpoint)
 
@@ -225,6 +362,8 @@ def reproduce_extended(
             user_headers=user_headers,
             guard=guard,
             user_identity=str(finding.get("user_identity") or evidence_in.get("user_identity") or "bob"),
+            identities=finding.get("identities") or evidence_in.get("identities"),
+            max_fields=finding.get("max_fields") or evidence_in.get("max_fields"),
         )
         return _verdict_outcome(verdict, contract, endpoint)
 
@@ -239,6 +378,8 @@ def reproduce_extended(
             cross_user_markers=finding.get("cross_user_markers")
             or evidence_in.get("cross_user_markers")
             or [],
+            config_url=str(finding.get("config_url") or evidence_in.get("config_url") or ""),
+            auth_endpoints=finding.get("auth_endpoints") or evidence_in.get("auth_endpoints"),
         )
         return _verdict_outcome(verdict, contract, endpoint)
 
@@ -275,6 +416,8 @@ def reproduce_extended(
             burst=finding.get("burst") or evidence_in.get("burst"),
             policy_caps=finding.get("policy_caps") or evidence_in.get("policy_caps"),
             headers=finding.get("headers") or evidence_in.get("headers") or {},
+            approval=finding.get("approval") or evidence_in.get("approval"),
+            engagement_id=str(finding.get("engagement_id") or ""),
         )
         return _verdict_outcome(verdict, contract, endpoint)
 

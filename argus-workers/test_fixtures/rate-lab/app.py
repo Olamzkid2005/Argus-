@@ -39,6 +39,11 @@ def cards():
     return jsonify({"status": "ok"})
 
 
+@app.route("/forgot-password", methods=["POST"])
+def forgot_password():
+    return jsonify({"status": "sent"})
+
+
 @app.route("/api/missing", methods=["POST"])
 def missing():
     return jsonify({"error": "not found"}), 404

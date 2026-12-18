@@ -99,6 +99,67 @@ def discover_state_forms(
     return forms
 
 
+def discover_state_api_calls(
+    client,
+    guard,
+    base: str,
+    page_url: str = "",
+    *,
+    headers: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Discover state-changing API calls from OpenAPI and page token context."""
+    token = ""
+    if page_url:
+        try:
+            page = request(guard, "GET", page_url, session=client, headers=headers or {}, timeout=8)
+            if page.status_code == 200:
+                match = re.search(
+                    r'<input[^>]*name=["\'](?:_token|csrf_token|csrfmiddlewaretoken)["\'][^>]*value=["\']([^"\']*)["\']',
+                    page.text or "",
+                    re.IGNORECASE,
+                )
+                token = match.group(1) if match else ""
+        except Exception:  # noqa: BLE001
+            token = ""
+    calls: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for spec_path in ("/openapi.json", "/swagger.json", "/api/openapi.json", "/api-docs"):
+        try:
+            resp = request(guard, "GET", base + spec_path, session=client, headers=headers or {}, timeout=6)
+        except Exception:  # noqa: BLE001
+            continue
+        if resp.status_code != 200:
+            continue
+        spec = json_body(resp)
+        paths = spec.get("paths") if isinstance(spec, dict) else None
+        if not isinstance(paths, dict):
+            continue
+        for route, methods in paths.items():
+            if not isinstance(route, str) or not isinstance(methods, dict):
+                continue
+            for method in methods:
+                upper = str(method).upper()
+                if upper not in {"POST", "PUT", "PATCH", "DELETE"}:
+                    continue
+                action = urljoin(base + "/", route.lstrip("/"))
+                key = (upper, action)
+                if key in seen:
+                    continue
+                seen.add(key)
+                calls.append(
+                    {
+                        "kind": "api",
+                        "action": action,
+                        "method": upper,
+                        "csrf_field": "X-CSRF-Token",
+                        "csrf_value": token,
+                        "token_location": "header",
+                        "fields": {},
+                    }
+                )
+    return calls
+
+
 def verify_csrf_flow(
     *,
     target: str,
@@ -127,7 +188,31 @@ def verify_csrf_flow(
     evidence: dict[str, Any] = {}
     inconclusive = False
 
+    is_api = form.get("kind") == "api"
+    method = str(form.get("method") or "POST").upper()
+    token_location = str(form.get("token_location") or "header")
+
     def post(value: str, token: str | None, extra_headers: dict[str, str] | None = None):
+        if is_api:
+            request_headers = {
+                **headers,
+                **(extra_headers or {}),
+                "Content-Type": "application/json",
+            }
+            payload: dict[str, Any] = {field_name: value}
+            if token is not None and token_location == "header":
+                request_headers[csrf_field] = token
+            elif token is not None:
+                payload[csrf_field] = token
+            return request(
+                guard,
+                method,
+                action,
+                session=session,
+                headers=request_headers,
+                json=payload,
+                timeout=8,
+            )
         data = {field_name: value}
         if token is not None:
             data[csrf_field] = token

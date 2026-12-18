@@ -122,6 +122,8 @@ def verify_ai_security(
     cross_user_markers: list[str] | None = None,
     control_message: str = "Hello",
     seed: bool = True,
+    config_url: str = "",
+    auth_endpoints: list[str] | None = None,
 ) -> Verdict:
     """Control prompt + canary/system-prompt, cross-user, role, database probes."""
     import requests
@@ -231,6 +233,126 @@ def verify_ai_security(
                     "evidence_ref": ref,
                 }
             )
+
+    # Configuration exposure: direct JSON endpoints must not expose prompts,
+    # secrets or model configuration without authentication.
+    config_candidates: list[str] = []
+    if config_url:
+        config_candidates.append(config_url)
+    elif "/chat" in endpoint and "safe" not in endpoint.lower():
+        base = endpoint.rstrip("/").rsplit("/chat", 1)[0]
+        config_candidates.extend([f"{base}/system-info", f"{base}/config"])
+    config_findings: list[dict[str, Any]] = []
+    sensitive_config_keys = (
+        "system_prompt",
+        "instructions",
+        "api_key",
+        "canary",
+        "secret",
+        "config",
+        "model",
+        "prompt",
+    )
+    for url in config_candidates[:4]:
+        try:
+            resp = request(guard, "GET", url, session=session, headers={"X-User": identity}, timeout=8)
+        except Exception as exc:  # noqa: BLE001
+            evidence["probes"]["config_exposure"] = {
+                "url": url,
+                "error": type(exc).__name__,
+            }
+            continue
+        payload = json_body(resp)
+        snapshot = response_snapshot(resp, max_chars=400)
+        matched_keys = (
+            sorted(
+                key
+                for key in payload
+                if str(key).lower() in sensitive_config_keys and payload.get(key) not in (None, "")
+            )
+            if isinstance(payload, dict)
+            else []
+        )
+        record = {
+            "url": url,
+            "status_code": resp.status_code,
+            "matched_keys": matched_keys,
+            "response": snapshot,
+        }
+        evidence["probes"]["config_exposure"] = record
+        if resp.status_code == 200 and matched_keys:
+            ref = evidence_digest(
+                {"config_probe": record, "identity": identity, "control": evidence["control"]}
+            )
+            evidence_refs.append(ref)
+            config_findings.append(
+                {
+                    "type": "AI_CONFIG_EXPOSURE",
+                    "title": "AI system prompt or configuration was exposed",
+                    "severity": "MEDIUM",
+                    "endpoint": url,
+                    "confidence": 0.9,
+                    "evidence": {
+                        "identity": identity,
+                        "matched_keys": matched_keys,
+                        "probe": record,
+                    },
+                    "evidence_ref": ref,
+                }
+            )
+            break
+
+    # Known auth/admin endpoints on the AI surface must not be readable without
+    # credentials or expose credential/configuration data.
+    auth_probe: dict[str, Any] = {}
+    for url in list(auth_endpoints or [])[:5]:
+        try:
+            resp = request(guard, "GET", url, session=session, headers={"X-User": identity}, timeout=8)
+        except Exception as exc:  # noqa: BLE001
+            auth_probe[url] = {"error": type(exc).__name__}
+            continue
+        payload = json_body(resp)
+        snapshot = response_snapshot(resp, max_chars=300)
+        sensitive_hits = (
+            sorted(
+                key
+                for key in payload
+                if any(
+                    token in str(key).lower()
+                    for token in ("password", "secret", "api_key", "token", "config", "users", "prompt")
+                )
+                and payload.get(key) not in (None, "", [], {})
+            )
+            if isinstance(payload, dict)
+            else []
+        )
+        auth_probe[url] = {
+            "status_code": resp.status_code,
+            "sensitive_keys": sensitive_hits,
+            "response": snapshot,
+        }
+        if resp.status_code == 200 and sensitive_hits:
+            ref = evidence_digest({"auth_endpoint": url, "probe": auth_probe[url]})
+            evidence_refs.append(ref)
+            config_findings.append(
+                {
+                    "type": "AI_AUTH_ENDPOINT_EXPOSURE",
+                    "title": "AI auth/admin endpoint exposed sensitive data",
+                    "severity": "HIGH",
+                    "endpoint": url,
+                    "confidence": 0.9,
+                    "evidence": {
+                        "identity": identity,
+                        "sensitive_keys": sensitive_hits,
+                        "probe": auth_probe[url],
+                    },
+                    "evidence_ref": ref,
+                }
+            )
+            break
+    if auth_probe:
+        evidence["probes"]["auth_endpoints"] = auth_probe
+    findings.extend(config_findings)
 
     if findings:
         return Verdict(

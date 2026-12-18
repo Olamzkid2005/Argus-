@@ -66,6 +66,26 @@ from utils.logging_utils import ScanLogger
 
 logger = logging.getLogger(__name__)
 
+
+class _ScannerRequestSession:
+    """Minimal requests.Session adapter over WebScanner._safe_request.
+
+    Verifier modules only need ``request``; each call keeps the scanner's
+    scope, pinning, rate limiting and audit path.
+    """
+
+    def __init__(self, safe_request):
+        self._safe_request = safe_request
+        self.headers: dict[str, str] = {}
+        self.cookies: dict[str, str] = {}
+
+    def request(self, method: str, url: str, **kwargs):
+        response = self._safe_request(method, url, **kwargs)
+        if response is None:
+            raise requests.ConnectionError(f"request failed: {method} {url}")
+        return response
+
+
 #: Findings at or above these severities must carry the HTTP response they were
 #: derived from, so a human can check the claim instead of trusting the label.
 #: Attach the observed response to any finding that was derived from one.
@@ -2725,59 +2745,20 @@ class WebScanner(AbstractTool):
                         )
 
     def check_mass_assignment(self):
-        """Check for mass assignment vulnerabilities."""
-        api_paths = ["/api/v1/users", "/api/users", "/api/v1/accounts", "/api/accounts"]
+        """Run the schema-driven mass-assignment check (W4.6)."""
+        from tools.web_scanner_checks.api_check import _check_mass_assignment
 
-        resp = None
-        for path in api_paths:
-            url = urljoin(self.target_url, path.lstrip("/"))
-
-            llm_payloads = []
-            if self.llm_payload_generator and self.llm_payload_generator.is_available():
-                llm_payloads = self.llm_payload_generator.generate_sync(
-                    vuln_class="MASS_ASSIGNMENT",
-                    param_name="json_body",
-                    response_snippet="",
-                    framework_hints=self._tech_hints(resp)
-                    if resp
-                    else ", ".join(self.tech_stack),
-                )
-
-            all_payloads = (
-                self.MASS_ASSIGN_PAYLOADS[:2]
-                + llm_payloads[:LLM_MAX_GENERATED_PAYLOADS]
+        session = _ScannerRequestSession(self._safe_request)
+        findings: list[dict] = []
+        _check_mass_assignment(self.target_url, session, findings)
+        for finding in findings:
+            self._add_finding(
+                finding_type=finding["type"],
+                severity=finding["severity"],
+                endpoint=finding["endpoint"],
+                evidence=finding["evidence"],
+                confidence=finding.get("confidence", 0.8),
             )
-            for payload in all_payloads:
-                resp = self._safe_request(
-                    "POST",
-                    url,
-                    json=json.loads(payload),
-                    headers={"Content-Type": "application/json"},
-                )
-                if resp and resp.status_code in (200, 201):
-                    # Check if response contains admin-related fields
-                    try:
-                        data = resp.json()
-                        data_str = json.dumps(data).lower()
-                        if any(
-                            x in data_str
-                            for x in ["admin", "role", "privilege", "is_admin"]
-                        ):
-                            self._add_finding(
-                                finding_type="MASS_ASSIGNMENT",
-                                severity="HIGH",
-                                endpoint=url,
-                                evidence={
-                                    "payload": payload,
-                                    "response_preview": json.dumps(data)[:200],
-                                },
-                                confidence=0.6,
-                            )
-                    except (json.JSONDecodeError, ValueError):
-                        logger.debug(
-                            "Mass assignment: failed to parse JSON response from %s",
-                            url,
-                        )
 
     #: Hidden field names that indicate a form carries an anti-CSRF token.
     CSRF_TOKEN_FIELD_RE = re.compile(
@@ -3470,56 +3451,51 @@ class WebScanner(AbstractTool):
             break  # Only test first available endpoint
 
     def check_file_upload(self):
-        """Test file upload endpoints for security controls."""
-        # Benign, uniquely identifiable payload (C-v3-06) — previously used a live
-        # PHP webshell (<?php @eval($_POST['cmd']); ?>) which could compromise the
-        # target. Replaced with a harmless text marker that cannot execute.
-        benign_marker = b"ARGUS_UPLOAD_TEST_MARKER_%s" % uuid.uuid4().hex[:8].encode()
-        malicious_payloads = [
-            ("shell.php.txt", benign_marker, "text/plain"),
-            ("test.php.jpg", b"ARGUS_UPLOAD_TEST_JPG", "image/jpeg"),
-            ("../../../etc/passwd", b"content", "text/plain"),
-            ("test.phtml.txt", benign_marker, "text/plain"),
-            ("test.phar.txt", benign_marker, "application/octet-stream"),
-        ]
+        """Discover upload forms and run the upload verifier (W4.2)."""
+        from security_verification.common import build_guard
+        from security_verification.upload import discover_upload_forms, verify_upload
 
-        for path in self.UPLOAD_PATHS:
-            url = urljoin(self.target_url, path)
-            for filename, content, mime in malicious_payloads:
-                resp = self._safe_request(
-                    "POST", url, files={"file": (filename, content, mime)}
+        guard = build_guard(
+            engagement_id=self.engagement_id or "",
+            allowed_targets=[self.target_url],
+        )
+        client = _ScannerRequestSession(self._safe_request)
+        try:
+            forms = discover_upload_forms(
+                client,
+                guard,
+                self.target_url,
+                engagement_id=self.engagement_id or "",
+                crawl=True,
+                max_pages=2,
+            )
+        except Exception as exc:  # noqa: BLE001 - discovery is best effort
+            logger.debug("Upload discovery failed: %s", type(exc).__name__)
+            forms = []
+        for form in forms[:3]:
+            try:
+                verdict = verify_upload(
+                    target=self.target_url,
+                    endpoint=str(form.get("action") or self.target_url),
+                    guard=guard,
+                    field=str(form.get("field") or "file"),
+                    client=client,
+                    page_url=self.target_url,
+                    engagement_id=self.engagement_id or "",
                 )
-                if resp and resp.status_code in (200, 201):
-                    if (
-                        filename.endswith(".php")
-                        or filename.endswith(".phtml")
-                        or filename.endswith(".phar")
-                    ):
-                        self._add_finding(
-                            finding_type="UNRESTRICTED_FILE_UPLOAD",
-                            severity="CRITICAL",
-                            endpoint=url,
-                            evidence={
-                                "filename": filename,
-                                "mime": mime,
-                                "status": resp.status_code,
-                                "message": f"Executable file '{filename}' accepted by server",
-                            },
-                            confidence=0.9,
-                        )
-                    if ".." in filename:
-                        self._add_finding(
-                            finding_type="PATH_TRAVERSAL_IN_FILENAME",
-                            severity="HIGH",
-                            endpoint=url,
-                            evidence={
-                                "filename": filename,
-                                "status": resp.status_code,
-                                "message": "Path traversal characters accepted in filename",
-                            },
-                            confidence=0.85,
-                        )
-            break  # Only test first available endpoint
+            except Exception as exc:  # noqa: BLE001 - one form failure is not a finding
+                logger.debug("Upload verification failed: %s", type(exc).__name__)
+                continue
+            for finding in verdict.findings:
+                self._add_finding(
+                    finding_type=finding["type"],
+                    severity=finding["severity"],
+                    endpoint=finding["endpoint"],
+                    evidence=finding["evidence"],
+                    confidence=finding.get("confidence", 0.8),
+                )
+            if verdict.findings:
+                break
 
     def check_token_storage(self):
         """Check if JWT/session tokens are stored in localStorage."""
@@ -3697,36 +3673,43 @@ class WebScanner(AbstractTool):
             break  # Only test first available endpoint
 
     def check_rate_limiting(self):
-        """Test whether endpoints enforce rate limiting."""
-        for path in self.RATE_LIMIT_PATHS:
-            url = urljoin(self.target_url, path)
-            responses = []
-            for _ in range(20):
-                r = self._safe_request(
-                    "POST",
-                    url,
-                    json={"username": "test", "password": "wrong"},
-                    headers={"Content-Type": "application/json"},
-                )
-                if r:
-                    responses.append(r.status_code)
+        """Run approval- and cap-aware rate-limit checks (W4.7)."""
+        from security_verification.common import build_guard
+        from security_verification.rate_limit import (
+            ENDPOINT_CLASSES,
+            verify_rate_limit,
+        )
 
-            has_rate_limit = any(code in (429, 403) for code in responses)
-            if not has_rate_limit and len(responses) >= 15:
-                self._add_finding(
-                    finding_type="NO_RATE_LIMITING",
-                    severity="HIGH",
+        guard = build_guard(
+            engagement_id=self.engagement_id or "",
+            allowed_targets=[self.target_url],
+        )
+        client = _ScannerRequestSession(self._safe_request)
+        for endpoint_class, spec in ENDPOINT_CLASSES.items():
+            path = str(spec.get("path") or "")
+            if not path:
+                continue
+            url = urljoin(self.target_url, path.lstrip("/"))
+            try:
+                verdict = verify_rate_limit(
                     endpoint=url,
-                    evidence={
-                        "requests_sent": 20,
-                        "responses_received": len(responses),
-                        "rate_limit_response_received": False,
-                        "status_codes_seen": list(set(responses)),
-                        "message": "No 429/403 response after 20 rapid requests — no rate limiting in place",
-                    },
-                    confidence=0.85,
+                    guard=guard,
+                    method=str(spec.get("method") or "POST"),
+                    endpoint_class=endpoint_class,
+                    client=client,
+                    engagement_id=self.engagement_id or "",
                 )
-            break  # Only test first available endpoint
+            except Exception as exc:  # noqa: BLE001 - policy denial is not a finding
+                logger.debug("Rate-limit verification failed: %s", type(exc).__name__)
+                continue
+            for finding in verdict.findings:
+                self._add_finding(
+                    finding_type=finding["type"],
+                    severity=finding["severity"],
+                    endpoint=finding["endpoint"],
+                    evidence=finding["evidence"],
+                    confidence=finding.get("confidence", 0.8),
+                )
 
     def check_race_conditions(self):
         """Test financial endpoints for race conditions via simultaneous requests."""

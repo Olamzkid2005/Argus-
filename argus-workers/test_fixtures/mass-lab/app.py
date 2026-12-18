@@ -64,6 +64,27 @@ def user_get(email: str):
     return jsonify(user) if user else (jsonify({"error": "not found"}), 404)
 
 
+@app.route("/openapi.json")
+def openapi():
+    return jsonify(
+        {
+            "openapi": "3.0.0",
+            "info": {"title": "Mass lab", "version": "1"},
+            "paths": {"/api/cards": {"post": {}}},
+            "components": {
+                "schemas": {
+                    "Card": {
+                        "properties": {
+                            "name": {"type": "string"},
+                            "credit_limit": {"type": "integer"},
+                        }
+                    }
+                }
+            },
+        }
+    )
+
+
 @app.route("/health")
 def health():
     return "ok"

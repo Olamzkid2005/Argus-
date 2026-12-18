@@ -29,6 +29,17 @@ MASS_ASSIGN_PAYLOADS = [
     '{"verified":true}',
 ]
 
+#: Minimal baseline fallback candidates when no OpenAPI/response schema exists.
+MASS_ASSIGN_BASELINE_FIELDS = (
+    "is_admin",
+    "role",
+    "credit_limit",
+    "card_limit",
+    "funding_limit",
+    "balance",
+    "exchange_rate",
+)
+
 OPENAPI_PATHS = [
     "/.well-known/openapi",
     "/api-docs",
@@ -45,11 +56,110 @@ def run_check(target_url: str, session, findings: list) -> list[dict]:
     return ApiCheck().check(target_url, session, findings)
 
 
-def _check_mass_assignment(target_url, session, findings):
-    api_paths = ["/api/v1/users", "/api/users", "/api/v1/accounts", "/api/accounts"]
-    for path in api_paths:
+def _fetch_openapi_spec(target_url: str, session) -> dict:
+    for path in OPENAPI_PATHS:
         url = urljoin(target_url, path.lstrip("/"))
-        for payload in MASS_ASSIGN_PAYLOADS:
+        resp = safe_request("GET", url, session, _DEFAULT_TIMEOUT, _DEFAULT_RATE_LIMIT)
+        if not resp or resp.status_code != 200:
+            continue
+        content_type = resp.headers.get("Content-Type", "")
+        if "json" not in content_type:
+            continue
+        try:
+            spec = resp.json()
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(spec, dict) and ("openapi" in spec or "swagger" in spec or "paths" in spec):
+            return spec
+    return {}
+
+
+def _mass_assignment_candidates(spec: dict, forms: list[str] | None = None) -> list[str]:
+    try:
+        from security_verification.mass_assignment import derive_candidate_fields
+
+        return derive_candidate_fields(
+            openapi=spec or None,
+            forms=forms or [],
+            extra=MASS_ASSIGN_BASELINE_FIELDS,
+        )
+    except Exception:  # noqa: BLE001 - keep scanner usable in minimal installs
+        return list(MASS_ASSIGN_BASELINE_FIELDS)
+
+
+def _read_back_mass_assignment(
+    url: str,
+    session,
+    field: str,
+    marker,
+    response_data,
+) -> dict | None:
+    """Read the created object back and require the injected value to persist."""
+    readback_url = ""
+    if isinstance(response_data, dict) and response_data.get("id") not in (None, ""):
+        readback_url = urljoin(url.rstrip("/") + "/", str(response_data["id"]))
+    else:
+        readback_url = urljoin(url.rstrip("/") + "/", "1")
+    resp = safe_request(
+        "GET", readback_url, session, _DEFAULT_TIMEOUT, _DEFAULT_RATE_LIMIT
+    )
+    if not resp or resp.status_code != 200:
+        return None
+    try:
+        payload = resp.json()
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if isinstance(payload, dict) and payload.get(field) == marker:
+        return {"url": readback_url, "payload": payload}
+    return None
+
+
+def _check_mass_assignment(target_url, session, findings, *, spec=None, approved_lab=False):
+    """Schema-driven candidates with read-back proof; extras alone are not findings."""
+    spec = spec if spec is not None else _fetch_openapi_spec(target_url, session)
+    candidates = _mass_assignment_candidates(spec)[:12]
+    try:
+        from security_verification.mass_assignment import (
+            MARKER_VALUES,
+            PRIVILEGED_FIELDS,
+        )
+    except Exception:  # noqa: BLE001
+        PRIVILEGED_FIELDS = frozenset({"is_admin", "admin", "role", "privileged", "permissions", "owner"})
+        MARKER_VALUES = {
+            "is_admin": True,
+            "role": "admin",
+            "credit_limit": 999999,
+            "card_limit": 999999,
+            "funding_limit": 999999,
+            "balance": 999999,
+            "exchange_rate": 999999,
+        }
+    api_paths: list[str] = []
+    if isinstance(spec, dict):
+        for route, methods in (spec.get("paths") or {}).items():
+            if (
+                isinstance(route, str)
+                and isinstance(methods, dict)
+                and any(str(m).lower() in {"post", "put", "patch"} for m in methods)
+                and route not in api_paths
+            ):
+                api_paths.append(route)
+    api_paths.extend(
+        path
+        for path in ("/api/cards", "/api/v1/users", "/api/users", "/api/v1/accounts", "/api/accounts")
+        if path not in api_paths
+    )
+    tested = 0
+    for path in api_paths[:8]:
+        url = urljoin(target_url, path.lstrip("/"))
+        for field in candidates:
+            if tested >= 16:
+                break
+            if field in PRIVILEGED_FIELDS and not approved_lab:
+                continue
+            marker = MARKER_VALUES.get(field, "argus-marker")
+            payload = {field: marker}
+            tested += 1
             try:
                 resp = safe_request(
                     "POST",
@@ -57,33 +167,38 @@ def _check_mass_assignment(target_url, session, findings):
                     session,
                     _DEFAULT_TIMEOUT,
                     _DEFAULT_RATE_LIMIT,
-                    json=json.loads(payload),
+                    json=payload,
                     headers={"Content-Type": "application/json"},
                 )
-                if resp and resp.status_code in (200, 201):
-                    try:
-                        data = resp.json()
-                        data_str = json.dumps(data).lower()
-                        if any(
-                            x in data_str
-                            for x in ["admin", "role", "privilege", "is_admin"]
-                        ):
-                            findings.append(
-                                make_finding(
-                                    "MASS_ASSIGNMENT",
-                                    "HIGH",
-                                    url,
-                                    {
-                                        "payload": payload,
-                                        "response_preview": json.dumps(data)[:200],
-                                    },
-                                    0.6,
-                                )
-                            )
-                    except (json.JSONDecodeError, ValueError):
-                        pass
             except requests.RequestException:
                 logger.debug("Mass assignment request failed for %s", url)
+                continue
+            if not resp or resp.status_code not in (200, 201):
+                continue
+            try:
+                data = resp.json()
+            except (json.JSONDecodeError, ValueError):
+                continue
+            readback = _read_back_mass_assignment(url, session, field, marker, data)
+            if not readback:
+                continue
+            findings.append(
+                make_finding(
+                    "MASS_ASSIGNMENT",
+                    "HIGH",
+                    url,
+                    {
+                        "payload": payload,
+                        "field": field,
+                        "after": readback["payload"].get(field),
+                        "readback_url": readback["url"],
+                        "readback": json.dumps(readback["payload"])[:300],
+                        "response_preview": json.dumps(data)[:200],
+                    },
+                    0.9,
+                )
+            )
+            break
 
 
 def _check_openapi_discovery(target_url, session, findings):
@@ -167,7 +282,9 @@ class ApiCheck:
         self.name = "api"
 
     def check(self, target_url: str, session, findings: list) -> list[dict]:
-        _check_mass_assignment(target_url, session, findings)
+        spec = _fetch_openapi_spec(target_url, session)
+        _check_mass_assignment(target_url, session, findings, spec=spec)
+        _ = spec
         _check_openapi_discovery(target_url, session, findings)
         _check_jwt_algorithm_confusion(target_url, session, findings)
         return findings

@@ -86,13 +86,43 @@ def download():
         return jsonify({"error": "not found"}), 404
 
 
+@app.route("/openapi.json")
+def openapi():
+    return jsonify(
+        {
+            "openapi": "3.0.0",
+            "info": {"title": "Upload lab", "version": "1"},
+            "paths": {
+                "/upload": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "multipart/form-data": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "file": {"type": "string", "format": "binary"}
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    )
+
+
 @app.route("/")
 def index():
     return """<html><body><h1>Upload</h1>
 <form method="post" action="/upload" enctype="multipart/form-data">
   <input type="file" name="file">
   <button type="submit">Upload</button>
-</form></body></html>"""
+</form>
+<a href="/download?file=report.txt">Download latest report</a>
+</body></html>"""
 
 
 @app.route("/health")

@@ -35,32 +35,190 @@ def _is_lab_target(target: str) -> bool:
         return False
 
 
-def discover_upload_forms(client, guard, base: str) -> list[dict[str, str]]:
-    """Find HTML upload forms and their action/field names."""
-    from security_verification.common import request as guarded_request
-
-    try:
-        resp = guarded_request(guard, "GET", base, session=client, timeout=8)
-    except Exception:  # noqa: BLE001
-        return []
-    if resp.status_code != 200:
-        return []
+def _parse_upload_forms(html: str, page_url: str, base: str) -> list[dict[str, str]]:
     forms: list[dict[str, str]] = []
     for match in re.finditer(
-        r"<form([^>]*)>(.*?)</form>", resp.text or "", re.IGNORECASE | re.DOTALL
+        r"<form([^>]*)>(.*?)</form>", html or "", re.IGNORECASE | re.DOTALL
     ):
         attrs, body = match.group(1), match.group(2)
         action_match = re.search(r'action=["\']([^"\']*)["\']', attrs, re.IGNORECASE)
-        action = action_match.group(1) if action_match else "/"
+        action = action_match.group(1) if action_match else page_url or "/"
         if "multipart/form-data" not in attrs.lower() and 'type="file"' not in body.lower():
             continue
-        field = re.search(r'<input[^>]*type=["\']file["\'][^>]*name=["\']([^"\']+)["\']', body, re.IGNORECASE)
+        field = re.search(
+            r'<input[^>]*type=["\']file["\'][^>]*name=["\']([^"\']+)["\']',
+            body,
+            re.IGNORECASE,
+        )
         if not field:
-            field = re.search(r'<input[^>]*name=["\']([^"\']+)["\'][^>]*type=["\']file["\']', body, re.IGNORECASE)
+            field = re.search(
+                r'<input[^>]*name=["\']([^"\']+)["\'][^>]*type=["\']file["\']',
+                body,
+                re.IGNORECASE,
+            )
         if field:
-            from urllib.parse import urljoin as _urljoin
-            forms.append({"action": _urljoin(base + "/", action.lstrip("/")), "field": field.group(1)})
+            forms.append(
+                {
+                    "action": urljoin(base + "/", action.lstrip("/")),
+                    "field": field.group(1),
+                    "source": "html-form",
+                }
+            )
     return forms
+
+
+def discover_upload_forms(
+    client,
+    guard,
+    base: str,
+    *,
+    engagement_id: str = "",
+    crawl: bool = True,
+    max_pages: int = 3,
+) -> list[dict[str, str]]:
+    """Find upload forms/API endpoints from crawl, OpenAPI and the object map."""
+    from security_verification.common import request as guarded_request
+
+    forms: list[dict[str, str]] = []
+    seen_actions: set[str] = set()
+
+    def add(action: str, field: str, source: str) -> None:
+        absolute = urljoin(base + "/", action.lstrip("/")) if action else base
+        key = f"{absolute}|{field}|{source}"
+        if key in seen_actions:
+            return
+        seen_actions.add(key)
+        forms.append({"action": absolute, "field": field or "file", "source": source})
+
+    pages = [base]
+    discovered_links: list[str] = []
+    for page_index, page in enumerate(pages):
+        if page_index >= max(1, max_pages):
+            break
+        try:
+            resp = guarded_request(guard, "GET", page, session=client, timeout=8)
+        except Exception:  # noqa: BLE001
+            continue
+        if resp.status_code != 200:
+            continue
+        html = resp.text or ""
+        for form in _parse_upload_forms(html, page, base):
+            add(form["action"], form["field"], "html-form")
+        if crawl:
+            for href in re.findall(r'href=["\']([^"\']+)["\']', html, re.IGNORECASE):
+                absolute = urljoin(page, href)
+                if absolute.startswith(base) and absolute not in pages and absolute not in discovered_links:
+                    discovered_links.append(absolute)
+        for new_page in discovered_links:
+            if new_page not in pages and len(pages) < max_pages:
+                pages.append(new_page)
+
+    # OpenAPI documents can describe multipart upload endpoints directly.
+    for spec_path in ("/openapi.json", "/swagger.json", "/api/openapi.json", "/api-docs"):
+        try:
+            spec_resp = guarded_request(
+                guard, "GET", base + spec_path, session=client, timeout=6
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        if spec_resp.status_code != 200:
+            continue
+        try:
+            spec = spec_resp.json()
+        except Exception:  # noqa: BLE001
+            continue
+        paths = spec.get("paths") if isinstance(spec, dict) else None
+        if not isinstance(paths, dict):
+            continue
+        for route, methods in paths.items():
+            if not isinstance(route, str) or not isinstance(methods, dict):
+                continue
+            for method, operation in methods.items():
+                if str(method).lower() not in {"post", "put", "patch"} or not isinstance(operation, dict):
+                    continue
+                body = ((operation.get("requestBody") or {}).get("content") or {})
+                multipart = body.get("multipart/form-data") if isinstance(body, dict) else None
+                if not multipart:
+                    continue
+                properties = (((multipart or {}).get("schema") or {}).get("properties") or {})
+                field = "file"
+                for name, schema in properties.items():
+                    if isinstance(schema, dict) and (
+                        schema.get("format") == "binary" or schema.get("type") == "string"
+                    ):
+                        field = str(name)
+                        break
+                add(route, field, f"openapi:{spec_path}")
+
+    # Engagement-owned object map entries can name upload/import surfaces.
+    if engagement_id:
+        try:
+            from security_verification.object_map import load_object_map
+
+            object_map = load_object_map(engagement_id)
+        except Exception:  # noqa: BLE001
+            object_map = None
+        if object_map is not None:
+            for item in object_map.objects:
+                lowered = f"{item.object_type} {item.endpoint}".lower()
+                if any(token in lowered for token in ("upload", "file", "import", "image", "attachment")):
+                    add(item.endpoint, "file", "object-map")
+    return forms
+
+
+def discover_traversal_candidates(
+    client,
+    guard,
+    base: str,
+    *,
+    page_url: str = "",
+    max_candidates: int = 5,
+) -> list[dict[str, str]]:
+    """Find discovered file/path parameters that can feed the LFI oracle."""
+    from security_verification.common import request as guarded_request
+
+    pages = [page_url or base]
+    candidates: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for page in pages:
+        try:
+            resp = guarded_request(guard, "GET", page, session=client, timeout=8)
+        except Exception:  # noqa: BLE001
+            continue
+        if resp.status_code != 200:
+            continue
+        html = resp.text or ""
+        urls = re.findall(r'(?:href|src|action)=["\']([^"\']+)["\']', html, re.IGNORECASE)
+        for raw in urls:
+            absolute = urljoin(page, raw)
+            parts = urlsplit(absolute)
+            if not parts.query:
+                continue
+            for pair in parts.query.split("&"):
+                name = pair.split("=", 1)[0]
+                if name.lower() not in {
+                    "file",
+                    "path",
+                    "page",
+                    "template",
+                    "include",
+                    "doc",
+                    "document",
+                    "download",
+                    "filename",
+                    "image",
+                    "dir",
+                    "folder",
+                }:
+                    continue
+                if absolute in seen:
+                    break
+                seen.add(absolute)
+                candidates.append({"url": absolute, "parameter": name})
+                break
+            if len(candidates) >= max_candidates:
+                return candidates
+    return candidates
 
 
 def _upload(
@@ -117,6 +275,10 @@ def verify_upload(
     approved_lab: bool = False,
     max_size_bytes: int = 128 * 1024,
     headers: dict[str, str] | None = None,
+    page_url: str = "",
+    lfi_endpoints: list[dict[str, str]] | None = None,
+    enable_lfi_probe: bool = True,
+    engagement_id: str = "",
 ) -> Verdict:
     """Control upload, extension mismatch, active content, traversal and size checks."""
     import requests
@@ -308,6 +470,75 @@ def verify_upload(
             )
         else:
             cases.append({"case": "size_limit", "status": "rejected", "status_code": size_resp.status_code})
+
+    # Feed discovered path/file parameters into the existing LFI contract oracle.
+    if enable_lfi_probe:
+        candidates = list(lfi_endpoints or [])
+        if not candidates:
+            candidates = discover_traversal_candidates(
+                session, guard, base, page_url=page_url or base
+            )
+        for candidate in candidates[:3]:
+            url = candidate.get("url") or ""
+            if not url:
+                continue
+            try:
+                from tools.verification.reproduction_engine import ReproductionEngine
+
+                engine = ReproductionEngine(allow_internal=True)
+                outcome = engine.reproduce(
+                    {
+                        "type": "LFI",
+                        "endpoint": url,
+                        "parameter": candidate.get("parameter") or "file",
+                    },
+                    base,
+                    engagement_id=engagement_id,
+                    allowed_targets=[base],
+                )
+            except Exception as exc:  # noqa: BLE001
+                inconclusive = True
+                cases.append(
+                    {
+                        "case": "discovered_lfi",
+                        "url": url,
+                        "status": "error",
+                        "reason": type(exc).__name__,
+                    }
+                )
+                continue
+            lfi_proved = bool(outcome.get("reproduced"))
+            cases.append(
+                {
+                    "case": "discovered_lfi",
+                    "url": url,
+                    "parameter": candidate.get("parameter"),
+                    "status": "reproduced" if lfi_proved else outcome.get("proof_status", "not_reproduced"),
+                    "contract_id": outcome.get("contract_id"),
+                }
+            )
+            if lfi_proved:
+                evidence = {
+                    "case": "discovered_lfi",
+                    "url": url,
+                    "parameter": candidate.get("parameter"),
+                    "lfi_contract": outcome.get("contract_id"),
+                    "outcome": outcome,
+                }
+                ref = evidence_digest(evidence)
+                evidence_refs.append(ref)
+                findings.append(
+                    {
+                        "type": "PATH_TRAVERSAL",
+                        "title": "Discovered parameter allowed file traversal read",
+                        "severity": "HIGH",
+                        "endpoint": url,
+                        "confidence": 0.9,
+                        "evidence": evidence,
+                        "evidence_ref": ref,
+                    }
+                )
+                control_refs.append("lfi-benign-control")
 
     evidence = {"cases": cases, "lab_target": True}
     if findings:

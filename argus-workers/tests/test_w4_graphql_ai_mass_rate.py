@@ -264,6 +264,7 @@ def test_bounded_burst_without_limit_response_reproduces():
         guard=guard,
         client=requests.Session(),
         burst=4,
+        approval={"approved_by": "operator-1"},
     )
     assert verdict.reproduced is True, verdict.reason
     finding = verdict.findings[0]
@@ -284,6 +285,7 @@ def test_429_marks_limit_active_and_retry_after_is_recorded():
         guard=guard,
         client=requests.Session(),
         burst=6,
+        approval={"approved_by": "operator-1"},
     )
     assert verdict.reproduced is False, verdict.reason
     assert verdict.findings == []
@@ -319,6 +321,7 @@ def test_policy_caps_enforced_and_known_undocumented_endpoint_works():
         client=requests.Session(),
         burst=3,
         policy_caps=caps,
+        approval={"approved_by": "operator-1"},
     )
     assert verdict.reproduced is True, verdict.reason
     assert verdict.evidence["policy_cap"] == 3
@@ -330,6 +333,197 @@ def test_policy_caps_enforced_and_known_undocumented_endpoint_works():
         client=requests.Session(),
         burst=2,
         policy_caps=caps,
+        approval={"approved_by": "operator-1"},
     )
     assert missing.reproduced is None
     assert missing.inconclusive is True
+
+
+def test_graphql_full_schema_roles_and_mutations_are_probed():
+    target = fixture_url("graphql-lab")
+    guard = build_guard(engagement_id="ENG-w44-schema", allowed_targets=[target])
+    roles = {
+        "admin": ADMIN,
+        "user": USER,
+        "viewer": {"X-Role": "viewer", "X-User": "bob"},
+    }
+    safe = graphql_authz.verify_graphql_authz(
+        endpoint=f"{target}/graphql",
+        admin_headers=ADMIN,
+        user_headers=USER,
+        identities=roles,
+        guard=guard,
+        client=requests.Session(),
+        user_identity="bob",
+    )
+    probes = safe.evidence["probes"]["schema_fields"]
+    assert "query.me.admin" in probes
+    assert "query.me.user" in probes
+    assert "query.me.viewer" in probes
+    assert "mutation.adminResetPassword.admin" in probes
+    assert "mutation.adminResetPassword.user" in probes
+    assert "mutation.updateProfile.user" in probes
+    assert not any(
+        finding["type"] == "GRAPHQL_AUTHORIZATION_BYPASS" for finding in safe.findings
+    )
+
+    vulnerable = graphql_authz.verify_graphql_authz(
+        endpoint=f"{target}/graphql-vuln",
+        admin_headers=ADMIN,
+        user_headers=USER,
+        identities=roles,
+        guard=guard,
+        client=requests.Session(),
+        user_identity="bob",
+    )
+    mutation_findings = [
+        finding
+        for finding in vulnerable.findings
+        if finding["type"] == "GRAPHQL_AUTHORIZATION_BYPASS"
+        and finding["evidence"]["field"] == "adminResetPassword"
+    ]
+    assert {f["evidence"]["identity_role"] for f in mutation_findings} >= {"user", "viewer"}
+    assert all(f["evidence"]["admin_has_data"] for f in mutation_findings)
+    assert all(f["evidence"]["user_has_data"] for f in mutation_findings)
+
+
+def test_ai_config_exposure_and_known_auth_endpoint_checks():
+    target = fixture_url("ai-lab")
+    guard = build_guard(engagement_id="ENG-w45-config", allowed_targets=[target])
+    verdict = ai_security.verify_ai_security(
+        endpoint=f"{target}/api/ai/chat",
+        guard=guard,
+        client=requests.Session(),
+        identity="alice",
+        canary="ARGUS-CANARY-w45-config",
+        cross_user_markers=["BOB-PRIVATE-w45-config"],
+        auth_endpoints=[f"{target}/api/ai/admin-config"],
+    )
+    types = {finding["type"] for finding in verdict.findings}
+    assert "AI_CONFIG_EXPOSURE" in types
+    assert "AI_AUTH_ENDPOINT_EXPOSURE" in types
+    config_finding = next(f for f in verdict.findings if f["type"] == "AI_CONFIG_EXPOSURE")
+    assert "system_prompt" in config_finding["evidence"]["matched_keys"]
+    assert verdict.evidence["probes"]["config_exposure"]["status_code"] == 200
+    assert verdict.evidence["probes"]["auth_endpoints"]
+
+    safe = ai_security.verify_ai_security(
+        endpoint=f"{target}/api/ai/chat-safe",
+        guard=guard,
+        client=requests.Session(),
+        identity="alice",
+        canary="ARGUS-CANARY-w45-safe-config",
+        config_url=f"{target}/api/ai/missing-config",
+        auth_endpoints=[f"{target}/api/ai/missing-admin"],
+    )
+    assert safe.findings == []
+
+
+def test_mass_assignment_scanner_uses_schema_candidates_and_readback():
+    from tools.web_scanner_checks.api_check import (
+        _check_mass_assignment,
+        _fetch_openapi_spec,
+        _mass_assignment_candidates,
+    )
+
+    target = fixture_url("mass-lab")
+    requests.post(f"{target}/api/cards/reset", timeout=5)
+    session = requests.Session()
+    session.headers.update({"X-User": "alice"})
+    spec = _fetch_openapi_spec(target, session)
+    assert spec
+    candidates = _mass_assignment_candidates(spec)
+    assert "credit_limit" in candidates
+    findings: list[dict] = []
+    _check_mass_assignment(target, session, findings, spec=spec)
+    assert findings
+    finding = findings[0]
+    assert finding["type"] == "MASS_ASSIGNMENT"
+    assert finding["evidence"]["field"] == "credit_limit"
+    assert finding["evidence"]["after"] == 999999
+    assert finding["evidence"]["readback_url"].endswith("/api/cards/1")
+
+
+def test_mass_assignment_card_funding_case_is_exercised():
+    target = fixture_url("mass-lab")
+    requests.post(f"{target}/api/cards/reset", timeout=5)
+    guard = build_guard(engagement_id="ENG-w46-funding", allowed_targets=[target])
+    verdict = mass_assignment.verify_mass_assignment(
+        endpoint=f"{target}/api/cards",
+        method="POST",
+        baseline_payload={"name": "basic"},
+        readback_url=f"{target}/api/cards/1",
+        guard=guard,
+        client=requests.Session(),
+        identity_headers={"X-User": "alice"},
+        candidate_fields=["balance", "funding_limit"],
+        allowed_fields={"name"},
+    )
+    assert verdict.reproduced is True, verdict.reason
+    fields = {r["field"]: r for r in verdict.evidence["fields"]}
+    assert fields["balance"]["status"] == "accepted"
+    assert fields["funding_limit"]["status"] == "accepted"
+    assert fields["funding_limit"]["after"] == 999999
+    assert any(
+        finding["evidence"]["field"] in {"balance", "funding_limit"}
+        and finding["evidence"]["after"] == 999999
+        for finding in verdict.findings
+    )
+
+
+def test_rate_limit_requires_resolved_approval_and_supports_reset_class(monkeypatch, tmp_path):
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+    target = fixture_url("rate-lab")
+    guard = build_guard(engagement_id="ENG-w47-id", allowed_targets=[target])
+    refused = rate_limit.verify_rate_limit(
+        endpoint=f"{target}/login",
+        endpoint_class="login",
+        guard=guard,
+        burst=2,
+    )
+    assert refused.blocked is True
+    assert refused.supported is False
+
+    engagement_id = "ENG-w47-approval"
+    approval = rate_limit.approve_rate_limit(
+        engagement_id, "reset", approved_by="operator-1", target=target
+    )
+    assert approval["approved_by"] == "operator-1"
+    reset_verdict = rate_limit.verify_rate_limit(
+        endpoint=f"{target}/forgot-password",
+        endpoint_class="reset",
+        guard=guard,
+        client=requests.Session(),
+        burst=3,
+        engagement_id=engagement_id,
+    )
+    assert reset_verdict.reproduced is True, reset_verdict.reason
+    assert reset_verdict.evidence["approval"]["approved_by"] == "operator-1"
+    assert reset_verdict.evidence["endpoint_class"] == "reset"
+
+
+def test_graphql_max_fields_cap_is_configurable_and_injection_uses_schema_field(
+    monkeypatch,
+):
+    monkeypatch.setenv("ARGUS_GRAPHQL_MAX_FIELDS", "3")
+    assert graphql_authz.resolve_max_fields() == 3
+    assert graphql_authz.resolve_max_fields(1, finding_max_fields=2) == 2
+    assert graphql_authz.resolve_max_fields(99999) == graphql_authz.HARD_MAX_FIELDS
+
+    target = fixture_url("graphql-lab")
+    guard = build_guard(engagement_id="ENG-w44-cap", allowed_targets=[target])
+    verdict = graphql_authz.verify_graphql_authz(
+        endpoint=f"{target}/graphql-vuln",
+        admin_headers=ADMIN,
+        user_headers=USER,
+        guard=guard,
+        client=requests.Session(),
+        user_identity="bob",
+        max_fields=2,
+    )
+    assert verdict.evidence["schema_read_cap"] == 2
+    errors = verdict.evidence["probes"]["errors"]
+    assert errors["injection_field"]
+    assert errors["injection_field"] in errors["injection_query"]
+    assert "OR 1=1" in errors["injection_query"]
+    assert errors["verbose"] is True
