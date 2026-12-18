@@ -143,6 +143,7 @@ def test_negative_transfer_produces_finding_with_before_after_and_evidence_file(
         guard=_guard(target, engagement_id),
         engagement_id=engagement_id,
         approval=approval,
+        lab_targets=[target],
     )
     verdict = flows.verify_flow_result(result)
     assert verdict.reproduced is True
@@ -167,6 +168,7 @@ def test_rejected_transfer_and_http_200_noop_are_not_findings():
         identities=FLOW_IDENTITY_HEADERS,
         guard=_guard(target),
         approval={"approved_by": "operator-1"},
+        lab_targets=[target],
     )
     assert result["findings"] == []
     assert flows.verify_flow_result(result).reproduced is False
@@ -179,6 +181,7 @@ def test_rejected_transfer_and_http_200_noop_are_not_findings():
         identities=FLOW_IDENTITY_HEADERS,
         guard=_guard(target),
         approval={"approved_by": "operator-1"},
+        lab_targets=[target],
     )
     assert noop_result["findings"] == []
     assert noop_result["steps"][0]["state_changed"] is False
@@ -196,6 +199,7 @@ def test_unreadable_readback_is_inconclusive_not_a_pass():
         identities=FLOW_IDENTITY_HEADERS,
         guard=_guard(target),
         approval={"approved_by": "operator-1"},
+        lab_targets=[target],
     )
     assert result["inconclusive"] is True
     verdict = flows.verify_flow_result(result)
@@ -211,6 +215,7 @@ def test_weak_reset_pin_template_reproduces_with_state_change():
         identities=FLOW_IDENTITY_HEADERS,
         guard=_guard(target),
         approval={"approved_by": "operator-1"},
+        lab_targets=[target],
     )
     assert result["findings"], result
     assert result["steps"][0]["state_before"]["value"] is False
@@ -242,6 +247,7 @@ def test_variation_controller_is_bounded_and_cap_limits_requests():
         identities=FLOW_IDENTITY_HEADERS,
         guard=_guard(target),
         approval={"approved_by": "operator-1"},
+        lab_targets=[target],
     )
     assert len(result["steps"]) == 2
     assert result.get("capped") is True
@@ -261,6 +267,7 @@ def test_concurrent_duplicate_produces_state_result_and_errors_are_inconclusive(
         identities=FLOW_IDENTITY_HEADERS,
         guard=_guard(target),
         approval={"approved_by": "operator-1"},
+        lab_targets=[target],
     )
     assert result["findings"]
     step = result["steps"][0]
@@ -323,6 +330,7 @@ def test_flow_result_feeds_regression_matrix(tmp_path):
         engagement_id=engagement_id,
         approval=approval,
         evidence_dir=evidence_dir,
+        lab_targets=[target],
     )
     record = flows.flow_result_to_regression_record(result)
     summary = vulnbank_regression.run_regression(
@@ -335,3 +343,219 @@ def test_flow_result_feeds_regression_matrix(tmp_path):
     item = next(row for row in summary["items"] if row["item_id"] == "VB-TXN-001")
     assert item["coverage_status"] == "verified", (item, record)
     assert item["matrix_outcome"] == "Verified"
+
+
+def test_persisted_approval_is_required_and_identity_sessions_are_resolved():
+    import requests
+
+    from agent.auth_context import AuthContext
+    from agent.auth_sessions import get_engagement_sessions
+
+    target = fixture_url("banking-lab")
+    engagement_id = run_engagement.create_engagement(target)
+    flow = _blank_flow(id="persisted-approval", identities={"alice": "alice@test.com"})
+    # An in-memory approval is not enough for an engagement-scoped flow.
+    unrecorded = flows.run_flow(
+        flow,
+        target=target,
+        identities={"alice": {}},
+        guard=_guard(target, engagement_id),
+        engagement_id=engagement_id,
+        approval={"approved_by": "operator-1"},
+    )
+    assert unrecorded["blocked_reason"]
+    assert "not recorded" in unrecorded["blocked_reason"]
+
+    flow_approval = flows.approve_flow(
+        engagement_id, flow["id"], approved_by="operator-1", target=target
+    )
+    store = get_engagement_sessions(engagement_id)
+    store.store(
+        engagement_id,
+        "alice@test.com",
+        AuthContext(session=requests.Session(), cookie_string="sid=alice-session"),
+    )
+    resolved = flows.resolve_flow_identities(
+        flow, {"alice": "alice@test.com"}, engagement_id
+    )
+    assert resolved["alice"]["Cookie"] == "sid=alice-session"
+    result = flows.run_flow(
+        flow,
+        target=target,
+        identities={"alice": "alice@test.com"},
+        guard=_guard(target, engagement_id),
+        engagement_id=engagement_id,
+        approval=flow_approval,
+    )
+    assert result["blocked_reason"] == ""
+    assert result["approved"] is True
+    assert result["approval"]["approved_by"] == "operator-1"
+    assert result["lab_target"] is True
+
+
+def test_unapproved_loopback_is_not_lab_target_and_control_cleanup_execute():
+    target = fixture_url("banking-lab")
+    flow = _blank_flow(id="unapproved-lab")
+    blocked = flows.run_flow(
+        flow,
+        target=target,
+        identities=FLOW_IDENTITY_HEADERS,
+        guard=_guard(target),
+        approval={"approved_by": "operator-1"},
+    )
+    assert "lab-only" in blocked["blocked_reason"]
+
+    instrumented = _blank_flow(id="control-cleanup")
+    instrumented["control"] = {
+        "kind": "read-only baseline",
+        "steps": [
+            {
+                "name": "baseline-read",
+                "identity": "alice",
+                "request": {"method": "GET", "path": "/api/account/alice"},
+            }
+        ],
+    }
+    instrumented["cleanup"] = [
+        {
+            "name": "restore-noop",
+            "identity": "alice",
+            "request": {"method": "POST", "path": "/api/transfer-noop", "json": {}},
+        }
+    ]
+    result = flows.run_flow(
+        instrumented,
+        target=target,
+        identities=FLOW_IDENTITY_HEADERS,
+        guard=_guard(target),
+        approval={"approved_by": "operator-1", "target": target},
+    )
+    assert result["control_run"]["executed"] is True
+    assert result["control_run"]["baseline_readable"] is True
+    assert result["control_run"]["steps"][0]["status_code"] == 200
+    assert result["cleanup"]["executed"] is True
+    assert result["cleanup"]["steps"][0]["status_code"] == 200
+    assert result["findings"][0]["evidence"]["control_run"]["steps"]
+
+
+def test_bounded_sampling_and_unsupported_flow_results():
+    expander = flows.VariationController(max_attempts=4)
+    limits = {**flows.DEFAULT_LIMITS, "max_samples": 3, "max_attempts": 2}
+    pin_values = expander.expand({"kind": "pin_sample"}, limits)
+    assert pin_values == ["000", "001"]
+    card_values = expander.expand({"kind": "card_sample"}, limits)
+    assert len(card_values) == 2
+    assert len(set(card_values)) == 2
+
+    target = fixture_url("banking-lab")
+    flow = _blank_flow(id="sampled")
+    flow["limits"]["max_samples"] = 2
+    flow["limits"]["max_attempts"] = 2
+    flow["steps"][0]["variation"] = {"field": "amount", "kind": "pin_sample"}
+    result = flows.run_flow(
+        flow,
+        target=target,
+        identities=FLOW_IDENTITY_HEADERS,
+        guard=_guard(target),
+        approval={"approved_by": "operator-1", "target": target},
+    )
+    assert result["sampling"][0]["count"] == 2
+    assert result["sampling"][0]["max_samples"] == 2
+    assert len(result["steps"]) <= 2
+
+    unsupported = _blank_flow(id="unsupported-rule")
+    unsupported["steps"][0]["rule"] = {"kind": "not_a_real_rule"}
+    unsupported_result = flows.run_flow(
+        unsupported,
+        target=target,
+        identities=FLOW_IDENTITY_HEADERS,
+        guard=_guard(target),
+    )
+    verdict = flows.verify_flow_result(unsupported_result)
+    assert verdict.supported is False
+    assert verdict.reproduced is None
+    assert "unsupported" in verdict.reason
+
+
+def test_all_vulnbank_templates_run_on_lab_fixture_and_feed_regression_matrix(tmp_path):
+    import requests as req
+
+    target = fixture_url("banking-lab")
+    engagement_id = run_engagement.create_engagement(target)
+    records = []
+    for path in sorted(TEMPLATES.glob("*.json")):
+        req.post(f"{target}/api/reset", timeout=5)
+        flow = json.loads(path.read_text(encoding="utf-8"))
+        approval = flows.approve_flow(
+            engagement_id, flow["id"], approved_by="operator-1", target=target
+        )
+        result = flows.run_flow(
+            flow,
+            target=target,
+            identities=FLOW_IDENTITY_HEADERS,
+            guard=_guard(target, engagement_id),
+            engagement_id=engagement_id,
+            approval=approval,
+            evidence_dir=tmp_path / "data" / "evidence" / engagement_id,
+            lab_targets=[target],
+        )
+        assert result["blocked_reason"] == "", (path.name, result)
+        assert result["inconclusive"] is False, (path.name, result)
+        statuses = [step.get("status_code") for step in result["steps"]]
+        assert statuses and all(status and status < 400 for status in statuses), (path.name, statuses)
+        assert result["findings"], path.name
+        records.append(flows.flow_result_to_regression_record(result))
+    summary = vulnbank_regression.run_regression(
+        target,
+        records=records,
+        engagement_id=engagement_id,
+        db_path=tmp_path / "assessments.db",
+        data_dir=tmp_path / "data",
+    )
+    assert records
+    assert all(rec["verifier_result"] == "reproduced" for rec in records)
+    assert any(item["coverage_status"] == "verified" for item in summary["items"])
+
+
+class _RecordingVerificationRepo:
+    def __init__(self):
+        self.records: list[dict] = []
+
+    def record(self, **kwargs):
+        self.records.append(kwargs)
+        return "verif-row-1"
+
+
+def test_flow_engine_attaches_findings_and_records_verification():
+    target = fixture_url("banking-lab")
+    engagement_id = run_engagement.create_engagement(target)
+    approval = flows.approve_flow(
+        engagement_id,
+        "transfer-negative-amount",
+        approved_by="operator-1",
+        target=target,
+    )
+    flow = _load_template("transfer_negative_amount.json")
+    repo = _RecordingVerificationRepo()
+    result = flows.run_flow(
+        flow,
+        target=target,
+        identities=FLOW_IDENTITY_HEADERS,
+        guard=_guard(target, engagement_id),
+        engagement_id=engagement_id,
+        approval=approval,
+        lab_targets=[target],
+        verification_repo=repo,
+    )
+    assert result["findings"]
+    assert result["attachment"]["findings"] == len(result["findings"])
+    assert result["finding_ids"]
+    assert result["findings"][0]["finding_id"] == result["finding_ids"][0]
+    assert result["verification_recorded"] is True
+    assert len(repo.records) == len(result["findings"])
+    record = repo.records[0]
+    assert record["engagement_id"] == engagement_id
+    assert record["finding_id"] == result["finding_ids"][0]
+    assert record["contract"].contract_id == "business-flow-abuse"
+    assert record["proof_status"] == "reproduced"
+    assert result["findings"][0]["verification_id"] == "verif-row-1"

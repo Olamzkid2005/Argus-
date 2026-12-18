@@ -292,6 +292,42 @@ class ToolRunner:
             )
         return None
 
+    def authorize_http_request(
+        self, url: str, *, allowed_targets: list[str] | None = None
+    ) -> str | None:
+        """Authorize one verifier HTTP request through the ToolRunner gate.
+
+        Uses the engagement scope or an explicit verifier allowlist, plus the
+        egress policy. Returns None when allowed, else the refusal reason.
+        """
+        from tools.egress_policy import authorize_tool_egress
+        from tools.scope_validator import authorize_target
+
+        def _target_check(candidate: str) -> str | None:
+            if allowed_targets:
+                from security_verification.common import is_test_environment
+
+                decision = authorize_target(
+                    candidate,
+                    self.engagement_id or None,
+                    mode="allowlist",
+                    allowed_targets=list(allowed_targets),
+                    reject_internal=not is_test_environment(),
+                )
+                if decision.authorized:
+                    return None
+                return decision.reason or "target is outside authorized scope"
+            return self._scope_block_reason(candidate)
+
+        decision = authorize_tool_egress(
+            "web_scanner", [url], target_check=_target_check
+        )
+        if not decision.allowed:
+            return decision.reason
+        if not decision.targets:
+            return _target_check(url)
+        return None
+
     def _egress_block(self, tool: str, args: list[str]):
         """Egress-policy verdict for this invocation (Stage 3.2 item 3).
 

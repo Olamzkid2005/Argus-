@@ -231,8 +231,26 @@ def attach_run(
     from database.sqlite_backend import SQLiteFindingRepo
 
     repo = SQLiteFindingRepo(str(path))
+    finding_ids: list[str] = []
     try:
         repo.batch_create_or_update_findings(engagement_id, rows)
+        keys = [
+            (str(r["endpoint"]), str(r["type"]), str(r["source_tool"]))
+            for r in rows
+        ]
+        stored, _ = repo.get_findings_by_engagement(engagement_id, limit=5000)
+        by_key = {
+            (
+                str(item.get("endpoint") or ""),
+                str(item.get("type") or ""),
+                str(item.get("source_tool") or ""),
+            ): str(item.get("id") or "")
+            for item in stored
+        }
+        for key in keys:
+            finding_id = by_key.get(key, "")
+            if finding_id and finding_id not in finding_ids:
+                finding_ids.append(finding_id)
     finally:
         repo.close()
 
@@ -240,6 +258,7 @@ def attach_run(
         "engagement_id": engagement_id,
         "evidence_file": str(evidence_file),
         "findings": len(rows),
+        "finding_ids": finding_ids,
         "db": str(path),
     }
 

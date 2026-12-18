@@ -32,6 +32,15 @@
       "request": {
         "method": "GET",
         "path": "/api/bill-payments/history"
+      },
+      "rule": {
+        "accepted_statuses": [
+          200
+        ],
+        "forbidden_values": [
+          "bob"
+        ],
+        "kind": "forbidden_state"
       }
     }
   ]

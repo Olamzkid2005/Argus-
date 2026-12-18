@@ -25,9 +25,9 @@
       "name": "zero-transfer",
       "readback": {
         "identity": "alice",
-        "json_path": "balance",
+        "json_path": "count",
         "method": "GET",
-        "path": "/api/account/alice"
+        "path": "/api/transfers"
       },
       "request": {
         "json": {
