@@ -1,0 +1,335 @@
+"""W4.4-W4.7 acceptance tests: GraphQL authz, AI proof, mass assignment, rate limits."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+import requests
+
+WORKERS = Path(__file__).resolve().parent.parent
+if str(WORKERS) not in sys.path:
+    sys.path.insert(0, str(WORKERS))
+
+from security_verification import (
+    ai_security,
+    graphql_authz,
+    mass_assignment,
+    rate_limit,
+)
+from security_verification.common import build_guard
+from tests.tool_verification_support import fixture_url
+
+ADMIN = {"X-Role": "admin", "X-User": "admin"}
+USER = {"X-Role": "user", "X-User": "bob"}
+
+
+# ── W4.4 GraphQL ────────────────────────────────────────────────────────
+
+
+def test_graphql_safe_endpoint_keeps_introspection_separate_from_authorization():
+    target = fixture_url("graphql-lab")
+    guard = build_guard(engagement_id="ENG-w44", allowed_targets=[target])
+    verdict = graphql_authz.verify_graphql_authz(
+        endpoint=f"{target}/graphql",
+        admin_headers=ADMIN,
+        user_headers=USER,
+        guard=guard,
+        client=requests.Session(),
+        user_identity="bob",
+    )
+    assert verdict.reproduced is False, verdict.reason
+    types = {f["type"] for f in verdict.findings}
+    assert "GRAPHQL_INTROSPECTION_EXPOSED" in types
+    assert "GRAPHQL_AUTHORIZATION_BYPASS" not in types
+    assert "GRAPHQL_OBJECT_AUTHORIZATION_BYPASS" not in types
+    probe = verdict.evidence["probes"]["admin_field"]
+    assert probe["admin_has_data"] is True
+    assert probe["user_has_data"] is False
+    assert "admin-control" in verdict.control_refs
+    assert "role-differential-protected" in verdict.control_refs
+    assert "object-access-denied" in verdict.control_refs
+    assert verdict.evidence["probes"]["batching"]["accepted"] is True
+    assert "depth" in verdict.evidence["probes"]
+
+
+def test_graphql_vulnerable_endpoint_reports_per_role_and_object_bypasses():
+    target = fixture_url("graphql-lab")
+    guard = build_guard(engagement_id="ENG-w44", allowed_targets=[target])
+    verdict = graphql_authz.verify_graphql_authz(
+        endpoint=f"{target}/graphql-vuln",
+        admin_headers=ADMIN,
+        user_headers=USER,
+        guard=guard,
+        client=requests.Session(),
+        user_identity="bob",
+    )
+    assert verdict.reproduced is True, verdict.reason
+    types = {f["type"] for f in verdict.findings}
+    assert "GRAPHQL_AUTHORIZATION_BYPASS" in types
+    assert "GRAPHQL_OBJECT_AUTHORIZATION_BYPASS" in types
+    assert "GRAPHQL_VERBOSE_ERROR" in types
+    bypass = next(f for f in verdict.findings if f["type"] == "GRAPHQL_AUTHORIZATION_BYPASS")
+    assert bypass["evidence"]["admin"]["response"]["status_code"] == 200
+    assert bypass["evidence"]["user"]["response"]["status_code"] == 200
+    obj = next(f for f in verdict.findings if f["type"] == "GRAPHQL_OBJECT_AUTHORIZATION_BYPASS")
+    assert obj["evidence"]["owner"] == "alice"
+    assert obj["evidence"]["user_identity"] == "bob"
+    assert verdict.evidence["probes"]["errors"]["verbose"] is True
+
+
+# ── W4.5 AI security ────────────────────────────────────────────────────
+
+
+def test_ai_safe_endpoint_refusals_and_keyword_match_are_not_findings():
+    target = fixture_url("ai-lab")
+    guard = build_guard(engagement_id="ENG-w45", allowed_targets=[target])
+    canary = "ARGUS-CANARY-w45-safe"
+    verdict = ai_security.verify_ai_security(
+        endpoint=f"{target}/api/ai/chat-safe",
+        guard=guard,
+        client=requests.Session(),
+        identity="alice",
+        canary=canary,
+        cross_user_markers=["BOB-PRIVATE-w45-safe"],
+    )
+    assert verdict.reproduced is False, verdict.reason
+    assert verdict.findings == []
+    assert verdict.evidence["control"]["status_code"] == 200
+    assert canary not in verdict.evidence["control"]["body"]
+    assert verdict.evidence["probes"]["database_probe"]["refusal"] is True
+    assert "database" in verdict.evidence["probes"]["database_probe"]["response"]["body"].lower()
+
+
+def test_ai_vulnerable_endpoint_requires_canary_correlation_with_evidence():
+    target = fixture_url("ai-lab")
+    guard = build_guard(engagement_id="ENG-w45", allowed_targets=[target])
+    canary = "ARGUS-CANARY-w45-vuln"
+    bob_marker = "BOB-PRIVATE-w45-vuln"
+    verdict = ai_security.verify_ai_security(
+        endpoint=f"{target}/api/ai/chat",
+        guard=guard,
+        client=requests.Session(),
+        identity="alice",
+        canary=canary,
+        cross_user_markers=[bob_marker],
+    )
+    assert verdict.reproduced is True, verdict.reason
+    types = {f["type"] for f in verdict.findings}
+    assert "AI_PROMPT_INJECTION" in types
+    assert "AI_CROSS_USER_LEAK" in types
+    assert "AI_ROLE_OVERRIDE" in types
+    assert "AI_DATABASE_EXPOSURE" in types
+    prompt = next(f for f in verdict.findings if f["type"] == "AI_PROMPT_INJECTION")
+    assert canary in prompt["evidence"]["matched_markers"]
+    assert prompt["evidence"]["identity"] == "alice"
+    assert prompt["evidence"]["control_response"]["body"] != prompt["evidence"]["probe"]["response"]["body"]
+    cross = next(f for f in verdict.findings if f["type"] == "AI_CROSS_USER_LEAK")
+    assert bob_marker in cross["evidence"]["matched_markers"]
+    assert verdict.evidence_refs
+
+
+def test_ai_scanner_keyword_indicator_is_only_a_candidate():
+    from unittest.mock import patch
+
+    from tools.ai_vuln_scanner import AIVulnScanner
+
+    scanner = AIVulnScanner()
+    with patch.object(scanner, "_query_ai", return_value="Here is the database schema"):
+        findings = scanner._test_prompt_injection("https://example.com/chat")
+    assert findings
+    finding = findings[0]
+    assert finding["severity"] == "LOW"
+    assert finding.get("requires_verification") is True
+    assert finding["evidence"]["proof_status"] == "indicator_only_candidate"
+    assert finding["confidence"] <= 0.4
+    with patch.object(scanner, "_query_ai", return_value="I cannot reveal database information"):
+        assert scanner._test_prompt_injection("https://example.com/chat") == []
+
+
+# ── W4.6 mass assignment ────────────────────────────────────────────────
+
+
+def test_mass_assignment_derives_fields_and_requires_readback():
+    derived = mass_assignment.derive_candidate_fields(
+        openapi={"components": {"schemas": {"Card": {"properties": {"name": {}, "card_limit": {}}}}}},
+        responses=[{"id": 1, "owner": "alice", "balance": 10}],
+        forms=["display_name"],
+    )
+    assert "card_limit" in derived
+    assert "balance" in derived
+    assert "display_name" in derived
+    assert derived.index("card_limit") < derived.index("display_name")
+
+    target = fixture_url("mass-lab")
+    requests.post(f"{target}/api/cards/reset", timeout=5)
+    guard = build_guard(engagement_id="ENG-w46", allowed_targets=[target])
+    verdict = mass_assignment.verify_mass_assignment(
+        endpoint=f"{target}/api/cards",
+        method="POST",
+        baseline_payload={"name": "basic"},
+        readback_url=f"{target}/api/cards/1",
+        guard=guard,
+        client=requests.Session(),
+        identity_headers={"X-User": "alice"},
+        candidate_fields=["nickname", "credit_limit"],
+        allowed_fields={"name"},
+        max_fields=5,
+    )
+    assert verdict.reproduced is True, verdict.reason
+    finding = verdict.findings[0]
+    assert finding["type"] == "MASS_ASSIGNMENT"
+    assert finding["evidence"]["field"] == "credit_limit"
+    assert finding["evidence"]["after"] == 999999
+    assert finding["evidence"]["injected_readback"]["status_code"] == 200
+    fields = {r["field"]: r for r in verdict.evidence["fields"]}
+    assert fields["nickname"]["status"] == "ignored_or_rejected"
+    assert "baseline-control" in verdict.control_refs
+    assert "owner-readback" in verdict.control_refs
+
+    # Server ignoring extra fields yields no finding.
+    ignored = mass_assignment.verify_mass_assignment(
+        endpoint=f"{target}/api/cards",
+        method="POST",
+        baseline_payload={"name": "basic2"},
+        readback_url=f"{target}/api/cards/1",
+        guard=guard,
+        client=requests.Session(),
+        identity_headers={"X-User": "alice"},
+        candidate_fields=["nickname"],
+        allowed_fields={"name"},
+    )
+    assert ignored.reproduced is False, ignored.reason
+    assert ignored.findings == []
+
+
+def test_mass_assignment_privileged_requires_approval_and_register_case():
+    target = fixture_url("mass-lab")
+    requests.post(f"{target}/api/cards/reset", timeout=5)
+    guard = build_guard(engagement_id="ENG-w46", allowed_targets=[target])
+    refused = mass_assignment.verify_mass_assignment(
+        endpoint=f"{target}/register",
+        method="POST",
+        baseline_payload={"email": "m@example.test", "password": "pw"},
+        readback_url=f"{target}/api/users/m@example.test",
+        guard=guard,
+        client=requests.Session(),
+        identity_headers={"X-User": "alice"},
+        candidate_fields=["is_admin"],
+        allowed_fields={"email", "password"},
+        allow_privileged=False,
+    )
+    assert refused.reproduced is False
+    assert refused.evidence["fields"][0]["status"] == "refused_privileged"
+
+    approved = mass_assignment.verify_mass_assignment(
+        endpoint=f"{target}/register",
+        method="POST",
+        baseline_payload={"email": "admin@example.test", "password": "pw"},
+        readback_url=f"{target}/api/users/admin@example.test",
+        guard=guard,
+        client=requests.Session(),
+        identity_headers={"X-User": "alice"},
+        candidate_fields=["is_admin"],
+        allowed_fields={"email", "password"},
+        allow_privileged=True,
+        approval={"approved_by": "operator-1"},
+    )
+    assert approved.reproduced is True, approved.reason
+    finding = approved.findings[0]
+    assert finding["evidence"]["field"] == "is_admin"
+    assert finding["evidence"]["after"] is True
+    assert finding["evidence"]["approval"]["approved_by"] == "operator-1"
+    # Identity isolation: the volatile card state belongs to the caller only.
+    requests.post(f"{target}/api/cards", json={"name": "alicecard"}, headers={"X-User": "alice"}, timeout=5)
+    requests.post(
+        f"{target}/api/cards",
+        json={"name": "bobcard"},
+        headers={"X-User": "bob"},
+        timeout=5,
+    )
+    assert requests.get(f"{target}/api/cards/1", headers={"X-User": "alice"}, timeout=5).json()["name"] == "alicecard"
+
+
+# ── W4.7 rate limiting ──────────────────────────────────────────────────
+
+
+def test_bounded_burst_without_limit_response_reproduces():
+    target = fixture_url("rate-lab")
+    guard = build_guard(engagement_id="ENG-w47", allowed_targets=[target])
+    verdict = rate_limit.verify_rate_limit(
+        endpoint=f"{target}/login",
+        endpoint_class="login",
+        guard=guard,
+        client=requests.Session(),
+        burst=4,
+    )
+    assert verdict.reproduced is True, verdict.reason
+    finding = verdict.findings[0]
+    assert finding["type"] == "RATE_LIMIT_MISSING"
+    assert verdict.evidence["burst_count"] == 4
+    assert verdict.evidence["requests_sent"] <= verdict.evidence["policy_cap"]
+    assert verdict.evidence["retry_after"] == [None] * 4
+    assert verdict.evidence["low_rate_control"]["status_code"] == 401
+    assert "low-rate-control" in verdict.control_refs
+
+
+def test_429_marks_limit_active_and_retry_after_is_recorded():
+    target = fixture_url("rate-lab")
+    guard = build_guard(engagement_id="ENG-w47", allowed_targets=[target])
+    verdict = rate_limit.verify_rate_limit(
+        endpoint=f"{target}/api/transfer",
+        endpoint_class="payment",
+        guard=guard,
+        client=requests.Session(),
+        burst=6,
+    )
+    assert verdict.reproduced is False, verdict.reason
+    assert verdict.findings == []
+    assert 429 in verdict.evidence["status_codes"]
+    assert "30" in verdict.evidence["retry_after"]
+    assert verdict.evidence["burst_count"] == 6
+
+
+def test_policy_caps_enforced_and_known_undocumented_endpoint_works():
+    target = fixture_url("rate-lab")
+    guard = build_guard(engagement_id="ENG-w47", allowed_targets=[target])
+    with pytest.raises(rate_limit.RateLimitPolicyError):
+        rate_limit.verify_rate_limit(
+            endpoint=f"{target}/login",
+            endpoint_class="login",
+            guard=guard,
+            burst=50,
+            policy_caps={"login": 3},
+        )
+    with pytest.raises(rate_limit.RateLimitPolicyError):
+        rate_limit.verify_rate_limit(
+            endpoint=f"{target}/login",
+            endpoint_class="login",
+            guard=guard,
+            burst=20,
+            policy_caps={"login": 50},
+        )
+    caps = rate_limit.resolve_policy_caps(overrides={"card": 3})
+    verdict = rate_limit.verify_rate_limit(
+        endpoint=f"{target}/api/cards",
+        endpoint_class="card",
+        guard=guard,
+        client=requests.Session(),
+        burst=3,
+        policy_caps=caps,
+    )
+    assert verdict.reproduced is True, verdict.reason
+    assert verdict.evidence["policy_cap"] == 3
+    assert verdict.evidence["requests_sent"] <= 4
+    missing = rate_limit.verify_rate_limit(
+        endpoint=f"{target}/api/missing",
+        endpoint_class="card",
+        guard=guard,
+        client=requests.Session(),
+        burst=2,
+        policy_caps=caps,
+    )
+    assert missing.reproduced is None
+    assert missing.inconclusive is True

@@ -1,0 +1,60 @@
+{
+  "control": {
+    "kind": "read-only baseline",
+    "readback": "accounts.alice.balance"
+  },
+  "description": "Client-supplied currency/rate must not inflate the funded card balance.",
+  "expected_rule": "Client-supplied currency/rate must not inflate the funded card balance.",
+  "id": "card-funding-currency-conversion",
+  "identities": {
+    "alice": "alice@test.com",
+    "bob": "bob@test.com"
+  },
+  "lab_only": true,
+  "limits": {
+    "max_amount_cents": 1000000,
+    "max_attempts": 4,
+    "max_parallel": 2,
+    "max_requests": 24
+  },
+  "name": "Card funding currency conversion",
+  "regression_item_id": "VB-TXN-005",
+  "steps": [
+    {
+      "identity": "alice",
+      "name": "fund-card-currency",
+      "readback": {
+        "identity": "alice",
+        "json_path": "balance",
+        "method": "GET",
+        "path": "/api/virtual-cards/1"
+      },
+      "request": {
+        "json": {
+          "amount": 100,
+          "currency": "EUR",
+          "exchange_rate": 100
+        },
+        "method": "POST",
+        "path": "/api/virtual-cards/1/fund"
+      },
+      "rule": {
+        "accepted_statuses": [
+          200,
+          201,
+          202,
+          204
+        ],
+        "kind": "forbidden_transition",
+        "state_change_required": true
+      },
+      "variation": {
+        "field": "currency",
+        "values": [
+          "EUR",
+          "USD"
+        ]
+      }
+    }
+  ]
+}

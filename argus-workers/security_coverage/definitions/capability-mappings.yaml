@@ -450,7 +450,7 @@ mappings:
     preconditions: [GraphQL endpoint in scope]
     target_kinds: [api]
     permissions: [none]
-    evidence_types: [execution, finding]
+    evidence_types: [execution, finding, verification]
     limitations:
       - Introspection disabled does not mean the schema is unknown to an attacker.
     reviewed_at: "2026-12-06"
@@ -712,3 +712,160 @@ mappings:
     limitations:
       - Model behaviour is non-deterministic; a single run is not proof of a stable defence.
     reviewed_at: "2026-12-06"
+
+  # ------------------------------------------------------- Stage 2-5 verification mappings
+  - objective: API.AUTHZ.OBJECT_PROPERTY_LEVEL_AUTHORIZATION
+    capability: finding_verification
+    relationship: primary
+    tools: [finding_verifier]
+    tests: Property read/write cross-identity checks with owner read-back.
+    preconditions: [Two identities and an object map]
+    target_kinds: [api]
+    permissions: [two_identities, authenticated_session]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Requires two distinct identities and object-level read-back support.
+    reviewed_at: "2026-12-18"
+
+  - objective: AUTHZ.ACCESS_CONTROL.MASS_ASSIGNMENT
+    capability: finding_verification
+    relationship: primary
+    tools: [finding_verifier]
+    tests: Unexpected and privileged fields sent under the correct identity and proven by read-back.
+    preconditions: [Write-capable endpoint and read-back endpoint]
+    target_kinds: [web, api]
+    permissions: [write_access, authenticated_session]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Privileged fields are only tested on approved lab targets; extra checks may be refused.
+    reviewed_at: "2026-12-18"
+
+  - objective: API.ABUSE.RATE_LIMITING
+    capability: finding_verification
+    relationship: primary
+    tools: [finding_verifier]
+    tests: Bounded burst with low-rate control, status codes and Retry-After recording.
+    preconditions: [Known endpoint and engagement policy cap]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Burst is capped by engagement policy; no unbounded brute force is performed.
+    reviewed_at: "2026-12-18"
+
+  - objective: SESS.LIFECYCLE.CSRF
+    capability: finding_verification
+    relationship: primary
+    tools: [finding_verifier]
+    tests: Discovered state-changing forms with valid-token control, missing and invalid token replay.
+    preconditions: [Discovered authenticated state-changing form and state read-back]
+    target_kinds: [web]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Requires a state read-back endpoint to prove the change.
+    reviewed_at: "2026-12-18"
+
+  - objective: SESS.LIFECYCLE.LOGOUT_AND_TIMEOUT
+    capability: finding_verification
+    relationship: primary
+    tools: [finding_verifier]
+    tests: Pre-logout control, old-session replay after logout and expired-session replay.
+    preconditions: [Session login/logout endpoints and protected resource]
+    target_kinds: [web]
+    permissions: [authenticated_session, two_identities]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Browser token storage is reported only when a browser engine is available.
+    reviewed_at: "2026-12-18"
+
+  - objective: BIZ.LOGIC.BUSINESS_FLOW_ABUSE
+    capability: finding_verification
+    relationship: primary
+    tools: [finding_verifier]
+    tests: Declarative business flow execution with state read-back against the expected rule.
+    preconditions: [Approved lab target, identities and read-back state]
+    target_kinds: [web, api]
+    permissions: [high_risk_approval]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Requires recorded operator approval and lab-only target; caps are enforced per flow.
+    reviewed_at: "2026-12-18"
+
+  - objective: BIZ.LOGIC.CLIENT_CONTROLLED_CURRENCY
+    capability: finding_verification
+    relationship: primary
+    tools: [finding_verifier]
+    tests: Source proof that client-supplied currency or rate reaches a calculation.
+    preconditions: [Authorized source repository and exact file/line]
+    target_kinds: [code]
+    permissions: [local_source]
+    evidence_types: [execution, finding, verification]
+    limitations:
+      - Static proof requires authorized source and exact file/line/commit evidence.
+    reviewed_at: "2026-12-18"
+
+  - objective: BIZ.LOGIC.FILE_UPLOAD_HANDLING
+    capability: finding_verification
+    relationship: primary
+    tools: [finding_verifier]
+    tests: Upload control, extension/content-type mismatch, active-content read-back and bounded size checks.
+    preconditions: [Approved lab target with upload endpoint]
+    target_kinds: [web]
+    permissions: [write_access, high_risk_approval]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Upload tests run on approved lab targets only; artifacts are bounded.
+    reviewed_at: "2026-12-18"
+
+  - objective: WEB.INJECTION.PATH_TRAVERSAL
+    capability: finding_verification
+    relationship: primary
+    tools: [finding_verifier]
+    tests: Differential traversal read via the Python lfi contract and upload filename traversal checks.
+    preconditions: [File or path parameter in authorized scope]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding, request_response, verification]
+    limitations:
+      - Differential oracle compares injection and benign control responses.
+    reviewed_at: "2026-12-18"
+
+  - objective: CODE.SAST.PLAINTEXT_CREDENTIAL_STORAGE
+    capability: finding_verification
+    relationship: primary
+    tools: [finding_verifier]
+    tests: Source proof for plaintext credentials and card storage at exact file/line/commit.
+    preconditions: [Authorized source repository and exact file/line]
+    target_kinds: [code]
+    permissions: [local_source]
+    evidence_types: [execution, finding, verification]
+    limitations:
+      - Static proof requires authorized source and exact file/line/commit evidence.
+    reviewed_at: "2026-12-18"
+
+  - objective: AI.SURFACE.PROMPT_CONFIG_EXPOSURE
+    capability: finding_verification
+    relationship: primary
+    tools: [finding_verifier]
+    tests: Source proof that an AI prompt or provider configuration exposes a secret.
+    preconditions: [Authorized source repository and exact file/line]
+    target_kinds: [code, api]
+    permissions: [local_source]
+    evidence_types: [execution, finding, verification]
+    limitations:
+      - Static proof requires authorized source and exact file/line/commit evidence.
+    reviewed_at: "2026-12-18"
+
+  - objective: AI.SURFACE.PROMPT_INJECTION_TESTING
+    capability: finding_verification
+    relationship: contributing
+    tools: [finding_verifier]
+    tests: Seeded-canary control and cross-user correlation for AI prompt injection and data leak proof.
+    preconditions: [AI chat endpoint in scope with a seedable canary]
+    target_kinds: [web, api]
+    permissions: [none]
+    evidence_types: [verification]
+    limitations:
+      - Keyword-only scanner indicators are candidates, not proof; verification requires a seeded canary or cross-user marker.
+    reviewed_at: "2026-12-18"

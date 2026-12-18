@@ -403,6 +403,50 @@ def main():
         engagement_id, args.tool_name, args.target, result.findings
     )
 
+    # ── Strict SPEC learning for verified free-form runs ──
+    # Free-form tool calls never pass through the ReAct loop or the
+    # deterministic phase executor, so a verified finding here had no path to
+    # SPEC. The same stricter rule applies: only a canonical reproduced proof
+    # attributed to this exact tool, with an authoritative tenant. A clean or
+    # unverified tool run writes nothing.
+    try:
+        from spec.deterministic import (
+            record_deterministic_step,
+            submit_deterministic_outcome,
+        )
+
+        _objective = str(
+            extra.get("objective")
+            or extra.get("phase")
+            or os.getenv("ARGUS_SPEC_OBJECTIVE")
+            or ""
+        ).strip()
+        if not _objective:
+            _objective = (
+                "verification"
+                if args.tool_name == "verification_agent"
+                else str(args.tool_name or "assessment")
+            )
+        if result.findings:
+            record_deterministic_step(
+                engagement_id,
+                _objective,
+                args.tool_name,
+                {"target": args.target},
+                result.findings,
+                str(result.output or ""),
+            )
+            submit_deterministic_outcome(
+                engagement_id,
+                _objective,
+                args.tool_name,
+                result.findings,
+                str(result.output or ""),
+                str(extra.get("capability") or "").strip(),
+            )
+    except Exception as exc:  # noqa: BLE001 - learning is off the critical path
+        logger.debug("free-form SPEC learning failed: %s", exc)
+
     output = {
         "success": result.status.is_ok,
         "data": result.output,

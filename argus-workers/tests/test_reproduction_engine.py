@@ -37,7 +37,6 @@ class TestPlaceholderStrategiesAreUnsupported:
             "SSRF",
             "SECRETS",
             "RCE",
-            "IDOR",
             "SOMETHING_ELSE",
         ],
     )
@@ -59,7 +58,7 @@ class TestPlaceholderStrategiesAreUnsupported:
         engine = ReproductionEngine()
         findings = [
             {"type": t, "endpoint": "https://example.com"}
-            for t in ("XSS", "RCE", "SSRF", "IDOR", "SOMETHING_ELSE")
+            for t in ("XSS", "RCE", "SSRF", "SOMETHING_ELSE")
         ]
 
         results = [engine.reproduce(f, "https://example.com") for f in findings]
@@ -82,7 +81,7 @@ class TestPlaceholderStrategiesAreUnsupported:
 class TestSupportedCategoriesRequireAuthorization:
     @pytest.mark.parametrize(
         "finding_type",
-        ["SQL_INJECTION", "OPEN_REDIRECT", "LFI", "JWT", "CSRF"],
+        ["SQL_INJECTION", "OPEN_REDIRECT", "LFI", "JWT", "CSRF", "BOLA", "IDOR"],
     )
     def test_a_supported_check_without_scope_is_blocked_not_negative(
         self, finding_type

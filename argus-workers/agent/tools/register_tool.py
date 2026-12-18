@@ -78,6 +78,7 @@ def run_register(
     auth_context: AuthContext | None = None,
     recon_crawled_paths: list[str] | None = None,
     register_url: str | None = None,
+    engagement_id: str = "",
 ) -> tuple[UnifiedToolResult, AuthContext | None]:
     """Execute the register tool.
 
@@ -100,6 +101,29 @@ def run_register(
     Returns:
         Tuple of (UnifiedToolResult, updated AuthContext or None).
     """
+    # Off by default: automatic two-account provisioning must be explicitly
+    # enabled per engagement before this tool talks to a signup endpoint.
+    if engagement_id:
+        from security_verification.provisioning import provisioning_enabled
+
+        if not provisioning_enabled(engagement_id):
+            message = "automatic account provisioning is not enabled for this engagement"
+            return (
+                UnifiedToolResult(
+                    tool_name="register",
+                    status=ToolStatus.NONZERO_EXIT,
+                    stdout=json.dumps(
+                        {
+                            "status": "failed",
+                            "error_code": "PROVISIONING_DISABLED",
+                            "message": message,
+                        }
+                    ),
+                    stderr=message,
+                ),
+                auth_context,
+            )
+
     # Hard deadline using requests connection-level timeouts (H-10)
     # Replaces SIGALRM + threading.Timer which leak TCP connections.
     _CONNECT_TIMEOUT = 5

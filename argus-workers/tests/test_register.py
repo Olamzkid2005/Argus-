@@ -57,6 +57,9 @@ def test_register_wrapper_persists_generated_identity_session(monkeypatch):
         ),
     )
 
+    from security_verification.provisioning import enable_provisioning
+
+    enable_provisioning("eng-register")
     result = RegisterTool().execute(
         ToolContext(
             target="https://app.example.com",
@@ -78,6 +81,9 @@ def test_register_wrapper_persists_generated_identity_session(monkeypatch):
 
 def test_failed_register_persists_nothing(monkeypatch):
     import tools.register as register_module
+    from security_verification.provisioning import enable_provisioning
+
+    enable_provisioning("eng-reg-fail")
 
     monkeypatch.setattr(
         register_module,

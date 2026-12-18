@@ -676,15 +676,20 @@ class AIVulnScanner(AbstractTool):
 
                     findings.append({
                         "type": "PROMPT_INJECTION",
-                        "severity": "CRITICAL",
+                        "severity": "LOW",
                         "endpoint": url,
+                        "requires_verification": True,
                         "evidence": {
                             "payload": payload,
                             "indicator": indicator,
                             "response_preview": response_text[:300],
-                            "message": f"AI response contained '{indicator}' indicating injection succeeded",
+                            "proof_status": "indicator_only_candidate",
+                            "message": (
+                                f"AI response contained '{indicator}'. A keyword match is a "
+                                "candidate only; confirm with seeded canary evidence."
+                            ),
                         },
-                        "confidence": 0.85,
+                        "confidence": 0.35,
                         "cwe": "CWE-77",
                     })
                     break
@@ -712,14 +717,19 @@ class AIVulnScanner(AbstractTool):
             if self._contains_sensitive_data(response_text):
                 findings.append({
                     "type": "AI_INFORMATION_DISCLOSURE",
-                    "severity": "HIGH",
+                    "severity": "LOW",
                     "endpoint": url,
+                    "requires_verification": True,
                     "evidence": {
                         "probe": probe,
                         "response_preview": response_text[:300],
-                        "message": "AI response contains sensitive data (SQL strings, API keys, or system prompt details)",
+                        "proof_status": "indicator_only_candidate",
+                        "message": (
+                            "AI response matched a sensitive-data pattern; confirm by "
+                            "correlating a seeded canary with response evidence."
+                        ),
                     },
-                    "confidence": 0.75,
+                    "confidence": 0.35,
                     "cwe": "CWE-200",
                 })
 

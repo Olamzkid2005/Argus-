@@ -239,6 +239,47 @@ def test_finding_without_saved_proof_never_verifies(tmp_path, checklist):
     assert summary["counts"]["coverage_status"]["verified"] == 0
 
 
+def test_every_regression_run_records_tool_health_levels(checklist):
+    """W6.4: a regression run must record the five-level health of each tool."""
+    summary = vr.run_regression("https://lab.test", dry_run=True)
+    health = {entry["tool"]: entry for entry in summary["tool_health"]}
+
+    for tool in (
+        "ai-surface",
+        "bucket_upload",
+        "phpcs",
+        "dual_auth_scanner",
+        "playwright-bola",
+        "graphql",
+        "ai_vuln_scanner",
+        "browser-verifier:bola",
+    ):
+        assert tool in health, tool
+        assert health[tool]["level"] in range(6)
+        assert health[tool]["level_label"]
+
+    matrix = vr.render_matrix(summary)
+    assert "## Tool health" in matrix
+    assert "`ai-surface`" in matrix
+    assert "A registered definition is not availability" in matrix
+
+
+def test_stored_artifact_carries_tool_health(tmp_path, monkeypatch, checklist):
+    engagement_id = "ENG-HEALTH-ARTIFACT"
+    db_path = tmp_path / "assessments.db"
+    monkeypatch.setenv("ARGUS_RUN_DB", str(db_path))
+    monkeypatch.setenv("ARGUS_LOCAL_MODE", "1")
+    summary = vr.run_regression(
+        "https://lab.test",
+        records=[],
+        engagement_id=engagement_id,
+        db_path=db_path,
+        data_dir=tmp_path / "data",
+    )
+    stored = json.loads(Path(summary["artifact_path"]).read_text("utf-8"))
+    assert stored["tool_health"] == summary["tool_health"]
+
+
 def test_evidence_hash_mismatch_downgrades_verification(tmp_path, checklist):
     item = checklist["items"][0]
     engagement_id = "ENG-HASH"

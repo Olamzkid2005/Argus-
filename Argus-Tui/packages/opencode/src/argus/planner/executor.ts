@@ -2323,6 +2323,7 @@ export class InProcessExecutor implements PhaseExecutor {
           toolTimeout,
           execOptions.cacheMode,
           phase.config?.engagementId as string | undefined,
+          { phase: phase.name, capability: String(cap) },
         )
         // Clear credential data from args after the call
         delete toolArgs.extra

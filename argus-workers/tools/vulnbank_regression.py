@@ -516,6 +516,41 @@ def _load_records_file(path: str | Path) -> list[dict[str, Any]]:
     raise ValueError("records file must be a JSON list or an object with a 'records' list")
 
 
+def _tool_health(records: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Run the W0.2 five-level health check as part of every regression run.
+
+    A registered-but-broken tool must never look like coverage, so each run
+    records the exact health level of every tool in scope (W6.4). Failure to
+    load the health module is recorded, not silently dropped.
+    """
+    try:
+        from tools import tool_health_check as health
+    except Exception as exc:  # noqa: BLE001 - recorded on the run
+        return [
+            {
+                "tool": "tool_health_check",
+                "level": 0,
+                "level_label": health_label(0),
+                "next_requirement": f"health check unavailable: {exc}",
+                "detail": "the five-level health check could not be imported",
+                "evidence_sha256": None,
+            }
+        ]
+    return health.check_all(records or {})
+
+
+def health_label(level: int) -> str:
+    labels = {
+        0: "Not registered",
+        1: "Definition registered",
+        2: "Dependencies installed",
+        3: "Invocation succeeded",
+        4: "Result produced",
+        5: "Evidence persisted",
+    }
+    return labels.get(level, "Unknown")
+
+
 def run_regression(
     target: str,
     *,
@@ -526,6 +561,7 @@ def run_regression(
     db_path: Path | None = None,
     data_dir: Path | None = None,
     matrix_path: Path | str | None = None,
+    health_records: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate records and compute the matrix. Never sends network traffic."""
     target = str(target or "").strip()
@@ -615,6 +651,7 @@ def run_regression(
         "counts": counts,
         "items": results,
         "run_errors": run_errors,
+        "tool_health": _tool_health(health_records),
         "artifact_path": None,
         "artifact_sha256": None,
         "matrix_path": None,
@@ -638,6 +675,7 @@ def run_regression(
                 "counts",
                 "items",
                 "run_errors",
+                "tool_health",
             )
         }
         artifact_path.write_text(
@@ -700,6 +738,27 @@ def render_matrix(summary: dict[str, Any]) -> str:
     )
     for outcome in MATRIX_OUTCOMES:
         lines.append(f"| {outcome} | {summary['counts']['matrix'][outcome]} |")
+
+    health = summary.get("tool_health") or []
+    if health:
+        lines.extend(
+            [
+                "",
+                "## Tool health",
+                "",
+                "A registered definition is not availability, and an exit code is not",
+                "evidence. A tool below level 4 cannot count as coverage in this run.",
+                "",
+                "| Tool | Level | Level name | Missing prerequisite or failure |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for entry in health:
+            requirement = str(entry.get("next_requirement") or "").replace("|", "\\|")
+            lines.append(
+                f"| `{entry.get('tool')}` | {entry.get('level')} | "
+                f"{entry.get('level_label')} | {requirement} |"
+            )
 
     lines.extend(
         [
@@ -776,9 +835,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--matrix", help="Write the computed Markdown matrix here")
     parser.add_argument("--dry-run", action="store_true", help="Validate only; no DB or artifact writes")
     parser.add_argument("--json", action="store_true", help="Print JSON instead of Markdown")
+    parser.add_argument(
+        "--health-records",
+        help="JSON execution records for the five-level tool health check",
+    )
     args = parser.parse_args(argv)
 
     records = _load_records_file(args.records) if args.records else []
+    health_records: dict[str, dict[str, Any]] = {}
+    if args.health_records:
+        from tools import tool_health_check as health
+
+        health_records = health._load_records(args.health_records)
     summary = run_regression(
         args.target,
         checklist_path=args.checklist,
@@ -786,6 +854,7 @@ def main(argv: list[str] | None = None) -> int:
         engagement_id=args.engagement_id,
         dry_run=args.dry_run,
         matrix_path=args.matrix,
+        health_records=health_records,
     )
     if args.json:
         print(json.dumps(summary, indent=2, sort_keys=True, default=str))

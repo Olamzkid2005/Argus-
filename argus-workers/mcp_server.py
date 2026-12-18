@@ -4735,6 +4735,8 @@ def main():
         cache_mode = params.get("cache_mode")
         engagement_id = str(params.get("engagement_id") or "").strip()
         worker_id = params.get("worker_id", "")
+        phase_name = str(params.get("phase") or "").strip()
+        phase_capability = str(params.get("capability") or "").strip()
         # Preserve the existing unknown/disabled tool result before the binding
         # refusal, so a bad name is still reported as an unknown tool.
         from aee.mcp_api import AEE_TOOL_NAMES
@@ -4917,6 +4919,60 @@ def main():
                     meta["durability_uncertain"] = True
                     meta["durability_error"] = str(exc)[:300]
                     result["meta"] = meta
+
+        # ── Deterministic phase SPEC learning (strict rule) ──
+        # Only the driver's deterministic phase executor sends a phase and no
+        # action id. The hybrid ReAct loop learns in its own observe path, so
+        # this must not run for it (that would double-submit). Strictness lives
+        # in spec.deterministic: a verified canonical proof attributed to this
+        # exact tool, with no diagnostic rows for clean/unverified tool runs.
+        if engagement_id and phase_name and not action_id:
+            try:
+                from spec.deterministic import (
+                    record_deterministic_step,
+                    submit_deterministic_outcome,
+                )
+
+                meta = result.get("meta") if isinstance(result, dict) else {}
+                meta = meta if isinstance(meta, dict) else {}
+                data = meta.get("data") if isinstance(meta, dict) else {}
+                data = data if isinstance(data, dict) else {}
+                structured = data.get("structured")
+                findings = (
+                    structured if isinstance(structured, list) else []
+                )
+                text = ""
+                try:
+                    text = str(result["content"][0]["text"] or "")
+                except Exception:  # noqa: BLE001 - output is optional
+                    text = ""
+                if meta.get("success"):
+                    record_deterministic_step(
+                        engagement_id,
+                        phase_name,
+                        name,
+                        arguments if isinstance(arguments, dict) else {},
+                        findings,
+                        text,
+                    )
+                    recorded = submit_deterministic_outcome(
+                        engagement_id,
+                        phase_name,
+                        name,
+                        findings,
+                        text,
+                        phase_capability,
+                    )
+                    if recorded:
+                        logger.info(
+                            "Session %s: deterministic phase %s learned a "
+                            "verified %s outcome",
+                            engagement_id,
+                            phase_name,
+                            name,
+                        )
+            except Exception as exc:  # noqa: BLE001 - learning is off the critical path
+                logger.debug("deterministic SPEC learning failed: %s", exc)
         return result
 
     transport.register("list_tools", handle_list_tools)

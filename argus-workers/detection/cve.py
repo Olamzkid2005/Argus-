@@ -1,6 +1,7 @@
-"""Opt-in CVE intelligence enrichment through the existing finder.
+"""CVE intelligence enrichment through the existing finder.
 
-Enrichment is **off by default**. It reuses :class:`cve_finder.CveFinder` and
+Enrichment is **on by default**; set ``ARGUS_THREAT_INTEL_CVE_ENRICHMENT=0``
+to disable it. It reuses :class:`cve_finder.CveFinder` and
 :class:`cve_cache.CveEpssCache`; it adds no new source, no new cache and no new
 target scanning. Nothing is probed, resolved, retested or executed.
 
@@ -46,10 +47,11 @@ from .products import collect_products
 
 logger = logging.getLogger(__name__)
 
-#: The explicit opt-in flag. Absent, empty or any other value means off.
+#: The opt-out flag. Absent or empty means on; an explicit falsy value disables it.
 ENRICHMENT_ENV = "ARGUS_THREAT_INTEL_CVE_ENRICHMENT"
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
 
 #: Intelligence older than this is refreshed. A re-save inside the window
 #: reuses the stored record instead of paying for another lookup.
@@ -161,10 +163,19 @@ def _engagement_transmission_veto(items: list[dict]) -> str | None:
 
 
 def is_enrichment_enabled(environ: dict | None = None) -> bool:
-    """Whether the explicit opt-in flag is set to a truthy value."""
+    """Whether enrichment is enabled.
+
+    Enrichment is on unless the flag is explicitly falsy: an absent or empty
+    value keeps the default on, and ``0``/``false``/``no``/``off`` disables it.
+    """
     source = environ if environ is not None else os.environ
     raw = source.get(ENRICHMENT_ENV)
-    return str(raw or "").strip().lower() in _TRUTHY
+    if raw is None or str(raw).strip() == "":
+        return True
+    value = str(raw).strip().lower()
+    if value in _TRUTHY:
+        return True
+    return value not in _FALSY
 
 
 def _parse_instant(value: Any) -> datetime | None:
@@ -948,11 +959,12 @@ def enrich_findings(
     now: Any = None,
     refresh_after_s: float | None = None,
 ) -> EnrichmentOutcome:
-    """Enrich CVE findings with threat intelligence, only when opted in.
+    """Enrich CVE findings with threat intelligence, unless disabled.
 
     Args:
         findings: Findings already collected. They are never mutated.
-        enabled: Explicit opt-in. When ``None`` the environment flag decides.
+        enabled: Explicit override. When ``None`` the environment flag decides
+            (on unless explicitly falsy).
         finder: Optional object with ``find(target, products=, cve_ids=)``; the
             tests pass a stub so no request is made.
         now: Optional retrieval timestamp (ISO string or datetime).
@@ -972,7 +984,7 @@ def enrich_findings(
             items,
             enabled=False,
             note=(
-                f"CVE enrichment is off. Set {ENRICHMENT_ENV}=1 to enable it; "
+                f"CVE enrichment is off (set {ENRICHMENT_ENV}=0 to disable it); "
                 "nothing was sent externally."
             ),
         )

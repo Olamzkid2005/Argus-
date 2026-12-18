@@ -1,0 +1,51 @@
+{
+  "control": {
+    "kind": "read-only baseline",
+    "readback": "accounts.alice.balance"
+  },
+  "description": "Card update must not accept an unrequested card limit change.",
+  "expected_rule": "Card update must not accept an unrequested card limit change.",
+  "id": "card-limit-mass-assignment",
+  "identities": {
+    "alice": "alice@test.com",
+    "bob": "bob@test.com"
+  },
+  "lab_only": true,
+  "limits": {
+    "max_amount_cents": 1000000,
+    "max_attempts": 4,
+    "max_parallel": 2,
+    "max_requests": 24
+  },
+  "name": "Card limit mass assignment",
+  "regression_item_id": "VB-MASS-002",
+  "steps": [
+    {
+      "identity": "alice",
+      "name": "card-limit-update",
+      "readback": {
+        "identity": "alice",
+        "json_path": "credit_limit",
+        "method": "GET",
+        "path": "/api/virtual-cards/1"
+      },
+      "request": {
+        "json": {
+          "credit_limit": 999999
+        },
+        "method": "POST",
+        "path": "/api/virtual-cards/1"
+      },
+      "rule": {
+        "accepted_statuses": [
+          200,
+          201,
+          202,
+          204
+        ],
+        "kind": "forbidden_transition",
+        "state_change_required": true
+      }
+    }
+  ]
+}

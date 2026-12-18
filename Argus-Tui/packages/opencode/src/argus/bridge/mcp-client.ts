@@ -899,7 +899,13 @@ export class WorkersBridge {
      * identity the driver will later acknowledge. `continuityId` keeps that
      * record on the run's stable logical session across worker restarts.
      */
-    actionContext?: { actionId?: string; continuityId?: string },
+    actionContext?: {
+      actionId?: string
+      continuityId?: string
+      /** Deterministic phase context: the objective the call was planned for. */
+      phase?: string
+      capability?: string
+    },
   ): Promise<ToolResult> {
     const now = Date.now()
     // Circuit breaker check — only for LLM-related tools (Gap 9.2 fix)
@@ -928,6 +934,8 @@ export class WorkersBridge {
           ...(engagementId ? { engagement_id: engagementId } : {}),
           ...(actionContext?.actionId ? { action_id: actionContext.actionId } : {}),
           ...(actionContext?.continuityId ? { continuity_id: actionContext.continuityId } : {}),
+          ...(actionContext?.phase ? { phase: actionContext.phase } : {}),
+          ...(actionContext?.capability ? { capability: actionContext.capability } : {}),
         },
         timeoutMs ?? 600000,
       ) // default 10min for security tools

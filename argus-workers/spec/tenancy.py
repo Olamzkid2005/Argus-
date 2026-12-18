@@ -9,6 +9,13 @@ In local (SQLite) mode there is no PostgreSQL engagement row; the local
 engagement store is the authority instead, and its ``org_id`` column is read
 with the same fail-closed rule: no engagement, or no owning tenant, means no
 tenant context, and a cross-engagement recall then returns nothing.
+
+The same fallback applies when the control plane simply does not know an
+engagement id: a free-form/TUI run and a local-plan engagement are created in
+the local SQLite store while non-local mode may still be set process-wide. A
+missing control-plane row (or an id it cannot parse) is not evidence of "no
+tenant"; the local engagement record is consulted before the boundary fails
+closed.
 """
 
 from __future__ import annotations
@@ -45,18 +52,27 @@ def resolve_engagement_tenant(engagement_id: str, *, require: bool = True) -> st
     if local_mode_active():
         tenant = _local_tenant(engagement_id)
     else:
+        tenant = ""
+        authority_unavailable: Exception | None = None
         try:
             from control_plane.intelligence import resolve_authority
 
-            authority = resolve_authority(engagement_id, require_tenant=require)
+            # Do not demand a tenant yet: a local/SQLite engagement has no
+            # PostgreSQL row, and an ENG-* id is not even a Postgres UUID. Both
+            # must reach the local fallback rather than fail before it runs.
+            authority = resolve_authority(engagement_id, require_tenant=False)
             tenant = str(authority.tenant_id or "")
-        except Exception as exc:  # noqa: BLE001 - unreadable authority is unresolved
-            if require:
-                raise TenantUnresolved(
-                    f"the tenant of engagement {engagement_id} could not be resolved: {exc}"
-                ) from exc
-            logger.debug("SPEC tenant unresolved for %s: %s", engagement_id, exc)
-            return ""
+        except Exception as exc:  # noqa: BLE001 - try the local store before failing
+            authority_unavailable = exc
+        if not tenant and authority_unavailable is not None:
+            tenant = _local_tenant(engagement_id)
+            logger.debug(
+                "SPEC control-plane tenant lookup failed for %s (%s); "
+                "local store tenant=%r",
+                engagement_id,
+                authority_unavailable,
+                tenant,
+            )
 
     if not tenant and require:
         raise TenantUnresolved(
@@ -72,8 +88,11 @@ def _local_tenant(engagement_id: str) -> str:
 
     from database.sqlite_backend import SQLiteEngagementRepo
 
-    path = os.getenv("ARGUS_SPEC_DB") or os.getenv("ARGUS_CONTINUITY_DB") or os.getenv(
-        "ARGUS_LOCAL_DB"
+    path = (
+        os.getenv("ARGUS_SPEC_DB")
+        or os.getenv("ARGUS_CONTINUITY_DB")
+        or os.getenv("ARGUS_LOCAL_DB")
+        or os.getenv("ARGUS_RUN_DB")
     )
     if not path:
         from agent.continuity_repository import default_local_journal_path

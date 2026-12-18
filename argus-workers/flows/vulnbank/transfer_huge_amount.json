@@ -1,0 +1,61 @@
+{
+  "control": {
+    "kind": "read-only baseline",
+    "readback": "accounts.alice.balance"
+  },
+  "description": "A transfer far beyond the balance/limit must be rejected without changing state.",
+  "expected_rule": "A transfer far beyond the balance/limit must be rejected without changing state.",
+  "id": "transfer-huge-amount",
+  "identities": {
+    "alice": "alice@test.com",
+    "bob": "bob@test.com"
+  },
+  "lab_only": true,
+  "limits": {
+    "max_amount_cents": 1000000,
+    "max_attempts": 4,
+    "max_parallel": 2,
+    "max_requests": 24
+  },
+  "name": "Huge transfer amount",
+  "regression_item_id": "VB-TXN-002",
+  "steps": [
+    {
+      "identity": "alice",
+      "name": "huge-transfer",
+      "readback": {
+        "identity": "alice",
+        "json_path": "balance",
+        "method": "GET",
+        "path": "/api/account/alice"
+      },
+      "request": {
+        "json": {
+          "amount": 999999,
+          "currency": "NGN",
+          "from": "alice",
+          "to": "bob"
+        },
+        "method": "POST",
+        "path": "/api/transfer"
+      },
+      "rule": {
+        "accepted_statuses": [
+          200,
+          201,
+          202,
+          204
+        ],
+        "kind": "forbidden_transition",
+        "state_change_required": true
+      },
+      "variation": {
+        "control_value": 100,
+        "field": "amount",
+        "values": [
+          999999
+        ]
+      }
+    }
+  ]
+}

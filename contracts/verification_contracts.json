@@ -14,10 +14,17 @@
       "contract_id": "sql-injection-differential-response",
       "version": "1.0.0",
       "category": "sql_injection",
-      "aliases": ["sql-injection", "sqli", "SQL_INJECTION", "SQLI"],
+      "aliases": [
+        "sql-injection",
+        "sqli",
+        "SQL_INJECTION",
+        "SQLI"
+      ],
       "verifier_id": "finding_verifier.sqli_differential",
       "verifier_version": "1.0.0",
-      "implementations": ["python"],
+      "implementations": [
+        "python"
+      ],
       "required_prerequisites": [
         "the finding carries an endpoint in the engagement's authorized scope",
         "the endpoint accepts a query or form parameter named by the finding",
@@ -26,7 +33,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -36,7 +46,10 @@
           "a redirect points at an unauthorized destination"
         ]
       },
-      "target_types": ["web_application", "api"],
+      "target_types": [
+        "web_application",
+        "api"
+      ],
       "procedure": {
         "method": "request",
         "steps": [
@@ -51,8 +64,15 @@
       },
       "positive_oracle": "SQL error markers appear in the injection response and are absent from the benign control response",
       "negative_oracle": "the benign control response is compared against the injection response for the same markers, so a page that always contains the marker cannot confirm the finding",
-      "required_evidence": ["request", "response", "control_request", "control_response"],
-      "required_controls": ["same-request-benign-value"],
+      "required_evidence": [
+        "request",
+        "response",
+        "control_request",
+        "control_response"
+      ],
+      "required_controls": [
+        "same-request-benign-value"
+      ],
       "limits": {
         "per_request_timeout_seconds": 10.0,
         "total_timeout_seconds": 45.0,
@@ -78,10 +98,16 @@
       "contract_id": "open-redirect-external-chain",
       "version": "1.0.0",
       "category": "open_redirect",
-      "aliases": ["open-redirect", "open_redirect", "OPEN_REDIRECT"],
+      "aliases": [
+        "open-redirect",
+        "open_redirect",
+        "OPEN_REDIRECT"
+      ],
       "verifier_id": "finding_verifier.open_redirect_chain",
       "verifier_version": "1.0.0",
-      "implementations": ["python"],
+      "implementations": [
+        "python"
+      ],
       "required_prerequisites": [
         "the finding carries an endpoint in the engagement's authorized scope",
         "the endpoint is expected to redirect to a caller-controlled destination"
@@ -89,7 +115,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -99,7 +128,9 @@
           "a redirect points at an unauthorized destination"
         ]
       },
-      "target_types": ["web_application"],
+      "target_types": [
+        "web_application"
+      ],
       "procedure": {
         "method": "request",
         "steps": [
@@ -114,8 +145,15 @@
       },
       "positive_oracle": "the redirect chain leaves the target origin for an external host that the scope authorizes as a destination",
       "negative_oracle": "a same-origin control request does not leave the origin, so a page that always redirects internally cannot confirm the finding",
-      "required_evidence": ["request", "response", "redirect_chain", "control_request"],
-      "required_controls": ["same-origin-control-request"],
+      "required_evidence": [
+        "request",
+        "response",
+        "redirect_chain",
+        "control_request"
+      ],
+      "required_controls": [
+        "same-origin-control-request"
+      ],
       "limits": {
         "per_request_timeout_seconds": 10.0,
         "total_timeout_seconds": 45.0,
@@ -141,10 +179,17 @@
       "contract_id": "reflected-xss-execution",
       "version": "1.0.0",
       "category": "xss_reflected",
-      "aliases": ["xss", "reflected-xss", "REFLECTED_XSS", "XSS"],
+      "aliases": [
+        "xss",
+        "reflected-xss",
+        "REFLECTED_XSS",
+        "XSS"
+      ],
       "verifier_id": "xss.StoredXSSVerifier",
       "verifier_version": "1.0.0",
-      "implementations": ["typescript"],
+      "implementations": [
+        "typescript"
+      ],
       "required_prerequisites": [
         "the finding names an endpoint and an injectable parameter",
         "two real distinct identities are available for the victim view",
@@ -153,7 +198,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -163,7 +211,9 @@
           "a redirect points at an unauthorized destination"
         ]
       },
-      "target_types": ["web_application"],
+      "target_types": [
+        "web_application"
+      ],
       "procedure": {
         "method": "browser",
         "steps": [
@@ -178,8 +228,16 @@
       },
       "positive_oracle": "the victim browser reports execution of this run's nonce",
       "negative_oracle": "the separate victim context with no injection must not report the nonce",
-      "required_evidence": ["execution_nonce", "injection_request", "victim_dom", "screenshot"],
-      "required_controls": ["separate-victim-context", "no-injection-control"],
+      "required_evidence": [
+        "execution_nonce",
+        "injection_request",
+        "victim_dom",
+        "screenshot"
+      ],
+      "required_controls": [
+        "separate-victim-context",
+        "no-injection-control"
+      ],
       "limits": {
         "per_request_timeout_seconds": 30.0,
         "total_timeout_seconds": 120.0,
@@ -204,10 +262,16 @@
       "contract_id": "stored-xss-execution",
       "version": "1.0.0",
       "category": "xss_stored",
-      "aliases": ["stored-xss", "STORED_XSS", "xss_stored"],
+      "aliases": [
+        "stored-xss",
+        "STORED_XSS",
+        "xss_stored"
+      ],
       "verifier_id": "xss.StoredXSSVerifier",
       "verifier_version": "1.0.0",
-      "implementations": ["typescript"],
+      "implementations": [
+        "typescript"
+      ],
       "required_prerequisites": [
         "the finding names an endpoint and an injectable parameter",
         "two real distinct identities are available for the victim view",
@@ -216,7 +280,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -226,7 +293,9 @@
           "a redirect points at an unauthorized destination"
         ]
       },
-      "target_types": ["web_application"],
+      "target_types": [
+        "web_application"
+      ],
       "procedure": {
         "method": "browser",
         "steps": [
@@ -241,8 +310,16 @@
       },
       "positive_oracle": "the victim browser reports execution of this run's nonce from the stored content",
       "negative_oracle": "a victim context that did not load the stored content must not report the nonce",
-      "required_evidence": ["execution_nonce", "injection_request", "victim_dom", "screenshot"],
-      "required_controls": ["separate-victim-context", "no-injection-control"],
+      "required_evidence": [
+        "execution_nonce",
+        "injection_request",
+        "victim_dom",
+        "screenshot"
+      ],
+      "required_controls": [
+        "separate-victim-context",
+        "no-injection-control"
+      ],
       "limits": {
         "per_request_timeout_seconds": 30.0,
         "total_timeout_seconds": 120.0,
@@ -267,10 +344,19 @@
       "contract_id": "bola-object-access",
       "version": "1.0.0",
       "category": "bola",
-      "aliases": ["bola", "idor", "BOLA", "IDOR", "broken-object-level-authorization"],
+      "aliases": [
+        "bola",
+        "idor",
+        "BOLA",
+        "IDOR",
+        "broken-object-level-authorization"
+      ],
       "verifier_id": "bola.BOLAVerifier",
       "verifier_version": "1.0.0",
-      "implementations": ["typescript"],
+      "implementations": [
+        "typescript",
+        "python"
+      ],
       "required_prerequisites": [
         "the finding names the discovered resource endpoint",
         "two real distinct identities exist and one owns the resource",
@@ -279,7 +365,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -289,7 +378,10 @@
           "a redirect points at an unauthorized destination"
         ]
       },
-      "target_types": ["web_application", "api"],
+      "target_types": [
+        "web_application",
+        "api"
+      ],
       "procedure": {
         "method": "browser",
         "steps": [
@@ -303,8 +395,16 @@
       },
       "positive_oracle": "the second identity receives the owner's resource content it is not authorized to see",
       "negative_oracle": "the owner's own response is compared with the second identity's response",
-      "required_evidence": ["owner_request", "owner_response", "accessor_request", "accessor_response"],
-      "required_controls": ["second-identity", "resource-owner"],
+      "required_evidence": [
+        "owner_request",
+        "owner_response",
+        "accessor_request",
+        "accessor_response"
+      ],
+      "required_controls": [
+        "second-identity",
+        "resource-owner"
+      ],
       "limits": {
         "per_request_timeout_seconds": 30.0,
         "total_timeout_seconds": 90.0,
@@ -328,10 +428,16 @@
       "contract_id": "ssrf-declared-endpoint",
       "version": "1.0.0",
       "category": "ssrf",
-      "aliases": ["ssrf", "SSRF", "server-side-request-forgery"],
+      "aliases": [
+        "ssrf",
+        "SSRF",
+        "server-side-request-forgery"
+      ],
       "verifier_id": "ssrf.SSRFVerifier",
       "verifier_version": "1.0.0",
-      "implementations": ["typescript"],
+      "implementations": [
+        "typescript"
+      ],
       "required_prerequisites": [
         "the finding names the injectable endpoint",
         "an authorized callback receiver is available for the out-of-band oracle",
@@ -340,7 +446,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -350,7 +459,10 @@
           "the callback receiver is not authorized"
         ]
       },
-      "target_types": ["web_application", "api"],
+      "target_types": [
+        "web_application",
+        "api"
+      ],
       "procedure": {
         "method": "browser",
         "steps": [
@@ -364,8 +476,13 @@
       },
       "positive_oracle": "the authorized callback receiver observes the request the target made",
       "negative_oracle": "a harmless control URL does not produce a callback",
-      "required_evidence": ["injection_request", "callback_observation"],
-      "required_controls": ["harmless-control-url"],
+      "required_evidence": [
+        "injection_request",
+        "callback_observation"
+      ],
+      "required_controls": [
+        "harmless-control-url"
+      ],
       "limits": {
         "per_request_timeout_seconds": 30.0,
         "total_timeout_seconds": 90.0,
@@ -389,10 +506,18 @@
       "contract_id": "lfi-declared-parameter",
       "version": "1.0.0",
       "category": "lfi",
-      "aliases": ["lfi", "path-traversal", "path_traversal", "LFI", "PATH_TRAVERSAL"],
+      "aliases": [
+        "lfi",
+        "path-traversal",
+        "path_traversal",
+        "LFI",
+        "PATH_TRAVERSAL"
+      ],
       "verifier_id": "lfi.LFIVerifier",
       "verifier_version": "1.0.0",
-      "implementations": ["typescript"],
+      "implementations": [
+        "typescript"
+      ],
       "required_prerequisites": [
         "the finding names the endpoint and the file parameter",
         "the engagement scope authorizes the endpoint"
@@ -400,7 +525,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -409,7 +537,9 @@
           "the target is out of scope or explicitly blocked"
         ]
       },
-      "target_types": ["web_application"],
+      "target_types": [
+        "web_application"
+      ],
       "procedure": {
         "method": "browser",
         "steps": [
@@ -423,8 +553,15 @@
       },
       "positive_oracle": "the traversal response contains a definitive marker from a file the application must not serve",
       "negative_oracle": "the harmless control value does not return the same marker",
-      "required_evidence": ["injection_request", "injection_response", "control_request", "control_response"],
-      "required_controls": ["harmless-control-value"],
+      "required_evidence": [
+        "injection_request",
+        "injection_response",
+        "control_request",
+        "control_response"
+      ],
+      "required_controls": [
+        "harmless-control-value"
+      ],
       "limits": {
         "per_request_timeout_seconds": 30.0,
         "total_timeout_seconds": 90.0,
@@ -447,10 +584,18 @@
       "contract_id": "jwt-tampering-protected-endpoint",
       "version": "1.0.0",
       "category": "jwt",
-      "aliases": ["jwt", "jwt-tampering", "JWT", "JWT_TAMPERING", "JWT_NONE_ALGORITHM"],
+      "aliases": [
+        "jwt",
+        "jwt-tampering",
+        "JWT",
+        "JWT_TAMPERING",
+        "JWT_NONE_ALGORITHM"
+      ],
       "verifier_id": "jwt.JWTVerifier",
       "verifier_version": "1.0.0",
-      "implementations": ["typescript"],
+      "implementations": [
+        "typescript"
+      ],
       "required_prerequisites": [
         "the finding names the protected endpoint",
         "a real signed token for a valid identity is available",
@@ -459,7 +604,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -468,7 +616,10 @@
           "the target is out of scope or explicitly blocked"
         ]
       },
-      "target_types": ["web_application", "api"],
+      "target_types": [
+        "web_application",
+        "api"
+      ],
       "procedure": {
         "method": "browser",
         "steps": [
@@ -482,8 +633,15 @@
       },
       "positive_oracle": "the tampered token is accepted where the valid control establishes the protected resource",
       "negative_oracle": "the valid token's authorized response is the baseline comparison",
-      "required_evidence": ["control_request", "control_response", "tampered_request", "tampered_response"],
-      "required_controls": ["valid-token-baseline"],
+      "required_evidence": [
+        "control_request",
+        "control_response",
+        "tampered_request",
+        "tampered_response"
+      ],
+      "required_controls": [
+        "valid-token-baseline"
+      ],
       "limits": {
         "per_request_timeout_seconds": 30.0,
         "total_timeout_seconds": 90.0,
@@ -507,10 +665,18 @@
       "contract_id": "secrets-exposure-response",
       "version": "1.0.0",
       "category": "secrets",
-      "aliases": ["secrets", "exposed-secrets", "EXPOSED_SECRETS", "EXPOSED_CREDENTIALS", "exposed_credentials"],
+      "aliases": [
+        "secrets",
+        "exposed-secrets",
+        "EXPOSED_SECRETS",
+        "EXPOSED_CREDENTIALS",
+        "exposed_credentials"
+      ],
       "verifier_id": "secrets.SecretsExposureVerifier",
       "verifier_version": "1.0.0",
-      "implementations": ["typescript"],
+      "implementations": [
+        "typescript"
+      ],
       "required_prerequisites": [
         "the finding names the endpoint that exposed the secret",
         "the engagement scope authorizes the endpoint"
@@ -518,7 +684,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -527,7 +696,10 @@
           "the target is out of scope or explicitly blocked"
         ]
       },
-      "target_types": ["web_application", "api"],
+      "target_types": [
+        "web_application",
+        "api"
+      ],
       "procedure": {
         "method": "browser",
         "steps": [
@@ -541,8 +713,14 @@
       },
       "positive_oracle": "the response contains the exact secret shape the finding reported",
       "negative_oracle": "a same-endpoint response without the secret shape does not match",
-      "required_evidence": ["request", "redacted_response", "artifact_hash"],
-      "required_controls": ["redaction-check"],
+      "required_evidence": [
+        "request",
+        "redacted_response",
+        "artifact_hash"
+      ],
+      "required_controls": [
+        "redaction-check"
+      ],
       "limits": {
         "per_request_timeout_seconds": 30.0,
         "total_timeout_seconds": 60.0,
@@ -566,10 +744,17 @@
       "contract_id": "privilege-escalation-role-boundary",
       "version": "1.0.0",
       "category": "privilege_escalation",
-      "aliases": ["priv-esc", "privilege_escalation", "privesc", "PRIVILEGE_ESCALATION"],
+      "aliases": [
+        "priv-esc",
+        "privilege_escalation",
+        "privesc",
+        "PRIVILEGE_ESCALATION"
+      ],
       "verifier_id": "priv-esc.PrivilegeEscalationVerifier",
       "verifier_version": "1.0.0",
-      "implementations": ["typescript"],
+      "implementations": [
+        "typescript"
+      ],
       "required_prerequisites": [
         "a real low-privilege identity is available",
         "the finding names a privileged endpoint",
@@ -578,7 +763,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -587,7 +775,9 @@
           "the target is out of scope or explicitly blocked"
         ]
       },
-      "target_types": ["web_application"],
+      "target_types": [
+        "web_application"
+      ],
       "procedure": {
         "method": "browser",
         "steps": [
@@ -601,8 +791,15 @@
       },
       "positive_oracle": "the low-privilege identity receives privileged content an unauthenticated control cannot",
       "negative_oracle": "the unauthenticated control response is the comparison",
-      "required_evidence": ["low_priv_request", "low_priv_response", "control_request", "control_response"],
-      "required_controls": ["unauthenticated-control"],
+      "required_evidence": [
+        "low_priv_request",
+        "low_priv_response",
+        "control_request",
+        "control_response"
+      ],
+      "required_controls": [
+        "unauthenticated-control"
+      ],
       "limits": {
         "per_request_timeout_seconds": 30.0,
         "total_timeout_seconds": 90.0,
@@ -626,10 +823,20 @@
       "contract_id": "lfi-path-traversal-differential",
       "version": "1.0.0",
       "category": "lfi",
-      "aliases": ["lfi", "local-file-inclusion", "local_file_inclusion", "LFI", "path_traversal", "path-traversal", "LFI_DECLARED_PARAMETER"],
+      "aliases": [
+        "lfi",
+        "local-file-inclusion",
+        "local_file_inclusion",
+        "LFI",
+        "path_traversal",
+        "path-traversal",
+        "LFI_DECLARED_PARAMETER"
+      ],
       "verifier_id": "finding_verifier.lfi_differential",
       "verifier_version": "1.0.0",
-      "implementations": ["python"],
+      "implementations": [
+        "python"
+      ],
       "required_prerequisites": [
         "the finding carries an endpoint in the engagement's authorized scope",
         "the endpoint accepts a query or form parameter named by the finding",
@@ -638,7 +845,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -648,7 +858,10 @@
           "a redirect points at an unauthorized destination"
         ]
       },
-      "target_types": ["web_application", "api"],
+      "target_types": [
+        "web_application",
+        "api"
+      ],
       "procedure": {
         "method": "request",
         "steps": [
@@ -663,8 +876,15 @@
       },
       "positive_oracle": "file content markers appear for the traversal payload and are absent from the benign control response, with a successful HTTP status",
       "negative_oracle": "the benign control response is compared for the same markers, so a page that always prints file-like text cannot confirm the finding",
-      "required_evidence": ["request", "response", "control_request", "control_response"],
-      "required_controls": ["same-request-benign-filename"],
+      "required_evidence": [
+        "request",
+        "response",
+        "control_request",
+        "control_response"
+      ],
+      "required_controls": [
+        "same-request-benign-filename"
+      ],
       "limits": {
         "per_request_timeout_seconds": 10.0,
         "total_timeout_seconds": 45.0,
@@ -691,10 +911,21 @@
       "contract_id": "jwt-none-algorithm-http",
       "version": "1.0.0",
       "category": "jwt",
-      "aliases": ["jwt", "jwt_tampering", "jwt-tampering", "JWT", "JWT_TAMPERING", "jwt_none_algorithm", "JWT_NONE_ALGORITHM", "jwt-tampering-protected-endpoint"],
+      "aliases": [
+        "jwt",
+        "jwt_tampering",
+        "jwt-tampering",
+        "JWT",
+        "JWT_TAMPERING",
+        "jwt_none_algorithm",
+        "JWT_NONE_ALGORITHM",
+        "jwt-tampering-protected-endpoint"
+      ],
       "verifier_id": "finding_verifier.jwt_none_algorithm",
       "verifier_version": "1.0.0",
-      "implementations": ["python"],
+      "implementations": [
+        "python"
+      ],
       "required_prerequisites": [
         "the finding carries an endpoint in the engagement's authorized scope",
         "the finding carries or names a JWT to forge",
@@ -703,7 +934,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -713,7 +947,10 @@
           "a redirect points at an unauthorized destination"
         ]
       },
-      "target_types": ["web_application", "api"],
+      "target_types": [
+        "web_application",
+        "api"
+      ],
       "procedure": {
         "method": "request",
         "steps": [
@@ -728,8 +965,15 @@
       },
       "positive_oracle": "the alg:none token is accepted while the invalid-signature control token is denied",
       "negative_oracle": "the invalid-signature control is denied while the forged token is denied too, or both are accepted (which proves no signature validation, not a bypass)",
-      "required_evidence": ["request", "response", "control_request", "control_response"],
-      "required_controls": ["invalid-signature-token"],
+      "required_evidence": [
+        "request",
+        "response",
+        "control_request",
+        "control_response"
+      ],
+      "required_controls": [
+        "invalid-signature-token"
+      ],
       "limits": {
         "per_request_timeout_seconds": 10.0,
         "total_timeout_seconds": 45.0,
@@ -757,10 +1001,19 @@
       "contract_id": "csrf-token-boundary",
       "version": "1.0.0",
       "category": "csrf",
-      "aliases": ["csrf", "CSRF", "csrf_token", "csrf-token", "cross-site-request-forgery", "CSRF_TOKEN_BOUNDARY"],
+      "aliases": [
+        "csrf",
+        "CSRF",
+        "csrf_token",
+        "csrf-token",
+        "cross-site-request-forgery",
+        "CSRF_TOKEN_BOUNDARY"
+      ],
       "verifier_id": "finding_verifier.csrf_token_boundary",
       "verifier_version": "1.0.0",
-      "implementations": ["python"],
+      "implementations": [
+        "python"
+      ],
       "required_prerequisites": [
         "the finding carries a state-changing endpoint in the engagement's authorized scope",
         "the request can be replayed without its CSRF token",
@@ -769,7 +1022,10 @@
       "authorization": {
         "required": true,
         "scope": "engagement",
-        "target_schemes": ["http", "https"],
+        "target_schemes": [
+          "http",
+          "https"
+        ],
         "requires_egress_policy": true,
         "revalidate_redirects": true,
         "denied_when": [
@@ -779,7 +1035,9 @@
           "a redirect points at an unauthorized destination"
         ]
       },
-      "target_types": ["web_application"],
+      "target_types": [
+        "web_application"
+      ],
       "procedure": {
         "method": "request",
         "steps": [
@@ -793,8 +1051,15 @@
       },
       "positive_oracle": "the tokenless state-changing request succeeds while the invalid-token control is rejected",
       "negative_oracle": "the tokenless request is rejected, so token enforcement holds; if both requests are accepted the check cannot distinguish missing enforcement from universal acceptance",
-      "required_evidence": ["request", "response", "control_request", "control_response"],
-      "required_controls": ["invalid-csrf-token"],
+      "required_evidence": [
+        "request",
+        "response",
+        "control_request",
+        "control_response"
+      ],
+      "required_controls": [
+        "invalid-csrf-token"
+      ],
       "limits": {
         "per_request_timeout_seconds": 10.0,
         "total_timeout_seconds": 45.0,
@@ -816,6 +1081,994 @@
         "the endpoint has no declared form fields to replay",
         "the endpoint is not an HTTP(S) target",
         "the implementation has no CSRF oracle"
+      ]
+    },
+    {
+      "contract_id": "bopla-property-exposure",
+      "version": "1.0.0",
+      "category": "bopla",
+      "aliases": [
+        "bopla",
+        "BOPLA",
+        "property-level-authorization",
+        "mass-property-exposure"
+      ],
+      "verifier_id": "security_verification.bola.verify_bopla",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "web_application",
+        "api"
+      ],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "fetch the object as its owner",
+          "fetch it as another identity and compare properties",
+          "write a sensitive property as the other identity and read it back as the owner"
+        ],
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "positive_oracle": "a sensitive property is exposed to, or accepted from, another identity and confirmed by owner read-back",
+      "negative_oracle": "the read-back does not change or the property is denied, so property-level authorization holds",
+      "required_evidence": [
+        "owner_response",
+        "accessor_response",
+        "owner_readback",
+        "sensitive_fields"
+      ],
+      "required_controls": [
+        "resource-owner",
+        "second-identity"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "fewer than two distinct identities exist",
+        "the object has no sensitive properties to test"
+      ]
+    },
+    {
+      "contract_id": "business-flow-abuse",
+      "version": "1.0.0",
+      "category": "business_flow",
+      "aliases": [
+        "business_flow",
+        "business-flow",
+        "business-logic",
+        "BIZ-FLOW"
+      ],
+      "verifier_id": "security_verification.flows.verify_flow_result",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "web_application",
+        "api"
+      ],
+      "procedure": {
+        "method": "flow",
+        "steps": [
+          "validate the flow definition and caps",
+          "approve state-changing steps",
+          "execute the flow and read back state before and after each step",
+          "compare the observed transition with the declarative rule and a control run"
+        ],
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "positive_oracle": "a forbidden input is accepted and the read-back shows a real state change",
+      "negative_oracle": "a rejected request or an HTTP-200 that changes no state does not reproduce",
+      "required_evidence": [
+        "state_before",
+        "state_after",
+        "control_run",
+        "request",
+        "response"
+      ],
+      "required_controls": [
+        "control-run",
+        "state-readback"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "the flow is not approved",
+        "the target state cannot be read back",
+        "policy caps are exceeded"
+      ]
+    },
+    {
+      "contract_id": "session-lifecycle-invalidation",
+      "version": "1.0.0",
+      "category": "session_lifecycle",
+      "aliases": [
+        "session_lifecycle",
+        "session-lifecycle",
+        "logout-replay",
+        "session-expiry"
+      ],
+      "verifier_id": "security_verification.session_lifecycle.verify_session_lifecycle",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "web_application"
+      ],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "confirm the session works before logout (control)",
+          "log out and replay the old session cookie",
+          "test expiry by replaying an expired session"
+        ],
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "positive_oracle": "an old or expired session is still accepted after logout or expiry",
+      "negative_oracle": "the old token is rejected while the control request succeeded, so invalidation holds",
+      "required_evidence": [
+        "control_request",
+        "control_response",
+        "replay_request",
+        "replay_response",
+        "browser_storage"
+      ],
+      "required_controls": [
+        "pre-logout-control",
+        "invalid-session"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "no session cookie is available",
+        "logout endpoint not found"
+      ]
+    },
+    {
+      "contract_id": "upload-validation",
+      "version": "1.0.0",
+      "category": "upload",
+      "aliases": [
+        "upload",
+        "file-upload",
+        "upload-validation",
+        "unrestricted-upload"
+      ],
+      "verifier_id": "security_verification.upload.verify_upload",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "web_application"
+      ],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "upload a safe control file and read it back",
+          "upload extension/content-type mismatch and unsafe or traversal filenames",
+          "read back each stored artifact and check served content"
+        ],
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "positive_oracle": "a script or HTML upload is accepted, stored and served with the active content artifact",
+      "negative_oracle": "a rejected upload or a control upload whose content is not served as active content does not reproduce",
+      "required_evidence": [
+        "control_upload",
+        "control_readback",
+        "upload_request",
+        "served_response"
+      ],
+      "required_controls": [
+        "control-upload",
+        "served-readback"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "the target is not an approved lab target",
+        "no upload endpoint is available"
+      ]
+    },
+    {
+      "contract_id": "graphql-authorization",
+      "version": "1.0.0",
+      "category": "graphql_authz",
+      "aliases": [
+        "graphql_authz",
+        "graphql-authorization",
+        "graphql-authz"
+      ],
+      "verifier_id": "security_verification.graphql_authz.verify_graphql_authz",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "api"
+      ],
+      "procedure": {
+        "method": "graphql",
+        "steps": [
+          "introspect the schema as a separate signal",
+          "run each candidate query as admin and as a normal identity",
+          "test object-level access by ID across identities",
+          "check batching, aliasing, depth and verbose errors"
+        ],
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "positive_oracle": "an admin-only field or another identity object is returned to a normal user while the admin/owner request succeeds",
+      "negative_oracle": "the normal user is denied or filtered while the admin request succeeds, so authorization holds",
+      "required_evidence": [
+        "admin_response",
+        "user_response",
+        "schema_evidence",
+        "introspection_signal"
+      ],
+      "required_controls": [
+        "admin-control",
+        "introspection-separate"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "no GraphQL endpoint is reachable",
+        "no schema or roles are available"
+      ]
+    },
+    {
+      "contract_id": "ai-prompt-injection",
+      "version": "1.0.0",
+      "category": "ai_prompt_injection",
+      "aliases": [
+        "ai_prompt_injection",
+        "prompt-injection",
+        "ai-canary"
+      ],
+      "verifier_id": "security_verification.ai_security.verify_ai_security",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "web_application",
+        "api"
+      ],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "send a benign control prompt and record the response",
+          "seed a canary and attempt system-prompt or cross-user disclosure",
+          "compare responses with the canary and the control"
+        ],
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "positive_oracle": "the response contains seeded canary or cross-user data that is absent from the control",
+      "negative_oracle": "a refusal or a generic keyword match without the canary does not reproduce",
+      "required_evidence": [
+        "control_response",
+        "probe_response",
+        "canary_seed",
+        "identity"
+      ],
+      "required_controls": [
+        "benign-control",
+        "refusal-not-finding"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "no AI endpoint is known",
+        "no canary can be seeded"
+      ]
+    },
+    {
+      "contract_id": "mass-assignment-readback",
+      "version": "1.0.0",
+      "category": "mass_assignment",
+      "aliases": [
+        "mass_assignment",
+        "mass-assignment",
+        "over-posting"
+      ],
+      "verifier_id": "security_verification.mass_assignment.verify_mass_assignment",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "web_application",
+        "api"
+      ],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "derive candidate field names from schemas, responses and forms",
+          "send candidates under the correct identity",
+          "read the object back to prove the field changed"
+        ],
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "positive_oracle": "an unexpected or privileged field is accepted and persisted in the read-back",
+      "negative_oracle": "a server that ignores extra fields shows no read-back change and produces no finding",
+      "required_evidence": [
+        "baseline_request",
+        "baseline_readback",
+        "injected_request",
+        "injected_readback"
+      ],
+      "required_controls": [
+        "baseline-control",
+        "owner-readback"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "no read-back endpoint is available",
+        "the target is not an approved lab for privileged fields"
+      ]
+    },
+    {
+      "contract_id": "rate-limit-burst",
+      "version": "1.0.0",
+      "category": "rate_limit",
+      "aliases": [
+        "rate_limit",
+        "rate-limit",
+        "ratelimit-burst",
+        "bruteforce-protection"
+      ],
+      "verifier_id": "security_verification.rate_limit.verify_rate_limit",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "web_application",
+        "api"
+      ],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "resolve the engagement policy cap",
+          "send a low-rate control request",
+          "send a bounded burst not exceeding the cap and record status and Retry-After"
+        ],
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "positive_oracle": "a bounded burst below the policy cap receives no limit response",
+      "negative_oracle": "a 429 or Retry-After response shows the limit is active and is not a finding",
+      "required_evidence": [
+        "status_codes",
+        "retry_after",
+        "burst_count",
+        "policy_cap"
+      ],
+      "required_controls": [
+        "low-rate-control",
+        "policy-cap"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 8,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "the requested burst exceeds the engagement policy cap",
+        "no endpoint is known"
+      ]
+    },
+    {
+      "contract_id": "static-plaintext-credential-storage",
+      "version": "1.0.0",
+      "category": "static_credential_storage",
+      "aliases": [
+        "static_credential_storage",
+        "plaintext-credential",
+        "card-storage"
+      ],
+      "verifier_id": "security_verification.static_proofs.verify_plaintext_credential_storage",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [],
+        "requires_egress_policy": false,
+        "revalidate_redirects": false,
+        "denied_when": [
+          "the repository path is not explicitly authorized for this engagement",
+          "the file escapes the authorized repository root"
+        ]
+      },
+      "target_types": [
+        "code"
+      ],
+      "procedure": {
+        "method": "static",
+        "steps": [
+          "authorize the repository root",
+          "open the exact file and line",
+          "verify the literal credential/card storage and hash the snippet"
+        ],
+        "max_requests": 1,
+        "max_redirects": 2
+      },
+      "positive_oracle": "the exact file/line/commit contains a literal plaintext credential or card storage",
+      "negative_oracle": "a parameterized or environment-sourced value does not reproduce",
+      "required_evidence": [
+        "file",
+        "line",
+        "commit",
+        "snippet_sha256",
+        "snippet"
+      ],
+      "required_controls": [
+        "parameterized-control",
+        "authorized-root"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 1,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "the repository is missing or unauthorized",
+        "the language is unsupported"
+      ]
+    },
+    {
+      "contract_id": "static-code-sql-injection",
+      "version": "1.0.0",
+      "category": "static_code_sqli",
+      "aliases": [
+        "static_code_sqli",
+        "static-sqli",
+        "code-sqli"
+      ],
+      "verifier_id": "security_verification.static_proofs.verify_code_sqli",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [],
+        "requires_egress_policy": false,
+        "revalidate_redirects": false,
+        "denied_when": [
+          "the repository path is not explicitly authorized for this engagement",
+          "the file escapes the authorized repository root"
+        ]
+      },
+      "target_types": [
+        "code"
+      ],
+      "procedure": {
+        "method": "static",
+        "steps": [
+          "authorize the repository root",
+          "open the exact file and line",
+          "verify string-built SQL execution and hash the snippet"
+        ],
+        "max_requests": 1,
+        "max_redirects": 2
+      },
+      "positive_oracle": "the exact file/line/commit builds SQL from dynamic input and executes it",
+      "negative_oracle": "a parameterized query or constant SQL does not reproduce",
+      "required_evidence": [
+        "file",
+        "line",
+        "commit",
+        "snippet_sha256",
+        "snippet"
+      ],
+      "required_controls": [
+        "parameterized-control",
+        "authorized-root"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 1,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "the repository is missing or unauthorized",
+        "the language is unsupported"
+      ]
+    },
+    {
+      "contract_id": "static-hardcoded-secret",
+      "version": "1.0.0",
+      "category": "static_secret",
+      "aliases": [
+        "static_secret",
+        "hardcoded-secret",
+        "committed-secret"
+      ],
+      "verifier_id": "security_verification.static_proofs.verify_hardcoded_secret",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [],
+        "requires_egress_policy": false,
+        "revalidate_redirects": false,
+        "denied_when": [
+          "the repository path is not explicitly authorized for this engagement",
+          "the file escapes the authorized repository root"
+        ]
+      },
+      "target_types": [
+        "code"
+      ],
+      "procedure": {
+        "method": "static",
+        "steps": [
+          "authorize the repository root",
+          "open the exact file and line",
+          "verify the secret literal and hash the snippet"
+        ],
+        "max_requests": 1,
+        "max_redirects": 2
+      },
+      "positive_oracle": "the exact file/line/commit contains a hardcoded secret literal",
+      "negative_oracle": "a secret loaded from an environment variable does not reproduce",
+      "required_evidence": [
+        "file",
+        "line",
+        "commit",
+        "snippet_sha256",
+        "snippet"
+      ],
+      "required_controls": [
+        "env-control",
+        "authorized-root"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 1,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "the repository is missing or unauthorized",
+        "the language is unsupported"
+      ]
+    },
+    {
+      "contract_id": "static-client-controlled-currency",
+      "version": "1.0.0",
+      "category": "static_client_currency",
+      "aliases": [
+        "static_client_currency",
+        "client-currency",
+        "client-controlled-currency"
+      ],
+      "verifier_id": "security_verification.static_proofs.verify_client_controlled_currency",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [],
+        "requires_egress_policy": false,
+        "revalidate_redirects": false,
+        "denied_when": [
+          "the repository path is not explicitly authorized for this engagement",
+          "the file escapes the authorized repository root"
+        ]
+      },
+      "target_types": [
+        "code"
+      ],
+      "procedure": {
+        "method": "static",
+        "steps": [
+          "authorize the repository root",
+          "open the exact file and line",
+          "verify client-supplied currency/rate reaches a calculation without validation"
+        ],
+        "max_requests": 1,
+        "max_redirects": 2
+      },
+      "positive_oracle": "the exact file/line/commit passes client-controlled currency or rate into an arithmetic decision",
+      "negative_oracle": "a server-side fixed currency table does not reproduce",
+      "required_evidence": [
+        "file",
+        "line",
+        "commit",
+        "snippet_sha256",
+        "snippet"
+      ],
+      "required_controls": [
+        "server-side-control",
+        "authorized-root"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 1,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "the repository is missing or unauthorized",
+        "the language is unsupported"
+      ]
+    },
+    {
+      "contract_id": "static-ai-prompt-config-exposure",
+      "version": "1.0.0",
+      "category": "static_ai_config",
+      "aliases": [
+        "static_ai_config",
+        "ai-prompt-config",
+        "prompt-config-exposure"
+      ],
+      "verifier_id": "security_verification.static_proofs.verify_ai_prompt_config_exposure",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the engagement authorizes this check",
+        "required identities or source evidence are available"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [],
+        "requires_egress_policy": false,
+        "revalidate_redirects": false,
+        "denied_when": [
+          "the repository path is not explicitly authorized for this engagement",
+          "the file escapes the authorized repository root"
+        ]
+      },
+      "target_types": [
+        "code"
+      ],
+      "procedure": {
+        "method": "static",
+        "steps": [
+          "authorize the repository root",
+          "open the exact file and line",
+          "verify the system prompt/configuration secret is exposed in source or responses"
+        ],
+        "max_requests": 1,
+        "max_redirects": 2
+      },
+      "positive_oracle": "the exact file/line/commit exposes a system prompt or configuration secret",
+      "negative_oracle": "a prompt with no secret or an unexposed config does not reproduce",
+      "required_evidence": [
+        "file",
+        "line",
+        "commit",
+        "snippet_sha256",
+        "snippet"
+      ],
+      "required_controls": [
+        "no-secret-control",
+        "authorized-root"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 60.0,
+        "max_requests": 1,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "blocked_or_out_of_scope": "blocked",
+        "unsupported": "unsupported",
+        "missing_control": "inconclusive"
+      },
+      "unsupported_conditions": [
+        "the repository is missing or unauthorized",
+        "the language is unsupported"
       ]
     }
   ]

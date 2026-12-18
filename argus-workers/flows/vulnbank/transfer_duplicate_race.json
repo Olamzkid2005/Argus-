@@ -1,0 +1,55 @@
+{
+  "control": {
+    "kind": "read-only baseline",
+    "readback": "accounts.alice.balance"
+  },
+  "description": "Concurrent duplicate transfers must not double-spend the account.",
+  "expected_rule": "Concurrent duplicate transfers must not double-spend the account.",
+  "id": "transfer-duplicate-race",
+  "identities": {
+    "alice": "alice@test.com",
+    "bob": "bob@test.com"
+  },
+  "lab_only": true,
+  "limits": {
+    "max_amount_cents": 1000000,
+    "max_attempts": 2,
+    "max_parallel": 2,
+    "max_requests": 24
+  },
+  "name": "Duplicate transfer race",
+  "regression_item_id": "VB-RACE-001",
+  "steps": [
+    {
+      "concurrency": 2,
+      "identity": "alice",
+      "name": "duplicate-transfer",
+      "readback": {
+        "identity": "alice",
+        "json_path": "balance",
+        "method": "GET",
+        "path": "/api/account/alice"
+      },
+      "request": {
+        "json": {
+          "amount": 1000,
+          "currency": "NGN",
+          "from": "alice",
+          "to": "bob"
+        },
+        "method": "POST",
+        "path": "/api/transfer"
+      },
+      "rule": {
+        "accepted_statuses": [
+          200,
+          201,
+          202,
+          204
+        ],
+        "kind": "forbidden_transition",
+        "state_change_required": true
+      }
+    }
+  ]
+}

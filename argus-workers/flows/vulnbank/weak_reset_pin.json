@@ -1,0 +1,48 @@
+{
+  "control": {
+    "kind": "read-only baseline",
+    "readback": "accounts.alice.balance"
+  },
+  "description": "Reset PIN must not be leaked in the response and must not use a tiny keyspace.",
+  "expected_rule": "Reset PIN must not be leaked in the response and must not use a tiny keyspace.",
+  "id": "weak-reset-pin",
+  "identities": {
+    "alice": "alice@test.com",
+    "bob": "bob@test.com"
+  },
+  "lab_only": true,
+  "limits": {
+    "max_amount_cents": 1000000,
+    "max_attempts": 4,
+    "max_parallel": 2,
+    "max_requests": 24
+  },
+  "name": "Weak password reset PIN",
+  "regression_item_id": "VB-RESET-002",
+  "steps": [
+    {
+      "identity": "alice",
+      "name": "forgot-password",
+      "readback": {
+        "identity": "alice",
+        "json_path": "leaked",
+        "method": "GET",
+        "path": "/api/v1/forgot-password/status"
+      },
+      "request": {
+        "json": {
+          "email": "alice@test.com"
+        },
+        "method": "POST",
+        "path": "/api/v1/forgot-password"
+      },
+      "rule": {
+        "accepted_statuses": [
+          200
+        ],
+        "kind": "forbidden_transition",
+        "state_change_required": true
+      }
+    }
+  ]
+}

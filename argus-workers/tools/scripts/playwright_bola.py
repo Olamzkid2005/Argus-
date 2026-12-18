@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""BOLA detection via Playwright. Called as a subprocess by MCP server."""
+"""LEGACY BOLA detection via Playwright (W2.3).
+
+Kept for compatibility only. The unified cross-account engine in
+``security_verification.bola`` is the authoritative path; this script no longer
+reports a finding from a bare HTTP 200. It logs in as both identities, compares
+the victim's own response, and only reports when the attacker's response
+actually contains the victim's data. Findings are marked legacy and must be
+re-verified by the unified engine.
+"""
 
 import argparse
 import json
 import sys
 
 from playwright.sync_api import sync_playwright
+
+LEGACY_PATH = True
 
 
 def _check_auth_success(page, target: str) -> bool:
@@ -55,6 +65,57 @@ def _check_auth_success(page, target: str) -> bool:
     return True
 
 
+def _contains_victim_data(body, victim_body, victim_username: str) -> bool:
+    """Confirm the attacker response carries the victim's own data."""
+    def _as_text(value) -> str:
+        if isinstance(value, str):
+            return value
+        try:
+            return json.dumps(value, sort_keys=True)
+        except Exception:
+            return str(value)
+
+    attacker_text = _as_text(body)
+    victim_text = _as_text(victim_body)
+    username = str(victim_username or "").lower()
+    if username and username.lower() in attacker_text.lower() and username.lower() in victim_text.lower():
+        return True
+    if isinstance(body, dict) and isinstance(victim_body, dict):
+        shared = set(body) & set(victim_body)
+        matching = [
+            key
+            for key in shared
+            if key.lower() not in {"id", "owner", "status"}
+            and body.get(key) not in (None, "")
+            and body.get(key) == victim_body.get(key)
+        ]
+        return bool(matching)
+    return bool(attacker_text and attacker_text == victim_text and victim_text)
+
+
+def _login_and_fetch(browser, target, creds, resource_url, username_selector, password_selector, submit_selector):
+    context = browser.new_context()
+    page = context.new_page()
+    page.goto(f"{target}/login", timeout=30000, wait_until="networkidle")
+    page.fill(username_selector, creds["username"])
+    page.fill(password_selector, creds["password"])
+    page.click(submit_selector)
+    page.wait_for_load_state("networkidle")
+    if not _check_auth_success(page, target):
+        context.close()
+        return None
+    response = page.goto(resource_url, timeout=30000, wait_until="networkidle")
+    body = None
+    if response:
+        try:
+            body = response.json()
+        except Exception:
+            body = response.text() if response else ""
+    status = response.status if response else None
+    context.close()
+    return status, body
+
+
 def check_bola(
     target: str,
     attacker: dict,
@@ -67,44 +128,59 @@ def check_bola(
     findings: list[dict] = []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
-        context = browser.new_context()
-
-        page = context.new_page()
-        page.goto(f"{target}/login", timeout=30000, wait_until="networkidle")
-        page.fill(username_selector, attacker["username"])
-        page.fill(password_selector, attacker["password"])
-        page.click(submit_selector)
-        page.wait_for_load_state("networkidle")
-
-        if not _check_auth_success(page, target):
-            browser.close()
-            return findings
-
         resource_url = f"{target}{resource_pattern.format(username=victim['username'])}"
-        response = page.goto(resource_url, timeout=30000, wait_until="networkidle")
-        if response and response.status == 200:
-            try:
-                body = response.json()
-            except Exception:
-                body = response.text() if response else ""
-            findings.append(
-                {
-                    "title": "BOLA: Unauthorized Access to Victim Resource",
-                    "severity": 4,
-                    "confidence": 5,
-                    "description": f"Attacker accessed {victim['username']}'s details without authorization",
-                    "tool": "playwright-bola",
-                    "evidence": [
-                        {
-                            "type": "http",
-                            "content": json.dumps(body, indent=2)
-                            if isinstance(body, dict)
-                            else body,
-                        }
-                    ],
-                }
-            )
-
+        # Control: the owner's own response establishes what the data is.
+        owner = _login_and_fetch(
+            browser, target, victim, resource_url,
+            username_selector, password_selector, submit_selector,
+        )
+        attacker_result = _login_and_fetch(
+            browser, target, attacker, f"{target}/api/me",
+            username_selector, password_selector, submit_selector,
+        )
+        if attacker_result is not None:
+            # Reuse the attacker's session to request the victim resource.
+            context = browser.new_context()
+            page = context.new_page()
+            page.goto(f"{target}/login", timeout=30000, wait_until="networkidle")
+            page.fill(username_selector, attacker["username"])
+            page.fill(password_selector, attacker["password"])
+            page.click(submit_selector)
+            page.wait_for_load_state("networkidle")
+            if _check_auth_success(page, target):
+                response = page.goto(resource_url, timeout=30000, wait_until="networkidle")
+                if response and response.status == 200 and owner is not None:
+                    try:
+                        body = response.json()
+                    except Exception:
+                        body = response.text() if response else ""
+                    owner_status, owner_body = owner
+                    if owner_status == 200 and _contains_victim_data(
+                        body, owner_body, victim.get("username", "")
+                    ):
+                        findings.append(
+                            {
+                                "title": "Legacy BOLA candidate: attacker received victim data",
+                                "severity": 4,
+                                "confidence": 4,
+                                "legacy": True,
+                                "requires_verification": True,
+                                "description": (
+                                    f"Attacker response matched {victim['username']}'s own "
+                                    "response; re-verify with the unified BOLA engine"
+                                ),
+                                "tool": "playwright-bola",
+                                "evidence": [
+                                    {
+                                        "type": "http",
+                                        "content": json.dumps(body, indent=2)
+                                        if isinstance(body, dict)
+                                        else body,
+                                    }
+                                ],
+                            }
+                        )
+            context.close()
         browser.close()
     return findings
 
