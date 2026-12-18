@@ -134,8 +134,8 @@ def test_flow_templates_validate_and_dry_run_against_lab_target():
 def test_negative_transfer_produces_finding_with_before_after_and_evidence_file():
     target = fixture_url("banking-lab")
     engagement_id = run_engagement.create_engagement(target)
-    approval = flows.approve_flow(engagement_id, "transfer-negative-amount", approved_by="operator-1", target=target)
     flow = _load_template("transfer_negative_amount.json")
+    approval = flows.approve_flow(engagement_id, flow, approved_by="operator-1", target=target)
     result = flows.run_flow(
         flow,
         target=target,
@@ -319,8 +319,8 @@ def test_state_changing_flow_without_approval_is_refused_and_lab_target_enforced
 def test_flow_result_feeds_regression_matrix(tmp_path):
     target = fixture_url("banking-lab")
     engagement_id = run_engagement.create_engagement(target)
-    approval = flows.approve_flow(engagement_id, "transfer-negative-amount", approved_by="operator-1", target=target)
     flow = _load_template("transfer_negative_amount.json")
+    approval = flows.approve_flow(engagement_id, flow, approved_by="operator-1", target=target)
     evidence_dir = tmp_path / "data" / "evidence" / engagement_id
     result = flows.run_flow(
         flow,
@@ -353,6 +353,7 @@ def test_persisted_approval_is_required_and_identity_sessions_are_resolved():
 
     target = fixture_url("banking-lab")
     engagement_id = run_engagement.create_engagement(target)
+    flows.approve_lab_target(engagement_id, target, approved_by="operator-1")
     flow = _blank_flow(id="persisted-approval", identities={"alice": "alice@test.com"})
     # An in-memory approval is not enough for an engagement-scoped flow.
     unrecorded = flows.run_flow(
@@ -367,7 +368,7 @@ def test_persisted_approval_is_required_and_identity_sessions_are_resolved():
     assert "not recorded" in unrecorded["blocked_reason"]
 
     flow_approval = flows.approve_flow(
-        engagement_id, flow["id"], approved_by="operator-1", target=target
+        engagement_id, flow, approved_by="operator-1", target=target
     )
     store = get_engagement_sessions(engagement_id)
     store.store(
@@ -429,6 +430,7 @@ def test_unapproved_loopback_is_not_lab_target_and_control_cleanup_execute():
         identities=FLOW_IDENTITY_HEADERS,
         guard=_guard(target),
         approval={"approved_by": "operator-1", "target": target},
+        lab_targets=[target],
     )
     assert result["control_run"]["executed"] is True
     assert result["control_run"]["baseline_readable"] is True
@@ -458,6 +460,7 @@ def test_bounded_sampling_and_unsupported_flow_results():
         identities=FLOW_IDENTITY_HEADERS,
         guard=_guard(target),
         approval={"approved_by": "operator-1", "target": target},
+        lab_targets=[target],
     )
     assert result["sampling"][0]["count"] == 2
     assert result["sampling"][0]["max_samples"] == 2
@@ -487,7 +490,7 @@ def test_all_vulnbank_templates_run_on_lab_fixture_and_feed_regression_matrix(tm
         req.post(f"{target}/api/reset", timeout=5)
         flow = json.loads(path.read_text(encoding="utf-8"))
         approval = flows.approve_flow(
-            engagement_id, flow["id"], approved_by="operator-1", target=target
+            engagement_id, flow, approved_by="operator-1", target=target
         )
         result = flows.run_flow(
             flow,
@@ -529,13 +532,13 @@ class _RecordingVerificationRepo:
 def test_flow_engine_attaches_findings_and_records_verification():
     target = fixture_url("banking-lab")
     engagement_id = run_engagement.create_engagement(target)
+    flow = _load_template("transfer_negative_amount.json")
     approval = flows.approve_flow(
         engagement_id,
-        "transfer-negative-amount",
+        flow,
         approved_by="operator-1",
         target=target,
     )
-    flow = _load_template("transfer_negative_amount.json")
     repo = _RecordingVerificationRepo()
     result = flows.run_flow(
         flow,

@@ -865,7 +865,11 @@ def resolve_flow_identities(
     authenticated session in the engagement store. Missing or expired sessions
     raise so the flow blocks instead of running anonymously.
     """
-    from agent.auth_sessions import AuthExpiredError, AuthSessionError, get_engagement_sessions
+    from agent.auth_sessions import (
+        AuthExpiredError,
+        AuthSessionError,
+        get_engagement_sessions,
+    )
 
     supplied = identities or {}
     resolved: dict[str, dict[str, str]] = {}
@@ -1243,7 +1247,6 @@ def run_flow(
     session = client
     max_requests = limits["max_requests"]
     deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
-    prior_readbacks: dict[tuple[str, str], Any] = {}
     attempts = 0
     variation_ctl = VariationController(max_attempts=limits["max_attempts"])
     evidence_bundle: dict[str, Any] = {
