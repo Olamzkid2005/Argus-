@@ -7,6 +7,10 @@
  * owner, owner response evidence and the other-identity access result.
  */
 
+import { readFileSync } from "fs"
+import { join } from "path"
+import { StoragePaths } from "../storage/paths"
+
 export interface MappedObject {
   endpoint: string
   method: string
@@ -92,4 +96,82 @@ export function objectsAccessedByOtherIdentity(
   return map.objects.filter(
     (item) => item.other_identity_access?.received_owner_data === true,
   )
+}
+
+/** Load the engagement-owned map from its persisted JSON file. */
+export function loadObjectMap(engagementId: string): EngagementObjectMap | null {
+  if (!engagementId.trim()) return null
+  const path = join(StoragePaths.engagementDir(engagementId), "object-map.json")
+  try {
+    return parseObjectMap(JSON.parse(readFileSync(path, "utf-8")))
+  } catch {
+    return null
+  }
+}
+
+/** Find the mapped runtime object matching an observed endpoint URL. */
+export function mappedObjectForEndpoint(
+  map: EngagementObjectMap,
+  endpoint: string,
+): MappedObject | null {
+  const normalize = (value: string): string => {
+    try {
+      const url = new URL(value, map.target || "http://localhost")
+      return `${url.origin}${url.pathname.replace(/\/+$/, "")}`
+    } catch {
+      return value.replace(/\/+$/, "")
+    }
+  }
+  const wanted = normalize(endpoint)
+  return (
+    map.objects.find((item) => normalize(item.endpoint) === wanted) ??
+    map.objects.find(
+      (item) =>
+        normalize(item.endpoint).startsWith(wanted) || wanted.startsWith(normalize(item.endpoint)),
+    ) ??
+    null
+  )
+}
+
+/** Resolve a role key in the credential map for a mapped owner/accessor identity. */
+export function roleForMappedIdentity(
+  roles: Record<string, { username?: string }>,
+  preferredRole: string,
+  identity: string,
+): string {
+  if (preferredRole && roles[preferredRole]) return preferredRole
+  const wanted = identity.trim().toLowerCase()
+  for (const [role, creds] of Object.entries(roles)) {
+    if (role.trim().toLowerCase() === wanted) return role
+    if ((creds.username ?? "").trim().toLowerCase() === wanted) return role
+  }
+  return preferredRole
+}
+
+/** Build the discovered-resource description for the TS object-access verifier. */
+export function resourceFromMappedObject(
+  map: EngagementObjectMap,
+  item: MappedObject,
+  roles: Record<string, { username?: string }> = {},
+): {
+  url: string
+  ownerRole: string
+  accessorRole: string
+  ownerMarker: string
+  source: "recon"
+  evidenceRef: string
+} {
+  const accessorRole = roleForMappedIdentity(
+    roles,
+    String(item.other_identity_access?.role ?? ""),
+    String(item.other_identity_access?.role ?? ""),
+  )
+  return {
+    url: item.endpoint,
+    ownerRole: roleForMappedIdentity(roles, item.role, item.owner),
+    accessorRole,
+    ownerMarker: item.owner,
+    source: "recon",
+    evidenceRef: `object-map:${map.engagement_id}:${item.endpoint}`,
+  }
 }

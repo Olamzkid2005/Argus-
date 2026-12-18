@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import {
+  mappedObjectForEndpoint,
   objectsAccessedByOtherIdentity,
   objectsOwnedBy,
   parseObjectMap,
+  resourceFromMappedObject,
 } from "../../../../src/argus/security/object-map"
 
 const sample = {
@@ -44,5 +46,20 @@ describe("shared object map", () => {
 
   test("rejects a map not tied to an engagement", () => {
     expect(() => parseObjectMap({ ...sample, engagement_id: "" })).toThrow()
+  })
+
+  test("resolves a mapped object into the shared BOLA resource shape", () => {
+    const map = parseObjectMap(sample)
+    const mapped = mappedObjectForEndpoint(map, "http://127.0.0.1:8000/api/data/1")
+    expect(mapped?.object_id).toBe("1")
+    const resource = resourceFromMappedObject(map, mapped!, {
+      bob: { username: "bob@test.com" },
+      alice: { username: "alice@test.com" },
+    })
+    expect(resource.url).toBe("http://127.0.0.1:8000/api/data/1")
+    expect(resource.ownerRole).toBe("bob")
+    expect(resource.ownerMarker).toBe("bob")
+    expect(resource.source).toBe("recon")
+    expect(resource.evidenceRef).toContain("object-map:ENG-w2")
   })
 })

@@ -162,6 +162,7 @@ def verify_bola(
     evidence_refs: list[str] = []
     control_refs: list[str] = []
     controls: dict[str, Any] = {}
+    anonymous_by_endpoint: dict[str, dict[str, Any]] = {}
     inconclusive = False
 
     if login_control is not None:
@@ -184,14 +185,21 @@ def verify_bola(
             object_results.append({"endpoint": mapped.endpoint, "status": "inconclusive", "reason": "missing identity"})
             continue
 
-        if index == 0:
-            controls["anonymous"] = _anonymous_control(guard, session, mapped.endpoint)
-            if controls["anonymous"].get("denied") is False:
+        anonymous = anonymous_by_endpoint.get(mapped.endpoint)
+        if anonymous is None:
+            anonymous = _anonymous_control(guard, session, mapped.endpoint)
+            anonymous_by_endpoint[mapped.endpoint] = anonymous
+            if index == 0:
+                controls["anonymous"] = anonymous
+            if anonymous.get("denied") is False:
                 # Anonymous access is itself unauthorized; still a control failure
                 # for the cross-identity oracle, recorded clearly.
                 controls["anonymous_denial_failed"] = True
-            elif controls["anonymous"].get("denied") is True:
+                anonymous["denied"] = None
+                anonymous["reason"] = "anonymous request was not denied"
+            elif anonymous.get("denied") is True:
                 control_refs.append("anonymous-denied")
+        controls["anonymous_by_endpoint"] = anonymous_by_endpoint
 
         try:
             owner = _owner_access(guard, session, mapped.endpoint, identities[owner_role])
@@ -345,6 +353,7 @@ def verify_bopla(
     client=None,
     allow_privileged: bool = False,
     max_fields: int = 5,
+    login_control: dict[str, Any] | None = None,
 ) -> Verdict:
     """Property-level checks in both directions: read exposure and write acceptance."""
     import requests
@@ -355,6 +364,16 @@ def verify_bopla(
     evidence_refs: list[str] = []
     control_refs: list[str] = []
     inconclusive = False
+    controls: dict[str, Any] = {}
+    anonymous_by_endpoint: dict[str, dict[str, Any]] = {}
+
+    if login_control is not None:
+        controls["wrong_password"] = login_control
+        if login_control.get("rejected") is False:
+            inconclusive = True
+            controls["wrong_password_invalid"] = True
+        else:
+            control_refs.append("wrong-password-rejected")
 
     for mapped in object_map.objects[:25]:
         if mapped.method.upper() not in DEFAULT_METHODS:
@@ -365,6 +384,20 @@ def verify_bopla(
             accessor_role = next((r for r in identities if r != owner_role), "")
         if not owner_role or not accessor_role:
             continue
+        anonymous = anonymous_by_endpoint.get(mapped.endpoint)
+        if anonymous is None:
+            anonymous = _anonymous_control(guard, session, mapped.endpoint)
+            anonymous_by_endpoint[mapped.endpoint] = anonymous
+            if anonymous.get("denied") is True:
+                control_refs.append("anonymous-denied")
+            elif anonymous.get("denied") is False:
+                controls["anonymous_denial_failed"] = True
+                anonymous["denied"] = None
+                anonymous["reason"] = "anonymous request was not denied"
+        controls["anonymous"] = anonymous_by_endpoint.get(
+            next(iter(anonymous_by_endpoint), ""), {}
+        )
+        controls["anonymous_by_endpoint"] = anonymous_by_endpoint
         # ── Read direction: does the other identity see sensitive properties? ──
         try:
             owner_resp = request(
@@ -400,6 +433,7 @@ def verify_bopla(
                     "accessor_identity": accessor_role,
                     "owner_response": response_snapshot(owner_resp, max_chars=400),
                     "accessor_response": response_snapshot(accessor_resp, max_chars=400),
+                    "controls": controls,
                 }
                 ref = evidence_digest(evidence)
                 evidence_refs.append(ref)
@@ -472,6 +506,7 @@ def verify_bopla(
                     "accessor_identity": accessor_role,
                     "accessor_response": response_snapshot(put_resp, max_chars=400),
                     "owner_readback": response_snapshot(readback, max_chars=400),
+                    "controls": controls,
                 }
                 ref = evidence_digest(evidence)
                 evidence_refs.append(ref)
@@ -496,7 +531,7 @@ def verify_bopla(
                     {"endpoint": mapped.endpoint, "direction": "write", "field": field, "status": "protected"}
                 )
 
-    evidence = {"objects": results}
+    evidence = {"objects": results, "controls": controls}
     if findings:
         sensitive = sorted({f for finding in findings for f in finding["evidence"].get("sensitive_fields", [])})
         return Verdict(

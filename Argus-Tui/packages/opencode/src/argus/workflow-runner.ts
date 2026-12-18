@@ -87,6 +87,11 @@ import {
   discoveredResourceForFinding,
   objectAccessPlan,
 } from "./browser/bola-plan"
+import {
+  loadObjectMap,
+  mappedObjectForEndpoint,
+  resourceFromMappedObject,
+} from "./security/object-map"
 import { PrivilegeEscalationVerifier } from "./browser/verifiers/priv-esc"
 import { SSRFVerifier } from "./browser/verifiers/ssrf"
 import { LFIVerifier } from "./browser/verifiers/lfi"
@@ -658,10 +663,13 @@ export class WorkflowRunner {
             // old code invented a "${username}_b" account with the same
             // password and guessed the path from the description; both are
             // refused by the plan rule now.
-            const plan = objectAccessPlan(
-              options?.credentialRoles ?? {},
-              discoveredResourceForFinding(finding, target),
-            )
+            const credentialRoles = options?.credentialRoles ?? {}
+            const objectMap = loadObjectMap(engagementId)
+            const mapped = objectMap ? mappedObjectForEndpoint(objectMap, finding.url ?? "") : null
+            const resource = mapped
+              ? resourceFromMappedObject(objectMap!, mapped, credentialRoles)
+              : discoveredResourceForFinding(finding, target)
+            const plan = objectAccessPlan(credentialRoles, resource)
             scenario = new BOLAVerifier(
               engine,
               target,

@@ -349,3 +349,88 @@ def test_cross_account_evidence_reaches_python_verification_record(pg_database):
     assert stored["proof_status"] == "reproduced"
     assert stored["contract_id"] == "bola-object-access"
     assert stored["verifier_id"] == contract.verifier_id
+
+
+def test_bopla_has_anonymous_and_wrong_password_controls_and_ts_consumer_is_wired():
+    target = fixture_url("w2-lab")
+    engagement_id = "ENG-w2-bopla-controls"
+    identities, guard, object_map = _build_map(target, engagement_id, max_requests=40)
+    control = wrong_password_control(
+        guard=guard,
+        login_url=f"{target}/login",
+        email="bob@test.com",
+        protected_url=f"{target}/api/me",
+    )
+    assert control["rejected"] is True
+    positive_map = type(object_map)(
+        engagement_id=engagement_id,
+        target=target,
+        objects=[
+            o
+            for o in object_map.objects
+            if o.endpoint.endswith("/api/data/1") or o.endpoint.endswith("/api/data/3")
+        ],
+    )
+    verdict = verify_bopla(
+        positive_map,
+        identities=identities,
+        guard=guard,
+        login_control=control,
+    )
+    assert verdict.findings
+    assert "anonymous-denied" in verdict.control_refs
+    assert "wrong-password-rejected" in verdict.control_refs
+    assert verdict.evidence["controls"]["anonymous_by_endpoint"]
+    for finding in verdict.findings:
+        assert finding["evidence"]["controls"]["wrong_password"]["rejected"] is True
+
+    # The TS runtime consumes the same persisted map in the object-access path.
+    ts_object_map = (
+        WORKERS.parent
+        / "Argus-Tui/packages/opencode/src/argus/security/object-map.ts"
+    ).read_text(encoding="utf-8")
+    ts_runner = (
+        WORKERS.parent
+        / "Argus-Tui/packages/opencode/src/argus/workflow-runner.ts"
+    ).read_text(encoding="utf-8")
+    assert "loadObjectMap" in ts_object_map
+    assert "resourceFromMappedObject" in ts_object_map
+    assert "mappedObjectForEndpoint" in ts_runner
+    assert "resourceFromMappedObject" in ts_runner
+
+
+def _fixture_login_session(target: str, email: str, password: str) -> requests.Session:
+    session = requests.Session()
+    page = session.get(f"{target}/login", timeout=8)
+    match = re.search(r'name="_token" type="hidden" value="([^"]+)"', page.text)
+    token = match.group(1) if match else ""
+    resp = session.post(
+        f"{target}/login",
+        data={"_token": token, "email": email, "password": password},
+        timeout=8,
+    )
+    assert resp.status_code < 400
+    return session
+
+
+def test_dual_auth_scanner_production_path_builds_and_saves_object_map():
+    from tools.dual_auth_scanner import DualAuthScanner
+
+    target = fixture_url("w2-lab")
+    engagement_id = "ENG-w2-scanner-map"
+    session_a = _fixture_login_session(target, "bob@test.com", "bob-pw-123")
+    session_b = _fixture_login_session(target, "alice@test.com", "alice-pw-123")
+    try:
+        object_map = DualAuthScanner.ensure_object_map(
+            engagement_id, target, session_a, session_b
+        )
+    finally:
+        session_a.close()
+        session_b.close()
+    assert object_map is not None
+    assert object_map_path(engagement_id).is_file()
+    loaded = load_object_map(engagement_id)
+    assert loaded is not None
+    endpoints = {item.endpoint for item in loaded.objects}
+    assert f"{target}/api/data/1" in endpoints
+    assert any(item.other_identity_access for item in loaded.objects)

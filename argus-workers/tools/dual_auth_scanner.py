@@ -261,6 +261,12 @@ class DualAuthScanner(AbstractTool):
                     logger.warning("User B authentication failed: %s", e)
 
                 if session_b:
+                    self.ensure_object_map(
+                        self.engagement_id,
+                        self.target_url,
+                        session_a,
+                        session_b,
+                    )
                     slog.tool_start("cross_account_access")
                     mapped = self._objects_from_map()
                     if mapped:
@@ -355,6 +361,80 @@ class DualAuthScanner(AbstractTool):
             return resp
         except (TimeoutError, RequestException, Timeout, ConnectionError, urllib3.exceptions.SSLError) as e:
             logger.debug("DualAuth request failed: %s", e)
+            return None
+
+    @staticmethod
+    def _session_identity_headers(session: requests.Session) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        try:
+            authorization = session.headers.get("Authorization") or session.headers.get(
+                "authorization"
+            )
+            if authorization:
+                headers["Authorization"] = str(authorization)
+        except Exception:  # noqa: BLE001 - a session without headers is valid
+            pass
+        try:
+            cookie = "; ".join(f"{item.name}={item.value}" for item in session.cookies)
+            if cookie:
+                headers["Cookie"] = cookie
+        except Exception:  # noqa: BLE001 - a session without cookies is valid
+            pass
+        return headers
+
+    @classmethod
+    def ensure_object_map(
+        cls,
+        engagement_id: str,
+        target: str,
+        session_a: requests.Session | None,
+        session_b: requests.Session | None = None,
+    ):
+        """Build and persist the engagement object map (W2.2 production caller).
+
+        Only real ``requests.Session`` instances are used: unit tests and
+        callers without authenticated sessions never trigger discovery.
+        """
+        if not engagement_id or not target or session_a is None:
+            return None
+        if not isinstance(session_a, requests.Session):
+            return None
+        if session_b is not None and not isinstance(session_b, requests.Session):
+            session_b = None
+        try:
+            from security_verification.common import build_guard
+            from security_verification.object_map import (
+                discover_object_map,
+                load_object_map,
+            )
+
+            existing = load_object_map(engagement_id)
+            if existing is not None:
+                return existing
+            identities: dict[str, dict[str, str]] = {}
+            owner_headers = cls._session_identity_headers(session_a)
+            if owner_headers:
+                identities["user_a"] = owner_headers
+            if session_b is not None:
+                accessor_headers = cls._session_identity_headers(session_b)
+                if accessor_headers:
+                    identities["user_b"] = accessor_headers
+            if not identities:
+                return None
+            guard = build_guard(
+                engagement_id=engagement_id, allowed_targets=[target]
+            )
+            return discover_object_map(
+                engagement_id,
+                target,
+                identities,
+                client=session_a,
+                guard=guard,
+                max_requests=24,
+                persist=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - map discovery is best effort
+            logger.debug("Object map discovery failed: %s", type(exc).__name__)
             return None
 
     def _objects_from_map(self) -> dict[str, list[str]]:
