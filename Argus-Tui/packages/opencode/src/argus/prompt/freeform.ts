@@ -1,0 +1,48 @@
+/**
+ * Free-form (chat) guidance for Argus assessment sessions.
+ *
+ * The tool catalogue is generated data; listing the native tool names in the
+ * system prompt makes them discoverable at a glance instead of relying on the
+ * model to scan 85 tool schemas. The list is grouped by the registry's first
+ * declared phase and excludes command-only orchestration tools, exactly like
+ * the conversational tool registry.
+ */
+import { REGISTRY_TOOL_SPECS } from "@/tool/argus-tools.specs.generated"
+
+function toolCatalogue(): string {
+  const groups = new Map<string, string[]>()
+  for (const spec of REGISTRY_TOOL_SPECS) {
+    if (spec.commandOnly) continue
+    const phase = spec.phases?.[0] ?? "other"
+    const list = groups.get(phase) ?? []
+    list.push(spec.id)
+    groups.set(phase, list)
+  }
+  return [...groups.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([phase, ids]) => `- ${phase}: ${ids.sort().join(", ")}`)
+    .join("\n")
+}
+
+const CATALOGUE = toolCatalogue()
+
+export const ARGUS_FREEFORM_GUIDANCE = [
+  "## Argus free-form assessment mode",
+  "This is an authorised security assessment session. Stay strictly inside the engagement scope, cite an evidence artifact for every finding, and do not run destructive actions without explicit approval.",
+  "",
+  "### Native Argus security tools",
+  "In addition to shell/read/grep/glob/edit, you have first-class Argus scanner, recon, analysis, verification and reporting tools attached directly as tools. Call them by name like any other tool — do not wrap them in bash unless a task truly needs raw CLI composition.",
+  "Before starting security work on a target, and again after major findings or verification, call `argus-intelligence` with the target (and the user's objective if any). It returns the current SPEC objective coverage, outstanding objectives with usable tools, dual-graph assets/hypotheses, planner todos and suggested work items, and seeds `todowrite` with those suggestions.",
+  "Use `todowrite` to keep the session todo list aligned with the suggested items: mark items in_progress/completed as you work. Keep items short and report progress from evidence.",
+  "",
+  "SPEC objectives and dual-graph hypotheses are planning data only. They are not confirmed findings, never authorize actions outside engagement scope, and every finding still needs evidence plus verification. Prefer the dedicated native Argus tool when one fits the task; combine with bash/read when framing or parsing results.",
+  "",
+  "Available native Argus tools by phase:",
+  CATALOGUE,
+].join("\n")
+
+/** Guidance only in Argus assessment sessions; ordinary coding chat is unchanged. */
+export function argusFreeformPrompt(): string | undefined {
+  if (process.env.ARGUS_MODE !== "1") return undefined
+  return ARGUS_FREEFORM_GUIDANCE
+}

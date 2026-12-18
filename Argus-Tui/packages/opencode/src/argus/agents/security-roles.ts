@@ -128,6 +128,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Read-only reconnaissance subagent. Maps the in-scope attack surface with grep/glob/read, in-scope page fetches, and the passive recon tools (httpx, katana, whatweb, ...). Runs no state-modifying bash and never edits files.",
     permission: {
       "*": "deny",
+      "argus-intelligence": "allow",
       grep: "allow",
       glob: "allow",
       list: "allow",
@@ -144,6 +145,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Vulnerability scanning subagent. Calls the native scanner tools (nuclei, nmap, semgrep, ...) like any other tool, or drives scanner CLIs over bash, and reads their output. Bash is auto-allowed by design (plan Q-1); stay strictly inside the engagement scope and log every command.",
     permission: {
       "*": "deny",
+      "argus-intelligence": "allow",
       // Bash is allowed without an interactive approval for every command
       // pattern (plan Q-1). The native shell does not independently apply the
       // worker's target-scope validator to arbitrary command strings, so scope
@@ -166,6 +168,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Finding verification subagent. Calls the native scanner and verification tools (or re-runs the minimal request or command) behind a candidate finding and reports whether it reproduces. Never marks a finding confirmed without an attached evidence artifact.",
     permission: {
       "*": "deny",
+      "argus-intelligence": "allow",
       // Same qualification as vuln-scan: the shell is not a scope validator.
       // Re-running a command is gated by the engagement prompt, not by the
       // worker's target-scope enforcement.
@@ -186,6 +189,7 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       "Report-writing subagent. Turns verified findings into report sections. Writes only under the engagement evidence directory and reports/; every claim must cite an evidence file.",
     permission: {
       "*": "deny",
+      "argus-intelligence": "allow",
       read: "allow",
       grep: "allow",
       glob: "allow",

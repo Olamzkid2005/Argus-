@@ -18,13 +18,13 @@
  */
 
 import { execFileSync } from "child_process"
-import { mkdirSync, writeFileSync } from "fs"
+import { mkdirSync, readFileSync, writeFileSync } from "fs"
 import { homedir } from "os"
 import { join } from "path"
 
 import { PROJECT_ROOT } from "../shared/path"
 
-interface RunContext {
+export interface RunContext {
   target: string
   engagementId: string
 }
@@ -105,6 +105,46 @@ export function engagementForRun(target: unknown): string | undefined {
 /** The engagement this process already opened, if any. */
 export function currentEngagementId(): string | undefined {
   return (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim() || current?.engagementId || undefined
+}
+
+/**
+ * The engagement and target for this run, including the pointer written to
+ * disk for the CLI. Read-only: it never opens a new engagement and never
+ * fails; absent state simply returns undefined.
+ */
+export function currentRunContext(): RunContext | undefined {
+  const explicit = (process.env.ARGUS_ENGAGEMENT_ID ?? "").trim()
+  if (current && (!explicit || explicit === current.engagementId)) {
+    return { target: current.target, engagementId: explicit || current.engagementId }
+  }
+  if (explicit) {
+    // The id may have come from an earlier process; recover its target when
+    // the pointer file names the same engagement.
+    try {
+      const parsed = JSON.parse(readFileSync(runFile(), "utf-8")) as {
+        target?: unknown
+        engagementId?: unknown
+      }
+      const target = typeof parsed.target === "string" ? parsed.target.trim() : ""
+      const recorded = typeof parsed.engagementId === "string" ? parsed.engagementId.trim() : ""
+      return { target: recorded === explicit ? target : "", engagementId: explicit }
+    } catch {
+      return { target: "", engagementId: explicit }
+    }
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(runFile(), "utf-8")) as {
+      target?: unknown
+      engagementId?: unknown
+    }
+    const target = typeof parsed.target === "string" ? parsed.target.trim() : ""
+    const engagementId =
+      typeof parsed.engagementId === "string" ? parsed.engagementId.trim() : ""
+    if (target.length === 0 || engagementId.length === 0) return undefined
+    return { target, engagementId }
+  } catch {
+    return undefined
+  }
 }
 
 /** Test seam: forget the cached run so the next call creates a new one. */
