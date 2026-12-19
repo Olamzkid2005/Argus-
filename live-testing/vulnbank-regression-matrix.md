@@ -1,6 +1,6 @@
 # VulnBank Regression Matrix
 
-- Programme: `ARGUS-VULNBANK-REGRESSION`
+- Programme: `ARGUS-REGRESSION`
 - Status: **Initial baseline. All rows are Pending.**
 - Created: 2026-12-17
 - Checklist source: `live-testing/vulnbank-gap-checklist.json`

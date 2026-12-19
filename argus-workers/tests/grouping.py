@@ -143,6 +143,8 @@ EXPLICIT_GROUPS: dict[str, tuple[str, ...]] = {
     "test_w1_4_trust_chain.py": ("tools", "security", "integration"),
     "test_w2_authorization.py": ("tools", "security"),
     "test_w3_business_flows.py": ("tools", "security"),
+    "test_flows_cli.py": ("security", "tools"),
+    "test_regression_matrix.py": ("tools",),
     "test_w4_session_upload_csrf.py": ("tools", "security"),
     "test_w4_graphql_ai_mass_rate.py": ("tools", "security"),
     "test_w5_source.py": ("tools", "security"),
