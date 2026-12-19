@@ -39,6 +39,7 @@ export const SLASH_COMMANDS = new Set([
   "tools",
   "workflows",
   "config", "status",
+  "vulnbank",
   "help",
   "quit", "exit",
   "encryption", "encrypt",

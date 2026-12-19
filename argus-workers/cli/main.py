@@ -30,6 +30,7 @@ from cli.cmd import (
     trends,
     triage,
     verify,
+    vulnbank,
 )
 from cli.cmd import (
     list as list_cmd,
@@ -726,6 +727,89 @@ def build_parser() -> argparse.ArgumentParser:
             ),
         )
 
+    # argus vulnbank — W2/W3/W4/W6 operator surface (flows, provisioning, gates)
+    vulnbank_parser = subparsers.add_parser(
+        "vulnbank",
+        help="VulnBank gap-closure operations: flows, provisioning, approvals, gates",
+    )
+    vb_sub = vulnbank_parser.add_subparsers(dest="vulnbank_command")
+
+    vb_flows = vb_sub.add_parser("flows", help="List bundled flow templates")
+    vb_flows.add_argument("--json", action="store_true")
+
+    vb_flow_approve = vb_sub.add_parser(
+        "flow-approve", help="Record operator approval for a business flow"
+    )
+    vb_flow_approve.add_argument("engagement_id")
+    vb_flow_approve.add_argument("flow_id", help="Template id or JSON path")
+    vb_flow_approve.add_argument("--target", required=True)
+    vb_flow_approve.add_argument("--approved-by", required=True)
+    vb_flow_approve.add_argument("--reason", default="")
+
+    vb_flow_run = vb_sub.add_parser("flow-run", help="Run a business flow")
+    vb_flow_run.add_argument("engagement_id")
+    vb_flow_run.add_argument("flow_id", help="Template id or JSON path")
+    vb_flow_run.add_argument("--target", required=True)
+    vb_flow_run.add_argument(
+        "--identities", default="", help="JSON role->headers mapping"
+    )
+    vb_flow_run.add_argument("--dry-run", action="store_true")
+
+    vb_lab = vb_sub.add_parser(
+        "lab-approve", help="Approve a disposable lab target for flow runs"
+    )
+    vb_lab.add_argument("engagement_id")
+    vb_lab.add_argument("--target", required=True)
+    vb_lab.add_argument("--approved-by", required=True)
+    vb_lab.add_argument("--reason", default="")
+
+    vb_prov_enable = vb_sub.add_parser(
+        "provision-enable", help="Opt an engagement into automatic account provisioning"
+    )
+    vb_prov_enable.add_argument("engagement_id")
+    vb_prov_enable.add_argument("--disable", action="store_true")
+    vb_prov_enable.add_argument("--retention-days", type=int, default=7)
+    vb_prov_enable.add_argument("--max-accounts", type=int, default=2)
+
+    vb_prov_approve = vb_sub.add_parser(
+        "provision-approve", help="Approve privileged test-account creation"
+    )
+    vb_prov_approve.add_argument("engagement_id")
+    vb_prov_approve.add_argument("--approved-by", required=True)
+    vb_prov_approve.add_argument("--reason", default="")
+
+    vb_rate = vb_sub.add_parser(
+        "rate-limit-approve", help="Approve a controlled rate-limit burst"
+    )
+    vb_rate.add_argument("engagement_id")
+    vb_rate.add_argument("endpoint_class")
+    vb_rate.add_argument("--target", default="")
+    vb_rate.add_argument("--approved-by", required=True)
+    vb_rate.add_argument("--reason", default="")
+
+    vb_gate = vb_sub.add_parser(
+        "promotion-gate", help="Validate the W6.2 coverage promotion gate"
+    )
+    vb_gate.add_argument("--json", action="store_true")
+
+    vb_health = vb_sub.add_parser(
+        "health", help="Run the VulnBank five-level tool health check"
+    )
+    vb_health.add_argument("--results", default="")
+    vb_health.add_argument("--json", action="store_true")
+
+    vb_regress = vb_sub.add_parser(
+        "regression", help="Run the VulnBank regression matrix"
+    )
+    vb_regress.add_argument("--target", required=True)
+    vb_regress.add_argument("--checklist", default="")
+    vb_regress.add_argument("--records", default="")
+    vb_regress.add_argument("--engagement-id", default="")
+    vb_regress.add_argument("--matrix", default="")
+    vb_regress.add_argument("--health-records", default="")
+    vb_regress.add_argument("--dry-run", action="store_true")
+    vb_regress.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -768,6 +852,7 @@ def main() -> int:
         "memory-gc": memory_gc.cmd_memory_gc,
         "timeline": timeline.cmd_timeline,
         "spec": spec.cmd_spec,
+        "vulnbank": vulnbank.cmd_vulnbank,
     }
 
     cmd_fn = commands.get(args.command)
