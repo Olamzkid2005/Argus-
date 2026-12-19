@@ -298,14 +298,14 @@ const commands: ArgusTuiCommand[] = [
     },
   },
   {
-    name: "vulnbank",
-    title: "VulnBank operations",
+    name: "flows",
+    title: "Flow operations",
     description: "Approve/run business flows, provisioning, rate-limit bursts and gates",
-    slashes: ["vulnbank"],
+    slashes: ["flows"],
     needsTarget: false,
     handler: async (args = "") => {
-      const { vulnbankCommand } = await import("./commands/vulnbank")
-      return await vulnbankCommand(args)
+      const { flowsCommand } = await import("./commands/flows")
+      return await flowsCommand(args)
     },
   },
   {
@@ -434,7 +434,7 @@ const commands: ArgusTuiCommand[] = [
         `  /tools             ${all.find((c) => c.name === "tools")?.description ?? "Show MCP tools"}`,
         `  /workflows         ${all.find((c) => c.name === "workflows")?.description ?? "Show workflows"}`,
         `  /spec              ${all.find((c) => c.name === "spec")?.description ?? "Show SPEC experiences"}`,
-        `  /vulnbank          ${all.find((c) => c.name === "vulnbank")?.description ?? "VulnBank operations"}`,
+        `  /flows             ${all.find((c) => c.name === "flows")?.description ?? "Flow operations"}`,
         `  /verify <finding>  ${all.find((c) => c.name === "verify")?.description ?? "Browser verification"}`,
         `  /evidence          ${all.find((c) => c.name === "evidence")?.description ?? "Browse evidence"}`,
         "",

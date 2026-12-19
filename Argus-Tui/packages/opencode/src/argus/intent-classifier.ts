@@ -27,6 +27,8 @@ export type ClassifiedIntent =
  */
 export const SLASH_COMMANDS = new Set([
   "assess",
+  "blitz",
+  "stop",
   "doctor", "health",
   "recon",
   "verify",
@@ -38,8 +40,10 @@ export const SLASH_COMMANDS = new Set([
   "open",
   "tools",
   "workflows",
+  "spec",
+  "workspace",
   "config", "status",
-  "vulnbank",
+  "flows",
   "help",
   "quit", "exit",
   "encryption", "encrypt",

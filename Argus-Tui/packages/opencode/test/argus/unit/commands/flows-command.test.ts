@@ -1,20 +1,20 @@
 import { describe, expect, it } from "bun:test"
-import { setVulnbankExecutor, vulnbankCommand } from "../../../../src/argus/commands/vulnbank"
+import { setFlowsExecutor, flowsCommand } from "../../../../src/argus/commands/flows"
 
-describe("/vulnbank TUI command", () => {
+describe("/flows TUI command", () => {
   it("prints usage when called without arguments", async () => {
-    const output = await vulnbankCommand("")
-    expect(output).toContain("Usage: /vulnbank")
+    const output = await flowsCommand("")
+    expect(output).toContain("Usage: /flows")
   })
 
-  it("delegates to the Python vulnbank CLI with the same arguments", async () => {
+  it("delegates to the Python business-flows CLI with the same arguments", async () => {
     const calls: Array<{ python: string; args: string[] }> = []
-    setVulnbankExecutor(async (python: string, args: string[]) => {
+    setFlowsExecutor(async (python: string, args: string[]) => {
       calls.push({ python, args })
       return "ok\n"
     })
     try {
-      const output = await vulnbankCommand(
+      const output = await flowsCommand(
         "flow-approve eng-1 bill-history-bola --target https://lab.example --approved-by operator",
         "/venv/python"
       )
@@ -22,7 +22,7 @@ describe("/vulnbank TUI command", () => {
       expect(calls[0]?.args).toEqual([
         "-m",
         "cli.main",
-        "vulnbank",
+        "business-flows",
         "flow-approve",
         "eng-1",
         "bill-history-bola",
@@ -32,14 +32,14 @@ describe("/vulnbank TUI command", () => {
         "operator",
       ])
     } finally {
-      setVulnbankExecutor(undefined)
+      setFlowsExecutor(undefined)
     }
   })
 
   it("is registered as a TUI slash command", async () => {
     const { findArgusTuiCommand } = await import("../../../../src/argus/tui-commands")
-    const cmd = findArgusTuiCommand("vulnbank")
+    const cmd = findArgusTuiCommand("flows")
     expect(cmd).toBeDefined()
-    expect(cmd!.name).toBe("vulnbank")
+    expect(cmd!.name).toBe("flows")
   })
 })

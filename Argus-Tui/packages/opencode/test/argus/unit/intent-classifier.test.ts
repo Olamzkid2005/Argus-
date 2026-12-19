@@ -335,9 +335,9 @@ describe("classify — edge cases", () => {
 describe("SLASH_COMMANDS set", () => {
   test("contains all expected commands", () => {
     const expected = [
-      "assess", "doctor", "health", "recon", "verify",
+      "assess", "blitz", "stop", "doctor", "health", "recon", "verify",
       "report", "resume", "evidence", "findings", "engagements",
-      "tools", "workflows", "config", "status",
+      "tools", "workflows", "spec", "workspace", "config", "status", "flows",
     ]
     for (const cmd of expected) {
       expect(SLASH_COMMANDS.has(cmd)).toBe(true)
@@ -345,6 +345,6 @@ describe("SLASH_COMMANDS set", () => {
   })
 
   test("size matches expected count", () => {
-    expect(SLASH_COMMANDS.size).toBe(20)
+    expect(SLASH_COMMANDS.size).toBe(25)
   })
 })
