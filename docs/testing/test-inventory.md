@@ -12,7 +12,7 @@ hand: rerun the script after adding or moving tests.
 > no group and no count in this document. Their absence is by design, not an
 > oversight, and this document is not evidence for or against them.
 
-- Test modules on disk: **643**
+- Test modules on disk: **651**
 - Groups: **15**
 - Unclassified: **0**
 
@@ -23,16 +23,16 @@ to the module total.
 
 | Group | Modules | Make target | pytest marker |
 | --- | --- | --- | --- |
-| `orchestrator` | 95 | `make test-orchestrator` | `group_orchestrator` |
+| `orchestrator` | 101 | `make test-orchestrator` | `group_orchestrator` |
 | `agent` | 73 | `make test-agent` | `group_agent` |
 | `swarm` | 11 | `make test-swarm` | `group_swarm` |
-| `workers` | 88 | `make test-workers` | `group_workers` |
+| `workers` | 89 | `make test-workers` | `group_workers` |
 | `tools` | 140 | `make test-tools` | `group_tools` |
 | `mcp` | 28 | `make test-mcp` | `group_mcp` |
-| `database` | 59 | `make test-database` | `group_database` |
-| `intelligence` | 88 | `make test-intelligence` | `group_intelligence` |
+| `database` | 60 | `make test-database` | `group_database` |
+| `intelligence` | 89 | `make test-intelligence` | `group_intelligence` |
 | `recon` | 38 | `make test-recon` | `group_recon` |
-| `scanning` | 87 | `make test-scanning` | `group_scanning` |
+| `scanning` | 88 | `make test-scanning` | `group_scanning` |
 | `security` | 102 | `make test-security` | `group_security` |
 | `reporting` | 36 | `make test-reporting` | `group_reporting` |
 | `continuity` | 62 | `make test-continuity` | `group_continuity` |
@@ -92,6 +92,7 @@ to the module total.
 - `tests/test_fallback_target_propagation.py`
 - `tests/test_finding_persistence_service.py`
 - `tests/test_goal_semantics.py`
+- `tests/test_graph_m5_alignment.py`
 - `tests/test_graph_planner.py`
 - `tests/test_hypothesis_planning_bridge.py`
 - `tests/test_lifecycle_boundary.py`
@@ -129,10 +130,15 @@ to the module total.
 - `tests/test_shadow_mode.py`
 - `tests/test_source_validation_integrity.py`
 - `tests/test_spec_graph_activation.py`
+- `tests/test_stage_plan_contract.py`
 - `tests/test_steps.py`
 - `tests/test_target_profile_service.py`
 - `tests/test_test_grouping.py`
 - `tests/test_test_tooling.py`
+- `tests/test_todo_orchestration_wiring_gaps.py`
+- `tests/test_todo_planner.py`
+- `tests/test_todo_replanning.py`
+- `tests/test_todo_stage_gate.py`
 - `tests/test_validator.py`
 - `tests/test_verification_replanning.py`
 - `tests/test_wiring_logging.py`
@@ -269,6 +275,7 @@ to the module total.
 - `tests/test_execution_scope_authority.py`
 - `tests/test_fleet_pivot.py`
 - `tests/test_graph_ingestion.py`
+- `tests/test_graph_m5_alignment.py`
 - `tests/test_health_monitor.py`
 - `tests/test_health_monitor_db.py`
 - `tests/test_init_command.py`
@@ -513,6 +520,7 @@ to the module total.
 - `tests/test_fix_gate.py`
 - `tests/test_graph_claims.py`
 - `tests/test_graph_ingestion.py`
+- `tests/test_graph_m5_alignment.py`
 - `tests/test_graph_repository.py`
 - `tests/test_health_monitor_db.py`
 - `tests/test_hypothesis_repository.py`
@@ -643,6 +651,7 @@ to the module total.
 - `tests/test_verification_persistence.py`
 - `tests/test_verification_persistence_p6_pg.py` — needs PostgreSQL
 - `tests/test_verification_replanning.py`
+- `tests/test_verifier_wiring.py`
 - `tests/test_vulnerability_knowledge_engine.py`
 - `tests/test_workflow_intelligence_engine.py`
 - `tests/test_zword_evidence.py`
@@ -766,6 +775,7 @@ to the module total.
 - `tests/test_trivy.py`
 - `tests/test_trufflehog.py`
 - `tests/test_update_nuclei_templates.py`
+- `tests/test_vulnbank_cli.py`
 - `tests/test_vulnbank_regression.py`
 - `tests/test_vulnerability_knowledge_engine.py`
 - `tests/test_web_scanner.py`
@@ -1097,6 +1107,7 @@ in `tests/grouping.py` to pin it.
 - `tests/test_generic.py` — tools
 - `tests/test_graph_claims.py` — database
 - `tests/test_graph_ingestion.py` — database, workers
+- `tests/test_graph_m5_alignment.py` — database, orchestrator, workers
 - `tests/test_graphql_check.py` — tools
 - `tests/test_headers_check.py` — tools
 - `tests/test_health_checker.py` — tools
@@ -1159,7 +1170,9 @@ in `tests/grouping.py` to pin it.
 - `tests/test_spec_staleness.py` — agent, continuity, database, intelligence, tools
 - `tests/test_spec_tenant_isolation.py` — continuity, database, intelligence, tools
 - `tests/test_ssl_check.py` — tools
+- `tests/test_stage_plan_contract.py` — orchestrator
 - `tests/test_target_profile_service.py` — orchestrator
+- `tests/test_todo_stage_gate.py` — orchestrator
 - `tests/test_types.py` — tools
 - `tests/test_wiring_logging.py` — orchestrator, tools
 - `tests/test_yaml_circuit_breaker_override.py` — tools

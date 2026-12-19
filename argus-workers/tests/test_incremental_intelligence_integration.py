@@ -522,10 +522,11 @@ def test_verification_replanning_uses_intelligence_and_records_hypotheses(
         and item["authorization"]["grants_execution"] is False
         for item in decision.intelligence_hypotheses
     )
-    # Usage history records that planning used the recommendation.
+    # Usage history records that planning proposed the recommendation; only the
+    # executor records "applied" after the task is actually authorized/attempted.
     events = intelligence.usage_history(eng_b)
     assert any(
-        event["purpose"] == "replanning" and event["decision"] == "used"
+        event["purpose"] == "replanning" and event["decision"] == "proposed"
         for event in events
     )
 
@@ -637,6 +638,25 @@ def test_executor_survives_unavailable_intelligence_store(
     execution = executor.run(_plan(("nmap", 0), ("httpx", 10)))
     assert execution.status == "completed"
     assert set(runner.calls) == {"nmap", "httpx"}
+
+
+def test_reporting_snapshot_exposes_refusal_and_retrieval_completeness(
+    db_path, spec, contract, intelligence
+):
+    eng = _engagement(db_path, extra={"intelligence_access": False})
+    runtime = EngagementIntelligenceRuntime(
+        eng, AdaptiveWorkflowPlanner([]), intelligence_service=intelligence
+    )
+    block = runtime.reporting_snapshot(target="https://app.example.com")[
+        "incremental_intelligence"
+    ]
+    assert block["available"] is False
+    assert block["authorized"] is False
+    assert block["reason"]
+    # Completeness fields from planning_brief must be surfaced, never dropped.
+    for key in ("complete", "incomplete_count", "malformed_count", "brief_reason"):
+        assert key in block
+    assert block["complete"] is False
 
 
 def test_engagement_runtime_planner_and_reporting_snapshot_and_journal(

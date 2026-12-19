@@ -254,6 +254,30 @@ def test_spec_tool_execution_alone_is_not_objective_completion(spec_service):
     assert SQLI in [item["objective_id"] for item in selected]
 
 
+def test_spec_finding_update_preserves_omitted_fields(spec_service):
+    tracker = SpecEvidenceTracker(spec_service, "eng-spec")
+    initial = tracker.record_finding(
+        "f-keep",
+        "SQL_INJECTION",
+        source_tool="sqlmap",
+        endpoint="/search?q=1",
+        evidence_present=True,
+        evidence_refs=["artifact:/tmp/sqli-1.json"],
+    )
+    updated = tracker.record_finding(
+        "f-keep",
+        "SQL_INJECTION",
+        evidence_present=True,
+        evidence_refs=["artifact:/tmp/sqli-2.json"],
+    )
+    assert updated.source_tool == "sqlmap"
+    assert updated.endpoint == "/search?q=1"
+    assert updated.finding_type == "SQL_INJECTION"
+    assert updated.created_at == initial.created_at
+    assert updated.evidence_present is True
+    assert len(tracker.findings) == 1
+
+
 def test_spec_evidence_linking_and_verified_completion_and_coverage(spec_service):
     tracker = SpecEvidenceTracker(spec_service, "eng-spec")
     tracker.record_execution("sqlmap", success=True)
@@ -991,6 +1015,40 @@ def pg_url(tmp_path_factory):
     yield url
     _reset_connection_manager()
     server.cleanup()
+
+
+def test_merge_node_payload_collision_returns_existing_merged_node(pg_url, monkeypatch):
+    from database.dispatcher_graph import DispatcherGraph
+    from database.graph_repository import ExplorationGraphRepository
+
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    _reset_connection_manager()
+    try:
+        dispatcher = DispatcherGraph(ExplorationGraphRepository())
+        engagement = uuid.uuid4().hex
+        node_a = dispatcher.create_node(
+            engagement,
+            "hint",
+            payload={"finding_id": "f-col", "evidence_refs": ["e1"]},
+        )
+        node_b = dispatcher.create_node(
+            engagement,
+            "hint",
+            payload={"finding_id": "f-col", "evidence_refs": ["e1", "e2"]},
+        )
+        merged = dispatcher.merge_node_payload(
+            engagement,
+            node_a["id"],
+            {"evidence_refs": ["e1", "e2"]},
+        )
+        assert merged is not None
+        assert str(merged["id"]) == str(node_b["id"])
+        assert merged["payload"] == {
+            "finding_id": "f-col",
+            "evidence_refs": ["e1", "e2"],
+        }
+    finally:
+        _reset_connection_manager()
 
 
 def test_dual_graph_persistence_isolation_in_real_postgres(pg_url, monkeypatch):

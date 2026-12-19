@@ -360,13 +360,22 @@ class SpecEvidenceTracker:
             self.findings[existing_index] if existing_index is not None else None
         )
         new_present = bool(evidence_present and (not evidence_refs or refs))
+        resolved_type = finding_type or (existing.finding_type if existing else "")
+        resolved_source_tool = source_tool or (
+            existing.source_tool if existing else ""
+        )
+        resolved_endpoint = endpoint or (existing.endpoint if existing else "")
         finding = FindingRecord(
             id=finding_id,
-            finding_type=finding_type,
-            source_tool=source_tool,
-            endpoint=endpoint,
+            finding_type=resolved_type,
+            source_tool=resolved_source_tool,
+            endpoint=resolved_endpoint,
             evidence_present=bool(new_present or (existing and existing.evidence_present)),
-            created_at=datetime.now(UTC),
+            created_at=(
+                existing.created_at
+                if existing is not None and existing.created_at is not None
+                else datetime.now(UTC)
+            ),
         )
         if existing_index is not None:
             self.findings[existing_index] = finding

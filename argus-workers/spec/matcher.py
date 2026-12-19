@@ -429,6 +429,8 @@ def rank_experiences(
             # On an exact tie prefer the canonical parent over its recorded
             # instance/variant, so recall is independent of storage page order.
             1 if not m.record.variant_of else 0,
+            # Final deterministic tiebreak independent of storage/input order.
+            m.record.experience_id,
         ),
         reverse=True,
     )

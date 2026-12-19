@@ -979,7 +979,11 @@ def test_migration_060_adds_keyset_indexes_for_upgraded_databases(monkeypatch):
     # Simulate a database where 059 was already applied: rerunning migrations
     # must apply 060 and issue its CREATE INDEX statements.
     all_files = [path.name for path in migration_runner._get_migration_files()]
-    applied = [name for name in all_files if name != "060_incremental_intelligence_keyset_indexes.sql"]
+    pending = {
+        "060_incremental_intelligence_keyset_indexes.sql",
+        "061_stage_plans.sql",
+    }
+    applied = [name for name in all_files if name not in pending]
     executed: list[str] = []
 
     class _Cursor:
@@ -1029,7 +1033,10 @@ def test_migration_060_adds_keyset_indexes_for_upgraded_databases(monkeypatch):
         SimpleNamespace(connect=lambda *args, **kwargs: _Connection()),
     )
     applied_now = migration_runner.run_migrations("postgresql://fake/argus")
-    assert applied_now == ["060_incremental_intelligence_keyset_indexes.sql"]
+    assert applied_now == [
+        "060_incremental_intelligence_keyset_indexes.sql",
+        "061_stage_plans.sql",
+    ]
     joined = "\n".join(executed)
     assert "CREATE INDEX IF NOT EXISTS idx_incremental_intelligence_org_created" in joined
     assert "CREATE INDEX IF NOT EXISTS idx_spec_experiences_org_created" in joined

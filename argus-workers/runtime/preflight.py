@@ -47,6 +47,13 @@ from config.llm_env import (
 logger = logging.getLogger(__name__)
 
 
+def _is_autonomous() -> bool:
+    """True when ARGUS_AUTONOMOUS uses any accepted truthy spelling."""
+    from feature_flags import is_autonomous_env
+
+    return is_autonomous_env()
+
+
 # ── Severity levels ─────────────────────────────────────────────────────
 
 
@@ -252,7 +259,7 @@ def _check_placeholder_credentials() -> CheckResult:
 
     return CheckResult(
         name="placeholder_credentials",
-        severity=CheckSeverity.ERROR if os.environ.get("ARGUS_AUTONOMOUS", "").lower() in ("1", "true") else CheckSeverity.WARNING,
+        severity=CheckSeverity.ERROR if _is_autonomous() else CheckSeverity.WARNING,
         message=f"Found {len(issues)} placeholder credential(s)",
         detail="\n".join(issues),
     )
@@ -383,7 +390,7 @@ def _check_scope_config() -> CheckResult:
     (which would allow scanning without explicit scope config) or whether the
     scope validator has been configured with authorized domains/IPs.
     """
-    is_autonomous = os.environ.get("ARGUS_AUTONOMOUS", "").lower() in ("1", "true")
+    is_autonomous = _is_autonomous()
     allow_unscoped = os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in ("1", "true")
 
     if is_autonomous and not allow_unscoped:

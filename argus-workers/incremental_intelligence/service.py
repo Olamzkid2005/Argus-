@@ -143,11 +143,13 @@ class IntelligenceList(list):
         malformed: list[str] | None = None,
         incomplete: list[str] | None = None,
         available: bool = True,
+        reason: str = "",
     ) -> None:
         super().__init__(values)
         self.malformed = list(malformed or [])
         self.incomplete = list(incomplete or [])
         self.available = bool(available)
+        self.reason = reason
 
     @property
     def complete(self) -> bool:
@@ -163,10 +165,12 @@ class UsageHistory(list):
         *,
         incomplete: list[str] | None = None,
         available: bool = True,
+        reason: str = "",
     ) -> None:
         super().__init__(values)
         self.incomplete = list(incomplete or [])
         self.available = bool(available)
+        self.reason = reason
 
     @property
     def complete(self) -> bool:
@@ -821,17 +825,6 @@ class IncrementalIntelligenceService:
             if raw_count < page_size:
                 break
         return result
-
-    def _query_all_heads(
-        self,
-        tenant_id: str,
-        *,
-        states: tuple[str, ...] = (),
-        kinds: tuple[str, ...] = (),
-    ) -> tuple[list[IntelligenceRecord], list[str]]:
-        """Compatibility wrapper returning heads and all read errors."""
-        result = self._read_all_heads(tenant_id, states=states, kinds=kinds)
-        return result.heads, [*result.malformed, *result.incomplete]
 
     def _can_view(
         self,
@@ -2531,10 +2524,14 @@ class IncrementalIntelligenceService:
         """Visible retrieval/usage history for this engagement."""
         try:
             boundary = self._resolve_boundary(engagement_id)
-        except _BoundaryError:
-            return UsageHistory()
+        except _BoundaryError as exc:
+            reason = str(exc)
+            return UsageHistory([], incomplete=[reason], available=False, reason=reason)
         if not boundary.access.read_enabled:
-            return UsageHistory()
+            reason = "intelligence access is disabled for this engagement"
+            if getattr(boundary.access, "reason", ""):
+                reason += f" ({boundary.access.reason})"
+            return UsageHistory([], incomplete=[reason], available=False, reason=reason)
         record_id = str(intelligence_id or "").strip()
         if record_id:
             head = self.get_intelligence(engagement_id, record_id)
@@ -2559,10 +2556,18 @@ class IncrementalIntelligenceService:
     def list_intelligence(self, engagement_id: str) -> IntelligenceList:
         try:
             boundary = self._resolve_boundary(engagement_id)
-        except _BoundaryError:
-            return IntelligenceList()
+        except _BoundaryError as exc:
+            reason = str(exc)
+            return IntelligenceList(
+                [], incomplete=[reason], available=False, reason=reason
+            )
         if not boundary.access.read_enabled:
-            return IntelligenceList()
+            reason = "intelligence access is disabled for this engagement"
+            if getattr(boundary.access, "reason", ""):
+                reason += f" ({boundary.access.reason})"
+            return IntelligenceList(
+                [], incomplete=[reason], available=False, reason=reason
+            )
         try:
             read = self._read_all_heads(boundary.tenant_id)
         except Exception as exc:  # noqa: BLE001

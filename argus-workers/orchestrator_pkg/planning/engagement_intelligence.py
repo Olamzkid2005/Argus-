@@ -331,7 +331,7 @@ class EngagementIntelligenceRuntime:
                     service.record_usage(
                         self.engagement_id,
                         evaluation.record.intelligence_id,
-                        decision="used",
+                        decision="proposed",
                         purpose="planning",
                         detail={"tools": sorted(record_tools & plan_tool_set)},
                     )
@@ -978,14 +978,26 @@ class EngagementIntelligenceRuntime:
                 record_usage=False,
             )
             brief = planning_brief(retrieval)
+            authorized = bool(accumulation.authorized)
+            available = bool(
+                (accumulation.available and authorized)
+                or summary.get("available")
+            )
             return {
-                "available": bool(accumulation.available or summary.get("available")),
-                "reason": accumulation.reason,
+                "available": available,
+                "authorized": authorized,
+                "reason": accumulation.reason or summary.get("reason", ""),
                 "summary": summary,
                 "accumulation": accumulation.to_dict(),
                 "hypotheses": brief.get("hypotheses", []),
                 "avoid": brief.get("avoid", []),
+                "recommended_tools": brief.get("recommended_tools", []),
+                "ineffective_tools": brief.get("ineffective_tools", []),
                 "excluded_count": brief.get("excluded_count", 0),
+                "malformed_count": brief.get("malformed_count", 0),
+                "incomplete_count": brief.get("incomplete_count", 0),
+                "complete": bool(brief.get("complete", False)),
+                "brief_reason": brief.get("reason", ""),
                 "note": (
                     "Historical intelligence is not a current finding and grants "
                     "no execution authorization."

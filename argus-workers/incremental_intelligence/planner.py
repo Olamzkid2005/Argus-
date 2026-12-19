@@ -73,7 +73,7 @@ def planning_brief(result: RetrievalResult | None) -> dict[str, Any]:
         "excluded_count": len(result.excluded),
         "malformed_count": len(result.malformed),
         "incomplete_count": len(result.incomplete),
-        "complete": result.available and not result.incomplete,
+        "complete": result.available and result.authorized and not result.incomplete,
         "authorization": {
             "grants_execution": False,
             "note": (
@@ -94,7 +94,10 @@ def order_tasks_by_dependencies(
 
     Dependencies between tasks in the same phase always win over historical
     priority: a recommended task waits for its prerequisite, and a prerequisite
-    marked ineffective still runs before its dependent. Unknown, external or
+    marked ineffective still runs before its dependent. Bare tool names and
+    ``phase_name:tool`` references resolve to siblings in this phase. External
+    references — another phase's ``phase:tool`` or a bare phase name — are
+    satisfied by phase-level ordering outside this helper; unknown, external or
     cyclic dependencies do not drop tasks: unresolved tasks fall back to a
     stable key order.
     """
@@ -114,10 +117,14 @@ def order_tasks_by_dependencies(
             if not dependency:
                 continue
             prereq: int | None = None
-            if phase_name and dependency.startswith(phase_name + ":"):
-                prereq = by_tool.get(dependency[len(phase_name) + 1 :])
+            if ":" in dependency:
+                dep_phase, _, dep_tool = dependency.partition(":")
+                if dep_phase == phase_name:
+                    prereq = by_tool.get(dep_tool)
+                # A dependency on another phase is enforced by phase ordering.
             elif dependency in by_tool:
                 prereq = by_tool[dependency]
+            # A bare phase name is enforced by phase ordering, not within-phase.
             if prereq is not None and prereq != index:
                 dependencies[index].add(prereq)
     for index, prereqs in enumerate(dependencies):

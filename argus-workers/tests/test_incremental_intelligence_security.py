@@ -90,6 +90,18 @@ def _eng(db_path, tenant=TENANT_A, extra=None, scope=None) -> str:
     )
 
 
+def test_read_apis_surface_access_refusal_instead_of_empty_success(db_path, intelligence):
+    eng = _eng(db_path, extra={"intelligence_access": False})
+    listed = intelligence.list_intelligence(eng)
+    assert listed.available is False
+    assert listed.incomplete
+    assert "disabled" in listed.reason
+    history = intelligence.usage_history(eng)
+    assert history.available is False
+    assert history.incomplete
+    assert "disabled" in history.reason
+
+
 def _seed(intelligence, spec, contract, engagement_id, tenant=TENANT_A, **kwargs):
     helper.learn_verified(
         spec,

@@ -541,7 +541,12 @@ def _step_incremental_intelligence(
             )
         service = get_incremental_service()
         result = service.accumulate_for_engagement(engagement_id)
+        stale_marked: list[dict[str, Any]] = []
         if result.available and result.authorized:
+            try:
+                stale_marked = service.apply_staleness(engagement_id)
+            except Exception:  # noqa: BLE001 - staleness sweep is non-fatal
+                stale_marked = []
             try:
                 from incremental_intelligence.memory import journal_accumulation
 
@@ -563,7 +568,8 @@ def _step_incremental_intelligence(
             "incremental_intelligence",
             STEP_SKIPPED,
             {
-                "available": False,
+                "available": bool(result.available),
+                "authorized": bool(result.authorized),
                 "reason": result.reason,
                 "errors": detail.get("errors", [])[:10],
             },
@@ -572,6 +578,9 @@ def _step_incremental_intelligence(
         "incremental_intelligence",
         STEP_COMPLETED,
         {
+            "available": bool(result.available),
+            "authorized": bool(result.authorized),
+            "stale_marked": len(stale_marked),
             "created": result.created,
             "updated": result.updated,
             "duplicate": result.duplicate,

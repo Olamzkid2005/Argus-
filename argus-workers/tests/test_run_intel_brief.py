@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
+import uuid
+
+import pytest
 
 from database.sqlite_backend import SQLiteFindingRepo
 from orchestrator_pkg.planning.spec_graph_activation import (
@@ -191,3 +194,76 @@ def test_suggested_todos_dedupes_and_caps():
         planner_todos=[],
     )
     assert verified == []
+
+
+try:
+    import pgserver  # type: ignore[import-untyped]
+except ImportError:  # pragma: no cover
+    pgserver = None
+
+
+def _reset_connection_manager():
+    import database.connection as connection
+
+    if connection._db is not None:
+        connection._db.close()
+    connection._db = None
+
+
+@pytest.fixture(scope="module")
+def pg_url_brief(tmp_path_factory):
+    if pgserver is None:
+        pytest.skip("pgserver unavailable for PostgreSQL intelligence brief test")
+    server = pgserver.get_server(str(tmp_path_factory.mktemp("pgdata_intel_brief")))
+    url = server.get_uri()
+    _reset_connection_manager()
+    from database.migrations.runner import run_migrations
+
+    run_migrations(url)
+    yield url
+    _reset_connection_manager()
+    server.cleanup()
+
+
+def test_build_brief_reads_postgres_target_and_findings(pg_url_brief, monkeypatch):
+    from database.repositories.engagement_repository import EngagementRepository
+    from database.repositories.finding_repository import FindingRepository
+
+    monkeypatch.setenv("DATABASE_URL", pg_url_brief)
+    monkeypatch.delenv("ARGUS_LOCAL_MODE", raising=False)
+    _reset_connection_manager()
+    try:
+        created = EngagementRepository().create(
+            {
+                "org_id": str(uuid.uuid4()),
+                "target": "https://pg-brief.example.test",
+                "target_url": "https://pg-brief.example.test",
+                "status": "active",
+            }
+        )
+        engagement_id = str(created["id"])
+        FindingRepository().create_finding(
+            engagement_id,
+            "xss",
+            "MEDIUM",
+            "https://pg-brief.example.test/search",
+            {"evidence_file": "/tmp/evidence/pg-xss.json"},
+            0.8,
+            "nuclei",
+        )
+
+        brief = build_brief(
+            engagement_id,
+            target="",
+            db_path=None,
+            graph=None,
+            activation=_activation(),
+            max_objectives=2,
+        )
+
+        assert brief["available"] is True
+        assert brief["target"] == "https://pg-brief.example.test"
+        assert brief["local_findings_count"] == 1
+        assert brief["spec"]["available"] is True
+    finally:
+        _reset_connection_manager()

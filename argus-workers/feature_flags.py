@@ -14,7 +14,9 @@ Requirements: 4.9
 """
 
 import logging
+import math
 import os
+import re
 import threading
 import time
 from enum import Enum
@@ -26,6 +28,43 @@ logger = logging.getLogger(__name__)
 # Default TTL for cached flag values (seconds). After this period,
 # the next get() will re-read from env/DB instead of returning stale data.
 _DEFAULT_CACHE_TTL_SECONDS = 60.0
+
+# Boolean environment grammar shared with the TypeScript readers
+# (Argus-Tui/.../config/feature-flags.ts). Blank and unrecognised values mean
+# "not configured" so callers keep their built-in default.
+ENV_BOOLEAN_TRUE = ("1", "true", "yes", "on", "enabled")
+ENV_BOOLEAN_FALSE = ("0", "false", "no", "off", "disabled")
+# ASCII digits only, optional sign/fraction/exponent; no underscores/inf/nan.
+_ENV_BOOLEAN_NUMERIC = re.compile(r"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:e[+-]?[0-9]+)?$", re.IGNORECASE)
+
+
+def parse_env_boolean(raw: str | None) -> bool | None:
+    """Parse a boolean environment value, or None when it is not configured.
+
+    Mirrors ``parseEnvBoolean`` in the TypeScript config module.
+    """
+    if raw is None:
+        return None
+    value = raw.strip().lower()
+    if not value:
+        return None
+    if value in ENV_BOOLEAN_TRUE:
+        return True
+    if value in ENV_BOOLEAN_FALSE:
+        return False
+    if _ENV_BOOLEAN_NUMERIC.match(value):
+        try:
+            numeric = float(value)
+        except ValueError:
+            return None
+        if math.isfinite(numeric):
+            return numeric != 0
+    return None
+
+
+def is_autonomous_env() -> bool:
+    """True when ARGUS_AUTONOMOUS uses any accepted truthy spelling."""
+    return parse_env_boolean(os.environ.get("ARGUS_AUTONOMOUS")) is True
 
 
 class FlagSource(Enum):
@@ -71,7 +110,7 @@ class FeatureFlags:
         Returns:
             True if enabled, False otherwise
         """
-        value, _ = self._get_value(flag_name, default)
+        value, _ = self._get_value(flag_name, default, boolean=True)
         return bool(value)
 
     def get_flag(self, flag_name: str, default: Any = None) -> Any:
@@ -90,35 +129,41 @@ class FeatureFlags:
 
     def get_flag_source(self, flag_name: str) -> str | None:
         """Get the source of a flag value."""
-        _, source = self._get_value(flag_name, None)
+        _, source = self._get_value(flag_name, None, boolean=True)
         return source.value if source else None
 
-    def _get_value(self, flag_name: str, default: Any) -> tuple:
+    def _get_value(self, flag_name: str, default: Any, boolean: bool = False) -> tuple:
         """
         Get flag value and source with TTL-based caching.
+
+        When ``boolean`` is true the environment value uses the shared boolean
+        grammar (blank/unknown values keep the default) so Python matches the
+        TypeScript config readers. ``get_flag`` keeps raw type coercion.
 
         Returns:
             Tuple of (value, source)
         """
         now = time.monotonic()
+        cache_key = f"{flag_name}:bool" if boolean else flag_name
 
         # Check cache with TTL expiry
-        if flag_name in self._cache:
-            cached_val, cached_src, cached_at = self._cache[flag_name]
+        if cache_key in self._cache:
+            cached_val, cached_src, cached_at = self._cache[cache_key]
             if self._cache_ttl <= 0 or (now - cached_at) < self._cache_ttl:
                 return (cached_val, cached_src)
             # TTL expired — fall through to re-fetch
-            del self._cache[flag_name]
+            del self._cache[cache_key]
 
         # 1. Check environment variable (individual ARGUS_FF_* override runs FIRST
         #    so it takes precedence over the ARGUS_AUTONOMOUS profile)
         env_name = f"ARGUS_FF_{flag_name.upper()}"
         env_value = os.environ.get(env_name)
         if env_value is not None:
-            parsed = self._parse_value(env_value)
-            self._cache[flag_name] = (parsed, FlagSource.ENV, now)
-            logger.debug("Feature flag %s=%s from env", flag_name, parsed)
-            return (parsed, FlagSource.ENV)
+            parsed = parse_env_boolean(env_value) if boolean else self._parse_value(env_value)
+            if parsed is not None:
+                self._cache[cache_key] = (parsed, FlagSource.ENV, now)
+                logger.debug("Feature flag %s=%s from env", flag_name, parsed)
+                return (parsed, FlagSource.ENV)
 
         # 2. Check ARGUS_AUTONOMOUS profile — enables autonomous features unless
         #    explicitly overridden by ARGUS_FF_* env var (checked above).
@@ -126,10 +171,9 @@ class FeatureFlags:
         #    is a feature profile, not permission to scan. A run without an
         #    explicit scope stays fail-closed, and an operator who means to allow
         #    unscoped runs sets ARGUS_ALLOW_UNSCOPED itself.
-        autonomous = os.environ.get("ARGUS_AUTONOMOUS", "")
-        is_autonomous = autonomous.lower() in ("1", "true", "yes")
+        is_autonomous = is_autonomous_env()
         if is_autonomous and flag_name.upper() in AUTONOMOUS_FEATURES:
-            self._cache[flag_name] = (True, FlagSource.ENV, now)
+            self._cache[cache_key] = (True, FlagSource.ENV, now)
             logger.debug("Feature flag %s=True from ARGUS_AUTONOMOUS profile", flag_name)
             return (True, FlagSource.ENV)
 
@@ -138,14 +182,14 @@ class FeatureFlags:
             try:
                 db_value = self._load_flag_from_db(flag_name)
                 if db_value is not None:
-                    self._cache[flag_name] = (db_value, FlagSource.DB, now)
+                    self._cache[cache_key] = (db_value, FlagSource.DB, now)
                     logger.debug("Feature flag %s=%s from db", flag_name, db_value)
                     return (db_value, FlagSource.DB)
             except Exception as e:
                 logger.warning("Failed to read feature flag from DB: %s", e)
 
         # 3. Use default
-        self._cache[flag_name] = (default, FlagSource.DEFAULT, now)
+        self._cache[cache_key] = (default, FlagSource.DEFAULT, now)
         return (default, FlagSource.DEFAULT)
 
     def _parse_value(self, value: str) -> Any:
@@ -203,7 +247,7 @@ class FeatureFlags:
         for key, value in os.environ.items():
             if key.startswith("ARGUS_FF_"):
                 name = key[9:].lower()  # Remove ARGUS_FF_ prefix
-                parsed = self._parse_value(value)
+                parsed = parse_env_boolean(value)
                 flags[name] = {
                     "value": parsed,
                     "source": "environment",
@@ -226,8 +270,7 @@ def log_feature_flag_guidance():
     running in degraded mode without realizing it. This function logs
     guidance on how to enable features.
     """
-    autonomous = os.environ.get("ARGUS_AUTONOMOUS", "")
-    is_autonomous = autonomous.lower() in ("1", "true", "yes")
+    is_autonomous = is_autonomous_env()
 
     if not is_autonomous:
         logger.info(

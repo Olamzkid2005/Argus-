@@ -134,7 +134,7 @@ carries no proof, detection-success or execution field.
 
 `detection/products.py` translates WhatWeb/httpx fingerprints into CveFinder products without an
 endpoint or hostname. `detection/cve.py` enriches CVE findings through the existing `CveFinder` and
-`CveEpssCache` only when `ARGUS_THREAT_INTEL_CVE_ENRICHMENT` is truthy (off by default). It sends only
+`CveEpssCache` by default; set `ARGUS_THREAT_INTEL_CVE_ENRICHMENT` to an explicit falsy value to disable it. It sends only
 CVE ids and vendor/product/version strings, writes only `findings.evidence.threat_intel`, preserves
 every other evidence field and the previous retrieval history, and never changes severity, status or
 verification. The finder publishes a per-product `cve_matches` entry carrying the product, version,

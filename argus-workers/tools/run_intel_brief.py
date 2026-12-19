@@ -44,7 +44,35 @@ def _default_db_path() -> Path:
     return Path.home() / ".argus" / "assessments" / "assessments.db"
 
 
+def _postgres_mode() -> bool:
+    """True when the worker should read engagement data from PostgreSQL."""
+    if not (os.getenv("DATABASE_URL") or "").strip():
+        return False
+    try:
+        from database.connection import local_mode_active
+
+        return not local_mode_active()
+    except Exception:
+        return (os.getenv("ARGUS_LOCAL_MODE") or "").strip().lower() not in {
+            "1",
+            "true",
+        }
+
+
 def _engagement_target(engagement_id: str, db_path: Path | None = None) -> str:
+    if db_path is None and _postgres_mode():
+        try:
+            from database.repositories.engagement_repository import (
+                EngagementRepository,
+            )
+
+            row = EngagementRepository().find_by_id(engagement_id)
+        except Exception:
+            return ""
+        if not isinstance(row, dict):
+            return ""
+        return str(row.get("target_url") or row.get("target") or "").strip()
+
     path = db_path or _default_db_path()
     if not path.exists():
         return ""
@@ -67,6 +95,17 @@ def _engagement_target(engagement_id: str, db_path: Path | None = None) -> str:
 def _local_findings(
     engagement_id: str, db_path: Path | None = None
 ) -> list[dict[str, Any]]:
+    if db_path is None and _postgres_mode():
+        try:
+            from database.repositories.finding_repository import FindingRepository
+
+            findings, _total = FindingRepository().get_findings_by_engagement(
+                engagement_id, limit=200
+            )
+            return [row for row in findings if isinstance(row, dict)]
+        except Exception:
+            return []
+
     path = db_path or _default_db_path()
     if not path.exists():
         return []
@@ -314,9 +353,9 @@ def build_brief(
     )
 
     limit = max(0, int(max_objectives or 0))
-    path = Path(db_path) if db_path else _default_db_path()
+    explicit_db_path = Path(db_path) if db_path else None
     target_value = str(target or "").strip() or _engagement_target(
-        engagement_id, path
+        engagement_id, explicit_db_path
     )
 
     if graph is _UNSET:
@@ -353,7 +392,7 @@ def build_brief(
         max_objectives=limit,
     )
 
-    findings = _local_findings(engagement_id, path)
+    findings = _local_findings(engagement_id, explicit_db_path)
     _hydrate_tracker_from_local_findings(runtime, findings)
 
     graph_context = runtime.graph_context()

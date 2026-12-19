@@ -913,7 +913,8 @@ class MCPServer:
         if credential_issues:
             # Blocker 28: In autonomous mode, placeholder credentials are a hard block.
             # In manual/interactive mode, only warn so development is not disrupted.
-            _is_autonomous = os.environ.get("ARGUS_AUTONOMOUS", "").lower() in ("1", "true")
+            from feature_flags import is_autonomous_env
+            _is_autonomous = is_autonomous_env()
             if _is_autonomous:
                 issues_str = "\n  ".join(credential_issues)
                 raise RuntimeError(

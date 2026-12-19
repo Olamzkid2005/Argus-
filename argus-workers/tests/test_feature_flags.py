@@ -30,7 +30,9 @@ from feature_flags import (
     FeatureFlags,
     get_feature_flags,
     get_flag,
+    is_autonomous_env,
     is_enabled,
+    parse_env_boolean,
 )
 
 
@@ -259,3 +261,54 @@ class TestAutonomousModeDoesNotRelaxScope:
         from tools.scope_validator import validate_target_scope
 
         assert validate_target_scope("https://example.com", "eng-1") is False
+
+
+class TestBooleanEnvParity:
+    """Shared boolean grammar with the TypeScript config readers."""
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            ("1", True),
+            ("TRUE", True),
+            ("yes", True),
+            ("on", True),
+            ("enabled", True),
+            ("0", False),
+            ("false", False),
+            ("no", False),
+            ("off", False),
+            ("disabled", False),
+            ("0.0", False),
+            ("2", True),
+            ("-2.5e1", True),
+            ("", None),
+            ("   ", None),
+            ("unknown", None),
+            ("1_000", None),
+            ("inf", None),
+            ("nan", None),
+            (None, None),
+        ],
+    )
+    def test_parse_env_boolean(self, raw, expected):
+        assert parse_env_boolean(raw) is expected
+
+    def test_blank_or_unknown_env_keeps_default(self, monkeypatch):
+        monkeypatch.setenv("ARGUS_FF_INCREMENTAL_INTELLIGENCE", "")
+        monkeypatch.setenv("ARGUS_FF_ENCRYPTION_AT_REST", "unknown")
+        flags = FeatureFlags(db_connection=None)
+        assert flags.is_enabled("INCREMENTAL_INTELLIGENCE", default=True) is True
+        assert flags.is_enabled("ENCRYPTION_AT_REST", default=False) is False
+        assert flags.get_flag_source("ENCRYPTION_AT_REST") == "default"
+
+    @pytest.mark.parametrize("value", ["1", "on", "YES", "2"])
+    def test_autonomous_spellings_enable_profile(self, monkeypatch, value):
+        monkeypatch.setenv("ARGUS_AUTONOMOUS", value)
+        assert is_autonomous_env() is True
+        assert FeatureFlags().is_enabled(FEATURE_TRUE_REACT_LOOP) is True
+
+    @pytest.mark.parametrize("value", ["0", "off", "", "nope"])
+    def test_non_autonomous_spellings(self, monkeypatch, value):
+        monkeypatch.setenv("ARGUS_AUTONOMOUS", value)
+        assert is_autonomous_env() is False
