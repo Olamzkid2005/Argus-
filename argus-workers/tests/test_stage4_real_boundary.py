@@ -458,7 +458,9 @@ def _integrated_explore(cp, delegation, *, plan, intents, facts=()):
 
 def test_full_lifecycle_conclusion(cp, delegation, tmp_path):
     """Explore concludes fact + PENDING findings + anchors + edges + todos."""
-    engagement_id = _engage()
+    engagement_id = _engage(
+        authorized_scope={"domains": ["example.com"], "ipRanges": []}
+    )
     _goal(cp, engagement_id)
     fixture = _eslint_fixture(tmp_path)
     plan = _routed_plan(
@@ -481,7 +483,21 @@ def test_full_lifecycle_conclusion(cp, delegation, tmp_path):
                         {
                             "action": "create",
                             "todo_type": "plan",
-                            "payload": {"note": "verify eslint findings"},
+                            "payload": {
+                                "item_key": "verify-eslint-findings",
+                                "todo_type": "plan",
+                                "stage": "explore",
+                                "objective": "Verify eslint findings on the fixture application",
+                                "intent": (
+                                    "To confirm whether the eslint-detected eval and console "
+                                    "usage on the fixture application is exploitable because "
+                                    "the conclusion needs verification evidence before reporting."
+                                ),
+                                "targets": ["https://example.com/app/fixture.js"],
+                                "acceptance": [
+                                    "eslint findings reconciled against recorded evidence refs"
+                                ],
+                            },
                         }
                     ],
                 },

@@ -40,6 +40,7 @@ from database.graph_ownership import (
 from database.graph_repository import (
     AnchorCoverageState,
     ExplorationGraphRepository,
+    GraphClaimLostError,
     GraphNodeKind,
     GraphNodeState,
     GraphTenantViolation,
@@ -89,6 +90,8 @@ class TestGraphNodeKindAndState:
         assert TodoStatus.IN_PROGRESS == "in_progress"
         assert TodoStatus.DONE == "done"
         assert TodoStatus.BLOCKED == "blocked"
+        assert TodoStatus.SUPERSEDED == "superseded"
+        assert TodoStatus.RETIRED == "retired"
 
     def test_outbox_status_values(self):
         assert OutboxStatus.QUEUED == "queued"
@@ -891,6 +894,13 @@ class TestDispatcherOwnershipBoundary:
                 rejection_reason="out_of_scope",
             )
 
+    def test_repository_rejects_stage_plan_writes_outside_dispatcher(self):
+        repo = ExplorationGraphRepository()
+        with pytest.raises(GraphOwnershipError):
+            repo.commit_stage_plan(str(uuid.uuid4()), "recon", [])
+        with pytest.raises(GraphOwnershipError):
+            repo.claim_todo(str(uuid.uuid4()), owner="worker")
+
     def test_ingestor_cannot_write_without_dispatcher(self):
         ingestor = GraphIngestor(ExplorationGraphRepository())
         with pytest.raises(GraphOwnershipError):
@@ -1556,3 +1566,594 @@ class TestTenantBoundary:
 
         observations = repo.find_observations_for_asset(asset["asset"]["id"])
         assert {row["source"] for row in observations} == {"subfinder"}
+
+
+# ---------------------------------------------------------------------------
+# M2 — stage-plan persistence and todo snapshot invariants
+# ---------------------------------------------------------------------------
+
+
+def _stage_item(item_key: str, **overrides) -> dict:
+    item = {
+        "item_key": item_key,
+        "todo_type": "expand",
+        "stage": "recon",
+        "phase": None,
+        "objective": f"Map the {item_key} surface on api.example.com",
+        "intent": f"to discover {item_key} exposed endpoints for scope coverage",
+        "targets": ["api.example.com"],
+        "depends_on": [],
+        "acceptance": ["captured evidence"],
+        "evidence_expected": ["evidence artifact"],
+        "priority": 0,
+        "estimated_cost": {"tool_calls": 1, "seconds": 30},
+        "tools": [],
+    }
+    item.update(overrides)
+    return item
+
+
+class TestStagePlanValidationWithoutDatabase:
+    def _dispatcher(self):
+        return DispatcherGraph(ExplorationGraphRepository())
+
+    def test_stage_plan_migration_is_additive_and_transaction_free(self):
+        migration_path = (
+            Path(__file__).resolve().parents[1]
+            / "database"
+            / "migrations"
+            / "061_stage_plans.sql"
+        )
+        migration = migration_path.read_text(encoding="utf-8")
+        for table in (
+            "stage_plans",
+            "planner_todo_dependencies",
+            "stage_gate_events",
+        ):
+            assert f"CREATE TABLE IF NOT EXISTS {table}" in migration
+        for column in (
+            "plan_id",
+            "item_key",
+            "stage",
+            "phase",
+            "intent",
+            "acceptance",
+            "targets",
+            "priority",
+            "superseded_by",
+            "evidence_refs",
+            "evidence_gap",
+            "outcome",
+            "superseded_reason",
+        ):
+            assert f"ADD COLUMN IF NOT EXISTS {column}" in migration
+        assert "idx_stage_plans_one_committed" in migration
+        assert "idx_planner_todos_plan_item" in migration
+        assert "idx_planner_todos_stage_status" in migration
+        assert "'superseded'" in migration
+        assert "'retired'" in migration
+        assert "BEGIN;" not in migration
+        assert "COMMIT;" not in migration
+
+    def test_commit_rejects_duplicate_item_keys(self):
+        dispatcher = self._dispatcher()
+        items = [_stage_item("dup"), _stage_item("dup")]
+        with pytest.raises(GraphMutationError, match="repeats item_key"):
+            dispatcher.commit_stage_plan(str(uuid.uuid4()), "recon", items)
+
+    def test_commit_rejects_unknown_dependency(self):
+        dispatcher = self._dispatcher()
+        items = [_stage_item("child", depends_on=["missing"])]
+        with pytest.raises(GraphMutationError, match="unknown item_key"):
+            dispatcher.commit_stage_plan(str(uuid.uuid4()), "recon", items)
+
+    def test_commit_rejects_dependency_cycle(self):
+        dispatcher = self._dispatcher()
+        items = [
+            _stage_item("alpha", depends_on=["beta"]),
+            _stage_item("beta", depends_on=["alpha"]),
+        ]
+        with pytest.raises(GraphMutationError, match="dependency cycle"):
+            dispatcher.commit_stage_plan(str(uuid.uuid4()), "recon", items)
+
+    def test_supersede_requires_new_plan_id(self):
+        dispatcher = self._dispatcher()
+        with pytest.raises(GraphMutationError, match="superseded_by"):
+            dispatcher.supersede_open_todos(str(uuid.uuid4()), "recon")
+
+    def test_complete_rejects_invalid_outcome(self):
+        dispatcher = self._dispatcher()
+        with pytest.raises(GraphMutationError, match="outcome"):
+            dispatcher.complete_todo(
+                str(uuid.uuid4()), str(uuid.uuid4()), outcome="maybe"
+            )
+
+    def test_fetch_snapshot_requires_stage(self):
+        dispatcher = self._dispatcher()
+        with pytest.raises(GraphMutationError, match="engagement_id and stage"):
+            dispatcher.fetch_todo_snapshot(str(uuid.uuid4()), "")
+
+    def test_snapshot_scope_targets_use_only_in_scope_aliases(self):
+        from database.graph_repository import _scope_allowed_targets
+
+        row = {
+            "target_url": "https://api.example.com/v1",
+            "authorized_scope": {
+                "domains": ["api.example.com"],
+                "ipRanges": [],
+            },
+        }
+        assets = [
+            {
+                "id": "asset-in-scope",
+                "asset_type": "endpoint",
+                "canonical_key": "https://api.example.com/v1/users",
+            },
+            {
+                "id": "asset-outside",
+                "asset_type": "endpoint",
+                "canonical_key": "https://outside.test/secret",
+            },
+        ]
+        allowed = _scope_allowed_targets(row, assets)
+        assert "api.example.com" in allowed
+        assert "https://api.example.com/v1" in allowed
+        assert "asset-in-scope" in allowed
+        assert "/v1/users" in allowed
+        assert "asset-outside" not in allowed
+        assert "https://outside.test/secret" not in allowed
+
+        outside_row = {
+            "target_url": "https://outside.test/secret",
+            "authorized_scope": {
+                "domains": ["api.example.com"],
+                "ipRanges": [],
+            },
+        }
+        outside_allowed = _scope_allowed_targets(outside_row, [])
+        assert "outside.test" not in outside_allowed
+        assert "https://outside.test/secret" not in outside_allowed
+
+
+@pytest.mark.skipif(not DB_AVAILABLE, reason="DATABASE_URL not reachable in this environment")
+class TestStagePlanAndTodoSnapshotPersistence:
+    def _seed(self, authorized_scope: dict | None = None):
+        engagement_id = str(uuid.uuid4())
+        scope = authorized_scope or {
+            "domains": ["api.example.com"],
+            "ipRanges": [],
+        }
+        _create_engagement(engagement_id, str(uuid.uuid4()), scope)
+        repo = ExplorationGraphRepository()
+        return engagement_id, DispatcherGraph(repo), repo
+
+    def test_commit_creates_plan_dependencies_snapshot_and_events(self):
+        engagement_id, dispatcher, repo = self._seed()
+        items = [
+            _stage_item("map_domains", priority=10),
+            _stage_item("probe_api", depends_on=["map_domains"]),
+            _stage_item("probe_admin", depends_on=["map_domains"]),
+            _stage_item(
+                "summarize",
+                depends_on=["probe_api", "probe_admin"],
+                acceptance=["combined summary captured"],
+            ),
+        ]
+
+        plan = dispatcher.commit_stage_plan(engagement_id, "recon", items=items)
+        assert plan["status"] == "committed"
+        assert plan["revision"] == 1
+        assert plan["stage"] == "recon"
+        assert plan["phase"] is None
+        assert len(plan["plan_digest"]) == 64
+        assert len(plan["items"]) == 4
+
+        by_key = {todo["item_key"]: todo for todo in plan["items"]}
+        assert set(by_key) == {"map_domains", "probe_api", "probe_admin", "summarize"}
+        for key, todo in by_key.items():
+            assert str(todo["plan_id"]) == str(plan["id"])
+            assert todo["stage"] == "recon"
+            assert todo["phase"] is None
+            assert todo["status"] == TodoStatus.OPEN
+            assert todo["acceptance"] == ["captured evidence"] or key == "summarize"
+            assert todo["targets"] == ["api.example.com"]
+            assert len(todo["dedupe_key"]) == 64
+
+        plan_items = {
+            item["item_key"]: item
+            for item in repo.find_stage_plan_items(plan["id"])
+        }
+        assert plan_items["probe_api"]["depends_on_item_keys"] == ["map_domains"]
+        assert plan_items["probe_api"]["depends_on"] == by_key["map_domains"]["id"]
+        assert plan_items["summarize"]["depends_on_item_keys"] == [
+            "probe_admin",
+            "probe_api",
+        ]
+        assert len(plan_items["summarize"]["dependencies"]) == 2
+        assert plan_items["summarize"]["depends_on"] in {
+            by_key["probe_admin"]["id"],
+            by_key["probe_api"]["id"],
+        }
+
+        snapshot = dispatcher.fetch_todo_snapshot(engagement_id, "recon")
+        assert str(snapshot["plan"]["id"]) == str(plan["id"])
+        assert len(snapshot["items"]) == 4
+        assert snapshot["other_open_todos"] == []
+        assert snapshot["completed_history"] == []
+        assert "api.example.com" in snapshot["scope_authority"]["allowed_targets"]
+        assert snapshot["budget_remaining"]["tool_calls"] == 0
+        assert len(snapshot["snapshot_digest"]) == 64
+        assert snapshot["snapshot_digest"] == dispatcher.fetch_todo_snapshot(
+            engagement_id, "recon"
+        )["snapshot_digest"]
+
+        dispatcher.record_stage_gate_event(
+            engagement_id,
+            "recon",
+            kind="snapshot",
+            plan_id=plan["id"],
+            snapshot_digest=snapshot["snapshot_digest"],
+        )
+        events = dispatcher.find_stage_gate_events(engagement_id, stage="recon")
+        kinds = [event["kind"] for event in events]
+        assert "plan_committed" in kinds
+        assert "snapshot" in kinds
+        committed_event = next(
+            event for event in events if event["kind"] == "plan_committed"
+        )
+        assert committed_event["detail"]["item_count"] == 4
+        assert committed_event["detail"]["plan_digest"] == plan["plan_digest"]
+        snapshot_event = next(
+            event for event in events if event["kind"] == "snapshot"
+        )
+        assert snapshot_event["snapshot_digest"] == snapshot["snapshot_digest"]
+
+        replay = dispatcher.commit_stage_plan(
+            engagement_id,
+            "recon",
+            items=items,
+            plan_digest=plan["plan_digest"],
+        )
+        assert replay["id"] == plan["id"]
+        assert replay["revision"] == 1
+        assert len(replay["items"]) == 4
+        assert len(dispatcher.find_todos_for_engagement(engagement_id)) == 4
+        assert len(repo.find_stage_plan_items(plan["id"])) == 4
+
+    def test_draft_begin_commit_and_replan_supersede_retain_history(self):
+        engagement_id, dispatcher, repo = self._seed()
+        draft = dispatcher.begin_stage_plan(engagement_id, "recon")
+        assert draft["status"] == "draft"
+        assert draft["revision"] == 1
+        v1 = dispatcher.commit_stage_plan(
+            engagement_id,
+            plan_id=draft["id"],
+            items=[
+                _stage_item("confirmed", acceptance=["proof recorded"]),
+                _stage_item("open_work"),
+                _stage_item("claimed_work"),
+            ],
+        )
+        assert str(v1["id"]) == str(draft["id"])
+        assert v1["status"] == "committed"
+        assert v1["revision"] == 1
+
+        v1_by_key = {todo["item_key"]: todo for todo in v1["items"]}
+        confirmed_claim = dispatcher.claim_todo(
+            engagement_id, v1_by_key["confirmed"]["id"], "worker-a"
+        )
+        assert confirmed_claim is not None
+        done = dispatcher.complete_todo(
+            engagement_id,
+            v1_by_key["confirmed"]["id"],
+            claim_token=confirmed_claim["claim_token"],
+            outcome="done",
+            evidence_refs=["evidence://confirmed"],
+        )
+        assert done["status"] == TodoStatus.DONE
+        assert done["outcome"] == "done"
+        assert done["evidence_refs"] == ["evidence://confirmed"]
+
+        claimed = dispatcher.claim_todo(
+            engagement_id, v1_by_key["claimed_work"]["id"], "worker-b"
+        )
+        assert claimed is not None
+        assert claimed["status"] == TodoStatus.IN_PROGRESS
+        old_token = claimed["claim_token"]
+
+        heartbeat = dispatcher.heartbeat_todo(
+            engagement_id, claimed["id"], claim_token=old_token
+        )
+        assert heartbeat["last_heartbeat_at"] is not None
+        with pytest.raises(GraphClaimLostError):
+            dispatcher.heartbeat_todo(
+                engagement_id, claimed["id"], claim_token=str(uuid.uuid4())
+            )
+
+        v2 = dispatcher.commit_stage_plan(
+            engagement_id,
+            "recon",
+            items=[_stage_item("follow_up")],
+            replan_reason="verification failed for confirmed work",
+        )
+        assert v2["revision"] == 2
+        assert str(v2["parent_plan_id"]) == str(v1["id"])
+        assert v2["plan_digest"] != v1["plan_digest"]
+        assert len(v2["items"]) == 1
+
+        v1_items = {todo["item_key"]: todo for todo in repo.find_stage_plan_items(v1["id"])}
+        assert v1_items["confirmed"]["status"] == TodoStatus.DONE
+        assert v1_items["confirmed"]["completed_at"] is not None
+        for key in ("open_work", "claimed_work"):
+            superseded = v1_items[key]
+            assert superseded["status"] == TodoStatus.SUPERSEDED
+            assert str(superseded["superseded_by"]) == str(v2["id"])
+            assert superseded["superseded_reason"] == (
+                "verification failed for confirmed work"
+            )
+            assert superseded["lease_expires_at"] is None
+            assert superseded.get("claim_token") is None
+            assert superseded.get("has_claim_token") is False
+
+        with pytest.raises(GraphClaimLostError):
+            dispatcher.heartbeat_todo(
+                engagement_id, claimed["id"], claim_token=old_token
+            )
+        with pytest.raises(GraphMutationError):
+            dispatcher.complete_todo(
+                engagement_id,
+                claimed["id"],
+                claim_token=old_token,
+                evidence_refs=["late evidence"],
+            )
+
+        snapshot = dispatcher.fetch_todo_snapshot(engagement_id, "recon")
+        assert str(snapshot["plan"]["id"]) == str(v2["id"])
+        assert [item["item_key"] for item in snapshot["items"]] == ["follow_up"]
+        history = {row["item_key"]: row for row in snapshot["completed_history"]}
+        assert history["confirmed"]["status"] == TodoStatus.DONE
+        assert history["confirmed"]["outcome"] == "done"
+        assert "open_work" not in history
+
+        events = dispatcher.find_stage_gate_events(engagement_id, stage="recon")
+        assert [event["kind"] for event in events].count("plan_committed") == 2
+        assert "item_claimed" in [event["kind"] for event in events]
+        assert "item_completed" in [event["kind"] for event in events]
+
+        superseded_rows = dispatcher.supersede_open_todos(
+            engagement_id, "recon", superseded_by=str(uuid.uuid4())
+        )
+        assert len(superseded_rows) == 1
+        assert superseded_rows[0]["item_key"] == "follow_up"
+        assert superseded_rows[0]["status"] == TodoStatus.SUPERSEDED
+        final_items = {todo["item_key"]: todo for todo in repo.find_stage_plan_items(v2["id"])}
+        assert final_items["follow_up"]["status"] == TodoStatus.SUPERSEDED
+        assert (repo.find_stage_plan_items(v1["id"])[0]["status"]) in {
+            TodoStatus.DONE,
+            TodoStatus.SUPERSEDED,
+        }
+
+    def test_claim_enforces_multi_dependencies_and_evidence_completion(self):
+        engagement_id, dispatcher, repo = self._seed()
+        plan = dispatcher.commit_stage_plan(
+            engagement_id,
+            "recon",
+            items=[
+                _stage_item(
+                    "seed",
+                    acceptance=["seed evidence captured", "seed artifact stored"],
+                ),
+                _stage_item("probe", depends_on=["seed"]),
+                _stage_item(
+                    "confirm",
+                    depends_on=["seed", "probe"],
+                    acceptance=["confirmation evidence captured"],
+                ),
+            ],
+        )
+        by_key = {todo["item_key"]: todo for todo in plan["items"]}
+
+        with pytest.raises(GraphMutationError, match="must be claimed"):
+            dispatcher.complete_todo(
+                engagement_id,
+                by_key["seed"]["id"],
+                evidence_refs=["evidence://unclaimed-1", "evidence://unclaimed-2"],
+            )
+        with pytest.raises(GraphMutationError, match="not ready"):
+            dispatcher.claim_todo(engagement_id, by_key["probe"]["id"], "worker-a")
+        assert dispatcher.claim_todo(
+            engagement_id, owner="worker-a", stage="recon"
+        )["item_key"] == "seed"
+
+        # Re-read after the next-ready claim and verify fencing/heartbeat.
+        seed = next(
+            todo
+            for todo in dispatcher.find_todos_for_engagement(engagement_id)
+            if todo["item_key"] == "seed"
+        )
+        assert seed["status"] == TodoStatus.IN_PROGRESS
+        assert seed["owner"] == "worker-a"
+        assert seed["attempts"] == 1
+        assert seed["claim_token"] is not None
+        assert seed["lease_expires_at"] is not None
+
+        with pytest.raises(GraphClaimLostError):
+            dispatcher.complete_todo(
+                engagement_id,
+                seed["id"],
+                claim_token=str(uuid.uuid4()),
+                evidence_refs=["wrong token"],
+            )
+
+        with pytest.raises(GraphMutationError, match="without evidence_refs"):
+            dispatcher.complete_todo(
+                engagement_id,
+                seed["id"],
+                claim_token=seed["claim_token"],
+            )
+        unchanged = next(
+            todo
+            for todo in dispatcher.find_todos_for_engagement(engagement_id)
+            if todo["id"] == seed["id"]
+        )
+        assert unchanged["status"] == TodoStatus.IN_PROGRESS
+        assert unchanged["claim_token"] == seed["claim_token"]
+        assert unchanged["evidence_gap"]["missing_evidence_count"] == 2
+        assert unchanged["evidence_gap"]["todo_id"] == str(seed["id"])
+
+        with pytest.raises(GraphMutationError, match="acceptance criterion"):
+            dispatcher.complete_todo(
+                engagement_id,
+                seed["id"],
+                claim_token=seed["claim_token"],
+                evidence_refs=["only one ref"],
+            )
+        still_open = next(
+            todo
+            for todo in dispatcher.find_todos_for_engagement(engagement_id)
+            if todo["id"] == seed["id"]
+        )
+        assert still_open["status"] == TodoStatus.IN_PROGRESS
+        assert still_open["evidence_gap"]["missing_evidence_count"] == 1
+
+        completed_seed = dispatcher.complete_todo(
+            engagement_id,
+            seed["id"],
+            claim_token=seed["claim_token"],
+            outcome="done",
+            evidence_refs=["evidence://seed-1", "evidence://seed-2"],
+        )
+        assert completed_seed["status"] == TodoStatus.DONE
+        assert completed_seed["outcome"] == "done"
+        assert completed_seed["evidence_refs"] == [
+            "evidence://seed-1",
+            "evidence://seed-2",
+        ]
+        assert completed_seed["claim_token"] is None
+        assert completed_seed["lease_expires_at"] is None
+        assert completed_seed["evidence_gap"] is None
+        assert completed_seed["completed_at"] is not None
+
+        probe = dispatcher.claim_todo(
+            engagement_id,
+            owner="worker-b",
+            item_key="probe",
+            stage="recon",
+        )
+        assert probe is not None
+        assert probe["item_key"] == "probe"
+        assert dispatcher.claim_todo(
+            engagement_id,
+            owner="worker-c",
+            stage="recon",
+        ) is None  # confirm still waits on probe
+
+        failed = dispatcher.complete_todo(
+            engagement_id,
+            probe["id"],
+            claim_token=probe["claim_token"],
+            outcome="failed",
+            evidence_refs=["evidence://probe-error"],
+            reason="probe tool returned 500",
+        )
+        assert failed["status"] == TodoStatus.BLOCKED
+        assert failed["outcome"] == "failed"
+        assert failed["outcome_reason"] == "probe tool returned 500"
+
+        with pytest.raises(GraphMutationError, match="not ready"):
+            dispatcher.claim_todo(
+                engagement_id,
+                by_key["confirm"]["id"],
+                "worker-d",
+            )
+
+        snapshot = dispatcher.fetch_todo_snapshot(engagement_id, "recon")
+        history = {row["item_key"]: row for row in snapshot["completed_history"]}
+        assert history["seed"]["outcome"] == "done"
+        assert history["probe"]["outcome"] == "failed"
+        seed_snapshot = next(item for item in snapshot["items"] if item["item_key"] == "seed")
+        assert seed_snapshot["evidence_refs"] == [
+            "evidence://seed-1",
+            "evidence://seed-2",
+        ]
+        assert seed_snapshot["evidence_gap"] is None
+        assert "claim_token" not in seed_snapshot
+
+    def test_phase_replan_parent_plan_is_superseded_atomically(self):
+        import psycopg2
+
+        engagement_id, dispatcher, _ = self._seed()
+        old_plan = dispatcher.commit_stage_plan(
+            engagement_id,
+            "scan",
+            phase="tech_deep_scan",
+            items=[
+                _stage_item(
+                    "baseline_phase",
+                    stage="scan",
+                    phase="tech_deep_scan",
+                )
+            ],
+        )
+        old_todo = old_plan["items"][0]
+        claimed = dispatcher.claim_todo(
+            engagement_id, old_todo["id"], "worker-phase"
+        )
+        assert claimed is not None
+        old_token = claimed["claim_token"]
+
+        new_plan = dispatcher.commit_stage_plan(
+            engagement_id,
+            "scan",
+            phase="tech_deep_scan_replan_1",
+            items=[
+                _stage_item(
+                    "alt_phase",
+                    stage="scan",
+                    phase="tech_deep_scan_replan_1",
+                )
+            ],
+            parent_plan_id=old_plan["id"],
+            replan_reason="previous phase assumption failed",
+        )
+        assert str(new_plan["parent_plan_id"]) == str(old_plan["id"])
+        assert new_plan["replan_reason"] == "previous phase assumption failed"
+
+        conn = psycopg2.connect(os.environ["DATABASE_URL"])
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status, superseded_at FROM stage_plans WHERE id = %s",
+                    (old_plan["id"],),
+                )
+                old_status, superseded_at = cur.fetchone()
+                assert old_status == "superseded"
+                assert superseded_at is not None
+                cur.execute(
+                    """
+                    SELECT status, superseded_by, superseded_reason,
+                           claim_token, lease_expires_at
+                    FROM planner_todos WHERE id = %s
+                    """,
+                    (old_todo["id"],),
+                )
+                row = cur.fetchone()
+                assert row[0] == TodoStatus.SUPERSEDED
+                assert str(row[1]) == str(new_plan["id"])
+                assert row[2] == "previous phase assumption failed"
+                assert row[3] is None
+                assert row[4] is None
+        finally:
+            conn.close()
+
+        with pytest.raises(GraphClaimLostError):
+            dispatcher.heartbeat_todo(
+                engagement_id, old_todo["id"], claim_token=old_token
+            )
+        assert dispatcher.fetch_todo_snapshot(
+            engagement_id, "scan", phase="tech_deep_scan"
+        )["plan"] is None
+        new_snapshot = dispatcher.fetch_todo_snapshot(
+            engagement_id, "scan", phase="tech_deep_scan_replan_1"
+        )
+        assert str(new_snapshot["plan"]["id"]) == str(new_plan["id"])

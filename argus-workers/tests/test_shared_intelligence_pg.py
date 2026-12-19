@@ -1553,14 +1553,28 @@ def _crash_before_finish(monkeypatch) -> None:
     monkeypatch.setattr(PostgresControlPlaneStore, "finish_task", crash_once)
 
 
+def _contract_todo_payload(variant: str = "verify") -> dict:
+    return {
+        "item_key": "verify-order-api",
+        "todo_type": "plan",
+        "stage": "explore",
+        "objective": f"Verify the order API {variant} response handling on the target",
+        "intent": (
+            f"To confirm whether the order API {variant} flow leaks another merchant's "
+            "data because the conclusion note needs follow-up proof before reporting."
+        ),
+        "targets": ["https://shop.example.com/api/orders"],
+        "acceptance": ["order API response evidence ingested for review"],
+    }
+
+
 def test_conclusion_todo_creation_is_idempotent_across_a_crash(store, monkeypatch):
     engagement_id = _engage(_org())
     claim = _claim(store, engagement_id, "todo idempotency")
     task_id = str(claim["task"]["id"])
+    payload = _contract_todo_payload()
     todos = [
-        ExploreTodo(
-            action="create", todo_type="plan", payload={"note": "verify the order API"}
-        )
+        ExploreTodo(action="create", todo_type="plan", payload=payload)
     ]
 
     _crash_before_finish(monkeypatch)
@@ -1582,13 +1596,16 @@ def test_conclusion_todo_creation_is_idempotent_across_a_crash(store, monkeypatc
     after = _todos(engagement_id)
     assert len(after) == 1
     assert after[0]["id"] == todo_id
-    assert after[0]["payload"] == {"note": "verify the order API"}
+    assert after[0]["payload"]["item_key"] == payload["item_key"]
+    assert after[0]["payload"]["objective"] == payload["objective"]
 
 
 def test_conflicting_conclusion_todo_replay_is_refused(store, monkeypatch):
     engagement_id = _engage(_org())
     claim = _claim(store, engagement_id, "todo conflict")
     task_id = str(claim["task"]["id"])
+    original = _contract_todo_payload("verify")
+    different = _contract_todo_payload("different")
 
     _crash_before_finish(monkeypatch)
     with pytest.raises(RuntimeError):
@@ -1596,9 +1613,7 @@ def test_conflicting_conclusion_todo_replay_is_refused(store, monkeypatch):
             task_id,
             "todo conflict",
             todos=[
-                ExploreTodo(
-                    action="create", todo_type="plan", payload={"note": "original"}
-                )
+                ExploreTodo(action="create", todo_type="plan", payload=original)
             ],
         )
     created = _todos(engagement_id)
@@ -1611,15 +1626,13 @@ def test_conflicting_conclusion_todo_replay_is_refused(store, monkeypatch):
             task_id,
             "todo conflict",
             todos=[
-                ExploreTodo(
-                    action="create", todo_type="plan", payload={"note": "different"}
-                )
+                ExploreTodo(action="create", todo_type="plan", payload=different)
             ],
         )
     after = _todos(engagement_id)
     assert len(after) == 1
     assert after[0]["id"] == created[0]["id"]
-    assert after[0]["payload"] == {"note": "original"}
+    assert after[0]["payload"]["objective"] == original["objective"]
 
 
 def test_ordinary_planner_todo_creation_is_unchanged(store):

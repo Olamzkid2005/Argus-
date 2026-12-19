@@ -14,6 +14,7 @@ from typing import Any, Protocol
 from control_plane.contracts import (
     DEFAULT_MAX_INTENTS,
     ProtocolError,
+    TodoContractProtocolError,
     WorkerTimeoutError,
     WorkerTransportError,
     parse_bootstrap_conclude,
@@ -103,6 +104,28 @@ class ControlPlaneDispatcher:
             engagement_id, "dispatcher", token=self._leader_token
         )
         self._leader_token = None
+
+    def _parse_explore_contract(
+        self, payload: Any, *, engagement_id: str, task_id: str
+    ) -> Any:
+        """Parse an explore result and audit any todo-contract rejection."""
+        try:
+            return parse_explore_result(payload)
+        except TodoContractProtocolError as exc:
+            try:
+                self._store.record_todo_contract_rejection(
+                    engagement_id,
+                    task_id=task_id,
+                    reason=str(exc),
+                    errors=exc.errors,
+                    todo_index=exc.todo_index,
+                )
+            except Exception as audit_exc:  # audit must not hide the rejection
+                logger.warning(
+                    "could not record todo contract rejection for audit: %s",
+                    audit_exc,
+                )
+            raise
 
     def _record_worker_failure(self, worker_id: str, exc: BaseException) -> None:
         """Record a transport/crash failure and fence the worker temporarily.
@@ -402,7 +425,9 @@ class ControlPlaneDispatcher:
                 )
             else:
                 payload = explore(job)
-            parsed = parse_explore_result(payload)
+            parsed = self._parse_explore_contract(
+                payload, engagement_id=engagement_id, task_id=str(task["id"])
+            )
         except GraphClaimLostError as exc:
             # The claim died mid-run (heartbeat or cancellation): stop the
             # worker path without a conclusion and without a fallback.
@@ -426,7 +451,9 @@ class ControlPlaneDispatcher:
                 return "cancelled"
             try:
                 payload = self._runner.explore(job, conclude=True)
-                parsed = parse_explore_result(payload)
+                parsed = self._parse_explore_contract(
+                    payload, engagement_id=engagement_id, task_id=str(task["id"])
+                )
             except CONCLUDE_FALLBACK_ERRORS as second_error:
                 self._record_worker_failure(worker_id, second_error)
                 self._store.fail_explore(

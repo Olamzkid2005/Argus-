@@ -244,6 +244,24 @@ def protocol_owns_intent_creation() -> bool:
         return False
 
 
+def _has_scheduled_work(overview: dict[str, Any]) -> bool:
+    """True when open intents, todos or committed plan items cover the frontier."""
+    if overview.get("open_intents") or overview.get("open_todo_count"):
+        return True
+    inactive = {"done", "superseded", "cancelled", "retired"}
+    for field_name in ("open_todos", "committed_plan_items"):
+        entries = overview.get(field_name) or []
+        if not isinstance(entries, (list, tuple)):
+            continue
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            status = str(item.get("status") or "open").strip().lower()
+            if status not in inactive:
+                return True
+    return False
+
+
 def run_planner_turn(
     engagement_id: str,
     *,
@@ -327,8 +345,7 @@ def run_planner_turn(
             not shadow
             and not defer_intent_creation
             and unmet_goals
-            and not after["open_intents"]
-            and not after["open_todo_count"]
+            and not _has_scheduled_work(after)
         ):
             raise PlannerHardFloorError(
                 "planner turn left unmet goal(s) "

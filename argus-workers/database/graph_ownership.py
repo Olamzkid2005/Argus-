@@ -110,6 +110,11 @@ _ALLOWED_REFERENCES = frozenset(
         # constructs DispatcherGraph and calls its dispatcher-owned methods, so
         # planning reads and writes stay inside the dispatcher write scope.
         "orchestrator_pkg/planning/engagement_intelligence.py",
+        # Todo-driven orchestration (M3): trusted orchestrator stage-gate
+        # service that plans/claims/completes stage todos only through
+        # DispatcherGraph's dispatcher-owned methods, so C-18 stays intact.
+        "orchestrator_pkg/todo_orchestration/service.py",
+        "orchestrator_pkg/todo_orchestration/gate.py",
         # Fact-and-intent control plane: the dispatcher is the single writer.
         "control_plane/store.py",
         "control_plane/dispatcher.py",

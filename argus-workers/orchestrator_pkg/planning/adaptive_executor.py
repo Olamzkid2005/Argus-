@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -135,6 +135,7 @@ class AdaptivePlanExecutor:
         intelligence_service: Any | None = None,
         intelligence_context: Any | None = None,
         intelligence_objective: str = "",
+        stage_gate: Any | None = None,
     ) -> None:
         self.planner = planner
         self.runner = runner
@@ -159,11 +160,111 @@ class AdaptivePlanExecutor:
         self.intelligence_service = intelligence_service
         self.intelligence_context = intelligence_context
         self.intelligence_objective = str(intelligence_objective or "")
+        # Optional M3 todo stage gate hook. It is called once at phase entry
+        # (before any task runs) and once at phase exit; None keeps the legacy
+        # behaviour exactly as before (ARGUS_TODO_ORCHESTRATION off).
+        self.stage_gate = stage_gate
         self._clock = clock or time.monotonic
 
     def _check_fence(self) -> None:
         if self.fencing_check is not None:
             self.fencing_check()
+
+    def _open_phase_gate(self, phase: TestingPhase) -> Any:
+        hook = self.stage_gate
+        if hook is None:
+            return None
+        begin = getattr(hook, "begin_phase", None)
+        if callable(begin):
+            return begin(phase)
+        if callable(hook):
+            return hook(phase)
+        return None
+
+    def _close_phase_gate(
+        self, phase: TestingPhase, session: Any, phase_status: str
+    ) -> None:
+        hook = self.stage_gate
+        if hook is None:
+            return
+        finish = getattr(hook, "finish_phase", None)
+        if callable(finish):
+            outcome = (
+                "failed" if phase_status in ("failed", "partial", "skipped") else None
+            )
+            finish(phase, session=session, outcome=outcome)
+
+    def _claim_phase_item(
+        self, phase: TestingPhase, task: ToolTask
+    ) -> dict[str, Any] | None:
+        hook = self.stage_gate
+        claim = getattr(hook, "claim_phase_item", None)
+        if not callable(claim):
+            return None
+        result = claim(phase, task)
+        if result is None:
+            return None
+        return dict(result) if isinstance(result, dict) else {"claim": result}
+
+    def _heartbeat_phase_item(
+        self, phase: TestingPhase, task: ToolTask, claim: dict[str, Any] | None
+    ) -> None:
+        if claim is None:
+            return
+        hook = self.stage_gate
+        heartbeat = getattr(hook, "heartbeat_phase_item", None)
+        if callable(heartbeat):
+            heartbeat(phase, task, claim)
+
+    def _complete_phase_item(
+        self,
+        phase: TestingPhase,
+        task: ToolTask,
+        claim: dict[str, Any] | None,
+        *,
+        outcome: str,
+        evidence_refs: list[Any] | None = None,
+        reason: str = "",
+    ) -> str | None:
+        """Write the task outcome back to its todo item; return error text on failure."""
+        if claim is None:
+            return None
+        hook = self.stage_gate
+        complete = getattr(hook, "complete_phase_item", None)
+        if not callable(complete):
+            return None
+        normalized = str(outcome or "failed").strip().lower()
+        if normalized not in ("done", "failed", "blocked"):
+            normalized = "failed" if normalized != "blocked" else "blocked"
+        refs = list(evidence_refs or ())
+        try:
+            complete(
+                phase,
+                task,
+                claim,
+                outcome=normalized,
+                evidence_refs=refs,
+                reason=reason,
+            )
+            return None
+        except Exception as exc:  # noqa: BLE001 - fail closed on completion refusal
+            error = f"todo completion failed: {exc}"
+            if normalized == "done":
+                # A done completion refused for missing evidence leaves the
+                # item in progress in the store; record the failed outcome with
+                # the gap reason so the phase blocks with a truthful status.
+                try:
+                    complete(
+                        phase,
+                        task,
+                        claim,
+                        outcome="failed",
+                        evidence_refs=refs,
+                        reason=f"evidence/acceptance incomplete: {exc}",
+                    )
+                except Exception:  # noqa: BLE001 - original refusal is the error
+                    pass
+            return error
 
     # ── Validation ──────────────────────────────────────────────────
 
@@ -447,7 +548,20 @@ class AdaptivePlanExecutor:
                     pass
                 continue
 
-            tasks = sorted(phase.tools, key=lambda t: t.priority)
+            # M3 todo stage gate: snapshot + committed plan before any task of
+            # this adaptive phase runs (no-op when the hook is not enabled).
+            phase_gate_session = self._open_phase_gate(phase)
+            phase_tools = list(phase.tools)
+            if (
+                phase_gate_session is not None
+                and isinstance(getattr(phase_gate_session, "plan", None), Mapping)
+                and getattr(phase_gate_session, "items", None) == []
+            ):
+                # AC-ADAPT-6: an empty committed plan (with its rationale) means
+                # no work is scheduled; never run tools without a claimed item.
+                phase_tools = []
+
+            tasks = sorted(phase_tools, key=lambda t: t.priority)
             try:
                 from incremental_intelligence.planner import (
                     order_tasks_by_dependencies,
@@ -532,6 +646,41 @@ class AdaptivePlanExecutor:
                     status="failed",
                     dependencies=deps,
                 )
+
+                # AC-ADAPT-5: no tool runs for an unclaimed stage item.
+                item_claim: dict[str, Any] | None = None
+                claim_fn = getattr(self.stage_gate, "claim_phase_item", None)
+                if callable(claim_fn):
+                    try:
+                        item_claim = self._claim_phase_item(phase, task)
+                    except Exception as exc:  # noqa: BLE001 - fail closed before tool
+                        outcome.status = "blocked"
+                        outcome.error = f"todo claim failed: {exc}"
+                        result.outcomes.append(outcome)
+                        result.status = "blocked"
+                        result.stop_reason = outcome.error
+                        phase_statuses[phase.name] = "failed"
+                        phase_had_failure = True
+                        phase_had_required_failure = True
+                        stop = True
+                        break
+
+                # Claim lease must be live before invoking the tool.
+                if item_claim is not None:
+                    try:
+                        self._heartbeat_phase_item(phase, task, item_claim)
+                    except Exception as exc:  # noqa: BLE001 - CLAIM_LOST aborts
+                        outcome.status = "failed"
+                        outcome.error = f"claim lost before tool execution: {exc}"
+                        result.outcomes.append(outcome)
+                        result.status = "failed"
+                        result.stop_reason = outcome.error
+                        phase_statuses[phase.name] = "failed"
+                        phase_had_failure = True
+                        phase_had_required_failure = True
+                        stop = True
+                        break
+
                 task_started = self._clock()
                 try:
                     raw = self._invoke_runner(task.tool_name, args, int(task.timeout))
@@ -539,6 +688,15 @@ class AdaptivePlanExecutor:
                     outcome.status = "skipped"
                     outcome.error = str(exc) or "tool unavailable"
                     outcome.duration_s = self._clock() - task_started
+                    settle_error = self._complete_phase_item(
+                        phase,
+                        task,
+                        item_claim,
+                        outcome="blocked",
+                        reason=outcome.error,
+                    )
+                    if settle_error:
+                        outcome.error = f"{outcome.error}; {settle_error}"
                     result.outcomes.append(outcome)
                     skipped_task_keys.add(task.tool_name)
                     skipped_task_keys.add(f"{phase.name}:{task.tool_name}")
@@ -550,6 +708,15 @@ class AdaptivePlanExecutor:
                     outcome.status = "failed"
                     outcome.error = f"{type(exc).__name__}: {exc}"
                     outcome.duration_s = self._clock() - task_started
+                    settle_error = self._complete_phase_item(
+                        phase,
+                        task,
+                        item_claim,
+                        outcome="failed",
+                        reason=outcome.error,
+                    )
+                    if settle_error:
+                        outcome.error = f"{outcome.error}; {settle_error}"
                     result.outcomes.append(outcome)
                     failed_task_keys.add(task.tool_name)
                     failed_task_keys.add(f"{phase.name}:{task.tool_name}")
@@ -562,6 +729,21 @@ class AdaptivePlanExecutor:
                 # phase that finished after ownership was lost must not write
                 # evidence or findings as the current generation.
                 self._check_fence()
+                if item_claim is not None:
+                    try:
+                        self._heartbeat_phase_item(phase, task, item_claim)
+                    except Exception as exc:  # noqa: BLE001 - lost claim: no conclusion
+                        outcome.duration_s = self._clock() - task_started
+                        outcome.status = "failed"
+                        outcome.error = f"claim lost after tool execution: {exc}"
+                        result.outcomes.append(outcome)
+                        result.status = "failed"
+                        result.stop_reason = outcome.error
+                        phase_statuses[phase.name] = "failed"
+                        phase_had_failure = True
+                        phase_had_required_failure = True
+                        stop = True
+                        break
                 outcome.duration_s = self._clock() - task_started
                 executed += 1
                 status, error = self._result_status(raw)
@@ -576,6 +758,15 @@ class AdaptivePlanExecutor:
                     pass
 
                 if status == "unauthorized":
+                    settle_error = self._complete_phase_item(
+                        phase,
+                        task,
+                        item_claim,
+                        outcome="blocked",
+                        reason=error or "runner denied execution",
+                    )
+                    if settle_error:
+                        outcome.error = f"{outcome.error}; {settle_error}"
                     result.outcomes.append(outcome)
                     result.status = "unauthorized"
                     result.stop_reason = error or "runner denied execution"
@@ -589,6 +780,32 @@ class AdaptivePlanExecutor:
                     except Exception as exc:  # noqa: BLE001 - lost evidence is a failure
                         outcome.status = "failed"
                         outcome.error = f"evidence capture failed: {exc}"
+                        settle_error = self._complete_phase_item(
+                            phase,
+                            task,
+                            item_claim,
+                            outcome="failed",
+                            reason=outcome.error,
+                        )
+                        if settle_error:
+                            outcome.error = f"{outcome.error}; {settle_error}"
+                        failed_task_keys.add(task.tool_name)
+                        failed_task_keys.add(f"{phase.name}:{task.tool_name}")
+                        phase_had_failure = True
+                        if task.required:
+                            phase_had_required_failure = True
+                        result.outcomes.append(outcome)
+                        continue
+                    settle_error = self._complete_phase_item(
+                        phase,
+                        task,
+                        item_claim,
+                        outcome="done",
+                        evidence_refs=refs,
+                    )
+                    if settle_error:
+                        outcome.status = "failed"
+                        outcome.error = settle_error
                         failed_task_keys.add(task.tool_name)
                         failed_task_keys.add(f"{phase.name}:{task.tool_name}")
                         phase_had_failure = True
@@ -605,12 +822,30 @@ class AdaptivePlanExecutor:
                     completed_task_keys.add(task.tool_name)
                     completed_task_keys.add(f"{phase.name}:{task.tool_name}")
                 elif status == "skipped":
+                    settle_error = self._complete_phase_item(
+                        phase,
+                        task,
+                        item_claim,
+                        outcome="blocked",
+                        reason=outcome.error or "tool skipped",
+                    )
+                    if settle_error:
+                        outcome.error = f"{outcome.error}; {settle_error}"
                     skipped_task_keys.add(task.tool_name)
                     skipped_task_keys.add(f"{phase.name}:{task.tool_name}")
                     phase_had_failure = True
                     if task.required:
                         phase_had_required_failure = True
                 else:
+                    settle_error = self._complete_phase_item(
+                        phase,
+                        task,
+                        item_claim,
+                        outcome="failed",
+                        reason=outcome.error or "tool failed",
+                    )
+                    if settle_error:
+                        outcome.error = f"{outcome.error}; {settle_error}"
                     failed_task_keys.add(task.tool_name)
                     failed_task_keys.add(f"{phase.name}:{task.tool_name}")
                     phase_had_failure = True
@@ -643,17 +878,36 @@ class AdaptivePlanExecutor:
             except Exception:
                 pass
 
+            self._close_phase_gate(phase, phase_gate_session, phase_status)
+
             result.executed_tasks = executed
             result.findings.extend(phase_findings)
 
             if phase_findings:
                 before_names = {p.name for p in plan.phases}
-                try:
-                    self.planner.update_plan_from_results(
-                        plan, phase.name, phase_findings
-                    )
-                except Exception as exc:  # noqa: BLE001 - replanning is bounded
-                    logger.warning("Adaptive replanning failed: %s", exc)
+                replan_phase_hook = getattr(self.stage_gate, "replan_phase", None)
+                if callable(replan_phase_hook):
+                    try:
+                        new_phase = replan_phase_hook(plan, phase, phase_findings)
+                        if isinstance(new_phase, TestingPhase):
+                            plan.phases.append(new_phase)
+                        elif isinstance(new_phase, WorkflowPlan):
+                            plan = new_phase
+                            result.plan = plan
+                    except Exception as exc:  # noqa: BLE001 - bounded replan
+                        if getattr(exc, "reason", None) == "replan_exhausted":
+                            result.status = "blocked"
+                            result.stop_reason = str(exc)
+                            stop = True
+                        else:
+                            logger.warning("Adaptive phase replan failed: %s", exc)
+                else:
+                    try:
+                        self.planner.update_plan_from_results(
+                            plan, phase.name, phase_findings
+                        )
+                    except Exception as exc:  # noqa: BLE001 - replanning is bounded
+                        logger.warning("Adaptive replanning failed: %s", exc)
                 new_names = [
                     p.name for p in plan.phases if p.name not in before_names
                 ]

@@ -425,6 +425,14 @@ class DispatcherGraph:
         depends_on: str | None = None,
         owner: str | None = None,
         dedupe_key: str | None = None,
+        plan_id: str | None = None,
+        item_key: str | None = None,
+        stage: str | None = None,
+        phase: str | None = None,
+        intent: str | None = None,
+        acceptance: list[str] | tuple[str, ...] | None = None,
+        targets: list[str] | tuple[str, ...] | None = None,
+        priority: int = 0,
     ) -> dict[str, Any]:
         """
         Create a persistent planner todo through the dispatcher-owned path.
@@ -445,6 +453,14 @@ class DispatcherGraph:
             depends_on=depends_on,
             owner=owner,
             dedupe_key=dedupe_key,
+            plan_id=plan_id,
+            item_key=item_key,
+            stage=stage,
+            phase=phase,
+            intent=intent,
+            acceptance=acceptance,
+            targets=targets,
+            priority=priority,
         )
 
     @dispatcher_owned
@@ -476,6 +492,27 @@ class DispatcherGraph:
             raise GraphMutationError("engagement_id is required")
         return self._repo.find_todos_for_engagement(
             engagement_id, status=status, todo_type=todo_type
+        )
+
+    def get_todo(
+        self, engagement_id: str, todo_id: str
+    ) -> dict[str, Any] | None:
+        """Read one planner todo through the dispatcher-owned path."""
+        if not engagement_id or not todo_id:
+            raise GraphMutationError("engagement_id and todo_id are required")
+        return self._repo.get_todo(engagement_id, todo_id)
+
+    @dispatcher_owned
+    def add_todo_dependency(
+        self, engagement_id: str, todo_id: str, depends_on_todo_id: str
+    ) -> dict[str, Any]:
+        """Persist a multi-dependency edge between two todos."""
+        if not engagement_id or not todo_id or not depends_on_todo_id:
+            raise GraphMutationError(
+                "engagement_id, todo_id and depends_on_todo_id are required"
+            )
+        return self._repo.add_todo_dependency(
+            engagement_id, todo_id, depends_on_todo_id
         )
 
     # ----- coverage-gap recon execution (A2) -----
@@ -566,6 +603,248 @@ class DispatcherGraph:
             raise GraphMutationError("engagement_id and todo_id are required")
         return self._repo.release_recon_todo(
             engagement_id, todo_id, claim_token=claim_token, reason=reason
+        )
+
+    # ----- stage plans and todo orchestration (M2) -----
+
+    @dispatcher_owned
+    def begin_stage_plan(
+        self,
+        engagement_id: str,
+        stage: str,
+        phase: str | None = None,
+        *,
+        author: str = "llm",
+        model: str | None = None,
+        prompt_digest: str | None = None,
+        parent_plan_id: str | None = None,
+        replan_reason: str | None = None,
+        plan_summary: str = "",
+        validation_errors=None,
+    ) -> dict[str, Any]:
+        """Open a draft stage-plan revision through the dispatcher-owned path."""
+        if not engagement_id or not stage:
+            raise GraphMutationError("engagement_id and stage are required")
+        return self._repo.begin_stage_plan(
+            engagement_id,
+            stage,
+            phase,
+            author=author,
+            model=model,
+            prompt_digest=prompt_digest,
+            parent_plan_id=parent_plan_id,
+            replan_reason=replan_reason,
+            plan_summary=plan_summary,
+            validation_errors=validation_errors,
+        )
+
+    @dispatcher_owned
+    def commit_stage_plan(
+        self,
+        engagement_id: str | None = None,
+        stage: str | None = None,
+        items=None,
+        *,
+        plan_id: str | None = None,
+        phase: str | None = None,
+        plan_digest: str | None = None,
+        plan_summary: str = "",
+        author: str = "llm",
+        model: str | None = None,
+        prompt_digest: str | None = None,
+        parent_plan_id: str | None = None,
+        replan_reason: str | None = None,
+        validation_errors=None,
+        snapshot_digest: str | None = None,
+    ) -> dict[str, Any]:
+        """Commit a stage plan revision through the dispatcher-owned path."""
+        if plan_id is None and not engagement_id:
+            raise GraphMutationError("engagement_id and stage are required")
+        return self._repo.commit_stage_plan(
+            engagement_id,
+            stage,
+            items,
+            plan_id=plan_id,
+            phase=phase,
+            plan_digest=plan_digest,
+            plan_summary=plan_summary,
+            author=author,
+            model=model,
+            prompt_digest=prompt_digest,
+            parent_plan_id=parent_plan_id,
+            replan_reason=replan_reason,
+            validation_errors=validation_errors,
+            snapshot_digest=snapshot_digest,
+        )
+
+    def fetch_todo_snapshot(
+        self,
+        engagement_id: str,
+        stage: str,
+        phase: str | None = None,
+        *,
+        history_limit: int = 200,
+        open_limit: int = 500,
+    ) -> dict[str, Any]:
+        """Read the bounded stage snapshot with its canonical digest."""
+        if not engagement_id or not stage:
+            raise GraphMutationError("engagement_id and stage are required")
+        return self._repo.fetch_todo_snapshot(
+            engagement_id,
+            stage,
+            phase,
+            history_limit=history_limit,
+            open_limit=open_limit,
+        )
+
+    @dispatcher_owned
+    def record_stage_gate_event(
+        self,
+        engagement_id: str,
+        stage: str,
+        *,
+        kind: str,
+        phase: str | None = None,
+        plan_id: str | None = None,
+        snapshot_digest: str | None = None,
+        detail=None,
+    ) -> dict[str, Any]:
+        """Append a stage gate audit event through the dispatcher-owned path."""
+        if not engagement_id or not stage or not kind:
+            raise GraphMutationError("engagement_id, stage and kind are required")
+        return self._repo.record_stage_gate_event(
+            engagement_id,
+            stage,
+            kind=kind,
+            phase=phase,
+            plan_id=plan_id,
+            snapshot_digest=snapshot_digest,
+            detail=detail,
+        )
+
+    def find_stage_gate_events(
+        self,
+        engagement_id: str,
+        *,
+        stage: str | None = None,
+        kind: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Read stage gate events through the dispatcher-owned path."""
+        if not engagement_id:
+            raise GraphMutationError("engagement_id is required")
+        return self._repo.find_stage_gate_events(
+            engagement_id, stage=stage, kind=kind, limit=limit
+        )
+
+    @dispatcher_owned
+    def claim_todo(
+        self,
+        engagement_id: str,
+        todo_id: str | None = None,
+        owner: str | None = None,
+        *,
+        item_key: str | None = None,
+        stage: str | None = None,
+        phase: str | None = None,
+        plan_id: str | None = None,
+        lease_seconds: int = 300,
+        snapshot_digest: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Claim a ready stage todo with fencing token and lease."""
+        if not engagement_id or not owner:
+            raise GraphMutationError("engagement_id and owner are required")
+        return self._repo.claim_todo(
+            engagement_id,
+            todo_id,
+            owner,
+            item_key=item_key,
+            stage=stage,
+            phase=phase,
+            plan_id=plan_id,
+            lease_seconds=lease_seconds,
+            snapshot_digest=snapshot_digest,
+        )
+
+    @dispatcher_owned
+    def heartbeat_todo(
+        self,
+        engagement_id: str,
+        todo_id: str,
+        *,
+        claim_token: str,
+        lease_seconds: int = 300,
+    ) -> dict[str, Any]:
+        """Renew a live todo claim; stale tokens receive CLAIM_LOST."""
+        if not engagement_id or not todo_id or not claim_token:
+            raise GraphMutationError(
+                "engagement_id, todo_id and claim_token are required"
+            )
+        return self._repo.heartbeat_todo(
+            engagement_id,
+            todo_id,
+            claim_token=claim_token,
+            lease_seconds=lease_seconds,
+        )
+
+    @dispatcher_owned
+    def complete_todo(
+        self,
+        engagement_id: str,
+        todo_id: str | None = None,
+        *,
+        claim_token: str | None = None,
+        outcome: str = "done",
+        evidence_refs=None,
+        item_key: str | None = None,
+        stage: str | None = None,
+        phase: str | None = None,
+        plan_id: str | None = None,
+        snapshot_digest: str | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Complete a claimed todo with evidence or a failed/blocked outcome."""
+        if not engagement_id or not (todo_id or item_key):
+            raise GraphMutationError(
+                "engagement_id and todo_id or item_key are required"
+            )
+        return self._repo.complete_todo(
+            engagement_id,
+            todo_id,
+            claim_token=claim_token,
+            outcome=outcome,
+            evidence_refs=evidence_refs,
+            item_key=item_key,
+            stage=stage,
+            phase=phase,
+            plan_id=plan_id,
+            snapshot_digest=snapshot_digest,
+            reason=reason,
+        )
+
+    @dispatcher_owned
+    def supersede_open_todos(
+        self,
+        engagement_id: str,
+        stage: str | None = None,
+        phase: str | None = None,
+        superseded_by: str | None = None,
+        *,
+        plan_id: str | None = None,
+        reason: str | None = None,
+        snapshot_digest: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Archive open/in_progress todos as superseded without deleting them."""
+        if not engagement_id:
+            raise GraphMutationError("engagement_id is required")
+        return self._repo.supersede_open_todos(
+            engagement_id,
+            stage,
+            phase,
+            superseded_by,
+            plan_id=plan_id,
+            reason=reason,
+            snapshot_digest=snapshot_digest,
         )
 
     # ----- planner turns + typed intent proposals (A3) -----

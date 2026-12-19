@@ -98,6 +98,11 @@ class ReplanDecision:
     task_state: dict | None = None
     #: Historical hypotheses retrieved for the replan (never authorization).
     intelligence_hypotheses: list[dict] = field(default_factory=list)
+    #: M4 committed-revision provenance (empty on the legacy in-memory path).
+    committed_plan_id: str = ""
+    ready_item_keys: list[str] = field(default_factory=list)
+    snapshot_digest: str = ""
+    replan_request: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -114,6 +119,10 @@ class ReplanDecision:
             "objectives_completed": list(self.objectives_completed),
             "task_state": copy.deepcopy(self.task_state),
             "intelligence_hypotheses": list(self.intelligence_hypotheses),
+            "committed_plan_id": self.committed_plan_id,
+            "ready_item_keys": list(self.ready_item_keys),
+            "snapshot_digest": self.snapshot_digest,
+            "replan_request": copy.deepcopy(self.replan_request),
         }
 
 
@@ -187,6 +196,9 @@ class VerificationReplanController:
         intelligence_service: Any | None = None,
         intelligence_context: Any | None = None,
         intelligence_objective: str = "",
+        todo_gate: Any | None = None,
+        todo_stage: str = "verification",
+        todo_phase: str | None = None,
     ) -> None:
         self.planner = planner
         self.plan = plan
@@ -208,6 +220,13 @@ class VerificationReplanController:
         self.intelligence_service = intelligence_service
         self.intelligence_context = intelligence_context
         self.intelligence_objective = str(intelligence_objective or "")
+        # M4: with ARGUS_TODO_ORCHESTRATION on, the orchestrator injects the
+        # todo stage gate. Triggers then call request_replan and the controller
+        # executes the committed revision's ready set instead of an in-memory
+        # alternative plan.
+        self.todo_gate = todo_gate
+        self.todo_stage = str(todo_stage or "verification")
+        self.todo_phase = todo_phase
         self._clock = clock or time.monotonic
         self._started = self._clock()
 
@@ -410,7 +429,7 @@ class VerificationReplanController:
                     self.intelligence_service.record_usage(
                         self.engagement_id,
                         evaluation.record.intelligence_id,
-                        decision="used",
+                        decision="proposed",
                         purpose="replanning",
                         detail={
                             "tools": sorted(record_tools & available_tools),
@@ -422,6 +441,56 @@ class VerificationReplanController:
         except Exception as exc:  # noqa: BLE001 - intelligence never blocks replan
             logger.debug("Replanning intelligence skipped: %s", exc)
             return alternatives, {}
+
+    def _replan_from_todo_gate(
+        self, phase: str, event: VerificationEvent
+    ) -> tuple[WorkflowPlan | None, list[str], dict[str, Any], str]:
+        """Call request_replan and read the committed revision's ready set."""
+        from orchestrator_pkg.todo_orchestration.planner import (
+            request_replan_and_read_ready,
+        )
+
+        reason = f"verification {event.outcome}" + (
+            f": {event.failed_assumption}" if event.failed_assumption else ""
+        )
+        planning_context = {
+            "outcome": event.outcome,
+            "verification_outcome": event.outcome,
+            "verification_phase": phase,
+            "tool": event.tool,
+            "finding_id": event.finding_id,
+            "task_id": event.task_id,
+            "failed_assumption": event.failed_assumption,
+            "evidence_refs": list(event.evidence_refs),
+            "verification_result": copy.deepcopy(event.verification_result),
+        }
+        try:
+            result = request_replan_and_read_ready(
+                self.todo_gate,
+                self.todo_stage,
+                self.todo_phase,
+                trigger_kind=f"verification_{event.outcome}",
+                trigger_todo_id=event.finding_id or event.task_id or None,
+                evidence_refs=event.evidence_refs,
+                reason=reason,
+                max_replans=self.max_replans,
+                planning_context=planning_context,
+                target=self.target,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed via blocked decision
+            blocker = f"todo replan failed: {exc}"
+            return None, [], {}, blocker
+        revised = result.get("workflow_plan")
+        if not isinstance(revised, WorkflowPlan):
+            blocker = "todo replan did not produce a committed revision plan"
+            return None, [], {}, blocker
+        meta = {
+            "plan_id": str(result.get("plan_id") or ""),
+            "snapshot_digest": str(result.get("snapshot_digest") or ""),
+            "request": result.get("request") or {},
+        }
+        ready_keys = [str(key) for key in (result.get("ready_item_keys") or [])]
+        return revised, ready_keys, meta, ""
 
     # ── feedback processing ─────────────────────────────────────────
 
@@ -663,7 +732,14 @@ class VerificationReplanController:
                 task_state=task_state,
             )
 
-        revised_plan, reason = self._build_revised_plan(phase, event)
+        ready_keys: list[str] = []
+        replan_meta: dict[str, Any] = {}
+        if self.todo_gate is not None:
+            revised_plan, ready_keys, replan_meta, reason = self._replan_from_todo_gate(
+                phase, event
+            )
+        else:
+            revised_plan, reason = self._build_revised_plan(phase, event)
         if revised_plan is None:
             self._stop("blocked", reason)
             return ReplanDecision(
@@ -685,7 +761,11 @@ class VerificationReplanController:
             reason=(
                 f"verification {outcome}"
                 + (f" ({event.failed_assumption})" if event.failed_assumption else "")
-                + "; revised plan generated"
+                + (
+                    f"; committed revision plan {replan_meta.get('plan_id')}"
+                    if replan_meta.get("plan_id")
+                    else "; revised plan generated"
+                )
             ),
             event=event,
             revised_plan=revised_plan,
@@ -694,6 +774,10 @@ class VerificationReplanController:
             intelligence_hypotheses=list(
                 getattr(revised_plan, "intelligence_hypotheses", None) or []
             ),
+            committed_plan_id=str(replan_meta.get("plan_id") or ""),
+            ready_item_keys=ready_keys,
+            snapshot_digest=str(replan_meta.get("snapshot_digest") or ""),
+            replan_request=dict(replan_meta.get("request") or {}),
         )
 
     def mark_plan_attempted(

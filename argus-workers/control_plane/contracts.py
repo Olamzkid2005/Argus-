@@ -9,6 +9,7 @@ fields, invalid fact references and conflicting result forms. The singular
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -48,6 +49,24 @@ class WorkerTimeoutError(TimeoutError):
 
 class ResultRejected(ProtocolError):
     """The worker explicitly returned ``accepted=false``."""
+
+
+class TodoContractProtocolError(ProtocolError):
+    """A create delta failed the todo contract; carries audit-safe errors."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        errors: Iterable[Mapping[str, Any]] = (),
+        todo_index: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.errors = tuple(dict(error) for error in errors)
+        self.todo_index = todo_index
+
+
+_ITEM_INDEX_PATTERN = re.compile(r"^items\[(\d+)\]")
 
 
 @dataclass(frozen=True)
@@ -99,6 +118,9 @@ class ExploreTodo:
     todo_id: str | None = None
     todo_type: str = "plan"
     payload: dict[str, Any] | None = None
+    evidence_refs: tuple[Any, ...] = ()
+    reason: str | None = None
+    claim_token: str | None = None
 
 
 @dataclass(frozen=True)
@@ -383,17 +405,69 @@ def _explore_anchors(raw: Any, where: str) -> tuple[ExploreAnchor, ...]:
     return tuple(anchors)
 
 
+def _todo_contract_enforced() -> bool:
+    from orchestrator_pkg.planning.flags import todo_orchestration_enabled
+
+    return todo_orchestration_enabled()
+
+
+def _todo_error_entry_index(
+    errors: Iterable[Any], create_entry_indexes: list[int]
+) -> int | None:
+    for error in errors:
+        match = _ITEM_INDEX_PATTERN.match(getattr(error, "field", ""))
+        if match:
+            position = int(match.group(1))
+            if 0 <= position < len(create_entry_indexes):
+                return create_entry_indexes[position]
+    return create_entry_indexes[0] if create_entry_indexes else None
+
+
+def _evidence_ref_list(raw: Any, where: str) -> tuple[Any, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)) or isinstance(raw, str):
+        raise ProtocolError(f"{where} must be an array")
+    refs: list[Any] = []
+    for index, ref in enumerate(raw):
+        if isinstance(ref, str):
+            text = ref.strip()
+            if not text:
+                raise ProtocolError(f"{where}[{index}] must not be empty")
+            refs.append(text)
+        elif isinstance(ref, Mapping) and ref:
+            refs.append(dict(ref))
+        else:
+            raise ProtocolError(
+                f"{where}[{index}] must be a non-empty string or object"
+            )
+    return tuple(refs)
+
+
 def _explore_todos(raw: Any, where: str) -> tuple[ExploreTodo, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, (list, tuple)):
         raise ProtocolError(f"{where}.todos must be an array")
-    todos: list[ExploreTodo] = []
+    enforced = _todo_contract_enforced()
+    pending: list[dict[str, Any]] = []
+    create_payloads: list[dict[str, Any]] = []
+    create_entry_indexes: list[int] = []
     for index, item in enumerate(raw):
         item_where = f"{where}.todos[{index}]"
         entry = _mapping(item, item_where)
         _unknown(
-            entry, ("action", "todo_id", "todo_type", "payload"), item_where
+            entry,
+            (
+                "action",
+                "todo_id",
+                "todo_type",
+                "payload",
+                "evidence_refs",
+                "claim_token",
+                "reason",
+            ),
+            item_where,
         )
         action = _text(entry, "action", item_where).lower()
         if action not in ("complete", "create"):
@@ -401,12 +475,127 @@ def _explore_todos(raw: Any, where: str) -> tuple[ExploreTodo, ...]:
         payload = entry.get("payload")
         if payload is not None and not isinstance(payload, Mapping):
             raise ProtocolError(f"{item_where}.payload must be an object")
+        todo_type = str(entry.get("todo_type") or "plan")
+        payload_dict = dict(payload) if payload is not None else None
+        create_pos: int | None = None
+        evidence_refs: tuple[Any, ...] = ()
+        reason: str | None = None
+        claim_token: str | None = None
+        if action == "create":
+            prepared = dict(payload_dict or {})
+            if "todo_type" not in prepared:
+                prepared["todo_type"] = todo_type
+            create_pos = len(create_payloads)
+            create_payloads.append(prepared)
+            create_entry_indexes.append(index)
+        else:
+            raw_refs = (
+                payload_dict.get("evidence_refs")
+                if payload_dict is not None and "evidence_refs" in payload_dict
+                else entry.get("evidence_refs")
+            )
+            if enforced:
+                evidence_refs = _evidence_ref_list(
+                    raw_refs, f"{item_where}.payload.evidence_refs"
+                )
+                if not evidence_refs:
+                    raise TodoContractProtocolError(
+                        f"{item_where} violates the todo contract: a complete "
+                        "delta requires evidence_refs covering acceptance criteria",
+                        errors=[
+                            {
+                                "field": f"{item_where}.payload.evidence_refs",
+                                "code": "evidence_required",
+                                "message": (
+                                    "complete delta requires non-empty evidence_refs "
+                                    "covering the todo's acceptance criteria"
+                                ),
+                            }
+                        ],
+                        todo_index=index,
+                    )
+            else:
+                if isinstance(raw_refs, (list, tuple)):
+                    evidence_refs = tuple(raw_refs)
+            reason_raw = (
+                payload_dict.get("reason")
+                if payload_dict is not None and payload_dict.get("reason") is not None
+                else entry.get("reason")
+            )
+            if reason_raw is not None:
+                if not isinstance(reason_raw, str):
+                    raise ProtocolError(f"{item_where}.reason must be a string")
+                reason = reason_raw.strip() or None
+            token_raw = (
+                payload_dict.get("claim_token")
+                if payload_dict is not None and payload_dict.get("claim_token") is not None
+                else entry.get("claim_token")
+            )
+            if token_raw is not None:
+                if not isinstance(token_raw, str) or not token_raw.strip():
+                    raise ProtocolError(
+                        f"{item_where}.claim_token must be a non-empty string"
+                    )
+                claim_token = token_raw.strip()
+            if evidence_refs:
+                if payload_dict is None:
+                    payload_dict = {}
+                payload_dict.setdefault("evidence_refs", list(evidence_refs))
+                if reason and "reason" not in payload_dict:
+                    payload_dict["reason"] = reason
+                if claim_token and "claim_token" not in payload_dict:
+                    payload_dict["claim_token"] = claim_token
+        pending.append(
+            {
+                "action": action,
+                "todo_id": str(entry.get("todo_id") or "") or None,
+                "todo_type": todo_type,
+                "payload": payload_dict,
+                "create_pos": create_pos,
+                "evidence_refs": evidence_refs,
+                "reason": reason,
+                "claim_token": claim_token,
+            }
+        )
+
+    validated_items = None
+    if create_payloads and enforced:
+        from orchestrator_pkg.todo_orchestration.contracts import (
+            StagePlanValidationError,
+            StagePlanValidator,
+        )
+
+        try:
+            validated_items = StagePlanValidator().validate_items(
+                create_payloads,
+                check_scope=False,
+                check_duplicates=False,
+            )
+        except StagePlanValidationError as exc:
+            todo_index = _todo_error_entry_index(exc.errors, create_entry_indexes)
+            raise TodoContractProtocolError(
+                f"{where} violates the todo contract: {exc}",
+                errors=exc.as_dicts(),
+                todo_index=todo_index,
+            ) from exc
+
+    todos: list[ExploreTodo] = []
+    for entry in pending:
+        todo_type = entry["todo_type"]
+        payload_dict = entry["payload"]
+        if entry["create_pos"] is not None and validated_items is not None:
+            item = validated_items[entry["create_pos"]]
+            todo_type = item.todo_type
+            payload_dict = item.to_dict()
         todos.append(
             ExploreTodo(
-                action=action,
-                todo_id=str(entry.get("todo_id") or "") or None,
-                todo_type=str(entry.get("todo_type") or "plan"),
-                payload=dict(payload) if payload is not None else None,
+                action=entry["action"],
+                todo_id=entry["todo_id"],
+                todo_type=todo_type,
+                payload=payload_dict,
+                evidence_refs=entry["evidence_refs"],
+                reason=entry["reason"],
+                claim_token=entry["claim_token"],
             )
         )
     return tuple(todos)

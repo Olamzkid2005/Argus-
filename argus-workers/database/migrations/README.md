@@ -14,6 +14,9 @@
   `..._usage`); consumes SPEC-verified discoveries and never grants authorization
 - `060_incremental_intelligence_keyset_indexes.sql` — keyset pagination indexes
   for Incremental Intelligence heads and SPEC experiences on upgraded databases
+- `061_stage_plans.sql` — todo-driven stage plans (`stage_plans`,
+  `planner_todo_dependencies`, `stage_gate_events`) and planner todo plan/item,
+  evidence, outcome and supersession columns
 
 ## How to Apply
 

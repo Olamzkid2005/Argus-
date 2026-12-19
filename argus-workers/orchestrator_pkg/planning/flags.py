@@ -2,8 +2,8 @@
 V2 orchestration feature flags and shadow mode (A5).
 
 ``ARGUS_ORCHESTRATION_V2``, ``ARGUS_GRAPH_EXPLORATION``,
-``ARGUS_HIERARCHICAL_DELEGATION`` and ``ARGUS_FACT_INTENT_PROTOCOL`` each accept
-``off``, ``shadow`` or ``on``.
+``ARGUS_HIERARCHICAL_DELEGATION``, ``ARGUS_FACT_INTENT_PROTOCOL`` and
+``ARGUS_TODO_ORCHESTRATION`` each accept ``off``, ``shadow`` or ``on``.
 
 **Defaults.** The graph planner loop is on by default in code: with the
 environment unset, ``ARGUS_ORCHESTRATION_V2`` and ``ARGUS_GRAPH_EXPLORATION``
@@ -36,15 +36,17 @@ FLAG_ENV_NAMES = {
     "graph_exploration": "ARGUS_GRAPH_EXPLORATION",
     "hierarchical_delegation": "ARGUS_HIERARCHICAL_DELEGATION",
     "fact_intent_protocol": "ARGUS_FACT_INTENT_PROTOCOL",
+    "todo_orchestration": "ARGUS_TODO_ORCHESTRATION",
 }
 
 #: Unset fallback per flag. The planner loop (orchestration + graph exploration)
-#: is on by default in code; the other two switches remain opt-in.
+#: is on by default in code; the other switches remain opt-in.
 DEFAULT_MODES = {
     "orchestration": "on",
     "graph_exploration": "on",
     "hierarchical_delegation": "off",
     "fact_intent_protocol": "off",
+    "todo_orchestration": "off",
 }
 
 
@@ -66,7 +68,7 @@ def flag_mode(flag: str) -> str:
     if env_name is None:
         raise KeyError(f"unknown orchestration flag: {flag}")
     return parse_mode(
-        os.getenv(env_name),
+        os.environ.get(env_name),
         name=env_name,
         default=DEFAULT_MODES.get(flag, "off"),
     )
@@ -83,6 +85,16 @@ def orchestration_mode() -> str:
 def hierarchical_delegation_mode() -> str:
     """The hierarchical delegation switch (``off`` | ``shadow`` | ``on``)."""
     return flag_mode("hierarchical_delegation")
+
+
+def todo_orchestration_mode() -> str:
+    """The todo-orchestration switch (``off`` | ``shadow`` | ``on``)."""
+    return flag_mode("todo_orchestration")
+
+
+def todo_orchestration_enabled() -> bool:
+    """True only when the todo contract is enforced in production paths."""
+    return todo_orchestration_mode() == "on"
 
 
 def effective_mode() -> str:

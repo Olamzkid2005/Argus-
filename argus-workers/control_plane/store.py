@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from psycopg2.extras import Json, RealDictCursor
 
@@ -37,6 +40,68 @@ ACTIVE_ENGAGEMENT_STATUSES = frozenset(
 TERMINAL_TASK_STATUSES = frozenset(
     {"succeeded", "failed", "cancelled", "rejected", "timed_out"}
 )
+
+_SECRET_PAYLOAD_KEYS = frozenset(
+    {"claim_token", "lease_token", "database_url", "dsn"}
+)
+
+
+def _worker_safe_value(value: Any) -> Any:
+    """Recursively strip authority secrets before snapshot data reaches a worker."""
+    if isinstance(value, Mapping):
+        return {
+            str(key): _worker_safe_value(item)
+            for key, item in value.items()
+            if str(key).lower() not in _SECRET_PAYLOAD_KEYS
+        }
+    if isinstance(value, (list, tuple)):
+        return [_worker_safe_value(item) for item in value]
+    return value
+
+
+def _acceptance_list(record: Mapping[str, Any]) -> list[str]:
+    """Read acceptance criteria from a todo row or its payload."""
+    raw = record.get("acceptance")
+    if not raw:
+        payload = record.get("payload")
+        if isinstance(payload, Mapping):
+            raw = payload.get("acceptance")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(item).strip() for item in raw if str(item or "").strip()]
+
+
+def _ref_identity(ref: Any) -> str:
+    if isinstance(ref, str):
+        return "text:" + ref.strip()
+    try:
+        return "json:" + json.dumps(
+            ref, sort_keys=True, separators=(",", ":"), default=str
+        )
+    except (TypeError, ValueError):
+        return "repr:" + repr(ref)
+
+
+def _todo_evidence_gaps(
+    acceptance: list[str], evidence_refs: tuple[Any, ...] | list[Any]
+) -> list[str]:
+    """Distinct evidence refs must cover every acceptance criterion (M2 rule)."""
+    distinct = {
+        _ref_identity(ref)
+        for ref in (evidence_refs or ())
+        if not (isinstance(ref, str) and not ref.strip())
+        and ref not in (None, "")
+    }
+    if not acceptance:
+        return [] if distinct else ["evidence_refs must contain at least one ref"]
+    if len(distinct) < len(acceptance):
+        return [
+            f"evidence_refs cover {len(distinct)} of {len(acceptance)} "
+            "acceptance criteria"
+        ]
+    return []
 
 
 class LeaseLost(ProtocolError):
@@ -69,6 +134,55 @@ def _cursor(commit: bool = True):
             yield cursor
         finally:
             cursor.close()
+
+
+_ITEM_ERROR_INDEX_PATTERN = re.compile(r"^items\[(\d+)\]")
+
+
+def _target_aliases(value: str) -> set[str]:
+    """Exact target plus URL path and query-parameter aliases."""
+    text = str(value or "").strip()
+    if not text:
+        return set()
+    aliases = {text}
+    if "://" in text:
+        try:
+            parts = urlsplit(text)
+        except ValueError:
+            return aliases
+        path = parts.path or ""
+        if path and path != "/":
+            aliases.add(path)
+        if parts.query:
+            for key in parse_qs(parts.query, keep_blank_values=True):
+                stripped = key.strip()
+                if stripped:
+                    aliases.add(stripped)
+    return aliases
+
+
+def _implicated_item_indices(errors: Any, items: list[Any]) -> set[int]:
+    indices: set[int] = set()
+    for error in errors:
+        match = _ITEM_ERROR_INDEX_PATTERN.match(getattr(error, "field", ""))
+        if match:
+            position = int(match.group(1))
+            if 0 <= position < len(items):
+                indices.add(position)
+            continue
+        extra = getattr(error, "extra", None) or {}
+        code = getattr(error, "code", "")
+        if code == "duplicate_item_key":
+            key = extra.get("item_key")
+            for position, item in enumerate(items):
+                if item.item_key == key:
+                    indices.add(position)
+        elif code == "dependency_cycle":
+            cycle = set(extra.get("cycle") or ())
+            for position, item in enumerate(items):
+                if item.item_key in cycle:
+                    indices.add(position)
+    return indices
 
 
 class PostgresControlPlaneStore:
@@ -759,6 +873,8 @@ class PostgresControlPlaneStore:
             "anchors": [],
             "open_todo_count": 0,
             "open_gap_keys": [],
+            "open_todos": [],
+            "committed_plan_items": [],
             "coverage": {},
         }
         try:
@@ -798,6 +914,16 @@ class PostgresControlPlaneStore:
         ]
         overview["open_todo_count"] = int(snapshot.get("open_todo_count") or 0)
         overview["open_gap_keys"] = list(snapshot.get("open_gap_keys") or [])
+        overview["open_todos"] = [
+            dict(row)
+            for row in (snapshot.get("open_todos") or [])[:100]
+            if isinstance(row, Mapping)
+        ]
+        overview["committed_plan_items"] = [
+            dict(row)
+            for row in (snapshot.get("committed_plan_items") or [])[:200]
+            if isinstance(row, Mapping)
+        ]
         try:
             anchors = self._graph.anchor_summary(engagement_id, limit=50)
         except Exception as exc:
@@ -1001,10 +1127,18 @@ class PostgresControlPlaneStore:
             )
             packet = None
             intelligence_unavailable = str(exc)
+        intent_payload = claimed.get("payload")
+        if not isinstance(intent_payload, Mapping):
+            intent_payload = {}
+        todo_stage = str(intent_payload.get("stage") or "explore")
+        todo_phase = intent_payload.get("phase")
+        todo_snapshot = self._fetch_explore_todo_snapshot(
+            engagement_id, todo_stage, todo_phase
+        )
         payload = {
             "intent": {
                 "id": str(claimed["id"]),
-                "objective": str((claimed.get("payload") or {}).get("objective", "")),
+                "objective": str(intent_payload.get("objective", "")),
             },
             "assets": package.get("assets", []),
             "prerequisite_facts": package.get("prerequisite_facts", []),
@@ -1014,6 +1148,7 @@ class PostgresControlPlaneStore:
             ],
             "intelligence": packet.as_dict() if packet is not None else {},
             "intelligence_unavailable": intelligence_unavailable,
+            "todo_snapshot": todo_snapshot,
         }
         task = self.start_task(
             engagement_id,
@@ -1026,8 +1161,65 @@ class PostgresControlPlaneStore:
         )
         return {"task": task, "job": self.explore_job(task)}
 
+    def _fetch_explore_todo_snapshot(
+        self,
+        engagement_id: str,
+        stage: str = "explore",
+        phase: str | None = None,
+    ) -> dict[str, Any]:
+        """Build the bounded todo snapshot attached to an explore job.
+
+        The snapshot is fetched before dispatch and stripped of claim/lease
+        tokens: the worker receives data only. Missing or failed reads degrade
+        to an explicit unavailable snapshot rather than blocking dispatch.
+        """
+        fallback: dict[str, Any] = {
+            "stage": stage,
+            "phase": phase,
+            "plan": None,
+            "items": [],
+            "open_todos": [],
+            "completed": [],
+            "other_open_todos": [],
+            "snapshot_digest": None,
+        }
+        fetcher = getattr(self._graph, "fetch_todo_snapshot", None)
+        if not callable(fetcher):
+            fallback["unavailable"] = "todo snapshot is unavailable"
+            return fallback
+        try:
+            snapshot = fetcher(engagement_id, stage, phase)
+        except Exception as exc:
+            logger.warning(
+                "todo snapshot unavailable for explore job of %s: %s",
+                engagement_id,
+                exc,
+            )
+            fallback["unavailable"] = str(exc)
+            return fallback
+        if not isinstance(snapshot, Mapping):
+            fallback["unavailable"] = "todo snapshot returned no object"
+            return fallback
+        safe = _worker_safe_value(dict(snapshot))
+        safe.setdefault("stage", stage)
+        safe.setdefault("phase", phase)
+        safe.setdefault("plan", None)
+        safe.setdefault("items", [])
+        safe.setdefault("open_todos", [])
+        safe.setdefault("completed", [])
+        safe.setdefault("other_open_todos", [])
+        safe.setdefault("snapshot_digest", None)
+        return safe
+
     def explore_job(self, task: dict[str, Any]) -> dict[str, Any]:
         request = dict(task.get("request") or {})
+        snapshot = request.get("todo_snapshot")
+        if not isinstance(snapshot, Mapping):
+            snapshot = {}
+        snapshot = _worker_safe_value(dict(snapshot))
+        items = snapshot.get("items")
+        if not isinstance(items, list):
+            items = []
         return {
             "task_id": str(task["id"]),
             "task_type": "explore",
@@ -1039,6 +1231,10 @@ class PostgresControlPlaneStore:
             # Immutable, bounded shared intelligence packet (data only).
             "intelligence": request.get("intelligence") or {},
             "intelligence_unavailable": request.get("intelligence_unavailable"),
+            # Fetched before dispatch; data only, with no claim/lease secrets.
+            "todo_snapshot": snapshot,
+            "todo_snapshot_digest": snapshot.get("snapshot_digest"),
+            "todo_items": items,
             "expected": "one non-empty fact description",
         }
 
@@ -1246,6 +1442,73 @@ class PostgresControlPlaneStore:
                 logger.warning("conclusion anchor %d not attached: %s", index, exc)
         return anchored
 
+    def _engagement_todo_scope(self, engagement_id: str) -> dict[str, Any]:
+        """Read scope authority plus in-scope graph target aliases."""
+        with _cursor(False) as cur:
+            cur.execute(
+                "SELECT target_url, authorized_scope FROM engagements WHERE id = %s",
+                (engagement_id,),
+            )
+            row = cur.fetchone() or {}
+        authorized_scope = row.get("authorized_scope") if row else None
+        allowed: set[str] = set()
+        if authorized_scope is not None:
+            from database.graph_identity import asset_in_scope
+
+            target_url = str(row.get("target_url") or "").strip()
+            if target_url and asset_in_scope("endpoint", target_url, authorized_scope):
+                allowed.update(_target_aliases(target_url))
+            repository = getattr(self._graph, "repository", None)
+            if repository is not None:
+                try:
+                    assets = repository.find_assets_for_scope(engagement_id, limit=1000)
+                except Exception as exc:
+                    logger.warning("could not list assets for todo scope: %s", exc)
+                    assets = []
+                for asset in assets:
+                    asset_type = str(asset.get("asset_type") or "")
+                    canonical_key = str(asset.get("canonical_key") or "")
+                    if not canonical_key or not asset_in_scope(
+                        asset_type, canonical_key, authorized_scope
+                    ):
+                        continue
+                    asset_id = str(asset.get("id") or "").strip()
+                    if asset_id:
+                        allowed.add(asset_id)
+                    allowed.update(_target_aliases(canonical_key))
+        return {
+            "authorized_scope": authorized_scope,
+            "allowed_targets": tuple(sorted(allowed)),
+        }
+
+    def record_todo_contract_rejection(
+        self,
+        engagement_id: str,
+        *,
+        task_id: str,
+        reason: str,
+        errors: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+        todo_index: int | None = None,
+        operation: str = "create_todo",
+    ) -> None:
+        """Write one rejected todo delta to the audit table."""
+        detail: dict[str, Any] = {
+            "source": "explore_conclusion",
+            "task_id": task_id,
+            "errors": list(errors),
+        }
+        if todo_index is not None:
+            detail["todo_index"] = todo_index
+        try:
+            self._graph.record_write_rejection(
+                engagement_id, operation, reason, detail=detail
+            )
+        except Exception as audit_exc:
+            logger.warning(
+                "could not record conclusion todo rejection for audit: %s",
+                audit_exc,
+            )
+
     def _persist_conclusion_todos(
         self,
         engagement_id: str,
@@ -1262,39 +1525,288 @@ class PostgresControlPlaneStore:
         todo instead of inserting a second one. A replay whose content disagrees
         with the stored row is refused (``GraphTodoConflict``) rather than
         silently overwriting it.
+
+        With ``ARGUS_TODO_ORCHESTRATION=on``, every ``create`` delta is validated
+        as one batch by the M1 todo contract before ``create_todo``; an invalid
+        delta is rejected with an audit row and a warning, never persisted as a
+        generic todo.
         """
         if not todos:
             return []
         from database.graph_errors import GraphTodoConflict
         from database.graph_repository import TodoStatus
+        from orchestrator_pkg.planning.flags import todo_orchestration_enabled
+        from orchestrator_pkg.todo_orchestration.contracts import (
+            StagePlanValidationError,
+            StagePlanValidator,
+        )
+
+        enforced = todo_orchestration_enabled()
+        records: list[dict[str, Any]] = []
+        for index, todo in enumerate(todos):
+            action = str(getattr(todo, "action", "") or "").lower()
+            todo_type = str(getattr(todo, "todo_type", "plan") or "plan")
+            payload = getattr(todo, "payload", None) or {}
+            payload_dict = dict(payload) if payload else {}
+            if action == "create" and enforced and "todo_type" not in payload_dict:
+                payload_dict["todo_type"] = todo_type
+            raw_refs = getattr(todo, "evidence_refs", ()) or ()
+            if not raw_refs:
+                raw_refs = payload_dict.get("evidence_refs") or ()
+            if isinstance(raw_refs, (list, tuple)):
+                evidence_refs = tuple(raw_refs)
+            else:
+                evidence_refs = (raw_refs,) if raw_refs else ()
+            reason = getattr(todo, "reason", None) or payload_dict.get("reason")
+            claim_token = getattr(todo, "claim_token", None) or payload_dict.get(
+                "claim_token"
+            )
+            records.append(
+                {
+                    "index": index,
+                    "todo": todo,
+                    "action": action,
+                    "todo_type": todo_type,
+                    "payload": payload_dict,
+                    "validated": None,
+                    "rejected": False,
+                    "evidence_refs": evidence_refs,
+                    "reason": reason,
+                    "claim_token": claim_token,
+                    "todo_record": None,
+                }
+            )
+
+        if enforced:
+            validator = StagePlanValidator()
+            scope_snapshot: dict[str, Any] | None = None
+            for record in records:
+                if record["action"] == "complete":
+                    todo_id = str(
+                        getattr(record["todo"], "todo_id", "") or ""
+                    )
+                    target = self._get_todo_for_completion(engagement_id, todo_id)
+                    record["todo_record"] = target
+                    if target is None:
+                        gaps = (
+                            []
+                            if record["evidence_refs"]
+                            else ["evidence_refs must contain at least one ref"]
+                        )
+                    else:
+                        gaps = _todo_evidence_gaps(
+                            _acceptance_list(target), record["evidence_refs"]
+                        )
+                    if gaps:
+                        message = "; ".join(gaps)
+                        errors = [
+                            {
+                                "field": (
+                                    f"todos[{record['index']}].payload.evidence_refs"
+                                ),
+                                "code": "evidence_required",
+                                "message": gap,
+                            }
+                            for gap in gaps
+                        ]
+                        reason = (
+                            f"conclusion todo[{record['index']}] completion refused: "
+                            f"evidence does not cover acceptance criteria: {message}"
+                        )
+                        self.record_todo_contract_rejection(
+                            engagement_id,
+                            task_id=task_id,
+                            reason=reason,
+                            errors=errors,
+                            todo_index=record["index"],
+                            operation="complete_todo",
+                        )
+                        warnings.append(
+                            f"todo[{record['index']}] completion refused: {message}"
+                        )
+                        logger.warning(
+                            "conclusion todo %d completion refused: %s",
+                            record["index"],
+                            message,
+                        )
+                        record["rejected"] = True
+                    continue
+                if record["action"] != "create":
+                    continue
+                if scope_snapshot is None:
+                    scope_snapshot = self._engagement_todo_scope(engagement_id)
+                try:
+                    record["validated"] = validator.validate_item(
+                        record["payload"], snapshot=scope_snapshot
+                    )
+                except StagePlanValidationError as exc:
+                    reason = (
+                        f"conclusion todo[{record['index']}] rejected by the todo "
+                        f"contract: {exc}"
+                    )
+                    self.record_todo_contract_rejection(
+                        engagement_id,
+                        task_id=task_id,
+                        reason=reason,
+                        errors=exc.as_dicts(),
+                        todo_index=record["index"],
+                    )
+                    warnings.append(f"todo[{record['index']}] rejected: {exc}")
+                    logger.warning(
+                        "conclusion todo %d rejected: %s", record["index"], exc
+                    )
+                    record["rejected"] = True
+
+            valid_records = [
+                record
+                for record in records
+                if record["action"] == "create"
+                and record["validated"] is not None
+                and not record["rejected"]
+            ]
+            if valid_records:
+                try:
+                    validator.validate_items(
+                        [record["validated"] for record in valid_records],
+                        check_scope=False,
+                        check_duplicates=False,
+                    )
+                except StagePlanValidationError as exc:
+                    implicated = _implicated_item_indices(
+                        exc.errors,
+                        [record["validated"] for record in valid_records],
+                    )
+                    if not implicated:
+                        implicated = set(range(len(valid_records)))
+                    for position in sorted(implicated):
+                        record = valid_records[position]
+                        reason = (
+                            f"conclusion todo[{record['index']}] rejected by the todo "
+                            f"contract: {exc}"
+                        )
+                        self.record_todo_contract_rejection(
+                            engagement_id,
+                            task_id=task_id,
+                            reason=reason,
+                            errors=exc.as_dicts(),
+                            todo_index=record["index"],
+                        )
+                        warnings.append(f"todo[{record['index']}] rejected: {exc}")
+                        logger.warning(
+                            "conclusion todo %d rejected: %s",
+                            record["index"],
+                            exc,
+                        )
+                        record["rejected"] = True
+                        record["validated"] = None
 
         applied: list[dict[str, Any]] = []
-        for index, todo in enumerate(todos):
+        pending_dependencies: list[tuple[dict[str, Any], list[str]]] = []
+        created_by_item_key: dict[str, str] = {}
+        for record in records:
+            index = record["index"]
+            action = record["action"]
+            if action == "create" and enforced:
+                if record["rejected"] or record["validated"] is None:
+                    continue
+                validated_item = record["validated"]
+                todo_type = validated_item.todo_type
+                payload_dict = validated_item.to_dict()
+            else:
+                todo_type = record["todo_type"]
+                payload_dict = record["payload"]
             try:
-                action = str(getattr(todo, "action", "") or "").lower()
                 if action == "complete":
-                    todo_id = str(getattr(todo, "todo_id", "") or "")
+                    todo_id = str(getattr(record["todo"], "todo_id", "") or "")
                     if not todo_id:
-                        raise GraphMutationError(
-                            "todo complete needs a todo_id"
+                        raise GraphMutationError("todo complete needs a todo_id")
+                    if enforced:
+                        if record["rejected"]:
+                            continue
+                        evidence_refs = list(record["evidence_refs"])
+                        if not evidence_refs:
+                            raise GraphMutationError(
+                                "complete delta requires evidence_refs"
+                            )
+                        target = record.get("todo_record")
+                        if target is None:
+                            target = self._get_todo_for_completion(
+                                engagement_id, todo_id
+                            )
+                        claim_token = record.get("claim_token") or (
+                            target.get("claim_token")
+                            if isinstance(target, Mapping)
+                            else None
                         )
-                    updated = self._graph.update_todo_status(todo_id, TodoStatus.DONE)
+                        completer = getattr(self._graph, "complete_todo", None)
+                        if callable(completer):
+                            updated = completer(
+                                engagement_id,
+                                todo_id,
+                                claim_token=claim_token,
+                                outcome="done",
+                                evidence_refs=evidence_refs,
+                                reason=record.get("reason"),
+                            )
+                        else:
+                            updater = getattr(
+                                self._graph, "update_todo_status", None
+                            )
+                            if not callable(updater):
+                                raise GraphMutationError(
+                                    "graph surface cannot complete todos"
+                                )
+                            updated = updater(todo_id, TodoStatus.DONE)
+                    else:
+                        updated = self._graph.update_todo_status(
+                            todo_id, TodoStatus.DONE
+                        )
                     applied.append({"action": "complete", "todo": updated})
                 elif action == "create":
-                    payload = getattr(todo, "payload", None)
+                    create_kwargs: dict[str, Any] = {}
+                    if enforced:
+                        validated_item = record["validated"]
+                        create_kwargs = {
+                            "item_key": validated_item.item_key,
+                            "stage": validated_item.stage,
+                            "phase": validated_item.phase,
+                            "intent": validated_item.intent,
+                            "acceptance": list(validated_item.acceptance),
+                            "targets": list(validated_item.targets),
+                            "priority": validated_item.priority,
+                        }
                     created = self._graph.create_todo(
                         engagement_id,
-                        todo_type=str(
-                            getattr(todo, "todo_type", "plan") or "plan"
-                        ),
-                        payload=dict(payload) if payload else {},
+                        todo_type=todo_type,
+                        payload=payload_dict,
                         dedupe_key=f"conclusion:{task_id}:{index}",
+                        **create_kwargs,
                     )
                     applied.append({"action": "create", "todo": created})
+                    if enforced and isinstance(created, Mapping):
+                        created_id = str(created.get("id") or "")
+                        item_key = (
+                            payload_dict.get("item_key")
+                            if isinstance(payload_dict, Mapping)
+                            else None
+                        )
+                        if item_key and created_id:
+                            created_by_item_key[str(item_key)] = created_id
+                        deps = (
+                            payload_dict.get("depends_on")
+                            if isinstance(payload_dict, Mapping)
+                            else None
+                        )
+                        if (
+                            isinstance(deps, (list, tuple))
+                            and deps
+                            and created_id
+                        ):
+                            pending_dependencies.append(
+                                (created, [str(dep) for dep in deps])
+                            )
                 else:
-                    raise GraphMutationError(
-                        f"unknown todo action {action!r}"
-                    )
+                    raise GraphMutationError(f"unknown todo action {action!r}")
             except GraphTodoConflict:
                 # A retry that disagrees with the stored todo is an integrity
                 # fault: surface it instead of hiding it in the warnings.
@@ -1302,7 +1814,54 @@ class PostgresControlPlaneStore:
             except Exception as exc:
                 warnings.append(f"todo[{index}] not applied: {exc}")
                 logger.warning("conclusion todo %d not applied: %s", index, exc)
+        if enforced and pending_dependencies:
+            adder = getattr(self._graph, "add_todo_dependency", None)
+            if callable(adder):
+                for created, dep_keys in pending_dependencies:
+                    created_id = str(created.get("id") or "")
+                    if not created_id:
+                        continue
+                    for dep_key in dep_keys:
+                        dep_id = created_by_item_key.get(dep_key)
+                        if not dep_id or dep_id == created_id:
+                            continue
+                        try:
+                            adder(engagement_id, created_id, dep_id)
+                        except Exception as exc:
+                            warnings.append(
+                                f"todo dependency {dep_key} not applied: {exc}"
+                            )
+                            logger.warning(
+                                "conclusion todo dependency %s not applied: %s",
+                                dep_key,
+                                exc,
+                            )
         return applied
+
+    def _get_todo_for_completion(
+        self, engagement_id: str, todo_id: str
+    ) -> dict[str, Any] | None:
+        """Load one todo row so completion can verify acceptance coverage."""
+        if not todo_id:
+            return None
+        try:
+            getter = getattr(self._graph, "get_todo", None)
+            if callable(getter):
+                row = getter(engagement_id, todo_id)
+                if isinstance(row, Mapping):
+                    return dict(row)
+            finder = getattr(self._graph, "find_todos_for_engagement", None)
+            if callable(finder):
+                for row in finder(engagement_id) or []:
+                    if isinstance(row, Mapping) and str(row.get("id") or "") == str(
+                        todo_id
+                    ):
+                        return dict(row)
+        except Exception as exc:
+            logger.debug(
+                "could not load todo %s for completion check: %s", todo_id, exc
+            )
+        return None
 
     def _link_prerequisite_facts(
         self,

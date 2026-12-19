@@ -36,10 +36,14 @@ class ToolTask:
     duplicate_of: str = ""
     duplicate_reason: str = ""
     #: Optional task dependencies: qualified ``phase:tool``, bare tool names,
-    #: or phase names that must complete before this task is eligible.
+    #: or phase names that must complete before this task is eligible. Same
+    #: phase ``phase:tool`` and bare tool names are ordered within the phase;
+    #: cross-phase references and phase names are satisfied by phase ordering.
     depends_on: list[str] = field(default_factory=list)
     #: SPEC objective this task contributes evidence to (empty when generic).
     objective_id: str = ""
+    #: Committed stage-plan item key this task executes (set for replan/ready-set plans).
+    item_key: str = ""
 
 
 def _has_min_recon(recon_context) -> bool:

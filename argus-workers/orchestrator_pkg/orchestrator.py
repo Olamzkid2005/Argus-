@@ -6,9 +6,14 @@ Requirements: 20.1, 20.2, 20.3, 20.4, 20.5, 20.6, 20.7, 21.1, 21.2, 31.2, 31.3
 """
 
 import atexit
+import copy
+import functools
 import logging
 import os
 import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
 from config.constants import (
     DEFAULT_AGGRESSIVENESS,
@@ -47,7 +52,7 @@ from tracing import (
 from utils.logging_utils import ScanLogger
 
 # websocket_events import removed (Gap 10.1 — all events now use streaming.py SSE)
-from .repo_scan import execute_repo_scan
+from .repo_scan import execute_repo_scan, execute_source_scan
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +86,345 @@ def _severity_rank(value: object) -> int:
     if isinstance(value, (int, float)):
         return int(value)
     return _SEVERITY_RANKS.get(str(value or "").strip().upper(), -1)
+
+
+def _job_has_target(job) -> bool:
+    if not isinstance(job, dict):
+        return False
+    if job.get("target"):
+        return True
+    targets = job.get("targets")
+    return bool(targets)
+
+
+def _extract_stage_evidence_refs(result: Any, *, limit: int = 100) -> list[str]:
+    """Collect real evidence/finding/artifact references from a stage result."""
+    refs: list[str] = []
+
+    def add(value: Any) -> None:
+        if value in (None, ""):
+            return
+        if isinstance(value, (list, tuple, set)):
+            for entry in value:
+                add(entry)
+            return
+        if isinstance(value, Mapping):
+            for key in (
+                "ref",
+                "id",
+                "path",
+                "finding_id",
+                "evidence_id",
+                "artifact_id",
+            ):
+                if value.get(key):
+                    add(value.get(key))
+                    return
+            return
+        text = str(value).strip()
+        if text and text not in refs and len(refs) < limit:
+            refs.append(text)
+
+    if not isinstance(result, Mapping):
+        return refs
+    evidence_keys = (
+        "evidence_refs",
+        "artifact_refs",
+        "proof_evidence_refs",
+        "proof_control_refs",
+        "control_refs",
+        "report_path",
+        "markdown_path",
+        "html_path",
+        "pdf_path",
+        "sbom_path",
+        "output_path",
+        "path",
+        "evidence",
+        "evidence_id",
+    )
+    for key in evidence_keys:
+        if key in result:
+            add(result.get(key))
+    for findings_key in (
+        "findings",
+        "new_findings",
+        "scored_findings",
+        "promoted_findings",
+        "replan_findings",
+        "verification_details",
+    ):
+        findings = result.get(findings_key)
+        if not isinstance(findings, list):
+            continue
+        for finding in findings:
+            if not isinstance(finding, Mapping):
+                continue
+            for key in ("finding_id", "id", "evidence_refs", "artifact_refs"):
+                if finding.get(key):
+                    add(finding.get(key))
+    for key in ("verified_ids", "finding_ids", "confirmed_ids"):
+        if key in result:
+            add(result.get(key))
+    for report in (result.get("report"), result.get("analysis")):
+        if not isinstance(report, Mapping):
+            continue
+        for key in (
+            "report_path",
+            "markdown_path",
+            "html_path",
+            "pdf_path",
+            "path",
+            "id",
+            "report_id",
+            "evidence_refs",
+        ):
+            if report.get(key):
+                add(report.get(key))
+    return refs
+
+
+def _criterion_evidence_refs(
+    acceptance: Any, refs: list[str]
+) -> list[Any]:
+    """Map real evidence refs onto each acceptance criterion."""
+    if isinstance(acceptance, str):
+        criteria = [acceptance]
+    elif isinstance(acceptance, (list, tuple)):
+        criteria = [str(criterion) for criterion in acceptance if str(criterion).strip()]
+    else:
+        criteria = []
+    if not refs:
+        return []
+    if not criteria:
+        return list(refs)
+    return [
+        {
+            "ref": refs[index % len(refs)],
+            "criterion": criterion,
+            "criterion_index": index,
+        }
+        for index, criterion in enumerate(criteria)
+    ]
+
+
+def _stage_session_items(session: Any) -> list[dict[str, Any]]:
+    if session is None:
+        return []
+    raw = (
+        session.get("items")
+        if isinstance(session, Mapping)
+        else getattr(session, "items", None)
+    )
+    return [dict(item) for item in (raw or ()) if isinstance(item, Mapping)]
+
+
+def _claim_stage_items(gate: Any, session: Any, stage_name: str) -> dict[str, dict[str, Any]]:
+    service = getattr(gate, "service", None)
+    if not callable(getattr(service, "claim_item", None)):
+        return {}
+    items = _stage_session_items(session)
+    if not items:
+        return {}
+    claims: dict[str, dict[str, Any]] = {}
+    owner = str(getattr(gate, "owner", "orchestrator") or "orchestrator")
+    remaining = list(items)
+    for _ in range(max(1, len(remaining))):
+        progressed = False
+        next_remaining: list[dict[str, Any]] = []
+        for item in remaining:
+            status = str(item.get("status") or "open").strip().lower()
+            todo_id = str(item.get("id") or item.get("todo_id") or "")
+            if not todo_id or status in ("done", "superseded") or todo_id in claims:
+                continue
+            try:
+                claim = service.claim_item(
+                    todo_id,
+                    item_key=str(item.get("item_key") or "") or None,
+                    owner=owner,
+                    stage=stage_name,
+                    phase=None,
+                )
+            except Exception:
+                next_remaining.append(item)
+                continue
+            claims[todo_id] = dict(claim) if isinstance(claim, Mapping) else {}
+            item["status"] = "in_progress"
+            progressed = True
+        remaining = next_remaining
+        if not remaining or not progressed:
+            break
+    return claims
+
+
+def _settle_stage_items(
+    gate: Any,
+    session: Any,
+    stage_name: str,
+    result: Any,
+    claims: dict[str, dict[str, Any]],
+    *,
+    outcome: str = "done",
+    reason: str = "",
+) -> None:
+    service = getattr(gate, "service", None)
+    if not callable(getattr(service, "complete_item", None)):
+        return
+    items = _stage_session_items(session)
+    if not items:
+        return
+    owner = str(getattr(gate, "owner", "orchestrator") or "orchestrator")
+    refs = _extract_stage_evidence_refs(result) if outcome == "done" else []
+    remaining = [
+        item
+        for item in items
+        if str(item.get("status") or "open").strip().lower()
+        not in ("done", "superseded")
+    ]
+    for _ in range(max(1, len(remaining)) + 1):
+        progressed = False
+        next_remaining: list[dict[str, Any]] = []
+        for item in remaining:
+            todo_id = str(item.get("id") or item.get("todo_id") or "")
+            if not todo_id:
+                continue
+            claim = claims.get(todo_id)
+            if claim is None:
+                try:
+                    claim = service.claim_item(
+                        todo_id,
+                        item_key=str(item.get("item_key") or "") or None,
+                        owner=owner,
+                        stage=stage_name,
+                        phase=None,
+                    )
+                except Exception:
+                    next_remaining.append(item)
+                    continue
+                claim = dict(claim) if isinstance(claim, Mapping) else {}
+                claims[todo_id] = claim
+            token = str(claim.get("claim_token") or "")
+            if not token:
+                next_remaining.append(item)
+                continue
+            evidence_refs: list[Any] = []
+            if outcome == "done":
+                evidence_refs = _criterion_evidence_refs(
+                    item.get("acceptance"), refs
+                )
+                if not evidence_refs:
+                    # No real evidence reference exists: leave the item open so
+                    # finish_stage fails closed instead of faking completion.
+                    next_remaining.append(item)
+                    continue
+            try:
+                service.complete_item(
+                    todo_id,
+                    claim_token=token,
+                    outcome=outcome,
+                    evidence_refs=evidence_refs,
+                    reason=reason or ("stage execution completed" if outcome == "done" else reason),
+                    stage=stage_name,
+                    phase=None,
+                )
+            except Exception:
+                next_remaining.append(item)
+                continue
+            item["status"] = "done" if outcome == "done" else "blocked"
+            progressed = True
+        remaining = next_remaining
+        if not remaining or not progressed:
+            break
+
+
+def _todo_stage_gate(stage_name: str):
+    """Wrap one Orchestrator stage method with the M3 todo stage gate.
+
+    With ``ARGUS_TODO_ORCHESTRATION`` off (the default) the wrapped method is
+    called exactly as before. With it on, the stage boundary fetches a fresh
+    snapshot and requires a committed stage plan before the method body runs,
+    stages the job with the snapshot, tracks committed items with claims and
+    evidence-backed completions, then verifies completion (or fails closed
+    with ``StagePlanError``).
+    """
+
+    def decorator(method):
+        @functools.wraps(method)
+        def wrapper(self, job, *args, **kwargs):
+            from orchestrator_pkg.planning.flags import todo_orchestration_enabled
+
+            if not todo_orchestration_enabled():
+                return method(self, job, *args, **kwargs)
+            # Without a target there is no recon work to plan or gate.
+            if stage_name == "recon" and not _job_has_target(job):
+                return method(self, job, *args, **kwargs)
+            gate = self._new_todo_stage_gate(job)
+            session = gate.begin_stage(stage_name, None, {"job": job})
+            if isinstance(job, dict):
+                snapshot_digest = (
+                    session.get("snapshot_digest")
+                    if isinstance(session, Mapping)
+                    else getattr(session, "snapshot_digest", "")
+                )
+                snapshot = (
+                    session.get("snapshot")
+                    if isinstance(session, Mapping)
+                    else getattr(session, "snapshot", None)
+                )
+                if snapshot_digest:
+                    job["todo_snapshot_digest"] = snapshot_digest
+                    job["todo_snapshot_id"] = snapshot_digest
+                if isinstance(snapshot, Mapping):
+                    job["todo_snapshot"] = dict(snapshot)
+            claims = _claim_stage_items(gate, session, stage_name)
+            try:
+                result = method(self, job, *args, **kwargs)
+            except Exception as exc:
+                try:
+                    _settle_stage_items(
+                        gate,
+                        session,
+                        stage_name,
+                        None,
+                        claims,
+                        outcome="failed",
+                        reason=f"{type(exc).__name__}: {exc}",
+                    )
+                    gate.finish_stage(
+                        stage_name, None, session=session, outcome="failed"
+                    )
+                except Exception as finish_exc:  # noqa: BLE001 - keep original error
+                    logger.warning(
+                        "Todo stage gate could not record failure for stage %s: %s",
+                        stage_name,
+                        finish_exc,
+                    )
+                raise
+            outcome = None
+            if isinstance(result, dict):
+                status = str(result.get("status") or "").strip().lower()
+                if status in ("failed", "blocked", "unauthorized", "cancelled", "error"):
+                    outcome = status
+            if outcome is None:
+                _settle_stage_items(
+                    gate, session, stage_name, result, claims, outcome="done"
+                )
+            else:
+                _settle_stage_items(
+                    gate,
+                    session,
+                    stage_name,
+                    result,
+                    claims,
+                    outcome="failed",
+                    reason=f"stage outcome {outcome}",
+                )
+            gate.finish_stage(stage_name, None, session=session, outcome=outcome)
+            return result
+
+        return wrapper
+
+    return decorator
 
 
 class _FencedToolRunner:
@@ -332,6 +676,38 @@ class Orchestrator:
         except Exception:
             logger.debug("Could not publish run scope", exc_info=True)
 
+    def _new_todo_stage_gate(self, job=None):
+        """Build the M3 todo stage gate for one stage boundary."""
+        from orchestrator_pkg.todo_orchestration.gate import TodoStageGate
+
+        job = job if isinstance(job, dict) else {}
+        factory = getattr(self, "_todo_stage_gate_factory", None)
+        if callable(factory):
+            supplied = factory(job)
+            if supplied is not None:
+                return supplied
+        raw_max_replans = job.get("adaptive_max_replans", 3)
+        try:
+            max_replans = max(0, int(raw_max_replans))
+        except (TypeError, ValueError):
+            max_replans = 3
+        planner = getattr(self, "_todo_plan_planner", None)
+        llm_client = getattr(self, "llm_client", None)
+        if planner is None and llm_client is not None:
+            from orchestrator_pkg.todo_orchestration.planner import StagePlanPlanner
+
+            planner = StagePlanPlanner(llm_client, model=LLM_AGENT_MODEL)
+            self._todo_plan_planner = planner
+        return TodoStageGate(
+            self.engagement_id,
+            graph=getattr(self, "_todo_graph", None),
+            planner=planner,
+            llm_client=llm_client,
+            model=LLM_AGENT_MODEL,
+            owner=f"orchestrator:{getattr(self, 'execution_generation', 0)}",
+            max_replans=max_replans,
+        )
+
     def _register_mcp_tools(self):
         """
         Register tools with the MCP server.
@@ -476,6 +852,7 @@ class Orchestrator:
             else:
                 raise ValueError(f"Unknown job type: {job_type}")
 
+    @_todo_stage_gate("recon")
     def run_recon(self, job: dict) -> dict:
         # emit_thinking is imported at module level
         slog = ScanLogger("orchestrator", engagement_id=self.engagement_id)
@@ -619,6 +996,7 @@ class Orchestrator:
             "recon_context": recon_context.to_dict()
             if hasattr(recon_context, "to_dict")
             else recon_context,
+            "evidence_refs": _extract_stage_evidence_refs({"findings": findings}),
             "trace_id": get_trace_id(),
         }
 
@@ -1089,6 +1467,7 @@ class Orchestrator:
         # still not a silent path: the message names the failure.
         try:
             plan.record_pre_gate(evaluation.to_dict())
+            self._last_pre_gate = copy.deepcopy(plan.pre_gate)
         except Exception as _record_err:  # noqa: BLE001 - keep the plan intact
             logger.warning(
                 "Could not record the pre-gate outcome for engagement %s: %s",
@@ -1142,6 +1521,9 @@ class Orchestrator:
         policy_gate=None,
         scope_check=None,
         metrics_feedback=None,
+        todo_gate=None,
+        todo_stage: str | None = None,
+        committed_plan: bool = False,
     ):
         """Execute an adaptive plan using the real ToolRunner policy boundary.
 
@@ -1246,6 +1628,38 @@ class Orchestrator:
                 )
                 intel_service = None
                 intel_context = None
+        # M3 todo stage gate: with the flag on, every adaptive phase entry
+        # fetches a snapshot and requires a committed phase plan. Flag off
+        # leaves the executor untouched.
+        from orchestrator_pkg.planning.flags import todo_orchestration_enabled
+
+        phase_gate = None
+        if todo_orchestration_enabled():
+            from orchestrator_pkg.todo_orchestration.gate import (
+                AdaptivePhaseGate,
+                CommittedPlanGate,
+            )
+
+            active_gate = todo_gate or self._new_todo_stage_gate()
+            gate_stage = todo_stage or "scan"
+            pre_gate = getattr(self, "_last_pre_gate", None)
+            gate_context: dict[str, Any] = {}
+            if pre_gate is not None:
+                gate_context["pre_gate"] = copy.deepcopy(pre_gate)
+                gate_context["planning_context"] = {
+                    "pre_gate": copy.deepcopy(pre_gate)
+                }
+            if committed_plan:
+                phase_gate = CommittedPlanGate(
+                    active_gate,
+                    stage=gate_stage,
+                    phase=None,
+                    context=gate_context,
+                )
+            else:
+                phase_gate = AdaptivePhaseGate(
+                    active_gate, stage=gate_stage, context=gate_context
+                )
         executor = AdaptivePlanExecutor(
             planner,
             runner if runner is not None else self.tool_runner,
@@ -1265,6 +1679,7 @@ class Orchestrator:
             # policy gates filter relevance. Passing summary text as an
             # objective would wrongly exclude relevant angles.
             intelligence_objective="",
+            stage_gate=phase_gate,
         )
         execution = executor.run(active_plan)
         self._check_resume_lease()
@@ -1279,6 +1694,7 @@ class Orchestrator:
                 )
         return execution
 
+    @_todo_stage_gate("scan")
     def run_scan(self, job: dict) -> dict:
         slog = ScanLogger("orchestrator", engagement_id=self.engagement_id)
         slog.tool_start(
@@ -1544,6 +1960,10 @@ class Orchestrator:
             except ResumeLeaseLost:
                 raise
             except Exception as _adaptive_err:  # noqa: BLE001 - do not lose scan findings
+                from orchestrator_pkg.todo_orchestration.service import StagePlanError
+
+                if isinstance(_adaptive_err, StagePlanError):
+                    raise
                 logger.warning(
                     "Adaptive plan execution failed (non-fatal): %s", _adaptive_err
                 )
@@ -1558,23 +1978,109 @@ class Orchestrator:
         # plan.phases.extend(), so we capture the old length before the call.
         if hasattr(self, "_adaptive_plan") and hasattr(self, "_adaptive_planner") and self._adaptive_plan is not None and self._adaptive_planner is not None:
             try:
+                from orchestrator_pkg.planning.flags import todo_orchestration_enabled
+
                 completed_phase = job.get("phase", "scan")
-                old_phase_count = len(self._adaptive_plan.phases)
-                updated_plan = self._adaptive_planner.update_plan_from_results(
-                    plan=self._adaptive_plan,
-                    completed_phase_name=completed_phase,
-                    findings=findings,
-                )
-                # Check if any new phases were triggered (captured old length
-                # because update mutates in-place — same object, extended list)
-                if len(updated_plan.phases) > old_phase_count:
-                    new_phases = updated_plan.phases[old_phase_count:]
-                    slog.info(
-                        "Adaptive plan updated: %d new phase(s) triggered by findings — %s",
-                        len(new_phases),
-                        ", ".join(p.name for p in new_phases),
+                if todo_orchestration_enabled():
+                    # M4: findings triggers go through the replan protocol.
+                    # No in-memory phase append; the controller uses the ready
+                    # set of the committed revision.
+                    from orchestrator_pkg.todo_orchestration.planner import (
+                        request_scan_finding_replan,
+                        triggered_phase_names,
                     )
+                    from orchestrator_pkg.todo_orchestration.service import (
+                        StagePlanError,
+                    )
+
+                    existing_phases = [
+                        phase.name for phase in self._adaptive_plan.phases
+                    ]
+                    triggered = triggered_phase_names(
+                        completed_phase,
+                        findings,
+                        existing_phases=existing_phases,
+                        plan=self._adaptive_plan,
+                    )
+                    if triggered:
+                        gate = self._new_todo_stage_gate(job)
+                        pre_gate = getattr(self, "_last_pre_gate", None)
+                        replan_context = (
+                            {"pre_gate": copy.deepcopy(pre_gate)}
+                            if pre_gate is not None
+                            else None
+                        )
+                        replan_result = request_scan_finding_replan(
+                            gate,
+                            completed_phase=completed_phase,
+                            triggered_phases=triggered,
+                            findings=findings,
+                            stage="scan",
+                            phase=None,
+                            planning_context=replan_context,
+                            max_replans=int(job.get("adaptive_max_replans", 3)),
+                            target=(str(targets[0]) if targets else ""),
+                        )
+                        if replan_result is not None:
+                            committed_plan = replan_result.get("plan") or {}
+                            new_plan = replan_result.get("workflow_plan")
+                            if new_plan is not None and new_plan.phases:
+                                self._adaptive_plan = new_plan
+                                try:
+                                    replan_execution = self.execute_adaptive_plan(
+                                        plan=new_plan,
+                                        runner=job.get("adaptive_runner"),
+                                        budget=job.get("budget"),
+                                        max_replans=int(
+                                            job.get("adaptive_max_replans", 3)
+                                        ),
+                                        todo_gate=gate,
+                                        todo_stage="scan",
+                                        committed_plan=True,
+                                    )
+                                    if replan_execution is not None:
+                                        slog.info(
+                                            "Scan replan execution: status=%s tasks=%d",
+                                            replan_execution.status,
+                                            replan_execution.executed_tasks,
+                                        )
+                                except ResumeLeaseLost:
+                                    raise
+                                except StagePlanError:
+                                    raise
+                                except Exception as _replan_exec_err:  # noqa: BLE001
+                                    logger.warning(
+                                        "Scan replan execution failed: %s",
+                                        _replan_exec_err,
+                                    )
+                            self._todo_scan_replan = replan_result
+                            slog.info(
+                                "Todo scan replan committed revision %s with "
+                                "ready items %s",
+                                committed_plan.get("revision"),
+                                replan_result.get("ready_item_keys"),
+                            )
+                else:
+                    old_phase_count = len(self._adaptive_plan.phases)
+                    updated_plan = self._adaptive_planner.update_plan_from_results(
+                        plan=self._adaptive_plan,
+                        completed_phase_name=completed_phase,
+                        findings=findings,
+                    )
+                    # Check if any new phases were triggered (captured old length
+                    # because update mutates in-place — same object, extended list)
+                    if len(updated_plan.phases) > old_phase_count:
+                        new_phases = updated_plan.phases[old_phase_count:]
+                        slog.info(
+                            "Adaptive plan updated: %d new phase(s) triggered by findings — %s",
+                            len(new_phases),
+                            ", ".join(p.name for p in new_phases),
+                        )
             except Exception as _update_err:
+                from orchestrator_pkg.todo_orchestration.service import StagePlanError
+
+                if isinstance(_update_err, StagePlanError):
+                    raise
                 logger.debug(
                     "Adaptive plan update failed (non-fatal): %s", _update_err
                 )
@@ -1614,6 +2120,10 @@ class Orchestrator:
             except ResumeLeaseLost:
                 raise
             except Exception as e:
+                from orchestrator_pkg.todo_orchestration.service import StagePlanError
+
+                if isinstance(e, StagePlanError):
+                    raise
                 slog.warning(
                     "Auto-verification dispatch failed (non-fatal): %s", e
                 )
@@ -1638,6 +2148,7 @@ class Orchestrator:
             "status": "completed",
             "findings_count": findings_count,
             "next_state": "analyzing",
+            "evidence_refs": _extract_stage_evidence_refs({"findings": findings}),
             "trace_id": get_trace_id(),
         }
 
@@ -2225,6 +2736,7 @@ class Orchestrator:
             logger.warning("Browser scanner failed (non-fatal): %s", e)
         return findings
 
+    @_todo_stage_gate("analysis")
     def run_analysis(self, job: dict) -> dict:
         self._check_resume_lease()
         from orchestrator_pkg.analysis import (
@@ -2479,20 +2991,28 @@ class Orchestrator:
             len(hypotheses),
             needs_post_exploitation,
         )
+        scored_findings = evaluation.get("scored_findings", [])
         return {
             "phase": "analyze",
             "status": "completed",
             "actions": [],
             "analysis": analysis,
-            "scored_findings": evaluation.get("scored_findings", []),
+            "scored_findings": scored_findings,
             "reasoning": evaluation.get("reasoning", ""),
             "synthesis": synthesis,
             "hypotheses": hypotheses,
             "next_state": "post_exploitation" if needs_post_exploitation else "reporting",
             "needs_post_exploitation": needs_post_exploitation,
+            "evidence_refs": _extract_stage_evidence_refs(
+                {
+                    "scored_findings": scored_findings,
+                    "hypotheses": hypotheses,
+                }
+            ),
             "trace_id": get_trace_id(),
         }
 
+    @_todo_stage_gate("reporting")
     def run_reporting(self, job: dict) -> dict:
         self._check_resume_lease()
         from orchestrator_pkg.reporting import (
@@ -2747,6 +3267,9 @@ class Orchestrator:
                 )
                 intelligence_service = None
                 intelligence_context = None
+        from orchestrator_pkg.planning.flags import todo_orchestration_enabled
+
+        todo_gate = self._new_todo_stage_gate(job) if todo_orchestration_enabled() else None
         controller = VerificationReplanController(
             planner,
             active_plan,
@@ -2760,6 +3283,9 @@ class Orchestrator:
             intelligence_objective=str(
                 job.get("objective") or job.get("task") or ""
             ).strip(),
+            todo_gate=todo_gate,
+            todo_stage="verification",
+            todo_phase=None,
         )
         decisions: list[dict] = []
         executions: list[dict] = []
@@ -2823,6 +3349,9 @@ class Orchestrator:
                     plan=decision.revised_plan,
                     runner=job.get("adaptive_runner"),
                     budget=job.get("budget"),
+                    todo_gate=todo_gate,
+                    todo_stage="verification",
+                    committed_plan=True,
                 )
             finally:
                 # Only tools that actually produced an execution outcome are
@@ -2891,6 +3420,7 @@ class Orchestrator:
             "findings": replan_findings,
         }
 
+    @_todo_stage_gate("verification")
     def run_verification(self, job: dict) -> dict:
         """Run verification on HIGH/CRITICAL findings.
 
@@ -3134,6 +3664,10 @@ class Orchestrator:
             except ResumeLeaseLost:
                 raise
             except Exception as replan_error:  # noqa: BLE001 - verification result survives
+                from orchestrator_pkg.todo_orchestration.service import StagePlanError
+
+                if isinstance(replan_error, StagePlanError):
+                    raise
                 slog.warning(
                     "Verification-triggered replanning failed (non-fatal): %s",
                     replan_error,
@@ -3358,6 +3892,7 @@ class Orchestrator:
             )
         return failed
 
+    @_todo_stage_gate("post_exploitation")
     def run_post_exploitation(self, job: dict) -> dict:
         """Execute the post-exploitation phase.
 
@@ -3480,23 +4015,45 @@ class Orchestrator:
         repo_url: str | None = job.get("repo_url")
         if not repo_url:
             raise ValueError("repo_url is required for repo scan")
-        self._validate_repo_url(repo_url)
+        repo_path = job.get("repo_path")
+        if not repo_path and repo_url.startswith("local://"):
+            repo_path = repo_url
+        if not repo_path and "://" not in repo_url and Path(repo_url).expanduser().is_absolute():
+            repo_path = repo_url
+        if not repo_path:
+            self._validate_repo_url(repo_url)
+        scan_target = str(job.get("target") or "")
         emit_thinking(
-            self.engagement_id, f"Starting repo scan for {repo_url}"
+            self.engagement_id,
+            f"Starting {'source' if repo_path else 'repo'} scan for {repo_path or repo_url}",
         )
         self.logger.log_job_started(
-            job_type="repo_scan", engagement_id=self.engagement_id, target=repo_url
+            job_type="repo_scan",
+            engagement_id=self.engagement_id,
+            target=scan_target or repo_path or repo_url,
         )
         repo_aggressiveness = job.get("aggressiveness", DEFAULT_AGGRESSIVENESS)
         custom_rules_path = job.get("custom_rules_path")
         try:
-            findings = execute_repo_scan(
-                self,
-                repo_url,
-                job.get("budget", {}),
-                repo_aggressiveness,
-                custom_rules_path,
-            )
+            if repo_path:
+                source_result = execute_source_scan(
+                    self,
+                    scan_target or repo_url,
+                    repo_path=repo_path,
+                    approved_by=str(job.get("approved_by") or ""),
+                    attach=False,
+                    live_findings=job.get("live_findings") or [],
+                )
+                findings = list(source_result.get("findings") or [])
+                self._source_scan_result = source_result
+            else:
+                findings = execute_repo_scan(
+                    self,
+                    repo_url,
+                    job.get("budget", {}),
+                    repo_aggressiveness,
+                    custom_rules_path,
+                )
         except RuntimeError as e:
             err_str = str(e)
             if err_str.startswith("REPO_CLONE_FAILED:"):
