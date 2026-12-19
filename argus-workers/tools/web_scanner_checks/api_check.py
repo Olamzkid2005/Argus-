@@ -114,6 +114,26 @@ def _read_back_mass_assignment(
     return None
 
 
+def _session_auth_headers(session) -> dict[str, str]:
+    """Extract the scanner session's real auth headers for a re-verifying oracle."""
+    headers: dict[str, str] = {}
+    try:
+        for name in ("Authorization", "authorization"):
+            value = session.headers.get(name)
+            if value:
+                headers["Authorization"] = str(value)
+                break
+    except Exception:  # noqa: BLE001 - a session without headers is valid
+        pass
+    try:
+        cookie = "; ".join(f"{item.name}={item.value}" for item in session.cookies)
+        if cookie:
+            headers["Cookie"] = cookie
+    except Exception:  # noqa: BLE001 - a session without cookies is valid
+        pass
+    return headers
+
+
 def _check_mass_assignment(target_url, session, findings, *, spec=None, approved_lab=False):
     """Schema-driven candidates with read-back proof; extras alone are not findings."""
     spec = spec if spec is not None else _fetch_openapi_spec(target_url, session)
@@ -193,9 +213,15 @@ def _check_mass_assignment(target_url, session, findings, *, spec=None, approved
                         "after": readback["payload"].get(field),
                         "readback_url": readback["url"],
                         # Verifier inputs (W4.6): a field-free baseline lets the
-                        # oracle inject candidates and prove persistence.
-                        "baseline_payload": {"name": "argus-baseline"},
+                        # oracle inject the candidate and prove persistence.
+                        # The scanner sent exactly {field: marker}, so the
+                        # baseline must not pre-populate that field (otherwise
+                        # the oracle treats it as allowed and skips it).
+                        "baseline_payload": {},
                         "candidate_fields": [field],
+                        "allowed_fields": [],
+                        "identity_headers": _session_auth_headers(session),
+                        "allow_privileged": bool(approved_lab),
                         "readback": json.dumps(readback["payload"])[:300],
                         "response_preview": json.dumps(data)[:200],
                     },

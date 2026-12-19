@@ -937,3 +937,34 @@ class TestW4ScannerWiring:
         assert mocked.call_count >= 1
         assert mocked.call_args.kwargs["engagement_id"] == "ENG-w47-scanner"
         assert scanner.findings[-1]["type"] == "RATE_LIMIT_MISSING"
+
+
+def test_session_expiration_logout_url_has_no_double_slash():
+    import base64
+    import json as _json
+
+    def _b64(data: dict) -> str:
+        raw = _json.dumps(data, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    token = f"{_b64({'alg': 'HS256', 'typ': 'JWT'})}.{_b64({'sub': 'alice'})}.sig"
+    scanner = WebScanner()
+    scanner.target_url = "https://example.com/"
+    login_response = _mock_response(text=token)
+
+    def _fake(method, url, **kwargs):
+        if method == "POST":
+            return login_response
+        return None
+
+    with patch.object(scanner, "_safe_request", side_effect=_fake):
+        scanner.check_session_expiration()
+
+    findings = [
+        item
+        for item in (scanner._builder.findings if scanner._builder else [])
+        if item.get("type") == "NO_TOKEN_EXPIRATION"
+    ]
+    assert findings
+    evidence = findings[0]["evidence"]
+    assert evidence["logout_url"] == "https://example.com/logout"

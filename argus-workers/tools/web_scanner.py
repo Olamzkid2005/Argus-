@@ -2874,6 +2874,27 @@ class WebScanner(AbstractTool):
             return fallback[0]
         return "", ""
 
+    def _session_auth_headers(self) -> dict[str, str]:
+        """The scanner session's real Authorization/Cookie headers."""
+        headers: dict[str, str] = {}
+        try:
+            for name in ("Authorization", "authorization"):
+                value = self.session.headers.get(name)
+                if value:
+                    headers["Authorization"] = str(value)
+                    break
+        except Exception:  # noqa: BLE001 - a session without headers is valid
+            pass
+        try:
+            cookie = "; ".join(
+                f"{item.name}={item.value}" for item in self.session.cookies
+            )
+            if cookie:
+                headers["Cookie"] = cookie
+        except Exception:  # noqa: BLE001 - a session without cookies is valid
+            pass
+        return headers
+
     def check_csrf(self):
         """Report state-changing forms with no anti-CSRF token.
 
@@ -2925,6 +2946,9 @@ class WebScanner(AbstractTool):
                 "field_name": writable,
                 "target": self.target_url,
                 "page_url": self.target_url,
+                # The form/read-back were discovered with this authenticated
+                # session; the verifier needs the same identity to compare.
+                "headers": self._session_auth_headers(),
             }
             if readback_url and readback_path:
                 evidence["readback_url"] = readback_url
@@ -3390,7 +3414,19 @@ class WebScanner(AbstractTool):
                         if admin_headers:
                             evidence["admin_headers"] = admin_headers
                             evidence["user_headers"] = user_headers
-                            evidence["identities"] = identities
+                            # Deduplicate role aliases: verify_graphql_authz
+                            # adds its own "admin"/"user" roles, so passing
+                            # "current"/"anonymous" as well would run the
+                            # admin session as a non-admin actor.
+                            deduped: dict[str, dict[str, str]] = {
+                                "admin": admin_headers,
+                                "user": user_headers,
+                            }
+                            for name, headers in identities.items():
+                                if headers in (admin_headers, user_headers):
+                                    continue
+                                deduped.setdefault(name, headers)
+                            evidence["identities"] = deduped
                         self._add_finding(
                             finding_type="GRAPHQL_INTROSPECTION_ENABLED",
                             severity="HIGH",
@@ -3784,7 +3820,7 @@ class WebScanner(AbstractTool):
                                 "jwt_payload_keys": list(payload.keys()),
                                 "message": "JWT has no 'exp' claim — token never expires",
                                 # Session-lifecycle verifier inputs (W4.6).
-                                "logout_url": urljoin(self.target_url, "logout"),
+                                "logout_url": urljoin(self.target_url.rstrip("/") + "/", "logout"),
                                 "session_headers": {"Authorization": f"Bearer {raw_token}"},
                                 "protected_url": url,
                                 "target": self.target_url,
@@ -3800,7 +3836,7 @@ class WebScanner(AbstractTool):
                             evidence={
                                 "expiry_days": days,
                                 "token_preview": raw_token[:30] + "...",
-                                "logout_url": urljoin(self.target_url, "logout"),
+                                "logout_url": urljoin(self.target_url.rstrip("/") + "/", "logout"),
                                 "session_headers": {"Authorization": f"Bearer {raw_token}"},
                                 "protected_url": url,
                                 "target": self.target_url,
@@ -3921,7 +3957,7 @@ class WebScanner(AbstractTool):
                 and verdict.evidence.get("approval_required")
             ):
                 # Surface the gate instead of silently producing zero findings:
-                # operators can approve with `argus vulnbank rate-limit-approve`.
+                # operators can approve with `argus business-flows rate-limit-approve`.
                 self._add_finding(
                     finding_type="RATE_LIMIT_NOT_TESTED",
                     severity="INFO",
