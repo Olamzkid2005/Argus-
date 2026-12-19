@@ -17,23 +17,36 @@ import { parse as YAML } from "yaml"
 import { projectConfigPath, userConfigPath } from "./paths"
 import type { IFeatureFlags } from "@opencode/runtime"
 
+const ENV_BOOLEAN_TRUE = ["1", "true", "yes", "on", "enabled"]
+const ENV_BOOLEAN_FALSE = ["0", "false", "no", "off", "disabled"]
+// Keep this grammar in lockstep with feature_flags.py: ASCII digits only, an
+// optional leading sign, an optional fraction and exponent; no underscores,
+// inf/nan spellings or non-finite overflow.
+const ENV_BOOLEAN_NUMERIC = /^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i
+
 /**
  * Parse a boolean environment variable the same way the Python worker's
- * ``feature_flags._parse_value`` does: known true/false spellings, plus
- * numeric values where Python's ``bool(number)`` applies. Unknown or empty
- * values return undefined so the caller keeps its built-in default.
+ * ``feature_flags.parse_env_boolean`` does: known true/false spellings, plus
+ * finite decimal numbers where zero is false and non-zero is true. Blank,
+ * whitespace-only and unrecognised values return undefined so the caller
+ * keeps its built-in default.
  */
 export function parseEnvBoolean(raw: string | undefined): boolean | undefined {
   if (raw === undefined) return undefined
   const value = raw.trim().toLowerCase()
   if (!value) return undefined
-  if (["1", "true", "yes", "on", "enabled"].includes(value)) return true
-  if (["0", "false", "no", "off", "disabled"].includes(value)) return false
-  if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value)) {
+  if (ENV_BOOLEAN_TRUE.includes(value)) return true
+  if (ENV_BOOLEAN_FALSE.includes(value)) return false
+  if (ENV_BOOLEAN_NUMERIC.test(value)) {
     const numeric = Number(value)
     if (Number.isFinite(numeric)) return numeric !== 0
   }
   return undefined
+}
+
+/** True when ARGUS_AUTONOMOUS enables autonomous mode (same spellings as parseEnvBoolean). */
+export function isAutonomousMode(): boolean {
+  return parseEnvBoolean(process.env["ARGUS_AUTONOMOUS"]) === true
 }
 
 export enum Feature {
@@ -106,7 +119,7 @@ export class FeatureFlags implements IFeatureFlags {
 
     // ARGUS_AUTONOMOUS profile: enables autonomy features unless already
     // overridden by individual ARGUS_FEATURE_* env vars (processed above).
-    const isAutonomous = parseEnvBoolean(process.env["ARGUS_AUTONOMOUS"]) === true
+    const isAutonomous = isAutonomousMode()
     if (isAutonomous) {
       const autonomousFeatures: Feature[] = [
         Feature.WORKFLOW_REGISTRY,
@@ -128,7 +141,7 @@ export class FeatureFlags implements IFeatureFlags {
 
   /** Returns true when running in autonomous mode (ARGUS_AUTONOMOUS=1) */
   isAutonomousMode(): boolean {
-    return parseEnvBoolean(process.env["ARGUS_AUTONOMOUS"]) === true
+    return isAutonomousMode()
   }
 
   /**
@@ -177,7 +190,7 @@ export class FeatureFlags implements IFeatureFlags {
     const unknown = Object.keys(configObj).filter(k => !known.has(k))
     if (unknown.length > 0) {
       const msg = `[argus] Unknown config keys: ${unknown.join(", ")}. Valid keys: ${Object.values(Feature).join(", ")}`
-      if (parseEnvBoolean(process.env.ARGUS_AUTONOMOUS) === true) {
+      if (isAutonomousMode()) {
         throw new Error(msg)
       }
       console.warn(msg)

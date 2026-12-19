@@ -7,6 +7,8 @@ import {
   buildIntelligenceEnv,
   mergeTodos,
   resolveIntelligencePython,
+  resolveIntelligenceScope,
+  resolveMaxObjectives,
   runIntelligenceBrief,
   syncSuggestedTodos,
 } from "../../../src/tool/argus-intelligence"
@@ -210,5 +212,51 @@ describe("Argus free-form guidance", () => {
     for (const role of SECURITY_ROLES) {
       expect(role.permission["argus-intelligence"], role.name).toBe("allow")
     }
+  })
+})
+
+
+describe("argus-intelligence scope and limits", () => {
+  test("clamps max_objectives to 1-10 without treating 0 as unset", () => {
+    expect(resolveMaxObjectives(undefined)).toBe(5)
+    expect(resolveMaxObjectives(null)).toBe(5)
+    expect(resolveMaxObjectives(Number.NaN)).toBe(5)
+    expect(resolveMaxObjectives(0)).toBe(1)
+    expect(resolveMaxObjectives(-4)).toBe(1)
+    expect(resolveMaxObjectives(1)).toBe(1)
+    expect(resolveMaxObjectives(5)).toBe(5)
+    expect(resolveMaxObjectives(10)).toBe(10)
+    expect(resolveMaxObjectives(11)).toBe(10)
+    expect(resolveMaxObjectives(7.9)).toBe(7)
+  })
+
+  test("does not pair a different explicit target with the open run engagement", () => {
+    const context = { target: "https://a.example.test", engagementId: "eng-a" }
+    expect(resolveIntelligenceScope("", context)).toEqual({
+      target: "https://a.example.test",
+      engagementId: "eng-a",
+      reopen: false,
+    })
+    expect(resolveIntelligenceScope("https://a.example.test", context)).toEqual({
+      target: "https://a.example.test",
+      engagementId: "eng-a",
+      reopen: false,
+    })
+    expect(resolveIntelligenceScope("https://b.example.test", context)).toEqual({
+      target: "https://b.example.test",
+      engagementId: "",
+      reopen: true,
+    })
+    // An env-pinned engagement with an unknown run target is still usable.
+    expect(
+      resolveIntelligenceScope("https://b.example.test", {
+        target: "",
+        engagementId: "eng-pinned",
+      }),
+    ).toEqual({
+      target: "https://b.example.test",
+      engagementId: "eng-pinned",
+      reopen: false,
+    })
   })
 })

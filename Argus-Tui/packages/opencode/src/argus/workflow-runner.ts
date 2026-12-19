@@ -28,7 +28,7 @@ import {
   type DegradationEntry,
 } from "./engagement/degradation-ledger"
 import { mergeFinding } from "./engagement/finding-identity"
-import { resolveFeatureFlags, Feature } from "./config/feature-flags"
+import { resolveFeatureFlags, Feature, isAutonomousMode } from "./config/feature-flags"
 import { ConfigLoader } from "./config/loader"
 import { EvidenceCollector } from "./evidence/collector"
 import { StoragePaths } from "./storage/paths"
@@ -1484,7 +1484,7 @@ export class WorkflowRunner {
     const featureFlags = resolveFeatureFlags({ cli: options.features })
     let configMaxReplans: number | undefined
     let configLlmMaxReplans: number | undefined
-    const isAutonomous = process.env.ARGUS_AUTONOMOUS === "1" || process.env.ARGUS_AUTONOMOUS === "true"
+    const isAutonomous = isAutonomousMode()
     try {
       const { readFileSync } = await import("fs")
       const { parse: YAML } = await import("yaml")
@@ -1596,7 +1596,7 @@ export class WorkflowRunner {
     // offending step is skipped, recorded here, and the remaining phases still
     // run. Interactive runs keep the fail-fast behaviour below.
     const autonomousRun =
-      process.env.ARGUS_AUTONOMOUS === "1" || process.env.ARGUS_AUTONOMOUS === "true"
+      isAutonomousMode()
     const degradationEntries: DegradationEntry[] = []
     const degradations: string[] = []
     let blitzUsage: WorkflowRunResult["blitzUsage"]
@@ -1827,7 +1827,7 @@ export class WorkflowRunner {
       // In autonomous mode, fail hard if the lock can't be acquired (blocker 23)
       const lockedEngagement = await bridge.acquireEngagementLock(engagementId).catch(() => ({ acquired: false }))
       if (!lockedEngagement.acquired) {
-        const isAutonomous = process.env.ARGUS_AUTONOMOUS === "1" || process.env.ARGUS_AUTONOMOUS === "true"
+        const isAutonomous = isAutonomousMode()
         if (isAutonomous) {
           throw new Error(
             `[Argus] ARGUS_AUTONOMOUS=1: Could not acquire distributed lock for engagement ${engagementId}. ` +
@@ -2975,7 +2975,7 @@ export class WorkflowRunner {
     },
   ): Promise<WorkflowRunResult> {
     const isAutonomous =
-      process.env.ARGUS_AUTONOMOUS === "1" || process.env.ARGUS_AUTONOMOUS === "true"
+      isAutonomousMode()
     if (!isAutonomous) {
       throw new Error(
         "[Argus] ARGUS_AUTONOMOUS=1 must be set to run an autonomous assessment",

@@ -16,7 +16,11 @@ import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { isSensitiveEnvName, redactSensitiveEnvValues } from "./argus-tools"
 import { PROJECT_ROOT } from "../argus/shared/path"
-import { currentRunContext, engagementForRun } from "../argus/engagement/run-context"
+import {
+  currentRunContext,
+  engagementForRun,
+  resetRunEngagement,
+} from "../argus/engagement/run-context"
 import { Todo } from "../session/todo"
 
 const DESCRIPTION = `Inspect the current Argus engagement intelligence before or between assessment steps.
@@ -274,6 +278,50 @@ export function syncSuggestedTodos(
   })
 }
 
+export function resolveMaxObjectives(value: unknown): number {
+  if (value === undefined || value === null) return 5
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric)) return 5
+  return Math.max(1, Math.min(10, Math.floor(numeric)))
+}
+
+export interface IntelligenceScope {
+  target: string
+  engagementId: string
+  reopen: boolean
+}
+
+/**
+ * Resolve the target/engagement pair without pairing a different explicit
+ * target with the currently open run engagement's SPEC and graph state.
+ */
+export function resolveIntelligenceScope(
+  explicitTarget: string,
+  context: { target: string; engagementId: string } | undefined,
+): IntelligenceScope {
+  const explicit = explicitTarget.trim()
+  const contextTarget = (context?.target ?? "").trim()
+  const contextEngagement = (context?.engagementId ?? "").trim()
+  if (!explicit) {
+    return { target: contextTarget, engagementId: contextEngagement, reopen: false }
+  }
+  if (contextTarget && explicit === contextTarget) {
+    return {
+      target: explicit,
+      engagementId: contextEngagement,
+      reopen: !contextEngagement,
+    }
+  }
+  if (contextTarget && explicit !== contextTarget) {
+    return { target: explicit, engagementId: "", reopen: true }
+  }
+  return {
+    target: explicit,
+    engagementId: contextEngagement,
+    reopen: !contextEngagement,
+  }
+}
+
 function unavailable(reason: string, engagementID = "", target = ""): IntelBrief {
   return { available: false, reason, engagement_id: engagementID, target }
 }
@@ -298,18 +346,24 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
           const explicitTarget =
             typeof params.target === "string" ? params.target.trim() : ""
           const context = currentRunContext()
-          const target = explicitTarget || context?.target || ""
-          let engagementId = context?.engagementId || ""
-          if (explicitTarget) {
-            const opened = engagementForRun(explicitTarget)
-            if (opened) engagementId = opened
+          const scope = resolveIntelligenceScope(explicitTarget, context)
+          const target = scope.target
+          let engagementId = scope.engagementId
+          if (scope.reopen) {
+            const targetChanged = Boolean(
+              explicitTarget && context?.target && explicitTarget !== context.target,
+            )
+            if (targetChanged) resetRunEngagement()
+            const opened = engagementForRun(target)
+            if (opened && !(targetChanged && opened === context?.engagementId)) {
+              engagementId = opened
+            } else if (targetChanged) {
+              engagementId = ""
+            }
           }
 
           const objective = typeof params.objective === "string" ? params.objective.trim() : ""
-          const maxObjectives = Math.max(
-            1,
-            Math.min(10, Math.floor(Number(params.max_objectives ?? 5) || 5)),
-          )
+          const maxObjectives = resolveMaxObjectives(params.max_objectives)
 
           let brief: IntelBrief
           if (!engagementId) {

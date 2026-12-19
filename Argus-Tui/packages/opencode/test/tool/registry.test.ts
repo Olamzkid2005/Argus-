@@ -103,6 +103,7 @@ const withBrokenPlugin = testEffect(
 )
 
 afterEach(async () => {
+  delete process.env.ARGUS_MODE
   await disposeAllInstances()
 })
 
@@ -118,6 +119,7 @@ describe("tool.registry", () => {
 
   it.instance("keeps the assessment orchestrator out of the conversational tool catalogue", () =>
     Effect.gen(function* () {
+      process.env.ARGUS_MODE = "1"
       const registry = yield* ToolRegistry.Service
       const agents = yield* Agent.Service
       const promptTools = yield* registry.tools({
@@ -135,6 +137,15 @@ describe("tool.registry", () => {
       expect(ids).toContain("argus-intelligence")
       // The definition is still registered (the pipeline/registry can use it).
       expect(yield* registry.ids()).toContain("assessment-orchestrator")
+    }),
+  )
+
+  it.instance("registers argus-intelligence only in ARGUS_MODE", () =>
+    Effect.gen(function* () {
+      delete process.env.ARGUS_MODE
+      const registry = yield* ToolRegistry.Service
+      const ids = yield* registry.ids()
+      expect(ids).not.toContain("argus-intelligence")
     }),
   )
 

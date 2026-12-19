@@ -2,7 +2,7 @@ import { describe, expect, test, beforeEach, afterEach } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
-import { FeatureFlags, Feature, getFeatureFlags, resetFeatureFlags } from "../../../../src/argus/config/feature-flags"
+import { FeatureFlags, Feature, getFeatureFlags, isAutonomousMode, parseEnvBoolean, resetFeatureFlags } from "../../../../src/argus/config/feature-flags"
 
 describe("FeatureFlags", () => {
   let flags: FeatureFlags
@@ -146,6 +146,45 @@ describe("FeatureFlags", () => {
       process.env["ARGUS_FEATURE_WORKFLOW_REGISTRY"] = "false"
       expect(load().isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(false)
       expect(load().dump()["workflow_registry"].source).toBe("env")
+    })
+  })
+
+  describe("boolean env grammar parity with Python", () => {
+    test("blank/unknown values keep the built-in default", () => {
+      process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"] = ""
+      process.env["ARGUS_FEATURE_ENCRYPTION_AT_REST"] = "   "
+      process.env["ARGUS_FEATURE_WORKFLOW_REGISTRY"] = "unknown"
+      try {
+        flags.loadFromEnv()
+        expect(flags.isEnabled(Feature.INCREMENTAL_INTELLIGENCE)).toBe(true)
+        expect(flags.isEnabled(Feature.ENCRYPTION_AT_REST)).toBe(false)
+        expect(flags.isEnabled(Feature.WORKFLOW_REGISTRY)).toBe(true)
+        expect(flags.dump()["workflow_registry"].source).toBe("default")
+      } finally {
+        delete process.env["ARGUS_FEATURE_INCREMENTAL_INTELLIGENCE"]
+        delete process.env["ARGUS_FEATURE_ENCRYPTION_AT_REST"]
+        delete process.env["ARGUS_FEATURE_WORKFLOW_REGISTRY"]
+      }
+    })
+
+    test("numeric grammar rejects underscores, inf and nan", () => {
+      expect(parseEnvBoolean("1_000")).toBeUndefined()
+      expect(parseEnvBoolean("inf")).toBeUndefined()
+      expect(parseEnvBoolean("nan")).toBeUndefined()
+      expect(parseEnvBoolean("0")).toBe(false)
+      expect(parseEnvBoolean("-2.5e1")).toBe(true)
+    })
+
+    test("ARGUS_AUTONOMOUS accepts the shared spellings", () => {
+      for (const value of ["1", "on", "YES", "2"]) {
+        process.env["ARGUS_AUTONOMOUS"] = value
+        expect(isAutonomousMode()).toBe(true)
+      }
+      for (const value of ["0", "off", "", "nope"]) {
+        process.env["ARGUS_AUTONOMOUS"] = value
+        expect(isAutonomousMode()).toBe(false)
+      }
+      delete process.env["ARGUS_AUTONOMOUS"]
     })
   })
 })

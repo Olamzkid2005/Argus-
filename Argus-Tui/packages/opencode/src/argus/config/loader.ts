@@ -14,6 +14,7 @@ import { projectConfigPath, userConfigPath } from "./paths"
 import { z } from "zod"
 import { parse as YAML } from "yaml"
 import { Confidence } from "../shared/types"
+import { isAutonomousMode } from "./feature-flags"
 
 // ── Schema ──
 // Single source of truth: export the inferred type, never maintain a parallel interface.
@@ -202,7 +203,7 @@ export class ConfigLoader {
       for (const key of Object.keys(parsed as Record<string, unknown>)) {
         if (!knownKeys.has(key)) {
           const msg = `[config] Unknown config key "${key}" in ${path} — this key has no effect. Possible typo?`
-          if (process.env.ARGUS_AUTONOMOUS === "1" || process.env.ARGUS_AUTONOMOUS === "true") {
+          if (isAutonomousMode()) {
             throw new Error(msg)
           }
           console.warn(msg)

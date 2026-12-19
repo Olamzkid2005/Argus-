@@ -104,6 +104,7 @@ export async function verifyCommand(
   if (!proofBridge && !options?.engineOverride) {
     proofBridge = await acquireSharedWorker().catch(() => undefined)
   }
+  let proofDowngraded = false
   const persistProof = async (
     findingType: string | undefined,
     verifierName: string,
@@ -111,6 +112,7 @@ export async function verifyCommand(
   ): Promise<void> => {
     if (!proofBridge) {
       if (result.proofStatus === ProofStatus.REPRODUCED) {
+        proofDowngraded = true
         lines.push(
           "[Argus] Browser proof not persisted: MCP bridge unavailable; the reproduced claim is not verified in the Python ledger",
         )
@@ -139,8 +141,10 @@ export async function verifyCommand(
       const error = typeof persisted?.error === "string" && persisted.error.trim()
         ? persisted.error.trim()
         : "Python verification ledger refused the browser proof"
+      if (result.proofStatus === ProofStatus.REPRODUCED) proofDowngraded = true
       lines.push(`[Argus] Browser proof not persisted: ${error}`)
     } catch (error) {
+      if (result.proofStatus === ProofStatus.REPRODUCED) proofDowngraded = true
       lines.push(`[Argus] Browser proof not persisted: ${(error as Error).message}`)
     }
   }
@@ -277,6 +281,24 @@ export async function verifyCommand(
     }
   } catch (error) {
     lines.push(`[Argus] Verification failed: ${(error as Error).message}`)
+  }
+
+  if (proofDowngraded) {
+    // A proof the authoritative Python ledger refused is not a verification:
+    // mirror WorkflowRunner by downgrading the printed claim and auditing it.
+    lines.push(
+      "[Argus] Status downgraded to INCONCLUSIVE: browser proof was not persisted to the Python verification ledger",
+    )
+    try {
+      store.appendAuditLog(
+        engagementId,
+        "verification",
+        `Finding ${findingId} browser proof not persisted; reproduced claim downgraded to inconclusive`,
+        { findingId, verifier: finding.tool },
+      )
+    } catch {
+      // Audit logging is best-effort and must not hide the downgrade line.
+    }
   }
 
   // Capture evidence only when the finding meets the configured threshold.

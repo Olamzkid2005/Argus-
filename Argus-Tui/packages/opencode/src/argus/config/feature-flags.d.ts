@@ -12,6 +12,16 @@
  *   5. Built-in defaults (all false)
  */
 import type { IFeatureFlags } from "@opencode/runtime";
+/**
+ * Parse a boolean environment variable the same way the Python worker's
+ * ``feature_flags.parse_env_boolean`` does: known true/false spellings, plus
+ * finite decimal numbers where zero is false and non-zero is true. Blank,
+ * whitespace-only and unrecognised values return undefined so the caller
+ * keeps its built-in default.
+ */
+export declare function parseEnvBoolean(raw: string | undefined): boolean | undefined;
+/** True when ARGUS_AUTONOMOUS enables autonomous mode (same spellings as parseEnvBoolean). */
+export declare function isAutonomousMode(): boolean;
 export declare enum Feature {
     WORKFLOW_REGISTRY = "workflow_registry",
     ENGAGEMENT_STORE = "engagement_store",
@@ -67,5 +77,26 @@ export declare class FeatureFlags implements IFeatureFlags {
         source: string;
     }>;
 }
-export declare function getFeatureFlags(): FeatureFlags;
+export interface FeatureFlagPaths {
+    project?: string;
+    user?: string;
+}
+export interface FeatureFlagResolveOptions {
+    /** File locations; defaults to the shared runtime paths. */
+    paths?: FeatureFlagPaths;
+    /** Per-run CLI overrides: the highest-precedence source. */
+    cli?: Partial<Record<Feature, boolean>>;
+}
+/**
+ * The one authoritative feature-flag resolution.
+ *
+ * Sources are applied lowest precedence first so each later source wins:
+ *   1. built-in defaults (the constructor)
+ *   2. user config      (~/.argus/config.yaml)
+ *   3. project config   (<project root>/argus.config.yaml)
+ *   4. environment      (ARGUS_FEATURE_*, ARGUS_AUTONOMOUS profile)
+ *   5. CLI overrides    (--enable-* flags, passed by the caller)
+ */
+export declare function resolveFeatureFlags(options?: FeatureFlagResolveOptions): FeatureFlags;
+export declare function getFeatureFlags(paths?: FeatureFlagPaths): FeatureFlags;
 export declare function resetFeatureFlags(): void;

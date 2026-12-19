@@ -35,7 +35,7 @@ import {
 import { randomBytes } from "crypto"
 import { dirname, join, resolve } from "path"
 import { parseDocument, type Document } from "yaml"
-import { Feature, parseEnvBoolean } from "./feature-flags"
+import { Feature, isAutonomousMode, parseEnvBoolean } from "./feature-flags"
 import { projectConfigPath, userConfigPath } from "./paths"
 import { Confidence } from "../shared/types"
 import { SCOPE_MODE_ENV_VAR, ALLOWED_TARGETS_ENV_VAR, BLOCKED_TARGETS_ENV_VAR } from "../shared/target-validator"
@@ -149,7 +149,7 @@ function featureEnv(feature: Feature): SettingDefinition["env"] {
     if (parsed !== undefined) {
       return { value: String(parsed), source: "environment" }
     }
-    const isAutonomous = parseEnvBoolean(process.env["ARGUS_AUTONOMOUS"]) === true
+    const isAutonomous = isAutonomousMode()
     if (!isAutonomous) return undefined
     const profileFeatures = [
       Feature.WORKFLOW_REGISTRY,

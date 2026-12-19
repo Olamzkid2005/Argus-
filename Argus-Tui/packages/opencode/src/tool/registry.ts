@@ -243,6 +243,7 @@ export const layer: Layer.Layer<
 
         yield* config.get()
         const questionEnabled = ["app", "cli", "desktop"].includes(flags.client) || flags.enableQuestionTool
+        const argusMode = process.env.ARGUS_MODE === "1"
 
         const tool = yield* Effect.all({
           invalid: Tool.init(invalid),
@@ -283,7 +284,7 @@ export const layer: Layer.Layer<
             tool.task,
             tool.fetch,
             tool.todo,
-            tool.argusIntelligence,
+            ...(argusMode ? [tool.argusIntelligence] : []),
             tool.search,
             tool.skill,
             tool.patch,

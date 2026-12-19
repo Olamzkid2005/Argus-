@@ -1,6 +1,8 @@
 import { existsSync, readFileSync, statSync } from "fs"
 import { join } from "path"
 import { StoragePaths } from "../storage/paths"
+import { Feature, resolveFeatureFlags } from "../config/feature-flags"
+import { SETTINGS, resolveSetting } from "../config/settings"
 
 interface ConfigEntry {
   key: string
@@ -11,10 +13,8 @@ interface ConfigEntry {
 export async function configCommand(filter?: string): Promise<string> {
   const entries: ConfigEntry[] = []
 
-  // Built-in defaults
+  // Built-in defaults (feature flags are resolved below, not hardcoded)
   const defaults: Record<string, string> = {
-    "features.spec_self_learning": "true",
-    "features.incremental_intelligence": "true",
     "evidence.retention_days": "30",
     "evidence.max_engagement_size_mb": "500",
     "evidence.capture_har": "false",
@@ -31,6 +31,37 @@ export async function configCommand(filter?: string): Promise<string> {
 
   for (const [key, value] of Object.entries(defaults)) {
     entries.push({ key, value, source: "default" })
+  }
+
+  // Effective feature flag values: reflect YAML files, ARGUS_FEATURE_* and
+  // ARGUS_AUTONOMOUS, plus the worker ARGUS_FF_* fallback where one exists.
+  const flagDump = resolveFeatureFlags().dump()
+  const sourceMap: Record<string, ConfigEntry["source"]> = {
+    default: "default",
+    env: "env",
+    environment: "env",
+    autonomous_profile: "env",
+    user_config: "user_config",
+    user: "user_config",
+    project_config: "project_config",
+    project: "project_config",
+    cli: "cli",
+  }
+  for (const feature of Object.values(Feature)) {
+    const key = `features.${feature}`
+    const setting = SETTINGS.find((entry) => entry.id === key)
+    if (setting) {
+      const resolved = resolveSetting(setting)
+      const rawSource = resolved.source === "environment" ? "env" : resolved.source
+      entries.push({ key, value: resolved.value, source: sourceMap[rawSource] ?? "default" })
+    } else {
+      const dump = flagDump[feature]
+      entries.push({
+        key,
+        value: String(dump?.enabled ?? false),
+        source: sourceMap[dump?.source ?? "default"] ?? "default",
+      })
+    }
   }
 
   // Environment variable overrides
