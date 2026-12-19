@@ -3012,6 +3012,60 @@ class Orchestrator:
             "trace_id": get_trace_id(),
         }
 
+    def _drain_spec_learning(self, timeout: float = 5.0) -> dict[str, Any]:
+        """Flush accepted learning before the final report is built.
+
+        SPEC submits asynchronously so a slow store cannot stall an assessment.
+        At finalization the run has no more outcomes to produce, so wait for
+        the accepted queue instead of letting the process end first. A failure
+        is logged and reported, never raised.
+        """
+        runtime = getattr(self, "_intelligence_runtime", None)
+        getter = getattr(runtime, "get_spec_service", None)
+        if getter is None:
+            return {"available": False, "reason": "no intelligence runtime"}
+        try:
+            service = getter()
+        except Exception as exc:  # noqa: BLE001 - reporting must continue
+            logger.warning("SPEC service unavailable at finalization: %s", exc)
+            return {"available": False, "reason": str(exc)}
+        if service is None:
+            return {"available": False, "reason": "SPEC is not enabled"}
+        try:
+            engagement_id = str(getattr(self, "engagement_id", "") or "")
+            engagement_drain = getattr(service, "drain_engagement", None)
+            if callable(engagement_drain) and engagement_id:
+                drained = bool(
+                    engagement_drain(engagement_id, timeout=timeout)
+                )
+            else:
+                drained = bool(service.drain(timeout=timeout))
+            pending_for = getattr(service, "pending_for", None)
+            if callable(pending_for) and engagement_id:
+                pending = int(pending_for(engagement_id))
+            else:
+                pending = int(service.pending())
+            result = {
+                "available": True,
+                "drained": drained,
+                "pending": pending,
+                "dropped": int(getattr(service, "dropped", 0)),
+                "failed": int(getattr(service, "failed", 0)),
+            }
+        except Exception as exc:  # noqa: BLE001 - reporting must continue
+            logger.warning("SPEC learning drain failed (non-fatal): %s", exc)
+            return {"available": True, "drained": False, "error": str(exc)}
+        if not drained or result["dropped"] or result["failed"]:
+            logger.warning(
+                "SPEC learning at finalization: drained=%s pending=%d "
+                "dropped=%d failed=%d",
+                drained,
+                result["pending"],
+                result["dropped"],
+                result["failed"],
+            )
+        return result
+
     @_todo_stage_gate("reporting")
     def run_reporting(self, job: dict) -> dict:
         self._check_resume_lease()
@@ -3035,6 +3089,7 @@ class Orchestrator:
             llm_client=self.llm_client,
             llm_model=LLM_AGENT_MODEL,
         )
+        spec_learning = self._drain_spec_learning()
         intelligence_snapshot = None
         intelligence = getattr(self, "_intelligence_runtime", None)
         if intelligence is not None:
@@ -3086,6 +3141,7 @@ class Orchestrator:
             "status": "completed",
             "next_state": "complete",
             "report": report_data,
+            "spec_learning": spec_learning,
             "trace_id": get_trace_id(),
         }
 
@@ -3419,6 +3475,48 @@ class Orchestrator:
             "executions": executions,
             "findings": replan_findings,
         }
+
+    def _learn_from_investigation(
+        self,
+        *,
+        findings: list[dict],
+        replanning: dict,
+        job: dict,
+    ) -> dict:
+        """Record this verification pass's outcomes in SPEC.
+
+        The learner, not this method, decides whether a result is verified: it
+        re-reads the persisted verifier record and refuses metadata-only proof.
+        A failed or contradictory attempt is recorded as diagnostic history so
+        a later engagement can avoid the approach. Learning is an optimisation
+        and never changes the verification result.
+        """
+        runtime = getattr(self, "_intelligence_runtime", None)
+        if runtime is None or not hasattr(
+            runtime, "record_investigation_outcomes"
+        ):
+            return {}
+        try:
+            report = runtime.record_investigation_outcomes(
+                findings=findings,
+                decisions=(replanning or {}).get("decisions") or [],
+                objective=str(
+                    job.get("objective") or job.get("task") or ""
+                ).strip(),
+            )
+            if report.submitted:
+                logger.info(
+                    "Investigation learning: %d accepted, %d queued, "
+                    "%d verified, %d diagnostic",
+                    report.accepted,
+                    getattr(report, "queued", 0),
+                    report.verified,
+                    report.diagnostics,
+                )
+            return report.to_dict()
+        except Exception as exc:  # noqa: BLE001 - learning is off the critical path
+            logger.debug("Investigation learning skipped: %s", exc)
+            return {}
 
     @_todo_stage_gate("verification")
     def run_verification(self, job: dict) -> dict:
@@ -3757,6 +3855,22 @@ class Orchestrator:
             max_to_verify,
         )
 
+        # ── Phase 1d: Close the loop into SPEC ──
+        # Verification outcomes, including failed approaches, become experience
+        # or diagnostic history. The learner gates every reusable record.
+        # Promoted and replanned findings are included because only the
+        # canonical verification agent attaches a persisted verifier record.
+        learning_findings = list(to_verify)
+        for source in (promoted_findings, replanning.get("findings") or []):
+            for item in source:
+                if isinstance(item, dict) and item not in learning_findings:
+                    learning_findings.append(item)
+        investigation_learning = self._learn_from_investigation(
+            findings=learning_findings,
+            replanning=replanning,
+            job=job,
+        )
+
         return {
             "phase": "verification",
             "status": "completed" if findings_to_verify == verified_count else "partial",
@@ -3770,11 +3884,13 @@ class Orchestrator:
             "replan_decisions": replanning["decisions"],
             "replan_executions": replanning["executions"],
             "replan_findings": replanning["findings"],
+            "investigation_learning": investigation_learning,
             "recommendation": (
                 f"HTTP verification {'confirmed' if verified_count > 0 else 'no results'} "
                 f"for {verified_count}/{findings_to_verify} finding(s). "
                 f"{findings_to_verify - verified_count} pending Playwright browser verification."
             ),
+            "trace_id": get_trace_id(),
         }
 
     @staticmethod

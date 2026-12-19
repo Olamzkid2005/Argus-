@@ -17,7 +17,9 @@ description of it:
   never delete or invalidate a success verified in another environment.
 
 Idempotency: one logical submission is identified by
-``(engagement, action, procedure digest)``. A replay returns the stored record.
+``(engagement, action, procedure digest)``. Verified experience uses the
+persisted verification as its identity instead, so every path that observed the
+same reproduction records it once. A replay returns the stored record.
 """
 
 from __future__ import annotations
@@ -140,6 +142,31 @@ def submission_key(submission: OutcomeSubmission, procedure_digest: str) -> str:
             str(submission.engagement_id or ""),
             str(submission.action_id or ""),
             procedure_digest,
+        )
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def verification_submission_key(
+    submission: OutcomeSubmission, tenant_id: str
+) -> str:
+    """Identity of one verified event, shared by every learning path.
+
+    A persisted verification is the execution identity for verified
+    experience. ReAct, deterministic MCP execution and the orchestrator can all
+    observe the same result; this key makes their second submission a replay,
+    not a second experience. The evidence engagement is part of the key because
+    a reproduction in another engagement is a legitimate new instance.
+    """
+    evidence_engagement = (
+        submission.evidence_engagement_id or submission.engagement_id
+    )
+    material = "|".join(
+        (
+            str(tenant_id or ""),
+            str(evidence_engagement or ""),
+            "verified",
+            str(submission.verification_result_id or ""),
         )
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
@@ -450,7 +477,13 @@ class SpecLearner:
         )
         candidate.tenant_id = tenant_id
         digest = candidate.procedure_digest()
-        key = submission_key(submission, digest)
+        # A verified result has a stronger identity than an action id: the
+        # persisted verification itself. Use it so another component that saw
+        # the same reproduction cannot record a duplicate experience.
+        if verified and str(submission.verification_result_id or "").strip():
+            key = verification_submission_key(submission, tenant_id)
+        else:
+            key = submission_key(submission, digest)
         candidate.submission_key = key
 
         if not verified:
@@ -481,6 +514,20 @@ class SpecLearner:
 
         # A sequential replay is a duplicate before any lineage is considered.
         existing = self.store.find_by_submission(tenant_id, key)
+        if existing is None and hasattr(self.store, "find_by_verification_result"):
+            # Compatibility with rows written before verified submissions were
+            # keyed by (tenant, evidence engagement, verification_result_id).
+            # Recognise them by the persisted result they cite and backfill the
+            # new key so later lookups take the fast path.
+            existing = self.store.find_by_verification_result(
+                tenant_id, str(submission.verification_result_id or "")
+            )
+            if existing is not None and existing.submission_key != key:
+                try:
+                    existing.submission_key = key
+                    self.store.update(existing)
+                except Exception as exc:  # noqa: BLE001 - lookup already caught replay
+                    logger.debug("SPEC submission key backfill failed: %s", exc)
         if existing is not None:
             return LearningDecision(
                 True,

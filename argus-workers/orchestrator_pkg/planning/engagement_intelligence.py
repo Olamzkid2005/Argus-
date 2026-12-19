@@ -21,6 +21,7 @@ unavailable graph or SPEC service never breaks a scan.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from orchestrator_pkg.planning.adaptive_planner import (
@@ -142,6 +143,7 @@ class EngagementIntelligenceRuntime:
         tracker: SpecEvidenceTracker | None = None,
         max_objectives: int = 5,
         intelligence_service: Any = None,
+        spec_service: Any = None,
     ) -> None:
         self.engagement_id = str(engagement_id or "")
         self.planner = planner
@@ -154,6 +156,9 @@ class EngagementIntelligenceRuntime:
         )
         self.max_objectives = max(0, int(max_objectives))
         self.intelligence_service = intelligence_service
+        # The persistent procedural learner. Injected in tests; resolved
+        # lazily from the flag-gated SPEC service in production.
+        self.spec_service = spec_service
         self.last_plan_context: dict[str, Any] = {}
         self._recorded_finding_ids: set[str] = set()
         self._graph_recorded_finding_ids: set[str] = set()
@@ -185,6 +190,7 @@ class EngagementIntelligenceRuntime:
         activation: SpecActivation | None = None,
         max_objectives: int = 5,
         intelligence_service: Any = None,
+        spec_service: Any = None,
     ) -> EngagementIntelligenceRuntime:
         graph_obj = graph if graph is not None else cls._default_graph()
         activator = None
@@ -209,9 +215,30 @@ class EngagementIntelligenceRuntime:
             activation=act,
             max_objectives=max_objectives,
             intelligence_service=intelligence_service,
+            spec_service=spec_service,
         )
 
     # ── Incremental Intelligence ───────────────────────────────────
+
+    def get_spec_service(self) -> Any:
+        """Resolve the persistent SPEC learner once (flag-gated).
+
+        This is the connection the orchestrator's lifecycle was missing. It is
+        separate from the coverage tracker: that tracker records evidence for
+        the current run, while this service stores reusable experience.
+        """
+        if self.spec_service is not None:
+            return self.spec_service
+        try:
+            from spec.service import get_spec_service, spec_enabled
+
+            if not spec_enabled():
+                return None
+            self.spec_service = get_spec_service()
+        except Exception as exc:  # noqa: BLE001 - learning is optional
+            logger.debug("SPEC service unavailable for learning: %s", exc)
+            return None
+        return self.spec_service
 
     def get_intelligence_service(self) -> Any:
         """Resolve the Incremental Intelligence service once (flag-gated)."""
@@ -786,6 +813,181 @@ class EngagementIntelligenceRuntime:
             artifact_paths=artifacts,
         )
         self._recorded_verifications.add(key)
+
+    # ── Persistent experience learning ──────────────────────────────
+
+    def record_investigation_outcomes(
+        self,
+        *,
+        findings: Any = (),
+        decisions: Any = (),
+        objective: str = "",
+        environment: Any = None,
+        max_submissions: int = 25,
+        synchronous: bool = False,
+    ) -> Any:
+        """Submit this verification pass's outcomes to the SPEC learner.
+
+        The coverage tracker above records what this run observed. This method
+        turns completed investigative outcomes into reusable experience or
+        diagnostic history through the existing ``SpecService``. The learner
+        remains the only authority on whether a record is verified: this method
+        only supplies the outcome and its evidence.
+
+        A missing flag, tenant or service is reported and skipped. Learning
+        never raises into the orchestrator or changes a verification result.
+        """
+        from orchestrator_pkg.planning.investigation_learning import (
+            LearningReport,
+            build_submission,
+            outcome_attempts,
+        )
+
+        report = LearningReport()
+        if not self.engagement_id:
+            report.reason = "no engagement context; learning is refused"
+            return report
+
+        service = self.get_spec_service()
+        if service is None:
+            report.reason = "SPEC is not enabled or attached"
+            return report
+
+        try:
+            from spec.tenancy import resolve_engagement_tenant
+
+            tenant_id = (
+                resolve_engagement_tenant(self.engagement_id, require=False) or ""
+            )
+        except Exception as exc:  # noqa: BLE001 - unresolved tenant is a refusal
+            report.reason = f"the engagement's tenant could not be resolved: {exc}"
+            return report
+        if not tenant_id:
+            report.reason = "the engagement has no authoritative tenant"
+            return report
+
+        try:
+            attempts = outcome_attempts(
+                findings=findings,
+                decisions=decisions,
+                objective=objective,
+            )
+        except Exception as exc:  # noqa: BLE001 - malformed history is not fatal
+            report.reason = f"the verification outcomes could not be classified: {exc}"
+            logger.warning("SPEC outcome classification failed: %s", exc)
+            return report
+        report.attempted = len(attempts)
+        if not attempts:
+            report.reason = "no evaluated verification outcome to learn from"
+            return report
+
+        bound = max(1, int(max_submissions))
+        if len(attempts) > bound:
+            report.skipped = len(attempts) - bound
+            attempts = attempts[:bound]
+
+        from spec.models import EnvironmentProfile
+
+        try:
+            if isinstance(environment, EnvironmentProfile):
+                env = environment
+            elif isinstance(environment, Mapping):
+                env = EnvironmentProfile.from_dict(dict(environment))
+            else:
+                env = EnvironmentProfile()
+        except Exception as exc:  # noqa: BLE001 - an environment is optional data
+            logger.debug("SPEC environment could not be read: %s", exc)
+            env = EnvironmentProfile()
+
+        for attempt in attempts:
+            if attempt.is_verified and not attempt.proof:
+                report.skipped += 1
+                report.decisions.append(
+                    {
+                        "finding_id": attempt.finding_id,
+                        "tool": attempt.tool,
+                        "outcome": attempt.outcome,
+                        "recorded": False,
+                        "reason": "no canonical verifier record; not learned",
+                    }
+                )
+                continue
+            queued = False
+            try:
+                submission = build_submission(
+                    self.engagement_id, attempt, env, objective=objective
+                )
+                if synchronous:
+                    decision = service.learn_now(
+                        submission, tenant_id=tenant_id
+                    )
+                    accepted = bool(getattr(decision, "recorded", False))
+                    relation = str(getattr(decision, "relation", "") or "")
+                    reason = str(getattr(decision, "reason", "") or "")
+                else:
+                    queued = bool(
+                        service.submit_outcome(
+                            submission, tenant_id=tenant_id
+                        )
+                    )
+                    # Queuing is not storage: the learner may still reject the
+                    # outcome (duplicate, proof failure). Only synchronous
+                    # decisions count as recorded outcomes.
+                    accepted = False
+                    relation = "queued" if queued else ""
+                    reason = (
+                        ""
+                        if queued
+                        else "learning queue refused the outcome"
+                    )
+            except Exception as exc:  # noqa: BLE001 - never break verification
+                report.skipped += 1
+                report.decisions.append(
+                    {
+                        "finding_id": attempt.finding_id,
+                        "tool": attempt.tool,
+                        "outcome": attempt.outcome,
+                        "recorded": False,
+                        "reason": f"submission failed: {exc}",
+                    }
+                )
+                continue
+            report.submitted += 1
+            if accepted:
+                report.accepted += 1
+                # Count categories only after the learner actually stored the
+                # outcome; queued work has not been decided yet.
+                if attempt.is_verified:
+                    report.verified += 1
+                else:
+                    report.diagnostics += 1
+            elif queued:
+                report.queued += 1
+            report.decisions.append(
+                {
+                    "finding_id": attempt.finding_id,
+                    "tool": attempt.tool,
+                    "outcome": attempt.outcome,
+                    "recorded": accepted,
+                    "queued": queued,
+                    "relation": relation,
+                    "reason": reason,
+                }
+            )
+        if report.queued and not report.accepted:
+            report.reason = (
+                f"{report.queued}/{report.submitted} outcome(s) queued for learning"
+            )
+        else:
+            report.reason = (
+                f"{report.accepted}/{report.submitted} outcome(s) accepted for learning"
+                + (
+                    f"; {report.queued} queued"
+                    if report.queued
+                    else ""
+                )
+            )
+        return report
 
     # ── Reporting ───────────────────────────────────────────────────
 

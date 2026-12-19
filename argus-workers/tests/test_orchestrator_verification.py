@@ -288,6 +288,79 @@ class TestRunVerification:
         assert findings[0].get("_verified") is True
         assert findings[1]["verification"]["verified"] is True
 
+    def test_learning_is_skipped_without_the_intelligence_runtime(self, orch):
+        """No SPEC runtime means no learning attempt and no DB touch."""
+        assert (
+            Orchestrator._learn_from_investigation(
+                orch, findings=[], replanning={}, job={}
+            )
+            == {}
+        )
+
+    def test_finalization_drain_reports_failed_or_dropped_learning(self, orch):
+        class FakeSpecService:
+            dropped = 2
+            failed = 1
+
+            def drain(self, timeout=10):
+                self.drain_timeout = timeout
+                return False
+
+            def pending(self):
+                return 3
+
+        service = FakeSpecService()
+        orch._intelligence_runtime = MagicMock()
+        orch._intelligence_runtime.get_spec_service.return_value = service
+        result = Orchestrator._drain_spec_learning(orch, timeout=0.25)
+        assert service.drain_timeout == 0.25
+        assert result == {
+            "available": True,
+            "drained": False,
+            "pending": 3,
+            "dropped": 2,
+            "failed": 1,
+        }
+
+    def test_learning_reports_spec_submissions_when_runtime_is_attached(
+        self, orch, monkeypatch
+    ):
+        from orchestrator_pkg.planning.adaptive_planner import (
+            AdaptiveWorkflowPlanner,
+        )
+        from orchestrator_pkg.planning.engagement_intelligence import (
+            EngagementIntelligenceRuntime,
+        )
+        from orchestrator_pkg.planning.investigation_learning import LearningReport
+
+        orch._intelligence_runtime = EngagementIntelligenceRuntime(
+            "test-eng-001", AdaptiveWorkflowPlanner([])
+        )
+        captured = {}
+
+        def fake_record(self, **kwargs):
+            captured.update(kwargs)
+            return LearningReport(
+                attempted=2, submitted=2, accepted=1, verified=1, diagnostics=1
+            )
+
+        monkeypatch.setattr(
+            EngagementIntelligenceRuntime,
+            "record_investigation_outcomes",
+            fake_record,
+        )
+        report = Orchestrator._learn_from_investigation(
+            orch,
+            findings=[{"id": "f-1"}],
+            replanning={"decisions": [{"action": "replan"}]},
+            job={"objective": "confirm XSS", "target": "https://app.test"},
+        )
+        assert captured["objective"] == "confirm XSS"
+        assert captured["findings"] == [{"id": "f-1"}]
+        assert captured["decisions"] == [{"action": "replan"}]
+        assert report["accepted"] == 1
+        assert report["verified_submissions"] == 1
+
     def test_returns_correct_result_structure(self, orch):
         """Result dict follows the run_verification contract."""
 

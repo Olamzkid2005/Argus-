@@ -106,8 +106,11 @@ class SpecService:
         # thread, which is an endless loop) is what makes drain return as soon
         # as the work is done.
         self._in_flight = 0
+        self._queued_by_engagement: dict[str, int] = {}
+        self._in_flight_by_engagement: dict[str, int] = {}
         self._activity = threading.Condition()
         self.dropped = 0
+        self.failed = 0
         self.learned = 0
         self.last_decisions: list[dict] = []
 
@@ -234,9 +237,21 @@ class SpecService:
             tenant_id=tenant_id,
             recalled_experience_id=recalled_experience_id,
         )
+        engagement = str(submission.engagement_id or "")
+        with self._activity:
+            self._queued_by_engagement[engagement] = (
+                self._queued_by_engagement.get(engagement, 0) + 1
+            )
         try:
             self._queue.put_nowait(job)
         except queue.Full:
+            with self._activity:
+                remaining = self._queued_by_engagement.get(engagement, 0) - 1
+                if remaining > 0:
+                    self._queued_by_engagement[engagement] = remaining
+                else:
+                    self._queued_by_engagement.pop(engagement, None)
+                self._activity.notify_all()
             self.dropped += 1
             logger.info(
                 "SPEC learning queue is full; dropped one outcome (%d dropped so far)",
@@ -286,8 +301,12 @@ class SpecService:
                 recalled_experience_id=recalled_experience_id,
             )
         except Exception as exc:  # noqa: BLE001 - failure isolation
+            self.failed += 1
             logger.warning("SPEC learning failed: %s", exc)
-            return LearningDecision(False, f"SPEC learning failed: {exc}")
+            decision = LearningDecision(False, f"SPEC learning failed: {exc}")
+            self.last_decisions.append(decision.to_dict())
+            del self.last_decisions[:-20]
+            return decision
         self.learned += 1
         self.last_decisions.append(decision.to_dict())
         del self.last_decisions[:-20]
@@ -313,8 +332,18 @@ class SpecService:
                 if stopping:
                     return
                 continue
+            engagement = str(job.submission.engagement_id or "")
             with self._activity:
                 self._in_flight += 1
+                remaining = self._queued_by_engagement.get(engagement, 0) - 1
+                if remaining > 0:
+                    self._queued_by_engagement[engagement] = remaining
+                else:
+                    self._queued_by_engagement.pop(engagement, None)
+                self._in_flight_by_engagement[engagement] = (
+                    self._in_flight_by_engagement.get(engagement, 0) + 1
+                )
+                self._activity.notify_all()
             try:
                 self.learn_now(
                     job.submission,
@@ -325,7 +354,42 @@ class SpecService:
                 self._queue.task_done()
                 with self._activity:
                     self._in_flight -= 1
+                    remaining = self._in_flight_by_engagement.get(engagement, 0) - 1
+                    if remaining > 0:
+                        self._in_flight_by_engagement[engagement] = remaining
+                    else:
+                        self._in_flight_by_engagement.pop(engagement, None)
                     self._activity.notify_all()
+
+    def drain_engagement(self, engagement_id: str, timeout: float = 10.0) -> bool:
+        """Wait until this engagement's queued/learning work is finished.
+
+        Draining one engagement's report must not wait for unrelated tenants'
+        queued outcomes, which share the same process-wide worker queue.
+        """
+        engagement = str(engagement_id or "")
+        if not engagement:
+            return self.drain(timeout=timeout)
+        deadline = datetime.now(UTC).timestamp() + timeout
+        with self._activity:
+            while (
+                self._queued_by_engagement.get(engagement, 0)
+                or self._in_flight_by_engagement.get(engagement, 0)
+            ):
+                remaining = deadline - datetime.now(UTC).timestamp()
+                if remaining <= 0:
+                    return False
+                self._activity.wait(timeout=min(remaining, 0.1))
+        return True
+
+    def pending_for(self, engagement_id: str) -> int:
+        """Queued plus in-flight learning jobs for one engagement."""
+        engagement = str(engagement_id or "")
+        with self._activity:
+            return int(
+                self._queued_by_engagement.get(engagement, 0)
+                + self._in_flight_by_engagement.get(engagement, 0)
+            )
 
     def drain(self, timeout: float = 10.0) -> bool:
         """Wait until every queued outcome has been learned.
@@ -404,6 +468,7 @@ class SpecService:
             "verified_environments": 0,
             "queue_pending": self.pending(),
             "queue_dropped": self.dropped,
+            "queue_failed": self.failed,
             "learned_this_process": self.learned,
         }
         try:

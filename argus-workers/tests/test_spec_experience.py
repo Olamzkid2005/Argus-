@@ -694,3 +694,56 @@ def test_shutdown_counts_undrained_work_instead_of_losing_it_silently(
     # A zero bound cannot drain: the work is reported as dropped, not hidden.
     service.stop(timeout=0)
     assert service.dropped == 2
+
+
+def test_verification_submission_key_identity_is_tenant_evidence_and_result():
+    from spec.learner import verification_submission_key
+
+    base = OutcomeSubmission(
+        engagement_id="ENG-a",
+        action_id="act-1",
+        evidence_engagement_id="ENG-a",
+        verification_result_id="vr-1",
+    )
+    same = OutcomeSubmission(
+        engagement_id="ENG-b",
+        action_id="act-2",
+        evidence_engagement_id="ENG-a",
+        verification_result_id="vr-1",
+    )
+    assert verification_submission_key(base, TENANT) == verification_submission_key(
+        same, TENANT
+    )
+    assert verification_submission_key(base, TENANT) != verification_submission_key(
+        base, "another-tenant"
+    )
+    other_evidence = OutcomeSubmission(
+        engagement_id="ENG-a",
+        evidence_engagement_id="ENG-b",
+        verification_result_id="vr-1",
+    )
+    assert verification_submission_key(
+        base, TENANT
+    ) != verification_submission_key(other_evidence, TENANT)
+    other_result = OutcomeSubmission(
+        engagement_id="ENG-a",
+        evidence_engagement_id="ENG-a",
+        verification_result_id="vr-2",
+    )
+    assert verification_submission_key(
+        base, TENANT
+    ) != verification_submission_key(other_result, TENANT)
+
+
+def test_drain_engagement_does_not_wait_for_another_tenants_queued_work(
+    service, contract, monkeypatch
+):
+    monkeypatch.setattr(service, "_ensure_worker", lambda: None)
+    assert service.submit_outcome(
+        tenant_id=TENANT,
+        submission=verified_submission(contract, engagement="ENG-a", action="q-a"),
+    )
+    # ENG-b has no queued work; draining it must not wait on ENG-a's global job.
+    assert service.drain_engagement("ENG-b", timeout=0.05) is True
+    assert service.pending_for("ENG-a") == 1
+    assert service.pending_for("ENG-b") == 0

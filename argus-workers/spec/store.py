@@ -201,6 +201,16 @@ class SpecStore:
     def find_by_submission(self, tenant_id: str, submission_key: str) -> Any:
         raise NotImplementedError
 
+    def find_by_verification_result(
+        self, tenant_id: str, verification_result_id: str
+    ) -> Any:
+        """Find the verified row that cited a persisted verification result.
+
+        Used to recognise pre-existing rows whose ``submission_key`` predates
+        the verification-result identity and to backfill that key on touch.
+        """
+        raise NotImplementedError
+
     def query(
         self,
         tenant_id: str,
@@ -437,6 +447,7 @@ class _SQLiteSpecStore(SpecStore):
                     "ON CONFLICT(experience_id) DO UPDATE SET "
                     "record=excluded.record, updated_at=excluded.updated_at, "
                     "state=excluded.state, outcome=excluded.outcome, "
+                    "submission_key=excluded.submission_key, "
                     "independently_verified=excluded.independently_verified, "
                     "verified_environment_count=excluded.verified_environment_count, "
                     "success_count=excluded.success_count, "
@@ -661,6 +672,19 @@ class _SQLiteSpecStore(SpecStore):
         )
         return _record_from_row(rows[0]) if rows else None
 
+    def find_by_verification_result(
+        self, tenant_id: str, verification_result_id: str
+    ) -> Any:
+        if not verification_result_id or not tenant_id:
+            return None
+        rows = self._execute(
+            f"SELECT experience_id, record FROM {TABLE} "
+            "WHERE org_id = ? AND json_extract(record, '$.verification_result_id') = ? "
+            "LIMIT 1",
+            (tenant_id, verification_result_id),
+        )
+        return _record_from_row(rows[0]) if rows else None
+
     def query(
         self,
         tenant_id: str,
@@ -802,6 +826,7 @@ class _PostgresSpecStore(SpecStore):
                 "ON CONFLICT (experience_id) DO UPDATE SET "
                 "record=EXCLUDED.record, updated_at=EXCLUDED.updated_at, "
                 "state=EXCLUDED.state, outcome=EXCLUDED.outcome, "
+                "submission_key=EXCLUDED.submission_key, "
                 "independently_verified=EXCLUDED.independently_verified, "
                 "verified_environment_count=EXCLUDED.verified_environment_count, "
                 "success_count=EXCLUDED.success_count, "
@@ -957,6 +982,21 @@ class _PostgresSpecStore(SpecStore):
                 f"SELECT experience_id, record FROM {TABLE} "
                 "WHERE org_id = %s AND submission_key = %s",
                 (tenant_id, submission_key),
+            )
+            row = cursor.fetchone()
+        return _record_from_row(row) if row else None
+
+    def find_by_verification_result(
+        self, tenant_id: str, verification_result_id: str
+    ) -> Any:
+        if not verification_result_id or not tenant_id:
+            return None
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"SELECT experience_id, record FROM {TABLE} "
+                "WHERE org_id = %s AND record->>'verification_result_id' = %s "
+                "LIMIT 1",
+                (tenant_id, verification_result_id),
             )
             row = cursor.fetchone()
         return _record_from_row(row) if row else None

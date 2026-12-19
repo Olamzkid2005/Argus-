@@ -6,12 +6,12 @@ complete-looking metadata bundle is only experience if the row it names actually
 exists in that store, belongs to the same engagement/tenant, and still says what
 the submission claims.
 
-Local (SQLite) mode has no ``verification_results`` table by design: the
-authoritative verification store is the PostgreSQL engagement store. The loader
-therefore returns *unresolved* for local mode instead of inventing a parallel
-trust mechanism. Callers must treat that as a refusal (fail closed): a local
-submission may be recorded as diagnostic history, never promoted to reusable
-experience.
+PostgreSQL is the production authority. Local (SQLite) mode normally has no
+``verification_results`` table, so lookups return *unresolved* there and callers
+fail closed (a local submission may be recorded as diagnostic history, never
+promoted to reusable experience). As a read-only compatibility path, a local
+database provisioned with the PostgreSQL-shaped ``verification_results`` table
+is read directly and SQLite boolean columns are normalised before validation.
 """
 
 from __future__ import annotations
@@ -25,6 +25,15 @@ logger = logging.getLogger(__name__)
 
 class VerificationRecordUnavailable(RuntimeError):
     """The authoritative verification record could not be resolved."""
+
+
+def _normalize_local_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Normalise SQLite 0/1 columns to the booleans the validator expects."""
+    # SQLite has no boolean type; the production driver returns Python bools.
+    for key in ("reproduced", "supported", "completed"):
+        if record.get(key) in (0, 1):
+            record[key] = bool(record[key])
+    return record
 
 
 def _local_record(verification_result_id: str) -> dict[str, Any] | None:
@@ -64,7 +73,11 @@ def _local_record(verification_result_id: str) -> dict[str, Any] | None:
     except Exception as exc:  # noqa: BLE001 - unreadable store is unresolved
         logger.debug("local verification lookup failed: %s", exc)
         return None
-    return dict(row) if row else None
+    if not row:
+        return None
+    # Normalise the compatibility row so the authority validator judges the
+    # same values, not the storage representation.
+    return _normalize_local_record(dict(row))
 
 
 def _local_verification_for_finding(
@@ -102,7 +115,7 @@ def _local_verification_for_finding(
     except Exception as exc:  # noqa: BLE001 - unreadable store is unresolved
         logger.debug("local verification lookup failed: %s", exc)
         return None
-    return dict(row) if row else None
+    return _normalize_local_record(dict(row)) if row else None
 
 
 def load_verification_for_finding(
