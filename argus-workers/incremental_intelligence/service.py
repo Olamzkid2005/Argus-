@@ -2546,10 +2546,12 @@ class IncrementalIntelligenceService:
                 errors=incomplete,
             )
         except Exception as exc:  # noqa: BLE001 - usage history is optional
+            reason = f"usage history could not be read: {exc}"
             return UsageHistory(
                 [],
-                incomplete=[f"usage history could not be read: {exc}"],
+                incomplete=[reason],
                 available=False,
+                reason=reason,
             )
         return UsageHistory(events, incomplete=incomplete)
 
@@ -2571,10 +2573,12 @@ class IncrementalIntelligenceService:
         try:
             read = self._read_all_heads(boundary.tenant_id)
         except Exception as exc:  # noqa: BLE001
+            reason = f"intelligence store unavailable: {exc}"
             return IntelligenceList(
                 [],
-                incomplete=[f"intelligence store unavailable: {exc}"],
+                incomplete=[reason],
                 available=False,
+                reason=reason,
             )
         cache: dict[str, EngagementAccess | str] = {}
         visible: list[dict[str, Any]] = []
@@ -2582,11 +2586,19 @@ class IncrementalIntelligenceService:
             allowed, _ = self._can_view(boundary, head, cache)
             if allowed:
                 visible.append(head.to_public_dict())
+        reason = ""
+        if read.failed:
+            reason = (
+                read.incomplete[0]
+                if read.incomplete
+                else "intelligence store unavailable"
+            )
         return IntelligenceList(
             visible,
             malformed=read.malformed,
             incomplete=read.incomplete,
             available=not read.failed,
+            reason=reason,
         )
 
     def summary(self, engagement_id: str) -> dict[str, Any]:

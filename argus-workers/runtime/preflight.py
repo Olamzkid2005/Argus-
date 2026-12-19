@@ -391,7 +391,9 @@ def _check_scope_config() -> CheckResult:
     scope validator has been configured with authorized domains/IPs.
     """
     is_autonomous = _is_autonomous()
-    allow_unscoped = os.environ.get("ARGUS_ALLOW_UNSCOPED", "").lower() in ("1", "true")
+    from feature_flags import parse_env_boolean
+
+    allow_unscoped = parse_env_boolean(os.environ.get("ARGUS_ALLOW_UNSCOPED")) is True
 
     if is_autonomous and not allow_unscoped:
         # In autonomous mode without unscoped permission, scope must be configured

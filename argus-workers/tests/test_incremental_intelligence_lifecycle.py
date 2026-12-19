@@ -1274,3 +1274,35 @@ def test_lifecycle_state_events_do_not_inflate_verified_confidence(
     assert head.confidence == 0.72
     assert "2 independent source discovery" in head.confidence_basis
     assert "3 independent source discovery" not in head.confidence_basis
+
+
+def test_read_failure_reasons_are_propagated(db_path, spec_store):
+    eng = _engagement(db_path)
+
+    class FailingStore(IncrementalIntelligenceStore):
+        backend = "failing"
+
+        def query_heads_reporting(self, *args, **kwargs):
+            raise RuntimeError("heads down")
+
+        def query_heads_reporting_page(self, *args, **kwargs):
+            raise RuntimeError("heads down")
+
+        def usage_for(self, *args, **kwargs):
+            raise RuntimeError("usage down")
+
+        def get_head(self, *args, **kwargs):
+            return None
+
+    service = IncrementalIntelligenceService(
+        store=FailingStore(), spec_store=spec_store
+    )
+    listed = service.list_intelligence(eng)
+    assert listed.available is False
+    assert listed.reason == "intelligence store unavailable: heads down"
+    assert listed.incomplete == ["intelligence store unavailable: heads down"]
+
+    history = service.usage_history(eng)
+    assert history.available is False
+    assert history.reason == "usage history could not be read: usage down"
+    assert history.incomplete == ["usage history could not be read: usage down"]

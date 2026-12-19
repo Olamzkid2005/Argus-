@@ -247,11 +247,15 @@ class FeatureFlags:
         for key, value in os.environ.items():
             if key.startswith("ARGUS_FF_"):
                 name = key[9:].lower()  # Remove ARGUS_FF_ prefix
-                parsed = parse_env_boolean(value)
+                # Keep the raw value type (numeric/string flags must not be
+                # coerced to a bool) while reporting the shared boolean
+                # interpretation in ``enabled``.
+                raw = self._parse_value(value)
+                boolean = parse_env_boolean(value)
                 flags[name] = {
-                    "value": parsed,
+                    "value": raw,
                     "source": "environment",
-                    "enabled": bool(parsed),
+                    "enabled": bool(boolean) if boolean is not None else bool(raw),
                 }
         return flags
 
