@@ -15,7 +15,12 @@ from typing import Any
 
 import pytest
 
-from orchestrator_pkg.orchestrator import Orchestrator, _todo_stage_gate
+from orchestrator_pkg.orchestrator import (
+    Orchestrator,
+    _extract_stage_evidence_refs,
+    _settle_stage_items,
+    _todo_stage_gate,
+)
 from orchestrator_pkg.planning.adaptive_executor import AdaptivePlanExecutor
 from orchestrator_pkg.planning.adaptive_planner import (
     AdaptiveWorkflowPlanner,
@@ -24,7 +29,11 @@ from orchestrator_pkg.planning.adaptive_planner import (
 )
 from orchestrator_pkg.planning.phases._types import ToolTask
 from orchestrator_pkg.todo_orchestration.contracts import StagePlanItem, item_dedupe_key
-from orchestrator_pkg.todo_orchestration.gate import AdaptivePhaseGate, TodoStageGate
+from orchestrator_pkg.todo_orchestration.gate import (
+    AdaptivePhaseGate,
+    CommittedPlanGate,
+    TodoStageGate,
+)
 from orchestrator_pkg.todo_orchestration.service import (
     EvidenceRequiredError,
     StagePlanError,
@@ -1274,3 +1283,196 @@ def test_request_replan_module_function_records_request():
     event = stage_gate_events("eng-1", kinds=["replan_requested"], graph=graph)[0]
     assert event["detail"]["trigger_kind"] == "todo_failed"
     assert event["detail"]["reason"] == "probe failed"
+
+
+def test_trace_id_is_not_an_evidence_ref():
+    assert _extract_stage_evidence_refs({"trace_id": "trace-123"}) == []
+    assert _extract_stage_evidence_refs(
+        {"trace_id": "trace-123", "evidence_refs": ["artifact:real"]}
+    ) == ["artifact:real"]
+
+
+def test_clean_stage_negative_observation_is_stable_across_trace_ids():
+    class Service:
+        def __init__(self):
+            self.refs = []
+            self.tokens = {}
+
+        def claim_item(self, todo_id, **kwargs):
+            token = f"token-{todo_id}"
+            self.tokens[todo_id] = token
+            return {"id": todo_id, "claim_token": token}
+
+        def complete_item(self, todo_id, *, claim_token, evidence_refs, **kwargs):
+            assert claim_token == self.tokens[todo_id]
+            self.refs.append(list(evidence_refs))
+            return {"status": "done"}
+
+    class Gate:
+        service = Service()
+        owner = "orchestrator"
+
+    def run(trace_id):
+        gate = Gate()
+        session = type(
+            "Session",
+            (),
+            {
+                "snapshot_digest": "snapshot-abc",
+                "items": [
+                    {
+                        "id": "todo-1",
+                        "item_key": "clean-stage",
+                        "status": "open",
+                        "acceptance": ["explicit negative observation recorded"],
+                    }
+                ],
+            },
+        )()
+        _settle_stage_items(
+            gate,
+            session,
+            "scan",
+            {
+                "phase": "scan",
+                "status": "completed",
+                "findings_count": 0,
+                "trace_id": trace_id,
+            },
+            {},
+            outcome="done",
+        )
+        return gate.service.refs
+
+    first = run("trace-a")
+    second = run("trace-b")
+    assert first == second
+    assert first
+    ref = first[0][0]["ref"]
+    assert ref == "stage-observation:scan:snapshot-abc"
+
+
+def test_committed_plan_gate_finish_phase_treats_partial_as_failure():
+    graph = FakeTodoGraph()
+    gate = _gate(graph, SequencePlanner(_plan(_item())))
+    session = gate.begin_stage("scan")
+    item = session.items[0]
+    service = gate.service
+    claim = service.claim_item(item["id"], stage="scan", owner="worker")
+    service.complete_item(
+        item["id"],
+        claim_token=claim["claim_token"],
+        outcome="done",
+        evidence_refs=list(ACCEPTANCE),
+        stage="scan",
+    )
+    hook = CommittedPlanGate(gate, stage="scan", phase=None)
+    phase = TestingPhase(name="scan", tools=[])
+    with pytest.raises(StagePlanError) as excinfo:
+        hook.finish_phase(phase, session=session, outcome="partial")
+    assert excinfo.value.reason == "stage_blocked"
+
+
+def test_committed_plan_gate_requires_committed_items_done_and_keeps_plan_id():
+    graph = FakeTodoGraph()
+    gate = _gate(graph, SequencePlanner(_plan(_item())))
+    session = gate.begin_stage("scan")
+    hook = CommittedPlanGate(gate, stage="scan", phase=None)
+    phase = TestingPhase(name="scan", tools=[])
+    with pytest.raises(StagePlanError) as excinfo:
+        hook.finish_phase(phase, session=session)
+    assert excinfo.value.reason == "stage_blocked"
+    assert session.plan_id
+    blocked_events = [
+        event for event in graph.events if event["kind"] == "stage_blocked"
+    ]
+    assert blocked_events[-1]["plan_id"] == session.plan_id
+
+    item = session.items[0]
+    service = gate.service
+    claim = service.claim_item(item["id"], stage="scan", owner="worker")
+    service.complete_item(
+        item["id"],
+        claim_token=claim["claim_token"],
+        outcome="done",
+        evidence_refs=list(ACCEPTANCE),
+        stage="scan",
+    )
+    result = hook.finish_phase(phase, session=session)
+    assert result["status"] == "completed"
+    assert result["plan_id"] == session.plan_id
+
+
+def test_complete_phase_item_rolls_back_refused_done_for_retry():
+    graph = FakeTodoGraph()
+    item = _item(
+        item_key="probe-login-sqli",
+        phase="input_validation",
+        tools=["nuclei"],
+    )
+    gate = _gate(graph, SequencePlanner(_plan(item)))
+    phase = TestingPhase(
+        name="input_validation",
+        description="Input validation probes",
+        activation_reason="login form found",
+        tools=[ToolTask(tool_name="nuclei", args_template=["{target}"])],
+    )
+    hook = AdaptivePhaseGate(gate)
+    session = hook.begin_phase(phase)
+    task = phase.tools[0]
+    claim = hook.claim_phase_item(phase, task)
+    assert claim is not None
+    with pytest.raises(EvidenceRequiredError):
+        hook.complete_phase_item(
+            phase, task, claim, outcome="done", evidence_refs=[]
+        )
+    entry = hook._claims["input_validation"][claim["item_key"]]
+    assert entry["results"] == []
+    assert entry["finished"] is False
+    todo_id = session.items[0]["id"]
+    assert graph.todos[todo_id]["status"] == "in_progress"
+    result = hook.complete_phase_item(
+        phase, task, claim, outcome="done", evidence_refs=list(ACCEPTANCE)
+    )
+    assert result["status"] == "done"
+    assert graph.todos[todo_id]["status"] == "done"
+
+
+def test_adaptive_executor_stop_path_closes_phase_gate():
+    class Hook:
+        def __init__(self):
+            self.finished: list[tuple[str, Any]] = []
+
+        def begin_phase(self, phase):
+            return {"phase": phase.name}
+
+        def finish_phase(self, phase, *, session=None, outcome=None):
+            self.finished.append((phase.name, outcome))
+
+    class Runner:
+        def run(self, tool_name, args, timeout=None):
+            raise AssertionError("unauthorized task must not run")
+
+    hook = Hook()
+    plan = WorkflowPlan(
+        phases=[
+            TestingPhase(
+                name="auth_testing",
+                description="Authentication checks",
+                tools=[ToolTask(tool_name="nuclei", args_template=["{target}"])],
+            )
+        ],
+        target_url="https://example.com",
+    )
+    executor = AdaptivePlanExecutor(
+        AdaptiveWorkflowPlanner(),
+        Runner(),
+        engagement_id="eng-1",
+        target="https://example.com",
+        policy_gate=lambda tool, target, engagement: False,
+        scope_check=lambda target: True,
+        stage_gate=hook,
+    )
+    result = executor.run(plan)
+    assert result.status == "unauthorized"
+    assert hook.finished == [("auth_testing", "failed")]

@@ -314,12 +314,16 @@ class TodoStageGate:
             if str(item.get("status") or "open").strip().lower()
             not in ("done", "superseded")
         ]
+        # ``partial`` is a failure outcome at a stage boundary: the stage
+        # decorator settles a partial stage as failed, so this gate must treat
+        # it the same way instead of recording a completed stage.
         forced_failure = str(outcome or "").strip().lower() in (
             "failed",
             "blocked",
             "unauthorized",
             "cancelled",
             "error",
+            "partial",
         )
         if (
             not forced_failure
@@ -668,15 +672,22 @@ class _PhaseItemClaimMixin:
         token = str(claim.get("claim_token") or "")
         if not todo_id:
             raise StageGateError("claim has no todo id for completion")
-        completed = self.gate.service.complete_item(
-            todo_id,
-            claim_token=token,
-            outcome=combined_outcome,
-            evidence_refs=combined_refs,
-            reason="; ".join(reasons),
-            stage=self.stage,
-            phase=self._claim_phase_for(name),
-        )
+        try:
+            completed = self.gate.service.complete_item(
+                todo_id,
+                claim_token=token,
+                outcome=combined_outcome,
+                evidence_refs=combined_refs,
+                reason="; ".join(reasons),
+                stage=self.stage,
+                phase=self._claim_phase_for(name),
+            )
+        except Exception:
+            # The service refused completion (for example an evidence gap);
+            # roll back the appended task result so a retry is not counted as
+            # an extra task and cannot prematurely satisfy ``expected``.
+            results.pop()
+            raise
         entry["finished"] = True
         for item in self._session_items(name):
             if _item_todo_id(item) == todo_id:
@@ -965,6 +976,7 @@ class CommittedPlanGate(_PhaseItemClaimMixin):
             "unauthorized",
             "cancelled",
             "error",
+            "partial",
         )
         fresh = self.gate.service.fetch_snapshot(self.stage, self.phase)
         statuses = {}
@@ -973,15 +985,33 @@ class CommittedPlanGate(_PhaseItemClaimMixin):
                 todo_id = _item_todo_id(item)
                 if todo_id:
                     statuses[todo_id] = _item_status(item)
-        targeted = [
+        claimed = [
             str((entry.get("claim") or {}).get("id") or (entry.get("claim") or {}).get("todo_id") or "")
             for entry in (self._claims.get(name) or {}).values()
             if entry.get("finished")
         ]
-        targeted = [todo_id for todo_id in targeted if todo_id]
-        unresolved = [todo_id for todo_id in targeted if statuses.get(todo_id) != "done"]
+        claimed = [todo_id for todo_id in claimed if todo_id]
+        # Every committed item must be done: unclaimed open items cannot be
+        # skipped just because no claim was ever taken for them.
+        session_obj = session or self._sessions.get(name)
+        raw_items = fresh.get("items") or (
+            getattr(session_obj, "items", None) if session_obj is not None else None
+        ) or ()
+        committed = [
+            todo_id
+            for item in raw_items
+            if isinstance(item, Mapping)
+            for todo_id in [_item_todo_id(item)]
+            if todo_id
+        ]
+        targeted = list(dict.fromkeys([*committed, *claimed])) or claimed
+        unresolved = [
+            todo_id
+            for todo_id in targeted
+            if statuses.get(todo_id) not in ("done", "superseded")
+        ]
         plan_id = _plan_id(fresh.get("plan")) or (
-            session.plan_id if session is not None else None
+            session_obj.plan_id if session_obj is not None else None
         )
         digest = str(fresh.get("snapshot_digest") or "")
         if forced_failure or unresolved:

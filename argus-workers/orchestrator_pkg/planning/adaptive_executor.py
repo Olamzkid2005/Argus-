@@ -857,6 +857,19 @@ class AdaptivePlanExecutor:
                 )
 
             if stop:
+                # Closing bookkeeping must run on every stop path (budget,
+                # policy, claim loss, unauthorized) so the phase gate records
+                # its outcome and does not leave claimed items dangling.
+                phase_status = "failed"
+                phase_statuses[phase.name] = phase_status
+                try:
+                    plan.record_execution(phase.name, phase_status)
+                except Exception:
+                    pass
+                try:
+                    self._close_phase_gate(phase, phase_gate_session, phase_status)
+                except Exception:  # noqa: BLE001 - stop outcome still returns
+                    pass
                 break
 
             if phase_had_required_failure:

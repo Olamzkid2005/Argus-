@@ -275,6 +275,31 @@ def _settle_stage_items(
         return
     owner = str(getattr(gate, "owner", "orchestrator") or "orchestrator")
     refs = _extract_stage_evidence_refs(result) if outcome == "done" else []
+    if outcome == "done" and not refs and isinstance(result, Mapping):
+        # A clean stage legitimately has no findings or artifacts. Record an
+        # explicit negative observation anchored to the persisted snapshot
+        # digest (or stable stage metadata, never the volatile trace id) so its
+        # committed items can complete without fabricating a finding/artifact.
+        snapshot_digest = ""
+        if isinstance(session, Mapping):
+            snapshot_digest = str(session.get("snapshot_digest") or "")
+        else:
+            snapshot_digest = str(getattr(session, "snapshot_digest", "") or "")
+        observation = {
+            key: result.get(key)
+            for key in ("phase", "status", "findings_count", "next_state")
+            if result.get(key) not in (None, "")
+        }
+        if snapshot_digest:
+            refs = [f"stage-observation:{stage_name}:{snapshot_digest}"]
+        elif observation:
+            import hashlib
+            import json as _json
+
+            digest = hashlib.sha256(
+                _json.dumps(observation, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:16]
+            refs = [f"stage-observation:{stage_name}:{digest}"]
     remaining = [
         item
         for item in items
@@ -403,7 +428,14 @@ def _todo_stage_gate(stage_name: str):
             outcome = None
             if isinstance(result, dict):
                 status = str(result.get("status") or "").strip().lower()
-                if status in ("failed", "blocked", "unauthorized", "cancelled", "error"):
+                if status in (
+                    "failed",
+                    "blocked",
+                    "unauthorized",
+                    "cancelled",
+                    "error",
+                    "partial",
+                ):
                     outcome = status
             if outcome is None:
                 _settle_stage_items(
@@ -3559,6 +3591,7 @@ class Orchestrator:
                 "findings_to_verify": 0,
                 "findings_verified": 0,
                 "recommendation": "No findings — skipping verification",
+                "trace_id": get_trace_id(),
             }
 
         # Filter findings by severity

@@ -101,11 +101,11 @@ You plan one Argus security-testing stage. Return ONE strict JSON object and
 no text outside the JSON. Shape:
 {"plan_summary": "...", "items": [{
   "item_key": "lowercase-kebab-key",
-  "todo_type": "plan|expand|verify|report|reconcile|scan|analyze|verify_finding|replan",
-  "stage": "<stage from planning_input.stage>",
-  "phase": "<registered phase name or null>",
-  "objective": "short imperative title, <=200 chars, no trailing period",
-  "intent": "plain-language purpose, >=12 words, >=40 chars, includes a purpose
+  "todo_type": "one of plan, expand, verify, report, reconcile, scan, analyze, verify_finding, replan",
+  "stage": "the stage value from planning_input.stage",
+  "phase": "the registered phase name, or null",
+  "objective": "short imperative title, at most 200 chars, no trailing period",
+  "intent": "plain-language purpose, at least 12 words and 40 chars, includes a purpose
     connective such as 'to test', 'to determine', 'to confirm', 'to rule out',
     'so that', 'because'; never copies the objective",
   "targets": ["in-scope URL/asset/parameter"],
