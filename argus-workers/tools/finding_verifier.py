@@ -14,6 +14,7 @@ the browser verifier's job (TypeScript), not an HTTP reflection check.
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 from feature_flags import is_enabled
@@ -97,7 +98,13 @@ def _verification_payload(outcome: dict, *, endpoint: str) -> dict:
         "contract_version": outcome.get("contract_version", ""),
         "verifier_id": outcome.get("verifier_id", ""),
         "verifier_version": outcome.get("verifier_version", ""),
+        # Captured references travel with the verdict. The persisted verifier
+        # record must own them before SPEC can reuse the procedure.
+        "evidence_refs": list(outcome.get("evidence_refs") or []),
+        "control_refs": list(outcome.get("control_refs") or []),
         "controls": list(outcome.get("control_refs") or []),
+        "verification_timestamp": "",
+        "verification_result_id": "",
         "blocked_reason": outcome.get("blocked_reason", ""),
         "error": outcome.get("error"),
         "endpoint": endpoint,
@@ -483,6 +490,111 @@ VERIFIERS = {
 }
 
 
+def _persist_http_verification(
+    *,
+    finding: dict,
+    endpoint: str,
+    outcome: dict,
+    payload: dict,
+    engagement_id: str,
+    contract,
+) -> dict:
+    """Persist one HTTP verification and return its authoritative references.
+
+    The HTTP pass used to keep its verdict in memory only. Without a
+    ``verification_results`` row, SPEC has no authoritative proof to cite and a
+    reproduced finding can never become reusable experience. This writes the
+    same canonical record the verification agent writes: the contract and
+    verifier identity, the proof booleans, captured artifact paths, the control
+    references and the authorization context.
+
+    Persistence is best-effort. An unavailable database returns empty fields,
+    which the learner treats as "not verified", never as proof.
+    """
+    if not engagement_id or contract is None:
+        return {}
+
+    try:
+        from tools.verification.evidence_collector import (
+            VerificationEvidenceCollector,
+        )
+
+        evidence = VerificationEvidenceCollector().collect(finding, outcome)
+    except Exception as exc:  # noqa: BLE001 - persistence is an optimisation
+        logger.debug("HTTP verification evidence collection failed: %s", exc)
+        evidence = {
+            "finding_id": str(finding.get("id") or "unknown"),
+            "artifacts": [],
+        }
+
+    timestamp = datetime.now(UTC).isoformat()
+    evidence.update(
+        {
+            "proof_status": payload.get("proof_status", ""),
+            "contract_id": payload.get("contract_id", ""),
+            "contract_version": payload.get("contract_version", ""),
+            "verifier_id": payload.get("verifier_id", ""),
+            "verifier_version": payload.get("verifier_version", ""),
+            "verification_timestamp": timestamp,
+            "real_http": payload.get("real_http") is True,
+            "reproduced": outcome.get("reproduced"),
+        }
+    )
+
+    # Error and blocked logs record a failed attempt, not captured proof.
+    artifacts = evidence.get("artifacts") or []
+    proof_artifacts = [
+        str(item["path"])
+        for item in artifacts
+        if isinstance(item, dict)
+        and item.get("path")
+        and str(item.get("type") or "") not in ("error_log", "blocked_log")
+    ]
+    evidence_refs = proof_artifacts or [
+        str(ref) for ref in (outcome.get("evidence_refs") or []) if ref
+    ]
+    control_refs = [
+        str(ref) for ref in (outcome.get("control_refs") or []) if ref
+    ]
+
+    try:
+        from database.repositories.verification_repository import (
+            VerificationRepository,
+        )
+
+        result_id = VerificationRepository().record(
+            engagement_id=engagement_id,
+            finding_id=str(finding.get("id") or ""),
+            target=endpoint,
+            asset_id=str(finding.get("asset_id") or ""),
+            contract=contract,
+            proof_status=payload.get("proof_status", ""),
+            reproduced=outcome.get("reproduced"),
+            supported=outcome.get("supported", True),
+            completed=outcome.get("completed", True),
+            evidence_refs=evidence_refs,
+            control_refs=control_refs,
+            evidence=evidence,
+            error=outcome.get("error"),
+            blocked_reason=outcome.get("blocked_reason", ""),
+            scope_context={"engagement_id": engagement_id, "mode": "http"},
+            authorization_context={
+                "authorized": not outcome.get("blocked"),
+                "reason": outcome.get("blocked_reason", ""),
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - never fail verification over history
+        logger.warning("HTTP verification result was not persisted: %s", exc)
+        return {}
+
+    return {
+        "verification_result_id": str(result_id or ""),
+        "verification_timestamp": timestamp,
+        "evidence_refs": evidence_refs,
+        "control_refs": control_refs,
+    }
+
+
 async def verify_finding(finding: dict, engagement_id: str = "") -> dict:
     """Verify one finding through its versioned contract.
 
@@ -490,6 +602,10 @@ async def verify_finding(finding: dict, engagement_id: str = "") -> dict:
     proof status, contract/verifier provenance, controls and any block/error
     reason. ``verified`` is True only for a real reproduction; a scanner's
     ``verified`` field on the input is never read.
+
+    A verification made on behalf of an engagement is also persisted to
+    ``verification_results``. The payload carries that row's id and captured
+    references, so SPEC can validate the proof instead of trusting this dict.
     """
     finding_type = finding.get("type") or finding.get("subtype") or ""
     contract = resolve_contract(finding_type, implementation="python")
@@ -508,5 +624,16 @@ async def verify_finding(finding: dict, engagement_id: str = "") -> dict:
         return finding
 
     outcome = await _run(finding, endpoint, engagement_id=engagement_id)
-    finding["verification"] = _verification_payload(outcome, endpoint=endpoint)
+    payload = _verification_payload(outcome, endpoint=endpoint)
+    payload.update(
+        _persist_http_verification(
+            finding=finding,
+            endpoint=endpoint,
+            outcome=outcome,
+            payload=payload,
+            engagement_id=engagement_id,
+            contract=contract,
+        )
+    )
+    finding["verification"] = payload
     return finding

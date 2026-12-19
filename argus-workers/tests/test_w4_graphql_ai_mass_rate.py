@@ -527,3 +527,49 @@ def test_graphql_max_fields_cap_is_configurable_and_injection_uses_schema_field(
     assert errors["injection_field"] in errors["injection_query"]
     assert "OR 1=1" in errors["injection_query"]
     assert errors["verbose"] is True
+
+
+def test_extended_oracle_reads_allow_privileged_from_evidence(monkeypatch):
+    from security_verification.common import Verdict
+    from tools.verification.extended_oracles import reproduce_extended
+
+    captured = {}
+
+    def fake_verify_mass_assignment(**kwargs):
+        captured.update(kwargs)
+        return Verdict(reproduced=False, completed=True, reason="checked")
+
+    monkeypatch.setattr(
+        mass_assignment, "verify_mass_assignment", fake_verify_mass_assignment
+    )
+
+    class _Contract:
+        category = "mass_assignment"
+        contract_id = "mass-assignment-readback"
+        version = "1.0.0"
+        verifier_id = "mass-assignment-oracle"
+        verifier_version = "1.0.0"
+
+        def to_dict(self):
+            return {
+                "contract_id": self.contract_id,
+                "category": self.category,
+                "version": self.version,
+                "verifier_id": self.verifier_id,
+                "verifier_version": self.verifier_version,
+            }
+
+    finding = {
+        "evidence": {
+            "readback_url": "https://lab.test/api/object/1",
+            "baseline_payload": {},
+            "candidate_fields": ["role"],
+            "allowed_fields": [],
+            "allow_privileged": True,
+        }
+    }
+    outcome = reproduce_extended(
+        _Contract(), finding, "https://lab.test/api/object/1", guard=None
+    )
+    assert outcome is not None
+    assert captured["allow_privileged"] is True

@@ -96,6 +96,7 @@ class FindingBuilder:
             "CORS_MISCONFIGURATION",
             "AUTH_BYPASS",
             "SESSION_FIXATION",
+            "BOPLA",
             "RATE_LIMIT_BYPASS",
             "RATE_LIMIT_NOT_TESTED",
             "INFO_LEAKAGE",

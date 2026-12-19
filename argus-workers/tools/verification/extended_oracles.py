@@ -162,7 +162,11 @@ def reproduce_extended(
                 object_map,
                 identities=identities,
                 guard=guard,
-                allow_privileged=bool(finding.get("allow_privileged")),
+                allow_privileged=bool(
+                    finding.get("allow_privileged")
+                    if finding.get("allow_privileged") is not None
+                    else evidence_in.get("allow_privileged")
+                ),
                 login_control=finding.get("login_control"),
             )
         return _verdict_outcome(verdict, contract, endpoint)
@@ -402,7 +406,11 @@ def reproduce_extended(
             candidate_fields=finding.get("candidate_fields")
             or evidence_in.get("candidate_fields"),
             allowed_fields=finding.get("allowed_fields") or evidence_in.get("allowed_fields"),
-            allow_privileged=bool(finding.get("allow_privileged")),
+            allow_privileged=bool(
+                finding.get("allow_privileged")
+                if finding.get("allow_privileged") is not None
+                else evidence_in.get("allow_privileged")
+            ),
             approval=finding.get("approval") or evidence_in.get("approval"),
         )
         return _verdict_outcome(verdict, contract, endpoint)

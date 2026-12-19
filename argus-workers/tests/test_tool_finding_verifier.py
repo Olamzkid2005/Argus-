@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 
+from spec.verification_authority import validate_record
 from tools.finding_verifier import (
     _validate_verification_url,
     verify_finding,
@@ -356,6 +357,123 @@ class TestVerifyFinding:
         await verify_finding(finding)
 
         assert seen == ["https://example.com/search"]
+
+    async def test_verified_http_result_is_persisted_and_validates(
+        self, monkeypatch
+    ):
+        """A reproduced HTTP result names a real verifier row for SPEC."""
+        recorded: dict = {}
+
+        class FakeRepo:
+            def record(self, **kwargs):
+                recorded.update(kwargs)
+                return "vr-http-1"
+
+        monkeypatch.setattr(
+            "database.repositories.verification_repository.VerificationRepository",
+            FakeRepo,
+        )
+        monkeypatch.setattr(
+            "tools.verification.evidence_collector.VerificationEvidenceCollector.collect",
+            lambda self, finding, outcome: {
+                "artifacts": [
+                    {
+                        "path": "/tmp/proof-response.json",
+                        "type": "response",
+                    }
+                ],
+                "real_http": True,
+            },
+        )
+
+        async def fake_run(finding, endpoint, *, engagement_id, allowed_targets=None):
+            outcome = _outcome(reproduced=True)
+            outcome["evidence"]["real_http"] = True
+            return outcome
+
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
+        finding = {
+            "id": "f-http-1",
+            "type": "sql-injection",
+            "endpoint": "https://example.com/search",
+            "evidence": {"payload": "' OR 1=1--"},
+        }
+        result = await verify_finding(finding, engagement_id="eng-1")
+        payload = result["verification"]
+        assert payload["verification_result_id"] == "vr-http-1"
+        assert payload["real_http"] is True
+        assert payload["verification_timestamp"]
+        assert payload["evidence_refs"] == ["/tmp/proof-response.json"]
+
+        assert recorded["engagement_id"] == "eng-1"
+        assert recorded["finding_id"] == "f-http-1"
+        assert recorded["proof_status"] == ProofStatus.REPRODUCED.value
+        assert recorded["authorization_context"]["authorized"] is True
+        assert recorded["evidence"]["real_http"] is True
+        contract = recorded["contract"]
+
+        # Build the persisted row the verifier repository would return and
+        # prove the canonical authority accepts the loop's own record.
+        row = {
+            "engagement_id": recorded["engagement_id"],
+            "finding_id": recorded["finding_id"],
+            "proof_status": recorded["proof_status"],
+            "reproduced": True,
+            "supported": True,
+            "completed": True,
+            "contract_id": contract.contract_id,
+            "contract_version": contract.version,
+            "verifier_id": contract.verifier_id,
+            "verifier_version": contract.verifier_version,
+            "evidence_refs": recorded["evidence_refs"],
+            "control_refs": recorded["control_refs"],
+            "artifacts": recorded["evidence"]["artifacts"],
+            "evidence": recorded["evidence"],
+            "authorization_context": recorded["authorization_context"],
+            "blocked_reason": "",
+            "created_at": "2026-12-19T10:00:00+00:00",
+        }
+        error = validate_record(
+            row,
+            engagement_id="eng-1",
+            proof_status=payload["proof_status"],
+            contract_id=payload["contract_id"],
+            contract_version=payload["contract_version"],
+            verifier_id=payload["verifier_id"],
+            verifier_version=payload["verifier_version"],
+            evidence_refs=payload["evidence_refs"],
+            verification_timestamp=payload["verification_timestamp"],
+        )
+        assert error is None
+
+    async def test_no_engagement_means_no_persistence(self, monkeypatch):
+        calls: list[dict] = []
+
+        class FakeRepo:
+            def record(self, **kwargs):
+                calls.append(kwargs)
+                return "vr-unexpected"
+
+        monkeypatch.setattr(
+            "database.repositories.verification_repository.VerificationRepository",
+            FakeRepo,
+        )
+
+        async def fake_run(finding, endpoint, *, engagement_id, allowed_targets=None):
+            outcome = _outcome(reproduced=True)
+            outcome["evidence"]["real_http"] = True
+            return outcome
+
+        monkeypatch.setattr("tools.finding_verifier._run", fake_run)
+        finding = {
+            "id": "f-http-2",
+            "type": "sql-injection",
+            "endpoint": "https://example.com/search",
+            "evidence": {"payload": "' OR 1=1--"},
+        }
+        result = await verify_finding(finding)
+        assert calls == []
+        assert result["verification"]["verification_result_id"] == ""
 
     async def test_uses_top_level_payload_when_evidence_missing(self, monkeypatch):
         seen: list[dict] = []

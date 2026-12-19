@@ -687,11 +687,15 @@ class DualAuthScanner(AbstractTool):
                 engagement_id=self.engagement_id or "",
                 allowed_targets=[self.target_url],
             )
+            # Do not reuse session_a: verify_bopla sends an anonymous control
+            # (headers={}) and per-identity requests through one client, so a
+            # shared session would leak User A's Authorization/cookies into
+            # every role and into the anonymous control. The identity headers
+            # already carry each role's credentials explicitly.
             verdict = verify_bopla(
                 object_map,
                 identities=identities,
                 guard=guard,
-                client=session_a,
             )
             return list(verdict.findings or [])
         except Exception as exc:  # noqa: BLE001 - fall back to heuristic
