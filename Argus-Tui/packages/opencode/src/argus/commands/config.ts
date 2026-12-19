@@ -50,8 +50,17 @@ export async function configCommand(filter?: string): Promise<string> {
   for (const feature of Object.values(Feature)) {
     const key = `features.${feature}`
     const setting = SETTINGS.find((entry) => entry.id === key)
+    let resolved: ReturnType<typeof resolveSetting> | undefined
     if (setting) {
-      const resolved = resolveSetting(setting)
+      // Malformed YAML must not crash `/config`; resolveFeatureFlags already
+      // tolerates it, so fall back to the flag dump on the same error.
+      try {
+        resolved = resolveSetting(setting)
+      } catch {
+        resolved = undefined
+      }
+    }
+    if (resolved) {
       const rawSource = resolved.source === "environment" ? "env" : resolved.source
       entries.push({ key, value: resolved.value, source: sourceMap[rawSource] ?? "default" })
     } else {

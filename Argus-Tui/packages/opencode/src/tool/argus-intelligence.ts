@@ -355,7 +355,10 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
             )
             if (targetChanged) resetRunEngagement()
             const opened = engagementForRun(target)
-            if (opened && !(targetChanged && opened === context?.engagementId)) {
+            if (opened) {
+              // resetRunEngagement cleared the prior run binding, so a new
+              // engagement is opened unless ARGUS_ENGAGEMENT_ID pins one —
+              // and an operator pin always wins, even for another target.
               engagementId = opened
             } else if (targetChanged) {
               engagementId = ""

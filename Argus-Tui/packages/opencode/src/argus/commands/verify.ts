@@ -99,12 +99,19 @@ export async function verifyCommand(
 
   // W1.3: a browser proof is only authoritative once the Python ledger stores
   // it. Production /verify uses the shared worker; tests may inject a bridge.
-  // An injected mock engine without a bridge keeps the old offline test path.
+  // Injecting only an engine never bypasses the ledger requirement: without a
+  // bridge the reproduced proof is downgraded (tests that assert persisted
+  // proof must supply bridgeOverride).
   let proofBridge = options?.bridgeOverride
   if (!proofBridge && !options?.engineOverride) {
     proofBridge = await acquireSharedWorker().catch(() => undefined)
   }
   let proofDowngraded = false
+  const downgradeProof = (result: VerifierResult): void => {
+    result.proofStatus = ProofStatus.INCONCLUSIVE
+    result.passed = false
+    proofDowngraded = true
+  }
   const persistProof = async (
     findingType: string | undefined,
     verifierName: string,
@@ -112,7 +119,7 @@ export async function verifyCommand(
   ): Promise<void> => {
     if (!proofBridge) {
       if (result.proofStatus === ProofStatus.REPRODUCED) {
-        proofDowngraded = true
+        downgradeProof(result)
         lines.push(
           "[Argus] Browser proof not persisted: MCP bridge unavailable; the reproduced claim is not verified in the Python ledger",
         )
@@ -141,10 +148,10 @@ export async function verifyCommand(
       const error = typeof persisted?.error === "string" && persisted.error.trim()
         ? persisted.error.trim()
         : "Python verification ledger refused the browser proof"
-      if (result.proofStatus === ProofStatus.REPRODUCED) proofDowngraded = true
+      if (result.proofStatus === ProofStatus.REPRODUCED) downgradeProof(result)
       lines.push(`[Argus] Browser proof not persisted: ${error}`)
     } catch (error) {
-      if (result.proofStatus === ProofStatus.REPRODUCED) proofDowngraded = true
+      if (result.proofStatus === ProofStatus.REPRODUCED) downgradeProof(result)
       lines.push(`[Argus] Browser proof not persisted: ${(error as Error).message}`)
     }
   }
