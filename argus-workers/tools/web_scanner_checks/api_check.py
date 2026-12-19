@@ -192,6 +192,10 @@ def _check_mass_assignment(target_url, session, findings, *, spec=None, approved
                         "field": field,
                         "after": readback["payload"].get(field),
                         "readback_url": readback["url"],
+                        # Verifier inputs (W4.6): a field-free baseline lets the
+                        # oracle inject candidates and prove persistence.
+                        "baseline_payload": {"name": "argus-baseline"},
+                        "candidate_fields": [field],
                         "readback": json.dumps(readback["payload"])[:300],
                         "response_preview": json.dumps(data)[:200],
                     },

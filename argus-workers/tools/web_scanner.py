@@ -2767,6 +2767,113 @@ class WebScanner(AbstractTool):
         re.I,
     )
 
+    @staticmethod
+    def _csrf_form_inputs(body: str) -> tuple[str, str, dict[str, str], str]:
+        """Extract (csrf_field, csrf_value, fields, writable_field) from a form."""
+        fields: dict[str, str] = {}
+        csrf_field = ""
+        csrf_value = ""
+        for inp in re.finditer(r"<input\b([^>]*)>", body, re.I):
+            attrs = inp.group(1)
+            name_m = re.search(r'name=["\']([^"\']+)["\']', attrs)
+            if not name_m:
+                continue
+            name = name_m.group(1)
+            value_m = re.search(r'value=["\']([^"\']*)["\']', attrs)
+            value = value_m.group(1) if value_m else ""
+            lowered = name.lower()
+            if not csrf_field and any(
+                marker in lowered for marker in ("csrf", "token")
+            ):
+                csrf_field, csrf_value = name, value
+            else:
+                fields[name] = value
+        writable = next(iter(fields), "display_name")
+        return csrf_field or "csrf_token", csrf_value, fields, writable
+
+    def _discover_csrf_readback(
+        self, html: str, action_url: str, writable_field: str
+    ) -> tuple[str, str]:
+        """Find a real JSON read-back endpoint/path for the CSRF oracle.
+
+        Instead of a hard-coded field name, inspect links/API references on the
+        page and authenticated JSON endpoints, then pick a scalar field that
+        matches the form's writable input when possible.
+        """
+        candidates: list[str] = []
+        for match in re.finditer(
+            r'(?:href|action|src)=["\']([^"\']+)["\']', html or "", re.I
+        ):
+            candidates.append(urljoin(self.target_url + "/", match.group(1)))
+        for match in re.finditer(
+            r'["\'](/(?:api|v\d|graphql)[A-Za-z0-9_./-]*)["\']', html or ""
+        ):
+            candidates.append(urljoin(self.target_url + "/", match.group(1)))
+        candidates.extend(
+            [
+                self.target_url,
+                action_url,
+                urljoin(self.target_url + "/", "api/me"),
+                urljoin(self.target_url + "/", "api/profile"),
+                urljoin(self.target_url + "/", "api/user"),
+                urljoin(self.target_url + "/", "api/account"),
+            ]
+        )
+        seen: set[str] = set()
+        preferred: list[tuple[str, str, int]] = []
+        fallback: list[tuple[str, str]] = []
+        for url in candidates:
+            if url in seen or len(seen) >= 16:
+                continue
+            seen.add(url)
+            try:
+                resp = self._safe_request("GET", url)
+            except Exception:  # noqa: BLE001 - best-effort discovery
+                continue
+            if not resp or resp.status_code != 200:
+                continue
+            try:
+                payload = resp.json()
+            except (ValueError, AttributeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+
+            def walk(node, prefix: str = ""):
+                if not isinstance(node, dict):
+                    return
+                for key, value in node.items():
+                    path = f"{prefix}.{key}" if prefix else str(key)
+                    lowered = str(key).lower()
+                    if isinstance(value, dict):
+                        walk(value, path)
+                    elif isinstance(value, (str, int, float, bool)):
+                        if any(
+                            marker in lowered
+                            for marker in ("token", "password", "secret", "csrf")
+                        ):
+                            continue
+                        fallback.append((url, path))
+                        if lowered == writable_field.lower():
+                            preferred.append((url, path, 3))
+                        elif any(
+                            marker in lowered
+                            for marker in ("name", "display", "email", "bio", "title", "status")
+                        ):
+                            preferred.append((url, path, 2))
+                        else:
+                            preferred.append((url, path, 1))
+
+            walk(payload)
+            if preferred:
+                break
+        if preferred:
+            best = max(preferred, key=lambda item: item[2])
+            return best[0], best[1]
+        if fallback:
+            return fallback[0]
+        return "", ""
+
     def check_csrf(self):
         """Report state-changing forms with no anti-CSRF token.
 
@@ -2796,18 +2903,37 @@ class WebScanner(AbstractTool):
             if re.search(r'type=["\']hidden["\'][^>]*name=["\'](?:\w*token\w*)["\']', body, re.I):
                 continue
 
+            csrf_field, csrf_value, fields, writable = self._csrf_form_inputs(body)
+            readback_url, readback_path = self._discover_csrf_readback(
+                resp.text, action_url, writable
+            )
+            evidence = {
+                "message": (
+                    "State-changing form has no anti-CSRF token; a "
+                    "cross-site request can submit it with the victim's cookies"
+                ),
+                "form_action": action,
+                "method": "POST",
+                # Real form description for the verifier (no fabricated token).
+                "form": {
+                    "action": action_url,
+                    "page_url": self.target_url,
+                    "csrf_field": csrf_field,
+                    "csrf_value": csrf_value,
+                    "fields": fields,
+                },
+                "field_name": writable,
+                "target": self.target_url,
+                "page_url": self.target_url,
+            }
+            if readback_url and readback_path:
+                evidence["readback_url"] = readback_url
+                evidence["readback_json_path"] = readback_path
             self._add_finding(
                 finding_type="MISSING_CSRF_TOKEN",
                 severity="MEDIUM",
                 endpoint=action_url,
-                evidence={
-                    "message": (
-                        "State-changing form has no anti-CSRF token; a "
-                        "cross-site request can submit it with the victim's cookies"
-                    ),
-                    "form_action": action,
-                    "method": "POST",
-                },
+                evidence=evidence,
                 confidence=0.7,
             )
             return
@@ -3157,6 +3283,61 @@ class WebScanner(AbstractTool):
                 confidence=0.8,
             )
 
+    def _graphql_role_headers(
+        self,
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, str]]]:
+        """Resolve real role headers for the GraphQL authz differential.
+
+        Prefer identity-scoped sessions stored for the engagement (admin vs
+        another role). With only the scanner's own authenticated session, use
+        that real session as admin and anonymous (empty) headers as the user —
+        never fabricated role headers.
+        """
+        identities: dict[str, dict[str, str]] = {}
+        if self.engagement_id:
+            try:
+                from agent.auth_sessions import get_engagement_sessions
+
+                store = get_engagement_sessions(self.engagement_id)
+                for name in store.identities(self.engagement_id):
+                    headers = store.headers_for(self.engagement_id, name)
+                    if headers:
+                        identities[name] = headers
+            except Exception:  # noqa: BLE001 - fall back to current session
+                identities = {}
+        auth_headers = {
+            k: v
+            for k, v in self.session.headers.items()
+            if k.lower() in ("authorization", "cookie")
+        }
+        admin_name = next(
+            (
+                name
+                for name in identities
+                if any(
+                    role in name.lower()
+                    for role in ("admin", "merchant", "staff", "owner")
+                )
+            ),
+            "",
+        )
+        admin = identities.get(admin_name, {}) if admin_name else {}
+        if not admin and auth_headers:
+            admin = auth_headers
+            admin_name = "current"
+            identities.setdefault(admin_name, admin)
+        user = {}
+        user_name = ""
+        for name, headers in identities.items():
+            if name != admin_name and headers:
+                user, user_name = headers, name
+                break
+        if admin_name and not user_name:
+            # Anonymous comparison identity; represented by no credentials.
+            user_name = "anonymous"
+            identities[user_name] = {}
+        return admin, user, identities
+
     def check_graphql_introspection(self):
         """Check for enabled GraphQL introspection."""
         for path in self.GRAPHQL_ENDPOINTS:
@@ -3196,14 +3377,25 @@ class WebScanner(AbstractTool):
                 try:
                     data = resp.json()
                     if "__schema" in data.get("data", {}):
+                        admin_headers, user_headers, identities = (
+                            self._graphql_role_headers()
+                        )
+                        evidence = {
+                            "message": "GraphQL introspection is enabled",
+                            "response_preview": json.dumps(data)[:200],
+                            "target": self.target_url,
+                        }
+                        # Only attach real identity evidence. Anonymous user
+                        # headers ({}) are a real control, not a fabricated role.
+                        if admin_headers:
+                            evidence["admin_headers"] = admin_headers
+                            evidence["user_headers"] = user_headers
+                            evidence["identities"] = identities
                         self._add_finding(
                             finding_type="GRAPHQL_INTROSPECTION_ENABLED",
                             severity="HIGH",
                             endpoint=url,
-                            evidence={
-                                "message": "GraphQL introspection is enabled",
-                                "response_preview": json.dumps(data)[:200],
-                            },
+                            evidence=evidence,
                             confidence=0.9,
                         )
                         break
@@ -3480,6 +3672,9 @@ class WebScanner(AbstractTool):
                     guard=guard,
                     field=str(form.get("field") or "file"),
                     client=client,
+                    # The engagement's scope authorizes this runtime scanner;
+                    # without this the verifier silently no-ops on external hosts.
+                    approved_lab=bool(self.engagement_id),
                     page_url=self.target_url,
                     engagement_id=self.engagement_id or "",
                 )
@@ -3588,6 +3783,11 @@ class WebScanner(AbstractTool):
                                 "token_preview": raw_token[:30] + "...",
                                 "jwt_payload_keys": list(payload.keys()),
                                 "message": "JWT has no 'exp' claim — token never expires",
+                                # Session-lifecycle verifier inputs (W4.6).
+                                "logout_url": urljoin(self.target_url, "logout"),
+                                "session_headers": {"Authorization": f"Bearer {raw_token}"},
+                                "protected_url": url,
+                                "target": self.target_url,
                             },
                             confidence=0.9,
                         )
@@ -3600,6 +3800,10 @@ class WebScanner(AbstractTool):
                             evidence={
                                 "expiry_days": days,
                                 "token_preview": raw_token[:30] + "...",
+                                "logout_url": urljoin(self.target_url, "logout"),
+                                "session_headers": {"Authorization": f"Bearer {raw_token}"},
+                                "protected_url": url,
+                                "target": self.target_url,
                                 "message": f"JWT expiry set to {days} days — exceeds 30-day maximum",
                             },
                             confidence=0.8,
@@ -3709,6 +3913,29 @@ class WebScanner(AbstractTool):
                     endpoint=finding["endpoint"],
                     evidence=finding["evidence"],
                     confidence=finding.get("confidence", 0.8),
+                )
+            if (
+                self.engagement_id
+                and verdict.blocked
+                and not verdict.findings
+                and verdict.evidence.get("approval_required")
+            ):
+                # Surface the gate instead of silently producing zero findings:
+                # operators can approve with `argus vulnbank rate-limit-approve`.
+                self._add_finding(
+                    finding_type="RATE_LIMIT_NOT_TESTED",
+                    severity="INFO",
+                    endpoint=url,
+                    evidence={
+                        **dict(verdict.evidence or {}),
+                        "endpoint_class": endpoint_class,
+                        "reason": verdict.reason,
+                        "message": (
+                            "Rate-limit burst was not executed; record operator "
+                            "approval for this engagement and endpoint class"
+                        ),
+                    },
+                    confidence=1.0,
                 )
 
     def check_race_conditions(self):

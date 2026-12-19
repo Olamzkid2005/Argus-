@@ -470,19 +470,9 @@ def run_source_scan(
             incomplete_reason = f"semgrep could not run ({type(exc).__name__}); SAST coverage is partial"
     if not semgrep_available:
         incomplete_reason = "semgrep is unavailable; SAST coverage is partial"
-    attachment = None
-    if attach and target:
-        from tools import run_engagement
-
-        attachment = run_engagement.attach_run(
-            engagement_id,
-            "source_scan",
-            target,
-            findings,
-        )
-
-    # Always correlate with the runtime surface/object map so real scan
-    # findings carry route provenance and unmatched items are clearly source-only.
+    # Correlate BEFORE persisting so the attached findings and evidence file
+    # carry route provenance; previously correlation ran after attach_run and
+    # the persisted rows lacked it.
     correlation: dict[str, Any] = {}
     correlation_file = ""
     try:
@@ -536,6 +526,17 @@ def run_source_scan(
             }
     except Exception as exc:  # noqa: BLE001
         correlation = {"error": f"route correlation failed: {type(exc).__name__}"}
+
+    attachment = None
+    if attach and target:
+        from tools import run_engagement
+
+        attachment = run_engagement.attach_run(
+            engagement_id,
+            "source_scan",
+            target,
+            findings,
+        )
 
     return {
         "state": "authorized",

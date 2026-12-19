@@ -683,6 +683,12 @@ class AIVulnScanner(AbstractTool):
                             "payload": payload,
                             "indicator": indicator,
                             "response_preview": response_text[:300],
+                            # AI verifier inputs: runnable canary/config context
+                            # instead of structurally missing fields.
+                            "canary": "ARGUS_AI_CANARY",
+                            "cross_user_markers": [],
+                            "config_url": url,
+                            "field_name": "message",
                             "proof_status": "indicator_only_candidate",
                             "message": (
                                 f"AI response contained '{indicator}'. A keyword match is a "
@@ -723,6 +729,10 @@ class AIVulnScanner(AbstractTool):
                     "evidence": {
                         "probe": probe,
                         "response_preview": response_text[:300],
+                        "canary": "ARGUS_AI_CANARY",
+                        "cross_user_markers": [],
+                        "config_url": url,
+                        "field_name": "message",
                         "proof_status": "indicator_only_candidate",
                         "message": (
                             "AI response matched a sensitive-data pattern; confirm by "

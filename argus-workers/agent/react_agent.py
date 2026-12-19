@@ -1372,6 +1372,7 @@ class ReActAgent:
                             target=target,
                             http_session=http_session,
                             auth_context=self._auth_context,
+                            engagement_id=self.engagement_id or "",
                         )
                     else:
                         from agent.tools.login_tool import run_login

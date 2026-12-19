@@ -97,6 +97,7 @@ class FindingBuilder:
             "AUTH_BYPASS",
             "SESSION_FIXATION",
             "RATE_LIMIT_BYPASS",
+            "RATE_LIMIT_NOT_TESTED",
             "INFO_LEAKAGE",
             "DIRECTORY_LISTING",
             "WEAK_TLS",

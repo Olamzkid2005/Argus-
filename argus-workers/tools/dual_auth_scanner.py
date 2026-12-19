@@ -281,18 +281,31 @@ class DualAuthScanner(AbstractTool):
                         )
                     slog.tool_complete("cross_account_access", findings=len(bola_findings))
 
-                    # Phase 3: BOPLA check on both sessions
+                    # Phase 3: BOPLA check on both sessions. Prefer the shared
+                    # property-level oracle when it produces a finding; fall back
+                    # to the legacy field heuristic when it cannot confirm one.
                     slog.info("Phase 3: Checking BOPLA on both sessions")
-                    for bopla in self._check_bopla(session_a, "user_a"):
-                        self._builder.add(
-                            bopla["type"], bopla["severity"], bopla["endpoint"],
-                            bopla["evidence"], confidence=bopla["confidence"],
-                        )
-                    for bopla in self._check_bopla(session_b, "user_b"):
-                        self._builder.add(
-                            bopla["type"], bopla["severity"], bopla["endpoint"],
-                            bopla["evidence"], confidence=bopla["confidence"],
-                        )
+                    oracle_findings = self._run_bopla_oracle(
+                        session_a, session_b, owned_resources=owned_resources
+                    )
+                    if oracle_findings:
+                        for finding in oracle_findings:
+                            self._builder.add(
+                                finding["type"], finding["severity"],
+                                finding["endpoint"], finding["evidence"],
+                                confidence=finding.get("confidence", 0.85),
+                            )
+                    else:
+                        for bopla in self._check_bopla(session_a, "user_a"):
+                            self._builder.add(
+                                bopla["type"], bopla["severity"], bopla["endpoint"],
+                                bopla["evidence"], confidence=bopla["confidence"],
+                            )
+                        for bopla in self._check_bopla(session_b, "user_b"):
+                            self._builder.add(
+                                bopla["type"], bopla["severity"], bopla["endpoint"],
+                                bopla["evidence"], confidence=bopla["confidence"],
+                            )
                 else:
                     # No User B — still run BOPLA on User A
                     for bopla in self._check_bopla(session_a, "user_a"):
@@ -575,6 +588,116 @@ class DualAuthScanner(AbstractTool):
         owner_text = (owner_resp.text or "").strip()
         return bool(owner_text) and owner_text in (accessor_resp.text or "")
 
+    def _identity_map(
+        self, session_a: requests.Session | None, session_b: requests.Session | None
+    ) -> dict[str, dict[str, str]]:
+        identities: dict[str, dict[str, str]] = {}
+        if session_a is not None:
+            headers = self._session_identity_headers(session_a)
+            if headers:
+                identities["user_a"] = headers
+        if session_b is not None:
+            headers = self._session_identity_headers(session_b)
+            if headers:
+                identities["user_b"] = headers
+        return identities
+
+    def _run_bopla_oracle(
+        self,
+        session_a: requests.Session,
+        session_b: requests.Session,
+        *,
+        owned_resources: dict[str, list[str]] | None = None,
+    ) -> list[dict] | None:
+        """Run security_verification.bola.verify_bopla with real identities.
+
+        Uses the persisted object map when present; otherwise builds an
+        in-memory map from the resources already discovered by the scanner, so
+        the property-level oracle still runs instead of falling back to the
+        legacy field-name heuristic.
+        """
+        try:
+            from security_verification.bola import verify_bopla
+            from security_verification.common import build_guard
+            from security_verification.object_map import (
+                MappedObject,
+                ObjectMap,
+                load_object_map,
+            )
+
+            identities = self._identity_map(session_a, session_b)
+            if not identities:
+                return None
+            object_map = load_object_map(self.engagement_id) if self.engagement_id else None
+            if object_map is None or not object_map.objects:
+                resource_urls = {
+                    "accounts": "/api/accounts/{}",
+                    "users": "/api/users/{}",
+                    "cards": "/api/cards/{}",
+                    "payments": "/api/payments/{}",
+                    "transactions": "/api/transactions/{}",
+                    "orders": "/api/orders/{}",
+                    "profiles": "/api/profiles/{}",
+                    "documents": "/api/documents/{}",
+                    "invoices": "/api/invoices/{}",
+                    "account": "/api/accounts/{}",
+                    "user": "/api/users/{}",
+                    "card": "/api/cards/{}",
+                    "payment": "/api/payments/{}",
+                    "transaction": "/api/transactions/{}",
+                    "order": "/api/orders/{}",
+                    "data": "/api/data/{}",
+                }
+                owner_role = next(iter(identities), "")
+                accessor_role = next(
+                    (name for name in identities if name != owner_role), ""
+                )
+                built: list[MappedObject] = []
+                for resource_type, ids in (owned_resources or {}).items():
+                    template = resource_urls.get(resource_type)
+                    if not template:
+                        continue
+                    for resource_id in ids:
+                        endpoint = urljoin(
+                            self.target_url, template.format(resource_id)
+                        )
+                        built.append(
+                            MappedObject(
+                                endpoint=endpoint,
+                                method="GET",
+                                object_type=resource_type,
+                                object_id=str(resource_id),
+                                owner="",
+                                role=owner_role,
+                                other_identity_access={
+                                    "role": accessor_role,
+                                    "status": "observed",
+                                },
+                            )
+                        )
+                if not built:
+                    return None
+                object_map = ObjectMap(
+                    engagement_id=self.engagement_id or "",
+                    target=self.target_url,
+                    objects=built,
+                    sources=["dual_auth_scanner"],
+                )
+            guard = build_guard(
+                engagement_id=self.engagement_id or "",
+                allowed_targets=[self.target_url],
+            )
+            verdict = verify_bopla(
+                object_map,
+                identities=identities,
+                guard=guard,
+                client=session_a,
+            )
+            return list(verdict.findings or [])
+        except Exception as exc:  # noqa: BLE001 - fall back to heuristic
+            logger.debug("BOPLA oracle failed: %s", type(exc).__name__)
+            return None
+
     def _test_cross_account_access(
         self,
         session_b: requests.Session,
@@ -589,6 +712,21 @@ class DualAuthScanner(AbstractTool):
         at most an unverified candidate, never ``CONFIRMED_BOLA``.
         """
         findings = []
+        # Attach the shared map + identities so the Python BOLA/BOPLA oracle can
+        # re-verify any scanner finding instead of returning missing inputs.
+        oracle_inputs: dict[str, object] = {}
+        try:
+            from security_verification.object_map import load_object_map
+
+            if self.engagement_id:
+                object_map = load_object_map(self.engagement_id)
+                if object_map is not None and object_map.objects:
+                    oracle_inputs["object_map"] = object_map.to_dict()
+            identities = self._identity_map(session_a, session_b)
+            if identities:
+                oracle_inputs["identities"] = identities
+        except Exception:  # noqa: BLE001 - evidence enrichment is best effort
+            oracle_inputs = {}
 
         resource_urls = {
             "accounts": "/api/accounts/{}",
@@ -670,6 +808,7 @@ class DualAuthScanner(AbstractTool):
                                 "owner_response": (owner_resp.text[:300] if owner_resp is not None else ""),
                                 "accessor_response": resp.text[:300],
                                 "message": f"User B accessed User A's {resource_type} resource via {method}",
+                                **oracle_inputs,
                             },
                             "confidence": 0.9,
                         })
@@ -689,6 +828,7 @@ class DualAuthScanner(AbstractTool):
                                     f"User B received {resp.status_code} for a {resource_type} "
                                     "resource without an owner-response comparison; not confirmed"
                                 ),
+                                **oracle_inputs,
                             },
                             "confidence": 0.3,
                         })

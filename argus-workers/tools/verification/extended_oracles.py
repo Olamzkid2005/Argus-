@@ -352,9 +352,11 @@ def reproduce_extended(
         return _verdict_outcome(verdict, contract, endpoint)
 
     if category == "graphql_authz":
-        admin_headers = finding.get("admin_headers") or evidence_in.get("admin_headers")
-        user_headers = finding.get("user_headers") or evidence_in.get("user_headers")
-        if not admin_headers or not user_headers:
+        admin_headers = finding.get("admin_headers", evidence_in.get("admin_headers"))
+        user_headers = finding.get("user_headers", evidence_in.get("user_headers"))
+        # An empty dict is a real anonymous comparison identity; absence (None)
+        # means the scanner could not resolve any role headers.
+        if admin_headers is None or user_headers is None:
             return _missing_inputs(contract, endpoint, "admin_headers and user_headers")
         verdict = graphql_authz.verify_graphql_authz(
             endpoint=endpoint,
