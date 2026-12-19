@@ -602,4 +602,4 @@ class TestRegistration:
         commands = set(cli_main.build_parser()._subparsers._group_actions[0].choices)
         assert len(commands) == 23
         assert {"scope", "surface", "recon", "chain", "diff", "triage",
-                "remember", "memory-gc", "timeline", "spec", "vulnbank"} <= commands
+                "remember", "memory-gc", "timeline", "spec", "business-flows"} <= commands

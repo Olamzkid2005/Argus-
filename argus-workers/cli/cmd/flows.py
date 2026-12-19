@@ -1,4 +1,4 @@
-"""VulnBank gap-closure operator surface: flows, provisioning, approvals, gates.
+"""Business-flow operator surface: flows, provisioning, approvals, gates.
 
 These commands make the W2/W3/W4/W6 runtime capabilities reachable from the
 product instead of only from Python tests.
@@ -17,7 +17,15 @@ def _repo_root() -> Path:
 
 
 def _flows_dir() -> Path:
-    return _repo_root() / "flows" / "vulnbank"
+    return _repo_root() / "flows" / "templates"
+
+
+def _flow_paths() -> list[Path]:
+    """All template files, including per-domain subdirectories."""
+    directory = _flows_dir()
+    if not directory.exists():
+        return []
+    return sorted(directory.rglob("*.json"))
 
 
 def _load_flow(flow_id: str) -> dict:
@@ -28,44 +36,68 @@ def _load_flow(flow_id: str) -> dict:
     direct = directory / f"{flow_id}.json"
     if direct.exists():
         return json.loads(direct.read_text(encoding="utf-8"))
-    for path in sorted(directory.glob("*.json")):
+    for path in _flow_paths():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        if str(data.get("id") or "") == flow_id or path.stem == flow_id:
+        relative = path.relative_to(directory).with_suffix("").as_posix()
+        if (
+            str(data.get("id") or "") == flow_id
+            or path.stem == flow_id
+            or relative == flow_id
+        ):
             return data
     raise FileNotFoundError(
         f"unknown flow template: {flow_id!r} (looked in {directory})"
     )
 
 
-def cmd_vulnbank(args: argparse.Namespace) -> int:
-    action = getattr(args, "vulnbank_command", "")
+def cmd_flows(args: argparse.Namespace) -> int:
+    action = getattr(args, "flows_command", "")
     try:
         if action == "flows":
+            domain_filter = (getattr(args, "domain", "") or "").lower()
+            tag_filter = (getattr(args, "tag", "") or "").lower()
             flows = []
-            for path in sorted(_flows_dir().glob("*.json")):
+            for path in _flow_paths():
                 try:
                     data = json.loads(path.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError) as exc:
                     flows.append({"id": path.stem, "error": str(exc)})
+                    continue
+                domain = str(data.get("domain") or path.parent.name)
+                tags = [str(tag) for tag in data.get("tags") or []]
+                if domain_filter and domain.lower() != domain_filter:
+                    continue
+                if tag_filter and tag_filter not in {tag.lower() for tag in tags}:
                     continue
                 flows.append(
                     {
                         "id": data.get("id") or path.stem,
                         "file": str(path),
                         "name": data.get("name", ""),
+                        "domain": domain,
+                        "tags": tags,
                         "lab_only": bool(data.get("lab_only")),
                         "steps": len(data.get("steps") or []),
                     }
                 )
+            if (domain_filter or tag_filter) and not flows:
+                print(
+                    f"error: no flow templates for "
+                    f"{'domain' if domain_filter else 'tag'} "
+                    f"{domain_filter or tag_filter!r}",
+                    file=sys.stderr,
+                )
+                return 1
             if args.json:
                 print(json.dumps(flows, indent=2, sort_keys=True))
             else:
                 for item in flows:
                     print(
-                        f"{item.get('id')}\tlab_only={item.get('lab_only')}\t"
+                        f"{item.get('id')}\t{domain_filter or item.get('domain')}\t"
+                        f"lab_only={item.get('lab_only')}\t"
                         f"steps={item.get('steps')}\t{item.get('name', '')}"
                     )
             return 0
@@ -74,9 +106,11 @@ def cmd_vulnbank(args: argparse.Namespace) -> int:
             from security_verification.flows import approve_flow
 
             flow = _load_flow(args.flow_id)
+            flow_id = str(flow.get("id") or args.flow_id)
+            flow.setdefault("id", flow_id)
             approval = approve_flow(
                 args.engagement_id,
-                flow["id"],
+                flow_id,
                 approved_by=args.approved_by,
                 target=args.target,
                 reason=args.reason,
@@ -103,7 +137,10 @@ def cmd_vulnbank(args: argparse.Namespace) -> int:
                 dry_run=args.dry_run,
             )
             print(json.dumps(result, indent=2, sort_keys=True, default=str))
-            return 0 if result.get("executed", True) or args.dry_run else 1
+            # run_flow reports execution via top-level unsupported/blocked_reason
+            # (there is no top-level "executed" key).
+            failed = bool(result.get("unsupported") or result.get("blocked_reason"))
+            return 0 if args.dry_run or not failed else 1
 
         if action == "lab-approve":
             from security_verification.flows import approve_lab_target
@@ -175,7 +212,7 @@ def cmd_vulnbank(args: argparse.Namespace) -> int:
             return tool_health_check.main(argv)
 
         if action == "regression":
-            from tools import vulnbank_regression
+            from tools import regression_matrix
 
             argv = ["--target", args.target]
             if args.checklist:
@@ -192,12 +229,12 @@ def cmd_vulnbank(args: argparse.Namespace) -> int:
                 argv.append("--dry-run")
             if args.json:
                 argv.append("--json")
-            return vulnbank_regression.main(argv)
+            return regression_matrix.main(argv)
     except Exception as exc:  # noqa: BLE001 - surface operator errors cleanly
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    print("usage: argus vulnbank {flows,flow-approve,flow-run,lab-approve,"
+    print("usage: argus business-flows {flows,flow-approve,flow-run,lab-approve,"
           "provision-enable,provision-approve,rate-limit-approve,promotion-gate,"
           "health,regression}")
     return 2

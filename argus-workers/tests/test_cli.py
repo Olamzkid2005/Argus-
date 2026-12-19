@@ -40,8 +40,8 @@ class TestBuildParser:
             "timeline",
             # SPEC experience catalogue
             "spec",
-            # VulnBank gap-closure operator surface
-            "vulnbank",
+            # Business flow operator surface
+            "business-flows",
         }
 
     def test_main_no_command_prints_help(self):
