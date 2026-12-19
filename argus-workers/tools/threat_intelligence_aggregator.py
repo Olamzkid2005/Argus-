@@ -86,7 +86,7 @@ class ThreatIntelligenceAggregator(AbstractTool):
         """Check if a domain resolves to an IP address.
 
         This prevents WHOIS queries from falling through to TLD registry
-        servers for non-existent domains (e.g., vulnbank.org → .org registry).
+        servers for non-existent domains (e.g., example.org → .org registry).
         """
         import socket
 

@@ -496,7 +496,7 @@ def test_ai_surface_probe_flags_exposed_model_listing(monkeypatch):
 
 
 def test_ai_surface_finds_static_openapi_spec(monkeypatch):
-    """A deployed app can serve its spec from /static (seen on VulnBank)."""
+    """A deployed app can serve its spec from /static."""
 
     def fake_get(url, **kw):
         if url.endswith("/static/openapi.json"):

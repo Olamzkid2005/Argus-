@@ -1,4 +1,4 @@
-"""Tests for the five-level VulnBank tool health check."""
+"""Tests for the five-level tool health check."""
 
 from __future__ import annotations
 

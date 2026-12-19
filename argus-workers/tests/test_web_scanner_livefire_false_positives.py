@@ -346,15 +346,15 @@ class TestNiktoGetsTls:
     def test_https_target_gets_ssl_flag(self):
         from agent.tool_arguments import build_tool_argv
 
-        assert "-ssl" in build_tool_argv("nikto", "https://vulnbank.org/")
+        assert "-ssl" in build_tool_argv("nikto", "https://example.org/")
 
     def test_http_target_does_not(self):
         from agent.tool_arguments import build_tool_argv
 
-        assert "-ssl" not in build_tool_argv("nikto", "http://vulnbank.org/")
+        assert "-ssl" not in build_tool_argv("nikto", "http://example.org/")
 
     def test_ssl_is_not_duplicated_when_already_requested(self):
         from agent.tool_arguments import build_tool_argv
 
-        argv = build_tool_argv("nikto", "https://vulnbank.org/", {"ssl": True})
+        argv = build_tool_argv("nikto", "https://example.org/", {"ssl": True})
         assert argv.count("-ssl") == 1

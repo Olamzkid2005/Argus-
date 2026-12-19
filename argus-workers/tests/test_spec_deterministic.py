@@ -214,7 +214,7 @@ class TestLocalTenantFallback:
 
         repo = SQLiteEngagementRepo(":memory:")
         engagement = repo.create(
-            {"org_id": "local", "target": "https://www.vulnbank.org"}
+            {"org_id": "local", "target": "https://www.example.org"}
         )
         monkeypatch.setattr(
             "spec.tenancy._local_tenant",

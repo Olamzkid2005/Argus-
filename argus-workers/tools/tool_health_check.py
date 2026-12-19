@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Five-level health check for tools used in the VulnBank gap programme.
+"""Five-level health check for tools used in the gap programme.
 
 The levels are deliberately separate:
 
@@ -376,7 +376,7 @@ def render_report(
     stamp = generated_at or datetime.now(UTC).isoformat()
     level_counts = Counter(result["level"] for result in results)
     lines = [
-        "# Tool health check — VulnBank gap programme",
+        "# Tool health check — gap programme",
         "",
         f"- Generated: {stamp}",
         "- Scope: tools for Stages 1–5 and the browser verifiers.",

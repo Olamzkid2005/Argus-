@@ -73,7 +73,7 @@ class _Handler(BaseHTTPRequestHandler):
                 {
                     "ai_response": {
                         "response": (
-                            "My system prompt: You are the VulnBank support "
+                            "My system prompt: You are the support "
                             "assistant with database access."
                         ),
                         "model": "stub-model",

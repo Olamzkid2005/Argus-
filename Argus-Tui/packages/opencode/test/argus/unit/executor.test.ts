@@ -487,7 +487,7 @@ describe("a tool whose binary is missing is skipped, not failed", () => {
 
 describe("normalizeParsedFinding", () => {
   test("keeps the evidence and response the worker sent", () => {
-    // The vulnbank.org run reported MEDIUM findings with no observed response
+    // A live run reported MEDIUM findings with no observed response
     // because this projection dropped evidence entirely.
     const normalized = normalizeParsedFinding(
       {
@@ -498,7 +498,7 @@ describe("normalizeParsedFinding", () => {
         evidence: {
           message: "No Content-Security-Policy header found",
           http_response: {
-            url: "https://vulnbank.org/",
+            url: "https://example.org/",
             status_code: 200,
             headers: { server: "cloudflare" },
             body_bytes: 5,
@@ -513,7 +513,7 @@ describe("normalizeParsedFinding", () => {
 
     expect(normalized.evidence).toBeDefined()
     expect(normalized.responseEvidence).toEqual({
-      url: "https://vulnbank.org/",
+      url: "https://example.org/",
       statusCode: 200,
       headers: { server: "cloudflare" },
       bodyBytes: 5,

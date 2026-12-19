@@ -8,14 +8,14 @@ Designed to be run as a scheduled CI job (e.g., weekly).
 Run with:
     pytest tests/test_soak_long_run.py -v --soak                                    # simulated mode
     SOAK_REAL_MODE=1 pytest tests/test_soak_long_run.py -v --soak                   # real mode
-    SOAK_REAL_MODE=1 SOAK_TARGET_URL=https://www.vulnbank.org pytest ... -v --soak  # real mode, custom target
+    SOAK_REAL_MODE=1 SOAK_TARGET_URL=https://www.example.org pytest ... -v --soak  # real mode, custom target
 
 Or for a quick smoke test:
     pytest tests/test_soak_long_run.py -v -k "test_smoke"
 
 Environment variables:
     SOAK_REAL_MODE:          Set to 1 to run real ToolRunner + LLMService (default: 0)
-    SOAK_TARGET_URL:         Target URL for real tool execution (default: http://www.vulnbank.org)
+    SOAK_TARGET_URL:         Target URL for real tool execution (default: https://www.example.org)
     SOAK_DURATION_MINUTES:   How long to run (default: 10 for smoke, 120 for full)
     SOAK_ENGAGEMENT_COUNT:   Number of sequential engagements (default: 3)
     SOAK_MEMORY_THRESHOLD_MB: Memory leak threshold in MB (default: 50)
@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 SOAK_REAL_MODE = os.environ.get("SOAK_REAL_MODE", "0") == "1"
-SOAK_TARGET_URL = os.environ.get("SOAK_TARGET_URL", "https://www.vulnbank.org")
+SOAK_TARGET_URL = os.environ.get("SOAK_TARGET_URL", "https://www.example.org")
 SOAK_DURATION_MINUTES = int(os.environ.get("SOAK_DURATION_MINUTES", "10"))
 SOAK_ENGAGEMENT_COUNT = int(os.environ.get("SOAK_ENGAGEMENT_COUNT", "3"))
 SOAK_MEMORY_THRESHOLD_MB = int(os.environ.get("SOAK_MEMORY_THRESHOLD_MB", "50"))
