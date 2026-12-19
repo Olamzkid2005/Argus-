@@ -102,7 +102,7 @@ Set up measurement before new capability work. This stage is small and runs firs
 **Depends on:** None.
 
 ### W0.3 Regression runner and evidence capture — M
-**Goal:** Run the `ARGUS-VULNBANK-REGRESSION` engagement and record the full chain for each test.
+**Goal:** Run the `ARGUS-REGRESSION` engagement and record the full chain for each test.
 **Work:** Script or command that runs an authorized lab engagement with controlled identities. For each test, record tool execution ID, engagement ID, endpoint, identity, scope decision, request/response references, evidence hashes, verification contract, verifier result, and final coverage status. Compute matrix results from stored records, not from chat output.
 **Acceptance:** A run produces one engagement. The report separates verified, detected-unverified, missed, and not assessable/not executed. The runner never turns missing data into a pass.
 **Verification:** Unit test with fixture records; dry run.
@@ -145,7 +145,7 @@ Set up measurement before new capability work. This stage is small and runs firs
 **Goal:** Prove the full chain with one authenticated two-identity assessment.
 **Work:** Build an end-to-end test that registers or uses two identities, runs a scoped scan and a browser verification, and checks that one engagement holds executions, findings, evidence files, and a verification row. Test fail-closed cases: unbound call, out-of-scope call, missing proof.
 **Acceptance:** Exit condition of Stage 1 is met. Every stored finding links to an evidence file. Browser proof appears in the Python verification store. Coverage reports only the verified item as verified.
-**Verification:** Integration test with fixture app and local store; then the first `ARGUS-VULNBANK-REGRESSION` partial run with operator approval.
+**Verification:** Integration test with fixture app and local store; then the first `ARGUS-REGRESSION` partial run with operator approval.
 **Depends on:** W1.1, W1.2, W1.3.
 
 **Checkpoint 1:** Trust chain works end to end. Independent review confirms no scope, egress, approval, or boundary regression.
@@ -237,7 +237,7 @@ Set up measurement before new capability work. This stage is small and runs firs
 **Goal:** Cover the listed business flaws on the lab target.
 **Work:** Add flows for transfers (negative, zero, huge, invalid recipient, duplicate/race, limit, history access), cards (funding currency conversion, limit and funding mass assignment, predictable card numbers, balance race), bill payments (amount validation, reference predictability, history BOLA, race), weak reset PIN (leaked or 3-digit PIN path), and merchant payments (idempotency/replay, limits, raw card/CVV handling, object lookup). Keep flows parameterized by identities and targets.
 **Acceptance:** Templates run only on lab targets with approval. Each flow states the expected rule and state oracle. Results feed the regression matrix.
-**Verification:** Run on the lab fixture and a `ARGUS-VULNBANK-REGRESSION` lab run; record results.
+**Verification:** Run on the lab fixture and a `ARGUS-REGRESSION` lab run; record results.
 **Depends on:** W3.3, W3.4, W3.5.
 **Note:** This is the largest new capability. Do not claim it exists because scanner tools or Semgrep rules exist.
 
@@ -362,7 +362,7 @@ This stage is not last. Its rules apply from Stage 1 onward. Its owner keeps the
 **Verification:** `pytest tests/test_security_coverage_taxonomy.py tests/test_security_coverage_mappings.py tests/test_security_coverage_engine.py -q`.
 **Runs:** Continuously.
 
-### W6.3 VulnBank regression engagement `ARGUS-VULNBANK-REGRESSION` — M
+### W6.3 VulnBank regression engagement `ARGUS-REGRESSION` — M
 **Goal:** Produce the final proof engagement and matrix.
 **Work:** Run the official lab engagement with controlled identities and the checklist from W0.1. Fill the matrix from stored records only. Record: tool execution ID, engagement ID, endpoint, identity, scope decision, request/response references, evidence hashes, verification contract, verifier result, and final coverage status. Add tests for honesty: a missed vulnerability stays missed, an inconclusive test stays inconclusive, and a finding without saved proof never appears verified in a report.
 **Acceptance:** The matrix covers every class. Each verified row has proof artifacts. Each miss is visible. Unsupported or not-executed classes are listed as not assessable, not clean. The report is reproducible from stored records.
@@ -431,7 +431,7 @@ Stage 6 runs continuously with every workstream.
 
 ## 7. Open questions for the operator
 
-1. Which VulnBank lab instance and test identities are authorized for `ARGUS-VULNBANK-REGRESSION`? What are the account retention and cleanup rules?
+1. Which VulnBank lab instance and test identities are authorized for `ARGUS-REGRESSION`? What are the account retention and cleanup rules?
 2. What amount, request, and concurrency caps should the lab policy allow for transfers, card funding, and bill payments?
 3. Should flow definitions be lab-provided YAML only, or may the LLM propose a flow that an operator approves before execution? (Recommended: LLM proposes, operator approves, then YAML is stored.)
 4. For privileged admin/merchant identities, what is the lab provisioning path?
@@ -445,7 +445,7 @@ Stage 6 runs continuously with every workstream.
 
 The programme is complete when all of these are true:
 
-- `ARGUS-VULNBANK-REGRESSION` exists and has a completed matrix for all 14 classes.
+- `ARGUS-REGRESSION` exists and has a completed matrix for all 14 classes.
 - Every verified row has an engagement ID, tool execution ID, identity, endpoint, scope decision, request/response references, evidence hash, contract, verifier result, and coverage status.
 - Missed, inconclusive, and not-assessable items remain separate and never appear as clean or verified.
 - A controlled two-account assessment preserves every execution, finding, and proof under one engagement.

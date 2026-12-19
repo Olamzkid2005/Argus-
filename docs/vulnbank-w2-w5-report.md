@@ -20,7 +20,7 @@ verification, capability mapping, and only then a taxonomy status change.
 | W3.3 variations/concurrency/caps | Done | `VariationController` boundary/amount/recipient/currency/extra-field sets bounded by `max_attempts`; `run_concurrent` barrier groups bounded by `max_parallel`; request/attempt caps recorded; concurrency failures inconclusive. |
 | W3.4 approval + lab profile | Done | `approve_flow` records approver/time/target; state-changing flow without approval refused with auditable reason and zero requests; lab-only default refuses external production targets; caps enforced. |
 | W3.5 business-flow contract/verifier | Done | `business-flow-abuse` contract (`python`); `verify_flow_result`; `BIZ.LOGIC.BUSINESS_FLOW_ABUSE` promoted supported with mapping. |
-| W3.6 VulnBank flow templates | Done (templates validated; live lab run open) | 22 parameterised templates in `argus-workers/flows/vulnbank/` covering transfers, cards, bill payments, weak reset PIN, merchant payments, races and BOLA/BOPLA/mass-assignment history checks. Each has an expected rule, state oracle and regression item id; all validate and dry-run on the lab fixture; verified flow result feeds `ARGUS-VULNBANK-REGRESSION` matrix (`VB-TXN-001` verified in test). Actual authorized VulnBank lab run not performed. |
+| W3.6 VulnBank flow templates | Done (templates validated; live lab run open) | 22 parameterised templates in `argus-workers/flows/templates/banking/` covering transfers, cards, bill payments, weak reset PIN, merchant payments, races and BOLA/BOPLA/mass-assignment history checks. Each has an expected rule, state oracle and regression item id; all validate and dry-run on the lab fixture; verified flow result feeds `ARGUS-REGRESSION` matrix (`VB-TXN-001` verified in test). Actual authorized VulnBank lab run not performed. |
 | W4.1 session lifecycle | Done | `security_verification/session_lifecycle.py`: pre-logout control, old-session replay after logout, expired-session replay, cookie flag checks, browser-reported storage (unavailable browser engine → inconclusive, never inferred from headers). `session-lifecycle-invalidation` contract; `SESS.LIFECYCLE.LOGOUT_AND_TIMEOUT` promoted supported. |
 | W4.2 upload/path traversal | Done | `security_verification/upload.py` + fixed unreachable extension branch in `tools/web_scanner.py`: safe control upload/read-back, extension/content-type mismatch, missing extension, traversal filename, bounded oversized file; rejected uploads not findings; active-content artifact only when served as HTML/script. `upload-validation` contract; `BIZ.LOGIC.FILE_UPLOAD_HANDLING` and `WEB.INJECTION.PATH_TRAVERSAL` promoted; traversal evidence uses Python LFI contract. |
 | W4.3 CSRF verifier wiring | Done | `security_verification/csrf.py`: discovers state-changing forms with CSRF token, valid-token control must change state, missing-token and invalid-token replays with before/after read-back, cross-origin Origin replay, both-accepted inconclusive; `SESS.LIFECYCLE.CSRF` promoted supported with mapping. |
@@ -57,7 +57,7 @@ bun test test/argus/unit/security/object-map.test.ts
 
 ## Honest open items
 
-- W1.4 live lab run and W3.6/ARGUS-VULNBANK-REGRESSION lab execution still need
+- W1.4 live lab run and W3.6/ARGUS-REGRESSION lab execution still need
   an authorized lab target and operator identities (plan §7 open questions).
 - `semgrep` is not installed in the local environment, so source scans record
   SAST coverage as partial (`not_assessable` for the incomplete portion) rather

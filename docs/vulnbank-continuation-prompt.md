@@ -1,18 +1,18 @@
-# Handoff prompt — continue VulnBank gap closure on `feat/vulnbank-gap-closure`
+# Handoff prompt — continue VulnBank gap closure
 
 Copy this prompt into the next coding-agent session:
 
 ---
 
-Continue the VulnBank gap-closure programme in the Argus repository on the existing branch `feat/vulnbank-gap-closure`.
+Continue the VulnBank gap-closure programme in the Argus repository on the current branch.
 
 Repository and worktree:
 - Main repository: `/Users/mac/Documents/Argus-`
-- Branch: `feat/vulnbank-gap-closure` (already pushed to `origin`; edit in the repository checkout unless a dedicated worktree exists)
+- Repository: `/Users/mac/Documents/Argus-` (edit in the repository checkout unless a dedicated worktree exists)
 - Plan: `docs/vulnbank-gap-closure-plan.md`
 - Current stage: **Stage 1 — Trust foundation**
 
-Completed on this branch:
+Completed so far:
 - **Stage 0** — W0.1 regression matrix/checklist, W0.2 tool health check, W0.3 regression runner. Report: `docs/vulnbank-stage0-report.md`.
 - **W1.1** — engagement binding and strict assessment boundary. Report: `docs/vulnbank-w1.1-report.md`.
 - **W1.2** — auth wrappers and transport. Report: `docs/vulnbank-w1.2-report.md`.
@@ -29,15 +29,15 @@ W1.4 goal and acceptance:
 - Build an end-to-end test that registers or uses two identities, runs a scoped scan and a browser verification, and checks that one engagement holds executions, findings, evidence files, and a verification row.
 - Test fail-closed cases: unbound call, out-of-scope call, missing proof.
 - Acceptance: Stage 1 exit condition met; every stored finding links to an evidence file; browser proof appears in the Python verification store; coverage reports only the verified item as verified.
-- Verification required by the plan: integration test with fixture app and local store; then, only with operator approval, the first `ARGUS-VULNBANK-REGRESSION` partial run.
+- Verification required by the plan: integration test with fixture app and local store; then, only with operator approval, the first `ARGUS-REGRESSION` partial run.
 - Do not start Stage 2 work until W1.4 and its review are complete.
 
 Constraints:
 - Work in the repository checkout unless told otherwise. Do not revert unrelated uncommitted changes.
 - Preserve scope checks, egress policy, approval checks, engagement binding, and secret-redaction helpers.
 - Every workstream needs an independent code-review pass before merge, checking scope, egress, approval, secret redaction, and evidence honesty.
-- Run Bun tests from `/Users/mac/Documents/Argus-/.worktrees/vulnbank-gap-closure/Argus-Tui/packages/opencode` using `--timeout 30000` when needed.
-- Run Python tests/Ruff from the worktree's `argus-workers` environment. If new test files are added, regenerate the inventory from the worktree root with `python3 scripts/test_inventory.py --write-doc` and verify with `--check`.
+- Run Bun tests from `/Users/mac/Documents/Argus-/Argus-Tui/packages/opencode` using `--timeout 30000` when needed.
+- Run Python tests/Ruff from the repository's `argus-workers` environment. If new test files are added, regenerate the inventory from the worktree root with `python3 scripts/test_inventory.py --write-doc` and verify with `--check`.
 - Do not claim a task is done until the relevant tests or commands actually ran; report skipped/DB-dependent checks honestly.
 - Do not commit or push unless the operator explicitly asks in that session.
 - Write a concise workstream report (using the existing `docs/vulnbank-w1.*-report.md` style) and include checks run, open items, and evidence honesty notes.
