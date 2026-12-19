@@ -15,10 +15,10 @@ if str(WORKERS) not in sys.path:
 from security_verification import flows
 from security_verification.common import build_guard
 from tests.tool_verification_support import fixture_url
-from tools import run_engagement, vulnbank_regression
+from tools import regression_matrix, run_engagement
 
-TEMPLATES = WORKERS / "flows" / "vulnbank"
-FLOW_IDENTITY_HEADERS = {"alice": {}, "bob": {}}
+TEMPLATES = WORKERS / "flows" / "templates"
+FLOW_IDENTITY_HEADERS = {"alice": {}, "bob": {}, "buyer": {}}
 
 
 @pytest.fixture(autouse=True)
@@ -72,8 +72,17 @@ def _blank_flow(**overrides):
     return flow
 
 
+def _template_files(*domains: str) -> list[Path]:
+    files = sorted(TEMPLATES.rglob("*.json"))
+    if not domains:
+        return files
+    return [path for path in files if path.parent.name in domains]
+
+
 def _load_template(name: str) -> dict:
-    return json.loads((TEMPLATES / name).read_text(encoding="utf-8"))
+    matches = [path for path in _template_files() if path.name == name]
+    assert matches, name
+    return json.loads(matches[0].read_text(encoding="utf-8"))
 
 
 # ── W3.1 schema and dry-run ─────────────────────────────────────────────
@@ -114,13 +123,17 @@ def test_dry_run_validates_scope_without_sending_state_changes():
 
 def test_flow_templates_validate_and_dry_run_against_lab_target():
     target = fixture_url("banking-lab")
-    files = sorted(TEMPLATES.glob("*.json"))
+    files = _template_files()
     assert len(files) >= 20
+    assert _template_files("banking")
+    assert _template_files("ecommerce")
     for path in files:
         flow = json.loads(path.read_text(encoding="utf-8"))
         flows.validate_flow(flow)
         assert flow["lab_only"] is True
-        assert flow.get("regression_item_id", "").startswith("VB-")
+        assert flow.get("domain") or path.parent.name
+        if path.parent.name == "banking":
+            assert flow.get("regression_item_id", "").startswith("VB-")
         assert flow.get("expected_rule")
         assert any("rule" in step or "readback" in step for step in flow["steps"])
         assert any("readback" in step for step in flow["steps"])
@@ -333,7 +346,7 @@ def test_flow_result_feeds_regression_matrix(tmp_path):
         lab_targets=[target],
     )
     record = flows.flow_result_to_regression_record(result)
-    summary = vulnbank_regression.run_regression(
+    summary = regression_matrix.run_regression(
         target,
         records=[record],
         engagement_id=engagement_id,
@@ -440,6 +453,284 @@ def test_unapproved_loopback_is_not_lab_target_and_control_cleanup_execute():
     assert result["findings"][0]["evidence"]["control_run"]["steps"]
 
 
+def test_generic_number_cap_domain_and_tags_validation():
+    flow = _blank_flow(domain="generic", tags=["crud", "idor"])
+    info = flows.validate_flow(flow)
+    assert info["limits"]["max_number"] == 1_000_000
+    with pytest.raises(flows.FlowValidationError):
+        flows.validate_flow(_blank_flow(domain=""))
+    with pytest.raises(flows.FlowValidationError):
+        flows.validate_flow(_blank_flow(tags=["ok", 3]))
+    capped = _blank_flow()
+    capped["limits"] = {"max_number": 10}
+    with pytest.raises(flows.FlowValidationError, match="max_number"):
+        flows.validate_flow(capped)
+
+
+def test_variation_supports_targets_and_dotted_paths():
+    variation = {
+        "kind": "values",
+        "target": "json",
+        "field": "meta.items[0].quantity",
+        "values": [-1],
+    }
+    request = {
+        "method": "POST",
+        "path": "/api/cart",
+        "json": {"meta": {"items": [{"quantity": 1}]}},
+    }
+    flows._validate_variation(variation, "variation", flows.DEFAULT_LIMITS)
+    applied = flows._apply_variation(dict(request), variation, -1)
+    assert applied["json"]["meta"]["items"][0]["quantity"] == -1
+    query = flows._apply_variation(
+        {"method": "GET", "path": "/api/x", "query": {"page": 1}},
+        {"target": "query", "field": "page"},
+        2,
+    )
+    assert query["query"]["page"] == 2
+    with pytest.raises(flows.FlowValidationError):
+        flows._validate_variation(
+            {"kind": "values", "target": "cookie", "field": "a"},
+            "variation",
+            flows.DEFAULT_LIMITS,
+        )
+
+
+def test_expected_status_and_forbidden_value_rules():
+    status_rule = {"kind": "expected_status", "expected_status": 400}
+    assert flows._decide_step({"rule": status_rule}, status=200, before={}, after={}) == (
+        "violation",
+        True,
+    )
+    assert flows._decide_step({"rule": status_rule}, status=400, before={}, after={}) == (
+        "expected_status",
+        False,
+    )
+    value_rule = {"kind": "forbidden_value", "forbidden_values": ["shipped"]}
+    readable = {"readable": True}
+    decision = flows._decide_step(
+        {"rule": value_rule},
+        status=200,
+        before={**readable, "value": "pending"},
+        after={**readable, "value": "shipped"},
+    )
+    assert decision[0] == "violation"
+    assert flows._decide_step(
+        {"rule": value_rule},
+        status=200,
+        before={**readable, "value": "pending"},
+        after={**readable, "value": "pending"},
+    )[0] == "observed"
+    with pytest.raises(flows.FlowValidationError):
+        flows._validate_rule({"kind": "expected_status"}, "rule")
+
+
+def test_ecommerce_template_declares_domain_and_targeted_variation():
+    flow = _load_template("cart_negative_quantity.json")
+    assert flow["domain"] == "ecommerce"
+    assert "ecommerce" in flow["tags"]
+    assert flow["variables"]["product_id"] == "SKU-1001"
+    assert flow["steps"][0]["request"]["json"]["product_id"] == "{{product_id}}"
+    flows.validate_flow(flow)
+    assert flow["steps"][0]["variation"]["target"] == "json"
+
+
+def test_generic_generators_and_path_append_targets():
+    expander = flows.VariationController(max_attempts=6)
+    limits = dict(flows.DEFAULT_LIMITS)
+    assert expander.expand(
+        {
+            "kind": "sequence",
+            "field": "order_id",
+            "pattern": "ORD-{i:04d}",
+            "count": 3,
+        },
+        limits,
+    ) == ["ORD-0001", "ORD-0002", "ORD-0003"]
+    assert expander.expand(
+        {"kind": "number_range", "field": "q", "min": 0, "max": 10, "step": 5, "count": 3},
+        limits,
+    ) == [0, 5, 10]
+    assert expander.expand({"kind": "null", "field": "x"}, limits) == [None]
+    assert expander.expand(
+        {"kind": "duplicate", "field": "x", "control_value": 7, "count": 2}, limits
+    ) == [7, 7]
+    assert expander.expand({"kind": "type_confusion", "field": "x"}, limits)[:3] == [
+        None,
+        "",
+        0,
+    ]
+    random_values = expander.expand(
+        {"kind": "random_sample", "field": "x", "min": 1, "max": 5, "count": 2}, limits
+    )
+    assert len(random_values) == 2
+    assert all(1 <= value <= 5 for value in random_values)
+
+    flows._validate_variation(
+        {"kind": "sequence", "field": "order_id", "pattern": "ORD-{i:04d}", "count": 3},
+        "variation",
+        limits,
+    )
+    with pytest.raises(flows.FlowValidationError):
+        flows._validate_variation(
+            {"kind": "sequence", "field": "x", "pattern": "BAD-{x}"},
+            "variation",
+            limits,
+        )
+
+    path_variation = {"kind": "values", "target": "path", "values": ["/api/orders/ORD-0001"]}
+    flows._validate_variation(path_variation, "variation", limits)
+    req = flows._apply_variation(
+        {"method": "GET", "path": "/api/x"}, path_variation, "/api/orders/ORD-0001"
+    )
+    assert req["path"] == "/api/orders/ORD-0001"
+    with pytest.raises(flows.FlowValidationError):
+        flows._apply_variation(
+            {"method": "GET", "path": "/api/x"}, path_variation, "../etc/passwd"
+        )
+
+    appended = flows._apply_variation(
+        {"method": "POST", "path": "/api/cart", "json": {"tags": ["a"]}},
+        {"kind": "append", "field": "tags", "values": ["b"]},
+        "b",
+    )
+    assert appended["json"]["tags"] == ["a", "b"]
+    headers = flows._apply_variation(
+        {"method": "GET", "path": "/api/x"},
+        {"kind": "values", "target": "headers", "field": "X-Role", "values": ["admin"]},
+        "admin",
+    )
+    assert headers["headers"] == {"X-Role": "admin"}
+
+
+def test_variables_extract_validation():
+    missing = _blank_flow(id="bad-placeholder")
+    missing["steps"][0]["request"]["json"] = {"amount": "{{missing}}"}
+    with pytest.raises(flows.FlowValidationError, match="unknown template variable"):
+        flows.validate_flow(missing)
+
+    early_capture = _blank_flow(id="early-capture")
+    early_capture["steps"][0]["request"]["path"] = "/api/orders/{{captured.order_id}}"
+    with pytest.raises(flows.FlowValidationError, match="unknown template variable"):
+        flows.validate_flow(early_capture)
+
+    bad_variable = _blank_flow(id="bad-variable")
+    bad_variable["variables"] = {"bad-name": 1}
+    with pytest.raises(flows.FlowValidationError):
+        flows.validate_flow(bad_variable)
+
+    bad_extract = _blank_flow(id="bad-extract")
+    bad_extract["steps"][0]["extract"] = {"x": "cookie.a"}
+    with pytest.raises(flows.FlowValidationError):
+        flows.validate_flow(bad_extract)
+    empty_extract = _blank_flow(id="empty-extract")
+    empty_extract["steps"][0]["extract"] = {"x": "json."}
+    with pytest.raises(flows.FlowValidationError):
+        flows.validate_flow(empty_extract)
+
+    absolute_path = _blank_flow(id="absolute-path-variation")
+    absolute_path["steps"][0]["variation"] = {
+        "kind": "values",
+        "target": "path",
+        "values": ["https://evil.example/x"],
+    }
+    with pytest.raises(flows.FlowValidationError):
+        flows.validate_flow(absolute_path)
+
+    with pytest.raises(flows.FlowValidationError):
+        flows._render_request(
+            {"method": "GET", "path": "/api/{{part}}"}, {"part": "../admin"}
+        )
+
+    missing_values = _blank_flow(id="forbidden-value-empty")
+    missing_values["steps"][0]["rule"] = {"kind": "forbidden_value"}
+    with pytest.raises(flows.FlowValidationError):
+        flows.validate_flow(missing_values)
+
+
+def test_flow_variables_are_interpolated_in_request_and_readback():
+    target = fixture_url("banking-lab")
+    flow = _blank_flow(id="variable-interpolation")
+    flow["variables"] = {"who": "alice", "amount": -25}
+    flow["steps"][0]["request"] = {
+        "method": "POST",
+        "path": "/api/transfer",
+        "json": {
+            "from": "{{who}}",
+            "to": "bob",
+            "amount": "{{amount}}",
+            "currency": "NGN",
+        },
+    }
+    flow["steps"][0]["readback"] = {
+        "identity": "alice",
+        "method": "GET",
+        "path": "/api/account/{{who}}",
+        "json_path": "balance",
+    }
+    flows.validate_flow(flow)
+    result = flows.run_flow(
+        flow,
+        target=target,
+        identities=FLOW_IDENTITY_HEADERS,
+        guard=_guard(target),
+        approval={"approved_by": "operator-1"},
+        lab_targets=[target],
+    )
+    assert result["findings"], result
+    body = result["steps"][0]["request"]["body"]
+    assert body["from"] == "alice"
+    assert body["amount"] == -25
+    assert result["steps"][0]["state_before"]["value"] == 1000
+
+
+def test_flow_extract_captures_response_value_for_later_steps():
+    target = fixture_url("banking-lab")
+    flow = _blank_flow(id="extract-capture")
+    flow["steps"] = [
+        {
+            "name": "create-card",
+            "identity": "alice",
+            "request": {
+                "method": "POST",
+                "path": "/api/virtual-cards",
+                "json": {"name": "extract-card"},
+            },
+            "extract": {"card_id": "json.id"},
+            "rule": {"kind": "expected_status", "expected_status": [200, 201]},
+        },
+        {
+            "name": "raise-limit",
+            "identity": "alice",
+            "request": {
+                "method": "POST",
+                "path": "/api/virtual-cards/{{captured.card_id}}/limit",
+                "json": {"credit_limit": 999999},
+            },
+            "readback": {
+                "identity": "alice",
+                "method": "GET",
+                "path": "/api/virtual-cards/{{captured.card_id}}",
+                "json_path": "credit_limit",
+            },
+            "rule": {"kind": "forbidden_transition"},
+        },
+    ]
+    flows.validate_flow(flow)
+    result = flows.run_flow(
+        flow,
+        target=target,
+        identities=FLOW_IDENTITY_HEADERS,
+        guard=_guard(target),
+        approval={"approved_by": "operator-1"},
+        lab_targets=[target],
+    )
+    assert result["blocked_reason"] == ""
+    assert result["findings"], result
+    assert result["steps"][1]["url"].endswith("/limit")
+    assert result["steps"][1]["state_after"]["value"] == 999999
+
+
 def test_bounded_sampling_and_unsupported_flow_results():
     expander = flows.VariationController(max_attempts=4)
     limits = {**flows.DEFAULT_LIMITS, "max_samples": 3, "max_attempts": 2}
@@ -480,13 +771,14 @@ def test_bounded_sampling_and_unsupported_flow_results():
     assert "unsupported" in verdict.reason
 
 
-def test_all_vulnbank_templates_run_on_lab_fixture_and_feed_regression_matrix(tmp_path):
+def test_all_flow_templates_run_on_lab_fixture_and_feed_regression_matrix(tmp_path):
     import requests as req
 
     target = fixture_url("banking-lab")
     engagement_id = run_engagement.create_engagement(target)
     records = []
-    for path in sorted(TEMPLATES.glob("*.json")):
+    executed_domains = set()
+    for path in _template_files():
         req.post(f"{target}/api/reset", timeout=5)
         flow = json.loads(path.read_text(encoding="utf-8"))
         approval = flows.approve_flow(
@@ -507,8 +799,11 @@ def test_all_vulnbank_templates_run_on_lab_fixture_and_feed_regression_matrix(tm
         statuses = [step.get("status_code") for step in result["steps"]]
         assert statuses and all(status and status < 400 for status in statuses), (path.name, statuses)
         assert result["findings"], path.name
-        records.append(flows.flow_result_to_regression_record(result))
-    summary = vulnbank_regression.run_regression(
+        executed_domains.add(path.parent.name)
+        if path.parent.name == "banking":
+            records.append(flows.flow_result_to_regression_record(result))
+    assert {"banking", "ecommerce"} <= executed_domains
+    summary = regression_matrix.run_regression(
         target,
         records=records,
         engagement_id=engagement_id,

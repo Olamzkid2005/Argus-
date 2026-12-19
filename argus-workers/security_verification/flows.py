@@ -9,6 +9,7 @@ is never a finding; unreadable state is inconclusive).
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -44,6 +45,9 @@ FLOW_KEYS = frozenset(
         "regression_item_id",
         "target",
         "expected_rule",
+        "domain",
+        "tags",
+        "variables",
     }
 )
 STEP_KEYS = frozenset(
@@ -57,12 +61,20 @@ STEP_KEYS = frozenset(
         "variation",
         "concurrency",
         "cleanup",
+        "extract",
     }
 )
 REQUEST_KEYS = frozenset({"method", "path", "json", "form", "query", "headers"})
 READBACK_KEYS = frozenset({"identity", "method", "path", "json_path"})
 LIMIT_KEYS = frozenset(
-    {"max_requests", "max_attempts", "max_parallel", "max_amount_cents", "max_samples"}
+    {
+        "max_requests",
+        "max_attempts",
+        "max_parallel",
+        "max_amount_cents",
+        "max_number",
+        "max_samples",
+    }
 )
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 DEFAULT_LIMITS = {
@@ -70,6 +82,7 @@ DEFAULT_LIMITS = {
     "max_attempts": 6,
     "max_parallel": 3,
     "max_amount_cents": 1_000_000,
+    "max_number": 1_000_000,
     "max_samples": 6,
 }
 #: Engine-side ceilings a flow file can never exceed, regardless of its own
@@ -79,14 +92,23 @@ HARD_LIMITS = {
     "max_attempts": 12,
     "max_parallel": 4,
     "max_amount_cents": 1_000_000,
+    "max_number": 1_000_000,
     "max_samples": 10,
 }
 TOTAL_TIMEOUT_SECONDS = 60.0
 FLOW_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 VARIATION_KINDS = frozenset(
     {
+        "values",
         "boundary",
         "amount",
+        "number_range",
+        "sequence",
+        "random_sample",
+        "null",
+        "type_confusion",
+        "duplicate",
+        "append",
         "recipient",
         "currency",
         "extra_fields",
@@ -96,25 +118,35 @@ VARIATION_KINDS = frozenset(
         "pin_sample",
     }
 )
+VARIATION_KEYS = frozenset(
+    {
+        "field",
+        "values",
+        "kind",
+        "control_value",
+        "target",
+        "count",
+        "pattern",
+        "min",
+        "max",
+        "step",
+        "start",
+    }
+)
 RULE_KINDS = frozenset(
     {
         "forbidden_transition",
         "forbidden_state",
         "forbidden_delta",
         "predictable_sequence",
+        "expected_status",
+        "forbidden_value",
     }
 )
-_AMOUNT_FIELDS = frozenset(
-    {
-        "amount",
-        "balance",
-        "credit_limit",
-        "funding_limit",
-        "limit",
-        "exchange_rate",
-        "rate",
-    }
-)
+VARIATION_TARGETS = frozenset({"json", "query", "form", "headers", "path"})
+_VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\}\}")
+_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SEQUENCE_TOKEN_RE = re.compile(r"\{i(?::0?(\d*)d)?\}")
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie|"
     r"session|pin|cvv|card[_-]?number|account[_-]?number|ssn)"
@@ -153,6 +185,88 @@ def _require_text(value: Any, where: str) -> str:
     return value.strip()
 
 
+def _iter_templates(value: Any) -> set[str]:
+    """Collect ``{{name}}`` placeholders from any JSON value."""
+    if isinstance(value, str):
+        return set(_VAR_RE.findall(value))
+    if isinstance(value, dict):
+        found: set[str] = set()
+        for key, item in value.items():
+            if isinstance(key, str):
+                found.update(_VAR_RE.findall(key))
+            found.update(_iter_templates(item))
+        return found
+    if isinstance(value, list):
+        found = set()
+        for item in value:
+            found.update(_iter_templates(item))
+        return found
+    return set()
+
+
+def _render_templates(value: Any, env: dict[str, Any], *, strict: bool = True) -> Any:
+    """Render ``{{var}}`` and ``{{captured.x}}`` placeholders."""
+    if isinstance(value, str):
+        matches = list(_VAR_RE.finditer(value))
+        if len(matches) == 1 and matches[0].span() == (0, len(value)):
+            name = matches[0].group(1)
+            if name in env:
+                return env[name]
+            if strict:
+                raise FlowValidationError(f"unknown template variable {name!r}")
+            return ""
+
+        def replace(match: re.Match[str]) -> str:
+            name = match.group(1)
+            if name in env:
+                return str(env[name])
+            if strict:
+                raise FlowValidationError(f"unknown template variable {name!r}")
+            return ""
+
+        return _VAR_RE.sub(replace, value)
+    if isinstance(value, dict):
+        rendered: dict[Any, Any] = {}
+        for key, item in value.items():
+            rendered_key = _render_templates(key, env, strict=strict)
+            if not isinstance(rendered_key, str):
+                raise FlowValidationError("template keys must render to strings")
+            rendered[rendered_key] = _render_templates(item, env, strict=strict)
+        return rendered
+    if isinstance(value, list):
+        return [_render_templates(item, env, strict=strict) for item in value]
+    return value
+
+
+def _render_request(
+    request: dict[str, Any], env: dict[str, Any], *, strict: bool = True
+) -> dict[str, Any]:
+    """Render a request and re-check its path after substitution."""
+    rendered = _render_templates(copy.deepcopy(request), env, strict=strict)
+    if isinstance(rendered, dict) and "path" in rendered:
+        rendered["path"] = _require_relative_path(rendered["path"], "request.path")
+    return rendered
+
+
+def _build_env(flow: dict[str, Any]) -> dict[str, Any]:
+    env: dict[str, Any] = {}
+    for name, value in (flow.get("variables") or {}).items():
+        env[str(name)] = value
+        env[f"variables.{name}"] = value
+    return env
+
+
+def _validate_placeholders(
+    value: Any, available: set[str], where: str
+) -> None:
+    for name in sorted(_iter_templates(value)):
+        if name not in available:
+            raise FlowValidationError(
+                f"{where}: unknown template variable {name!r}; "
+                "declare it in flow.variables or extract it in an earlier step"
+            )
+
+
 def _flow_sha256(flow: dict[str, Any]) -> str:
     """Canonical hash binding an approval to the exact flow definition."""
     canonical = json.dumps(flow, sort_keys=True, separators=(",", ":"), default=str)
@@ -181,23 +295,23 @@ def _require_string_dict(value: Any, where: str) -> dict[str, str]:
     return normalized
 
 
-def _check_amount_caps(value: Any, limits: dict[str, int], where: str) -> None:
+def _check_number_caps(value: Any, limits: dict[str, int], where: str) -> None:
+    """Reject any request number beyond the flow's generic numeric cap."""
     if isinstance(value, dict):
         for key, item in value.items():
             if (
-                str(key).strip().lower() in _AMOUNT_FIELDS
-                and isinstance(item, (int, float))
+                isinstance(item, (int, float))
                 and not isinstance(item, bool)
-                and abs(item) > limits["max_amount_cents"]
+                and abs(item) > limits["max_number"]
             ):
                 raise FlowValidationError(
-                    f"{where}.{key}: {item} exceeds max_amount_cents "
-                    f"{limits['max_amount_cents']}"
+                    f"{where}.{key}: {item} exceeds max_number "
+                    f"{limits['max_number']}"
                 )
-            _check_amount_caps(item, limits, f"{where}.{key}")
+            _check_number_caps(item, limits, f"{where}.{key}")
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            _check_amount_caps(item, limits, f"{where}[{index}]")
+            _check_number_caps(item, limits, f"{where}[{index}]")
 
 
 def _validate_request(
@@ -223,7 +337,7 @@ def _validate_request(
         _require_string_dict(req["headers"], f"{where}.headers")
     for key in ("json", "form", "query"):
         if key in req:
-            _check_amount_caps(req[key], limits, f"{where}.{key}")
+            _check_number_caps(req[key], limits, f"{where}.{key}")
     return method
 
 
@@ -263,6 +377,7 @@ def _validate_rule(rule: Any, where: str) -> None:
                 "forbidden_values",
                 "forbidden_contains",
                 "max_delta",
+                "expected_status",
             }
         ),
         where,
@@ -270,6 +385,17 @@ def _validate_rule(rule: Any, where: str) -> None:
     kind = rule.get("kind")
     if kind not in RULE_KINDS:
         raise FlowUnsupportedError(f"{where}.kind: unsupported {kind!r}")
+    if "expected_status" in rule:
+        expected = rule["expected_status"]
+        if isinstance(expected, int) and not isinstance(expected, bool):
+            expected = [expected]
+        if not isinstance(expected, list) or not expected or any(
+            isinstance(item, bool) or not isinstance(item, int) or item < 100 or item > 599
+            for item in expected
+        ):
+            raise FlowValidationError(f"{where}.expected_status: expected HTTP status code(s)")
+    if kind == "expected_status" and "expected_status" not in rule:
+        raise FlowValidationError(f"{where}.expected_status: required for expected_status")
     if "accepted_statuses" in rule:
         statuses = rule["accepted_statuses"]
         if not isinstance(statuses, list) or any(
@@ -293,6 +419,10 @@ def _validate_rule(rule: Any, where: str) -> None:
         raise FlowValidationError(f"{where}.max_delta: expected a non-negative number")
     if kind == "forbidden_delta" and "max_delta" not in rule:
         raise FlowValidationError(f"{where}.max_delta: required for forbidden_delta")
+    if kind == "forbidden_value" and not rule.get("forbidden_values"):
+        raise FlowValidationError(
+            f"{where}.forbidden_values: required for forbidden_value"
+        )
 
 
 def _validate_variation(
@@ -302,45 +432,107 @@ def _validate_variation(
         return
     if not isinstance(variation, dict):
         raise FlowValidationError(f"{where}: expected an object")
-    _check_keys(
-        variation,
-        frozenset({"field", "values", "kind", "control_value"}),
-        where,
-    )
+    _check_keys(variation, VARIATION_KEYS, where)
     kind = variation.get("kind")
     if kind is not None and kind not in VARIATION_KINDS:
         raise FlowUnsupportedError(f"{where}.kind: unsupported {kind!r}")
+    target = str(variation.get("target") or "json").lower()
+    if target not in VARIATION_TARGETS:
+        raise FlowValidationError(
+            f"{where}.target: expected one of {', '.join(sorted(VARIATION_TARGETS))}"
+        )
     if "control_value" in variation:
         control = variation["control_value"]
         if isinstance(control, bool) or not isinstance(control, (int, float)):
             raise FlowValidationError(f"{where}.control_value: expected a number")
-        if abs(control) > limits["max_amount_cents"]:
+        if abs(control) > limits["max_number"]:
             raise FlowValidationError(
-                f"{where}.control_value: exceeds max_amount_cents "
-                f"{limits['max_amount_cents']}"
+                f"{where}.control_value: exceeds max_number "
+                f"{limits['max_number']}"
             )
-    if kind != "extra_fields":
+    if target != "path" and kind != "extra_fields":
         _require_text(variation.get("field"), f"{where}.field")
+    for key in ("count",):
+        if key in variation:
+            value = variation[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise FlowValidationError(f"{where}.{key}: expected a positive integer")
+    for key in ("min", "max", "step", "start"):
+        if key in variation:
+            value = variation[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise FlowValidationError(f"{where}.{key}: expected a number")
+            if abs(value) > limits["max_number"]:
+                raise FlowValidationError(
+                    f"{where}.{key}: exceeds max_number {limits['max_number']}"
+                )
+    if (
+        "min" in variation
+        and "max" in variation
+        and variation["min"] > variation["max"]
+    ):
+        raise FlowValidationError(f"{where}: min must not exceed max")
+    if "pattern" in variation:
+        pattern = variation["pattern"]
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise FlowValidationError(f"{where}.pattern: expected a non-empty string")
+        if not _SEQUENCE_TOKEN_RE.search(pattern):
+            raise FlowValidationError(f"{where}.pattern: expected an {{i}} token")
+        leftover = _SEQUENCE_TOKEN_RE.sub("", pattern)
+        if "{" in leftover or "}" in leftover:
+            raise FlowValidationError(f"{where}.pattern: only {{i}} or {{i:04d}} tokens are allowed")
     values = variation.get("values")
     if values is not None:
         if not isinstance(values, list):
             raise FlowValidationError(f"{where}.values: expected a list")
         for value in values:
-            if kind == "extra_fields":
-                if not isinstance(value, dict):
-                    raise FlowValidationError(f"{where}.values: expected objects")
-                _check_amount_caps(value, limits, f"{where}.values")
+            if kind in ("extra_fields", "append") and isinstance(value, (dict, list)):
+                _check_number_caps(value, limits, f"{where}.values")
             elif isinstance(value, (dict, list, bool)) or not isinstance(
-                value, (int, float, str)
+                value, (int, float, str, type(None))
             ):
                 raise FlowValidationError(f"{where}.values: unsafe value")
-            elif isinstance(value, (int, float)) and abs(value) > limits["max_amount_cents"]:
+            elif isinstance(value, (int, float)) and abs(value) > limits["max_number"]:
                 raise FlowValidationError(
-                    f"{where}.values: {value} exceeds max_amount_cents "
-                    f"{limits['max_amount_cents']}"
+                    f"{where}.values: {value} exceeds max_number "
+                    f"{limits['max_number']}"
                 )
+        if kind == "extra_fields" and any(
+            not isinstance(value, dict) for value in values
+        ):
+            raise FlowValidationError(f"{where}.values: expected objects")
+        if target == "path":
+            for value in values:
+                if not isinstance(value, str):
+                    raise FlowValidationError(
+                        f"{where}.values: path variation needs strings"
+                    )
+                _require_relative_path(value, f"{where}.values")
     elif kind is None:
         raise FlowValidationError(f"{where}: needs explicit values or a bounded kind")
+    elif kind in ("values", "append"):
+        raise FlowValidationError(f"{where}.values: required for {kind}")
+
+
+def _validate_extract(extract: Any, where: str) -> None:
+    if extract is None:
+        return
+    if not isinstance(extract, dict):
+        raise FlowValidationError(f"{where}: expected an object of name -> spec")
+    for name, spec in extract.items():
+        if not isinstance(name, str) or not _VAR_NAME_RE.fullmatch(name):
+            raise FlowValidationError(f"{where}.{name}: invalid capture name")
+        if not isinstance(spec, str) or not spec.strip():
+            raise FlowValidationError(f"{where}.{name}: expected a non-empty spec")
+        spec = spec.strip()
+        valid = spec == "status"
+        for prefix in ("json.", "body.", "header."):
+            if spec.startswith(prefix) and spec[len(prefix):].strip():
+                valid = True
+        if not valid:
+            raise FlowValidationError(
+                f"{where}.{name}: expected status, header.<name>, json.<path> or body.<path>"
+            )
 
 
 def validate_flow(flow: Any) -> dict[str, Any]:
@@ -354,6 +546,14 @@ def validate_flow(flow: Any) -> dict[str, Any]:
             "flow.id: must match [A-Za-z0-9][A-Za-z0-9._-]{0,79}"
         )
     _require_text(flow.get("name"), "flow.name")
+    if "domain" in flow:
+        _require_text(flow.get("domain"), "flow.domain")
+    if "tags" in flow:
+        tags = flow["tags"]
+        if not isinstance(tags, list) or any(
+            not isinstance(tag, str) or not tag.strip() for tag in tags
+        ):
+            raise FlowValidationError("flow.tags: expected a list of non-empty strings")
     if flow.get("lab_only", True) is not True:
         raise FlowValidationError(
             "flow.lab_only must be true; external or production targets are refused"
@@ -374,6 +574,20 @@ def validate_flow(flow: Any) -> dict[str, Any]:
                 f"flow.limits.{key}: {value} exceeds the hard cap {HARD_LIMITS[key]}"
             )
         limits[key] = value
+    if "max_amount_cents" in raw_limits and "max_number" not in raw_limits:
+        limits["max_number"] = limits["max_amount_cents"]
+    variables = flow.get("variables") or {}
+    if not isinstance(variables, dict):
+        raise FlowValidationError("flow.variables: expected an object")
+    for name, value in variables.items():
+        if not isinstance(name, str) or not _VAR_NAME_RE.fullmatch(name):
+            raise FlowValidationError(f"flow.variables.{name}: invalid variable name")
+        if not isinstance(value, (dict, list, str, int, float, bool, type(None))):
+            raise FlowValidationError(f"flow.variables.{name}: unsupported value")
+        _check_number_caps(value, limits, f"flow.variables.{name}")
+    variable_names = set(variables)
+    base_env = variable_names | {f"variables.{name}" for name in variable_names}
+    captured_available: set[str] = set()
     steps = flow.get("steps")
     if not isinstance(steps, list) or not steps:
         raise FlowValidationError("flow.steps: expected a non-empty list")
@@ -385,6 +599,7 @@ def validate_flow(flow: Any) -> dict[str, Any]:
             raise FlowValidationError(f"{where}: expected an object")
         _check_keys(step, STEP_KEYS, where)
         _require_text(step.get("name"), f"{where}.name")
+        _validate_extract(step.get("extract"), f"{where}.extract")
         identity = _require_text(step.get("identity"), f"{where}.identity")
         if identity not in identities:
             raise FlowValidationError(f"{where}.identity: unknown identity role {identity!r}")
@@ -411,6 +626,11 @@ def validate_flow(flow: Any) -> dict[str, Any]:
                     f"{limits['max_parallel']}"
                 )
         _validate_rule(step.get("rule"), f"{where}.rule")
+        available = base_env | captured_available
+        _validate_placeholders(step.get("request"), available, f"{where}.request")
+        own = {f"captured.{name}" for name in (step.get("extract") or {})}
+        _validate_placeholders(step.get("readback"), available | own, f"{where}.readback")
+        captured_available |= own
     for key, allow_state_change in (("control", False), ("cleanup", True)):
         section = flow.get(key)
         if section is None:
@@ -451,6 +671,15 @@ def validate_flow(flow: Any) -> dict[str, Any]:
                 step_identity=identity,
             )
             _validate_rule(extra_step.get("rule"), f"{where}.rule")
+            available = base_env if key == "control" else base_env | captured_available
+            _validate_placeholders(
+                extra_step.get("request"), available, f"{where}.request"
+            )
+            _validate_placeholders(
+                extra_step.get("readback"),
+                available,
+                f"{where}.readback",
+            )
     _ = _require_text(flow.get("target", flow.get("target_base", "target")), "flow.target")
     return {"limits": limits, "identities": identities}
 
@@ -607,10 +836,11 @@ def dry_run_flow(
     if guard is None and not engagement_id:
         explicit_targets = [base]
     runner = _flow_runner(engagement_id, runner)
+    env = _build_env(flow)
     plan: list[dict[str, Any]] = []
     requests_planned = 0
     for step in flow["steps"]:
-        req = step["request"]
+        req = _render_request(step["request"], env, strict=False)
         url = _flow_url(base, req["path"])
         try:
             _check_flow_target(runner, url, explicit_targets, guard=guard)
@@ -619,7 +849,11 @@ def dry_run_flow(
         requests_planned += 1
         readback = step.get("readback")
         if readback:
-            rb_url = _flow_url(base, readback["path"])
+            rb_path = _require_relative_path(
+                _render_templates(readback["path"], env, strict=False),
+                "readback.path",
+            )
+            rb_url = _flow_url(base, rb_path)
             try:
                 _check_flow_target(runner, rb_url, explicit_targets, guard=guard)
             except Exception as exc:  # noqa: BLE001
@@ -930,6 +1164,34 @@ def _read_value(payload: Any, json_path: str) -> Any:
     return current
 
 
+def _extract_captures(
+    resp, extract: dict[str, Any] | None
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Capture values from a response according to ``step.extract``."""
+    captured: dict[str, Any] = {}
+    errors: dict[str, str] = {}
+    for name, spec in (extract or {}).items():
+        spec = str(spec).strip()
+        try:
+            if spec == "status":
+                captured[name] = resp.status_code
+            elif spec.startswith("header."):
+                header = spec.split(".", 1)[1]
+                value = resp.headers.get(header)
+                if value is None:
+                    raise KeyError(spec)
+                captured[name] = value
+            else:
+                prefix = "json." if spec.startswith("json.") else "body."
+                payload = json_body(resp)
+                if payload is None:
+                    raise KeyError(spec)
+                captured[name] = _read_value(payload, spec[len(prefix):])
+        except (KeyError, ValueError, FlowValidationError) as exc:
+            errors[str(name)] = type(exc).__name__
+    return captured, errors
+
+
 def read_state(
     *,
     client,
@@ -940,11 +1202,18 @@ def read_state(
     identity: str,
     runner=None,
     allowed_targets: list[str] | None = None,
+    env: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read application state via a declared read-back request."""
     if not readback:
         return {"readable": False, "reason": "no read-back declared"}
-    url = _flow_url(base, readback["path"])
+    try:
+        path = _render_templates(readback["path"], env or {})
+        path = _require_relative_path(path, "readback.path")
+        json_path = _render_templates(readback["json_path"], env or {})
+    except FlowValidationError as exc:
+        return {"readable": False, "reason": f"read-back template error: {exc}"}
+    url = _flow_url(base, str(path))
     headers = identities.get(readback.get("identity", identity), {})
     runner = runner or _flow_runner("", None)
     if allowed_targets is None:
@@ -972,15 +1241,148 @@ def read_state(
     if payload is None:
         return {"readable": False, "reason": "read-back was not JSON"}
     try:
-        value = _read_value(payload, readback["json_path"])
+        value = _read_value(payload, str(json_path))
     except KeyError:
-        return {"readable": False, "reason": f"json path {readback['json_path']!r} missing"}
+        return {"readable": False, "reason": f"json path {str(json_path)!r} missing"}
     return {
         "readable": True,
         "value": value,
         "status_code": resp.status_code,
         "response": response_snapshot(resp, max_chars=400),
     }
+
+
+def _variation_base(variation: dict[str, Any]) -> int:
+    control = variation.get("control_value", 100)
+    return abs(int(control if control is not None else 100))
+
+
+def _variation_count(variation: dict[str, Any], cap: int) -> int:
+    return max(1, min(int(variation.get("count", cap) or cap), cap))
+
+
+def _gen_values(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    return list(v.get("values") or [])
+
+
+def _gen_boundary(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    base = _variation_base(v)
+    return [-base, 0, min(999_999, limits["max_number"])]
+
+
+def _gen_number_range(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    low = int(v.get("min", 0))
+    high = int(v.get("max", min(999_999, limits["max_number"])))
+    step = abs(int(v.get("step", 1) or 1))
+    if high < low:
+        raise FlowValidationError("variation number_range: min must not exceed max")
+    count = _variation_count(v, cap)
+    values: list[int] = []
+    current = low
+    while len(values) < count and current <= high:
+        values.append(current)
+        current += step
+    return values
+
+
+def _format_sequence(pattern: str, index: int) -> str:
+    def replace(match: re.Match[str]) -> str:
+        width = match.group(1)
+        return str(index).zfill(int(width)) if width else str(index)
+
+    return _SEQUENCE_TOKEN_RE.sub(replace, pattern)
+
+
+def _gen_sequence(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    pattern = str(v.get("pattern") or "ITEM-{i:04d}")
+    start = int(v.get("start", 1))
+    count = _variation_count(v, cap)
+    return [_format_sequence(pattern, start + i) for i in range(count)]
+
+
+def _gen_random_sample(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    import random
+
+    low = int(v.get("min", 0))
+    high = int(v.get("max", min(999_999, limits["max_number"])))
+    if high < low:
+        raise FlowValidationError("variation random_sample: min must not exceed max")
+    count = _variation_count(v, cap)
+    # A fixed seed keeps runs repeatable while still sampling arbitrary values.
+    rng = random.Random(f"argus-flow-variation:{low}:{high}")
+    return [rng.randint(low, high) for _ in range(count)]
+
+
+def _gen_null(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    return [None]
+
+
+def _gen_type_confusion(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    return [None, "", 0, [], {}, True]
+
+
+def _gen_duplicate(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    control = v.get("control_value")
+    if control is None:
+        control = v.get("values", [1])[0] if v.get("values") else 1
+    count = min(max(2, int(v.get("count", 2) or 2)), cap)
+    return [control] * count
+
+
+def _gen_append(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    return list(v.get("values") or [])
+
+
+def _gen_recipient(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    return ["nonexistent-recipient", "other-user"]
+
+
+def _gen_currency(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    return ["EUR", "USD"]
+
+
+def _gen_extra_fields(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    return [{"role": "admin"}, {"is_admin": True}, {"credit_limit": 999999}]
+
+
+def _gen_card_sample(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    return [f"400000000000{i:04d}" for i in range(1, cap + 1)]
+
+
+def _gen_bill_sample(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    return [f"BILL-REF-{i:04d}" for i in range(1, cap + 1)]
+
+
+def _gen_reference_sample(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    return [f"REF-{i:04d}" for i in range(1, cap + 1)]
+
+
+def _gen_pin_sample(v: dict[str, Any], limits: dict[str, int], cap: int) -> list[Any]:
+    # Bounded sample of the 3-digit keyspace; never brute-force it.
+    return [f"{i:03d}" for i in range(cap)]
+
+
+#: Data-driven generator registry. Banking names stay as aliases so existing
+#: templates keep working; new templates pick generic generators instead.
+VARIATION_GENERATORS: dict[str, Callable[..., list[Any]]] = {
+    "values": _gen_values,
+    "boundary": _gen_boundary,
+    "amount": _gen_boundary,
+    "number_range": _gen_number_range,
+    "sequence": _gen_sequence,
+    "random_sample": _gen_random_sample,
+    "null": _gen_null,
+    "type_confusion": _gen_type_confusion,
+    "duplicate": _gen_duplicate,
+    "append": _gen_append,
+    "recipient": _gen_recipient,
+    "currency": _gen_currency,
+    "extra_fields": _gen_extra_fields,
+    "card_sample": _gen_card_sample,
+    "bill_sample": _gen_bill_sample,
+    "reference_sample": _gen_reference_sample,
+    "pin_sample": _gen_pin_sample,
+}
 
 
 @dataclass
@@ -992,7 +1394,6 @@ class VariationController:
             values = list(variation["values"])
         else:
             kind = str(variation.get("kind") or "boundary")
-            base = abs(int(variation.get("control_value", 100) or 100))
             sample_cap = max(
                 1,
                 min(
@@ -1002,38 +1403,131 @@ class VariationController:
                     10,
                 ),
             )
-            if kind == "boundary":
-                values = [-base, 0, min(999_999, limits["max_amount_cents"])]
-            elif kind == "amount":
-                values = [-base, 0, min(999_999, limits["max_amount_cents"])]
-            elif kind == "recipient":
-                values = ["nonexistent-recipient", "other-user"]
-            elif kind == "currency":
-                values = ["EUR", "USD"]
-            elif kind == "extra_fields":
-                values = [{"role": "admin"}, {"is_admin": True}, {"credit_limit": 999999}]
-            elif kind == "card_sample":
-                values = [f"400000000000{i:04d}" for i in range(1, sample_cap + 1)]
-            elif kind == "bill_sample":
-                values = [f"BILL-REF-{i:04d}" for i in range(1, sample_cap + 1)]
-            elif kind == "reference_sample":
-                values = [f"REF-{i:04d}" for i in range(1, sample_cap + 1)]
-            elif kind == "pin_sample":
-                # Bounded sample of the 3-digit keyspace; never brute-force it.
-                values = [f"{i:03d}" for i in range(sample_cap)]
-            else:
-                values = []
+            generator = VARIATION_GENERATORS.get(kind)
+            values = generator(variation, limits, sample_cap) if generator else []
         bounded = values[: max(1, min(limits["max_attempts"], self.max_attempts))]
         for value in bounded:
             if (
                 isinstance(value, (int, float))
                 and not isinstance(value, bool)
-                and abs(int(value)) > limits["max_amount_cents"]
+                and abs(int(value)) > limits["max_number"]
             ):
                 raise FlowValidationError(
-                    f"variation amount {value} exceeds max_amount_cents {limits['max_amount_cents']}"
+                    f"variation value {value} exceeds max_number {limits['max_number']}"
                 )
         return bounded
+
+
+def _set_path(container: Any, path: str, value: Any) -> None:
+    """Set a dotted/bracketed path, e.g. ``items[0].quantity``."""
+    parts = re.findall(r"[^.\[\]]+", str(path))
+    if not parts:
+        raise FlowValidationError(f"invalid variation field {path!r}")
+    current: Any = container
+    for index, part in enumerate(parts[:-1]):
+        if isinstance(current, list):
+            if not part.isdigit():
+                raise FlowValidationError(f"invalid list index in {path!r}")
+            position = int(part)
+            while len(current) <= position:
+                current.append({})
+            current = current[position]
+            continue
+        if not isinstance(current, dict):
+            raise FlowValidationError(f"cannot descend into {path!r}")
+        if part not in current:
+            current[part] = [] if parts[index + 1].isdigit() else {}
+        current = current[part]
+    last = parts[-1]
+    if isinstance(current, list):
+        if not last.isdigit():
+            raise FlowValidationError(f"invalid list index in {path!r}")
+        position = int(last)
+        while len(current) <= position:
+            current.append(None)
+        current[position] = value
+    elif isinstance(current, dict):
+        current[last] = value
+    else:
+        raise FlowValidationError(f"cannot set {path!r} on a scalar")
+
+
+def _append_path(container: Any, path: str, value: Any) -> None:
+    """Append a value to the list at a dotted/bracketed path."""
+    parts = re.findall(r"[^.\[\]]+", str(path))
+    if not parts:
+        raise FlowValidationError(f"invalid variation field {path!r}")
+    current: Any = container
+    for index, part in enumerate(parts[:-1]):
+        if isinstance(current, list):
+            if not part.isdigit():
+                raise FlowValidationError(f"invalid list index in {path!r}")
+            position = int(part)
+            while len(current) <= position:
+                current.append({})
+            current = current[position]
+            continue
+        if not isinstance(current, dict):
+            raise FlowValidationError(f"cannot descend into {path!r}")
+        if part not in current:
+            current[part] = [] if parts[index + 1].isdigit() else {}
+        current = current[part]
+    last = parts[-1]
+    if isinstance(current, list):
+        if not last.isdigit():
+            raise FlowValidationError(f"invalid list index in {path!r}")
+        position = int(last)
+        while len(current) <= position:
+            current.append(None)
+        existing = current[position]
+        if existing is None:
+            current[position] = [copy.deepcopy(value)]
+        elif isinstance(existing, list):
+            existing.append(copy.deepcopy(value))
+        else:
+            raise FlowValidationError(f"{path!r} is not a list")
+    elif isinstance(current, dict):
+        existing = current.get(last)
+        if existing is None:
+            current[last] = [copy.deepcopy(value)]
+        elif isinstance(existing, list):
+            existing.append(copy.deepcopy(value))
+        else:
+            raise FlowValidationError(f"{path!r} is not a list")
+    else:
+        raise FlowValidationError(f"cannot append at {path!r}")
+
+
+def _apply_variation(
+    req: dict[str, Any], variation: dict[str, Any] | None, value: Any
+) -> dict[str, Any]:
+    """Apply one variation value to the request part it targets."""
+    if not variation:
+        return req
+    kind = variation.get("kind")
+    target = str(variation.get("target") or "json").lower()
+    if target == "path":
+        if not isinstance(value, str) or not value.strip():
+            raise FlowValidationError("path variation needs a non-empty string path")
+        req["path"] = _require_relative_path(value, "variation.path")
+        return req
+    section = copy.deepcopy(req.get(target) or {})
+    if kind == "append":
+        field = variation.get("field")
+        if not field:
+            raise FlowValidationError("append variation needs a field")
+        _append_path(section, field, value)
+    elif isinstance(value, dict) and not variation.get("field"):
+        if not isinstance(section, dict):
+            raise FlowValidationError(f"variation target {target!r} is not an object")
+        section.update(copy.deepcopy(value))
+    else:
+        field = variation.get("field")
+        if not field:
+            raise FlowValidationError("variation needs a field for this value")
+        _set_path(section, field, copy.deepcopy(value))
+    req[target] = section
+    return req
 
 
 def run_concurrent(
@@ -1094,12 +1588,28 @@ def _decide_step(
     rule = step.get("rule") or {}
     if not rule:
         return "observed", False
-    if not before.get("readable") or not after.get("readable"):
+    kind = rule.get("kind")
+    if kind == "expected_status":
+        expected = rule.get("expected_status")
+        if isinstance(expected, int) and not isinstance(expected, bool):
+            expected = [expected]
+        if status in (expected or []):
+            return "expected_status", False
+        return "violation", True
+    before_readable = bool(before.get("readable"))
+    after_readable = bool(after.get("readable"))
+    if kind in ("forbidden_transition", "forbidden_delta", "predictable_sequence"):
+        if not before_readable or not after_readable:
+            return "inconclusive", False
+    elif not after_readable:
         return "inconclusive", False
-    changed = before.get("value") != after.get("value")
+    changed = (
+        before.get("value") != after.get("value")
+        if before_readable and after_readable
+        else None
+    )
     accepted = rule.get("accepted_statuses") or [200, 201, 202, 204]
     is_accepted = status in accepted
-    kind = rule.get("kind")
     if kind == "forbidden_transition":
         if is_accepted and changed and rule.get("state_change_required", True):
             return "violation", True
@@ -1128,6 +1638,14 @@ def _decide_step(
         if delta > float(rule.get("max_delta", 0)):
             return "violation", True
         return "no_state_change" if delta == 0 else "observed", False
+    if kind == "forbidden_value":
+        if not is_accepted:
+            return "rejected_or_safe", False
+        value = after.get("value")
+        forbidden_values = rule.get("forbidden_values") or []
+        if any(value == item for item in forbidden_values):
+            return "violation", True
+        return "observed", False
     if kind == "predictable_sequence":
         if not is_accepted:
             return "rejected_or_safe", False
@@ -1244,6 +1762,7 @@ def run_flow(
         )
         return _finalize_flow_result(result, base, engagement_id, verification_repo)
     identities = resolved_identities
+    env = _build_env(flow)
     session = client
     max_requests = limits["max_requests"]
     deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
@@ -1271,7 +1790,12 @@ def run_flow(
         "baseline_readable": False,
     }
     for control_step in control_steps[:5]:
-        req = dict(control_step["request"])
+        try:
+            req = _render_request(control_step["request"], env)
+        except FlowValidationError as exc:
+            result["blocked_reason"] = f"control step template error: {exc}"
+            control_run["executed"] = False
+            break
         method = req["method"].upper()
         url = _flow_url(base, req["path"])
         if result["requests_made"] + 1 > max_requests:
@@ -1341,6 +1865,7 @@ def run_flow(
             identity=first_identity,
             runner=runner,
             allowed_targets=explicit_targets,
+            env=env,
         )
         result["requests_made"] += 1
         control_run["baseline"] = _redact_state(
@@ -1370,15 +1895,21 @@ def run_flow(
             if result["requests_made"] >= max_requests:
                 result["capped"] = True
                 break
-            req = dict(step["request"])
-            body = dict(req.get("json") or {})
-            if step.get("variation") and value is not None:
-                if isinstance(value, dict) and not step["variation"].get("field"):
-                    body.update(value)
-                else:
-                    body[step["variation"]["field"]] = value
-            elif "json" in req and value is None:
-                body = dict(req.get("json") or {})
+            try:
+                req = _render_request(step["request"], env)
+                req = _apply_variation(req, step.get("variation"), value)
+            except FlowValidationError as exc:
+                result["inconclusive"] = True
+                result["steps"].append(
+                    {
+                        "step": step["name"],
+                        "variant": value,
+                        "status": "error",
+                        "reason": f"template error: {exc}",
+                    }
+                )
+                continue
+            body = req.get("json")
             method = req["method"].upper()
             url = _flow_url(base, req["path"])
             if result["requests_made"] >= max_requests:
@@ -1390,6 +1921,7 @@ def run_flow(
                 readback=step.get("readback") or {},
                 identities=identities, identity=step["identity"],
                 runner=runner, allowed_targets=explicit_targets,
+                env=env,
             ) if step.get("readback") else {"readable": False, "reason": "no read-back declared"}
             if step.get("readback"):
                 result["requests_made"] += 1
@@ -1397,11 +1929,16 @@ def run_flow(
             try:
                 if step.get("concurrency"):
                     def send_one(_index: int):
-                        return _flow_request(
-                            runner, explicit_targets, method, url,
-                            session=session, headers=headers,
-                            json=body if method != "GET" else None,
-                            timeout=8,
+                        return _send_flow_request(
+                            runner,
+                            explicit_targets,
+                            method,
+                            url,
+                            session=session,
+                            guard=guard,
+                            req=req,
+                            identity_headers=headers,
+                            body=body,
                         )
                     if result["requests_made"] + step["concurrency"] > max_requests:
                         result["capped"] = True
@@ -1430,12 +1967,16 @@ def run_flow(
                         "errors": concurrent_result["errors"],
                     }
                 else:
-                    resp = _flow_request(
-                        runner, explicit_targets, method, url,
-                        session=session, headers=headers,
-                        json=body if method != "GET" else None,
-                        params=req.get("query"),
-                        timeout=8,
+                    resp = _send_flow_request(
+                        runner,
+                        explicit_targets,
+                        method,
+                        url,
+                        session=session,
+                        guard=guard,
+                        req=req,
+                        identity_headers=headers,
+                        body=body,
                     )
                     result["requests_made"] += 1
                     concurrency_evidence = None
@@ -1452,11 +1993,20 @@ def run_flow(
                     }
                 )
                 continue
+            step_captures: dict[str, Any] = {}
+            extract_errors: dict[str, str] = {}
+            if step.get("extract"):
+                step_captures, extract_errors = _extract_captures(
+                    resp, step.get("extract")
+                )
+                for capture_name, captured_value in step_captures.items():
+                    env[f"captured.{capture_name}"] = captured_value
             after = read_state(
                 client=session, guard=guard, base=base,
                 readback=step.get("readback") or {},
                 identities=identities, identity=step["identity"],
                 runner=runner, allowed_targets=explicit_targets,
+                env=env,
             ) if step.get("readback") else {"readable": False, "reason": "no read-back declared"}
             if step.get("readback"):
                 result["requests_made"] += 1
@@ -1481,6 +2031,8 @@ def run_flow(
                 ),
                 "decision": decision,
                 "concurrency": concurrency_evidence,
+                "captured": _redact_value(step_captures),
+                "extract_errors": extract_errors,
                 "request": {
                     "method": method,
                     "url": url,
@@ -1529,21 +2081,31 @@ def run_flow(
             cleanup_result["capped"] = True
             result["capped"] = True
             break
-        req = dict(cleanup_step["request"])
+        try:
+            req = _render_request(cleanup_step["request"], env)
+        except FlowValidationError as exc:
+            cleanup_result["steps"].append(
+                {
+                    "step": cleanup_step.get("name", "cleanup"),
+                    "status": "error",
+                    "reason": f"template error: {exc}",
+                }
+            )
+            continue
         method = req["method"].upper()
         url = _flow_url(base, req["path"])
         try:
             _check_flow_target(runner, url, explicit_targets)
-            resp = _flow_request(
+            resp = _send_flow_request(
                 runner,
                 explicit_targets,
                 method,
                 url,
                 session=session,
-                headers=identities.get(cleanup_step["identity"], {}),
-                json=req.get("json") if method != "GET" else None,
-                params=req.get("query"),
-                timeout=8,
+                guard=guard,
+                req=req,
+                identity_headers=identities.get(cleanup_step["identity"], {}),
+                body=req.get("json") if method != "GET" else None,
             )
             result["requests_made"] += 1
             cleanup_result["steps"].append(
@@ -1746,7 +2308,7 @@ def flow_result_to_regression_record(
     verifier: str = "security_verification.flows.verify_flow_result",
     contract_id: str = "business-flow-abuse",
 ) -> dict[str, Any]:
-    """Convert a flow result into an ARGUS-VULNBANK-REGRESSION record."""
+    """Convert a flow result into an ARGUS-REGRESSION record."""
     verdict = verify_flow_result(result)
     evidence_hashes = []
     if result.get("evidence_file"):

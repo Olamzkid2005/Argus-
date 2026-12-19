@@ -1,0 +1,58 @@
+{
+  "id": "ecommerce-cart-negative-quantity",
+  "name": "Cart accepts a negative or excessive quantity",
+  "description": "A cart must reject quantities below one and must not let a huge quantity change the total.",
+  "domain": "ecommerce",
+  "tags": [
+    "business-logic",
+    "ecommerce"
+  ],
+  "lab_only": true,
+  "expected_rule": "The cart total must not change when quantity is negative or excessive.",
+  "identities": {
+    "buyer": "buyer@test.com"
+  },
+  "variables": {
+    "product_id": "SKU-1001"
+  },
+  "limits": {
+    "max_requests": 16,
+    "max_attempts": 4,
+    "max_parallel": 2,
+    "max_number": 1000000
+  },
+  "steps": [
+    {
+      "name": "negative-quantity",
+      "identity": "buyer",
+      "request": {
+        "method": "POST",
+        "path": "/api/cart/items",
+        "json": {
+          "product_id": "{{product_id}}",
+          "quantity": 1
+        }
+      },
+      "variation": {
+        "kind": "values",
+        "target": "json",
+        "field": "quantity",
+        "values": [
+          -1,
+          0,
+          999999
+        ]
+      },
+      "readback": {
+        "identity": "buyer",
+        "method": "GET",
+        "path": "/api/cart",
+        "json_path": "total"
+      },
+      "rule": {
+        "kind": "forbidden_delta",
+        "max_delta": 0
+      }
+    }
+  ]
+}

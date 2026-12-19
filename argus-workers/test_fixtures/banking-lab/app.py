@@ -10,6 +10,7 @@ State read-backs:
   GET /api/bill-payments/latest        -> {"reference": ..., "count": n}
   GET /api/bill-payments/history       -> {"owner": "bob", "payments": [...]}
   GET /api/v1/forgot-password/status   -> {"leaked": bool, "pin_length": n}
+  GET /api/cart                        -> {"total": n, "items": [...]}
 
 Planted flaws:
   POST /api/transfer             accepts negative/zero/huge amounts and mutates balances.
@@ -25,6 +26,7 @@ Planted flaws:
   GET  /api/bill-payments/history, /api/transactions, /api/v1/payments/1 expose the other
        identity's data.
   POST /api/v1/forgot-password   leaks a 3-digit PIN.
+  POST /api/cart/items           accepts negative, zero and excessive quantities.
 
 Safe controls:
   POST /api/transfer-strict rejects amount <= 0 with 422 and no state change.
@@ -76,6 +78,7 @@ def _initial_state() -> dict:
         ],
         "payments_count": 0,
         "forgot": {"leaked": False, "pin": ""},
+        "cart": {"items": [], "total": 0},
     }
 
 
@@ -298,6 +301,40 @@ def merchant_payment_detail(payment_id: int):
         if payment["id"] == payment_id:
             return jsonify(payment)
     return jsonify({"error": "not found"}), 404
+
+
+# ── Cart / ecommerce ───────────────────────────────────────────────────
+
+
+@app.route("/api/cart", methods=["GET"])
+def cart():
+    with _LOCK:
+        return jsonify(
+            {
+                "total": _STATE["cart"]["total"],
+                "items": list(_STATE["cart"]["items"]),
+            }
+        )
+
+
+@app.route("/api/cart/items", methods=["POST"])
+def cart_add_item():
+    payload = request.get_json(silent=True) or {}
+    product_id = str(payload.get("product_id") or "")
+    quantity = payload.get("quantity", 0)
+    if isinstance(quantity, bool) or not isinstance(quantity, (int, float)):
+        return jsonify({"error": "quantity required"}), 422
+    with _LOCK:
+        # Planted flaw: negative/zero/excessive quantities are accepted and
+        # directly change the cart total.
+        total = int(_STATE["cart"]["total"]) + int(quantity) * 100
+        _STATE["cart"]["total"] = total
+        _STATE["cart"]["items"].append(
+            {"product_id": product_id, "quantity": quantity}
+        )
+        return jsonify(
+            {"status": "accepted", "product_id": product_id, "total": total}
+        )
 
 
 # ── Password reset ──────────────────────────────────────────────────────
