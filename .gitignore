@@ -114,3 +114,10 @@ argus.db
 
 # Turborepo cache
 .turbo/
+
+# Local Perch tool config (machine-specific)
+.perch/
+
+# Engagement run artifacts (may contain live target data)
+evidence/ENG-*/
+live-testing/ENG-*/
