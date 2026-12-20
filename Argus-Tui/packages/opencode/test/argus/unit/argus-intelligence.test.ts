@@ -5,6 +5,7 @@ import { tmpdir } from "os"
 import { join } from "path"
 import {
   buildIntelligenceEnv,
+  loadBriefSkillGuidance,
   mergeTodos,
   resolveIntelligencePython,
   resolveIntelligenceScope,
@@ -110,6 +111,15 @@ describe("argus-intelligence environment", () => {
       }),
     ).rejects.toThrow()
     delete process.env.ARGUS_PYTHON
+  })
+
+  test("loadBriefSkillGuidance returns empty guidance when the library is absent", () => {
+    process.env.ARGUS_SKILL_LIBRARY = join(tempDir(), "missing-library")
+    const result = loadBriefSkillGuidance("https://ctf.example.test", "Capture all 4 CTF flags")
+    expect(result.available).toBe(true)
+    expect(result.guidance).toBe("")
+    expect(result.refs).toEqual([])
+    delete process.env.ARGUS_SKILL_LIBRARY
   })
 
   test("runIntelligenceBrief forwards CTF objective, flag total and flag updates", async () => {

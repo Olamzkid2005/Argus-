@@ -203,11 +203,25 @@ def _hydrate_graph_from_local_findings(
         endpoint = str(finding.get("endpoint") or finding.get("url") or "").strip()
         status = str(finding.get("status") or "").strip().lower()
         proof = "reproduced" if status in _VERIFIED_STATES else "unverified"
+        refs = _evidence_refs(finding)
+        if endpoint:
+            try:
+                # record_finding only anchors to an existing asset; without this
+                # write the graph reported 0 assets on every restart even though
+                # the engagement store had findings.
+                activator.record_recon_asset(
+                    "endpoint",
+                    endpoint,
+                    source=source_tool or "local_findings",
+                    evidence_ref=refs[0] if refs else "",
+                )
+            except Exception:
+                pass
         try:
             activator.record_finding(
                 finding_id,
                 str(finding.get("title") or finding_type or finding_id),
-                evidence_refs=_evidence_refs(finding),
+                evidence_refs=refs,
                 source_tool=source_tool,
                 verification_status=proof,
                 asset_key=endpoint or None,
@@ -215,6 +229,172 @@ def _hydrate_graph_from_local_findings(
         except Exception:
             # Graph writes are optional planning data; never fail the brief.
             pass
+
+
+def _local_hypotheses(
+    engagement_id: str, db_path: Path | None = None
+) -> list[dict[str, Any]]:
+    """Load persisted hypotheses for the brief and graph hydration."""
+    if db_path is None and _postgres_mode():
+        try:
+            from database.repositories.hypothesis_repository import (
+                HypothesisRepository,
+            )
+
+            rows = HypothesisRepository().get_by_engagement(
+                engagement_id, limit=100
+            )
+            return [dict(row) for row in rows if isinstance(row, dict)]
+        except Exception:
+            return []
+    path = db_path or _default_db_path()
+    if not path.exists():
+        return []
+    try:
+        conn = sqlite3.connect(str(path))
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                """SELECT id, description, root_cause_key, source_finding_id,
+                          confidence, status, suggested_tools, created_at, updated_at
+                   FROM hypotheses WHERE engagement_id = ?
+                   ORDER BY confidence DESC LIMIT 100""",
+                (engagement_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [dict(row) for row in rows]
+    except Exception:
+        return []
+
+
+def _hydrate_graph_from_local_hypotheses(
+    runtime: Any, hypotheses: list[dict[str, Any]]
+) -> None:
+    """Attach persisted hypotheses to the investigation graph."""
+    activator = getattr(runtime, "activator", None)
+    if activator is None:
+        return
+    for hypothesis in hypotheses:
+        hypothesis_id = str(
+            hypothesis.get("id") or hypothesis.get("hypothesis_id") or ""
+        ).strip()
+        description = str(hypothesis.get("description") or "").strip()
+        if not hypothesis_id or not description:
+            continue
+        raw_tools = hypothesis.get("suggested_tools")
+        if isinstance(raw_tools, str):
+            try:
+                raw_tools = json.loads(raw_tools)
+            except (TypeError, ValueError):
+                raw_tools = []
+        suggested = [
+            str(item).strip()
+            for item in (raw_tools if isinstance(raw_tools, list) else [])
+            if str(item).strip()
+        ]
+        try:
+            activator.record_hypothesis(
+                hypothesis_id,
+                description,
+                suggested_objective_ids=suggested,
+            )
+        except Exception:
+            pass
+
+
+def _spec_recall_block(
+    engagement_id: str,
+    *,
+    objective: str,
+    target: str,
+    ctf: bool = False,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Automatically recall applicable SPEC experience for the brief."""
+    query_parts = [str(objective or "").strip(), str(target or "").strip()]
+    if ctf:
+        query_parts.append("ctf web exploitation flags")
+    query = " ".join(part for part in query_parts if part).strip()
+    if not query:
+        query = "security assessment"
+    try:
+        from spec.service import SpecService
+
+        service = None
+        tenant_id = ""
+        if db_path is None and not _postgres_mode():
+            db_path = _default_db_path()
+        if db_path is not None and _postgres_mode() is False:
+            if not db_path.exists():
+                return {
+                    "available": False,
+                    "objective": query,
+                    "reason": "local database not found",
+                    "applicable_count": 0,
+                    "candidates": [],
+                    "packet": "",
+                    "intents": [],
+                }
+            from spec.store import get_spec_store
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                row = conn.execute(
+                    "SELECT org_id FROM engagements WHERE id = ?",
+                    (engagement_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+            tenant_id = str(row[0] or "").strip() if row else ""
+            if tenant_id:
+                service = SpecService(store=get_spec_store(str(db_path)))
+
+        if service is None:
+            service = SpecService()
+        result = service.recall_for_objective(
+            query,
+            engagement_id=engagement_id,
+            tenant_id=tenant_id,
+            limit=3,
+            max_chars=4000,
+        )
+        data = result.to_dict()
+        candidates = []
+        for match in data.get("candidates") or []:
+            if not isinstance(match, dict):
+                continue
+            candidates.append(
+                {
+                    "experience_id": match.get("experience_id", ""),
+                    "category": match.get("category", ""),
+                    "objective": match.get("objective", ""),
+                    "applicable": bool(match.get("applicable")),
+                    "score": match.get("score", 0),
+                    "state": match.get("state", ""),
+                    "exclusion_reasons": list(match.get("exclusion_reasons") or [])[:3],
+                    "evidence_refs": list(match.get("evidence_refs") or [])[:5],
+                }
+            )
+        return {
+            "available": True,
+            "objective": data.get("objective", query),
+            "reason": data.get("reason", ""),
+            "applicable_count": int(data.get("applicable") or 0),
+            "candidates": candidates[:5],
+            "packet": str(data.get("packet") or "")[:4000],
+            "intents": list(data.get("intents") or [])[:5],
+        }
+    except Exception as exc:  # noqa: BLE001 - recall must never break the brief
+        return {
+            "available": False,
+            "objective": query,
+            "reason": str(exc)[:200],
+            "applicable_count": 0,
+            "candidates": [],
+            "packet": "",
+            "intents": [],
+        }
 
 
 def _planner_todos(runtime: Any, engagement_id: str) -> list[dict[str, str]]:
@@ -266,6 +446,7 @@ def _suggested_todos(
     selected_objectives: list[dict[str, Any]],
     planner_todos: list[dict[str, str]],
     ctf: dict[str, Any] | None = None,
+    spec_recall: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     todos: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -295,6 +476,17 @@ def _suggested_todos(
             add(f"Find and capture CTF flag {name}", "high")
         if not ctf.get("flags") and ctf.get("objective") and not ctf.get("complete"):
             add(f"CTF objective: {ctf['objective']}", "high")
+
+    if isinstance(spec_recall, dict):
+        for candidate in spec_recall.get("candidates") or []:
+            if not isinstance(candidate, dict) or not candidate.get("applicable"):
+                continue
+            experience_id = str(candidate.get("experience_id") or "").strip()
+            category = str(candidate.get("category") or "").strip()
+            objective_text = str(candidate.get("objective") or "").strip()
+            label = objective_text or category or experience_id
+            if label:
+                add(f"Apply SPEC experience {label} ({experience_id})", "high")
 
     for hypothesis in hypotheses:
         if not isinstance(hypothesis, dict):
@@ -412,12 +604,14 @@ def build_brief(
     )
 
     findings = _local_findings(engagement_id, explicit_db_path)
+    local_hypotheses = _local_hypotheses(engagement_id, explicit_db_path)
     _hydrate_tracker_from_local_findings(runtime, findings)
 
     graph_context = runtime.graph_context()
     graph_available = bool(graph_context.get("available"))
-    if graph_available and findings:
+    if graph_available and (findings or local_hypotheses):
         _hydrate_graph_from_local_findings(runtime, findings)
+        _hydrate_graph_from_local_hypotheses(runtime, local_hypotheses)
         graph_context = runtime.graph_context()
         graph_available = bool(graph_context.get("available"))
     hypotheses = [
@@ -536,12 +730,21 @@ def build_brief(
             "update": ctf_update,
         }
 
+    spec_recall_block = _spec_recall_block(
+        engagement_id,
+        objective=ctf_block.get("objective") or str(objective or ""),
+        target=target_value,
+        ctf=bool(ctf_block.get("tracked")),
+        db_path=explicit_db_path,
+    )
+
     planner_todos = _planner_todos(runtime, engagement_id)
     suggested = _suggested_todos(
         hypotheses=hypotheses,
         selected_objectives=selected_objectives,
         planner_todos=planner_todos,
         ctf=ctf_block,
+        spec_recall=spec_recall_block,
     )
 
     graph_block: dict[str, Any] = {
@@ -596,9 +799,11 @@ def build_brief(
         "spec": spec_block,
         "graph": graph_block,
         "ctf": ctf_block,
+        "spec_recall": spec_recall_block,
         "planner_todos": planner_todos[:10],
         "suggested_todos": suggested,
         "local_findings_count": len(findings),
+        "local_hypotheses_count": len(local_hypotheses),
         "guidance": (
             "Native Argus security tools are attached in this session. "
             "SPEC objectives, graph hypotheses and todos are planning data "

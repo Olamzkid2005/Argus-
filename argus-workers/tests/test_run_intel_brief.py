@@ -13,7 +13,7 @@ from orchestrator_pkg.planning.spec_graph_activation import (
     SpecActivation,
 )
 from tests.test_spec_graph_activation import FakeGraph
-from tools.run_intel_brief import _suggested_todos, build_brief
+from tools.run_intel_brief import _spec_recall_block, _suggested_todos, build_brief
 
 
 class TodoGraph(FakeGraph):
@@ -104,12 +104,153 @@ def test_build_brief_attaches_local_findings_to_available_graph(tmp_path):
     )
 
     assert brief["graph"]["available"] is True
+    assert brief["graph"]["asset_count"] >= 1
+    assert any(
+        asset.get("display_value") == "https://app.example.test/search"
+        for asset in brief["graph"]["assets"]
+    )
     assert brief["graph"]["finding_count"] == 1
     findings = brief["graph"]["findings"]
     assert findings[0]["title"] == "Reflected XSS"
     assert findings[0]["source_tool"] == "nuclei"
     assert findings[0]["evidence_refs"] == ["/tmp/evidence/xss.json"]
     assert brief["local_findings_count"] == 1
+
+
+def test_build_brief_hydrates_persisted_hypotheses_into_graph(tmp_path):
+    db_path = _seed_db(tmp_path)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """INSERT INTO hypotheses
+               (id, engagement_id, description, confidence, status,
+                suggested_tools, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "hyp-1",
+                "eng-brief",
+                "Partner JWT key confusion may allow seeded partner access",
+                0.8,
+                "UNVERIFIED",
+                '["jwt-tool", "verification-agent"]',
+                "2026-12-20T00:00:00+00:00",
+                "2026-12-20T00:00:00+00:00",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    graph = TodoGraph([])
+    brief = build_brief(
+        "eng-brief",
+        db_path=db_path,
+        graph=graph,
+        activation=_activation(),
+        max_objectives=1,
+    )
+    assert brief["local_hypotheses_count"] == 1
+    assert brief["graph"]["hypothesis_count"] == 1
+    hypothesis = brief["graph"]["hypotheses"][0]
+    assert hypothesis["description"].startswith("Partner JWT key confusion")
+    assert hypothesis["suggested_objective_ids"] == ["jwt-tool", "verification-agent"]
+
+
+def test_build_brief_includes_spec_recall_and_suggested_experience(monkeypatch, tmp_path):
+    db_path = _seed_db(tmp_path)
+
+    def fake_recall(*args, **kwargs):
+        return {
+            "available": True,
+            "objective": "jwt key confusion",
+            "reason": "1 applicable experience(s)",
+            "applicable_count": 1,
+            "candidates": [
+                {
+                    "experience_id": "exp-1",
+                    "category": "jwt",
+                    "objective": "jwt key confusion",
+                    "applicable": True,
+                }
+            ],
+            "packet": "Use the public RSA PEM as HS256 secret on v1",
+            "intents": [],
+        }
+
+    monkeypatch.setattr(
+        "tools.run_intel_brief._spec_recall_block", fake_recall
+    )
+    brief = build_brief(
+        "eng-brief",
+        db_path=db_path,
+        graph=None,
+        activation=_activation(),
+        ctf_objective="Capture 4 CTF flags",
+        max_objectives=1,
+    )
+    assert brief["spec_recall"]["available"] is True
+    assert brief["spec_recall"]["packet"] == "Use the public RSA PEM as HS256 secret on v1"
+    contents = [todo["content"] for todo in brief["suggested_todos"]]
+    assert any("Apply SPEC experience" in content and "exp-1" in content for content in contents)
+
+
+def test_spec_recall_block_handles_service_result_and_failure(monkeypatch):
+    monkeypatch.setattr("tools.run_intel_brief._postgres_mode", lambda: True)
+
+    class FakeResult:
+        def to_dict(self):
+            return {
+                "objective": "jwt key confusion",
+                "reason": "1 applicable experience(s)",
+                "applicable": 1,
+                "candidates": [
+                    {
+                        "experience_id": "exp-1",
+                        "category": "jwt",
+                        "objective": "jwt key confusion",
+                        "applicable": True,
+                        "score": 0.9,
+                        "state": "verified",
+                        "exclusion_reasons": [],
+                        "evidence_refs": ["evidence/fm-01.json"],
+                    }
+                ],
+                "packet": "verified procedure",
+                "intents": [],
+            }
+
+    class FakeService:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def recall_for_objective(self, query, **kwargs):
+            assert "jwt" in query
+            assert kwargs["engagement_id"] == "eng-1"
+            return FakeResult()
+
+    monkeypatch.setattr("spec.service.SpecService", FakeService)
+    block = _spec_recall_block(
+        "eng-1",
+        objective="jwt key confusion",
+        target="https://ctf.example.test",
+    )
+    assert block["available"] is True
+    assert block["applicable_count"] == 1
+    assert block["candidates"][0]["experience_id"] == "exp-1"
+    assert block["packet"] == "verified procedure"
+
+    class BrokenService:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def recall_for_objective(self, *args, **kwargs):
+            raise RuntimeError("store offline")
+
+    monkeypatch.setattr("spec.service.SpecService", BrokenService)
+    failed = _spec_recall_block(
+        "eng-1", objective="jwt", target="https://ctf.example.test"
+    )
+    assert failed["available"] is False
+    assert "store offline" in failed["reason"]
 
 
 def test_build_brief_prioritizes_graph_hypotheses_and_planner_todos():

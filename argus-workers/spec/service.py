@@ -124,6 +124,7 @@ class SpecService:
         environment: EnvironmentProfile | None = None,
         available_tools: list[str] | None = None,
         engagement_id: str = "",
+        tenant_id: str = "",
         limit: int = 3,
         max_chars: int | None = None,
     ) -> RecallResult:
@@ -149,13 +150,14 @@ class SpecService:
         if not engagement_id:
             result.reason = "no engagement context; cross-engagement recall is refused"
             return result
-        try:
-            from spec.tenancy import resolve_engagement_tenant
+        if not tenant_id:
+            try:
+                from spec.tenancy import resolve_engagement_tenant
 
-            tenant_id = resolve_engagement_tenant(engagement_id)
-        except Exception as exc:  # noqa: BLE001 - unresolved tenant fails closed
-            result.reason = f"the engagement's tenant could not be resolved: {exc}"
-            return result
+                tenant_id = resolve_engagement_tenant(engagement_id)
+            except Exception as exc:  # noqa: BLE001 - unresolved tenant fails closed
+                result.reason = f"the engagement's tenant could not be resolved: {exc}"
+                return result
 
         prohibited = _prohibited_methods(engagement_id)
         query = RecallQuery(

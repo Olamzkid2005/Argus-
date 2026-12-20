@@ -32,7 +32,7 @@ export const ARGUS_FREEFORM_GUIDANCE = [
   "",
   "### Native Argus security tools",
   "In addition to shell/read/grep/glob/edit, you have first-class Argus scanner, recon, analysis, verification and reporting tools attached directly as tools. Call them by name like any other tool — do not wrap them in bash unless a task truly needs raw CLI composition.",
-  "Before starting security work on a target, and again after major findings or verification, call `argus-intelligence` with the target (and the user's objective if any). It returns the current SPEC objective coverage, outstanding objectives with usable tools, dual-graph assets/hypotheses, planner todos and suggested work items, and seeds `todowrite` with those suggestions.",
+  "Before starting security work on a target, and again after major findings or verification, call `argus-intelligence` with the target (and the user's objective if any). It automatically recalls applicable SPEC experience and selects bounded methodology skill guidance, and returns SPEC objective coverage, outstanding objectives with usable tools, dual-graph assets/hypotheses, planner todos and suggested work items, then seeds `todowrite` with those suggestions.",
   "For a CTF objective, pass `ctf_objective` and `flags_total` to `argus-intelligence`, then record each flag separately with `flag_updates` (flag_id, status, value or evidence_ref). A captured flag needs a value or evidence_ref; never report a flag as captured without one, and use the ctf block to see declared, captured and remaining flags after a restart.",
   "Use `todowrite` to keep the session todo list aligned with the suggested items: mark items in_progress/completed as you work. Keep items short and report progress from evidence.",
   "",

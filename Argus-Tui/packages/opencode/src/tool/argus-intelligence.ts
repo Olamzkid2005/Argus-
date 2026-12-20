@@ -22,6 +22,8 @@ import {
   resetRunEngagement,
 } from "../argus/engagement/run-context"
 import { Todo } from "../session/todo"
+import { loadSkillGuidanceForPlanning } from "../argus/skills/planner-bridge"
+import type { SkillReference } from "../argus/skills/types"
 
 const DESCRIPTION = `Inspect the current Argus engagement intelligence before or between assessment steps.
 Returns a bounded JSON brief with:
@@ -267,6 +269,45 @@ export function runIntelligenceBrief(
   })
 }
 
+export interface BriefSkills {
+  available: boolean
+  guidance: string
+  refs: SkillReference[]
+  problems: string[]
+  reason?: string
+}
+
+/**
+ * Automatically select bounded methodology guidance for the brief. A broken or
+ * missing library yields an empty result; the brief still returns.
+ */
+export function loadBriefSkillGuidance(
+  target: string,
+  objective: string,
+): BriefSkills {
+  const observations = objective.trim() ? [objective.trim()] : []
+  try {
+    const result = loadSkillGuidanceForPlanning(
+      { target, phase: "recon", observations },
+      { maxSkills: 2, maxChars: 6000 },
+    )
+    return {
+      available: true,
+      guidance: result.guidance,
+      refs: result.refs,
+      problems: result.problems,
+    }
+  } catch (error) {
+    return {
+      available: false,
+      guidance: "",
+      refs: [],
+      problems: [error instanceof Error ? error.message : String(error)],
+      reason: "skill guidance unavailable",
+    }
+  }
+}
+
 /** Merge suggested todos into the session list without overwriting user work. */
 export function mergeTodos(
   existing: Todo.Info[],
@@ -445,20 +486,42 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
             }
           }
 
-          const suggested = Array.isArray(brief.suggested_todos)
+          const skills = brief.available === false
+            ? { available: false, guidance: "", refs: [], problems: [] }
+            : loadBriefSkillGuidance(
+                target,
+                objective || (typeof brief.focus === "string" ? brief.focus : ""),
+              )
+          const baseSuggested = Array.isArray(brief.suggested_todos)
             ? brief.suggested_todos
             : []
-          const shouldSync = brief.available !== false && params.sync_todos !== false
+          const skillTodos = skills.refs.slice(0, 2).map((ref) => ({
+            content: `Review skill ${ref.id}: ${ref.reason}`.slice(0, 180),
+            status: "pending",
+            priority: "high",
+          }))
+          const briefWithKnowledge: IntelBrief = {
+            ...brief,
+            skills,
+            ...(skillTodos.length > 0
+              ? { suggested_todos: [...baseSuggested, ...skillTodos].slice(0, 25) }
+              : {}),
+          }
+          const suggested = Array.isArray(briefWithKnowledge.suggested_todos)
+            ? briefWithKnowledge.suggested_todos
+            : []
+          const shouldSync =
+            briefWithKnowledge.available !== false && params.sync_todos !== false
           const synced = yield* syncSuggestedTodos(
             todo,
             ctx.sessionID,
-            brief,
+            briefWithKnowledge,
             shouldSync,
           )
           const added = synced.added
 
           const payload = {
-            ...brief,
+            ...briefWithKnowledge,
             todos_synced: { added, total: synced.total, enabled: shouldSync },
           }
           return {
