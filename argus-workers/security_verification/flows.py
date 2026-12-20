@@ -821,6 +821,56 @@ def _redact_state(record: dict[str, Any], json_path: str) -> dict[str, Any]:
     return redacted
 
 
+def check_flow_scope(
+    flow: dict[str, Any],
+    *,
+    target: str,
+    guard=None,
+    runner=None,
+) -> str:
+    """Validate a flow and its target scope without sending any request.
+
+    Returns the resolved target base URL. Raises ``FlowValidationError`` for a
+    malformed flow or ``FlowScopeError`` when the target is not authorized.
+    """
+    validate_flow(flow)
+    base = resolve_flow_target(flow, target)
+    resolved_runner = _flow_runner("", runner)
+    allowed = _allowed_targets_from_guard(guard)
+    if guard is None:
+        allowed = [base]
+    _check_flow_target(resolved_runner, base, allowed, guard=guard)
+    return base
+
+
+def approval_requirement(
+    flow: dict[str, Any],
+    *,
+    target: str,
+    engagement_id: str = "",
+    approval: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Report whether a flow needs approval and whether it is already approved."""
+    validate_flow(flow)
+    base = resolve_flow_target(flow, target)
+    if not _state_changing(flow):
+        return {
+            "requires_approval": False,
+            "satisfied": True,
+            "approval": approval,
+            "reason": "flow is read-only",
+            "target": base,
+        }
+    resolved, error = _resolve_approval(flow, base, engagement_id, approval)
+    return {
+        "requires_approval": True,
+        "satisfied": not error,
+        "approval": resolved,
+        "reason": error or "approval recorded",
+        "target": base,
+    }
+
+
 def dry_run_flow(
     flow: dict[str, Any],
     *,
