@@ -159,6 +159,15 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (engagement_id, flag_id)
         );
 
+        CREATE TABLE IF NOT EXISTS investigation_progress_snapshots (
+            engagement_id TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            checks INTEGER NOT NULL DEFAULT 1,
+            stable_since REAL NOT NULL,
+            last_checked REAL NOT NULL,
+            stagnation_announced INTEGER NOT NULL DEFAULT 0
+        );
+
         CREATE INDEX IF NOT EXISTS idx_findings_engagement
             ON findings(engagement_id);
         CREATE INDEX IF NOT EXISTS idx_hypotheses_engagement

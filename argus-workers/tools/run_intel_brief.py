@@ -15,12 +15,15 @@ hypothesis into a verified finding.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 _WORKERS_DIR = str(Path(__file__).resolve().parent.parent)
 if _WORKERS_DIR not in sys.path:
@@ -185,6 +188,412 @@ def _hydrate_tracker_from_local_findings(
             tracker.record_execution(source_tool, success=True)
 
 
+def _endpoint_hierarchy(endpoint: str) -> list[str]:
+    """Return dependency keys from the full endpoint up to its host."""
+    raw = str(endpoint or "").strip()
+    if not raw:
+        return []
+    parsed = urlparse(raw)
+    if not parsed.netloc:
+        parsed = urlparse(f"//{raw}")
+    host = str(parsed.netloc or "").strip()
+    path = str(parsed.path or "").rstrip("/")
+    if not host:
+        return [raw]
+    keys = [raw.rstrip("/")]
+    if path:
+        parts = [part for part in path.split("/") if part]
+        for index in range(len(parts) - 1, 0, -1):
+            key = f"{host}/" + "/".join(parts[:index])
+            if key not in keys:
+                keys.append(key)
+    root = host if not keys or keys[-1] != host else keys[-1]
+    if root not in keys:
+        keys.append(root)
+    return keys
+
+
+def _application_dependency_model(
+    findings: list[dict[str, Any]],
+    hypotheses: list[dict[str, Any]],
+    graph_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a bounded application dependency model from persisted state."""
+    components: dict[str, dict[str, Any]] = {}
+    dependencies: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def add_component(
+        key: str, kind: str, label: str, *, finding_id: str = "", source: str = ""
+    ) -> str:
+        component = components.get(key)
+        if component is None:
+            component = {
+                "id": key,
+                "kind": kind,
+                "label": label,
+                "finding_ids": [],
+                "sources": [],
+            }
+            components[key] = component
+        if finding_id and finding_id not in component["finding_ids"]:
+            component["finding_ids"].append(finding_id)
+        if source and source not in component["sources"]:
+            component["sources"].append(source)
+        return key
+
+    def add_dependency(from_key: str, to_key: str, kind: str, *, finding_id: str = "") -> None:
+        if not from_key or not to_key or from_key == to_key:
+            return
+        edge = dependencies.get((from_key, to_key, kind))
+        if edge is None:
+            edge = {
+                "from": from_key,
+                "to": to_key,
+                "type": kind,
+                "finding_ids": [],
+            }
+            dependencies[(from_key, to_key, kind)] = edge
+        if finding_id and finding_id not in edge["finding_ids"]:
+            edge["finding_ids"].append(finding_id)
+
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        finding_id = str(finding.get("id") or "").strip()
+        endpoint = str(finding.get("endpoint") or finding.get("url") or "").strip()
+        finding_type = str(
+            finding.get("type") or finding.get("finding_type") or "unknown"
+        ).strip()
+        source = str(finding.get("source_tool") or finding.get("tool") or "").strip()
+        type_key = add_component(
+            f"finding_type:{finding_type.lower()}",
+            "finding_type",
+            finding_type,
+            finding_id=finding_id,
+            source=source,
+        )
+        if endpoint:
+            chain = _endpoint_hierarchy(endpoint)
+            endpoint_key = add_component(
+                f"endpoint:{chain[0]}",
+                "endpoint",
+                chain[0],
+                finding_id=finding_id,
+                source=source,
+            )
+            add_dependency(type_key, endpoint_key, "observed_at", finding_id=finding_id)
+            parent = endpoint_key
+            for key in chain[1:]:
+                kind = "host" if "/" not in key else "path"
+                label = key.split("/", 1)[0] if kind == "host" else "/" + key.split("/", 1)[1]
+                component_key = add_component(
+                    f"{kind}:{key}", kind, label, source="endpoint_hierarchy"
+                )
+                add_dependency(parent, component_key, "depends_on", finding_id=finding_id)
+                parent = component_key
+
+    for hypothesis in hypotheses:
+        if not isinstance(hypothesis, dict):
+            continue
+        hypothesis_id = str(
+            hypothesis.get("id") or hypothesis.get("hypothesis_id") or ""
+        ).strip()
+        description = str(hypothesis.get("description") or "").strip()
+        if not hypothesis_id and not description:
+            continue
+        label = description[:160] or hypothesis_id
+        key = add_component(
+            f"hypothesis:{hypothesis_id or label[:40]}",
+            "hypothesis",
+            label,
+            source="hypotheses",
+        )
+        for objective_id in hypothesis.get("suggested_objective_ids") or []:
+            objective = str(objective_id).strip()
+            if not objective:
+                continue
+            objective_key = add_component(
+                f"objective:{objective}",
+                "objective",
+                objective,
+                source="hypotheses",
+            )
+            add_dependency(key, objective_key, "targets")
+
+    graph = graph_context if isinstance(graph_context, dict) else {}
+    for asset in graph.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        canonical = str(asset.get("canonical_key") or asset.get("display_value") or "").strip()
+        if not canonical:
+            continue
+        asset_type = str(asset.get("asset_type") or "asset")
+        key = add_component(
+            f"asset:{asset_type}:{canonical}",
+            asset_type if asset_type in {"host", "subdomain", "ip", "service", "app"} else "asset",
+            canonical,
+            source="graph",
+        )
+        computed = f"endpoint:{canonical}"
+        if computed in components and computed != key:
+            add_dependency(computed, key, "runs_on")
+    for relation in graph.get("asset_relationships") or []:
+        if not isinstance(relation, dict):
+            continue
+        from_value = str(relation.get("from") or "").strip()
+        to_value = str(relation.get("to") or "").strip()
+        if not from_value or not to_value:
+            continue
+        from_key = None
+        to_key = None
+        for component in components.values():
+            if component["label"] == from_value:
+                from_key = component["id"]
+                break
+        for component in components.values():
+            if component["label"] == to_value:
+                to_key = component["id"]
+                break
+        if from_key and to_key:
+            add_dependency(
+                to_key,
+                from_key,
+                str(relation.get("type") or "related"),
+            )
+
+    component_list = sorted(components.values(), key=lambda item: item["id"])
+    edge_list = sorted(
+        dependencies.values(), key=lambda item: (item["from"], item["to"], item["type"])
+    )
+    return {
+        "available": True,
+        "component_count": len(component_list),
+        "dependency_count": len(edge_list),
+        "components": component_list[:120],
+        "dependencies": edge_list[:240],
+    }
+
+
+def _progress_fingerprint(
+    findings: list[dict[str, Any]],
+    ctf: dict[str, Any] | None,
+    hypotheses: list[dict[str, Any]],
+    graph_context: dict[str, Any] | None,
+) -> str:
+    ctf = ctf if isinstance(ctf, dict) else {}
+    graph = graph_context if isinstance(graph_context, dict) else {}
+    payload = {
+        "findings": sorted(
+            [
+                (
+                    str(item.get("id") or item.get("endpoint") or ""),
+                    str(item.get("status") or ""),
+                    bool(item.get("verified")),
+                )
+                for item in findings
+                if isinstance(item, dict)
+            ]
+        ),
+        "ctf": {
+            "objective": ctf.get("objective") or "",
+            "status": ctf.get("status") or "",
+            "flags": sorted(
+                [
+                    (
+                        str(flag.get("flag_id") or ""),
+                        str(flag.get("status") or ""),
+                        str(flag.get("value") or ""),
+                        str(flag.get("evidence_ref") or ""),
+                    )
+                    for flag in ctf.get("flags") or []
+                    if isinstance(flag, dict)
+                ]
+            ),
+        },
+        "hypotheses": sorted(
+            [
+                (
+                    str(item.get("id") or item.get("hypothesis_id") or ""),
+                    str(item.get("description") or ""),
+                    str(item.get("status") or ""),
+                )
+                for item in hypotheses
+                if isinstance(item, dict)
+            ]
+        ),
+        "assets": sorted(
+            [
+                str(asset.get("canonical_key") or asset.get("display_value") or "")
+                for asset in graph.get("assets") or []
+                if isinstance(asset, dict)
+            ]
+        ),
+        "graph_hypotheses": sorted(
+            [
+                str(item.get("hypothesis_id") or item.get("description") or "")
+                for item in graph.get("hypotheses") or []
+                if isinstance(item, dict)
+            ]
+        ),
+    }
+    material = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]
+
+
+def _stagnation_threshold() -> float:
+    raw = (os.getenv("ARGUS_STAGNATION_REVIEW_SECONDS") or "").strip()
+    if not raw:
+        return 300.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 300.0
+
+
+def update_brief_stagnation(
+    engagement_id: str,
+    fingerprint: str,
+    *,
+    db_path: Path | str | None = None,
+    now_ts: float | None = None,
+    review_seconds: float | None = None,
+    min_checks: int = 3,
+) -> dict[str, Any]:
+    """Record one brief fingerprint and return whether progress has stalled."""
+    engagement_id = str(engagement_id or "").strip()
+    if not engagement_id or not fingerprint:
+        return {"tracked": False, "detected": False, "checks": 0}
+    now = float(time.time() if now_ts is None else now_ts)
+    threshold = _stagnation_threshold() if review_seconds is None else max(0.0, float(review_seconds))
+    if db_path is None and not _postgres_mode():
+        path = _default_db_path()
+    elif db_path is None:
+        path = None
+    else:
+        path = Path(db_path)
+    if db_path is not None and not path.exists():
+        return {"tracked": False, "detected": False, "checks": 0}
+    try:
+        if path is None:
+            from database.connection import db_cursor
+
+            with db_cursor(commit=True) as (_conn, cursor):
+                cursor.execute(
+                    """SELECT fingerprint, checks, stable_since, stagnation_announced
+                       FROM investigation_progress_snapshots WHERE engagement_id = %s""",
+                    (engagement_id,),
+                )
+                row = cursor.fetchone()
+                if row is None or str(row[0]) != fingerprint:
+                    checks = 1
+                    stable_since = now
+                    detected = False
+                    announced = 0
+                    new_event = False
+                    cursor.execute(
+                        """INSERT INTO investigation_progress_snapshots
+                           (engagement_id, fingerprint, checks, stable_since, last_checked, stagnation_announced)
+                           VALUES (%s, %s, %s, %s, %s, %s)
+                           ON CONFLICT(engagement_id) DO UPDATE SET
+                               fingerprint=EXCLUDED.fingerprint,
+                               checks=EXCLUDED.checks,
+                               stable_since=EXCLUDED.stable_since,
+                               last_checked=EXCLUDED.last_checked,
+                               stagnation_announced=EXCLUDED.stagnation_announced""",
+                        (engagement_id, fingerprint, checks, stable_since, now, 0),
+                    )
+                else:
+                    checks = int(row[1] or 0) + 1
+                    stable_since = float(row[2] or now)
+                    already = int(row[3] or 0)
+                    detected = checks >= int(min_checks) and (now - stable_since) >= threshold
+                    new_event = detected and not already
+                    announced = 1 if (detected or already) else 0
+                    cursor.execute(
+                        """UPDATE investigation_progress_snapshots
+                           SET checks=%s, last_checked=%s, stagnation_announced=%s
+                           WHERE engagement_id=%s""",
+                        (checks, now, announced, engagement_id),
+                    )
+        else:
+            from database.sqlite_backend import _ensure_tables
+
+            if not path.exists():
+                return {"tracked": False, "detected": False, "checks": 0}
+            conn = sqlite3.connect(str(path))
+            conn.row_factory = sqlite3.Row
+            try:
+                _ensure_tables(conn)
+                row = conn.execute(
+                    """SELECT fingerprint, checks, stable_since, stagnation_announced
+                       FROM investigation_progress_snapshots WHERE engagement_id = ?""",
+                    (engagement_id,),
+                ).fetchone()
+                if row is None or str(row["fingerprint"]) != fingerprint:
+                    checks = 1
+                    stable_since = now
+                    detected = False
+                    announced = 0
+                    new_event = False
+                    conn.execute(
+                        """INSERT INTO investigation_progress_snapshots
+                           (engagement_id, fingerprint, checks, stable_since, last_checked, stagnation_announced)
+                           VALUES (?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(engagement_id) DO UPDATE SET
+                               fingerprint=excluded.fingerprint,
+                               checks=excluded.checks,
+                               stable_since=excluded.stable_since,
+                               last_checked=excluded.last_checked,
+                               stagnation_announced=excluded.stagnation_announced""",
+                        (engagement_id, fingerprint, checks, stable_since, now, 0),
+                    )
+                else:
+                    checks = int(row["checks"] or 0) + 1
+                    stable_since = float(row["stable_since"] or now)
+                    already = int(row["stagnation_announced"] or 0)
+                    detected = checks >= int(min_checks) and (now - stable_since) >= threshold
+                    new_event = detected and not already
+                    announced = 1 if (detected or already) else 0
+                    conn.execute(
+                        """UPDATE investigation_progress_snapshots
+                           SET checks=?, last_checked=?, stagnation_announced=?
+                           WHERE engagement_id=?""",
+                        (checks, now, announced, engagement_id),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        stable_seconds = round(max(0.0, now - stable_since), 3)
+        reason = ""
+        suggestion = ""
+        if detected:
+            reason = (
+                f"no new findings, flag states, assets or hypotheses for {int(stable_seconds)}s "
+                f"across {checks} brief checks"
+            )
+            suggestion = (
+                "Change strategy: test a different endpoint, identity or parameter, "
+                "mark the blocked lead, and move to another hypothesis."
+            )
+        return {
+            "tracked": True,
+            "detected": detected,
+            "new_event": new_event,
+            "checks": checks,
+            "stable_seconds": stable_seconds,
+            "threshold_seconds": threshold,
+            "reason": reason,
+            "suggestion": suggestion,
+        }
+    except Exception as exc:  # noqa: BLE001 - stagnation is advisory
+        return {
+            "tracked": False,
+            "detected": False,
+            "checks": 0,
+            "reason": f"stagnation tracker unavailable: {str(exc)[:160]}",
+        }
+
+
 def _hydrate_graph_from_local_findings(
     runtime: Any, findings: list[dict[str, Any]]
 ) -> None:
@@ -215,6 +624,17 @@ def _hydrate_graph_from_local_findings(
                     source=source_tool or "local_findings",
                     evidence_ref=refs[0] if refs else "",
                 )
+                chain = _endpoint_hierarchy(endpoint)
+                if len(chain) >= 2:
+                    parent = chain[1]
+                    activator.record_asset_relationship(
+                        parent,
+                        "host" if "/" not in parent else "path",
+                        endpoint,
+                        "endpoint",
+                        relationship="contains",
+                        evidence_ref=refs[0] if refs else "",
+                    )
             except Exception:
                 pass
         try:
@@ -447,6 +867,7 @@ def _suggested_todos(
     planner_todos: list[dict[str, str]],
     ctf: dict[str, Any] | None = None,
     spec_recall: dict[str, Any] | None = None,
+    stagnation: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     todos: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -487,6 +908,16 @@ def _suggested_todos(
             label = objective_text or category or experience_id
             if label:
                 add(f"Apply SPEC experience {label} ({experience_id})", "high")
+
+    if isinstance(stagnation, dict) and stagnation.get("detected"):
+        add(
+            "Strategy change: "
+            + str(
+                stagnation.get("suggestion")
+                or "try a different approach and mark the blocked lead"
+            ),
+            "high",
+        )
 
     for hypothesis in hypotheses:
         if not isinstance(hypothesis, dict):
@@ -737,6 +1168,17 @@ def build_brief(
         ctf=bool(ctf_block.get("tracked")),
         db_path=explicit_db_path,
     )
+    application_model = _application_dependency_model(
+        findings, local_hypotheses, graph_context
+    )
+    fingerprint = _progress_fingerprint(
+        findings, ctf_block, local_hypotheses, graph_context
+    )
+    stagnation_block = update_brief_stagnation(
+        engagement_id,
+        fingerprint,
+        db_path=explicit_db_path,
+    )
 
     planner_todos = _planner_todos(runtime, engagement_id)
     suggested = _suggested_todos(
@@ -745,6 +1187,7 @@ def build_brief(
         planner_todos=planner_todos,
         ctf=ctf_block,
         spec_recall=spec_recall_block,
+        stagnation=stagnation_block,
     )
 
     graph_block: dict[str, Any] = {
@@ -800,6 +1243,8 @@ def build_brief(
         "graph": graph_block,
         "ctf": ctf_block,
         "spec_recall": spec_recall_block,
+        "application_model": application_model,
+        "stagnation": stagnation_block,
         "planner_todos": planner_todos[:10],
         "suggested_todos": suggested,
         "local_findings_count": len(findings),
