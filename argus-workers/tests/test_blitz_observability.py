@@ -265,6 +265,31 @@ def test_secrets_are_redacted_before_persistence_and_in_artifacts(tmp_path):
             assert secret not in text
 
 
+def test_redaction_failure_omits_payload_and_refuses_persistence(monkeypatch, tmp_path):
+    import agent.blitz.telemetry as telemetry_module
+
+    def broken(value):
+        raise RuntimeError("redactor unavailable")
+
+    monkeypatch.setattr(telemetry_module, "_redact_value", broken)
+    telemetry, journal = _telemetry(tmp_path)
+    event = telemetry.record(
+        "tool_execution_failed",
+        agent_id="a1",
+        tool="httpx",
+        error="Authorization: Bearer topsecretvalue123",
+        token="tok_secret_value",
+        headers={"Authorization": "Bearer supersecretvalue"},
+    )
+    assert event.get("redaction_failed") is True
+    serialized = json.dumps(telemetry.events())
+    for secret in ("topsecretvalue123", "tok_secret_value", "supersecretvalue"):
+        assert secret not in serialized
+    assert telemetry.persisted_count == 0
+    assert telemetry.redaction_failed_count == 1
+    assert journal.events(ENG, event_types=["blitz_event"]) == []
+
+
 def test_timeline_never_claims_durable_persistence_when_disabled(tmp_path):
     telemetry = BlitzTelemetry(ENG, PHASE, persist=False)
     telemetry.record("blitz_started", target="https://target.test")

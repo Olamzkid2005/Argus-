@@ -264,8 +264,9 @@ def _decision(
     findings=None,
     complete: bool = False,
     summary: str = "",
+    hypotheses=None,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "reasoning": "deterministic fixture decision",
         "action": action,
         "findings": findings or [],
@@ -273,6 +274,9 @@ def _decision(
         "complete": complete,
         "summary": summary,
     }
+    if hypotheses is not None:
+        payload["hypotheses"] = hypotheses
+    return payload
 
 
 def build_catalogue() -> tuple[dict[str, Any], ...]:
@@ -448,8 +452,16 @@ def run_acceptance(
                     }
                 )
             clock.advance(20)
+            exec_id = _execution_id_from_prompt(user)
             return _decision(
                 complete=True,
+                hypotheses=[
+                    {
+                        "claim": "Public documentation exposes sensitive metadata",
+                        "status": "ruled_out",
+                        "evidence_refs": [exec_id] if exec_id else [],
+                    }
+                ],
                 summary="Two distinct probes found no issue; objective settled with evidence.",
             )
 

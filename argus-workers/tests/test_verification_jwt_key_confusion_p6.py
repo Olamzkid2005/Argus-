@@ -216,6 +216,58 @@ def test_unexpected_subject_returned_is_not_confirmed():
     assert promoted["status"] != "CONFIRMED"
 
 
+def test_success_without_identity_information_is_inconclusive():
+    with serve(jwt_key_confusion_handler("no_identity")) as base:
+        outcome = _reproduce(
+            _engine(), jwt_key_confusion_finding(f"{base}/admin"), base
+        )
+
+    assert outcome["reproduced"] is None
+    assert outcome["inconclusive"] is True
+    assert outcome["proof_status"] == ProofStatus.INCONCLUSIVE.value
+    assert outcome["evidence"]["forged_accepted"] is True
+    assert outcome["evidence"]["identity_confirmed"] is False
+    assert outcome["evidence"]["ambiguous_acceptance"] is True
+    assert "ambiguous" in outcome["reason"].lower()
+    promoted = _promote(outcome)
+    assert promoted["status"] != "CONFIRMED"
+
+
+def test_redirect_response_is_not_treated_as_acceptance():
+    with serve(jwt_key_confusion_handler("redirect")) as base:
+        outcome = _reproduce(
+            _engine(), jwt_key_confusion_finding(f"{base}/admin"), base
+        )
+
+    assert outcome["reproduced"] is None
+    assert outcome["inconclusive"] is True
+    assert outcome["proof_status"] == ProofStatus.INCONCLUSIVE.value
+    assert outcome["evidence"]["forged_accepted"] is False
+    assert outcome["evidence"]["forged_redirect"] is True
+    assert outcome["evidence"]["response"]["status"] == 302
+    promoted = _promote(outcome)
+    assert promoted["status"] != "CONFIRMED"
+
+
+def test_symmetric_secret_does_not_satisfy_public_key_prerequisite():
+    with serve(jwt_key_confusion_handler("vulnerable")) as base:
+        finding = jwt_key_confusion_finding(
+            f"{base}/admin",
+            evidence={
+                "token": asymmetric_jwt(),
+                "hmac_secret": "shared-secret",
+                "signing_secret": "shared-secret",
+            },
+        )
+        outcome = _reproduce(_engine(), finding, base)
+
+    assert outcome["supported"] is False
+    assert outcome["reproduced"] is None
+    assert outcome["proof_status"] == ProofStatus.UNSUPPORTED.value
+    assert outcome["evidence"]["unsupported_type"] == "jwt_missing_public_key"
+    assert "public-key" in outcome["reason"].lower()
+
+
 def test_missing_public_key_evidence_is_unsupported():
     with serve(jwt_key_confusion_handler("vulnerable")) as base:
         finding = jwt_key_confusion_finding(

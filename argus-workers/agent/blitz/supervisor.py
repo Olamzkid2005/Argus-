@@ -14,7 +14,9 @@ phase.
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
+import inspect
 import threading
 import time
 from collections.abc import Callable
@@ -38,7 +40,11 @@ from .models import (
     BlitzPlanError,
     UsageMeter,
 )
-from .objectives import ObjectiveTracker, submit_verified_experiences
+from .objectives import (
+    ObjectiveTracker,
+    apply_verification_result,
+    submit_verified_experiences,
+)
 from .planner import BlitzPlanner, PhaseContext
 from .synthesis import synthesize
 from .telemetry import BlitzTelemetry
@@ -117,6 +123,11 @@ class PhaseSupervisor:
     clock: Callable[[], float] | None = None
     #: Optional shared progress evaluator.
     governor: ProgressEvaluator | None = None
+    #: Independent verifier (sync or async) called before SPEC submission.
+    #: Its result is the only path that can attach verification proof.
+    finding_verifier: Callable[[dict[str, Any], str], Any] | None = None
+    #: Bound on findings sent to the independent verifier per phase.
+    max_findings_to_verify: int = 10
 
     _planner: BlitzPlanner | None = None
     _state: _RunState = field(default_factory=_RunState)
@@ -126,6 +137,7 @@ class PhaseSupervisor:
     _explicit_telemetry: bool = False
     _eligibility: Any = None
     _selector: ToolSelector | None = None
+    _objective_eligibility: dict[str, Any] = field(default_factory=dict)
     _objectives: ObjectiveTracker = field(default_factory=ObjectiveTracker)
     _limits_reached: list[str] = field(default_factory=list)
     _stalled_handled: set[str] = field(default_factory=set)
@@ -328,6 +340,16 @@ class PhaseSupervisor:
         if self.usage is not None:
             self.usage.record(input_tokens, output_tokens)
 
+    def _eligibility_for(self, spec: BlitzAgentSpec) -> Any:
+        """Compute objective-specific eligibility within the phase ceiling."""
+        if self._selector is None:
+            return self._eligibility
+        eligibility = self._selector.build_for_objective(
+            spec.objective, role=spec.role
+        )
+        self._objective_eligibility[spec.id] = eligibility
+        return eligibility
+
     def _run_agent(
         self,
         spec: BlitzAgentSpec,
@@ -343,6 +365,7 @@ class PhaseSupervisor:
         )
         with self._started_lock:
             self._started_agents.add(spec.id)
+        eligibility = self._eligibility_for(spec)
         agent = BlitzSubAgent(
             spec=spec,
             phase=self.phase,
@@ -360,8 +383,8 @@ class PhaseSupervisor:
             telemetry=self._telemetry,
             governor=self._governor,
             eligible_tools=(
-                frozenset(self._eligibility.eligible_tools)
-                if self._eligibility is not None
+                frozenset(eligibility.eligible_tools)
+                if eligibility is not None
                 else None
             ),
             clock=self.clock,
@@ -369,10 +392,11 @@ class PhaseSupervisor:
         )
         return agent.run()
 
-    def _monitor_active(self, specs: list[BlitzAgentSpec], wave: int) -> None:
-        """Emit review/intervention signals for active agents from recorded progress."""
+    def _monitor_active(self, specs: list[BlitzAgentSpec], wave: int) -> list[str]:
+        """Emit review/intervention signals; return agents intervened now."""
         with self._started_lock:
             started = set(self._started_agents)
+        intervened: list[str] = []
         for spec in specs:
             if spec.id not in started:
                 continue
@@ -401,6 +425,8 @@ class PhaseSupervisor:
                     last_signal=self._governor.last_signal(spec.id),
                 )
                 self._governor.request_stop(spec.id, "stagnation")
+                intervened.append(spec.id)
+        return intervened
 
     def _terminate_task_processes(self, spec_ids: list[str]) -> None:
         """Terminate task-scoped tool processes that outlived the stop grace."""
@@ -419,6 +445,21 @@ class PhaseSupervisor:
                     pass
         except Exception:  # noqa: BLE001
             pass
+
+    def _task_processes_active(self, spec_id: str) -> list[int]:
+        """Return live pids still owned by one agent task."""
+        if not self.engagement_id or not spec_id:
+            return []
+        try:
+            from tools.process_ownership import get_process_registry
+
+            return list(
+                get_process_registry().active_for_task(
+                    self.engagement_id, f"blitz:{self.phase}", spec_id
+                )
+            )
+        except Exception:  # noqa: BLE001 - registry may be unavailable
+            return []
 
     def _run_level(
         self,
@@ -443,6 +484,8 @@ class PhaseSupervisor:
         pending = set(futures)
         stop_reason = ""
         stop_started_real = 0.0
+        stagnation_stop_started: dict[str, float] = {}
+        stagnation_terminated: set[str] = set()
         try:
             while pending:
                 now_real = time.monotonic()
@@ -472,10 +515,33 @@ class PhaseSupervisor:
                 # Progress monitoring: review then intervene. The agent itself
                 # also checks the same thresholds at every safe boundary, so
                 # the result does not depend on poll timing.
-                self._monitor_active(
-                    [spec for future, spec in futures.items() if future not in done],
-                    wave,
-                )
+                active_specs = [
+                    spec for future, spec in futures.items() if future not in done
+                ]
+                intervened = self._monitor_active(active_specs, wave)
+                monitor_now = time.monotonic()
+                for agent_id in intervened:
+                    stagnation_stop_started.setdefault(agent_id, monitor_now)
+                for spec in active_specs:
+                    if spec.id in stagnation_terminated:
+                        continue
+                    if self._governor.stop_reason(spec.id) != "stagnation":
+                        continue
+                    stop_started = stagnation_stop_started.setdefault(
+                        spec.id, monitor_now
+                    )
+                    # Preserve the grace period before targeted termination.
+                    if (monitor_now - stop_started) < stop_grace_seconds:
+                        continue
+                    self._terminate_task_processes([spec.id])
+                    stagnation_terminated.add(spec.id)
+                    self._emit(
+                        "stagnation_process_terminated",
+                        agent_id=spec.id,
+                        wave=wave,
+                        reason="stagnation grace period elapsed",
+                        active_processes=self._task_processes_active(spec.id),
+                    )
                 if stop_reason and (now_real - stop_started_real) >= stop_grace_seconds:
                     break
                 if stop_reason:
@@ -550,6 +616,7 @@ class PhaseSupervisor:
         previous = self._eligibility
         eligibility = self._selector.build(objective="updated after discoveries")
         self._eligibility = eligibility
+        self._objective_eligibility.clear()
         self._emit(
             "tool_relevance_reconsidered",
             wave=wave,
@@ -650,6 +717,28 @@ class PhaseSupervisor:
             self._stalled_handled.add(agent_id)
             previous_spec = specs_by_id.get(agent_id)
             if previous_spec is None:
+                continue
+            # A replacement must not start while the stalled agent's process
+            # tree is still alive. Terminate it again, then refuse to replan
+            # if any owned pid remains.
+            active_processes = self._task_processes_active(agent_id)
+            if active_processes:
+                self._terminate_task_processes([agent_id])
+                active_processes = self._task_processes_active(agent_id)
+            if active_processes:
+                message = (
+                    f"replacement for {agent_id} blocked: previous task "
+                    f"processes are still running ({active_processes})"
+                )
+                self._emit(
+                    "replan_blocked",
+                    agent_id=agent_id,
+                    wave=wave,
+                    reason=message,
+                    active_processes=active_processes,
+                )
+                result.errors.append(message)
+                self._objectives.mark_unresolved(agent_id, message)
                 continue
             root = self._lineage.get(agent_id, agent_id)
             attempts = self._replan_attempts.setdefault(root, [])
@@ -839,6 +928,89 @@ class PhaseSupervisor:
                     **base,
                 )
 
+    @staticmethod
+    def _run_awaitable(awaitable: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(awaitable)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, awaitable).result()
+
+    def _verify_findings(self, result: BlitzPhaseResult) -> None:
+        """Attach independently verified proof before SPEC submission.
+
+        Model-supplied proof fields are stripped at finding acceptance. Only
+        the trusted verifier result can flow proof back into a finding, and
+        only a persisted reproduced result with contract provenance is used.
+        """
+        verifier = self.finding_verifier
+        if verifier is None or not result.findings:
+            return
+        limit = max(int(self.max_findings_to_verify), 0)
+        if limit <= 0:
+            return
+        changed = False
+        for finding in result.findings[:limit]:
+            if not isinstance(finding, dict):
+                continue
+            if (
+                str(finding.get("proof_status") or "").strip().lower() == "reproduced"
+                and str(finding.get("verification_result_id") or "").strip()
+                and str(finding.get("verification_contract_id") or "").strip()
+            ):
+                continue
+            try:
+                outcome = verifier(dict(finding), self.engagement_id)
+                if inspect.isawaitable(outcome):
+                    outcome = self._run_awaitable(outcome)
+            except Exception as exc:  # noqa: BLE001 - verification never breaks run
+                self._emit(
+                    "verification_failed",
+                    agent_id=str(finding.get("source_agent") or ""),
+                    title=str(finding.get("title") or "")[:120],
+                    reason=f"verifier failed: {exc}"[:300],
+                )
+                continue
+            verification: Any = None
+            if isinstance(outcome, dict):
+                nested = outcome.get("verification")
+                verification = nested if isinstance(nested, dict) else outcome
+            if not apply_verification_result(finding, verification or {}):
+                continue
+            changed = True
+            evidence_refs = list(
+                finding.get("proof_evidence_refs")
+                or finding.get("evidence_refs")
+                or ()
+            )
+            self._emit(
+                "verification_recorded",
+                agent_id=str(finding.get("source_agent") or ""),
+                execution_id=str(evidence_refs[0]) if evidence_refs else "",
+                evidence_refs=evidence_refs,
+                result="reproduced",
+                proof_status="reproduced",
+                verification_result_id=str(
+                    finding.get("verification_result_id") or ""
+                ),
+                verification_contract_id=str(
+                    finding.get("verification_contract_id") or ""
+                ),
+                verifier_id=str(finding.get("verifier_id") or ""),
+                title=str(finding.get("title") or "")[:120],
+            )
+        if changed and isinstance(result.synthesis, dict):
+            confirmed = sum(
+                1
+                for finding in result.findings
+                if str(finding.get("proof_status") or "").lower() == "reproduced"
+                or str(finding.get("verification_status") or "").lower()
+                == "confirmed"
+            )
+            result.synthesis["confirmed"] = confirmed
+            result.synthesis["suspected"] = max(len(result.findings) - confirmed, 0)
+
     def _finish(
         self,
         result: BlitzPhaseResult,
@@ -848,6 +1020,7 @@ class PhaseSupervisor:
         reason: str = "",
     ) -> BlitzPhaseResult:
         result.duration_ms = int((time.time() - started) * 1000)
+        self._verify_findings(result)
         self._emit_objective_events(result)
         result.objectives = self._objectives.as_list()
         result.limits_reached = list(self._limits_reached)
@@ -1126,7 +1299,6 @@ class PhaseSupervisor:
                 reason=(plan.reasoning or "delegation requested")[:400],
             )
             spawned.update(a.id for a in newly_spawned)
-            eligible_set = set(self._eligibility.eligible_tools)
             for spec in newly_spawned:
                 agent_wave[spec.id] = wave
                 specs_by_id[spec.id] = spec
@@ -1139,16 +1311,25 @@ class PhaseSupervisor:
                 self._governor.register_agent(
                     spec.id, objective=spec.objective, now=self._clock()
                 )
+                spec_eligibility = self._eligibility_for(spec)
+                spec_eligible_set = set(
+                    getattr(spec_eligibility, "eligible_tools", ()) or ()
+                )
                 assigned = spec.tools or tuple(catalogue)[:40]
+                self._emit(
+                    "objective_tool_eligibility",
+                    agent_id=spec.id,
+                    **spec_eligibility.as_dict(),
+                )
                 self._emit(
                     "agent_created",
                     agent_id=spec.id,
                     wave=wave,
                     role=spec.role,
                     objective=spec.objective[:300],
-                    eligible_tools=[name for name in assigned if name in eligible_set],
-                    ineligible_tools=[name for name in assigned if name not in eligible_set],
-                    tools=[name for name in assigned if name in eligible_set],
+                    eligible_tools=[name for name in assigned if name in spec_eligible_set],
+                    ineligible_tools=[name for name in assigned if name not in spec_eligible_set],
+                    tools=[name for name in assigned if name in spec_eligible_set],
                 )
 
             wave_reports: list[BlitzAgentReport] = [

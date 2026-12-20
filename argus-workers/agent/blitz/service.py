@@ -138,6 +138,13 @@ def _scope_validator(engagement_id: str):
     return scope_validator_for_engagement(engagement_id)
 
 
+def _verify_finding_for_blitz(finding: dict[str, Any], engagement_id: str):
+    """Independent verification hook used before SPEC submission."""
+    from tools.finding_verifier import verify_finding
+
+    return verify_finding(finding, engagement_id)
+
+
 def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
     """Execute one phase through the adaptive supervisor.
 
@@ -302,6 +309,7 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
         cache_mode=params.get("cache_mode"),
         telemetry=telemetry,
         artifact_dir=artifact_dir,
+        finding_verifier=_verify_finding_for_blitz,
     )
     try:
         result: BlitzPhaseResult = supervisor.run()

@@ -106,6 +106,71 @@ def _is_policy_failure(message: str) -> bool:
     )
 
 
+def _has_attributable_evidence(refs: Any) -> bool:
+    return any(
+        str(ref).strip() and not str(ref).startswith("unattributed-")
+        for ref in refs or ()
+    )
+
+
+def apply_verification_result(
+    finding: dict[str, Any], verification: dict[str, Any]
+) -> bool:
+    """Attach an independently trusted verification result to a finding.
+
+    Only a persisted ``reproduced`` proof with a verification result id and
+    contract id is accepted. The helper never reads model-supplied proof and
+    never promotes a finding without the verifier's provenance fields.
+    """
+    if not isinstance(finding, dict) or not isinstance(verification, dict):
+        return False
+    proof_status = str(verification.get("proof_status") or "").strip().lower()
+    result_id = str(verification.get("verification_result_id") or "").strip()
+    contract_id = str(verification.get("verification_contract_id") or "").strip()
+    if proof_status != "reproduced" or not result_id or not contract_id:
+        return False
+    trusted = {
+        "proof_status": "reproduced",
+        "verification_result_id": result_id,
+        "verification_contract_id": contract_id,
+    }
+    for key in (
+        "verification_contract_version",
+        "verifier_id",
+        "verifier_version",
+        "verification_timestamp",
+    ):
+        value = verification.get(key)
+        if value not in (None, ""):
+            trusted[key] = str(value)
+    if verification.get("real_http") is not None:
+        trusted["real_http"] = bool(verification.get("real_http"))
+    evidence_refs = [
+        str(ref)
+        for ref in verification.get("proof_evidence_refs")
+        or verification.get("evidence_refs")
+        or ()
+        if str(ref).strip()
+    ]
+    if evidence_refs:
+        trusted["proof_evidence_refs"] = evidence_refs
+    control_refs = [
+        str(ref)
+        for ref in verification.get("proof_control_refs")
+        or verification.get("control_refs")
+        or ()
+        if str(ref).strip()
+    ]
+    if control_refs:
+        trusted["proof_control_refs"] = control_refs
+    finding.update(trusted)
+    finding["verification_status"] = "confirmed"
+    evidence = dict(finding.get("evidence")) if isinstance(finding.get("evidence"), dict) else {}
+    evidence.update(trusted)
+    finding["evidence"] = evidence
+    return True
+
+
 class ObjectiveTracker:
     """Tracks explicit objective state from validated plans and reports."""
 
@@ -250,16 +315,52 @@ class ObjectiveTracker:
             record.status = INCOMPLETE
             record.completion_reason = "partial: tool or token budget ended before the objective settled"
         elif status == "completed":
-            if successes and (record.evidence_refs or record.endpoints or record.findings):
-                # A negative test with real, attributed execution evidence can
-                # settle an objective; an agent with no execution cannot.
+            attributable_success = any(
+                getattr(item, "success", False)
+                and str(getattr(item, "execution_id", "") or "").strip()
+                and not str(getattr(item, "execution_id", "")).startswith(
+                    "unattributed-"
+                )
+                for item in executions
+            )
+            grounded_findings = [
+                finding
+                for finding in record.findings
+                if _has_attributable_evidence(
+                    finding.get("evidence_refs")
+                    or getattr(report, "evidence_refs", ())
+                )
+            ]
+            grounded_test_results = [
+                item
+                for item in record.tested_hypotheses + record.ruled_out_hypotheses
+                if _has_attributable_evidence(item.get("evidence_refs"))
+            ]
+            objective_result = bool(
+                record.endpoints
+                or record.assets
+                or grounded_findings
+                or grounded_test_results
+                or record.verification_outcomes
+            )
+            if attributable_success and objective_result:
+                # Completion needs an objective-specific result backed by an
+                # attributable execution: a finding, endpoint/asset, tested
+                # hypothesis, meaningful negative result or verification.
                 record.status = COMPLETED
-                record.completion_reason = "settled with execution evidence"
-            elif successes and not record.evidence_refs:
+                record.completion_reason = "settled with objective-specific evidence"
+            elif successes and not attributable_success:
                 # Agent executed a successful tool, but the platform did not
                 # get a resolvable execution id: do not mark it clean.
                 record.status = INCOMPLETE
                 record.completion_reason = "no attributable execution evidence"
+            elif successes:
+                # A successful execution proves a tool ran, not that the
+                # objective was settled. Keep it incomplete.
+                record.status = INCOMPLETE
+                record.completion_reason = (
+                    "execution recorded without an objective-specific result"
+                )
             else:
                 record.status = UNTESTED
                 record.completion_reason = "no evidence-producing execution recorded"

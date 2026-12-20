@@ -19,6 +19,7 @@ running every tool.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -63,6 +64,62 @@ DISCOVERY_CAPABILITY_TRIGGERS: dict[str, tuple[str, ...]] = {
     "secret": ("secret_detection", "finding_verification"),
     "upload": ("finding_verification",),
 }
+
+#: Objective text markers mapped to discovery kinds. Objective-specific
+#: eligibility narrows the phase capability set; it never widens it beyond the
+#: phase's declared capabilities or reconsidered discoveries.
+_OBJECTIVE_KIND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "auth_endpoint",
+        re.compile(
+            r"\b(?:auth|authentication|authorization|login|signin|sign-in|"
+            r"jwt|token|session|oauth|sso|credential|credentials)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "api_endpoint",
+        re.compile(
+            r"\b(?:api|apis|rest|swagger|openapi|route|routes)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("graphql", re.compile(r"\bgraphql\b", re.IGNORECASE)),
+    (
+        "parameter",
+        re.compile(
+            r"\b(?:parameter|parameters|input|query|payload|inject|injection|"
+            r"sqli|xss|ssrf|template)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "secret",
+        re.compile(
+            r"\b(?:secret|secrets|credential|credentials|api[ _]key)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("upload", re.compile(r"\bupload(?:s|ing)?\b", re.IGNORECASE)),
+    (
+        "technology",
+        re.compile(
+            r"\b(?:technology|technologies|fingerprint|version)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "new_service",
+        re.compile(
+            r"\b(?:service|services|port|ports|host|hosts|subdomain|subdomains)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_VERIFICATION_OBJECTIVE_PATTERN = re.compile(
+    r"\b(?:verify|verification|confirm|reproduce|reproduc\w*|exploit|validate)\b",
+    re.IGNORECASE,
+)
 
 _AUTH_MARKERS = (
     "/login",
@@ -191,12 +248,67 @@ class ToolSelector:
         relevant |= self.extra_capabilities
         return tuple(sorted(relevant))
 
+    @staticmethod
+    def _objective_capabilities(objective: str, role: str = "") -> set[str]:
+        text = f"{objective or ''} {role or ''}".strip()
+        if not text:
+            return set()
+        kinds = {
+            kind
+            for kind, pattern in _OBJECTIVE_KIND_PATTERNS
+            if pattern.search(text)
+        }
+        capabilities: set[str] = set()
+        for kind in kinds:
+            capabilities.update(DISCOVERY_CAPABILITY_TRIGGERS.get(kind, ()))
+        if _VERIFICATION_OBJECTIVE_PATTERN.search(text):
+            capabilities.add("finding_verification")
+        return capabilities
+
+    def build_for_objective(
+        self, objective: str, *, role: str = ""
+    ) -> ToolEligibility:
+        """Eligibility narrowed to the capabilities one objective needs.
+
+        The phase capability set (plus reconsidered discoveries) stays the
+        ceiling. An objective-specific capability only filters it; base helper
+        capabilities remain available so an agent can still probe the target.
+        """
+        if not self.capabilities:
+            return self.build(objective=objective)
+        phase_relevant = self._relevant_capabilities()
+        strict_phase = set(self.capabilities) | set(self.extra_capabilities)
+        inferred = self._objective_capabilities(objective, role)
+        if inferred:
+            selected = set(BASE_HELPER_CAPABILITIES) | (inferred & strict_phase)
+            basis = "objective_capability_intersection"
+        else:
+            selected = set(phase_relevant)
+            basis = "capability_intersection"
+        return self._build_with_relevant(
+            tuple(sorted(selected)),
+            objective=objective,
+            basis=basis,
+        )
+
     def build(self, *, objective: str = "") -> ToolEligibility:
         relevant = self._relevant_capabilities()
+        return self._build_with_relevant(
+            relevant,
+            objective=objective,
+            basis=(
+                "phase_catalogue_no_capability_filter"
+                if not self.capabilities
+                else "capability_intersection"
+            ),
+        )
+
+    def _build_with_relevant(
+        self, relevant: tuple[str, ...], *, objective: str, basis: str
+    ) -> ToolEligibility:
         available = list(self.available_tools)
         if not self.capabilities:
             eligible = list(available)
-            basis = "phase_catalogue_no_capability_filter"
             skipped: list[dict[str, str]] = []
         else:
             eligible = []
@@ -224,8 +336,6 @@ class ToolSelector:
                             + ",".join(sorted(caps)),
                         }
                     )
-            basis = "capability_intersection"
-        eligible_set = set(eligible)
         missing: list[dict[str, str]] = []
         if self.capabilities:
             relevant_set = set(relevant)

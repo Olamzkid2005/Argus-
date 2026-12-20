@@ -1057,8 +1057,8 @@
         "max_requests": 4,
         "max_redirects": 2
       },
-      "positive_oracle": "the HS256 token forged from the asymmetrically signed JWT with the published public key as the HMAC secret is accepted while the invalid-key control token is denied and the response does not identify an unexpected subject",
-      "negative_oracle": "the forged token is denied (not reproduced), both the forged token and the invalid-key control token are accepted (inconclusive: signatures are not enforced), or the response identifies an unexpected subject (not confirmed)",
+      "positive_oracle": "the HS256 token forged from the asymmetrically signed JWT with the explicit public-key material as the HMAC secret receives a 2xx response that identifies the expected subject, while the invalid-key control token is denied; symmetric hmac_secret/signing_secret values are not public-key material",
+      "negative_oracle": "the forged token is denied (not reproduced), both the forged token and the invalid-key control token are accepted (inconclusive: signatures are not enforced), the response identifies an unexpected subject (not confirmed), or a 2xx/redirect response does not confirm the expected subject identity (inconclusive)",
       "required_evidence": [
         "request",
         "response",
@@ -1067,7 +1067,8 @@
         "public_key_fingerprint",
         "declared_token_fingerprint",
         "forged_accepted",
-        "control_accepted"
+        "control_accepted",
+        "identity_confirmed"
       ],
       "required_controls": [
         "invalid-key-hs256-token"
@@ -1084,6 +1085,8 @@
         "http_error_response": "inconclusive",
         "forged_accepted_control_denied_expected_subject": "reproduced",
         "forged_accepted_control_denied_unexpected_subject": "not_reproduced",
+        "forged_accepted_control_denied_without_identity": "inconclusive",
+        "forged_redirect_or_ambiguous_http_status": "inconclusive",
         "both_accepted": "inconclusive",
         "both_rejected": "not_reproduced",
         "forged_denied": "not_reproduced",

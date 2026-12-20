@@ -5,7 +5,11 @@ from __future__ import annotations
 import re
 
 from agent.blitz.models import BlitzAgentReport, BlitzAgentSpec, BlitzLimits, BlitzToolExecution
-from agent.blitz.objectives import ObjectiveTracker, submit_verified_experiences
+from agent.blitz.objectives import (
+    ObjectiveTracker,
+    apply_verification_result,
+    submit_verified_experiences,
+)
 from agent.blitz.supervisor import PhaseSupervisor
 from agent.blitz.tool_selection import ToolSelector, discoverable_facts, relevant_tools_for
 
@@ -122,6 +126,44 @@ def test_eligibility_exposes_relevant_available_tools_and_reports_skipped():
     assert eligibility.tool_capabilities["httpx"] == ["http_probe", "web_recon"]
     # Relevant tool lookup uses the registry capabilities, not duplicated data.
     assert relevant_tools_for(eligibility, "vulnerability_scanning") == ["nuclei"]
+
+
+def test_objective_specific_eligibility_narrows_phase_capabilities():
+    selector = ToolSelector(
+        {
+            item["name"]: dict(item)
+            for item in catalogue(
+                "httpx", "nuclei", "jwt_tool", "session_hijack", "api-spec", "sqlmap"
+            )
+        },
+        capabilities=(
+            "jwt_analysis",
+            "session_hijack_attempt",
+            "api_probing",
+            "api_docs_analysis",
+            "vulnerability_scanning",
+        ),
+        phase="scan",
+    )
+    auth = selector.build_for_objective(
+        "Analyze JWT token handling on the login flow", role="Auth Analyst"
+    )
+    api = selector.build_for_objective(
+        "Map API endpoints and discover routes", role="API Discovery"
+    )
+    assert "jwt_tool" in auth.eligible_tools
+    assert "session_hijack" in auth.eligible_tools
+    assert "api-spec" not in auth.eligible_tools
+    assert "api-spec" in api.eligible_tools
+    assert "jwt_tool" not in api.eligible_tools
+    assert "session_hijack" not in api.eligible_tools
+    # Base helper capabilities remain available to both objectives.
+    assert "httpx" in auth.eligible_tools
+    assert "httpx" in api.eligible_tools
+    # Objective-specific eligibility never exceeds the phase capability ceiling.
+    assert "nuclei" not in auth.eligible_tools
+    assert "sqlmap" not in auth.eligible_tools
+    assert "sqlmap" not in api.eligible_tools
 
 
 def test_discovery_reconsiders_relevance_without_exposing_everything():
@@ -368,7 +410,7 @@ def test_objective_tracker_distinguishes_finding_verification_and_completion():
 
 def test_new_negative_test_with_real_execution_completes_but_untested_and_unattributed_do_not():
     tracker = ObjectiveTracker()
-    for agent_id in ("neg", "none", "unattributed", "blocked"):
+    for agent_id in ("neg", "exec-only", "none", "unattributed", "blocked"):
         tracker.register_spec(_spec(agent_id, objective=agent_id))
     negative = BlitzAgentReport(
         agent_id="neg",
@@ -377,9 +419,30 @@ def test_new_negative_test_with_real_execution_completes_but_untested_and_unattr
         objective="neg",
         status="completed",
         tool_executions=[_execution("exec-neg")],
+        hypotheses=[
+            {
+                "claim": "Admin path is exposed",
+                "status": "ruled_out",
+                "evidence_refs": ["exec-neg"],
+            }
+        ],
     )
     tracker.record_report(negative)
     assert tracker.record("neg").status == "completed"
+
+    # A successful execution alone proves a tool ran, not that the objective
+    # was settled. It stays incomplete without an objective-specific result.
+    exec_only = BlitzAgentReport(
+        agent_id="exec-only",
+        role="Analyst",
+        phase="scan",
+        objective="exec-only",
+        status="completed",
+        tool_executions=[_execution("exec-only")],
+    )
+    tracker.record_report(exec_only)
+    assert tracker.record("exec-only").status == "incomplete"
+    assert "objective-specific result" in tracker.record("exec-only").completion_reason
 
     no_tool = BlitzAgentReport(
         agent_id="none", role="Analyst", phase="scan", objective="none", status="completed"
@@ -483,6 +546,61 @@ def test_only_verified_findings_are_offered_to_spec_with_authoritative_tenant(mo
     reasons = " | ".join(item["reason"] for item in outcome["skipped"])
     assert "not verified" in reasons
     assert "missing persisted verification record" in reasons
+
+
+def test_verification_result_flows_back_only_with_persisted_provenance():
+    finding = {
+        "title": "Key confusion",
+        "verification_status": "suspected",
+        "evidence": {"observed": "x"},
+    }
+    assert apply_verification_result(finding, {"proof_status": "reproduced"}) is False
+    assert "proof_status" not in finding
+    assert (
+        apply_verification_result(
+            finding,
+            {
+                "proof_status": "suspected",
+                "verification_result_id": "vr-1",
+                "verification_contract_id": "c-1",
+            },
+        )
+        is False
+    )
+    assert (
+        apply_verification_result(
+            finding,
+            {
+                "proof_status": "reproduced",
+                "verification_result_id": "vr-1",
+            },
+        )
+        is False
+    )
+    assert "proof_status" not in finding
+    applied = apply_verification_result(
+        finding,
+        {
+            "proof_status": "reproduced",
+            "verification_result_id": "vr-1",
+            "verification_contract_id": "jwt-asymmetric-to-hmac-key-confusion-http",
+            "verification_contract_version": "1.0.0",
+            "verifier_id": "finding_verifier.jwt_key_confusion",
+            "verifier_version": "1.0.0",
+            "verification_timestamp": "2026-12-20T00:00:00+00:00",
+            "real_http": True,
+            "evidence_refs": ["/tmp/proof.json"],
+            "control_refs": ["control:invalid-key-hs256-token"],
+        },
+    )
+    assert applied is True
+    assert finding["proof_status"] == "reproduced"
+    assert finding["verification_status"] == "confirmed"
+    assert finding["verification_result_id"] == "vr-1"
+    assert finding["proof_evidence_refs"] == ["/tmp/proof.json"]
+    assert finding["proof_control_refs"] == ["control:invalid-key-hs256-token"]
+    assert finding["evidence"]["proof_status"] == "reproduced"
+    assert finding["evidence"]["observed"] == "x"
 
 
 def test_spec_learning_fails_closed_without_authoritative_tenant(monkeypatch):

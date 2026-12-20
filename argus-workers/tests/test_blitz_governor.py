@@ -235,11 +235,12 @@ def test_new_evidence_counts_as_progress():
     assert signal.kind == "new_evidence"
 
 
-def test_genuinely_new_negative_test_counts_as_progress():
+def test_new_test_needs_an_attributable_result_to_count_as_progress():
     clock = Clock()
     evaluator = ProgressEvaluator(clock=clock)
     evaluator.register_agent("a1")
-    signal = evaluator.record_execution(
+    # A new fingerprint with no factual or test result is not progress.
+    bare = evaluator.record_execution(
         "a1",
         tool="nuclei",
         arguments={"target": "https://t.test/admin"},
@@ -247,22 +248,70 @@ def test_genuinely_new_negative_test_counts_as_progress():
         execution_id="exec-3",
         now=clock(),
     )
+    assert bare.meaningful is False
+    assert bare.kind == "no_new_result"
+    assert bare.repeated is False
+    # An attributable negative test result is progress.
+    clock.advance(20)
+    signal = evaluator.record_execution(
+        "a1",
+        tool="nuclei",
+        arguments={"target": "https://t.test/admin"},
+        success=True,
+        execution_id="exec-4",
+        test_results=["ruled_out: admin path is not exposed"],
+        now=clock(),
+    )
     assert signal.meaningful is True
-    assert signal.kind == "new_test"
-    assert signal.repeated is False
-    # The same test again with no new context is not progress.
+    assert signal.kind == "new_test_result"
+    # Repeated arguments and repeated result are not progress.
     clock.advance(20)
     again = evaluator.record_execution(
         "a1",
         tool="nuclei",
         arguments={"target": "https://t.test/admin"},
         success=True,
-        execution_id="exec-4",
+        execution_id="exec-5",
+        test_results=["ruled_out: admin path is not exposed"],
         now=clock(),
     )
     assert again.meaningful is False
     assert again.repeated is True
     assert again.kind == "repeated_action"
+
+
+def test_varying_arguments_without_new_results_does_not_reset_clock():
+    clock = Clock()
+    evaluator = ProgressEvaluator(
+        review_after_seconds=100, intervene_after_seconds=200, clock=clock
+    )
+    evaluator.register_agent("a1", now=0)
+    clock.advance(50)
+    first = evaluator.record_execution(
+        "a1",
+        tool="httpx",
+        arguments={"target": "https://t.test/a"},
+        success=True,
+        execution_id="exec-1",
+        now=clock(),
+    )
+    assert first.meaningful is False
+    clock.advance(100)
+    second = evaluator.record_execution(
+        "a1",
+        tool="httpx",
+        arguments={"target": "https://t.test/b"},
+        success=True,
+        execution_id="exec-2",
+        now=clock(),
+    )
+    assert second.meaningful is False
+    assert second.repeated is False
+    assert second.elapsed_since_progress == pytest.approx(150.0)
+    snapshot = evaluator.snapshot(now=clock())["a1"]
+    assert snapshot["elapsed_since_progress"] == pytest.approx(150.0)
+    assert snapshot["meaningful_updates"] == 0
+    assert snapshot["state"] == ProgressState.STAGNATING
 
 
 def test_identical_tool_execution_does_not_reset_stagnation_timer():
@@ -273,7 +322,7 @@ def test_identical_tool_execution_does_not_reset_stagnation_timer():
     evaluator.register_agent("a1", now=0)
     first = evaluator.record_execution(
         "a1", tool="httpx", arguments={"target": "https://t.test"}, success=True,
-        execution_id="exec-1", now=0,
+        execution_id="exec-1", test_results=["baseline negative result"], now=0,
     )
     assert first.meaningful is True
     clock.advance(150)
@@ -302,7 +351,7 @@ def test_repeated_error_does_not_reset_timer_and_triggers_early_review():
     # Establish one real progress point at t=0.
     evaluator.record_execution(
         "a1", tool="httpx", arguments={"target": "https://t.test"}, success=True,
-        execution_id="exec-1", now=0,
+        execution_id="exec-1", test_results=["baseline negative result"], now=0,
     )
     clock.advance(5)
     first_error = evaluator.record_execution(
@@ -490,7 +539,7 @@ def test_stagnating_agent_triggers_review_without_premature_stop():
     assert reviews, "stagnating agent must trigger a review event"
     assert reviews[0]["agent_id"] == "s1"
     assert reviews[0]["state"] == "STAGNATING"
-    assert any(review["signals"] for review in reviews)
+    assert all("signals" in review for review in reviews)
     assert not any(e["event"] == "stagnation_intervention" for e in events)
     assert executed == ["httpx", "httpx"]
 
@@ -588,7 +637,18 @@ def test_stalled_agent_is_stopped_safely_and_replanned_materially_differently(tm
                     return decision(
                         action={"tool": "jwt_tool", "arguments": {"target": "https://target.test/login"}}
                     )
-                return decision(complete=True, summary="JWT flow analysed")
+                exec_id = _execution_id_from_prompt(user)
+                return decision(
+                    complete=True,
+                    hypotheses=[
+                        {
+                            "claim": "Login flow accepts forged JWT tokens",
+                            "status": "ruled_out",
+                            "evidence_refs": [exec_id] if exec_id else [],
+                        }
+                    ],
+                    summary="JWT flow analysed",
+                )
         raise AssertionError("unexpected prompt")
 
     executed_log: list[dict] = []
@@ -944,6 +1004,262 @@ def test_cancelled_tool_cannot_continue_alongside_replacement(monkeypatch):
     assert terminated == [("ENG-GOV", "blitz:scan", "slow-agent")]
     assert len(executed) == 1, "no replacement or additional tool may start"
     release.set()
+
+
+def test_stagnation_intervention_terminates_task_processes_after_grace(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    terminated: list[tuple] = []
+    active = {"value": True}
+
+    class SpyRegistry:
+        def terminate_task(self, engagement_id, task_id, session_id="", **kwargs):
+            terminated.append((engagement_id, task_id, session_id))
+            active["value"] = False
+            release.set()
+            return None
+
+        def active_for_task(self, engagement_id, task_id, session_id=""):
+            return [1234] if active["value"] else []
+
+    monkeypatch.setattr(process_ownership, "get_process_registry", lambda: SpyRegistry())
+    limits = BlitzLimits(
+        max_concurrent_agents=1,
+        tool_budget_per_agent=3,
+        max_waves_per_phase=1,
+        stagnation_review_seconds=0.05,
+        stagnation_intervention_seconds=0.15,
+    )
+
+    def handler(system, user):
+        if _is_initial_plan(system):
+            return plan_payload(
+                "scan",
+                [
+                    agent_payload(
+                        "stalled-slow",
+                        objective="Probe slow endpoint",
+                        tools=("httpx",),
+                    )
+                ],
+            )
+        if _is_review(system):
+            return plan_payload("scan", [], delegate=False)
+        if _is_replan(system):
+            return plan_payload("scan", [], delegate=False)
+        if _is_agent_prompt(system):
+            return decision(
+                action={
+                    "tool": "httpx",
+                    "arguments": {"target": "https://target.test/slow"},
+                }
+            )
+        raise AssertionError("unexpected prompt")
+
+    def execute(name, arguments, timeout):
+        entered.set()
+        release.wait(timeout=5)
+        return tool_result(name)
+
+    supervisor = make_supervisor(HandlerLLM(handler), execute, limits=limits)
+    holder: dict = {}
+
+    def run():
+        holder["result"] = supervisor.run()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert entered.wait(timeout=5), "tool should have started"
+    deadline = time.monotonic() + 5
+    while thread.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not thread.is_alive(), (
+        "stagnation intervention must terminate the blocked tool after the grace period"
+    )
+    result = holder["result"]
+    assert result.reports[0].agent_id == "stalled-slow"
+    assert result.reports[0].status == "stalled"
+    assert terminated == [("ENG-GOV", "blitz:scan", "stalled-slow")]
+    events = supervisor._telemetry.events()
+    assert any(
+        e["event"] == "stagnation_intervention"
+        and e["agent_id"] == "stalled-slow"
+        for e in events
+    )
+    assert any(
+        e["event"] == "stagnation_process_terminated"
+        and e["agent_id"] == "stalled-slow"
+        and e.get("active_processes") == []
+        for e in events
+    )
+    release.set()
+
+
+def test_replacement_is_blocked_while_previous_task_process_remains(monkeypatch):
+    terminated: list[tuple] = []
+
+    class SpyRegistry:
+        def terminate_task(self, engagement_id, task_id, session_id="", **kwargs):
+            terminated.append((engagement_id, task_id, session_id))
+            return None
+
+        def active_for_task(self, engagement_id, task_id, session_id=""):
+            return [4321]
+
+    monkeypatch.setattr(process_ownership, "get_process_registry", lambda: SpyRegistry())
+    from agent.blitz.models import BlitzAgentReport, BlitzAgentSpec, BlitzPhaseResult
+
+    supervisor = make_supervisor(
+        HandlerLLM(lambda system, user: {}),
+        lambda *args: tool_result("httpx"),
+        limits=BlitzLimits(max_waves_per_phase=2),
+    )
+    spec = BlitzAgentSpec(
+        id="old",
+        role="Prober",
+        objective="Probe login",
+        instructions="Probe",
+        tools=("httpx",),
+    )
+    report = BlitzAgentReport(
+        agent_id="old",
+        role="Prober",
+        phase="scan",
+        objective=spec.objective,
+        status="stalled",
+        stalled=True,
+    )
+    result = BlitzPhaseResult(phase="scan", engagement_id="ENG-GOV")
+    pending: dict = {}
+    plan = supervisor._maybe_replan(
+        result,
+        supervisor._context(),
+        [report],
+        0,
+        {"old"},
+        {"old": spec},
+        pending,
+    )
+    assert plan is None
+    assert terminated == [("ENG-GOV", "blitz:scan", "old")]
+    assert pending == {}
+    assert any(
+        "previous task processes are still running" in error
+        for error in result.errors
+    )
+    events = supervisor._telemetry.events()
+    assert any(e["event"] == "replan_blocked" for e in events)
+
+
+def test_independent_verification_flows_back_before_spec_submission(monkeypatch):
+    captured: dict = {}
+
+    def fake_submit(engagement_id, findings, *, service=None):
+        captured["engagement_id"] = engagement_id
+        captured["findings"] = [dict(finding) for finding in findings]
+        return {
+            "reviewed": len(findings),
+            "submitted": sum(
+                1
+                for finding in findings
+                if finding.get("proof_status") == "reproduced"
+            ),
+            "skipped": [],
+        }
+
+    monkeypatch.setattr(
+        "agent.blitz.supervisor.submit_verified_experiences", fake_submit
+    )
+    calls = {"agent": 0}
+
+    def handler(system, user):
+        if _is_initial_plan(system):
+            return plan_payload(
+                "scan",
+                [
+                    agent_payload(
+                        "v1",
+                        role="JWT Analyst",
+                        objective="Analyze JWT token handling",
+                        tools=("httpx",),
+                    )
+                ],
+            )
+        if _is_review(system):
+            return plan_payload("scan", [], delegate=False)
+        if _is_agent_prompt(system):
+            calls["agent"] += 1
+            if calls["agent"] == 1:
+                return decision(
+                    action={
+                        "tool": "httpx",
+                        "arguments": {"target": "https://target.test/api/auth/login"},
+                    }
+                )
+            exec_id = _execution_id_from_prompt(user)
+            return decision(
+                findings=[
+                    {
+                        "title": "JWT key confusion",
+                        "type": "JWT_KEY_CONFUSION",
+                        "endpoint": "https://target.test/api/auth/login",
+                        "severity": "HIGH",
+                        "evidence_refs": [exec_id] if exec_id else [],
+                        "verification_status": "confirmed",
+                        "proof_status": "reproduced",
+                    }
+                ],
+                complete=True,
+            )
+        raise AssertionError("unexpected prompt")
+
+    verifier_calls: list[tuple] = []
+
+    def verifier(finding, engagement_id):
+        verifier_calls.append((finding.get("title"), engagement_id))
+        return {
+            "id": finding.get("id"),
+            "verification": {
+                "proof_status": "reproduced",
+                "verification_result_id": "vr-real-1",
+                "verification_contract_id": "jwt-asymmetric-to-hmac-key-confusion-http",
+                "verification_contract_version": "1.0.0",
+                "verifier_id": "finding_verifier.jwt_key_confusion",
+                "verifier_version": "1.0.0",
+                "verification_timestamp": "2026-12-20T00:00:00+00:00",
+                "real_http": True,
+                "evidence_refs": ["/tmp/proof.json"],
+                "control_refs": ["control:invalid-key-hs256-token"],
+            },
+        }
+
+    supervisor = make_supervisor(
+        HandlerLLM(handler),
+        lambda *args: tool_result("httpx"),
+        limits=BlitzLimits(
+            max_concurrent_agents=1,
+            tool_budget_per_agent=3,
+            max_waves_per_phase=1,
+        ),
+    )
+    supervisor.finding_verifier = verifier
+    result = supervisor.run()
+    assert verifier_calls and verifier_calls[0][1] == "ENG-GOV"
+    finding = result.findings[0]
+    assert finding["proof_status"] == "reproduced"
+    assert finding["verification_status"] == "confirmed"
+    assert finding["verification_result_id"] == "vr-real-1"
+    assert (
+        finding["verification_contract_id"]
+        == "jwt-asymmetric-to-hmac-key-confusion-http"
+    )
+    assert finding["evidence"]["proof_status"] == "reproduced"
+    assert captured["findings"]
+    assert captured["findings"][0]["verification_result_id"] == "vr-real-1"
+    events = supervisor._telemetry.events()
+    recorded = [e for e in events if e["event"] == "verification_recorded"]
+    assert recorded and recorded[0]["verification_result_id"] == "vr-real-1"
+    assert result.governor["spec_learning"]["submitted"] == 1
 
 
 def test_task_scoped_process_ownership_registration_and_termination(monkeypatch):

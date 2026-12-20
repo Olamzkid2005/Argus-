@@ -37,10 +37,10 @@ BLITZ_JOURNAL_EVENT = "blitz_event"
 
 try:  # pragma: no cover - exercised through the canonical helper in tests
     from utils.logging_utils import redact_value as _redact_value
-except Exception:  # pragma: no cover - defensive fallback
+except Exception:  # pragma: no cover - fail closed, never return raw values
 
     def _redact_value(value: Any) -> Any:
-        return value
+        raise RuntimeError("canonical redaction is unavailable")
 
 
 #: Fields every persisted event carries, even when empty, so a reader never
@@ -78,11 +78,12 @@ def _bounded(value: Any, limit: int = 1200) -> Any:
     return value
 
 
-def _redact(value: Any) -> Any:
+def _try_redact(value: Any) -> tuple[bool, Any]:
+    """Return (ok, redacted). Failure is never treated as a successful pass."""
     try:
-        return _redact_value(value)
-    except Exception:  # pragma: no cover - redaction must never break telemetry
-        return value
+        return True, _redact_value(value)
+    except Exception:  # pragma: no cover - redaction must never leak data
+        return False, None
 
 
 class BlitzTelemetry:
@@ -110,6 +111,7 @@ class BlitzTelemetry:
         self.persistence_error = ""
         self.persisted_count = 0
         self.local_only_count = 0
+        self.redaction_failed_count = 0
 
     # ── recording ─────────────────────────────────────────────────────────
 
@@ -128,7 +130,7 @@ class BlitzTelemetry:
         """Record one structured event; returns the redacted event dict."""
         now = float(self._clock() if timestamp is None else timestamp)
         evidence = [str(ref) for ref in evidence_refs if str(ref).strip()]
-        extra = _redact(
+        extra_ok, extra = _try_redact(
             _bounded(
                 {
                     key: value
@@ -137,6 +139,8 @@ class BlitzTelemetry:
                 }
             )
         )
+        if not extra_ok:
+            return self._omit_unredactable_event(event, now)
         payload: dict[str, Any] = {
             "engagement_id": self.engagement_id,
             "phase": self.phase,
@@ -148,9 +152,12 @@ class BlitzTelemetry:
             "execution_id": str(execution_id or ""),
             "evidence_refs": evidence,
             "tool": str(tool or ""),
-            **extra,
+            **(extra if isinstance(extra, dict) else {}),
         }
-        payload = _redact(payload)
+        payload_ok, redacted_payload = _try_redact(payload)
+        if not payload_ok or not isinstance(redacted_payload, dict):
+            return self._omit_unredactable_event(event, now)
+        payload = redacted_payload
 
         with self._lock:
             self._local_events.append(payload)
@@ -168,6 +175,24 @@ class BlitzTelemetry:
 
         self._persist(payload, tool=tool, execution_id=execution_id)
         return payload
+
+    def _omit_unredactable_event(
+        self, event: str, now: float
+    ) -> dict[str, Any]:
+        """Fail closed: omit payload fields and refuse to log or persist."""
+        minimal = {
+            "engagement_id": self.engagement_id,
+            "phase": self.phase,
+            "timestamp": _iso_timestamp(now),
+            "ts": now,
+            "event": str(event),
+            "redaction_failed": True,
+        }
+        with self._lock:
+            self._local_events.append(minimal)
+            self.redaction_failed_count += 1
+        self.persistence_error = "event omitted: redaction unavailable"
+        return minimal
 
     def _emit_swarm(self, payload: dict[str, Any]) -> None:
         """Reuse the existing TUI swarm display helpers (best effort)."""
@@ -261,6 +286,7 @@ class BlitzTelemetry:
             "phase": self.phase,
             "persisted_events": self.persisted_count,
             "local_only_events": self.local_only_count,
+            "redaction_failed_events": self.redaction_failed_count,
             "persistence_error": self.persistence_error,
         }
 

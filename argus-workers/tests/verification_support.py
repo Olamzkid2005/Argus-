@@ -320,7 +320,9 @@ def jwt_key_confusion_handler(mode: str = "vulnerable", public_key: str = JWT_CO
     ``vulnerable`` accepts a valid HS256 signature made with the public key
     and rejects an invalid-key control. ``secure`` rejects both. ``permissive``
     accepts any bearer token. ``unexpected_subject`` accepts the forged token
-    but identifies a different subject in its response.
+    but identifies a different subject in its response. ``no_identity`` returns
+    2xx without a subject claim. ``redirect`` answers the forged token with a
+    302 redirect.
     """
 
     key = public_key.strip()
@@ -344,7 +346,12 @@ def jwt_key_confusion_handler(mode: str = "vulnerable", public_key: str = JWT_CO
             claims = _decode(parts[1]) if len(parts) == 3 else {}
             if mode == "permissive":
                 accepted = bool(token)
-            elif mode in ("vulnerable", "unexpected_subject"):
+            elif mode in (
+                "vulnerable",
+                "unexpected_subject",
+                "no_identity",
+                "redirect",
+            ):
                 if len(parts) == 3 and header.get("alg") == "HS256":
                     signing_input = f"{parts[0]}.{parts[1]}".encode("utf-8")
                     expected = base64.urlsafe_b64encode(
@@ -364,10 +371,14 @@ def jwt_key_confusion_handler(mode: str = "vulnerable", public_key: str = JWT_CO
                 if isinstance(claims, dict)
                 else "user"
             )
-            if accepted:
-                body = json.dumps(
-                    {"sub": subject, "admin": True, "secret": "flag"}
-                ).encode("utf-8")
+            if accepted and mode == "redirect":
+                body = b""
+                self.send_response(302)
+            elif accepted:
+                payload = {"admin": True, "secret": "flag"}
+                if mode != "no_identity":
+                    payload["sub"] = subject
+                body = json.dumps(payload).encode("utf-8")
                 self.send_response(200)
             else:
                 body = b'{"error":"unauthorized"}'

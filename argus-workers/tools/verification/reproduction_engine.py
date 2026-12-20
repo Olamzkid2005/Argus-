@@ -1227,13 +1227,14 @@ class ReproductionEngine:
                 contract=contract,
             ).to_dict()
 
+        # Asymmetric-to-HMAC key confusion needs the server's public key. A
+        # symmetric secret in the finding describes a different finding; it
+        # must not silently satisfy the public-key prerequisite.
         key_material = _declared_value(
             finding,
             "public_key_pem",
             "public_key",
             "pem",
-            "hmac_secret",
-            "signing_secret",
         )
         if not key_material:
             return ReproductionOutcome(
@@ -1243,7 +1244,8 @@ class ReproductionEngine:
                 blocked=False,
                 reason=(
                     "the finding carries no public-key material required to "
-                    "forge the HS256 token"
+                    "forge the HS256 token (hmac_secret/signing_secret are not "
+                    "public-key material)"
                 ),
                 evidence={
                     "unsupported_type": "jwt_missing_public_key",
@@ -1292,16 +1294,32 @@ class ReproductionEngine:
             if owns:
                 await client.aclose()
 
-        forged_accepted = injection.status_code < 400
-        control_accepted = control.status_code < 400
+        # Acceptance requires an explicit success status. Redirects and error
+        # responses do not prove the protected resource accepted the identity.
+        forged_http_success = 200 <= injection.status_code < 300
+        control_http_success = 200 <= control.status_code < 300
+        forged_redirect = 300 <= injection.status_code < 400
+        forged_accepted = forged_http_success
+        control_accepted = control_http_success
         returned_subject = _response_subject(injection.body)
         subject_matches: bool | None = None
         if expected_subject and returned_subject:
             subject_matches = returned_subject == expected_subject
+        identity_confirmed = bool(
+            expected_subject
+            and returned_subject
+            and subject_matches is True
+        )
         unexpected_subject = bool(
             forged_accepted
             and not control_accepted
             and subject_matches is False
+        )
+        ambiguous_acceptance = bool(
+            forged_accepted
+            and not control_accepted
+            and not identity_confirmed
+            and not unexpected_subject
         )
 
         evidence = {
@@ -1317,7 +1335,12 @@ class ReproductionEngine:
             "returned_subject": returned_subject[:120],
             "subject_expected": bool(expected_subject),
             "subject_matches": subject_matches,
+            "identity_confirmed": identity_confirmed,
             "unexpected_subject": unexpected_subject,
+            "ambiguous_acceptance": ambiguous_acceptance,
+            "forged_http_success": forged_http_success,
+            "control_http_success": control_http_success,
+            "forged_redirect": forged_redirect,
             "request": injection.request_url,
             "response": {
                 "status": injection.status_code,
@@ -1366,6 +1389,22 @@ class ReproductionEngine:
                     control_refs=control_refs,
                     contract=contract,
                 ).to_dict()
+            if not identity_confirmed:
+                return ReproductionOutcome(
+                    reproduced=None,
+                    supported=True,
+                    completed=True,
+                    blocked=False,
+                    inconclusive=True,
+                    reason=(
+                        "the forged HS256 token received an HTTP success status "
+                        "but the response did not identify the expected subject; "
+                        "acceptance is ambiguous"
+                    ),
+                    evidence=evidence,
+                    control_refs=control_refs,
+                    contract=contract,
+                ).to_dict()
             return ReproductionOutcome(
                 reproduced=True,
                 supported=True,
@@ -1373,7 +1412,24 @@ class ReproductionEngine:
                 blocked=False,
                 reason=(
                     "the HS256 token signed with the published public key was "
-                    "accepted while the invalid-key control was denied"
+                    "accepted and the response identified the expected subject, "
+                    "while the invalid-key control was denied"
+                ),
+                evidence=evidence,
+                control_refs=control_refs,
+                contract=contract,
+            ).to_dict()
+
+        if forged_redirect:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=True,
+                completed=True,
+                blocked=False,
+                inconclusive=True,
+                reason=(
+                    "the forged HS256 token response was an HTTP redirect; "
+                    "acceptance of the protected resource was not proven"
                 ),
                 evidence=evidence,
                 control_refs=control_refs,

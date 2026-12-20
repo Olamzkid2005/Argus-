@@ -421,7 +421,7 @@ class BlitzSubAgent:
         # Extract factual discoveries from the tool result for progress and
         # endpoint telemetry. Never treat the mere existence of a new execution
         # id as new investigative context.
-        endpoints, _fact_keys = _facts_from_tool_findings(findings, tool)
+        endpoints, fact_keys = _facts_from_tool_findings(findings, tool)
         for endpoint in endpoints:
             host = _endpoint_host(endpoint)
             if host and host not in self._seen_assets:
@@ -469,6 +469,7 @@ class BlitzSubAgent:
             execution_id=aee_execution_id,
             findings_count=findings_count,
             endpoints=endpoints,
+            finding_keys=fact_keys,
             now=self._mono(),
         )
         self._emit(
@@ -719,6 +720,9 @@ class BlitzSubAgent:
                         state=str(signal.state),
                         reason=signal.reason,
                     )
+            attributable = [
+                ref for ref in grounded if not ref.startswith("unattributed-")
+            ]
             if status in ("tested", "confirmed", "supported"):
                 self._emit(
                     "hypothesis_tested",
@@ -726,6 +730,23 @@ class BlitzSubAgent:
                     evidence_refs=grounded,
                     execution_id=grounded[0] if grounded else "",
                 )
+                if attributable:
+                    signal = self._governor().record_fact(
+                        self.spec.id,
+                        "new_test_result",
+                        f"{status}:{claim}",
+                        now=self._mono(),
+                    )
+                    if signal.meaningful:
+                        self._emit(
+                            "agent_progress",
+                            meaningful=True,
+                            kind="new_test_result",
+                            state=str(signal.state),
+                            reason=signal.reason,
+                            evidence_refs=attributable,
+                            execution_id=attributable[0],
+                        )
             elif status in ("ruled_out", "not_reproduced", "rejected"):
                 self._emit(
                     "hypothesis_ruled_out",
@@ -733,6 +754,23 @@ class BlitzSubAgent:
                     evidence_refs=grounded,
                     execution_id=grounded[0] if grounded else "",
                 )
+                if attributable:
+                    signal = self._governor().record_fact(
+                        self.spec.id,
+                        "new_negative_result",
+                        f"{status}:{claim}",
+                        now=self._mono(),
+                    )
+                    if signal.meaningful:
+                        self._emit(
+                            "agent_progress",
+                            meaningful=True,
+                            kind="new_negative_result",
+                            state=str(signal.state),
+                            reason=signal.reason,
+                            evidence_refs=attributable,
+                            execution_id=attributable[0],
+                        )
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 

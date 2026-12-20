@@ -89,6 +89,7 @@ class _AgentProgress:
     seen_hypotheses: set[str] = field(default_factory=set)
     seen_findings: set[str] = field(default_factory=set)
     seen_verifications: set[str] = field(default_factory=set)
+    seen_test_results: set[str] = field(default_factory=set)
     repeated_executions: dict[str, int] = field(default_factory=dict)
     error_counts: dict[str, int] = field(default_factory=dict)
     repeated_error_count: int = 0
@@ -237,10 +238,16 @@ class ProgressEvaluator:
         auth_behaviours: list[str] | tuple[str, ...] = (),
         hypotheses: list[str] | tuple[str, ...] = (),
         verification_results: list[str] | tuple[str, ...] = (),
+        test_results: list[str] | tuple[str, ...] = (),
         finding_keys: list[str] | tuple[str, ...] = (),
         now: float | None = None,
     ) -> ProgressSignal:
-        """Evaluate the outcome of one tool execution."""
+        """Evaluate the outcome of one tool execution.
+
+        A new tool call fingerprint is not progress by itself. Progress needs
+        a new factual change or a new attributable test result. This stops an
+        agent from resetting its stagnation clock by merely varying arguments.
+        """
         at = self._at(now)
         with self._lock:
             agent = self.ensure_agent(agent_id, at)
@@ -315,6 +322,7 @@ class ProgressEvaluator:
                 ("new_auth_behaviour", list(auth_behaviours or ()), agent.seen_auth_behaviours),
                 ("new_hypothesis", list(hypotheses or ()), agent.seen_hypotheses),
                 ("new_verification", list(verification_results or ()), agent.seen_verifications),
+                ("new_test_result", list(test_results or ()), agent.seen_test_results),
             ):
                 if collect(label, values, seen):
                     fact_kinds.append(label)
@@ -324,19 +332,15 @@ class ProgressEvaluator:
             agent.repeated_executions[fingerprint] = (
                 agent.repeated_executions.get(fingerprint, 0) + 1
             )
-            new_test = not repeated
-            if new_test:
+            if not repeated:
                 agent.seen_fingerprints.add(fingerprint)
-                if not new_kinds:
-                    new_kinds.append("new_test")
 
-            # A genuinely new, evidence-backed negative test is progress. An
-            # identical call without new context is not, even if it succeeded.
+            # Only a new factual change or an attributable test result counts.
+            # A new fingerprint with no new result is not progress; otherwise
+            # varying arguments would reset the progress clock forever.
             meaningful = bool(new_kinds) and not (
                 repeated and not new_evidence and not new_fact_kinds
             )
-            if not new_fact_kinds and not new_test:
-                meaningful = False
 
             if meaningful:
                 agent.last_progress_at = at
@@ -395,6 +399,7 @@ class ProgressEvaluator:
         auth_behaviours: list[str] | tuple[str, ...] = (),
         hypotheses: list[str] | tuple[str, ...] = (),
         verification_results: list[str] | tuple[str, ...] = (),
+        test_results: list[str] | tuple[str, ...] = (),
         finding_keys: list[str] | tuple[str, ...] = (),
         now: float | None = None,
     ) -> ProgressSignal:
@@ -416,6 +421,7 @@ class ProgressEvaluator:
             auth_behaviours=auth_behaviours,
             hypotheses=hypotheses,
             verification_results=verification_results,
+            test_results=test_results,
             finding_keys=finding_keys,
             now=now,
         )
@@ -440,6 +446,8 @@ class ProgressEvaluator:
                 "new_auth_behaviour": agent.seen_auth_behaviours,
                 "new_hypothesis": agent.seen_hypotheses,
                 "new_verification": agent.seen_verifications,
+                "new_test_result": agent.seen_test_results,
+                "new_negative_result": agent.seen_test_results,
                 "new_evidence": agent.seen_evidence,
             }
             seen = seen_map.get(kind)
