@@ -9,8 +9,16 @@ changes scope, authorization, or a verification verdict.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
+
+_STATUS_LINE_RE = re.compile(r"\bHTTP/\d(?:\.\d)?\s+(\d{3})\b", re.I)
+_HEADER_LINE_RE = re.compile(
+    r"(?im)^\s*(server|cf-ray|cf-mitigated|cf-cache-status|cf-request-id|"
+    r"x-amz-cf-id|x-azure-ref|x-served-by|x-cache|akamai-grn|x-powered-by|"
+    r"x-aspnet-version|x-nginx|x-apache|content-type)\s*:\s*(.+?)\s*$"
+)
 
 _CHALLENGE_BODY_MARKERS = (
     "just a moment",
@@ -115,3 +123,35 @@ def classify_response_provenance(
         "cache_status": _header(headers, "cf-cache-status")[:40],
         "origin_marked": any(_header(headers, name) for name in _ORIGIN_ERROR_HEADERS),
     }
+
+
+def classify_text_provenance(text: str | bytes | None) -> dict[str, Any] | None:
+    """Classify HTTP-like metadata found in raw tool output.
+
+    Returns None when the text carries no HTTP status line, edge header or
+    challenge marker, so plain command output is left alone.
+    """
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="ignore")
+    raw = str(text or "")
+    if not raw.strip():
+        return None
+    status_matches = _STATUS_LINE_RE.findall(raw)
+    status = int(status_matches[-1]) if status_matches else None
+    headers: dict[str, str] = {}
+    for name, value in _HEADER_LINE_RE.findall(raw):
+        key = name.lower()
+        if key not in headers:
+            headers[key] = value.strip()[:200]
+    lower = raw.lower()
+    has_marker = any(marker in lower for marker in _CHALLENGE_BODY_MARKERS)
+    if status is None and not headers and not has_marker:
+        return None
+    provenance = classify_response_provenance(
+        status_code=status,
+        headers=headers or None,
+        body=raw[:20000],
+    )
+    if status is None and not provenance.get("edge") and not provenance.get("challenge"):
+        return None
+    return provenance

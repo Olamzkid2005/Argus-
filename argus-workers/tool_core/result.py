@@ -111,6 +111,9 @@ class UnifiedToolResult:
     finished_at: datetime | None = None
     duration_seconds: float = 0.0
 
+    # ── Response provenance (origin / edge / challenge) ───────────────────────
+    response_provenance: dict[str, Any] | None = None
+
     # ── Error details (populated on any non-success) ───────────────────────────
     error_type: str = ""  # e.g. "ModuleNotFoundError", "TimeoutExpired"
     error_message: str = ""  # Human-readable one-liner

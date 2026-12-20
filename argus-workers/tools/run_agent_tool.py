@@ -190,7 +190,16 @@ def _findings_already_attached(findings) -> bool:
     return False
 
 
-def _attach_to_engagement(engagement_id, tool_name, target, findings, hypotheses=None):
+def _attach_to_engagement(
+    engagement_id,
+    tool_name,
+    target,
+    findings,
+    hypotheses=None,
+    *,
+    outcome_class=None,
+    error=None,
+):
     """Record this run and its findings under the engagement, if there is one.
 
     Native tool classes (``assessment_orchestrator``, ``verification_agent`` …)
@@ -204,9 +213,9 @@ def _attach_to_engagement(engagement_id, tool_name, target, findings, hypotheses
     printed; it is never swallowed.
     """
     engagement_id = str(engagement_id or "").strip()
-    if not engagement_id or not findings:
+    if not engagement_id:
         return None
-    if _findings_already_attached(findings):
+    if findings and _findings_already_attached(findings):
         return None
     try:
         from tools import run_engagement
@@ -215,8 +224,10 @@ def _attach_to_engagement(engagement_id, tool_name, target, findings, hypotheses
             engagement_id,
             tool_name,
             target,
-            findings,
+            findings or [],
             hypotheses=hypotheses,
+            outcome_class=outcome_class,
+            error=error,
         )
     except Exception as exc:  # noqa: BLE001 - the tool result is still valid
         print(
@@ -379,7 +390,18 @@ def main():
 
     tool_class = resolve_tool_class(args.tool_name)
     tool_instance = tool_class()
-    result = tool_instance.execute(ctx)
+    try:
+        result = tool_instance.execute(ctx)
+    except Exception as exc:
+        _attach_to_engagement(
+            engagement_id,
+            args.tool_name,
+            args.target,
+            [],
+            outcome_class="EXECUTION_FAILED",
+            error=str(exc),
+        )
+        raise
     duration_ms = int((time.time() - start) * 1000)
 
     # A production verification process must not be able to confirm through a
@@ -417,12 +439,35 @@ def main():
         result.findings, goal_node_id=goal_node_id, intent_node_id=intent_node_id
     )
 
+    outcome_override = None
+    if not result.findings:
+        status = getattr(result, "status", None)
+        status_name = str(getattr(status, "name", "") or status or "").strip().upper()
+        if status_name in {
+            "NOT_INSTALLED",
+            "IMPORT_ERROR",
+            "SANDBOX_ERROR",
+            "EXCEPTION",
+            "TIMEOUT",
+            "NONZERO_EXIT",
+            "SCOPE_ERROR",
+        }:
+            outcome_override = "EXECUTION_FAILED"
+        elif status_name == "SKIPPED":
+            outcome_override = "INCONCLUSIVE"
+
     attachment = _attach_to_engagement(
         engagement_id,
         args.tool_name,
         args.target,
         result.findings,
         hypotheses=getattr(result, "hypotheses", None),
+        outcome_class=outcome_override,
+        error=(
+            getattr(result, "error_message", None) or None
+            if outcome_override == "EXECUTION_FAILED"
+            else None
+        ),
     )
 
     # ── Strict SPEC learning for verified free-form runs ──

@@ -14,6 +14,11 @@ import { fileURLToPath } from "url"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Shell } from "@/shell/shell"
+import {
+  acquireShellRateBudget,
+  classifyShellProvenance,
+  recordShellRateOutcome,
+} from "@/argus/rate-budget"
 import { ShellID } from "./shell/id"
 
 import * as Truncate from "./truncate"
@@ -582,6 +587,8 @@ export const ShellTool = Tool.define(
       if (meta.length > 0) {
         output += "\n\n<shell_metadata>\n" + meta.join("\n") + "\n</shell_metadata>"
       }
+      const provenance = classifyShellProvenance(raw || output)
+      recordShellRateOutcome(input.command, raw || output, code === 0)
       return {
         title: input.description,
         metadata: {
@@ -589,6 +596,7 @@ export const ShellTool = Tool.define(
           exit: code,
           description: input.description,
           truncated: cut,
+          ...(provenance ? { response_provenance: provenance } : {}),
           ...(cut && file ? { outputPath: file } : {}),
         },
         output,
@@ -628,6 +636,8 @@ export const ShellTool = Tool.define(
                   yield* ask(ctx, scan)
                 }),
               )
+
+              yield* Effect.promise(() => acquireShellRateBudget(params.command))
 
               return yield* run(
                 {

@@ -12,6 +12,98 @@ import PROMPT_PLAN from "./prompt/plan.txt"
 import BUILD_SWITCH from "./prompt/build-switch.txt"
 import PLAN_MODE from "./prompt/plan-mode.txt"
 
+const STAGNATION_MARKER = "<stagnation_warning>"
+
+function canonicalInput(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value)
+  if (Array.isArray(value)) return "[" + value.map(canonicalInput).join(",") + "]"
+  const record = value as Record<string, unknown>
+  return (
+    "{" +
+    Object.keys(record)
+      .sort()
+      .map((key) => JSON.stringify(key) + ":" + canonicalInput(record[key]))
+      .join(",") +
+    "}"
+  )
+}
+
+function stableToolInput(input: Record<string, unknown>): string {
+  const filtered: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(input ?? {})) {
+    if (["description", "timeout", "title", "priority", "background"].includes(key)) continue
+    filtered[key] = value
+  }
+  return canonicalInput(filtered)
+}
+
+function normalizedKey(key: string): string {
+  return key
+    .replace(/[0-9a-f]{8,}/gi, "<id>")
+    .replace(/\d+/g, "<n>")
+    .replace(/\s+/g, " ")
+}
+
+export interface ToolStagnation {
+  tool: string
+  repeats: number
+  reason: string
+  warning: string
+}
+
+/**
+ * Detect a free-form investigation loop from the session's completed tool
+ * calls. This covers shell/curl retries that bypass the Blitz governor.
+ */
+export function detectToolStagnation(messages: SessionV1.WithParts[]): ToolStagnation | undefined {
+  const calls: Array<{ tool: string; key: string }> = []
+  for (const message of messages) {
+    if (message.info.role !== "assistant") continue
+    for (const part of message.parts) {
+      if (part.type !== "tool" || part.state.status !== "completed") continue
+      const input = part.state.input ?? {}
+      calls.push({ tool: part.tool, key: part.tool + "|" + stableToolInput(input) })
+    }
+  }
+  if (calls.length < 3) return undefined
+  const last = calls[calls.length - 1]
+  let identical = 0
+  for (let i = calls.length - 1; i >= 0 && calls[i].key === last.key; i--) identical++
+  if (identical >= 3) {
+    return stagnationResult(
+      last.tool,
+      identical,
+      `the same ${last.tool} call with identical inputs`,
+    )
+  }
+  const normalizedLast = normalizedKey(last.key)
+  let similar = 0
+  for (let i = calls.length - 1; i >= 0 && normalizedKey(calls[i].key) === normalizedLast; i--) similar++
+  if (similar >= 4) {
+    return stagnationResult(
+      last.tool,
+      similar,
+      `similar ${last.tool} calls that only change ids or numbers`,
+    )
+  }
+  let sameTool = 0
+  for (let i = calls.length - 1; i >= 0 && calls[i].tool === last.tool; i--) sameTool++
+  if (sameTool >= 6) {
+    return stagnationResult(last.tool, sameTool, `${sameTool} consecutive ${last.tool} calls`)
+  }
+  return undefined
+}
+
+function stagnationResult(tool: string, repeats: number, reason: string): ToolStagnation {
+  const warning = [
+    STAGNATION_MARKER,
+    `Progress check: ${reason} in a row.`,
+    "Do not repeat the same inputs again. Change strategy: test a different endpoint, identity or parameter, record the blocked lead and the evidence that blocked it, then try another hypothesis or tool.",
+    "</stagnation_warning>",
+  ].join("\n")
+  return { tool, repeats, reason, warning }
+}
+
 export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
   messages: SessionV1.WithParts[]
   agent: Agent.Info
@@ -22,6 +114,23 @@ export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
   const sessions = yield* Session.Service
   const userMessage = input.messages.findLast((msg) => msg.info.role === "user")
   if (!userMessage) return input.messages
+
+  if (process.env.ARGUS_MODE === "1") {
+    const stagnation = detectToolStagnation(input.messages)
+    const alreadyWarned = userMessage.parts.some(
+      (part) => part.type === "text" && part.text.includes(STAGNATION_MARKER),
+    )
+    if (stagnation && !alreadyWarned) {
+      userMessage.parts.push({
+        id: PartID.ascending(),
+        messageID: userMessage.info.id,
+        sessionID: userMessage.info.sessionID,
+        type: "text",
+        text: stagnation.warning,
+        synthetic: true,
+      })
+    }
+  }
 
   if (!flags.experimentalPlanMode) {
     if (input.agent.name === "plan") {

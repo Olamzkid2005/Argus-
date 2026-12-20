@@ -60,6 +60,7 @@ import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { referencePromptMetadata, referenceTextPart } from "./prompt/reference"
 import { argusFreeformPrompt } from "@/argus/prompt/freeform"
+import { loadAutoArgusBrief } from "@/argus/prompt/auto-brief"
 import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
@@ -1443,10 +1444,14 @@ export const layer = Layer.effect(
               MessageV2.toModelMessagesEffect(msgs, model),
             ])
             const argus = argusFreeformPrompt()
+            const autoBrief = yield* Effect.promise(() => loadAutoArgusBrief()).pipe(
+              Effect.catch(() => Effect.succeed(undefined)),
+            )
             const system = [
               ...env,
               ...instructions,
               ...(argus ? [argus] : []),
+              ...(autoBrief ? [autoBrief] : []),
               ...(skills ? [skills] : []),
             ]
             const format = lastUser.format ?? { type: "text" as const }

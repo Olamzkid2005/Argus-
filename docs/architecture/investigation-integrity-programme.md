@@ -52,15 +52,20 @@ argus-intelligence tool output (TUI) / planner
 `tool/task.ts` uses the existing durable job journal so a child's final answer
 and status are persisted even when the foreground parent call times out or
 the process restarts. A running child remains addressable; the parent can
-recover its result instead of treating it as aborted.
+recover its result instead of treating it as aborted. On completion, failure
+or cancellation, `argus/engagement/subagent-results.ts` also stores the task
+id, parent session, agent, objective, status, output and error in the
+engagement `subagent_results` table through `record_subagent_result.py`.
 
-### 3.2 Display-only redaction (TUI)
+### 3.2 Redaction boundary (TUI)
 
-`packages/core/src/util/redaction.ts` separates display sanitization from
-executable tool input. `session/projector.ts` applies redaction only when
-projecting display parts. Stored messages, tool inputs and executable code
-keep their original bytes. Masking is limited to credential-shaped keys and
-literal credential values.
+`packages/core/src/util/redaction.ts` masks credential-shaped keys and literal
+credential values with a syntax-preserving redactor for executable input.
+Tool execution uses the original event payload, so redaction does not change
+the command or arguments that run. The persisted session copy written through
+`storage/storage.ts` is a redacted copy and does not keep the raw bytes.
+Masking is pattern-based; it does not enforce a file/env-only secret rule and
+cannot guarantee every secret is removed from free-form text.
 
 ### 3.3 Durable CTF ledger
 
@@ -69,19 +74,25 @@ literal credential values.
 - an objective with `flags_total` seeds `flag-1..flag-N`;
 - each flag has status, value and `evidence_ref`;
 - `captured` requires both value and evidence reference;
-- brief output includes counts, per-flag status and pending flag TODOs;
-- a verified finding does not advance a flag without an explicit flag proof.
+- brief output includes counts, per-flag status, optional `flag_format` and
+  pending flag TODOs;
+- `find/locate N flags` wording is detected as a CTF objective;
+- a verified finding does not advance a flag without an explicit flag proof;
+- the flag format is stored, or inferred from a captured value when missing.
 
-Storage is SQLite locally and migration `062_ctf_ledger.sql` on PostgreSQL.
+Storage is SQLite locally and migrations `062_ctf_ledger.sql` and
+`064_investigation_integrity_gaps.sql` on PostgreSQL.
 
 ### 3.4 Verification and finding consistency
 
 `attach_run` upserts findings by identity (type, endpoint, title). A verifier
 result with `CONFIRMED` writes status, verification proof and sets SQLite
 `verified = 1`; `REJECTED` sets `verified = 0`. A later scanner report cannot
-erase a proof. Each run also records `outcome_class`:
-`TESTED_NO_FINDINGS`, `TESTED_AND_NEGATIVE`, `FINDING`, or
-`VERIFIED_FINDING`.
+erase a proof. Each run records a row in `tool_run_outcomes` with
+`outcome_class`: `TESTED_NO_FINDINGS`, `TESTED_AND_NEGATIVE`, `FINDING`,
+`VERIFIED_FINDING`, `EXECUTION_FAILED`, `BLOCKED_BY_DEFENSE`,
+`VERIFIER_UNSUPPORTED` or `INCONCLUSIVE`. Zero-finding runs are attached, and
+native tool exceptions attach an `EXECUTION_FAILED` row before re-raising.
 
 ### 3.5 Hypothesis persistence and outcome classes
 
@@ -96,7 +107,10 @@ uses the engagement tenant so local engagements read the local catalogue
 instead of failing on a PostgreSQL UUID cast. The TUI tool loads skill
 guidance and merges brief TODOs without overwriting existing work.
 `build_brief` hydrates assets from local findings and hypotheses before it
-reports graph counts.
+reports graph counts. In Argus mode, `argus/prompt/auto-brief.ts` loads a
+bounded, cached brief (SPEC recall, CTF state, skill guidance and hypotheses)
+and `session/prompt.ts` adds it to the system prompt before the first model
+step; `ARGUS_AUTO_BRIEF=0` disables this and failures are non-fatal.
 
 ### 3.7 Shared engagement rate budget
 
@@ -115,10 +129,15 @@ backpressure and clear paths.
 ### 3.8 Response provenance
 
 `runtime/response_provenance.py` classifies response metadata into `origin`,
-`edge`, or `challenge`. It records `edge_reached`, `origin_reached`,
-`challenge`, `challenge_marker` and `layer`. `attach_run` stores the result
-under `evidence.response_provenance` and in the run evidence file. It is
-advisory metadata only and never changes authorization decisions.
+`edge`, or `challenge`, and `classify_text_provenance` does the same for raw
+HTTP headers/body text. It records `edge_reached`, `origin_reached`,
+`challenge`, `challenge_marker` and `layer`. `ToolRunner` (normal and
+streaming) stores provenance in the tool result and logs it; `attach_run`
+stores the result under `evidence.response_provenance` and in the run
+evidence file; the TUI `shell` tool stores it in metadata via
+`argus/rate-budget.ts`. It is advisory metadata only and never changes
+authorization decisions. The shell tool also acquires the shared Python-
+compatible SQLite rate budget and updates 429 backpressure.
 
 ### 3.9 Stagnation tracking
 
@@ -137,7 +156,10 @@ After at least 3 checks and the review threshold (300 s default,
 `detected=true`; the first detection sets `new_event=true` and adds a
 high-priority "Strategy change" TODO. A changed fingerprint resets checks and
 window. Storage is SQLite plus migration `063_investigation_progress.sql` for
-PostgreSQL.
+PostgreSQL. Separately, `session/reminders.ts` detects free-form loops from
+completed tool calls (three identical inputs, four calls differing only by
+ids/numbers, or six consecutive calls of one tool) and injects a synthetic
+`<stagnation_warning>` text part into the user message.
 
 ### 3.10 Application dependency model
 
@@ -146,7 +168,10 @@ state:
 
 - finding type components (`observed_at` edge to endpoint);
 - endpoints depend on their parent path, recursively up to the host;
-- hypotheses target their suggested objective ids;
+- findings and evidence add object (`accesses`), identity
+  (`uses_identity`), explicit `depends_on`, related endpoint (`related_to`)
+  and chain (`feeds`) edges;
+- hypotheses target their suggested objective ids and URLs in their text;
 - graph assets add `runs_on` links where a matching endpoint exists;
 - graph relationships add reverse dependency edges.
 
@@ -158,7 +183,8 @@ during hydration. Output is capped at 120 components and 240 dependencies.
 1. Evidence files are written before rows that reference them.
 2. A scanner report never clears an existing verification proof.
 3. A CTF flag capture requires proof; a finding does not imply a flag.
-4. Redaction does not alter stored messages or executable tool input.
+4. Tool execution uses the original payload; stored session copies are
+   redacted and are not guaranteed to match raw bytes.
 5. Shared rate budget and provenance are advisory/rate-only and never expand
    scope, tenant access or approval.
 6. New tables and migrations are additive and idempotent.
@@ -175,10 +201,16 @@ during hydration. Output is capped at 120 components and 240 dependencies.
 ## 6. Deployment notes
 
 - SQLite local mode creates tables lazily through `_ensure_tables`.
-- PostgreSQL deployments apply `062_ctf_ledger.sql` and
-  `063_investigation_progress.sql`.
+- PostgreSQL deployments apply `062_ctf_ledger.sql`,
+  `063_investigation_progress.sql` and
+  `064_investigation_integrity_gaps.sql`.
 - Optional environment variables:
   `ARGUS_RATE_BUDGET_DB` (shared budget path, default
   `~/.argus/rate-budget.sqlite`),
   `ARGUS_ENGAGEMENT_ID` (default engagement id for limiter calls),
-  `ARGUS_STAGNATION_REVIEW_SECONDS` (stagnation threshold, default 300).
+  `ARGUS_STAGNATION_REVIEW_SECONDS` (stagnation threshold, default 300),
+  `ARGUS_AUTO_BRIEF=0` (disable the pre-recon system-prompt brief),
+  `ARGUS_BASH_RATE_RPS` (shell shared-budget base rate, default 10).
+- SQLite local mode creates `tool_run_outcomes` and `subagent_results` in
+  `_ensure_tables`; migration `064_investigation_integrity_gaps.sql` adds them
+  for PostgreSQL deployments.

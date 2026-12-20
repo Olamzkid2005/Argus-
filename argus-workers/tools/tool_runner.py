@@ -31,6 +31,7 @@ from runtime.concurrency import (
     SUBPROCESS_SEMAPHORE,
 )
 from runtime.rate_limiter import PER_HOST_LIMITER, acquire_for_execution, extract_host
+from runtime.response_provenance import classify_text_provenance
 from streaming import emit_error_hint
 from tool_core._compat import UTC
 from tool_core.result import ToolStatus, UnifiedToolResult
@@ -59,6 +60,18 @@ from utils.logging_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_rate_limited_output(text: str) -> bool:
+    lowered = str(text or "").lower()
+    if "429" not in lowered:
+        return False
+    return (
+        "rate" in lowered
+        or "too many requests" in lowered
+        or "http/1.1 429" in lowered
+        or "http/2 429" in lowered
+    )
 
 
 class ToolRunner:
@@ -1276,6 +1289,17 @@ class ToolRunner:
                 except Exception as log_err:
                     logger.warning("Failed to log tool execution: %s", log_err)
 
+                _combined_output = proc_result.stderr + "\n" + proc_result.stdout
+                _provenance = classify_text_provenance(_combined_output)
+                if _provenance:
+                    slog.info(
+                        "response provenance: layer=%s status=%s edge=%s origin=%s challenge=%s",
+                        _provenance.get("layer"),
+                        _provenance.get("status_code"),
+                        _provenance.get("edge_reached"),
+                        _provenance.get("origin_reached"),
+                        _provenance.get("challenge"),
+                    )
                 tool_result = UnifiedToolResult(
                     tool_name=tool,
                     command=[tool_path] + redact_tool_arguments(args),
@@ -1293,13 +1317,13 @@ class ToolRunner:
                     started_at=datetime.fromtimestamp(start_time, tz=UTC),
                     duration_seconds=time.time() - start_time,
                     error_message="",
+                    response_provenance=_provenance,
                 )
                 tool_result.mark_finished()
 
                 # Cross-tool backpressure: detect 429/rate-limit responses (blocker 44)
                 if _target_host:
-                    _combined_output = (proc_result.stderr + " " + proc_result.stdout).lower()
-                    if "429" in _combined_output and "rate" in _combined_output:
+                    if _is_rate_limited_output(_combined_output):
                         PER_HOST_LIMITER.record_backpressure(
                             _target_host, engagement_id=self.engagement_id
                         )
@@ -1749,6 +1773,23 @@ class ToolRunner:
         streaming_success = returncode == 0 or self._shim_attach_failure(
             tool, returncode
         )
+        if _target_host:
+            if _is_rate_limited_output(stdout):
+                PER_HOST_LIMITER.record_backpressure(
+                    _target_host, engagement_id=self.engagement_id
+                )
+            elif streaming_success:
+                PER_HOST_LIMITER.clear_backpressure(
+                    _target_host, engagement_id=self.engagement_id
+                )
+        streaming_provenance = classify_text_provenance(stdout)
+        if streaming_provenance:
+            slog.info(
+                "response provenance: layer=%s status=%s challenge=%s",
+                streaming_provenance.get("layer"),
+                streaming_provenance.get("status_code"),
+                streaming_provenance.get("challenge"),
+            )
         slog.tool_complete(tool, success=streaming_success, duration_ms=duration_ms)
         return UnifiedToolResult(
             tool_name=tool,
@@ -1761,6 +1802,7 @@ class ToolRunner:
             stdout=stdout,
             exit_code=returncode,
             duration_seconds=(time.time() - start),
+            response_provenance=streaming_provenance,
         )
 
     def run_nuclei(

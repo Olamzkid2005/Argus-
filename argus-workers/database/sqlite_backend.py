@@ -139,6 +139,7 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS ctf_objectives (
             engagement_id TEXT PRIMARY KEY,
             objective TEXT NOT NULL DEFAULT '',
+            flag_format TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'active',
             declared_flags INTEGER NOT NULL DEFAULT 0,
             created_at TEXT,
@@ -168,13 +169,53 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
             stagnation_announced INTEGER NOT NULL DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS tool_run_outcomes (
+            id TEXT PRIMARY KEY,
+            engagement_id TEXT NOT NULL,
+            tool TEXT NOT NULL DEFAULT '',
+            target TEXT NOT NULL DEFAULT '',
+            outcome_class TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            evidence_file TEXT NOT NULL DEFAULT '',
+            finding_count INTEGER NOT NULL DEFAULT 0,
+            hypotheses_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT,
+            updated_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS subagent_results (
+            engagement_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            parent_session_id TEXT NOT NULL DEFAULT '',
+            agent TEXT NOT NULL DEFAULT '',
+            objective TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            output TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT,
+            updated_at TEXT,
+            PRIMARY KEY (engagement_id, task_id)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_findings_engagement
             ON findings(engagement_id);
         CREATE INDEX IF NOT EXISTS idx_hypotheses_engagement
             ON hypotheses(engagement_id);
         CREATE INDEX IF NOT EXISTS idx_ctf_flags_engagement
             ON ctf_flags(engagement_id);
+        CREATE INDEX IF NOT EXISTS idx_tool_run_outcomes_engagement
+            ON tool_run_outcomes(engagement_id);
+        CREATE INDEX IF NOT EXISTS idx_subagent_results_engagement
+            ON subagent_results(engagement_id);
     """)
+
+    _ctf_columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(ctf_objectives)").fetchall()
+    }
+    if _ctf_columns and "flag_format" not in _ctf_columns:
+        conn.execute(
+            "ALTER TABLE ctf_objectives ADD COLUMN flag_format TEXT NOT NULL DEFAULT ''"
+        )
 
     # Additive migrations for databases created before a column existed.
     # CREATE TABLE IF NOT EXISTS does not alter an existing table, so every new

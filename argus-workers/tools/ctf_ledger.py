@@ -48,7 +48,15 @@ _FLAG_STATUS_ALIASES = {
     "blocked": "blocked",
     "unavailable": "blocked",
 }
-_CTF_OBJECTIVE_RE = re.compile(r"\bctf\b|\bcapture\b.*\bflags?\b|\bflags?\b.*\bcapture\b", re.I)
+_CTF_OBJECTIVE_RE = re.compile(
+    r"\bctf\b"
+    r"|\bcapture\b.*\bflags?\b|\bflags?\b.*\bcapture\b"
+    r"|\b(?:find|get|locate|discover|solve|obtain|retrieve|collect)\b.*\bflags?\b"
+    r"|\b\d{1,2}\s+(?:ctf\s+)?flags?\b"
+    r"|\bctf\s+challenge\b",
+    re.I,
+)
+_FLAG_FORMAT_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]{0,31})\{[^{}\n]{1,512}\}$")
 _FLAG_COUNT_PATTERNS = (
     re.compile(r"\b(\d{1,2})\s+(?:ctf\s+)?flags?\b", re.I),
     re.compile(r"\bflags?\s*(?:count|total)?\s*[:=]\s*(\d{1,2})\b", re.I),
@@ -116,10 +124,20 @@ def looks_like_ctf_objective(objective: object) -> bool:
     return bool(_CTF_OBJECTIVE_RE.search(str(objective or "").strip()))
 
 
+def infer_flag_format(value: object) -> str:
+    """Infer a simple ``prefix{...}`` flag format from a captured value."""
+    text = str(value or "").strip()
+    match = _FLAG_FORMAT_RE.match(text)
+    if not match:
+        return ""
+    return f"{match.group(1)}{{...}}"
+
+
 def _empty_ledger(engagement_id: str) -> dict[str, Any]:
     return {
         "engagement_id": engagement_id,
         "objective": "",
+        "flag_format": "",
         "status": "active",
         "declared_flags": 0,
         "flags": [],
@@ -178,13 +196,14 @@ def _load_sqlite(engagement_id: str, db_path: Path) -> dict[str, Any]:
     try:
         _ensure_tables(conn)
         obj = conn.execute(
-            "SELECT objective, status, declared_flags, updated_at FROM ctf_objectives WHERE engagement_id = ?",
+            "SELECT objective, flag_format, status, declared_flags, updated_at FROM ctf_objectives WHERE engagement_id = ?",
             (engagement_id,),
         ).fetchone()
         if obj is not None:
             ledger.update(
                 {
                     "objective": str(obj["objective"] or ""),
+                    "flag_format": str(obj["flag_format"] or ""),
                     "status": str(obj["status"] or "active"),
                     "declared_flags": int(obj["declared_flags"] or 0),
                     "updated_at": str(obj["updated_at"] or ""),
@@ -208,7 +227,7 @@ def _load_postgres(engagement_id: str) -> dict[str, Any]:
     ledger = _empty_ledger(engagement_id)
     with db_cursor(commit=False) as (_conn, cursor):
         cursor.execute(
-            "SELECT objective, status, declared_flags, updated_at FROM ctf_objectives WHERE engagement_id = %s",
+            "SELECT objective, flag_format, status, declared_flags, updated_at FROM ctf_objectives WHERE engagement_id = %s",
             (engagement_id,),
         )
         obj = cursor.fetchone()
@@ -216,9 +235,10 @@ def _load_postgres(engagement_id: str) -> dict[str, Any]:
             ledger.update(
                 {
                     "objective": str(obj[0] or ""),
-                    "status": str(obj[1] or "active"),
-                    "declared_flags": int(obj[2] or 0),
-                    "updated_at": str(obj[3] or ""),
+                    "flag_format": str(obj[1] or ""),
+                    "status": str(obj[2] or "active"),
+                    "declared_flags": int(obj[3] or 0),
+                    "updated_at": str(obj[4] or ""),
                 }
             )
         cursor.execute(
@@ -285,6 +305,7 @@ def _apply_updates_in_memory(
     objective: str | None,
     flags_total: int | None,
     updates: object,
+    flag_format: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     now = _now()
     applied: list[dict[str, Any]] = []
@@ -294,6 +315,11 @@ def _apply_updates_in_memory(
         new_objective = str(objective).strip()
         if new_objective:
             objective_text = new_objective
+    format_text = str(ledger.get("flag_format") or "").strip()
+    if flag_format is not None:
+        new_format = str(flag_format).strip()
+        if new_format:
+            format_text = new_format[:80]
     declared = int(ledger.get("declared_flags") or 0)
     if flags_total is not None:
         try:
@@ -372,6 +398,8 @@ def _apply_updates_in_memory(
                 if existing.get("status") == _CAPTURED
                 else now
             )
+            if not format_text:
+                format_text = infer_flag_format(update.get("value"))
         else:
             update["captured_at"] = ""
         flags[flag_id] = update
@@ -383,11 +411,12 @@ def _apply_updates_in_memory(
             }
         )
 
-    if not objective_text and not flags and declared <= 0:
+    if not objective_text and not flags and declared <= 0 and not format_text:
         return applied, errors
 
     flag_list = sorted(flags.values(), key=lambda item: item["flag_id"])
     ledger["objective"] = objective_text
+    ledger["flag_format"] = format_text
     ledger["declared_flags"] = max(declared, len(flag_list))
     ledger["status"] = _objective_status(
         objective_text, flag_list, ledger["declared_flags"]
@@ -407,16 +436,18 @@ def _save_sqlite(ledger: dict[str, Any], db_path: Path) -> None:
         now = ledger.get("updated_at") or _now()
         conn.execute(
             """INSERT INTO ctf_objectives
-               (engagement_id, objective, status, declared_flags, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)
+               (engagement_id, objective, flag_format, status, declared_flags, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(engagement_id) DO UPDATE SET
                    objective=excluded.objective,
+                   flag_format=excluded.flag_format,
                    status=excluded.status,
                    declared_flags=excluded.declared_flags,
                    updated_at=excluded.updated_at""",
             (
                 ledger["engagement_id"],
                 ledger.get("objective") or "",
+                ledger.get("flag_format") or "",
                 ledger.get("status") or "active",
                 int(ledger.get("declared_flags") or 0),
                 now,
@@ -462,16 +493,18 @@ def _save_postgres(ledger: dict[str, Any]) -> None:
     with db_cursor(commit=True) as (_conn, cursor):
         cursor.execute(
             """INSERT INTO ctf_objectives
-               (engagement_id, objective, status, declared_flags, created_at, updated_at)
-               VALUES (%s, %s, %s, %s, %s, %s)
+               (engagement_id, objective, flag_format, status, declared_flags, created_at, updated_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (engagement_id) DO UPDATE SET
                    objective=EXCLUDED.objective,
+                   flag_format=EXCLUDED.flag_format,
                    status=EXCLUDED.status,
                    declared_flags=EXCLUDED.declared_flags,
                    updated_at=EXCLUDED.updated_at""",
             (
                 ledger["engagement_id"],
                 ledger.get("objective") or "",
+                ledger.get("flag_format") or "",
                 ledger.get("status") or "active",
                 int(ledger.get("declared_flags") or 0),
                 now,
@@ -513,6 +546,7 @@ def apply_updates(
     objective: str | None = None,
     flags_total: int | None = None,
     flag_updates: object = None,
+    flag_format: str | None = None,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Apply objective/flag updates and return the saved ledger plus errors."""
@@ -526,8 +560,17 @@ def apply_updates(
             objective=objective,
             flags_total=flags_total,
             updates=flag_updates,
+            flag_format=flag_format,
         )
-        if applied or objective is not None or flags_total is not None or ledger.get("flags") or ledger.get("objective"):
+        if (
+            applied
+            or objective is not None
+            or flags_total is not None
+            or flag_format is not None
+            or ledger.get("flags")
+            or ledger.get("objective")
+            or ledger.get("flag_format")
+        ):
             if db_path is None and _postgres_mode():
                 _save_postgres(ledger)
             else:
@@ -555,6 +598,8 @@ def ledger_summary(ledger: dict[str, Any]) -> dict[str, Any]:
         "available": True,
         "tracked": tracked,
         "objective": objective,
+        "flag_format": str(ledger.get("flag_format") or ""),
+        "flag_format_missing": bool(tracked and not str(ledger.get("flag_format") or "").strip()),
         "status": "completed" if complete else str(ledger.get("status") or "active"),
         "total_flags": total,
         "captured_flags": captured,

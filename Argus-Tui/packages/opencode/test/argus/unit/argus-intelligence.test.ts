@@ -137,12 +137,14 @@ describe("argus-intelligence environment", () => {
       objective: "capture flags",
       maxObjectives: 3,
       ctfObjective: "Capture 2 CTF flags",
+      flagFormat: "flag{...}",
       flagsTotal: 2,
       flagUpdates: [{ flag_id: "flag-1", status: "in_progress" }],
     })
     const argv = brief.argv as string[]
     expect(argv).toContain("--ctf-objective")
     expect(argv[argv.indexOf("--ctf-objective") + 1]).toBe("Capture 2 CTF flags")
+    expect(argv[argv.indexOf("--flag-format") + 1]).toBe("flag{...}")
     expect(argv[argv.indexOf("--flags-total") + 1]).toBe("2")
     expect(JSON.parse(argv[argv.indexOf("--flag-updates") + 1])).toEqual([
       { flag_id: "flag-1", status: "in_progress" },

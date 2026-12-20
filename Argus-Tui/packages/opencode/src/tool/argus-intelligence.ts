@@ -75,6 +75,9 @@ export const Parameters = Schema.Struct({
   ctf_objective: Schema.optional(
     Schema.String.annotate({ description: "Set or update the CTF objective text in the durable ledger" }),
   ),
+  flag_format: Schema.optional(
+    Schema.String.annotate({ description: "Explicit flag format, for example flag{...} or CTF{...}" }),
+  ),
   flags_total: Schema.optional(
     Schema.Number.annotate({ description: "Known number of CTF flags/challenges (1-50)" }),
   ),
@@ -204,6 +207,7 @@ export function runIntelligenceBrief(
     objective: string
     maxObjectives: number
     ctfObjective?: string
+    flagFormat?: string
     flagsTotal?: number
     flagUpdates?: unknown[]
   },
@@ -224,6 +228,7 @@ export function runIntelligenceBrief(
     String(args.maxObjectives),
   ]
   if (args.ctfObjective) argv.push("--ctf-objective", args.ctfObjective)
+  if (args.flagFormat) argv.push("--flag-format", args.flagFormat)
   if (typeof args.flagsTotal === "number" && Number.isFinite(args.flagsTotal)) {
     argv.push("--flags-total", String(Math.max(1, Math.min(50, Math.floor(args.flagsTotal)))))
   }
@@ -449,6 +454,8 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
           const maxObjectives = resolveMaxObjectives(params.max_objectives)
           const ctfObjective =
             typeof params.ctf_objective === "string" ? params.ctf_objective.trim() : ""
+          const flagFormat =
+            typeof params.flag_format === "string" ? params.flag_format.trim() : ""
           const flagsTotal =
             typeof params.flags_total === "number" && Number.isFinite(params.flags_total)
               ? Math.max(1, Math.min(50, Math.floor(params.flags_total)))
@@ -473,6 +480,7 @@ export const ArgusIntelligenceTool = Tool.define<typeof Parameters, Metadata, To
                   objective,
                   maxObjectives,
                   ctfObjective: ctfObjective || undefined,
+                  flagFormat: flagFormat || undefined,
                   flagsTotal,
                   flagUpdates,
                 }),

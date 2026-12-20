@@ -195,8 +195,33 @@ def evidence_path(engagement_id: str, tool: str) -> Path:
     return data_dir() / "evidence" / engagement_id / f"{safe_tool}-{stamp}.json"
 
 
-def _tool_outcome_class(rows: list[dict]) -> str:
-    """Classify one tool run so a clean test is distinguishable from no run."""
+OUTCOME_CLASSES = frozenset(
+    {
+        "TESTED_NO_FINDINGS",
+        "TESTED_AND_NEGATIVE",
+        "FINDING",
+        "VERIFIED_FINDING",
+        "EXECUTION_FAILED",
+        "BLOCKED_BY_DEFENSE",
+        "VERIFIER_UNSUPPORTED",
+        "INCONCLUSIVE",
+    }
+)
+
+
+def _tool_outcome_class(
+    rows: list[dict],
+    *,
+    outcome_class: str | None = None,
+    error: str | None = None,
+) -> str:
+    """Classify one tool run so no run is mistaken for a clean negative."""
+    if outcome_class:
+        normalized = str(outcome_class).strip().upper()
+        if normalized in OUTCOME_CLASSES:
+            return normalized
+    if error:
+        return "EXECUTION_FAILED"
     if not rows:
         return "TESTED_NO_FINDINGS"
     statuses = {
@@ -204,9 +229,87 @@ def _tool_outcome_class(rows: list[dict]) -> str:
     }
     if statuses & {"CONFIRMED", "VERIFIED"}:
         return "VERIFIED_FINDING"
+    proof_statuses: set[str] = set()
+    blocked_marker = False
+    for row in rows:
+        evidence = row.get("evidence")
+        if not isinstance(evidence, dict):
+            continue
+        proof = str(evidence.get("proof_status") or "").strip().lower()
+        if proof:
+            proof_statuses.add(proof)
+        provenance = evidence.get("response_provenance")
+        if isinstance(provenance, dict) and provenance.get("challenge"):
+            blocked_marker = True
+        if isinstance(provenance, dict) and provenance.get("layer") == "challenge":
+            blocked_marker = True
+        text = " ".join(
+            str(evidence.get(key) or "")
+            for key in ("blocked_reason", "error", "challenge_marker")
+        ).lower()
+        if "challenge" in text or "waf" in text:
+            blocked_marker = True
+    types = {str(row.get("type") or "").strip().upper() for row in rows}
+    if (
+        "blocked" in proof_statuses
+        or blocked_marker
+        or statuses & {"BLOCKED", "BLOCKED_BY_DEFENSE"}
+        or any("WAF_BLOCK" in item or "CHALLENGE" in item for item in types)
+    ):
+        return "BLOCKED_BY_DEFENSE"
+    if "unsupported" in proof_statuses:
+        return "VERIFIER_UNSUPPORTED"
+    if "inconclusive" in proof_statuses or statuses & {"INCONCLUSIVE"}:
+        return "INCONCLUSIVE"
     if statuses <= {"REJECTED"}:
         return "TESTED_AND_NEGATIVE"
     return "FINDING"
+
+
+def _persist_tool_outcome(
+    db_path: Path,
+    *,
+    engagement_id: str,
+    tool: str,
+    target: str,
+    outcome_class: str,
+    error: str,
+    evidence_file: str,
+    finding_count: int,
+    hypotheses_count: int,
+) -> str:
+    """Store one run outcome row in the engagement store."""
+    from database.sqlite_backend import _ensure_tables
+
+    outcome_id = str(uuid.uuid4())
+    now = datetime.now(UTC).isoformat()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        _ensure_tables(conn)
+        conn.execute(
+            """INSERT INTO tool_run_outcomes
+               (id, engagement_id, tool, target, outcome_class, error,
+                evidence_file, finding_count, hypotheses_count,
+                created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                outcome_id,
+                engagement_id,
+                str(tool or ""),
+                str(target or ""),
+                outcome_class,
+                str(error or ""),
+                evidence_file,
+                int(finding_count),
+                int(hypotheses_count),
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return outcome_id
 
 
 def persist_hypotheses(
@@ -293,6 +396,77 @@ def persist_hypotheses(
         conn.close()
 
 
+_SUBAGENT_TEXT_LIMIT = 500_000
+
+
+def record_subagent_result(
+    engagement_id: str,
+    task_id: str,
+    *,
+    parent_session_id: str = "",
+    agent: str = "",
+    objective: str = "",
+    status: str = "",
+    output: str = "",
+    error: str = "",
+    db_path: Path | None = None,
+) -> dict:
+    """Durably store one subagent status and final answer."""
+    engagement_id = str(engagement_id or "").strip()
+    task_id = str(task_id or "").strip()
+    if not engagement_id or not task_id:
+        raise ValueError("engagement_id and task_id are required")
+    path = db_path or default_db_path()
+    ensure_engagement(engagement_id, "", db_path=path)
+    now = datetime.now(UTC).isoformat()
+    output_text = str(output or "")[:_SUBAGENT_TEXT_LIMIT]
+    error_text = str(error or "")[:_SUBAGENT_TEXT_LIMIT]
+    status_text = str(status or "").strip().lower() or "unknown"
+    conn = _open(path)
+    try:
+        existing = conn.execute(
+            "SELECT created_at FROM subagent_results WHERE engagement_id = ? AND task_id = ?",
+            (engagement_id, task_id),
+        ).fetchone()
+        created_at = str(existing["created_at"] or now) if existing else now
+        conn.execute(
+            """INSERT INTO subagent_results
+               (engagement_id, task_id, parent_session_id, agent, objective,
+                status, output, error, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(engagement_id, task_id) DO UPDATE SET
+                   parent_session_id=excluded.parent_session_id,
+                   agent=excluded.agent,
+                   objective=excluded.objective,
+                   status=excluded.status,
+                   output=excluded.output,
+                   error=excluded.error,
+                   updated_at=excluded.updated_at""",
+            (
+                engagement_id,
+                task_id,
+                str(parent_session_id or ""),
+                str(agent or ""),
+                str(objective or "")[:2000],
+                status_text,
+                output_text,
+                error_text,
+                created_at,
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "engagement_id": engagement_id,
+        "task_id": task_id,
+        "status": status_text,
+        "stored": True,
+        "db": str(path),
+    }
+
+
 def attach_run(
     engagement_id: str,
     tool: str,
@@ -301,6 +475,8 @@ def attach_run(
     *,
     hypotheses: list[dict] | None = None,
     db_path: Path | None = None,
+    outcome_class: str | None = None,
+    error: str | None = None,
 ) -> dict:
     """Write *findings* and their raw output under *engagement_id*.
 
@@ -324,9 +500,18 @@ def attach_run(
             continue
         evidence = entry.get("evidence")
         evidence = dict(evidence) if isinstance(evidence, dict) else {}
-        http_response = evidence.get("http_response")
-        if not isinstance(http_response, dict):
-            http_response = evidence.get("httpResponse")
+        http_response = None
+        for key in (
+            "http_response",
+            "httpResponse",
+            "response",
+            "response_evidence",
+            "responseEvidence",
+        ):
+            candidate = evidence.get(key)
+            if isinstance(candidate, dict):
+                http_response = candidate
+                break
         provenance = None
         if isinstance(http_response, dict):
             try:
@@ -379,7 +564,9 @@ def attach_run(
             }
         )
 
-    outcome_class = _tool_outcome_class(rows)
+    resolved_outcome = _tool_outcome_class(
+        rows, outcome_class=outcome_class, error=error
+    )
     evidence_file.parent.mkdir(parents=True, exist_ok=True)
     evidence_file.write_text(
         json.dumps(
@@ -387,7 +574,8 @@ def attach_run(
                 "engagement_id": engagement_id,
                 "tool": tool,
                 "target": target,
-                "outcome_class": outcome_class,
+                "outcome_class": resolved_outcome,
+                "error": str(error or ""),
                 "response_provenance": response_provenance,
                 "finding_count": len(rows),
                 "hypotheses": list(hypotheses or []),
@@ -438,10 +626,30 @@ def attach_run(
     finally:
         repo.close()
 
+    outcome_id = ""
+    try:
+        outcome_id = _persist_tool_outcome(
+            path,
+            engagement_id=engagement_id,
+            tool=tool,
+            target=target,
+            outcome_class=resolved_outcome,
+            error=str(error or ""),
+            evidence_file=str(evidence_file),
+            finding_count=len(rows),
+            hypotheses_count=hypotheses_saved,
+        )
+    except Exception as exc:  # noqa: BLE001 - evidence file still records it
+        print(
+            f"run_engagement: could not persist run outcome: {exc}",
+            file=sys.stderr,
+        )
+
     return {
         "engagement_id": engagement_id,
         "evidence_file": str(evidence_file),
-        "outcome_class": outcome_class,
+        "outcome_class": resolved_outcome,
+        "outcome_id": outcome_id,
         "findings": len(rows),
         "finding_ids": finding_ids,
         "hypotheses": hypotheses_saved,

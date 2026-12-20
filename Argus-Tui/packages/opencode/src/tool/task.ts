@@ -15,6 +15,7 @@ import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
 import * as Log from "@opencode-ai/core/util/log"
+import { recordSubagentResult } from "@/argus/engagement/subagent-results"
 
 export interface TaskPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
@@ -373,7 +374,19 @@ export const TaskTool = Tool.define(
         Effect.onExit(effect, (exit) =>
           Effect.sync(() => {
             const status = Exit.isSuccess(exit) ? "completed" : Exit.hasInterrupts(exit) ? "cancelled" : "failed"
-            logTerminal(status, Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined)
+            const error = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined
+            const text = Exit.isSuccess(exit) ? exit.value : ""
+            logTerminal(status, error)
+            recordSubagentResult({
+              engagementId,
+              taskId: nextSession.id,
+              parentSessionId: ctx.sessionID,
+              agent: next.name,
+              objective: params.description,
+              status,
+              output: text,
+              error: error ?? "",
+            })
           }),
         )
 

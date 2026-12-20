@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -256,6 +257,116 @@ def _application_dependency_model(
         if finding_id and finding_id not in edge["finding_ids"]:
             edge["finding_ids"].append(finding_id)
 
+    def ensure_endpoint(
+        url: str, *, finding_id: str = "", source: str = ""
+    ) -> str:
+        chain = _endpoint_hierarchy(url)
+        if not chain:
+            return ""
+        endpoint_key = add_component(
+            f"endpoint:{chain[0]}",
+            "endpoint",
+            chain[0],
+            finding_id=finding_id,
+            source=source,
+        )
+        parent = endpoint_key
+        for key in chain[1:]:
+            kind = "host" if "/" not in key else "path"
+            label = key.split("/", 1)[0] if kind == "host" else "/" + key.split("/", 1)[1]
+            component_key = add_component(
+                f"{kind}:{key}", kind, label, finding_id=finding_id, source="endpoint_hierarchy"
+            )
+            add_dependency(parent, component_key, "depends_on", finding_id=finding_id)
+            parent = component_key
+        return endpoint_key
+
+    def names(value: Any) -> list[str]:
+        if isinstance(value, str):
+            text = value.strip()
+            return [text] if text else []
+        if isinstance(value, dict):
+            for key in ("name", "label", "id", "value", "object"):
+                item = value.get(key)
+                if isinstance(item, str) and item.strip():
+                    return [item.strip()]
+            return []
+        if isinstance(value, (list, tuple, set)):
+            out: list[str] = []
+            for item in value:
+                out.extend(names(item))
+            return out
+        return []
+
+    def linked_components(
+        anchor_key: str,
+        source: dict[str, Any],
+        *,
+        finding_id: str = "",
+        source_name: str = "metadata",
+    ) -> None:
+        if not anchor_key:
+            return
+        for field in ("business_object", "business_objects", "object", "objects", "resource", "resources"):
+            for name in names(source.get(field))[:12]:
+                object_key = add_component(
+                    f"object:{name.lower()[:80]}",
+                    "object",
+                    name[:160],
+                    finding_id=finding_id,
+                    source=source_name,
+                )
+                add_dependency(anchor_key, object_key, "accesses", finding_id=finding_id)
+        for field in ("identity", "identities", "auth", "auth_flow", "role", "actor", "principal"):
+            for name in names(source.get(field))[:12]:
+                identity_key = add_component(
+                    f"identity:{name.lower()[:80]}",
+                    "identity",
+                    name[:160],
+                    finding_id=finding_id,
+                    source=source_name,
+                )
+                add_dependency(anchor_key, identity_key, "uses_identity", finding_id=finding_id)
+        for field in ("depends_on", "dependency", "dependencies"):
+            for dep in names(source.get(field))[:12]:
+                if dep.startswith("http://") or dep.startswith("https://"):
+                    dep_key = ensure_endpoint(dep, finding_id=finding_id, source=source_name)
+                else:
+                    dep_key = add_component(
+                        f"component:{dep.lower()[:80]}",
+                        "component",
+                        dep[:160],
+                        finding_id=finding_id,
+                        source=source_name,
+                    )
+                add_dependency(anchor_key, dep_key, "depends_on", finding_id=finding_id)
+        related_keys: list[str] = []
+        for field in ("related_endpoints", "related_endpoint", "next_endpoint", "endpoints"):
+            for related in names(source.get(field))[:12]:
+                if related.startswith("http://") or related.startswith("https://"):
+                    related_key = ensure_endpoint(related, finding_id=finding_id, source=source_name)
+                    if related_key:
+                        related_keys.append(related_key)
+        for related_key in related_keys:
+            add_dependency(anchor_key, related_key, "related_to", finding_id=finding_id)
+        chain = names(source.get("chain"))[:12]
+        chain_keys: list[str] = []
+        for item in chain:
+            if item.startswith("http://") or item.startswith("https://"):
+                item_key = ensure_endpoint(item, finding_id=finding_id, source=source_name)
+            else:
+                item_key = add_component(
+                    f"component:{item.lower()[:80]}",
+                    "component",
+                    item[:160],
+                    finding_id=finding_id,
+                    source=source_name,
+                )
+            if item_key:
+                chain_keys.append(item_key)
+        for previous, following in zip(chain_keys, chain_keys[1:]):
+            add_dependency(previous, following, "feeds", finding_id=finding_id)
+
     for finding in findings:
         if not isinstance(finding, dict):
             continue
@@ -272,26 +383,26 @@ def _application_dependency_model(
             finding_id=finding_id,
             source=source,
         )
-        if endpoint:
-            chain = _endpoint_hierarchy(endpoint)
-            endpoint_key = add_component(
-                f"endpoint:{chain[0]}",
-                "endpoint",
-                chain[0],
+        anchor_key = ensure_endpoint(endpoint, finding_id=finding_id, source=source) if endpoint else type_key
+        if anchor_key:
+            if endpoint and anchor_key != type_key:
+                add_dependency(type_key, anchor_key, "observed_at", finding_id=finding_id)
+            linked_components(
+                anchor_key,
+                finding,
                 finding_id=finding_id,
-                source=source,
+                source_name="finding_metadata",
             )
-            add_dependency(type_key, endpoint_key, "observed_at", finding_id=finding_id)
-            parent = endpoint_key
-            for key in chain[1:]:
-                kind = "host" if "/" not in key else "path"
-                label = key.split("/", 1)[0] if kind == "host" else "/" + key.split("/", 1)[1]
-                component_key = add_component(
-                    f"{kind}:{key}", kind, label, source="endpoint_hierarchy"
+            evidence = finding.get("evidence")
+            if isinstance(evidence, dict):
+                linked_components(
+                    anchor_key,
+                    evidence,
+                    finding_id=finding_id,
+                    source_name="evidence_metadata",
                 )
-                add_dependency(parent, component_key, "depends_on", finding_id=finding_id)
-                parent = component_key
 
+    url_re = re.compile(r"https?://[^\s,;)\]\"'<>]+")
     for hypothesis in hypotheses:
         if not isinstance(hypothesis, dict):
             continue
@@ -319,6 +430,18 @@ def _application_dependency_model(
                 source="hypotheses",
             )
             add_dependency(key, objective_key, "targets")
+        linked_components(
+            key,
+            hypothesis,
+            source_name="hypothesis_metadata",
+        )
+        evidence = hypothesis.get("evidence")
+        if isinstance(evidence, dict):
+            linked_components(key, evidence, source_name="hypothesis_evidence")
+        for match in url_re.findall(description)[:6]:
+            endpoint_key = ensure_endpoint(match.rstrip(".,;"), source="hypothesis_text")
+            if endpoint_key:
+                add_dependency(key, endpoint_key, "tests")
 
     graph = graph_context if isinstance(graph_context, dict) else {}
     for asset in graph.get("assets") or []:
@@ -897,6 +1020,11 @@ def _suggested_todos(
             add(f"Find and capture CTF flag {name}", "high")
         if not ctf.get("flags") and ctf.get("objective") and not ctf.get("complete"):
             add(f"CTF objective: {ctf['objective']}", "high")
+        if ctf.get("tracked") and ctf.get("flag_format_missing"):
+            add(
+                "Record the CTF flag format (for example prefix{...}) and each flag objective",
+                "medium",
+            )
 
     if isinstance(spec_recall, dict):
         for candidate in spec_recall.get("candidates") or []:
@@ -975,6 +1103,7 @@ def build_brief(
     ctf_objective: str = "",
     flags_total: int | None = None,
     flag_updates: object = None,
+    flag_format: str = "",
 ) -> dict[str, Any]:
     """Build the bounded planning brief for one engagement."""
     engagement_id = str(engagement_id or "").strip()
@@ -1128,6 +1257,7 @@ def build_brief(
             objective_text
             or flags_total is not None
             or flag_updates is not None
+            or str(flag_format or "").strip()
             or (str(objective or "").strip() and looks_like_ctf_objective(objective))
         )
         if should_write_ctf:
@@ -1137,6 +1267,7 @@ def build_brief(
                 or (str(objective).strip() if looks_like_ctf_objective(objective) else None),
                 flags_total=flags_total,
                 flag_updates=flag_updates,
+                flag_format=str(flag_format or "").strip() or None,
                 db_path=explicit_db_path,
             )
             ctf_update = {
@@ -1271,6 +1402,7 @@ def main() -> int:
     parser.add_argument("--ctf-objective", default="")
     parser.add_argument("--flags-total", type=int, default=None)
     parser.add_argument("--flag-updates", default="")
+    parser.add_argument("--flag-format", default="")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
@@ -1293,6 +1425,7 @@ def main() -> int:
         ctf_objective=args.ctf_objective,
         flags_total=args.flags_total,
         flag_updates=flag_updates,
+        flag_format=args.flag_format,
     )
     print(json.dumps(brief, indent=2, sort_keys=True, default=str))
     return 0 if brief.get("available") else 1
