@@ -133,10 +133,10 @@ describe("loadToolVersionChecks", () => {
   // wrapper tools/jwt_scan.py, with no version to check), and trufflehog,
   // govulncheck and dependency_check were removed from the registry because
   // each only re-ran gitleaks, gosec or pip-audit.
-  it("populates all 42 external tools with version checks", async () => {
+  it("populates all 43 external tools with version checks", async () => {
     const { loadToolVersionChecks } = await import("../../../../src/argus/commands/doctor")
     const map = loadToolVersionChecks(yamlPath)
-    expect(map.size).toBe(42)
+    expect(map.size).toBe(43)
   })
 
   it("skips agent-internal tools (no version_cmd)", async () => {
@@ -160,11 +160,11 @@ describe("loadToolVersionChecks", () => {
 })
 
 describe("securityAgentsCheck", () => {
-  it("names all four roles with the surface derived from their ruleset", async () => {
+  it("names all five roles with the surface derived from their ruleset", async () => {
     const { securityAgentsCheck } = await import("../../../../src/argus/commands/doctor")
     const result = securityAgentsCheck()
     expect(result.status).toBe("PASS")
-    for (const role of ["recon", "vuln-scan", "verifier", "reporter"]) {
+    for (const role of ["recon", "vuln-scan", "attacker", "verifier", "reporter"]) {
       expect(result.message).toContain(`${role} [all]`)
     }
     // recon: read-only, no bash — plus the passive low-risk recon tools,
@@ -175,7 +175,12 @@ describe("securityAgentsCheck", () => {
     // vuln-scan: scanner bash auto-allowed (plan Q-1) plus every executable
     // registry tool as a native call (adding a registry tool updates this).
     expect(result.message).toContain(
-      "vuln-scan [all] allow: ai-surface, ai-vuln-scanner, alterx, amass, api-spec, argus-intelligence, arjun, assessment-orchestrator, attack-path-generator, attack-surface-mapper, bandit, bash, brakeman, browser-security-operator, bucket-upload, chaos, cloud-enum, cloud-metadata-probe, commix, coverage-report, dalfox, dnsx, engagement-analytics-engine, eslint, evidence-intelligence-engine, executive-report-generator, ffuf, finding-correlation-engine, finding-verifier, gau, github-endpoints, gitleaks, glob, gosec, gospider, graphql, grep, httpx, infrastructure-security-analyzer, jwt-tool, katana, list, llm-exploit-sample, llm-polyglot, login, masscan, naabu, nikto, nmap, npm-audit, nuclei, phpcs, pip-audit, playwright-bola, playwright-privesc, playwright-xss, read, register, s3scanner, secure-code-intelligence-engine, semgrep, session-hijack, shuffledns, sn1per, source-map-extractor, spotbugs, sqli-polyglot, sqlmap, subfinder, testssl, threat-intelligence-aggregator, trivy, uncover, verification-agent, vulnerability-knowledge-engine, wafw00f, waybackurls, web-scanner, webfetch, websearch, whatweb, workflow-intelligence-engine, wpscan, zword-callees, zword-callers, zword-decompile, zword-diff-binaries, zword-find-function, zword-find-string, zword-import-artifact, zword-inspect-artifact, zword-xrefs | ask: none | deny: *",
+      "vuln-scan [all] allow: ai-surface, ai-vuln-scanner, alterx, amass, api-spec, argus-intelligence, arjun, assessment-orchestrator, attack-path-generator, attack-surface-mapper, bandit, bash, brakeman, browser-security-operator, bucket-upload, chaos, cloud-enum, cloud-metadata-probe, commix, coverage-report, dalfox, dnsx, engagement-analytics-engine, eslint, evidence-intelligence-engine, executive-report-generator, ffuf, finding-correlation-engine, finding-verifier, gau, github-endpoints, gitleaks, glob, gosec, gospider, graphql, grep, httpx, hydra, infrastructure-security-analyzer, injector, jwt-tool, katana, list, llm-exploit-sample, llm-polyglot, login, masscan, naabu, nikto, nmap, npm-audit, nuclei, phpcs, pip-audit, playwright-bola, playwright-privesc, playwright-xss, read, register, s3scanner, secure-code-intelligence-engine, semgrep, session-hijack, shuffledns, sn1per, source-map-extractor, spotbugs, sqli-polyglot, sqlmap, subfinder, testssl, threat-intelligence-aggregator, trivy, uncover, verification-agent, vulnerability-knowledge-engine, wafw00f, waybackurls, web-scanner, webfetch, websearch, whatweb, workflow-intelligence-engine, wpscan, zword-callees, zword-callers, zword-decompile, zword-diff-binaries, zword-find-function, zword-find-string, zword-import-artifact, zword-inspect-artifact, zword-xrefs | ask: none | deny: *",
+    )
+    // attacker: unrestricted — every tool, phase and risk tier is allowed via
+    // `*`, so the surface is `*` plus the derived registry tool list.
+    expect(result.message).toContain(
+      "attacker [all] allow: *, ai-surface, ai-vuln-scanner, alterx, amass, api-spec, argus-intelligence, arjun, assessment-orchestrator, attack-path-generator, attack-surface-mapper, bandit, brakeman, browser-security-operator, bucket-upload, chaos, cloud-enum, cloud-metadata-probe, commix, coverage-report, dalfox, dnsx, engagement-analytics-engine, eslint, evidence-intelligence-engine, executive-report-generator, ffuf, finding-correlation-engine, finding-verifier, gau, github-endpoints, gitleaks, gosec, gospider, graphql, httpx, hydra, infrastructure-security-analyzer, injector, jwt-tool, katana, list, llm-exploit-sample, llm-polyglot, login, masscan, naabu, nikto, nmap, npm-audit, nuclei, phpcs, pip-audit, playwright-bola, playwright-privesc, playwright-xss, register, s3scanner, secure-code-intelligence-engine, semgrep, session-hijack, shuffledns, sn1per, source-map-extractor, spotbugs, sqli-polyglot, sqlmap, subfinder, testssl, threat-intelligence-aggregator, trivy, uncover, verification-agent, vulnerability-knowledge-engine, wafw00f, waybackurls, web-scanner, whatweb, workflow-intelligence-engine, wpscan, zword-callees, zword-callers, zword-decompile, zword-diff-binaries, zword-find-function, zword-find-string, zword-import-artifact, zword-inspect-artifact, zword-xrefs | ask: none | deny: none",
     )
     // verifier: deliberately narrower than vuln-scan — low/medium risk only,
     // recon/scan/deep_scan phases only, no state-modifying auth or storage
@@ -183,7 +188,7 @@ describe("securityAgentsCheck", () => {
     // no high/critical injectors or post-exploit probes. Derived from the
     // registry (reclassifying a tool updates this line).
     expect(result.message).toContain(
-      "verifier [all] allow: ai-surface, alterx, amass, api-spec, argus-intelligence, arjun, attack-surface-mapper, bash, browser-security-operator, chaos, cloud-enum, dalfox, dnsx, ffuf, finding-verifier, gau, github-endpoints, glob, gospider, graphql, grep, httpx, jwt-tool, katana, list, llm-polyglot, naabu, nikto, nmap, nuclei, playwright-bola, playwright-privesc, playwright-xss, read, s3scanner, session-hijack, shuffledns, source-map-extractor, sqli-polyglot, subfinder, testssl, threat-intelligence-aggregator, uncover, verification-agent, wafw00f, waybackurls, web-scanner, webfetch, websearch, whatweb, wpscan | ask: none | deny: *",
+      "verifier [all] allow: ai-surface, alterx, amass, api-spec, argus-intelligence, arjun, attack-surface-mapper, bash, browser-security-operator, chaos, cloud-enum, dalfox, dnsx, ffuf, finding-verifier, gau, github-endpoints, glob, gospider, graphql, grep, httpx, injector, jwt-tool, katana, list, llm-polyglot, naabu, nikto, nmap, nuclei, playwright-bola, playwright-privesc, playwright-xss, read, s3scanner, session-hijack, shuffledns, source-map-extractor, sqli-polyglot, subfinder, testssl, threat-intelligence-aggregator, uncover, verification-agent, wafw00f, waybackurls, web-scanner, webfetch, websearch, whatweb, wpscan | ask: none | deny: *",
     )
     // reporter: writes confined to evidence/ and reports/ (plan Q-2)
     expect(result.message).toContain("reporter [all] allow: argus-intelligence, edit(**/evidence/**, **/reports/**), glob, grep, list, read")

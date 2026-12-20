@@ -66,7 +66,7 @@ afterEach(async () => {
 
 it.instance("bash is visible to roles allowed to run it", () =>
   Effect.gen(function* () {
-    for (const name of ["build", "vuln-scan", "verifier"]) {
+    for (const name of ["build", "vuln-scan", "attacker", "verifier"]) {
       expect(yield* visible(name), name).toContain("bash")
     }
   }),

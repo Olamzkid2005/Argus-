@@ -63,7 +63,7 @@ it.instance("returns default native agents when no config", () =>
 
 it.instance("registers the Argus security subagents", () =>
   Effect.gen(function* () {
-    for (const name of ["recon", "vuln-scan", "verifier", "reporter"]) {
+    for (const name of ["recon", "vuln-scan", "attacker", "verifier", "reporter"]) {
       const agent = yield* load((svc) => svc.get(name))
       expect(agent).toBeDefined()
       // mode "all", not "subagent": the TUI Tab cycle filters subagents out.
@@ -83,6 +83,14 @@ it.instance("security subagents keep least privilege", () =>
     const vulnScan = yield* load((svc) => svc.get("vuln-scan"))
     expect(evalPerm(vulnScan, "bash")).toBe("allow")
     expect(evalPerm(vulnScan, "edit")).toBe("deny")
+
+    const attacker = yield* load((svc) => svc.get("attacker"))
+    expect(evalPerm(attacker, "bash")).toBe("allow")
+    // The attacker is unrestricted: even tools the other roles deny.
+    expect(evalPerm(attacker, "edit")).toBe("allow")
+    expect(evalPerm(attacker, "sqlmap")).toBe("allow")
+    expect(evalPerm(attacker, "llm-exploit-sample")).toBe("allow")
+    expect(evalPerm(attacker, "cloud-metadata-probe")).toBe("allow")
 
     const verifier = yield* load((svc) => svc.get("verifier"))
     expect(evalPerm(verifier, "bash")).toBe("allow")
@@ -741,6 +749,7 @@ it.instance(
         // must be disabled too for "no primary visible agent" to hold.
         recon: { disable: true },
         "vuln-scan": { disable: true },
+        attacker: { disable: true },
         verifier: { disable: true },
         reporter: { disable: true },
       },

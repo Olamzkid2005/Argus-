@@ -444,6 +444,48 @@ tools:
       coverage_score: 65
       cost: high
 
+  - name: hydra
+    label: Hydra Password Cracker
+    description: Online credential brute-force against a login form or HTTP basic-auth endpoint
+    capabilities:
+      - auth_detection
+      - credential_analysis
+    requires_auth: false
+    destructive: true
+    supports_api: true
+    supports_web: true
+    timeout_seconds: 300
+    version_cmd: 'hydra -h'
+    version_regex: '\d+\.\d+'
+    min_version: "9.0.0"
+    scoring:
+      confidence_score: 85
+      coverage_score: 70
+    signal_quality: CONFIRMED
+    priority: 70
+    cost: medium
+    consumes: []
+    provides: [default_credentials]
+
+  - name: injector
+    label: Deterministic Payload Injector (SSTI/NoSQL/LDAP)
+    description: Marker-wrapped template differentials and operator/filter probes across GET, POST, JSON and GraphQL templates
+    capabilities:
+      - template_scanning
+    requires_auth: false
+    destructive: false
+    supports_api: true
+    supports_web: true
+    timeout_seconds: 300
+    scoring:
+      confidence_score: 80
+      coverage_score: 65
+    signal_quality: PROBABLE
+    priority: 74
+    cost: medium
+    consumes: [endpoints, parameterized_forms]
+    provides: [ssti_findings, nosql_findings, ldap_findings]
+
   - name: testssl
     label: TestSSL TLS Scanner
     capabilities:

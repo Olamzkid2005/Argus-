@@ -13,6 +13,7 @@
  *
  * Per docs/cyber-harness-plan.md (Q-1): `vuln-scan` bash is auto-allowed.
  * `reporter` may write only under evidence/ and reports/ (Q-2).
+ * `attacker` is unrestricted: all tools, phases and risk tiers are allowed.
  */
 
 import { REGISTRY_TOOL_SPECS } from "@/tool/argus-tools.specs.generated"
@@ -21,7 +22,7 @@ export type PermissionAction = "allow" | "ask" | "deny"
 export type PermissionRule = PermissionAction | Record<string, PermissionAction>
 
 export interface SecurityRole {
-  readonly name: "recon" | "vuln-scan" | "verifier" | "reporter"
+  readonly name: "recon" | "vuln-scan" | "attacker" | "verifier" | "reporter"
   /** `all` so the role is selectable with Tab and callable as a subagent. */
   readonly mode: "all"
   /** Description shown in the agent picker; also states the tool policy. */
@@ -158,6 +159,22 @@ export const SECURITY_ROLES: readonly SecurityRole[] = [
       list: "allow",
       webfetch: "allow",
       websearch: "allow",
+      ...classifiedToolAllow(),
+    },
+  },
+  {
+    name: "attacker",
+    mode: "all",
+    description:
+      "Active exploitation subagent with unrestricted access to every tool — including all high-risk and destructive capabilities. Turns candidate findings into concrete, reproducible impacts using injectors, auth flows, uploads, browser testing and post-exploit probes. Respects scope, rate limits and destructive-action logging.",
+    permission: {
+      // Unrestricted: every permission, tool, phase and risk tier is allowed.
+      // The derived registry list below is redundant with `*` but keeps the
+      // allow surface self-documenting (doctor enumerates it) and guards
+      // against any future rule-ordering change. argus-intelligence is a
+      // native tool outside the registry, so it is listed explicitly.
+      "*": "allow",
+      "argus-intelligence": "allow",
       ...classifiedToolAllow(),
     },
   },

@@ -52,6 +52,48 @@ describe("security role tool policy", () => {
     }
   })
 
+  test("attacker is unrestricted and reaches every high-risk and destructive tool", () => {
+    const attacker = SECURITY_ROLES.find((r) => r.name === "attacker")
+    expect(attacker).toBeDefined()
+    expect(attacker?.mode).toBe("all")
+    // The wildcard is an explicit allow, so no builtin (bash, edit, read,
+    // external_directory, ...) is left at the default ask/deny.
+    expect(attacker?.permission["*"]).toBe("allow")
+    const allowed = new Set(allowList("attacker"))
+    for (const tool of [
+      "sqlmap",
+      "commix",
+      "hydra",
+      "llm-exploit-sample",
+      "cloud-metadata-probe",
+      "sn1per",
+      "masscan",
+      "injector",
+      "sqli-polyglot",
+      "llm-polyglot",
+      "session-hijack",
+      "playwright-bola",
+      "playwright-privesc",
+      "playwright-xss",
+      "register",
+      "login",
+      "bucket-upload",
+    ]) {
+      expect(allowed.has(tool), `attacker must allow ${tool}`).toBe(true)
+    }
+  })
+
+  test("attacker is a superset of vuln-scan's registry tools", () => {
+    const attacker = new Set(allowList("attacker"))
+    // Builtins and inline-only tools are covered by the attacker's `*` wildcard
+    // rather than named explicitly, so restrict the check to registry tools.
+    const nonRegistry = new Set(["argus-intelligence", "bash", "read", "grep", "glob", "list", "webfetch", "websearch"])
+    for (const tool of allowList("vuln-scan")) {
+      if (nonRegistry.has(tool)) continue
+      expect(attacker.has(tool), `attacker must allow ${tool}`).toBe(true)
+    }
+  })
+
   test("verifier's bash grant is explicit", () => {
     const verifier = SECURITY_ROLES.find((r) => r.name === "verifier")
     expect(verifier?.permission.bash).toBe("allow")

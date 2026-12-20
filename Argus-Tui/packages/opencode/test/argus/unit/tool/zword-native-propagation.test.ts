@@ -382,7 +382,7 @@ describe("a local artifact is authorized as a file, never as a hostname", () => 
 })
 
 describe("declared risk and role enforcement agree", () => {
-  function allowed(role: "recon" | "vuln-scan" | "verifier", id = "zword-import-artifact"): boolean {
+  function allowed(role: "recon" | "vuln-scan" | "attacker" | "verifier", id = "zword-import-artifact"): boolean {
     const entry = SECURITY_ROLES.find((r) => r.name === role)!
     return entry.permission[id] === "allow"
   }
@@ -393,6 +393,8 @@ describe("declared risk and role enforcement agree", () => {
     expect(spec.targetKind).toBe("path")
     expect(allowed("recon")).toBe(false)
     expect(allowed("vuln-scan")).toBe(true)
+    // The attacker is unrestricted, so even medium-risk analysis tools pass.
+    expect(allowed("attacker")).toBe(true)
     // Importing is an `analyze`-phase step; the verifier runs recon/scan
     // phases only, so it re-verifies with the read-only tools instead.
     expect(allowed("verifier")).toBe(false)

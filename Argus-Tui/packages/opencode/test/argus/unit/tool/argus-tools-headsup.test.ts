@@ -260,6 +260,7 @@ describe("P-F model-visible operational notes", () => {
       }
       const scanner = allow("vuln-scan")
       const recon = allow("recon")
+      const attacker = allow("attacker")
       for (const spec of REGISTRY_TOOL_SPECS) {
         // Eligibility is risk/phase derived, exactly as before P-F. A tool with
         // no warnings and a tool with five are treated identically.
@@ -267,6 +268,8 @@ describe("P-F model-visible operational notes", () => {
         expect(recon.has(spec.id), `${spec.id} recon eligibility`).toBe(
           spec.phases.includes("recon") && spec.risk === "low",
         )
+        // The attacker is unrestricted: every registry tool is eligible.
+        expect(attacker.has(spec.id), `${spec.id} attacker eligibility`).toBe(true)
       }
       const noisy = REGISTRY_TOOL_SPECS.filter((spec) => (spec.headsUp ?? []).length >= 5).map((spec) => spec.id)
       expect(noisy.length).toBeGreaterThan(0)
