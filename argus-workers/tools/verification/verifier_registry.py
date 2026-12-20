@@ -10,6 +10,7 @@ PYTHON_BUILTIN_ORACLES: dict[str, str] = {
     "open_redirect": "tools.verification.reproduction_engine._reproduce_open_redirect",
     "lfi": "tools.verification.reproduction_engine._reproduce_lfi",
     "jwt": "tools.verification.reproduction_engine._reproduce_jwt",
+    "jwt_key_confusion": "tools.verification.reproduction_engine._reproduce_jwt_key_confusion",
     "csrf": "tools.verification.reproduction_engine._reproduce_csrf",
 }
 PYTHON_STAGE_ORACLES: dict[str, str] = {

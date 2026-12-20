@@ -28,6 +28,18 @@ from .counters import (
 )
 from .feedback import MetricsFeedback, ReplanAdvice, StoppingAdvice, ToolMetrics
 
+_INVESTIGATION_METRIC_EXPORTS = ("compute_investigation_metrics", "metric_values")
+
+
+def __getattr__(name: str):
+    """Lazily expose Blitz investigation metrics from the existing package."""
+    if name in _INVESTIGATION_METRIC_EXPORTS:
+        from agent.blitz import metrics as investigation_metrics
+
+        return getattr(investigation_metrics, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "AGENT_PATH_NOTE",
     "AGENT_PATH_SCOPE",
@@ -47,6 +59,8 @@ __all__ = [
     "StoppingAdvice",
     "ToolMetrics",
     "compute_assessment_metrics",
+    "compute_investigation_metrics",
+    "metric_values",
     "get_counter",
     "increment_counter",
 ]

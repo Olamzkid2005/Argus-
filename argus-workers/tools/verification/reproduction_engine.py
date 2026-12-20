@@ -307,6 +307,69 @@ def _fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
+#: Algorithms that can be downgraded to HS256 with public-key material.
+ASYMMETRIC_JWT_ALGORITHMS = frozenset(
+    {
+        "RS256",
+        "RS384",
+        "RS512",
+        "ES256",
+        "ES384",
+        "ES512",
+        "PS256",
+        "PS384",
+        "PS512",
+    }
+)
+
+
+def _jwt_header(token: str) -> dict:
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[0]:
+        return {}
+    try:
+        header = json.loads(_b64url_decode(parts[0]))
+    except Exception:  # noqa: BLE001 - malformed header is unsupported
+        return {}
+    return header if isinstance(header, dict) else {}
+
+
+def _jwt_payload(token: str) -> dict:
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return {}
+    try:
+        payload = json.loads(_b64url_decode(parts[1]))
+    except Exception:  # noqa: BLE001
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _response_subject(body: str) -> str:
+    """Return a subject claim echoed in a response body, when present."""
+    text = str(body or "")
+    try:
+        parsed = json.loads(text)
+    except Exception:  # noqa: BLE001 - response may be HTML-wrapped JSON
+        parsed = None
+    candidates: list[object] = [parsed]
+    if isinstance(parsed, dict):
+        for key in ("data", "user", "profile", "claims"):
+            if isinstance(parsed.get(key), dict):
+                candidates.append(parsed[key])
+    for candidate in candidates:
+        if isinstance(candidate, dict):
+            for key in ("sub", "subject", "username", "user_id"):
+                value = candidate.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()[:120]
+    match = re.search(
+        r'["\'](?:sub|subject|username|user_id)["\']\s*:\s*["\']([^"\']+)["\']',
+        text,
+    )
+    return match.group(1).strip()[:120] if match else ""
+
+
 def _csrf_form(finding: dict) -> tuple[dict[str, str], str]:
     """Return (form values without token fields, declared success marker)."""
     declared_form: object = None
@@ -544,6 +607,10 @@ class ReproductionEngine:
                 return await self._reproduce_lfi(contract, finding, endpoint, guard)
             if contract.category == "jwt":
                 return await self._reproduce_jwt(contract, finding, endpoint, guard)
+            if contract.category == "jwt_key_confusion":
+                return await self._reproduce_jwt_key_confusion(
+                    contract, finding, endpoint, guard
+                )
             if contract.category == "csrf":
                 evidence_in = finding.get("evidence") or {}
                 if finding.get("readback_url") or evidence_in.get("readback_url"):
@@ -1023,15 +1090,6 @@ class ReproductionEngine:
                 contract=contract,
             ).to_dict()
 
-        hs_pair = None
-        key_material = _declared_value(
-            finding, "public_key_pem", "hmac_secret", "public_key", "pem", "signing_secret"
-        )
-        target_sub = _declared_value(finding, "target_sub", "subject")
-        if key_material:
-            hs_pair = _forge_hs256_jwt(token, key_material, target_sub)
-        hs_injection = None
-        hs_control = None
         timeout = self._per_request_timeout or contract.per_request_timeout
         client, owns = await self._client(timeout)
         try:
@@ -1051,23 +1109,6 @@ class ReproductionEngine:
                 timeout=timeout,
                 headers={"Authorization": f"Bearer {control_token}"},
             )
-            if hs_pair:
-                hs_injection = await self._send(
-                    client,
-                    guard,
-                    endpoint,
-                    contract=contract,
-                    timeout=timeout,
-                    headers={"Authorization": f"Bearer {hs_pair[0]}"},
-                )
-                hs_control = await self._send(
-                    client,
-                    guard,
-                    endpoint,
-                    contract=contract,
-                    timeout=timeout,
-                    headers={"Authorization": f"Bearer {hs_pair[1]}"},
-                )
         finally:
             if owns:
                 await client.aclose()
@@ -1098,57 +1139,6 @@ class ReproductionEngine:
             "control_accepted": control_accepted,
         }
         control_refs = ["control:invalid-signature-token"]
-
-        if hs_injection is not None and hs_control is not None:
-            hs_accepted = hs_injection.status_code < 400
-            hs_control_accepted = hs_control.status_code < 400
-            evidence["hs256_key_confusion"] = {
-                "contract_id": contract.contract_id,
-                "jwt_header": {"alg": "HS256"},
-                "request": hs_injection.request_url,
-                "response": {
-                    "status": hs_injection.status_code,
-                    "headers": hs_injection.headers,
-                    "body": hs_injection.body,
-                },
-                "control_response": {
-                    "status": hs_control.status_code,
-                    "headers": hs_control.headers,
-                    "body": hs_control.body,
-                },
-                "forged_accepted": hs_accepted,
-                "control_accepted": hs_control_accepted,
-            }
-            control_refs.append("control:hs256-invalid-key")
-            if hs_accepted and not hs_control_accepted:
-                return ReproductionOutcome(
-                    reproduced=True,
-                    supported=True,
-                    completed=True,
-                    blocked=False,
-                    reason=(
-                        "the HS256 token signed with the published public key was "
-                        "accepted while the invalid-key control was denied"
-                    ),
-                    evidence=evidence,
-                    control_refs=tuple(control_refs),
-                    contract=contract,
-                ).to_dict()
-            if hs_accepted and hs_control_accepted:
-                return ReproductionOutcome(
-                    reproduced=None,
-                    supported=True,
-                    completed=True,
-                    blocked=False,
-                    inconclusive=True,
-                    reason=(
-                        "both the HS256 forged token and its invalid-key control "
-                        "were accepted"
-                    ),
-                    evidence=evidence,
-                    control_refs=tuple(control_refs),
-                    contract=contract,
-                ).to_dict()
 
         if forged_accepted and not control_accepted:
             return ReproductionOutcome(
@@ -1189,6 +1179,218 @@ class ReproductionEngine:
             reason="the alg:none token was rejected; JWT tampering not reproduced",
             evidence=evidence,
             control_refs=tuple(control_refs),
+            contract=contract,
+        ).to_dict()
+
+    # ── JWT asymmetric-to-HMAC key confusion ───────────────────────────
+
+    async def _reproduce_jwt_key_confusion(
+        self,
+        contract: VerificationContract,
+        finding: dict,
+        endpoint: str,
+        guard: VerificationTargetGuard,
+    ) -> dict:
+        """Forge an HS256 token signed with an asymmetric public key."""
+        token = _declared_jwt(finding)
+        if not token:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=False,
+                completed=True,
+                blocked=False,
+                reason=(
+                    "the finding carries no JWT to convert; the key-confusion "
+                    "oracle cannot run"
+                ),
+                evidence={"unsupported_type": "jwt_key_confusion_no_token"},
+                contract=contract,
+            ).to_dict()
+
+        header = _jwt_header(token)
+        declared_alg = str(header.get("alg") or "").upper()
+        if declared_alg not in ASYMMETRIC_JWT_ALGORITHMS:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=False,
+                completed=True,
+                blocked=False,
+                reason=(
+                    "the declared JWT is not asymmetrically signed "
+                    f"(alg={declared_alg or 'missing'}); asymmetric-to-HMAC key "
+                    "confusion requires an RS/ES/PS token"
+                ),
+                evidence={
+                    "unsupported_type": "jwt_not_asymmetric",
+                    "declared_alg": declared_alg,
+                },
+                contract=contract,
+            ).to_dict()
+
+        key_material = _declared_value(
+            finding,
+            "public_key_pem",
+            "public_key",
+            "pem",
+            "hmac_secret",
+            "signing_secret",
+        )
+        if not key_material:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=False,
+                completed=True,
+                blocked=False,
+                reason=(
+                    "the finding carries no public-key material required to "
+                    "forge the HS256 token"
+                ),
+                evidence={
+                    "unsupported_type": "jwt_missing_public_key",
+                    "declared_alg": declared_alg,
+                },
+                contract=contract,
+            ).to_dict()
+
+        payload = _jwt_payload(token)
+        expected_subject = _declared_value(
+            finding, "target_sub", "expected_subject", "expected_sub", "subject"
+        ) or str(payload.get("sub") or payload.get("subject") or "").strip()
+        pair = _forge_hs256_jwt(token, key_material, expected_subject)
+        if not pair:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=False,
+                completed=True,
+                blocked=False,
+                reason="the declared JWT is not a three-part token to forge",
+                evidence={"unsupported_type": "jwt_malformed"},
+                contract=contract,
+            ).to_dict()
+        forged, control_token = pair
+
+        timeout = self._per_request_timeout or contract.per_request_timeout
+        client, owns = await self._client(timeout)
+        try:
+            injection = await self._send(
+                client,
+                guard,
+                endpoint,
+                contract=contract,
+                timeout=timeout,
+                headers={"Authorization": f"Bearer {forged}"},
+            )
+            control = await self._send(
+                client,
+                guard,
+                endpoint,
+                contract=contract,
+                timeout=timeout,
+                headers={"Authorization": f"Bearer {control_token}"},
+            )
+        finally:
+            if owns:
+                await client.aclose()
+
+        forged_accepted = injection.status_code < 400
+        control_accepted = control.status_code < 400
+        returned_subject = _response_subject(injection.body)
+        subject_matches: bool | None = None
+        if expected_subject and returned_subject:
+            subject_matches = returned_subject == expected_subject
+        unexpected_subject = bool(
+            forged_accepted
+            and not control_accepted
+            and subject_matches is False
+        )
+
+        evidence = {
+            "contract_id": contract.contract_id,
+            "contract_version": contract.version,
+            "category": contract.category,
+            "endpoint": endpoint,
+            "jwt_header": {"alg": "HS256", "source_alg": declared_alg},
+            "declared_token_fingerprint": _fingerprint(token),
+            "public_key_fingerprint": _fingerprint(key_material),
+            "public_key_material_present": True,
+            "target_subject": expected_subject[:120],
+            "returned_subject": returned_subject[:120],
+            "subject_expected": bool(expected_subject),
+            "subject_matches": subject_matches,
+            "unexpected_subject": unexpected_subject,
+            "request": injection.request_url,
+            "response": {
+                "status": injection.status_code,
+                "headers": injection.headers,
+                "body": injection.body,
+            },
+            "control_request": control.request_url,
+            "control_response": {
+                "status": control.status_code,
+                "headers": control.headers,
+                "body": control.body,
+            },
+            "forged_accepted": forged_accepted,
+            "control_accepted": control_accepted,
+        }
+        control_refs = ("control:invalid-key-hs256-token",)
+
+        if forged_accepted and control_accepted:
+            return ReproductionOutcome(
+                reproduced=None,
+                supported=True,
+                completed=True,
+                blocked=False,
+                inconclusive=True,
+                reason=(
+                    "both the forged HS256 token and its invalid-key control "
+                    "were accepted; the endpoint does not enforce signatures"
+                ),
+                evidence=evidence,
+                control_refs=control_refs,
+                contract=contract,
+            ).to_dict()
+
+        if forged_accepted and not control_accepted:
+            if unexpected_subject:
+                return ReproductionOutcome(
+                    reproduced=False,
+                    supported=True,
+                    completed=True,
+                    blocked=False,
+                    reason=(
+                        "the forged HS256 token was accepted but the response "
+                        "identified an unexpected subject; not confirmed"
+                    ),
+                    evidence=evidence,
+                    control_refs=control_refs,
+                    contract=contract,
+                ).to_dict()
+            return ReproductionOutcome(
+                reproduced=True,
+                supported=True,
+                completed=True,
+                blocked=False,
+                reason=(
+                    "the HS256 token signed with the published public key was "
+                    "accepted while the invalid-key control was denied"
+                ),
+                evidence=evidence,
+                control_refs=control_refs,
+                contract=contract,
+            ).to_dict()
+
+        return ReproductionOutcome(
+            reproduced=False,
+            supported=True,
+            completed=True,
+            blocked=False,
+            reason=(
+                "the forged HS256 token was rejected; asymmetric-to-HMAC key "
+                "confusion not reproduced"
+            ),
+            evidence=evidence,
+            control_refs=control_refs,
             contract=contract,
         ).to_dict()
 

@@ -1,0 +1,2830 @@
+{
+  "analysis": {
+    "agents": {
+      "blocked-agent": {
+        "actions_selected": 1,
+        "events": 10,
+        "final_state": "BLOCKED",
+        "findings": 0,
+        "meaningful_progress": 0,
+        "productivity": 0.0,
+        "progress_updates": 1,
+        "replanned": false,
+        "stalled": false,
+        "tools_executed": 1,
+        "tools_failed": 1
+      },
+      "clean-agent": {
+        "actions_selected": 2,
+        "events": 14,
+        "final_state": "COMPLETED",
+        "findings": 0,
+        "meaningful_progress": 2,
+        "productivity": 0.1429,
+        "progress_updates": 2,
+        "replanned": false,
+        "stalled": false,
+        "tools_executed": 2,
+        "tools_failed": 0
+      },
+      "jwt-analyst": {
+        "actions_selected": 1,
+        "events": 13,
+        "final_state": "COMPLETED",
+        "findings": 1,
+        "meaningful_progress": 2,
+        "productivity": 0.2308,
+        "progress_updates": 2,
+        "replanned": false,
+        "stalled": false,
+        "tools_executed": 1,
+        "tools_failed": 0
+      },
+      "stalled-prober": {
+        "actions_selected": 3,
+        "events": 29,
+        "final_state": "STALLED",
+        "findings": 1,
+        "meaningful_progress": 2,
+        "productivity": 0.1034,
+        "progress_updates": 4,
+        "replanned": true,
+        "stalled": true,
+        "tools_executed": 3,
+        "tools_failed": 0
+      },
+      "untested-agent": {
+        "actions_selected": 0,
+        "events": 4,
+        "final_state": "COMPLETED",
+        "findings": 0,
+        "meaningful_progress": 0,
+        "productivity": 0.0,
+        "progress_updates": 0,
+        "replanned": false,
+        "stalled": false,
+        "tools_executed": 0,
+        "tools_failed": 0
+      }
+    },
+    "duplicate_execution_rate": 0.2857,
+    "duration_seconds": 1105.0,
+    "errors": [
+      {
+        "agent_id": "blocked-agent",
+        "error": "Blocked by middleware: out of scope: out of scope: https://outside.test/admin",
+        "event": "tool_execution_failed",
+        "tool": "httpx"
+      },
+      {
+        "agent_id": "blocked-agent",
+        "error": "no tool execution succeeded; the agent has no evidence",
+        "event": "agent_failed",
+        "tool": ""
+      }
+    ],
+    "event_counts": {
+      "agent_action_selected": 7,
+      "agent_completed": 3,
+      "agent_created": 5,
+      "agent_failed": 1,
+      "agent_interrupted": 1,
+      "agent_progress": 9,
+      "agent_replanned": 1,
+      "agent_stalled": 2,
+      "agent_started": 5,
+      "blitz_completed": 1,
+      "blitz_started": 1,
+      "delegation_decision": 2,
+      "endpoint_discovered": 2,
+      "finding_accepted": 2,
+      "hypothesis_introduced": 2,
+      "objective_blocked": 1,
+      "objective_completed": 2,
+      "objective_unresolved": 1,
+      "objective_untested": 1,
+      "replan_generated": 1,
+      "stagnation_intervention": 1,
+      "stagnation_review": 1,
+      "synthesis": 2,
+      "tool_eligibility": 3,
+      "tool_execution_completed": 7,
+      "tool_execution_failed": 1,
+      "tool_execution_started": 7,
+      "tool_relevance_reconsidered": 2,
+      "tool_selected": 7,
+      "wave_completed": 2,
+      "wave_started": 2
+    },
+    "evidence": {
+      "attributed_execution_ids": [
+        "6589734f12834f15a65bdc032b0e47e2",
+        "6f3c3bbd70e14c3eb507647dad28e6ff",
+        "b6c57181d89d47d593ae0231f417b35a",
+        "bf734f7c535c44018f08a6cef42f0d08",
+        "e810125c3e784e36ac630d447682c576",
+        "ead3047ca20a432ab2b461ac0b041fd2",
+        "fa1843f9afe04b79a0e5164ec4015c4d"
+      ],
+      "completeness": 1.0,
+      "findings": 2,
+      "tool_events_with_execution_id": 7,
+      "tool_execution_events": 7,
+      "unattributed_execution_ids": [],
+      "verified_findings": 0
+    },
+    "limits_reached": [],
+    "productivity": {
+      "agents": 5,
+      "findings_accepted": 2,
+      "objective_completion_rate": 0.4,
+      "objectives_closed": 3,
+      "objectives_started": 5,
+      "time_to_first_discovery_seconds": 270.0,
+      "time_to_first_verified_finding_seconds": null,
+      "tool_executions": 7,
+      "verified_discoveries": 0,
+      "verified_discoveries_per_minute": 0.0
+    },
+    "repeated_actions": [
+      {
+        "count": 3,
+        "fingerprint": "8edb4d88e77547b2202fc948"
+      }
+    ],
+    "repeated_executions": 2,
+    "replanning": {
+      "generated": 1,
+      "recovered": 1,
+      "recovery_rate": 1.0,
+      "rejected": 0
+    },
+    "stagnation": {
+      "interventions": 1,
+      "reviews": 1,
+      "stalled_agents": [
+        "stalled-prober"
+      ]
+    },
+    "tools": {
+      "available": [
+        "httpx",
+        "jwt_tool",
+        "nmap",
+        "nuclei"
+      ],
+      "eligible": [
+        "httpx",
+        "jwt_tool",
+        "nuclei"
+      ],
+      "eligible_executed": [
+        "httpx",
+        "nuclei",
+        "jwt_tool"
+      ],
+      "executed": [
+        "httpx",
+        "nuclei",
+        "jwt_tool"
+      ],
+      "failed": [
+        "httpx"
+      ],
+      "registered": [
+        "ai-surface",
+        "ai_surface_detected",
+        "ai_vuln_scanner",
+        "alterx",
+        "amass",
+        "api-spec",
+        "arjun",
+        "assessment_orchestrator",
+        "attack-graph",
+        "attack_path_generator",
+        "attack_surface_mapper",
+        "bandit",
+        "brakeman",
+        "browser_security_operator",
+        "bucket_upload",
+        "chaos",
+        "cloud_enum",
+        "cloud_metadata_probe",
+        "commix",
+        "compliance-check",
+        "coverage_report",
+        "credential_replay",
+        "dalfox",
+        "dnsx",
+        "engagement_analytics_engine",
+        "eslint",
+        "evidence_intelligence_engine",
+        "executive_report_generator",
+        "ffuf",
+        "finding_correlation_engine",
+        "finding_verifier",
+        "gau",
+        "github-endpoints",
+        "gitleaks",
+        "gosec",
+        "gospider",
+        "graphql",
+        "httpx",
+        "infrastructure_security_analyzer",
+        "intelligence-engine"
+      ],
+      "selected": [
+        "httpx",
+        "nuclei",
+        "jwt_tool"
+      ],
+      "skipped": [
+        {
+          "reason": "capability_not_relevant:port_scanning",
+          "tool": "nmap"
+        }
+      ],
+      "utilization": 1.0
+    },
+    "unresolved_objectives": [
+      {
+        "agent_id": "stalled-prober",
+        "objective": "Probe the login endpoint for exposed behavior",
+        "state": "incomplete"
+      }
+    ],
+    "usage": {
+      "exhausted": false,
+      "max_total_tokens": 5000000,
+      "remaining": 5000000,
+      "tokens_used": 0,
+      "uncapped": false
+    }
+  },
+  "engagement_id": "ENG-ACCEPTANCE",
+  "event_count": 85,
+  "events": [
+    {
+      "agent_id": "",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "blitz_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-adff3e87bbab837e784ed30c",
+      "journal_sequence": 1,
+      "limits": {
+        "agent_timeout_seconds": 120.0,
+        "agent_wall_clock_seconds": 900.0,
+        "execution_deadline_seconds": 14400.0,
+        "max_agents_per_phase": 6,
+        "max_agents_per_wave": 4,
+        "max_concurrent_agents": 1,
+        "max_total_tokens": 5000000,
+        "max_waves_per_phase": 2,
+        "phase_timeout_seconds": 1800.0,
+        "repeated_error_review_count": 2,
+        "stagnation_intervention_seconds": 600.0,
+        "stagnation_review_seconds": 300.0,
+        "tool_budget_per_agent": 5
+      },
+      "phase": "scan",
+      "phase_index": 0,
+      "phase_total": 0,
+      "target": "https://target.test",
+      "timestamp": "2023-11-14T22:13:20+00:00",
+      "tool": "",
+      "ts": 1700000000.0,
+      "wave": null
+    },
+    {
+      "agent_id": "",
+      "available_tools": [
+        "httpx",
+        "jwt_tool",
+        "nmap",
+        "nuclei"
+      ],
+      "basis": "capability_intersection",
+      "capabilities": [
+        "jwt_analysis",
+        "vulnerability_scanning"
+      ],
+      "eligible_tools": [
+        "httpx",
+        "jwt_tool",
+        "nuclei"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_eligibility",
+      "evidence_refs": [],
+      "execution_id": "",
+      "initial": true,
+      "journal_event_id": "evt-b6a51074836c80c792f94a95",
+      "journal_sequence": 2,
+      "missing_tools": [
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "ai-surface"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "alterx"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "amass"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "attack_surface_mapper"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "bandit"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "brakeman"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "bucket_upload"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "chaos"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "cloud_enum"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "dalfox"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "dnsx"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "eslint"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "ffuf"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "gau"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "github-endpoints"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "gosec"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "gospider"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "katana"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "list"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "nikto"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "npm-audit"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "phpcs"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "pip-audit"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "s3scanner"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "semgrep"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "shuffledns"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "sn1per"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "source_map_extractor"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "spotbugs"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "subfinder"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "testssl"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "trivy"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "uncover"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "wafw00f"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "waybackurls"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "web_scanner"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "whatweb"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "wpscan"
+        }
+      ],
+      "objective": "phase",
+      "phase": "scan",
+      "registered_tools": [
+        "ai-surface",
+        "ai_surface_detected",
+        "ai_vuln_scanner",
+        "alterx",
+        "amass",
+        "api-spec",
+        "arjun",
+        "assessment_orchestrator",
+        "attack-graph",
+        "attack_path_generator",
+        "attack_surface_mapper",
+        "bandit",
+        "brakeman",
+        "browser_security_operator",
+        "bucket_upload",
+        "chaos",
+        "cloud_enum",
+        "cloud_metadata_probe",
+        "commix",
+        "compliance-check",
+        "coverage_report",
+        "credential_replay",
+        "dalfox",
+        "dnsx",
+        "engagement_analytics_engine",
+        "eslint",
+        "evidence_intelligence_engine",
+        "executive_report_generator",
+        "ffuf",
+        "finding_correlation_engine",
+        "finding_verifier",
+        "gau",
+        "github-endpoints",
+        "gitleaks",
+        "gosec",
+        "gospider",
+        "graphql",
+        "httpx",
+        "infrastructure_security_analyzer",
+        "intelligence-engine"
+      ],
+      "relevant_capabilities": [
+        "content_discovery",
+        "http_probe",
+        "jwt_analysis",
+        "technology_detection",
+        "vulnerability_scanning",
+        "web_recon"
+      ],
+      "skipped_tools": [
+        {
+          "reason": "capability_not_relevant:port_scanning",
+          "tool": "nmap"
+        }
+      ],
+      "timestamp": "2023-11-14T22:13:20+00:00",
+      "tool": "",
+      "tool_capabilities": {
+        "httpx": [
+          "http_probe",
+          "web_recon"
+        ],
+        "jwt_tool": [
+          "jwt_analysis"
+        ],
+        "nmap": [
+          "port_scanning"
+        ],
+        "nuclei": [
+          "vulnerability_scanning",
+          "template_scanning",
+          "graphql_assessment",
+          "api_docs_analysis"
+        ]
+      },
+      "ts": 1700000000.0,
+      "wave": null
+    },
+    {
+      "agent_id": "",
+      "agents": 4,
+      "delegate": true,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "delegation_decision",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-db076dc6fe833c055ca3b0c4",
+      "journal_sequence": 3,
+      "phase": "scan",
+      "reasoning": "Bounded four-agent wave covering distinct objectives.",
+      "roles": [
+        "Scope Tester",
+        "Documentation Inspector",
+        "HTTP Prober",
+        "Cloud Checker"
+      ],
+      "timestamp": "2023-11-14T22:13:20+00:00",
+      "tool": "",
+      "ts": 1700000000.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "",
+      "agent_ids": [
+        "blocked-agent",
+        "clean-agent",
+        "stalled-prober",
+        "untested-agent"
+      ],
+      "agents": 4,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "wave_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-62cc95287f20cd9b5eebc8d8",
+      "journal_sequence": 4,
+      "phase": "scan",
+      "reason": "Bounded four-agent wave covering distinct objectives.",
+      "timestamp": "2023-11-14T22:13:20+00:00",
+      "tool": "",
+      "ts": 1700000000.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "blocked-agent",
+      "eligible_tools": [
+        "httpx"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_created",
+      "evidence_refs": [],
+      "execution_id": "",
+      "ineligible_tools": [],
+      "journal_event_id": "evt-98de5dadae2d48e8f32d7282",
+      "journal_sequence": 5,
+      "objective": "Probe the restricted admin path",
+      "phase": "scan",
+      "role": "Scope Tester",
+      "timestamp": "2023-11-14T22:13:20+00:00",
+      "tool": "",
+      "tools": [
+        "httpx"
+      ],
+      "ts": 1700000000.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "eligible_tools": [
+        "nuclei"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_created",
+      "evidence_refs": [],
+      "execution_id": "",
+      "ineligible_tools": [],
+      "journal_event_id": "evt-be17f110d3557bc9f91832cd",
+      "journal_sequence": 6,
+      "objective": "Assess public documentation for exposed metadata",
+      "phase": "scan",
+      "role": "Documentation Inspector",
+      "timestamp": "2023-11-14T22:13:20+00:00",
+      "tool": "",
+      "tools": [
+        "nuclei"
+      ],
+      "ts": 1700000000.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "eligible_tools": [
+        "httpx"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_created",
+      "evidence_refs": [],
+      "execution_id": "",
+      "ineligible_tools": [],
+      "journal_event_id": "evt-39f5c9efc9611d261e0fb6f0",
+      "journal_sequence": 7,
+      "objective": "Probe the login endpoint for exposed behavior",
+      "phase": "scan",
+      "role": "HTTP Prober",
+      "timestamp": "2023-11-14T22:13:20+00:00",
+      "tool": "",
+      "tools": [
+        "httpx"
+      ],
+      "ts": 1700000000.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "untested-agent",
+      "eligible_tools": [
+        "httpx"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_created",
+      "evidence_refs": [],
+      "execution_id": "",
+      "ineligible_tools": [],
+      "journal_event_id": "evt-a78def54d6e91b4c38403cb1",
+      "journal_sequence": 8,
+      "objective": "Check cloud storage exposure",
+      "phase": "scan",
+      "role": "Cloud Checker",
+      "timestamp": "2023-11-14T22:13:20+00:00",
+      "tool": "",
+      "tools": [
+        "httpx"
+      ],
+      "ts": 1700000000.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "blocked-agent",
+      "eligible_tools": [
+        "httpx"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-06e5a56ebc9d4a16a9b7d7fd",
+      "journal_sequence": 9,
+      "objective": "Probe the restricted admin path",
+      "phase": "scan",
+      "role": "Scope Tester",
+      "timestamp": "2023-11-14T22:13:20+00:00",
+      "tool": "",
+      "ts": 1700000000.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "blocked-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_action_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "0a72510f5807f130701a5390",
+      "iteration": 0,
+      "journal_event_id": "evt-384ba5b8dff5276bd8bba1ba",
+      "journal_sequence": 10,
+      "phase": "scan",
+      "reasoning": "deterministic fixture decision",
+      "role": "Scope Tester",
+      "timestamp": "2023-11-14T22:13:40+00:00",
+      "tool": "httpx",
+      "ts": 1700000020.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "blocked-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "0a72510f5807f130701a5390",
+      "iteration": 0,
+      "journal_event_id": "evt-aea36eb3e95ce5c947ec739b",
+      "journal_sequence": 11,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:13:40+00:00",
+      "tool": "httpx",
+      "ts": 1700000020.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "blocked-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_execution_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "0a72510f5807f130701a5390",
+      "journal_event_id": "evt-07881780f676b2f65a2d5a44",
+      "journal_sequence": 12,
+      "phase": "scan",
+      "target": "https://outside.test/admin",
+      "timestamp": "2023-11-14T22:13:40+00:00",
+      "tool": "httpx",
+      "ts": 1700000020.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "blocked-agent",
+      "duration_ms": 2,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "error": "Blocked by middleware: out of scope: out of scope: https://outside.test/admin",
+      "event": "tool_execution_completed",
+      "evidence_refs": [
+        "bf734f7c535c44018f08a6cef42f0d08"
+      ],
+      "execution_id": "bf734f7c535c44018f08a6cef42f0d08",
+      "findings": 0,
+      "fingerprint": "0a72510f5807f130701a5390",
+      "journal_event_id": "evt-9ae0bf0857d38fde09481fad",
+      "journal_sequence": 13,
+      "phase": "scan",
+      "status": "scope_error",
+      "success": false,
+      "target": "https://outside.test/admin",
+      "timestamp": "2023-11-14T22:13:40+00:00",
+      "tool": "httpx",
+      "ts": 1700000020.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "blocked-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "error": "Blocked by middleware: out of scope: out of scope: https://outside.test/admin",
+      "event": "tool_execution_failed",
+      "evidence_refs": [],
+      "execution_id": "bf734f7c535c44018f08a6cef42f0d08",
+      "fingerprint": "0a72510f5807f130701a5390",
+      "journal_event_id": "evt-b5f85da3c9707a03830c9fb7",
+      "journal_sequence": 14,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:13:40+00:00",
+      "tool": "httpx",
+      "ts": 1700000020.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "blocked-agent",
+      "elapsed_since_progress": 20.0,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_progress",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "0a72510f5807f130701a5390",
+      "journal_event_id": "evt-1851fa6e947b510731f4c00b",
+      "journal_sequence": 15,
+      "kind": "problem",
+      "meaningful": false,
+      "phase": "scan",
+      "reason": "tool execution failed: Blocked by middleware: out of scope: out of scope: https://outside.test/admin",
+      "repeated": false,
+      "repeated_error": false,
+      "state": "PROGRESSING",
+      "timestamp": "2023-11-14T22:13:40+00:00",
+      "tool": "",
+      "ts": 1700000020.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "blocked-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "error": "no tool execution succeeded; the agent has no evidence",
+      "event": "agent_failed",
+      "evidence_refs": [],
+      "execution_id": "",
+      "findings": 0,
+      "journal_event_id": "evt-89cc675be18136e818bc5cad",
+      "journal_sequence": 16,
+      "phase": "scan",
+      "role": "Scope Tester",
+      "state": "BLOCKED",
+      "status": "blocked",
+      "timestamp": "2023-11-14T22:14:00+00:00",
+      "tool": "",
+      "tools_executed": 1,
+      "ts": 1700000040.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "eligible_tools": [
+        "nuclei"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-2fc0a0f42c60a3c7d9db7e81",
+      "journal_sequence": 17,
+      "objective": "Assess public documentation for exposed metadata",
+      "phase": "scan",
+      "role": "Documentation Inspector",
+      "timestamp": "2023-11-14T22:14:00+00:00",
+      "tool": "",
+      "ts": 1700000040.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_action_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "6332a78496a514ae93645bec",
+      "iteration": 0,
+      "journal_event_id": "evt-806eb1a17d242fac11e54d22",
+      "journal_sequence": 18,
+      "phase": "scan",
+      "reasoning": "deterministic fixture decision",
+      "role": "Documentation Inspector",
+      "timestamp": "2023-11-14T22:14:30+00:00",
+      "tool": "nuclei",
+      "ts": 1700000070.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "6332a78496a514ae93645bec",
+      "iteration": 0,
+      "journal_event_id": "evt-1c3e6a1f23cf79ac9646deb7",
+      "journal_sequence": 19,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:14:30+00:00",
+      "tool": "nuclei",
+      "ts": 1700000070.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_execution_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "6332a78496a514ae93645bec",
+      "journal_event_id": "evt-4537b21e7b23f4e4cc8a90cb",
+      "journal_sequence": 20,
+      "phase": "scan",
+      "target": "https://target.test/docs",
+      "timestamp": "2023-11-14T22:14:30+00:00",
+      "tool": "nuclei",
+      "ts": 1700000070.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "duration_ms": 2,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "error": "",
+      "event": "tool_execution_completed",
+      "evidence_refs": [
+        "6589734f12834f15a65bdc032b0e47e2"
+      ],
+      "execution_id": "6589734f12834f15a65bdc032b0e47e2",
+      "findings": 0,
+      "fingerprint": "6332a78496a514ae93645bec",
+      "journal_event_id": "evt-a7af935f5a449c8df44a165b",
+      "journal_sequence": 21,
+      "phase": "scan",
+      "status": "success",
+      "success": true,
+      "target": "https://target.test/docs",
+      "timestamp": "2023-11-14T22:14:30+00:00",
+      "tool": "nuclei",
+      "ts": 1700000070.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "elapsed_since_progress": 0.0,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_progress",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "6332a78496a514ae93645bec",
+      "journal_event_id": "evt-925ecd0c57da1eb71c80d2ef",
+      "journal_sequence": 22,
+      "kind": "new_test",
+      "meaningful": true,
+      "phase": "scan",
+      "reason": "meaningful progress: new_test",
+      "repeated": false,
+      "repeated_error": false,
+      "state": "PROGRESSING",
+      "timestamp": "2023-11-14T22:14:30+00:00",
+      "tool": "",
+      "ts": 1700000070.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_action_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "cba5ee7a91e677c9114dc0c2",
+      "iteration": 1,
+      "journal_event_id": "evt-1bc7ce7a17d6c712e898495d",
+      "journal_sequence": 23,
+      "phase": "scan",
+      "reasoning": "deterministic fixture decision",
+      "role": "Documentation Inspector",
+      "timestamp": "2023-11-14T22:15:00+00:00",
+      "tool": "nuclei",
+      "ts": 1700000100.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "cba5ee7a91e677c9114dc0c2",
+      "iteration": 1,
+      "journal_event_id": "evt-c3f45eab58d2873b7122ecf5",
+      "journal_sequence": 24,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:15:00+00:00",
+      "tool": "nuclei",
+      "ts": 1700000100.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_execution_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "cba5ee7a91e677c9114dc0c2",
+      "journal_event_id": "evt-4395b95af9f59ad5fc55cc55",
+      "journal_sequence": 25,
+      "phase": "scan",
+      "target": "https://target.test/robots.txt",
+      "timestamp": "2023-11-14T22:15:00+00:00",
+      "tool": "nuclei",
+      "ts": 1700000100.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "duration_ms": 1,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "error": "",
+      "event": "tool_execution_completed",
+      "evidence_refs": [
+        "b6c57181d89d47d593ae0231f417b35a"
+      ],
+      "execution_id": "b6c57181d89d47d593ae0231f417b35a",
+      "findings": 0,
+      "fingerprint": "cba5ee7a91e677c9114dc0c2",
+      "journal_event_id": "evt-bcf5bb97b21f6659ce000158",
+      "journal_sequence": 26,
+      "phase": "scan",
+      "status": "success",
+      "success": true,
+      "target": "https://target.test/robots.txt",
+      "timestamp": "2023-11-14T22:15:00+00:00",
+      "tool": "nuclei",
+      "ts": 1700000100.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "elapsed_since_progress": 0.0,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_progress",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "cba5ee7a91e677c9114dc0c2",
+      "journal_event_id": "evt-e21a23999de7739544d3c84c",
+      "journal_sequence": 27,
+      "kind": "new_test",
+      "meaningful": true,
+      "phase": "scan",
+      "reason": "meaningful progress: new_test",
+      "repeated": false,
+      "repeated_error": false,
+      "state": "PROGRESSING",
+      "timestamp": "2023-11-14T22:15:00+00:00",
+      "tool": "",
+      "ts": 1700000100.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_completed",
+      "evidence_refs": [],
+      "execution_id": "",
+      "findings": 0,
+      "journal_event_id": "evt-103660b72769d53896a2a597",
+      "journal_sequence": 28,
+      "phase": "scan",
+      "role": "Documentation Inspector",
+      "state": "COMPLETED",
+      "status": "completed",
+      "timestamp": "2023-11-14T22:15:20+00:00",
+      "tool": "",
+      "tools_executed": 2,
+      "ts": 1700000120.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "eligible_tools": [
+        "httpx"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-6cf372c039337b6fe83c3243",
+      "journal_sequence": 29,
+      "objective": "Probe the login endpoint for exposed behavior",
+      "phase": "scan",
+      "role": "HTTP Prober",
+      "timestamp": "2023-11-14T22:15:20+00:00",
+      "tool": "",
+      "ts": 1700000120.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_action_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "iteration": 0,
+      "journal_event_id": "evt-afb0cedfe89ec9d5661c312c",
+      "journal_sequence": 30,
+      "phase": "scan",
+      "reasoning": "deterministic fixture decision",
+      "role": "HTTP Prober",
+      "timestamp": "2023-11-14T22:16:10+00:00",
+      "tool": "httpx",
+      "ts": 1700000170.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "iteration": 0,
+      "journal_event_id": "evt-aea3919a874ffa3c2d687278",
+      "journal_sequence": 31,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:16:10+00:00",
+      "tool": "httpx",
+      "ts": 1700000170.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_execution_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "journal_event_id": "evt-e38c467cbdb587d97995647a",
+      "journal_sequence": 32,
+      "phase": "scan",
+      "target": "https://target.test/login",
+      "timestamp": "2023-11-14T22:16:10+00:00",
+      "tool": "httpx",
+      "ts": 1700000170.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "duration_ms": 1,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "error": "",
+      "event": "tool_execution_completed",
+      "evidence_refs": [
+        "6f3c3bbd70e14c3eb507647dad28e6ff"
+      ],
+      "execution_id": "6f3c3bbd70e14c3eb507647dad28e6ff",
+      "findings": 0,
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "journal_event_id": "evt-5b74fb8137da4daf46c2e7d3",
+      "journal_sequence": 33,
+      "phase": "scan",
+      "status": "success",
+      "success": true,
+      "target": "https://target.test/login",
+      "timestamp": "2023-11-14T22:16:10+00:00",
+      "tool": "httpx",
+      "ts": 1700000170.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "elapsed_since_progress": 0.0,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_progress",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "journal_event_id": "evt-45342964e70a4a733a7d7f77",
+      "journal_sequence": 34,
+      "kind": "new_test",
+      "meaningful": true,
+      "phase": "scan",
+      "reason": "meaningful progress: new_test",
+      "repeated": false,
+      "repeated_error": false,
+      "state": "PROGRESSING",
+      "timestamp": "2023-11-14T22:16:10+00:00",
+      "tool": "",
+      "ts": 1700000170.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "endpoint": "https://target.test/login",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "finding_accepted",
+      "evidence_refs": [
+        "6f3c3bbd70e14c3eb507647dad28e6ff"
+      ],
+      "execution_id": "6f3c3bbd70e14c3eb507647dad28e6ff",
+      "journal_event_id": "evt-41f1a63a6f59611ea1346754",
+      "journal_sequence": 35,
+      "phase": "scan",
+      "severity": "LOW",
+      "timestamp": "2023-11-14T22:17:50+00:00",
+      "title": "Login page reachable",
+      "tool": "",
+      "ts": 1700000270.0,
+      "type": "INFO",
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "endpoint": "https://target.test/login",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "endpoint_discovered",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-cb97871123feeb792f01c72b",
+      "journal_sequence": 36,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:17:50+00:00",
+      "tool": "",
+      "ts": 1700000270.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_progress",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "login page reachable|info|https://target.test/login",
+      "journal_event_id": "evt-51b39e2e54c4786150537ffc",
+      "journal_sequence": 37,
+      "kind": "new_findings",
+      "meaningful": true,
+      "phase": "scan",
+      "reason": "meaningful progress: new_findings",
+      "state": "PROGRESSING",
+      "timestamp": "2023-11-14T22:17:50+00:00",
+      "tool": "",
+      "ts": 1700000270.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "claim": "Login page reachable",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "hypothesis_introduced",
+      "evidence_refs": [
+        "6f3c3bbd70e14c3eb507647dad28e6ff"
+      ],
+      "execution_id": "",
+      "journal_event_id": "evt-4ef05b718442e8b8dd90e475",
+      "journal_sequence": 38,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:17:50+00:00",
+      "tool": "",
+      "ts": 1700000270.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_action_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "iteration": 1,
+      "journal_event_id": "evt-ff287a410cb059bfeb30575f",
+      "journal_sequence": 39,
+      "phase": "scan",
+      "reasoning": "deterministic fixture decision",
+      "role": "HTTP Prober",
+      "timestamp": "2023-11-14T22:17:50+00:00",
+      "tool": "httpx",
+      "ts": 1700000270.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "iteration": 1,
+      "journal_event_id": "evt-a363f69ae36e53332cb7e13c",
+      "journal_sequence": 40,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:17:50+00:00",
+      "tool": "httpx",
+      "ts": 1700000270.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_execution_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "journal_event_id": "evt-5852e067d80dddc8c8d74e76",
+      "journal_sequence": 41,
+      "phase": "scan",
+      "target": "https://target.test/login",
+      "timestamp": "2023-11-14T22:17:50+00:00",
+      "tool": "httpx",
+      "ts": 1700000270.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "duration_ms": 3,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "error": "",
+      "event": "tool_execution_completed",
+      "evidence_refs": [
+        "ead3047ca20a432ab2b461ac0b041fd2"
+      ],
+      "execution_id": "ead3047ca20a432ab2b461ac0b041fd2",
+      "findings": 0,
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "journal_event_id": "evt-b8f664449bff7fe15858115e",
+      "journal_sequence": 42,
+      "phase": "scan",
+      "status": "success",
+      "success": true,
+      "target": "https://target.test/login",
+      "timestamp": "2023-11-14T22:17:50+00:00",
+      "tool": "httpx",
+      "ts": 1700000270.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "elapsed_since_progress": 0.0,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_progress",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "journal_event_id": "evt-4ab6c9a56cc356ad7c4ebb5e",
+      "journal_sequence": 43,
+      "kind": "repeated_action",
+      "meaningful": false,
+      "phase": "scan",
+      "reason": "identical tool execution returned no new context",
+      "repeated": true,
+      "repeated_error": false,
+      "state": "PROGRESSING",
+      "timestamp": "2023-11-14T22:17:50+00:00",
+      "tool": "",
+      "ts": 1700000270.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "stagnation_review",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-57751a031962dbdc4e9e4fa1",
+      "journal_sequence": 44,
+      "last_signal": {
+        "agent_id": "stalled-prober",
+        "elapsed_since_progress": 0.0,
+        "fingerprint": "8edb4d88e77547b2202fc948",
+        "kind": "repeated_action",
+        "meaningful": false,
+        "reason": "identical tool execution returned no new context",
+        "repeated": true,
+        "repeated_error": false,
+        "state": "PROGRESSING",
+        "timestamp": 1700000270.0
+      },
+      "phase": "scan",
+      "reason": "no meaningful progress within the review threshold",
+      "signals": [
+        {
+          "agent_id": "stalled-prober",
+          "elapsed_since_progress": 0.0,
+          "fingerprint": "https://target.test/login",
+          "kind": "new_endpoint",
+          "meaningful": true,
+          "reason": "meaningful progress: new_endpoint",
+          "repeated": false,
+          "repeated_error": false,
+          "state": "PROGRESSING",
+          "timestamp": 1700000270.0
+        },
+        {
+          "agent_id": "stalled-prober",
+          "elapsed_since_progress": 0.0,
+          "fingerprint": "login page reachable|info|https://target.test/login",
+          "kind": "new_findings",
+          "meaningful": true,
+          "reason": "meaningful progress: new_findings",
+          "repeated": false,
+          "repeated_error": false,
+          "state": "PROGRESSING",
+          "timestamp": 1700000270.0
+        },
+        {
+          "agent_id": "stalled-prober",
+          "elapsed_since_progress": 0.0,
+          "fingerprint": "8edb4d88e77547b2202fc948",
+          "kind": "repeated_action",
+          "meaningful": false,
+          "reason": "identical tool execution returned no new context",
+          "repeated": true,
+          "repeated_error": false,
+          "state": "PROGRESSING",
+          "timestamp": 1700000270.0
+        }
+      ],
+      "state": "STAGNATING",
+      "timestamp": "2023-11-14T22:23:40+00:00",
+      "tool": "",
+      "ts": 1700000620.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_action_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "iteration": 2,
+      "journal_event_id": "evt-91b3419b3af7255ea82bd20e",
+      "journal_sequence": 45,
+      "phase": "scan",
+      "reasoning": "deterministic fixture decision",
+      "role": "HTTP Prober",
+      "timestamp": "2023-11-14T22:23:40+00:00",
+      "tool": "httpx",
+      "ts": 1700000620.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "iteration": 2,
+      "journal_event_id": "evt-9dd02f6fc6f8e176146408d1",
+      "journal_sequence": 46,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:23:40+00:00",
+      "tool": "httpx",
+      "ts": 1700000620.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_execution_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "journal_event_id": "evt-7f8f7ed01985c8578e60a60d",
+      "journal_sequence": 47,
+      "phase": "scan",
+      "target": "https://target.test/login",
+      "timestamp": "2023-11-14T22:23:40+00:00",
+      "tool": "httpx",
+      "ts": 1700000620.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "duration_ms": 3,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "error": "",
+      "event": "tool_execution_completed",
+      "evidence_refs": [
+        "fa1843f9afe04b79a0e5164ec4015c4d"
+      ],
+      "execution_id": "fa1843f9afe04b79a0e5164ec4015c4d",
+      "findings": 0,
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "journal_event_id": "evt-9306a80b8b82aee184321fef",
+      "journal_sequence": 48,
+      "phase": "scan",
+      "status": "success",
+      "success": true,
+      "target": "https://target.test/login",
+      "timestamp": "2023-11-14T22:23:40+00:00",
+      "tool": "httpx",
+      "ts": 1700000620.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "elapsed_since_progress": 350.0,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_progress",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "8edb4d88e77547b2202fc948",
+      "journal_event_id": "evt-0fe6ec807e6bc269a87ae85a",
+      "journal_sequence": 49,
+      "kind": "repeated_action",
+      "meaningful": false,
+      "phase": "scan",
+      "reason": "identical tool execution returned no new context",
+      "repeated": true,
+      "repeated_error": false,
+      "state": "STAGNATING",
+      "timestamp": "2023-11-14T22:23:40+00:00",
+      "tool": "",
+      "ts": 1700000620.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_stalled",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-17b512bff16b83c7fb104e17",
+      "journal_sequence": 50,
+      "phase": "scan",
+      "reason": "identical tool execution returned no new context",
+      "state": "STAGNATING",
+      "timestamp": "2023-11-14T22:23:40+00:00",
+      "tool": "",
+      "ts": 1700000620.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "stagnation_intervention",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-04094d65a0d0fa1367bba26f",
+      "journal_sequence": 51,
+      "last_signal": {
+        "agent_id": "stalled-prober",
+        "elapsed_since_progress": 350.0,
+        "fingerprint": "8edb4d88e77547b2202fc948",
+        "kind": "repeated_action",
+        "meaningful": false,
+        "reason": "identical tool execution returned no new context",
+        "repeated": true,
+        "repeated_error": false,
+        "state": "STAGNATING",
+        "timestamp": 1700000620.0
+      },
+      "phase": "scan",
+      "reason": "stagnation intervention threshold crossed",
+      "signals": [
+        {
+          "agent_id": "stalled-prober",
+          "elapsed_since_progress": 0.0,
+          "fingerprint": "login page reachable|info|https://target.test/login",
+          "kind": "new_findings",
+          "meaningful": true,
+          "reason": "meaningful progress: new_findings",
+          "repeated": false,
+          "repeated_error": false,
+          "state": "PROGRESSING",
+          "timestamp": 1700000270.0
+        },
+        {
+          "agent_id": "stalled-prober",
+          "elapsed_since_progress": 0.0,
+          "fingerprint": "8edb4d88e77547b2202fc948",
+          "kind": "repeated_action",
+          "meaningful": false,
+          "reason": "identical tool execution returned no new context",
+          "repeated": true,
+          "repeated_error": false,
+          "state": "PROGRESSING",
+          "timestamp": 1700000270.0
+        },
+        {
+          "agent_id": "stalled-prober",
+          "elapsed_since_progress": 350.0,
+          "fingerprint": "8edb4d88e77547b2202fc948",
+          "kind": "repeated_action",
+          "meaningful": false,
+          "reason": "identical tool execution returned no new context",
+          "repeated": true,
+          "repeated_error": false,
+          "state": "STAGNATING",
+          "timestamp": 1700000620.0
+        }
+      ],
+      "state": "STALLED",
+      "timestamp": "2023-11-14T22:29:30+00:00",
+      "tool": "",
+      "ts": 1700000970.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "durable_state": "STALLED",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_stalled",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-7ba45c51d7a531c2a119725c",
+      "journal_sequence": 52,
+      "phase": "scan",
+      "reason": "stagnation",
+      "state": "STALLED",
+      "timestamp": "2023-11-14T22:29:30+00:00",
+      "tool": "",
+      "tools_executed": 3,
+      "ts": 1700000970.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_interrupted",
+      "evidence_refs": [],
+      "execution_id": "",
+      "findings": 1,
+      "journal_event_id": "evt-f236050eda375405c0a250d8",
+      "journal_sequence": 53,
+      "phase": "scan",
+      "reason": "stagnation",
+      "role": "HTTP Prober",
+      "state": "STALLED",
+      "status": "stalled",
+      "timestamp": "2023-11-14T22:29:30+00:00",
+      "tool": "",
+      "tools_executed": 3,
+      "ts": 1700000970.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "untested-agent",
+      "eligible_tools": [
+        "httpx"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-cac20ef1bfc216ce68b71a62",
+      "journal_sequence": 54,
+      "objective": "Check cloud storage exposure",
+      "phase": "scan",
+      "role": "Cloud Checker",
+      "timestamp": "2023-11-14T22:29:30+00:00",
+      "tool": "",
+      "ts": 1700000970.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "untested-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_completed",
+      "evidence_refs": [],
+      "execution_id": "",
+      "findings": 0,
+      "journal_event_id": "evt-0aefaccd088930ab9b67b7d5",
+      "journal_sequence": 55,
+      "phase": "scan",
+      "role": "Cloud Checker",
+      "state": "COMPLETED",
+      "status": "completed",
+      "timestamp": "2023-11-14T22:29:40+00:00",
+      "tool": "",
+      "tools_executed": 0,
+      "ts": 1700000980.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "",
+      "agents": 4,
+      "confirmed": 0,
+      "conflicts": 0,
+      "duplicates_removed": 0,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "synthesis",
+      "evidence_refs": [],
+      "execution_id": "",
+      "findings": 1,
+      "findings_total": 1,
+      "gaps": 3,
+      "journal_event_id": "evt-04a135536416d457a968a16a",
+      "journal_sequence": 56,
+      "phase": "scan",
+      "suspected": 1,
+      "timestamp": "2023-11-14T22:29:40+00:00",
+      "tool": "",
+      "ts": 1700000980.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "",
+      "agents": 4,
+      "duration_ms": 172,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "wave_completed",
+      "evidence_refs": [],
+      "execution_id": "",
+      "findings": 1,
+      "journal_event_id": "evt-6a4443f96a7a669b4a1168fb",
+      "journal_sequence": 57,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:29:40+00:00",
+      "tool": "",
+      "ts": 1700000980.0,
+      "wave": 0
+    },
+    {
+      "added_capabilities": [
+        "auth_detection",
+        "jwt_analysis",
+        "session_hijack_attempt",
+        "finding_verification"
+      ],
+      "agent_id": "",
+      "discoveries": {
+        "auth_endpoint": [
+          "https://target.test/login"
+        ],
+        "endpoints": [
+          "https://target.test/login"
+        ]
+      },
+      "eligible_tools": [
+        "httpx",
+        "jwt_tool",
+        "nuclei"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_relevance_reconsidered",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-5721aad786e5d95dc9ecc7ea",
+      "journal_sequence": 58,
+      "phase": "scan",
+      "previous_eligible": [
+        "httpx",
+        "jwt_tool",
+        "nuclei"
+      ],
+      "timestamp": "2023-11-14T22:29:40+00:00",
+      "tool": "",
+      "ts": 1700000980.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "",
+      "available_tools": [
+        "httpx",
+        "jwt_tool",
+        "nmap",
+        "nuclei"
+      ],
+      "basis": "capability_intersection",
+      "capabilities": [
+        "jwt_analysis",
+        "vulnerability_scanning"
+      ],
+      "eligible_tools": [
+        "httpx",
+        "jwt_tool",
+        "nuclei"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_eligibility",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-64dc12c7e82e909f95d7e93b",
+      "journal_sequence": 59,
+      "missing_tools": [
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "ai-surface"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "alterx"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "amass"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "attack_surface_mapper"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "bandit"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "brakeman"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "bucket_upload"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "chaos"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "cloud_enum"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "dalfox"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "dnsx"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "eslint"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "ffuf"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "finding_verifier"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "gau"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "github-endpoints"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "gosec"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "gospider"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "katana"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "list"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "login"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "nikto"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "npm-audit"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "phpcs"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "pip-audit"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "register"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "s3scanner"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "semgrep"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "session_hijack"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "shuffledns"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "sn1per"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "source_map_extractor"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "spotbugs"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "subfinder"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "testssl"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "trivy"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "uncover"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "wafw00f"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "waybackurls"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "web_scanner"
+        }
+      ],
+      "objective": "updated after discoveries",
+      "phase": "scan",
+      "registered_tools": [
+        "ai-surface",
+        "ai_surface_detected",
+        "ai_vuln_scanner",
+        "alterx",
+        "amass",
+        "api-spec",
+        "arjun",
+        "assessment_orchestrator",
+        "attack-graph",
+        "attack_path_generator",
+        "attack_surface_mapper",
+        "bandit",
+        "brakeman",
+        "browser_security_operator",
+        "bucket_upload",
+        "chaos",
+        "cloud_enum",
+        "cloud_metadata_probe",
+        "commix",
+        "compliance-check",
+        "coverage_report",
+        "credential_replay",
+        "dalfox",
+        "dnsx",
+        "engagement_analytics_engine",
+        "eslint",
+        "evidence_intelligence_engine",
+        "executive_report_generator",
+        "ffuf",
+        "finding_correlation_engine",
+        "finding_verifier",
+        "gau",
+        "github-endpoints",
+        "gitleaks",
+        "gosec",
+        "gospider",
+        "graphql",
+        "httpx",
+        "infrastructure_security_analyzer",
+        "intelligence-engine"
+      ],
+      "relevant_capabilities": [
+        "auth_detection",
+        "content_discovery",
+        "finding_verification",
+        "http_probe",
+        "jwt_analysis",
+        "session_hijack_attempt",
+        "technology_detection",
+        "vulnerability_scanning",
+        "web_recon"
+      ],
+      "skipped_tools": [
+        {
+          "reason": "capability_not_relevant:port_scanning",
+          "tool": "nmap"
+        }
+      ],
+      "timestamp": "2023-11-14T22:29:40+00:00",
+      "tool": "",
+      "tool_capabilities": {
+        "httpx": [
+          "http_probe",
+          "web_recon"
+        ],
+        "jwt_tool": [
+          "jwt_analysis"
+        ],
+        "nmap": [
+          "port_scanning"
+        ],
+        "nuclei": [
+          "vulnerability_scanning",
+          "template_scanning",
+          "graphql_assessment",
+          "api_docs_analysis"
+        ]
+      },
+      "ts": 1700000980.0,
+      "wave": null
+    },
+    {
+      "agent_id": "",
+      "agent_ids": [
+        "jwt-analyst"
+      ],
+      "agents": 1,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "wave_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-91052eb70037238448485d00",
+      "journal_sequence": 60,
+      "phase": "scan",
+      "reason": "The login endpoint is already mapped by repeated HTTP probes; switch to JWT token analysis with a different tool sequence.",
+      "timestamp": "2023-11-14T22:29:40+00:00",
+      "tool": "",
+      "ts": 1700000980.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "eligible_tools": [
+        "jwt_tool",
+        "httpx"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_created",
+      "evidence_refs": [],
+      "execution_id": "",
+      "ineligible_tools": [],
+      "journal_event_id": "evt-b79023707237141b74f3dd2f",
+      "journal_sequence": 61,
+      "objective": "Analyze JWT token handling on the login flow",
+      "phase": "scan",
+      "role": "JWT Analyst",
+      "timestamp": "2023-11-14T22:29:40+00:00",
+      "tool": "",
+      "tools": [
+        "jwt_tool",
+        "httpx"
+      ],
+      "ts": 1700000980.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "eligible_tools": [
+        "httpx",
+        "jwt_tool"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-e33c029a93659fdbee689be7",
+      "journal_sequence": 62,
+      "objective": "Analyze JWT token handling on the login flow",
+      "phase": "scan",
+      "role": "JWT Analyst",
+      "timestamp": "2023-11-14T22:29:40+00:00",
+      "tool": "",
+      "ts": 1700000980.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_action_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "e3ca6d08a0cecf05d2d5dc51",
+      "iteration": 0,
+      "journal_event_id": "evt-223b8e9d89efd32e03498df4",
+      "journal_sequence": 63,
+      "phase": "scan",
+      "reasoning": "deterministic fixture decision",
+      "role": "JWT Analyst",
+      "timestamp": "2023-11-14T22:30:55+00:00",
+      "tool": "jwt_tool",
+      "ts": 1700001055.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_selected",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "e3ca6d08a0cecf05d2d5dc51",
+      "iteration": 0,
+      "journal_event_id": "evt-9a8b5773a58ad339b2184b29",
+      "journal_sequence": 64,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:30:55+00:00",
+      "tool": "jwt_tool",
+      "ts": 1700001055.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_execution_started",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "e3ca6d08a0cecf05d2d5dc51",
+      "journal_event_id": "evt-e798260dca0428f4968a4e1c",
+      "journal_sequence": 65,
+      "phase": "scan",
+      "target": "https://target.test/api/auth/login",
+      "timestamp": "2023-11-14T22:30:55+00:00",
+      "tool": "jwt_tool",
+      "ts": 1700001055.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "duration_ms": 2,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "error": "",
+      "event": "tool_execution_completed",
+      "evidence_refs": [
+        "e810125c3e784e36ac630d447682c576"
+      ],
+      "execution_id": "e810125c3e784e36ac630d447682c576",
+      "findings": 0,
+      "fingerprint": "e3ca6d08a0cecf05d2d5dc51",
+      "journal_event_id": "evt-80c36c163e9d7c6e6982bb2d",
+      "journal_sequence": 66,
+      "phase": "scan",
+      "status": "success",
+      "success": true,
+      "target": "https://target.test/api/auth/login",
+      "timestamp": "2023-11-14T22:30:55+00:00",
+      "tool": "jwt_tool",
+      "ts": 1700001055.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "elapsed_since_progress": 0.0,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_progress",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "e3ca6d08a0cecf05d2d5dc51",
+      "journal_event_id": "evt-73e5b4e471a2d776ec15dba7",
+      "journal_sequence": 67,
+      "kind": "new_test",
+      "meaningful": true,
+      "phase": "scan",
+      "reason": "meaningful progress: new_test",
+      "repeated": false,
+      "repeated_error": false,
+      "state": "PROGRESSING",
+      "timestamp": "2023-11-14T22:30:55+00:00",
+      "tool": "",
+      "ts": 1700001055.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "endpoint": "https://target.test/api/auth/login",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "finding_accepted",
+      "evidence_refs": [
+        "e810125c3e784e36ac630d447682c576"
+      ],
+      "execution_id": "e810125c3e784e36ac630d447682c576",
+      "journal_event_id": "evt-82571f29425a9586362a5b9f",
+      "journal_sequence": 68,
+      "phase": "scan",
+      "severity": "MEDIUM",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "title": "JWT signing behavior observed",
+      "tool": "",
+      "ts": 1700001105.0,
+      "type": "JWT",
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "endpoint": "https://target.test/api/auth/login",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "endpoint_discovered",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-7a84432326f68a4c8230e590",
+      "journal_sequence": 69,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_progress",
+      "evidence_refs": [],
+      "execution_id": "",
+      "fingerprint": "jwt signing behavior observed|jwt|https://target.test/api/auth/l",
+      "journal_event_id": "evt-c90ef436986d715760159c7e",
+      "journal_sequence": 70,
+      "kind": "new_findings",
+      "meaningful": true,
+      "phase": "scan",
+      "reason": "meaningful progress: new_findings",
+      "state": "PROGRESSING",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "claim": "JWT signing behavior observed",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "hypothesis_introduced",
+      "evidence_refs": [
+        "e810125c3e784e36ac630d447682c576"
+      ],
+      "execution_id": "",
+      "journal_event_id": "evt-6f4be6f767ae8ef97f9a2848",
+      "journal_sequence": 71,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_completed",
+      "evidence_refs": [
+        "e810125c3e784e36ac630d447682c576"
+      ],
+      "execution_id": "",
+      "findings": 1,
+      "journal_event_id": "evt-5627f45c7181910b18893c14",
+      "journal_sequence": 72,
+      "phase": "scan",
+      "role": "JWT Analyst",
+      "state": "COMPLETED",
+      "status": "completed",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "tools_executed": 1,
+      "ts": 1700001105.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "stalled-prober",
+      "differences": "jwt-analyst: objective_changed, tool_sequence_changed vs stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "replan_generated",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-9c19e548dbe38e844b737f84",
+      "journal_sequence": 73,
+      "new_agent_ids": [
+        "jwt-analyst"
+      ],
+      "new_fingerprints": [
+        "0745994796889ff1c344f0b1"
+      ],
+      "phase": "scan",
+      "previous_agent_id": "stalled-prober",
+      "previous_fingerprint": "9b790e6fa098b98ea7c94891",
+      "reason": "stagnation",
+      "recovered": true,
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 1,
+      "why_different": "The login endpoint is already mapped by repeated HTTP probes; switch to JWT token analysis with a different tool sequence."
+    },
+    {
+      "agent_id": "stalled-prober",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "agent_replanned",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-4a968caf4f12778fe43e37dc",
+      "journal_sequence": 74,
+      "new_agent_ids": [
+        "jwt-analyst"
+      ],
+      "phase": "scan",
+      "recovered": true,
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "",
+      "agents": 5,
+      "confirmed": 0,
+      "conflicts": 0,
+      "duplicates_removed": 0,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "synthesis",
+      "evidence_refs": [],
+      "execution_id": "",
+      "findings": 2,
+      "findings_total": 2,
+      "gaps": 3,
+      "journal_event_id": "evt-62c9d815c79315784e4652a3",
+      "journal_sequence": 75,
+      "phase": "scan",
+      "suspected": 2,
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "",
+      "agents": 1,
+      "duration_ms": 50,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "wave_completed",
+      "evidence_refs": [],
+      "execution_id": "",
+      "findings": 1,
+      "journal_event_id": "evt-6173c800ae50f64c10f36f94",
+      "journal_sequence": 76,
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 1
+    },
+    {
+      "added_capabilities": [
+        "api_probing",
+        "api_docs_analysis"
+      ],
+      "agent_id": "",
+      "discoveries": {
+        "api_endpoint": [
+          "https://target.test/api/auth/login"
+        ],
+        "auth_endpoint": [
+          "https://target.test/api/auth/login"
+        ],
+        "endpoints": [
+          "https://target.test/api/auth/login"
+        ],
+        "jwt_token": [
+          "https://target.test/api/auth/login"
+        ]
+      },
+      "eligible_tools": [
+        "httpx",
+        "jwt_tool",
+        "nuclei"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_relevance_reconsidered",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-1cbe33efd31b9d5635645267",
+      "journal_sequence": 77,
+      "phase": "scan",
+      "previous_eligible": [
+        "httpx",
+        "jwt_tool",
+        "nuclei"
+      ],
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "",
+      "available_tools": [
+        "httpx",
+        "jwt_tool",
+        "nmap",
+        "nuclei"
+      ],
+      "basis": "capability_intersection",
+      "capabilities": [
+        "jwt_analysis",
+        "vulnerability_scanning"
+      ],
+      "eligible_tools": [
+        "httpx",
+        "jwt_tool",
+        "nuclei"
+      ],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "tool_eligibility",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-a0dd2696422631f65398becf",
+      "journal_sequence": 78,
+      "missing_tools": [
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "ai-surface"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "alterx"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "amass"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "api-spec"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "arjun"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "attack_surface_mapper"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "bandit"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "brakeman"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "bucket_upload"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "chaos"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "cloud_enum"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "dalfox"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "dnsx"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "eslint"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "ffuf"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "finding_verifier"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "gau"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "github-endpoints"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "gosec"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "gospider"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "katana"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "list"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "login"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "nikto"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "npm-audit"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "phpcs"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "pip-audit"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "register"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "s3scanner"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "semgrep"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "session_hijack"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "shuffledns"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "sn1per"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "source_map_extractor"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "spotbugs"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "subfinder"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "testssl"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "trivy"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "uncover"
+        },
+        {
+          "reason": "not_in_phase_catalogue",
+          "tool": "wafw00f"
+        }
+      ],
+      "objective": "updated after discoveries",
+      "phase": "scan",
+      "registered_tools": [
+        "ai-surface",
+        "ai_surface_detected",
+        "ai_vuln_scanner",
+        "alterx",
+        "amass",
+        "api-spec",
+        "arjun",
+        "assessment_orchestrator",
+        "attack-graph",
+        "attack_path_generator",
+        "attack_surface_mapper",
+        "bandit",
+        "brakeman",
+        "browser_security_operator",
+        "bucket_upload",
+        "chaos",
+        "cloud_enum",
+        "cloud_metadata_probe",
+        "commix",
+        "compliance-check",
+        "coverage_report",
+        "credential_replay",
+        "dalfox",
+        "dnsx",
+        "engagement_analytics_engine",
+        "eslint",
+        "evidence_intelligence_engine",
+        "executive_report_generator",
+        "ffuf",
+        "finding_correlation_engine",
+        "finding_verifier",
+        "gau",
+        "github-endpoints",
+        "gitleaks",
+        "gosec",
+        "gospider",
+        "graphql",
+        "httpx",
+        "infrastructure_security_analyzer",
+        "intelligence-engine"
+      ],
+      "relevant_capabilities": [
+        "api_docs_analysis",
+        "api_probing",
+        "auth_detection",
+        "content_discovery",
+        "finding_verification",
+        "http_probe",
+        "jwt_analysis",
+        "session_hijack_attempt",
+        "technology_detection",
+        "vulnerability_scanning",
+        "web_recon"
+      ],
+      "skipped_tools": [
+        {
+          "reason": "capability_not_relevant:port_scanning",
+          "tool": "nmap"
+        }
+      ],
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "tool_capabilities": {
+        "httpx": [
+          "http_probe",
+          "web_recon"
+        ],
+        "jwt_tool": [
+          "jwt_analysis"
+        ],
+        "nmap": [
+          "port_scanning"
+        ],
+        "nuclei": [
+          "vulnerability_scanning",
+          "template_scanning",
+          "graphql_assessment",
+          "api_docs_analysis"
+        ]
+      },
+      "ts": 1700001105.0,
+      "wave": null
+    },
+    {
+      "agent_id": "",
+      "agents": 0,
+      "delegate": false,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "delegation_decision",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-7494a0d71e8676980a680137",
+      "journal_sequence": 79,
+      "phase": "scan",
+      "reasoning": "All bounded objectives are settled, blocked or unresolved.",
+      "roles": [],
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 2
+    },
+    {
+      "agent_id": "blocked-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "objective_blocked",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-bb96727263d01b5acf48e4db",
+      "journal_sequence": 80,
+      "objective": "Probe the restricted admin path",
+      "phase": "scan",
+      "reason": "Blocked by middleware: out of scope: out of scope: https://outside.test/admin",
+      "role": "Scope Tester",
+      "set_status": "blocked",
+      "state": "blocked",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "clean-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "objective_completed",
+      "evidence_refs": [
+        "6589734f12834f15a65bdc032b0e47e2",
+        "b6c57181d89d47d593ae0231f417b35a"
+      ],
+      "execution_id": "",
+      "findings": 0,
+      "journal_event_id": "evt-a50f5b969492227c84bc74c8",
+      "journal_sequence": 81,
+      "objective": "Assess public documentation for exposed metadata",
+      "phase": "scan",
+      "reason": "settled with execution evidence",
+      "role": "Documentation Inspector",
+      "set_status": "completed",
+      "state": "completed",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "stalled-prober",
+      "blocked_paths": [],
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "objective_unresolved",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-5b14335e36e175747c1aeb68",
+      "journal_sequence": 82,
+      "objective": "Probe the login endpoint for exposed behavior",
+      "phase": "scan",
+      "reason": "stalled",
+      "role": "HTTP Prober",
+      "set_status": "incomplete",
+      "state": "incomplete",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "unresolved": [],
+      "wave": 0
+    },
+    {
+      "agent_id": "untested-agent",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "objective_untested",
+      "evidence_refs": [],
+      "execution_id": "",
+      "journal_event_id": "evt-d77f5130f303a0dad5d43304",
+      "journal_sequence": 83,
+      "objective": "Check cloud storage exposure",
+      "phase": "scan",
+      "reason": "no evidence-producing execution recorded",
+      "role": "Cloud Checker",
+      "set_status": "untested",
+      "state": "untested",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 0
+    },
+    {
+      "agent_id": "jwt-analyst",
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "objective_completed",
+      "evidence_refs": [
+        "e810125c3e784e36ac630d447682c576"
+      ],
+      "execution_id": "",
+      "findings": 1,
+      "journal_event_id": "evt-a1d21a4a50753cf54ac04a77",
+      "journal_sequence": 84,
+      "objective": "Analyze JWT token handling on the login flow",
+      "phase": "scan",
+      "reason": "settled with execution evidence",
+      "role": "JWT Analyst",
+      "set_status": "completed",
+      "state": "completed",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "wave": 1
+    },
+    {
+      "agent_id": "",
+      "agents": 5,
+      "duration_ms": 1453,
+      "engagement_id": "ENG-ACCEPTANCE",
+      "event": "blitz_completed",
+      "evidence_refs": [],
+      "execution_id": "",
+      "findings": 2,
+      "interrupted": true,
+      "journal_event_id": "evt-e4fb3c7657d531a8f0f78ab9",
+      "journal_sequence": 85,
+      "limits_reached": [],
+      "phase": "scan",
+      "timestamp": "2023-11-14T22:31:45+00:00",
+      "tool": "",
+      "ts": 1700001105.0,
+      "usage": {
+        "exhausted": false,
+        "max_total_tokens": 5000000,
+        "remaining": 5000000,
+        "tokens_used": 0,
+        "uncapped": false
+      },
+      "wave": null,
+      "waves": 2
+    }
+  ],
+  "note": "Reconstructed only from recorded Blitz events. It does not execute or replay any tool and never invents an execution id.",
+  "persistence": {
+    "available": true,
+    "error": "",
+    "journal_backend": "sqlite",
+    "source": "continuity_journal"
+  },
+  "phase": "scan",
+  "read_only": true,
+  "replay_performed": false,
+  "schema_version": 1,
+  "source": "continuity_journal"
+}

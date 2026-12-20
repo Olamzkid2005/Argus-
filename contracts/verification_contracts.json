@@ -998,6 +998,108 @@
       ]
     },
     {
+      "contract_id": "jwt-asymmetric-to-hmac-key-confusion-http",
+      "version": "1.0.0",
+      "category": "jwt_key_confusion",
+      "aliases": [
+        "jwt_key_confusion",
+        "JWT_KEY_CONFUSION",
+        "jwt-asymmetric-to-hmac",
+        "jwt-rs256-hs256",
+        "jwt_rs256_hs256",
+        "jwt-hmac-key-confusion",
+        "jwt-hmac-key-confusion-http",
+        "jwt_tampering_key_confusion"
+      ],
+      "verifier_id": "finding_verifier.jwt_key_confusion",
+      "verifier_version": "1.0.0",
+      "implementations": [
+        "python"
+      ],
+      "required_prerequisites": [
+        "the finding carries an endpoint in the engagement's authorized scope",
+        "the finding carries an asymmetrically signed JWT (RS/ES/PS) to convert",
+        "the finding carries the server's public-key material required to forge the HS256 token",
+        "the engagement has a published scope or an explicit test allowlist"
+      ],
+      "authorization": {
+        "required": true,
+        "scope": "engagement",
+        "target_schemes": [
+          "http",
+          "https"
+        ],
+        "requires_egress_policy": true,
+        "revalidate_redirects": true,
+        "denied_when": [
+          "no authorization or scope is available",
+          "the target is private, loopback, link-local, multicast or a cloud metadata host",
+          "the target is out of scope or explicitly blocked",
+          "a redirect points at an unauthorized destination"
+        ]
+      },
+      "target_types": [
+        "web_application",
+        "api"
+      ],
+      "procedure": {
+        "method": "request",
+        "steps": [
+          "authorize the protected endpoint against the engagement scope",
+          "verify the declared JWT uses an asymmetric algorithm (RS/ES/PS)",
+          "verify the finding carries public-key material and fingerprint it",
+          "forge an HS256 token signed with the public key as the HMAC secret",
+          "forge an invalid-key HS256 control token signed with a different key",
+          "request the protected endpoint with the forged token",
+          "request the same endpoint with the invalid-key control token",
+          "compare both responses, check the returned subject and capture redacted evidence"
+        ],
+        "max_requests": 4,
+        "max_redirects": 2
+      },
+      "positive_oracle": "the HS256 token forged from the asymmetrically signed JWT with the published public key as the HMAC secret is accepted while the invalid-key control token is denied and the response does not identify an unexpected subject",
+      "negative_oracle": "the forged token is denied (not reproduced), both the forged token and the invalid-key control token are accepted (inconclusive: signatures are not enforced), or the response identifies an unexpected subject (not confirmed)",
+      "required_evidence": [
+        "request",
+        "response",
+        "control_request",
+        "control_response",
+        "public_key_fingerprint",
+        "declared_token_fingerprint",
+        "forged_accepted",
+        "control_accepted"
+      ],
+      "required_controls": [
+        "invalid-key-hs256-token"
+      ],
+      "limits": {
+        "per_request_timeout_seconds": 10.0,
+        "total_timeout_seconds": 45.0,
+        "max_requests": 4,
+        "max_redirects": 2
+      },
+      "failure_semantics": {
+        "timeout": "inconclusive",
+        "connection_error": "inconclusive",
+        "http_error_response": "inconclusive",
+        "forged_accepted_control_denied_expected_subject": "reproduced",
+        "forged_accepted_control_denied_unexpected_subject": "not_reproduced",
+        "both_accepted": "inconclusive",
+        "both_rejected": "not_reproduced",
+        "forged_denied": "not_reproduced",
+        "blocked_or_out_of_scope": "blocked",
+        "missing_public_key_or_asymmetric_token": "unsupported"
+      },
+      "unsupported_conditions": [
+        "the finding carries no JWT to convert",
+        "the declared JWT is not a three-part token",
+        "the declared JWT is not asymmetrically signed (alg is not RS/ES/PS)",
+        "the finding carries no public-key material for the HMAC secret",
+        "the endpoint is not an HTTP(S) target",
+        "the implementation has no JWT key-confusion oracle"
+      ]
+    },
+    {
       "contract_id": "csrf-token-boundary",
       "version": "1.0.0",
       "category": "csrf",

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
+import hmac
 import json
 import threading
 from collections.abc import Iterator
@@ -289,6 +291,109 @@ def jwt_finding(endpoint: str, **overrides) -> dict:
         },
         "confidence": 0.4,
         "source_tool": "nuclei",
+    }
+    finding.update(overrides)
+    return finding
+
+
+JWT_CONFUSION_PUBLIC_KEY = (
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuargusjwtconfusionfixture\n"
+    "-----END PUBLIC KEY-----\n"
+)
+
+
+def _b64url_json(value: dict) -> str:
+    raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def asymmetric_jwt() -> str:
+    header = _b64url_json({"alg": "RS256", "typ": "JWT"})
+    payload = _b64url_json({"sub": "user", "role": "user"})
+    return f"{header}.{payload}.cnNhLXNpZ25hdHVyZQ"
+
+
+def jwt_key_confusion_handler(mode: str = "vulnerable", public_key: str = JWT_CONFUSION_PUBLIC_KEY):
+    """Protected endpoint that accepts HS256 tokens signed with its public key.
+
+    ``vulnerable`` accepts a valid HS256 signature made with the public key
+    and rejects an invalid-key control. ``secure`` rejects both. ``permissive``
+    accepts any bearer token. ``unexpected_subject`` accepts the forged token
+    but identifies a different subject in its response.
+    """
+
+    key = public_key.strip()
+
+    def _decode(part: str) -> dict:
+        try:
+            value = json.loads(
+                base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+            )
+        except Exception:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    class Handler(_QuietHandler):
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            token = auth.removeprefix("Bearer ").strip()
+            parts = token.split(".")
+            accepted = False
+            header = _decode(parts[0]) if len(parts) == 3 else {}
+            claims = _decode(parts[1]) if len(parts) == 3 else {}
+            if mode == "permissive":
+                accepted = bool(token)
+            elif mode in ("vulnerable", "unexpected_subject"):
+                if len(parts) == 3 and header.get("alg") == "HS256":
+                    signing_input = f"{parts[0]}.{parts[1]}".encode("utf-8")
+                    expected = base64.urlsafe_b64encode(
+                        hmac.new(
+                            key.encode("utf-8"),
+                            signing_input,
+                            hashlib.sha256,
+                        ).digest()
+                    ).rstrip(b"=").decode("ascii")
+                    accepted = hmac.compare_digest(parts[2], expected)
+            elif mode == "secure":
+                accepted = False
+            subject = (
+                "root"
+                if mode == "unexpected_subject"
+                else str(claims.get("sub") or "user")
+                if isinstance(claims, dict)
+                else "user"
+            )
+            if accepted:
+                body = json.dumps(
+                    {"sub": subject, "admin": True, "secret": "flag"}
+                ).encode("utf-8")
+                self.send_response(200)
+            else:
+                body = b'{"error":"unauthorized"}'
+                self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return Handler
+
+
+def jwt_key_confusion_finding(endpoint: str, **overrides) -> dict:
+    finding = {
+        "id": "f-p6-jwt-key-confusion",
+        "type": "JWT_KEY_CONFUSION",
+        "subtype": "jwt_key_confusion",
+        "severity": "HIGH",
+        "endpoint": endpoint,
+        "target_sub": "user",
+        "evidence": {
+            "token": asymmetric_jwt(),
+            "public_key_pem": JWT_CONFUSION_PUBLIC_KEY,
+        },
+        "confidence": 0.4,
+        "source_tool": "jwt_tool",
     }
     finding.update(overrides)
     return finding

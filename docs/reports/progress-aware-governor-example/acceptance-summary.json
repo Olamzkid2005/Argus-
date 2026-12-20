@@ -1,0 +1,207 @@
+{
+  "engagement_id": "ENG-ACCEPTANCE",
+  "phase": "scan",
+  "event_count": 85,
+  "objective_statuses": {
+    "blocked-agent": "blocked",
+    "clean-agent": "completed",
+    "stalled-prober": "incomplete",
+    "untested-agent": "untested",
+    "jwt-analyst": "completed"
+  },
+  "metrics": {
+    "time_to_first_discovery_seconds": {
+      "value": 270.0,
+      "unit": "seconds",
+      "available": true,
+      "reason": ""
+    },
+    "time_to_first_verified_finding_seconds": {
+      "value": null,
+      "unit": "seconds",
+      "available": false,
+      "reason": "no_verified_finding"
+    },
+    "objective_completion_rate": {
+      "value": 0.4,
+      "unit": "ratio",
+      "available": true,
+      "reason": ""
+    },
+    "investigation_coverage": {
+      "value": 1.0,
+      "unit": "ratio",
+      "available": true,
+      "reason": ""
+    },
+    "eligible_vs_executed_tool_utilization": {
+      "value": 1.0,
+      "unit": "ratio",
+      "available": true,
+      "reason": ""
+    },
+    "eligible_tools_executed": {
+      "value": 3,
+      "unit": "count",
+      "available": true,
+      "reason": ""
+    },
+    "eligible_tools_total": {
+      "value": 3,
+      "unit": "count",
+      "available": true,
+      "reason": ""
+    },
+    "agent_productivity": {
+      "value": 0.6,
+      "unit": "ratio",
+      "available": true,
+      "reason": ""
+    },
+    "productive_agents": {
+      "value": 3,
+      "unit": "count",
+      "available": true,
+      "reason": ""
+    },
+    "agent_action_selections": {
+      "value": 7,
+      "unit": "count",
+      "available": true,
+      "reason": ""
+    },
+    "stagnation_frequency": {
+      "value": 0.2,
+      "unit": "ratio",
+      "available": true,
+      "reason": ""
+    },
+    "stagnation_reviews": {
+      "value": 1,
+      "unit": "count",
+      "available": true,
+      "reason": ""
+    },
+    "stagnation_interventions": {
+      "value": 1,
+      "unit": "count",
+      "available": true,
+      "reason": ""
+    },
+    "replan_recovery_rate": {
+      "value": 1.0,
+      "unit": "ratio",
+      "available": true,
+      "reason": ""
+    },
+    "replans_generated": {
+      "value": 1,
+      "unit": "count",
+      "available": true,
+      "reason": ""
+    },
+    "replans_rejected": {
+      "value": 0,
+      "unit": "count",
+      "available": true,
+      "reason": ""
+    },
+    "duplicate_execution_rate": {
+      "value": 0.2857142857142857,
+      "unit": "ratio",
+      "available": true,
+      "reason": ""
+    },
+    "evidence_completeness": {
+      "value": 1.0,
+      "unit": "ratio",
+      "available": true,
+      "reason": ""
+    },
+    "verified_discoveries": {
+      "value": 0,
+      "unit": "count",
+      "available": true,
+      "reason": ""
+    },
+    "findings_accepted": {
+      "value": 2,
+      "unit": "count",
+      "available": true,
+      "reason": ""
+    },
+    "verified_discoveries_per_minute": {
+      "value": null,
+      "unit": "discoveries_per_minute",
+      "available": false,
+      "reason": "no_duration_or_verified_findings"
+    },
+    "tokens_used": {
+      "value": null,
+      "unit": "tokens",
+      "available": false,
+      "reason": "provider_usage_unavailable"
+    },
+    "cost_usd": {
+      "value": null,
+      "unit": "usd",
+      "available": false,
+      "reason": "cost_unavailable"
+    },
+    "execution_duration_seconds": {
+      "value": 1105.0,
+      "unit": "seconds",
+      "available": true,
+      "reason": ""
+    },
+    "objectives": {
+      "started": 5,
+      "completed": 2,
+      "blocked": 1,
+      "unresolved": 1,
+      "untested": 1,
+      "known": 5
+    },
+    "tool_executions": 7,
+    "tool_failures": 1
+  },
+  "replans": [
+    {
+      "previous_agent_id": "stalled-prober",
+      "wave": 1,
+      "status": "accepted",
+      "reason": "stagnation",
+      "stalled_state": "STALLED",
+      "failed_objective": "Probe the login endpoint for exposed behavior",
+      "failed_tools": [
+        "httpx"
+      ],
+      "why_different": "The login endpoint is already mapped by repeated HTTP probes; switch to JWT token analysis with a different tool sequence.",
+      "differences": "jwt-analyst: objective_changed, tool_sequence_changed vs stalled-prober",
+      "previous_fingerprint": "9b790e6fa098b98ea7c94891",
+      "replacement_agent_ids": [
+        "jwt-analyst"
+      ],
+      "alternative_objectives": [
+        "Analyze JWT token handling on the login flow"
+      ],
+      "alternative_tools": [
+        [
+          "jwt_tool",
+          "httpx"
+        ]
+      ],
+      "new_fingerprints": [
+        "0745994796889ff1c344f0b1"
+      ],
+      "recovered": true,
+      "replacement_status": {
+        "jwt-analyst": "completed"
+      }
+    }
+  ],
+  "artifacts": {
+    "timeline": "docs/reports/progress-aware-governor-example/execution-timeline.json",
+    "analysis": "docs/reports/progress-aware-governor-example/execution-analysis.md"
+  }
+}

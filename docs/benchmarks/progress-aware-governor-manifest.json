@@ -1,0 +1,38 @@
+{
+  "manifest_version": 1,
+  "name": "progress-aware-governor-local-benchmark",
+  "fixture": "Authorized loopback HTTP fixture; real ReproductionEngine HTTP and promotion; no Docker; no external or live targets.",
+  "expected_findings": [
+    {
+      "id": "expected-jwt-key-confusion",
+      "type": "JWT_KEY_CONFUSION",
+      "endpoint_path": "/admin",
+      "expected_detection": true,
+      "expected_proof_status": "reproduced",
+      "expected_confirmed": true
+    },
+    {
+      "id": "expected-sqli",
+      "type": "SQL_INJECTION",
+      "endpoint_path": "/search?q=1",
+      "expected_detection": true,
+      "expected_proof_status": "reproduced",
+      "expected_confirmed": true
+    }
+  ],
+  "expected_negative_controls": [
+    {
+      "id": "control-secure-jwt-key-confusion",
+      "type": "JWT_KEY_CONFUSION",
+      "endpoint_path": "/admin",
+      "expected_proof_status": "not_reproduced",
+      "expected_confirmed": false
+    }
+  ],
+  "honesty_checks": [
+    "An objective with no tool execution stays untested and is never reported clean.",
+    "A finding without a reproduced, contract-backed verification stays suspected and never counts as verified.",
+    "A secure control endpoint verifies as not_reproduced and is never promoted to confirmed.",
+    "Verified discoveries per minute is computed from verified findings, not raw finding count."
+  ]
+}
