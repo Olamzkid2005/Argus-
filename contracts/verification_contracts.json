@@ -1019,7 +1019,7 @@
       "required_prerequisites": [
         "the finding carries an endpoint in the engagement's authorized scope",
         "the finding carries an asymmetrically signed JWT (RS/ES/PS) to convert",
-        "the finding carries the server's public-key material required to forge the HS256 token",
+        "the finding carries explicit public-key material (public_key_pem or public_key) required to forge the HS256 token; a generic pem field is not accepted",
         "the engagement has a published scope or an explicit test allowlist"
       ],
       "authorization": {

@@ -257,6 +257,7 @@ def test_symmetric_secret_does_not_satisfy_public_key_prerequisite():
                 "token": asymmetric_jwt(),
                 "hmac_secret": "shared-secret",
                 "signing_secret": "shared-secret",
+                "pem": "-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----",
             },
         )
         outcome = _reproduce(_engine(), finding, base)

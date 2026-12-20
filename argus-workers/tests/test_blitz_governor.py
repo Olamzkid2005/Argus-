@@ -1259,6 +1259,8 @@ def test_independent_verification_flows_back_before_spec_submission(monkeypatch)
     events = supervisor._telemetry.events()
     recorded = [e for e in events if e["event"] == "verification_recorded"]
     assert recorded and recorded[0]["verification_result_id"] == "vr-real-1"
+    assert recorded[0]["execution_id"] == finding["evidence_refs"][0]
+    assert recorded[0]["evidence_refs"] == ["/tmp/proof.json"]
     assert result.governor["spec_learning"]["submitted"] == 1
 
 

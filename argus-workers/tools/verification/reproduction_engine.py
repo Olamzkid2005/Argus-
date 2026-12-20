@@ -1234,7 +1234,6 @@ class ReproductionEngine:
             finding,
             "public_key_pem",
             "public_key",
-            "pem",
         )
         if not key_material:
             return ReproductionOutcome(
@@ -1243,9 +1242,9 @@ class ReproductionEngine:
                 completed=True,
                 blocked=False,
                 reason=(
-                    "the finding carries no public-key material required to "
-                    "forge the HS256 token (hmac_secret/signing_secret are not "
-                    "public-key material)"
+                    "the finding carries no explicit public_key_pem/public_key "
+                    "material required to forge the HS256 token (hmac_secret, "
+                    "signing_secret and generic pem are not public-key fields)"
                 ),
                 evidence={
                     "unsupported_type": "jwt_missing_public_key",

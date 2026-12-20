@@ -979,15 +979,33 @@ class PhaseSupervisor:
             if not apply_verification_result(finding, verification or {}):
                 continue
             changed = True
-            evidence_refs = list(
-                finding.get("proof_evidence_refs")
-                or finding.get("evidence_refs")
-                or ()
-            )
+            original_refs = [
+                str(ref)
+                for ref in finding.get("evidence_refs") or ()
+                if str(ref).strip()
+            ]
+            attributable_execution_refs = [
+                ref
+                for ref in original_refs
+                if not ref.startswith("unattributed-")
+            ]
+            # Verifier references can be artifact paths. Keep them in
+            # evidence_refs, but attribute execution_id to the original AEE
+            # execution reference recorded on the finding.
+            artifact_refs = [
+                str(ref)
+                for ref in finding.get("proof_evidence_refs") or ()
+                if str(ref).strip()
+            ]
+            evidence_refs = artifact_refs or original_refs
             self._emit(
                 "verification_recorded",
                 agent_id=str(finding.get("source_agent") or ""),
-                execution_id=str(evidence_refs[0]) if evidence_refs else "",
+                execution_id=(
+                    attributable_execution_refs[0]
+                    if attributable_execution_refs
+                    else ""
+                ),
                 evidence_refs=evidence_refs,
                 result="reproduced",
                 proof_status="reproduced",
