@@ -99,6 +99,10 @@ class PhaseSupervisor:
     engagement_state: Any = None
     rate_limiter: Any = None
     recon: dict[str, Any] = field(default_factory=dict)
+    #: Bounded, evidence-backed application behaviour model summary provided by
+    #: the caller; shown to the planner so it can target real business
+    #: operations instead of re-scanning already-observed endpoints.
+    application_model: dict[str, Any] = field(default_factory=dict)
     prior_findings: tuple[dict[str, Any], ...] = ()
     notes: tuple[str, ...] = ()
     capabilities: tuple[str, ...] = ()
@@ -126,6 +130,9 @@ class PhaseSupervisor:
     #: Independent verifier (sync or async) called before SPEC submission.
     #: Its result is the only path that can attach verification proof.
     finding_verifier: Callable[[dict[str, Any], str], Any] | None = None
+    #: Shared hypothesis state across agents and waves. When omitted an
+    #: in-memory store is created so standalone use still deduplicates.
+    hypotheses: Any = None
     #: Bound on findings sent to the independent verifier per phase.
     max_findings_to_verify: int = 10
 
@@ -145,6 +152,7 @@ class PhaseSupervisor:
     _lineage: dict[str, str] = field(default_factory=dict)
     _replanned_from: dict[str, str] = field(default_factory=dict)
     _recorded_reports: set[str] = field(default_factory=set)
+    _verified_finding_keys: set[str] = field(default_factory=set)
     _started_agents: set[str] = field(default_factory=set)
     _started_lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -164,6 +172,10 @@ class PhaseSupervisor:
                 persist=False,
             )
         self._telemetry = self.telemetry
+        if self.hypotheses is None:
+            from .hypotheses import HypothesisStore
+
+            self.hypotheses = HypothesisStore(self.engagement_id, persist=False)
         self._deadline_clock: Callable[[], float] = self.clock or time.time
         self._clock: Callable[[], float] = self.clock or time.monotonic
         if self.governor is None:
@@ -245,6 +257,7 @@ class PhaseSupervisor:
             findings=self.prior_findings,
             recon=self.recon,
             notes=self.notes,
+            application_model=self.application_model,
             phase_index=self.phase_index,
             phase_total=self.phase_total,
         )
@@ -437,6 +450,7 @@ class PhaseSupervisor:
             clock=self.clock,
             wave=wave,
             rate_limiter=self.rate_limiter,
+            hypotheses=self.hypotheses,
         )
         return agent.run()
 
@@ -688,6 +702,56 @@ class PhaseSupervisor:
         )
         self._emit("tool_eligibility", **eligibility.as_dict())
 
+    def _screen_objectives(
+        self, specs: list[BlitzAgentSpec], result: BlitzPhaseResult
+    ) -> list[BlitzAgentSpec]:
+        """Refuse objectives that repeat an already-rejected hypothesis.
+
+        Specialists share one hypothesis store, so a later agent cannot
+        re-investigate a rejected claim merely by rewording its objective or
+        changing its tool arguments. A rejection may only be reconsidered when
+        new evidence or context is recorded, which the store decides.
+        """
+        if self.hypotheses is None:
+            return specs
+        accepted: list[BlitzAgentSpec] = []
+        for spec in specs:
+            try:
+                skip, record = self.hypotheses.should_skip(spec.objective)
+            except Exception:  # noqa: BLE001 - hypothesis state is advisory
+                skip, record = False, None
+            if skip:
+                reason = (
+                    "objective repeats a hypothesis already rejected in this "
+                    "engagement without materially new evidence"
+                )
+                self._emit(
+                    "hypothesis_duplicate_refused",
+                    agent_id=spec.id,
+                    objective=spec.objective[:300],
+                    hypothesis_key=str((record or {}).get("key") or ""),
+                    reason=reason,
+                    prior_reason=str((record or {}).get("reason") or "")[:300],
+                )
+                result.errors.append(f"agent {spec.id} was not dispatched: {reason}")
+                continue
+            try:
+                registered = self.hypotheses.register(
+                    spec.objective, status="testing", agent_id=spec.id
+                )
+                if registered.get("reconsidered"):
+                    self._emit(
+                        "hypothesis_reconsidered",
+                        agent_id=spec.id,
+                        objective=spec.objective[:300],
+                        hypothesis_key=str(registered.get("key") or ""),
+                        reason="materially new evidence or context recorded",
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+            accepted.append(spec)
+        return accepted
+
     def _stalled_reports(
         self,
         reports: list[BlitzAgentReport],
@@ -742,6 +806,16 @@ class PhaseSupervisor:
                     "alternative repeats the stalled objective without a different "
                     "tool selection"
                 )
+            if self.hypotheses is not None:
+                try:
+                    skip, _record = self.hypotheses.should_skip(spec.objective)
+                except Exception:  # noqa: BLE001 - advisory state
+                    skip = False
+                if skip:
+                    raise BlitzPlanError(
+                        "alternative repeats a hypothesis already rejected in this "
+                        "engagement without materially new evidence"
+                    )
             differences: list[str] = []
             if normalized != previous_objective:
                 differences.append("objective_changed")
@@ -1001,22 +1075,43 @@ class PhaseSupervisor:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(asyncio.run, awaitable).result()
 
-    def _verify_findings(self, result: BlitzPhaseResult) -> None:
+    @staticmethod
+    def _finding_verification_key(finding: dict[str, Any]) -> str:
+        return "|".join(
+            [
+                str(finding.get("source_agent") or ""),
+                str(finding.get("title") or finding.get("type") or ""),
+                str(finding.get("endpoint") or finding.get("url") or finding.get("target") or ""),
+                ",".join(sorted(str(ref) for ref in (finding.get("evidence_refs") or ()))),
+            ]
+        )
+
+    def _verify_findings(
+        self,
+        result: BlitzPhaseResult,
+        findings: list[dict[str, Any]] | None = None,
+    ) -> None:
         """Attach independently verified proof before SPEC submission.
 
         Model-supplied proof fields are stripped at finding acceptance. Only
         the trusted verifier result can flow proof back into a finding, and
         only a persisted reproduced result with contract provenance is used.
+        Verification runs per wave as well as at finalisation so a rejected
+        hypothesis is in shared state before a later wave is planned.
         """
         verifier = self.finding_verifier
-        if verifier is None or not result.findings:
+        targets = result.findings if findings is None else findings
+        if verifier is None or not targets:
             return
         limit = max(int(self.max_findings_to_verify), 0)
         if limit <= 0:
             return
         changed = False
-        for finding in result.findings[:limit]:
+        for finding in targets[:limit]:
             if not isinstance(finding, dict):
+                continue
+            finding_key = self._finding_verification_key(finding)
+            if finding_key in self._verified_finding_keys:
                 continue
             if (
                 str(finding.get("proof_status") or "").strip().lower() == "reproduced"
@@ -1024,6 +1119,7 @@ class PhaseSupervisor:
                 and str(finding.get("verification_contract_id") or "").strip()
             ):
                 continue
+            self._verified_finding_keys.add(finding_key)
             try:
                 outcome = verifier(dict(finding), self.engagement_id)
                 if inspect.isawaitable(outcome):
@@ -1041,6 +1137,23 @@ class PhaseSupervisor:
                 nested = outcome.get("verification")
                 verification = nested if isinstance(nested, dict) else outcome
             if not apply_verification_result(finding, verification or {}):
+                if isinstance(verification, dict) and verification:
+                    try:
+                        rejection = self.hypotheses.record_verification_rejection(
+                            finding,
+                            verification,
+                            agent_id=str(finding.get("source_agent") or ""),
+                        )
+                        self._emit(
+                            "hypothesis_rejected",
+                            agent_id=str(finding.get("source_agent") or ""),
+                            hypothesis_key=str(rejection.get("key") or ""),
+                            claim=str(finding.get("title") or "")[:200],
+                            reason=str(rejection.get("record", {}).get("reason") or "")[:300],
+                            result="rejected",
+                        )
+                    except Exception:  # noqa: BLE001 - hypothesis state is advisory
+                        pass
                 continue
             changed = True
             original_refs = [
@@ -1142,9 +1255,16 @@ class PhaseSupervisor:
             spec_learning = submit_verified_experiences(
                 self.engagement_id, result.findings
             )
+        hypothesis_snapshot: dict[str, Any] = {}
+        if self.hypotheses is not None and hasattr(self.hypotheses, "snapshot"):
+            try:
+                hypothesis_snapshot = self.hypotheses.snapshot()
+            except Exception:  # noqa: BLE001 - advisory state
+                hypothesis_snapshot = {}
         result.governor = {
             "states": self._governor.snapshot(now=self._clock()),
             "limits": self.limits.as_dict(),
+            "hypotheses": hypothesis_snapshot,
             "stalled_agents": stalled_agents,
             "replans": [dict(item) for item in result.replans],
             "spec_learning": spec_learning,
@@ -1369,6 +1489,13 @@ class PhaseSupervisor:
                 newly_spawned = newly_spawned[:remaining_slots]
             if not newly_spawned:
                 break
+            newly_spawned = self._screen_objectives(newly_spawned, result)
+            if not newly_spawned:
+                result.errors.append(
+                    "every agent in this wave targeted a hypothesis already "
+                    "rejected in this engagement; nothing was dispatched"
+                )
+                break
 
             result.waves.append(plan)
             wave_started_at = time.time()
@@ -1466,6 +1593,27 @@ class PhaseSupervisor:
                 pending_replans.pop(previous_id, None)
 
             result.synthesis = synthesize(result.reports)
+            # Later waves and reviews must see what earlier waves already
+            # accepted, so an agent cannot be asked to re-investigate settled
+            # evidence merely because the context was built before wave 0.
+            accepted = [
+                dict(item)
+                for item in (result.synthesis.get("findings") or ())
+                if isinstance(item, dict)
+            ]
+            if accepted:
+                context.findings = tuple(accepted[:40])
+            # Verify this wave's findings now, so a rejection reaches the
+            # shared hypothesis state before the next wave is planned.
+            wave_findings = [
+                finding
+                for report in wave_reports
+                for finding in report.findings
+                if isinstance(finding, dict)
+            ]
+            if wave_findings:
+                self._verify_findings(result, wave_findings)
+                result.synthesis = synthesize(result.reports)
             self._emit(
                 "synthesis",
                 wave=wave,

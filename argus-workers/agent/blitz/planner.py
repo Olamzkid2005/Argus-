@@ -69,6 +69,12 @@ reasoning, only the facts you put in its own `context`.
 with an evidence reference to a tool execution that actually ran.
   - Dependencies only for genuinely sequential hand-offs; otherwise leave them \
 empty so agents run in parallel.
+  - When the context includes an evidence-backed application behaviour model \
+(actors, resources, operations, workflow dependencies), use it: prefer \
+investigations that exercise the real multi-step business operations and \
+authorization boundaries it describes instead of re-scanning endpoints the \
+model already shows as observed. State in the objective which actor, resource \
+and operation it targets.
   - If delegation adds nothing, return {"phase": ..., "delegate": false, \
 "reasoning": ..., "agents": []}.
 """
@@ -140,6 +146,9 @@ class PhaseContext:
     findings: tuple[dict[str, Any], ...] = ()
     recon: dict[str, Any] = field(default_factory=dict)
     notes: tuple[str, ...] = ()
+    #: Evidence-backed application behaviour model summary (bounded). Presence
+    #: is not a fact claim: inferred entries are labelled as inferred.
+    application_model: dict[str, Any] = field(default_factory=dict)
     phase_index: int = 0
     phase_total: int = 0
 
@@ -188,6 +197,12 @@ class PhaseContext:
             "Reconnaissance context:",
             recon[:MAX_CONTEXT_CHARS],
         ]
+        if self.application_model:
+            lines += [
+                "",
+                "Application behaviour model (evidence-backed; inferred entries are marked):",
+                json.dumps(self.application_model, default=str)[:MAX_CONTEXT_CHARS],
+            ]
         if self.notes:
             lines += ["", "Operator notes:"]
             lines += [f"  - {note[:400]}" for note in self.notes[:MAX_CONTEXT_ITEMS]]

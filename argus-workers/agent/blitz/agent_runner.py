@@ -159,6 +159,8 @@ class BlitzSubAgent:
     #: Shared target governor. When omitted the process-wide PER_HOST_LIMITER
     #: is used, so standalone agents still honour the same target state.
     rate_limiter: Any = None
+    #: Shared hypothesis state across specialists (dedup + reconsideration).
+    hypotheses: Any = None
 
     _executions: list[BlitzToolExecution] = field(default_factory=list)
     _findings: list[dict[str, Any]] = field(default_factory=list)
@@ -253,6 +255,27 @@ class BlitzSubAgent:
             )
         return "\n".join(lines)
 
+    def _rejected_hypotheses_block(self) -> list[str]:
+        if self.hypotheses is None:
+            return []
+        try:
+            rejected = self.hypotheses.rejected_summary(limit=8)
+        except Exception:  # noqa: BLE001 - shared state is advisory
+            return []
+        if not rejected:
+            return []
+        lines = [
+            "",
+            "Hypotheses already rejected in this engagement (do not repeat them "
+            "without materially new evidence or context):",
+        ]
+        for item in rejected:
+            lines.append(
+                f"  - {str(item.get('claim') or '')[:180]} "
+                f"(rejected: {str(item.get('reason') or 'no reproduction')[:120]})"
+            )
+        return lines
+
     def _user_prompt(self) -> str:
         context = "\n".join(f"  - {item}" for item in self.spec.context) or "  (none supplied)"
         deliverables = "\n".join(f"  - {item}" for item in self.spec.deliverables) or "  - evidence-backed findings"
@@ -275,6 +298,7 @@ class BlitzSubAgent:
                 "",
                 "Your tool executions so far:",
                 self._render_observations(),
+                *self._rejected_hypotheses_block(),
                 "",
                 "Findings you have proposed so far: "
                 + str(len(self._findings)),
@@ -730,7 +754,38 @@ class BlitzSubAgent:
                         fingerprint=signal.fingerprint,
                     )
             claim = str(finding.get("title") or finding.get("type") or "").strip()
-            if claim and claim not in self._seen_hypotheses:
+            deduplicated = False
+            if claim and self.hypotheses is not None:
+                try:
+                    registered = self.hypotheses.register(
+                        claim,
+                        status="introduced",
+                        evidence_refs=grounded,
+                        actor=str(finding.get("identity") or ""),
+                        resource=str(finding.get("resource") or ""),
+                        endpoint=str(finding.get("endpoint") or finding.get("url") or ""),
+                        agent_id=self.spec.id,
+                    )
+                    deduplicated = bool(registered.get("duplicate"))
+                    if deduplicated:
+                        self._emit(
+                            "hypothesis_deduplicated",
+                            claim=claim[:200],
+                            hypothesis_key=str(registered.get("key") or ""),
+                            reason="equivalent hypothesis already rejected in this engagement",
+                            evidence_refs=grounded,
+                        )
+                    elif registered.get("reconsidered"):
+                        self._emit(
+                            "hypothesis_reconsidered",
+                            claim=claim[:200],
+                            hypothesis_key=str(registered.get("key") or ""),
+                            reason="materially new evidence or context recorded",
+                            evidence_refs=grounded,
+                        )
+                except Exception:  # noqa: BLE001 - hypothesis state is advisory
+                    deduplicated = False
+            if claim and claim not in self._seen_hypotheses and not deduplicated:
                 self._seen_hypotheses.add(claim)
                 self._emit(
                     "hypothesis_introduced",
@@ -776,6 +831,52 @@ class BlitzSubAgent:
                 "status": status,
                 "evidence_refs": grounded,
             }
+            deduplicated = False
+            if self.hypotheses is not None:
+                try:
+                    if status in ("ruled_out", "not_reproduced", "rejected"):
+                        registered = self.hypotheses.record_rejection(
+                            claim,
+                            reason=f"agent reported the hypothesis {status}",
+                            evidence_refs=grounded,
+                            actor=str(entry.get("actor") or ""),
+                            resource=str(entry.get("resource") or ""),
+                            endpoint=str(entry.get("endpoint") or ""),
+                            agent_id=self.spec.id,
+                        )
+                    else:
+                        registered = self.hypotheses.register(
+                            claim,
+                            status="testing"
+                            if status in ("tested", "confirmed", "supported")
+                            else "introduced",
+                            evidence_refs=grounded,
+                            actor=str(entry.get("actor") or ""),
+                            resource=str(entry.get("resource") or ""),
+                            endpoint=str(entry.get("endpoint") or ""),
+                            agent_id=self.spec.id,
+                        )
+                    deduplicated = bool(registered.get("duplicate"))
+                    if deduplicated:
+                        self._emit(
+                            "hypothesis_deduplicated",
+                            claim=claim[:200],
+                            hypothesis_key=str(registered.get("key") or ""),
+                            reason="equivalent hypothesis already rejected in this engagement",
+                            evidence_refs=grounded,
+                        )
+                    elif registered.get("reconsidered"):
+                        self._emit(
+                            "hypothesis_reconsidered",
+                            claim=claim[:200],
+                            hypothesis_key=str(registered.get("key") or ""),
+                            reason="materially new evidence or context recorded",
+                            evidence_refs=grounded,
+                        )
+                except Exception:  # noqa: BLE001 - hypothesis state is advisory
+                    deduplicated = False
+            if deduplicated:
+                continue
             self._hypotheses.append(record)
             if claim not in self._seen_hypotheses:
                 self._seen_hypotheses.add(claim)

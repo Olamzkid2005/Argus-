@@ -2271,6 +2271,126 @@ class Orchestrator:
             logger.warning("Swarm specialists skipped (non-fatal): %s", e)
             return []
 
+    # ── Application model & business-flow investigation ──────────────────
+
+    def _engagement_telemetry(self, phase: str):
+        """Durable, redacted telemetry for a normal (non-Blitz) phase."""
+        try:
+            from agent.blitz.telemetry import BlitzTelemetry
+
+            return BlitzTelemetry(self.engagement_id, phase)
+        except Exception as exc:  # noqa: BLE001 - telemetry is never fatal
+            logger.debug("Engagement telemetry unavailable: %s", exc)
+            return None
+
+    def _application_scope_guard(self):
+        """Authorized-target guard for generated flows (same scope as scanning)."""
+        from security_verification.common import build_guard
+        from tools.effective_scope import resolve_effective_scope
+
+        effective = resolve_effective_scope(self.engagement_id)
+        targets = [str(item) for item in (getattr(effective, "scope", None) or ()) if item]
+        return build_guard(
+            engagement_id=self.engagement_id,
+            allowed_targets=targets or None,
+        )
+
+    def _run_business_flow_investigation(
+        self,
+        recon_context,
+        findings: list[dict],
+        auth_config: dict | None = None,
+    ) -> list[dict]:
+        """Planner-selected application-model and business-flow investigation.
+
+        Runs as part of the normal assessment scan, not through a manual
+        command. The planner selects it only when the application behaviour
+        model justifies a flow; every decision and execution is recorded in the
+        engagement telemetry journal with the flow and evidence identifiers.
+        Non-fatal: a failure degrades visibly and contributes no findings.
+        """
+        from orchestrator_pkg.planning.business_flow_planning import (
+            investigate_business_flows,
+        )
+        from agent.blitz.telemetry import default_artifact_dir
+
+        target = ""
+        if recon_context is not None:
+            target = str(getattr(recon_context, "target_url", "") or "")
+        if not target:
+            return []
+        recon = self._blitz_recon_summary(recon_context)
+        telemetry = self._engagement_telemetry("scanning")
+        object_map = None
+        try:
+            from security_verification.object_map import load_object_map
+
+            object_map = load_object_map(self.engagement_id)
+        except Exception:  # noqa: BLE001 - object map is optional evidence
+            object_map = None
+        try:
+            guard = self._application_scope_guard()
+        except Exception as exc:  # noqa: BLE001 - no scope guard, no flow execution
+            logger.warning(
+                "Business-flow investigation skipped (scope guard unavailable): %s",
+                exc,
+            )
+            return []
+        try:
+            outcome = investigate_business_flows(
+                engagement_id=self.engagement_id,
+                target=target,
+                recon=recon,
+                findings=[dict(f) for f in findings[:40] if isinstance(f, dict)],
+                guard=guard,
+                runner=self.tool_runner,
+                telemetry=telemetry,
+            )
+        except Exception as exc:  # noqa: BLE001 - non-fatal, degraded visibly
+            logger.warning(
+                "Business-flow investigation failed (non-fatal): %s", exc
+            )
+            if telemetry is not None:
+                try:
+                    telemetry.record(
+                        "business_flow_degraded",
+                        reason=f"{type(exc).__name__}: {exc}"[:400],
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            return []
+        if telemetry is not None:
+            try:
+                telemetry.write_artifacts(default_artifact_dir(self.engagement_id, "scanning"))
+            except Exception as exc:  # noqa: BLE001 - artefacts are best effort
+                logger.debug("Business-flow timeline artefacts not written: %s", exc)
+        flows = outcome.get("flows") or []
+        if flows:
+            logger.info(
+                "Business-flow investigation executed %d flow(s) for engagement %s",
+                len(flows),
+                self.engagement_id,
+            )
+        normalized: list[dict] = []
+        for finding in outcome.get("findings") or []:
+            norm = self._normalize_finding(
+                finding, finding.get("source_tool") or "business_flow_engine"
+            )
+            if norm:
+                for key in (
+                    "flow_id",
+                    "objective_id",
+                    "proof_status",
+                    "verification_status",
+                    "verification_contract_id",
+                    "verifier_id",
+                    "source_agent",
+                ):
+                    if finding.get(key) not in (None, ""):
+                        norm.setdefault(key, finding.get(key))
+                normalized.append(norm)
+        return normalized
+
     # ── Blitz: adaptive, LLM-directed multi-agent pass ────────────────────
 
     #: Tool phase names the Blitz scanning pass draws its catalogue from.
@@ -2424,6 +2544,43 @@ class Orchestrator:
         except Exception:
             existing = []
 
+        application_model: dict = {}
+        try:
+            from orchestrator_pkg.planning.business_flow_planning import (
+                application_model_summary,
+            )
+            from security_verification.application_model import build_application_model
+
+            # Make the evidence-backed application model available to the
+            # Blitz planner, and keep it updated from the recon + findings the
+            # phase already has rather than building a planner-only summary.
+            built = build_application_model(
+                self.engagement_id,
+                target,
+                recon=self._blitz_recon_summary(recon_context),
+                findings=[dict(f) for f in existing[:20] if isinstance(f, dict)],
+            )
+            try:
+                built.save()
+            except Exception:  # noqa: BLE001 - persistence is best effort here
+                pass
+            application_model = application_model_summary(self.engagement_id, target)
+        except Exception as exc:  # noqa: BLE001 - planner context is optional
+            logger.debug("Application model unavailable for Blitz context: %s", exc)
+
+        def _verify_blitz_finding(finding: dict, engagement_id: str):
+            from tools.finding_verifier import verify_finding
+
+            return verify_finding(finding, engagement_id)
+
+        hypotheses = None
+        try:
+            from agent.blitz.hypotheses import HypothesisStore
+
+            hypotheses = HypothesisStore(self.engagement_id, persist=True)
+        except Exception as exc:  # noqa: BLE001 - shared state falls back in-memory
+            logger.debug("Shared hypothesis store unavailable: %s", exc)
+
         supervisor = PhaseSupervisor(
             engagement_id=self.engagement_id,
             phase="scanning",
@@ -2441,6 +2598,9 @@ class Orchestrator:
             should_cancel=getattr(self, "_blitz_cancelled", None),
             telemetry=BlitzTelemetry(self.engagement_id, "scanning"),
             artifact_dir=str(default_artifact_dir(self.engagement_id, "scanning")),
+            application_model=application_model,
+            finding_verifier=_verify_blitz_finding,
+            hypotheses=hypotheses,
         )
         result = supervisor.run()
         artifacts = getattr(result, "artifacts", None)
@@ -2635,6 +2795,15 @@ class Orchestrator:
             )
             self._merge_swarm_findings(findings, blitz_findings)
 
+            # ── Application model & planner-selected business-flow pass ──
+            # Part of the normal assessment: the planner selects a generated
+            # flow only when the application behaviour model justifies it, and
+            # execution still requires recorded approval, scope and identity.
+            flow_findings = self._run_business_flow_investigation(
+                recon_context, findings, auth_config=auth_config
+            )
+            self._merge_swarm_findings(findings, flow_findings)
+
             slog.tool_complete(
                 "scan_with_fallback", success=True, findings=len(findings)
             )
@@ -2721,6 +2890,13 @@ class Orchestrator:
                 )
                 if norm:
                     result.append(norm)
+
+            # The business-flow pass is part of the normal assessment contract,
+            # so a fallback scan still gets it.
+            flow_findings = self._run_business_flow_investigation(
+                recon_context, result, auth_config=auth_config
+            )
+            self._merge_swarm_findings(result, flow_findings)
 
             # Emit scan metrics even on fallback
             _emit_scan_metrics(
@@ -3914,6 +4090,22 @@ class Orchestrator:
             job=job,
         )
 
+        # ── Phase 1e: verified weaknesses create follow-on investigation paths ──
+        # Only a verified JWT weakness qualifies; a suspicion produces nothing.
+        follow_on_paths: list[dict] = []
+        try:
+            from orchestrator_pkg.planning.business_flow_planning import (
+                record_verified_follow_on_paths,
+            )
+
+            follow_on_paths = record_verified_follow_on_paths(
+                self.engagement_id,
+                [f for f in (list(findings) + list(learning_findings)) if isinstance(f, dict)],
+                telemetry=self._engagement_telemetry("verification"),
+            )
+        except Exception as exc:  # noqa: BLE001 - follow-on planning is non-fatal
+            logger.debug("Follow-on path derivation failed: %s", exc)
+
         return {
             "phase": "verification",
             "status": "completed" if findings_to_verify == verified_count else "partial",
@@ -3928,6 +4120,7 @@ class Orchestrator:
             "replan_executions": replanning["executions"],
             "replan_findings": replanning["findings"],
             "investigation_learning": investigation_learning,
+            "follow_on_paths": follow_on_paths,
             "recommendation": (
                 f"HTTP verification {'confirmed' if verified_count > 0 else 'no results'} "
                 f"for {verified_count}/{findings_to_verify} finding(s). "
