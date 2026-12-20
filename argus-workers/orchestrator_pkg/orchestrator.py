@@ -2358,6 +2358,7 @@ class Orchestrator:
         try:
             from agent.blitz.models import BlitzLimits
             from agent.blitz.supervisor import PhaseSupervisor
+            from agent.blitz.telemetry import BlitzTelemetry, default_artifact_dir
             from llm_service import LLMService
             from runtime import EngagementState
             from runtime.rate_limiter import PER_HOST_LIMITER
@@ -2438,8 +2439,17 @@ class Orchestrator:
             capabilities=("vulnerability_scanning",),
             limits=BlitzLimits.from_env(),
             should_cancel=getattr(self, "_blitz_cancelled", None),
+            telemetry=BlitzTelemetry(self.engagement_id, "scanning"),
+            artifact_dir=str(default_artifact_dir(self.engagement_id, "scanning")),
         )
         result = supervisor.run()
+        artifacts = getattr(result, "artifacts", None)
+        if artifacts:
+            logger.info(
+                "Blitz execution artefacts for engagement %s: %s",
+                self.engagement_id,
+                artifacts,
+            )
         if result.degraded:
             logger.warning(
                 "Blitz degraded for engagement %s: %s",

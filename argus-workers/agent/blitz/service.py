@@ -14,6 +14,7 @@ from typing import Any
 
 from .models import BlitzLimits, BlitzPhaseResult, UsageMeter
 from .supervisor import PhaseSupervisor
+from .telemetry import BlitzTelemetry, default_artifact_dir
 
 logger = logging.getLogger(__name__)
 
@@ -180,28 +181,20 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
     limits = BlitzLimits.from_env()
     overrides = params.get("limits")
     if isinstance(overrides, dict):
-        limits = BlitzLimits(
-            max_total_tokens=int(
-                overrides.get("max_total_tokens", limits.max_total_tokens)
-            ),
-            max_concurrent_agents=int(
-                overrides.get("max_concurrent_agents", limits.max_concurrent_agents)
-            ),
-            tool_budget_per_agent=int(
-                overrides.get("tool_budget_per_agent", limits.tool_budget_per_agent)
-            ),
-            agent_timeout_seconds=float(
-                overrides.get("agent_timeout_seconds", limits.agent_timeout_seconds)
-            ),
-            phase_timeout_seconds=float(
-                overrides.get("phase_timeout_seconds", limits.phase_timeout_seconds)
-            ),
-            execution_deadline_seconds=float(
-                overrides.get(
-                    "execution_deadline_seconds", limits.execution_deadline_seconds
+        base = limits.as_dict()
+        updates: dict[str, Any] = {}
+        for key, current in base.items():
+            if key not in overrides:
+                continue
+            try:
+                updates[key] = (
+                    int(overrides[key])
+                    if isinstance(current, int)
+                    else float(overrides[key])
                 )
-            ),
-        )
+            except (TypeError, ValueError):
+                continue
+        limits = BlitzLimits(**{**base, **updates})
 
     try:
         scope_validator = _scope_validator(engagement_id)
@@ -269,6 +262,10 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
 
     catalogue = _tool_catalogue(server, phase, allowed_tools)
     usage = _meter_for(params.get("run_id"), engagement_id, limits)
+    telemetry = BlitzTelemetry(engagement_id, phase)
+    artifact_dir = params.get("artifact_dir") or str(
+        default_artifact_dir(engagement_id, phase)
+    )
 
     def _execute(name: str, arguments: dict[str, Any], timeout: float) -> Any:
         payload = server.call_tool(
@@ -303,6 +300,8 @@ def run_blitz_phase(server: Any, params: dict) -> dict[str, Any]:
         phase_index=int(params.get("phase_index") or 0),
         phase_total=int(params.get("phase_total") or 0),
         cache_mode=params.get("cache_mode"),
+        telemetry=telemetry,
+        artifact_dir=artifact_dir,
     )
     try:
         result: BlitzPhaseResult = supervisor.run()
