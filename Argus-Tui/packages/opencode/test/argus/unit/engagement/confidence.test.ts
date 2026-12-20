@@ -115,6 +115,18 @@ describe("ConfidenceEngine", () => {
       expect(result).toBe(Confidence.HIGH)
     })
 
+    test("a worker evidence object (Blitz execution ids) does not crash promotion", () => {
+      // Blitz findings carry evidence as an object ({execution_ids, tools});
+      // treating it as an evidence-package array failed the whole assessment
+      // during wrap-up with ".reduce is not a function".
+      const engine = new ConfidenceEngine()
+      const result = engine.promote(makeFinding({
+        confidence: Confidence.HIGH,
+        evidence: { execution_ids: ["exec-1"], tools: ["httpx"] } as never,
+      }))
+      expect(result).toBe(Confidence.HIGH)
+    })
+
     test("a verifier's bare pass (suspected) never reaches VERIFIED", () => {
       const engine = new ConfidenceEngine()
       const result = engine.promote(makeFinding({

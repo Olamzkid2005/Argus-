@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -259,6 +260,46 @@ def _tampered_signature_jwt(token: str) -> str:
     if len(parts) < 2 or not parts[0] or not parts[1]:
         return ""
     return f"{parts[0]}.{parts[1]}.argus-invalid-signature"
+
+
+def _b64url_decode(part: __REDACTED__):
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _forge_hs256_jwt(jwt_str, key, sub=""):
+    """Forge an HS256 token using an RSA public key as the HMAC secret."""
+    parts = jwt_str.split(".")
+    if len(parts) != 3 or not parts[0] or not parts[1]:
+        return None
+    try:
+        header = json.loads(_b64url_decode(parts[0]))
+        payload = json.loads(_b64url_decode(parts[1]))
+    except Exception:
+        return None
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        return None
+    header = {**header, "alg": "HS256"}
+    payload = dict(payload)
+    if sub:
+        payload["sub"] = sub
+    signing_input = (
+        _b64url_encode(json.dumps(header, separators=(",", ":")).encode())
+        + "."
+        + _b64url_encode(json.dumps(payload, separators=(",", ":")).encode())
+    )
+    good = _b64url_encode(
+        hmac.new(key.encode(), signing_input.encode(), hashlib.sha256).digest()
+    )
+    bad = _b64url_encode(
+        hmac.new(
+            (key + ":not-the-key").encode(), signing_input.encode(), hashlib.sha256
+        ).digest()
+    )
+    return f"{signing_input}.{good}", f"{signing_input}.{bad}"
 
 
 def _fingerprint(value: str) -> str:
@@ -982,6 +1023,15 @@ class ReproductionEngine:
                 contract=contract,
             ).to_dict()
 
+        hs_pair = None
+        key_material = _declared_value(
+            finding, "public_key_pem", "hmac_secret", "public_key", "pem", "signing_secret"
+        )
+        target_sub = _declared_value(finding, "target_sub", "subject")
+        if key_material:
+            hs_pair = _forge_hs256_jwt(token, key_material, target_sub)
+        hs_injection = None
+        hs_control = None
         timeout = self._per_request_timeout or contract.per_request_timeout
         client, owns = await self._client(timeout)
         try:
@@ -1001,6 +1051,23 @@ class ReproductionEngine:
                 timeout=timeout,
                 headers={"Authorization": f"Bearer {control_token}"},
             )
+            if hs_pair:
+                hs_injection = await self._send(
+                    client,
+                    guard,
+                    endpoint,
+                    contract=contract,
+                    timeout=timeout,
+                    headers={"Authorization": f"Bearer {hs_pair[0]}"},
+                )
+                hs_control = await self._send(
+                    client,
+                    guard,
+                    endpoint,
+                    contract=contract,
+                    timeout=timeout,
+                    headers={"Authorization": f"Bearer {hs_pair[1]}"},
+                )
         finally:
             if owns:
                 await client.aclose()
@@ -1031,6 +1098,57 @@ class ReproductionEngine:
             "control_accepted": control_accepted,
         }
         control_refs = ["control:invalid-signature-token"]
+
+        if hs_injection is not None and hs_control is not None:
+            hs_accepted = hs_injection.status_code < 400
+            hs_control_accepted = hs_control.status_code < 400
+            evidence["hs256_key_confusion"] = {
+                "contract_id": contract.contract_id,
+                "jwt_header": {"alg": "HS256"},
+                "request": hs_injection.request_url,
+                "response": {
+                    "status": hs_injection.status_code,
+                    "headers": hs_injection.headers,
+                    "body": hs_injection.body,
+                },
+                "control_response": {
+                    "status": hs_control.status_code,
+                    "headers": hs_control.headers,
+                    "body": hs_control.body,
+                },
+                "forged_accepted": hs_accepted,
+                "control_accepted": hs_control_accepted,
+            }
+            control_refs.append("control:hs256-invalid-key")
+            if hs_accepted and not hs_control_accepted:
+                return ReproductionOutcome(
+                    reproduced=True,
+                    supported=True,
+                    completed=True,
+                    blocked=False,
+                    reason=(
+                        "the HS256 token signed with the published public key was "
+                        "accepted while the invalid-key control was denied"
+                    ),
+                    evidence=evidence,
+                    control_refs=tuple(control_refs),
+                    contract=contract,
+                ).to_dict()
+            if hs_accepted and hs_control_accepted:
+                return ReproductionOutcome(
+                    reproduced=None,
+                    supported=True,
+                    completed=True,
+                    blocked=False,
+                    inconclusive=True,
+                    reason=(
+                        "both the HS256 forged token and its invalid-key control "
+                        "were accepted"
+                    ),
+                    evidence=evidence,
+                    control_refs=tuple(control_refs),
+                    contract=contract,
+                ).to_dict()
 
         if forged_accepted and not control_accepted:
             return ReproductionOutcome(

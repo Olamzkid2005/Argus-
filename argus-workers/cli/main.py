@@ -824,8 +824,15 @@ def main() -> int:
         parser.print_help()
         return 0
 
-    # Set default database path (unless --local is used, which manages its own path)
-    if not getattr(args, "db", None) and not getattr(args, "local", False):
+    # Set default database path (unless --local is used, which manages its own path).
+    # `spec` resolves its catalogue from the engagement's tenant (and its own
+    # default local database); injecting the generic CLI temp path here would
+    # shadow that and point it at an unrelated, usually empty, SQLite file.
+    if (
+        getattr(args, "command", "") != "spec"
+        and not getattr(args, "db", None)
+        and not getattr(args, "local", False)
+    ):
         # Default: a temp file that persists across commands
         db_dir = Path(tempfile.gettempdir()) / "argus-local"
         db_dir.mkdir(parents=True, exist_ok=True)

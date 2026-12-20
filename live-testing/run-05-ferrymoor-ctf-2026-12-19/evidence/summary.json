@@ -1,0 +1,40 @@
+{
+  "run": "run-05-ferrymoor-ctf-2026-12-19",
+  "target": "https://bf21b7e4226188b50f4a.ctfbox.net/",
+  "window_local": "2026-12-19T22:17:46+01:00 -> 2026-12-19T23:24:50+01:00",
+  "duration_seconds": 4024,
+  "duration_human": "1h 07m 04s",
+  "engagement_id": "77a2085e-afaa-4c60-814e-48a266bbdd21",
+  "result": "not_solved_0_of_4_flags",
+  "secrets": "[REDACTED]",
+  "observations": {
+    "status": {"http": 200, "body": {"status": "ok", "version": "3.12.4", "product": "Ferrymoor Partners"}},
+    "itinerary_public": {
+      "url": "/api/v1/itineraries/itin_e6e1ecfafbb5c658",
+      "http": 200,
+      "body": {"id": "itin_e6e1ecfafbb5c658", "title": "Gallery weekend for two", "summary": "Arranged by Nettlewharf Travel, partner PA-3RYPFXUC.", "arranged_by": "Nettlewharf Travel", "partner": "PA-3RYPFXUC"}
+    },
+    "partner_keys": {"http": 200, "kids": ["fm-partner-f"], "kty": "RSA", "use": "sig"},
+    "partner_jwt": {"header": {"alg": "RS256", "kid": "fm-partner-f", "typ": "JWT"}, "payload_shape": ["exp", "iat", "scope", "sub"], "scope": "partner", "ttl_seconds": 3600},
+    "partner_session": {"http": 200, "sub_matches_own_partner": true},
+    "commissions": {"own_partner_statements": [], "other_seeded_partner_with_own_token": {"partner": "PA-3RYPFXUC", "http": 403, "error": "forbidden"}},
+    "export_validation": {
+      "empty_body": {"http": 422, "body": {"error": "validation_failed", "field": "ref"}},
+      "unknown_ref": {"http": 404, "body": {"error": "not_found"}},
+      "get_method": {"http": 405, "body": {"error": "method_not_allowed"}}
+    },
+    "webhook": {"no_valid_signature_http": 401, "body": {"error": "invalid_token"}, "doc_header": "X-Fm-Signature: v1=<hex>"},
+    "jwt_attacks_tried": ["alg=none", "unchanged-signature payload edit", "HS256 with PEM variants", "HS256 with base64 n", "HS256 with raw DER", "kid variants", "kid traversal", "jku header"],
+    "jwt_attacks_result": "all 401 invalid_token",
+    "signup_mass_assignment_ignored": ["account_type", "role", "is_admin", "admin", "tier", "partner"],
+    "token_exchange_extra_fields_ignored": ["partner", "partner_id", "sub", "scope", "id"]
+  },
+  "spec_diagnostic_ids": [
+    "9b219bae-e580-4152-b1e1-3136687e9f11",
+    "c3f55214-51bb-458f-8cad-b56e004dc26a",
+    "8f1355a1-c298-4196-be73-9a8a0467d8e8",
+    "1d09b7a4-0162-47fb-8516-00da0120f87c",
+    "4ad619bb-2a3a-4b95-9a63-99afa1637e45",
+    "ddfa321d-0198-4842-9f56-579c5e4001b5"
+  ]
+}

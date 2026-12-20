@@ -17,7 +17,28 @@ def score_confidence(finding: dict, reproduction_result: dict, evidence: dict) -
 
     Returns a float between 0.0 and 1.0.
     """
-    base_confidence = float(finding.get("confidence", 0.5))
+    raw_confidence = finding.get("confidence", 0.5)
+    if isinstance(raw_confidence, str):
+        _labels = {
+            "critical": 0.95,
+            "high": 0.9,
+            "confirmed": 0.9,
+            "verified": 0.9,
+            "medium": 0.6,
+            "moderate": 0.6,
+            "low": 0.3,
+            "info": 0.2,
+            "informational": 0.2,
+        }
+        try:
+            raw_confidence = float(raw_confidence)
+        except ValueError:
+            raw_confidence = _labels.get(raw_confidence.strip().lower(), 0.5)
+    try:
+        base_confidence = float(raw_confidence)
+    except (TypeError, ValueError):
+        base_confidence = 0.5
+    base_confidence = min(1.0, max(0.0, base_confidence))
 
     if reproduction_result.get("blocked") or reproduction_result.get("blocked_reason"):
         # A blocked check learned nothing: it must not raise confidence just

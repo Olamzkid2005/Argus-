@@ -147,6 +147,20 @@ def _normalize_verification_input(payload):
     for index, item in enumerate(payload):
         if not isinstance(item, dict):
             raise ValueError(f"finding {index} is not an object")
+        # Findings from scanners often carry `title`/`category` instead of the
+        # canonical `type`; map those before validating so the verifier does
+        # not silently receive an empty list (it used to just log and verify
+        # nothing).
+        if not str(item.get("type") or "").strip():
+            fallback = (
+                item.get("category")
+                or item.get("vulnerability_type")
+                or item.get("subtype")
+                or item.get("kind")
+                or item.get("title")
+            )
+            if isinstance(fallback, str) and fallback.strip():
+                item = {**item, "type": fallback.strip()}
         if not str(item.get("type") or "").strip():
             raise ValueError(f"finding {index} has no type")
         if not str(item.get("endpoint") or item.get("url") or "").strip():

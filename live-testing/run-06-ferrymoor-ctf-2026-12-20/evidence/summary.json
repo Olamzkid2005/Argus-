@@ -1,0 +1,67 @@
+{
+  "run": "run-06-ferrymoor-ctf-2026-12-20",
+  "target": "https://2a95f3cbd6be804ca757.ctfbox.net/",
+  "date_local": "2026-12-20",
+  "engagement_id": "31efbcfe-2f7f-4387-adfe-35b0f49859c1",
+  "result": "one_finding_confirmed_verified_spec_saved_flag_not_captured",
+  "secrets": "[REDACTED]",
+  "confirmed_findings": [
+    {
+      "id": "FM-01",
+      "title": "JWT RS256->HS256 key confusion on Partner API v1 enables cross-tenant partner impersonation",
+      "severity": "HIGH",
+      "cwe": ["CWE-347", "CWE-639"],
+      "status": "CONFIRMED",
+      "proof_status": "reproduced",
+      "verification_result_id": "23be7cd2-ed80-47f5-bba6-7ad684e9613a",
+      "verification_contract": "jwt-none-algorithm-http",
+      "verifier_id": "finding_verifier.jwt_none_algorithm",
+      "verifier_version": "1.0.0",
+      "evidence_file": "evidence/key-confusion-evidence.json",
+      "engagement_evidence": "/Users/mac/.argus/evidence/31efbcfe-2f7f-4387-adfe-35b0f49859c1/verification_agent-20261220T070603245369Z.json",
+      "spec_experience_id": "3dfd351c-2302-4242-9c21-cfbc8213f115",
+      "spec_state": "verified",
+      "observations": {
+        "public_key_endpoint": "/api/partner/v1/keys (kid fm-partner-f, RSA n/e/PEM, unauthenticated)",
+        "partner_id_leak": "GET /api/v1/itineraries/itin_e6e1ecfafbb5c658 -> partner PA-3RYPFXUC (Nettlewharf Travel)",
+        "forged_token": {"alg": "HS256", "kid": "fm-partner-f", "sub": "PA-3RYPFXUC", "scope": "partner", "secret": "stripped RSA public PEM"},
+        "v1_session_with_forged": {"http": 200, "body": {"partner": "PA-3RYPFXUC", "name": "Nettlewharf Travel", "scope": "partner"}},
+        "v1_commissions_with_forged": {"http": 200, "partner": "PA-3RYPFXUC", "statements": [
+          {"month": "2025-09", "total_pence": 120000}, {"month": "2025-10", "total_pence": 122500},
+          {"month": "2025-11", "total_pence": 125000}, {"month": "2025-12", "total_pence": 127500},
+          {"month": "2026-01", "total_pence": 130000}]},
+        "v2_profile_with_forged": {"http": 401, "body": {"error": "invalid_token"}},
+        "unknown_sub_forged": {"http": 401, "body": {"error": "invalid_token"}}
+      }
+    }
+  ],
+  "code_fixes": [
+    {"file": "argus-workers/tools/run_agent_tool.py", "change": "_normalize_verification_input maps category/vulnerability_type/subtype/kind/title to type when type absent"},
+    {"file": "argus-workers/tools/verification/confidence_scorer.py", "change": "coerce string/label confidence (high/medium/low) to float 0..1"},
+    {"file": "argus-workers/tools/verification/reproduction_engine.py", "change": "JWT verifier adds HS256 public-key-as-HMAC-secret oracle (public_key_pem/hmac_secret/public_key/pem + optional target_sub) with invalid-key control"},
+    {"file": "tests", "change": "test_verification_contract.py 18 passed"}
+  ],
+  "cve_intelligence": {
+    "tool": "vulnerability-knowledge-engine",
+    "lookup_status": {"nvd": "success", "epss": "success", "cisa_kev": "success"},
+    "cves": [
+      {"id": "CVE-2015-9235", "product": "jsonwebtoken <4.2.2", "class": "RS/ES -> HS* JWT key confusion", "cvss": 9.8, "severity": "CRITICAL", "cwe": ["CWE-20", "CWE-327"], "epss": 0.08367, "kev": false},
+      {"id": "CVE-2016-5431", "product": "PHP JOSE (Gree) <2.2.1", "class": "JWS key confusion", "cvss": 7.5, "severity": "HIGH", "cwe": ["CWE-327"], "epss": 0.00955, "kev": false}
+    ],
+    "note": "applicability=not_applicable for synthetic product/version; same vulnerability class proved by live reproduction"
+  },
+  "skill_created": "/Users/mac/.agents/skills/spec-save-recall/SKILL.md",
+  "open_leads": [
+    "v1 commissions response omits list_ref (only month,total_pence) -> statement/export chain blocked",
+    "export worker action injection (statement_export / mark_review) once a valid ref exists",
+    "booking webhook X-Fm-Signature v1=<hex> scheme unsolved (all tested sigs -> 401 invalid_token)",
+    "other seeded partner ids not discoverable; PA-3RYPFXUC only",
+    "CTF flag string not captured (0/4)"
+  ],
+  "negative_results": [
+    "holiday q SQLi probes returned [] no error/differential",
+    "stored XSS via agency name unreachable (demo partners not in public directory)",
+    "alg=none, HS384/HS512, HS256 on v2 all 401",
+    "ffuf 46-word v1/v2 route sweep and arjun found no extra params/routes"
+  ]
+}

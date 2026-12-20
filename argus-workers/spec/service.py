@@ -456,8 +456,13 @@ class SpecService:
 
     def stats(self, tenant_id: str) -> dict:
         """Aggregate view of one tenant's catalogue."""
+        backend_for = getattr(self.store, "backend_for", None)
         stats: dict[str, Any] = {
-            "backend": getattr(self.store, "backend", "unknown"),
+            "backend": (
+                backend_for(tenant_id)
+                if callable(backend_for)
+                else getattr(self.store, "backend", "unknown")
+            ),
             "total": 0,
             "experiences": 0,
             "diagnostics": 0,

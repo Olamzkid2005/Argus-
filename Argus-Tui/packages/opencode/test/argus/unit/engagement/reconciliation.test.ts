@@ -72,6 +72,15 @@ describe("audit bundle reconciliation is measured, not asserted", () => {
     expect(r.evidenceMismatches).toHaveLength(1)
   })
 
+  test("a worker evidence object does not crash reconciliation", () => {
+    const workerEvidence = { execution_ids: ["exec-1"], tools: ["httpx"] } as never
+    const r = reconcileFindings(
+      [finding({ evidence: workerEvidence })],
+      [finding({ evidence: workerEvidence })],
+    )
+    expect(r.consistent).toBe(true)
+  })
+
   test("duplicate accumulations collapse to one identity before comparing", () => {
     const r = reconcileFindings(
       [finding({ id: "a", severity: Severity.MEDIUM }), finding({ id: "b", severity: Severity.HIGH })],

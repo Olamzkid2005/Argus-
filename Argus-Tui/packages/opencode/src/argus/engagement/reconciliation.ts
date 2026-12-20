@@ -1,5 +1,6 @@
 import type { NormalizedFinding } from "../shared/types"
 import { findingIdentity } from "../engagement/finding-identity"
+import { evidencePackages } from "./confidence"
 
 /**
  * Reconcile what a run reported in memory against what the database holds.
@@ -62,9 +63,9 @@ function describe(finding: NormalizedFinding): string {
  * one level down. Evidence can only be checked if its content is.
  */
 export function evidenceSignature(finding: NormalizedFinding): string[] {
-  return (finding.evidence ?? [])
+  return evidencePackages(finding)
     .map((pkg) => {
-      const artifacts = (pkg.artifacts ?? [])
+      const artifacts = (Array.isArray(pkg?.artifacts) ? pkg.artifacts : [])
         .map((artifact) => `${artifact.path}#${artifact.hash ?? ""}`)
         .sort()
         .join(",")

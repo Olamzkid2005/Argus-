@@ -1114,15 +1114,141 @@ class _PostgresSpecStore(SpecStore):
             return {str(row[0]) for row in cursor.fetchall() if row[0]}
 
 
+def is_postgres_tenant(tenant_id: str) -> bool:
+    """Whether *tenant_id* can be stored in the PostgreSQL catalogue.
+
+    ``spec_experiences.org_id`` is a UUID column. A local SQLite engagement
+    carries the placeholder tenant ``local`` (or any other non-UUID value),
+    which PostgreSQL rejects as an invalid UUID literal. Such a tenant's
+    experiences live in the local SQLite catalogue, so reads and writes for it
+    must be routed there rather than querying the UUID column.
+    """
+    import uuid
+
+    try:
+        uuid.UUID(str(tenant_id))
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return True
+
+
+class TenantRoutingSpecStore(SpecStore):
+    """Route each tenant to the backend that can hold its records.
+
+    The process-wide backend is chosen for the attached PostgreSQL database,
+    but a local (SQLite) engagement whose tenant is the non-UUID placeholder
+    ``local`` still has its experiences in the local SQLite catalogue. Without
+    routing, recall for that engagement tried to compare a UUID column against
+    ``local`` and failed with ``invalid input syntax for type uuid``.
+
+    A UUID tenant goes to the primary (PostgreSQL) store; a non-UUID tenant
+    goes to the local SQLite store. Every read/write method is tenant-scoped,
+    so the tenant itself decides the backend.
+    """
+
+    backend = "postgres"
+
+    def __init__(self, primary: SpecStore, local: SpecStore | None = None) -> None:
+        self._primary = primary
+        self._local = local if local is not None else get_local_spec_store()
+
+    def _for(self, tenant_id: str) -> SpecStore:
+        return self._primary if is_postgres_tenant(tenant_id) else self._local
+
+    def save(self, record: Any) -> Any:
+        return self._for(record.tenant_id).save(record)
+
+    def get(self, tenant_id: str, experience_id: str) -> Any:
+        return self._for(tenant_id).get(tenant_id, experience_id)
+
+    def find_by_submission(self, tenant_id: str, submission_key: str) -> Any:
+        return self._for(tenant_id).find_by_submission(tenant_id, submission_key)
+
+    def find_by_verification_result(
+        self, tenant_id: str, verification_result_id: str
+    ) -> Any:
+        return self._for(tenant_id).find_by_verification_result(
+            tenant_id, verification_result_id
+        )
+
+    def query(self, tenant_id: str, **kwargs: Any) -> list[Any]:
+        return self._for(tenant_id).query(tenant_id, **kwargs)
+
+    def query_page(self, tenant_id: str, **kwargs: Any) -> tuple[list[Any], Any]:
+        return self._for(tenant_id).query_page(tenant_id, **kwargs)
+
+    def list_all(self, tenant_id: str, **kwargs: Any) -> list[Any]:
+        return self._for(tenant_id).list_all(tenant_id, **kwargs)
+
+    def known_tenants(self) -> set[str]:
+        return set(self._primary.known_tenants()) | set(self._local.known_tenants())
+
+    def update(self, record: Any) -> Any:
+        return self._for(record.tenant_id).update(record)
+
+    def claim_submission(self, record: Any) -> tuple[Any, bool]:
+        return self._for(record.tenant_id).claim_submission(record)
+
+    def set_superseded_by_if_empty(
+        self, tenant_id: str, parent_id: str, variant_id: str
+    ) -> bool:
+        return self._for(tenant_id).set_superseded_by_if_empty(
+            tenant_id, parent_id, variant_id
+        )
+
+    def bump_counters(
+        self, tenant_id: str, experience_id: str, **kwargs: Any
+    ) -> Any:
+        return self._for(tenant_id).bump_counters(
+            tenant_id, experience_id, **kwargs
+        )
+
+    def backend_for(self, tenant_id: str) -> str:
+        """The backend that will actually serve *tenant_id* (for reporting)."""
+        return getattr(self._for(tenant_id), "backend", self.backend)
+
+    def close(self) -> None:
+        # The primary is a shared process-wide singleton; only the local
+        # store is owned here and closed on shutdown.
+        try:
+            self._local.close()
+        except Exception:  # pragma: no cover - best-effort cleanup
+            pass
+
+
 _store: SpecStore | None = None
-_store_lock = threading.Lock()
+_local_store: SpecStore | None = None
+# Re-entrant: get_spec_store() constructs the routing store while holding the
+# lock, and that constructor lazily builds the local SQLite store.
+_store_lock = threading.RLock()
+
+
+def get_local_spec_store(db_path: str | None = None) -> SpecStore:
+    """Return the process-wide SQLite store for local (non-UUID) tenants."""
+    if db_path is not None:
+        return _SQLiteSpecStore(db_path)
+    global _local_store
+    with _store_lock:
+        if _local_store is None:
+            _local_store = _SQLiteSpecStore()
+        return _local_store
 
 
 def get_spec_store(
     db_path: str | None = None, *, force_backend: str | None = None
 ) -> SpecStore:
-    """Return the process-wide store, choosing this process's backend."""
-    backend = force_backend or ("postgres" if postgres_available() else "sqlite")
+    """Return the process-wide store, choosing this process's backend.
+
+    An explicit ``db_path`` asks for that SQLite catalogue, even when a
+    PostgreSQL database is configured process-wide; the two are distinct
+    stores.
+    """
+    if force_backend is not None:
+        backend = force_backend
+    elif db_path is not None:
+        backend = "sqlite"
+    else:
+        backend = "postgres" if postgres_available() else "sqlite"
     if db_path is not None or force_backend is not None:
         if backend == "postgres":
             return _PostgresSpecStore()
@@ -1130,17 +1256,16 @@ def get_spec_store(
     global _store
     with _store_lock:
         if _store is None:
-            _store = (
-                _PostgresSpecStore()
-                if backend == "postgres"
-                else _SQLiteSpecStore()
-            )
+            if backend == "postgres":
+                _store = TenantRoutingSpecStore(_PostgresSpecStore())
+            else:
+                _store = _SQLiteSpecStore()
         return _store
 
 
 def reset_spec_store() -> None:
     """Drop the process-wide store (tests, or switching backend)."""
-    global _store
+    global _store, _local_store
     with _store_lock:
         if _store is not None and _store.backend == "sqlite":
             try:
@@ -1148,3 +1273,9 @@ def reset_spec_store() -> None:
             except Exception:  # pragma: no cover - best-effort cleanup
                 pass
         _store = None
+        if _local_store is not None:
+            try:
+                _local_store.close()
+            except Exception:  # pragma: no cover - best-effort cleanup
+                pass
+        _local_store = None

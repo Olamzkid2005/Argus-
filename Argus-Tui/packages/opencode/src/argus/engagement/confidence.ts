@@ -1,6 +1,21 @@
 import { Confidence } from "../shared/types"
-import type { NormalizedFinding } from "../shared/types"
+import type { EvidencePackage, NormalizedFinding } from "../shared/types"
 import { proofSupportsVerifiedClaim } from "../browser/proof"
+
+/**
+ * Evidence packages attached to a finding.
+ *
+ * Workers also put free-form evidence objects on the same `evidence` field
+ * (an HTTP response block, or Blitz execution ids/tools). Only an array holds
+ * evidence packages; treating a plain object as a list used to crash
+ * `findingHasProof` with "(finding.evidence ?? []).reduce is not a function"
+ * and fail the whole assessment during wrap-up.
+ */
+export function evidencePackages(
+  finding: Pick<NormalizedFinding, "evidence">,
+): EvidencePackage[] {
+  return Array.isArray(finding.evidence) ? finding.evidence : []
+}
 
 /**
  * Whether this finding holds proof strong enough for a verified/confirmed
@@ -12,8 +27,8 @@ import { proofSupportsVerifiedClaim } from "../browser/proof"
  * promoted — which is what makes repeated promotion calls harmless.
  */
 export function findingHasProof(finding: NormalizedFinding): boolean {
-  const artifacts = (finding.evidence ?? []).reduce(
-    (count, pkg) => count + (pkg.artifacts?.length ?? 0),
+  const artifacts = evidencePackages(finding).reduce(
+    (count, pkg) => count + (Array.isArray(pkg?.artifacts) ? pkg.artifacts.length : 0),
     0,
   )
   return proofSupportsVerifiedClaim(finding.verificationResult, {
