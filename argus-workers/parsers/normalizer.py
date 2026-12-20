@@ -305,6 +305,8 @@ class FindingNormalizer:
         "dalfox": 0.10,
         "jwt_tool": 0.08,
         "commix": 0.05,
+        "hydra": 0.02,
+        "injector": 0.10,
         "semgrep": 0.12,
         "web_scanner": 0.15,
         "pip_audit": 0.10,

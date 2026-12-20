@@ -144,7 +144,7 @@ def test_availability_is_partial_when_only_contributing_mappings_exist() -> None
         service().mappings,
         service().registry,
     )
-    objective = taxonomy.objective("AUTHN.CREDENTIALS.DEFAULT_CREDENTIALS")
+    objective = taxonomy.objective("WEB.INJECTION.OPEN_REDIRECT")
     availability = evaluate_availability(objective, registry=registry, mappings=mappings)
     assert availability.state == "partial"
     assert availability.top_relationship == "contributing"

@@ -464,6 +464,8 @@ class Governance:
             "wpscan": 1500,            # WordPress enumeration
             "testssl": 1200,           # TLS analysis
             "commix": 1500,            # Command injection testing
+            "hydra": 800,              # Credential brute-force (result list)
+            "injector": 1000,          # Differential injection probe blocks
             "ffuf_scanner": 1000,      # Fuzzing results
             "arjun_scanner": 800,      # Parameter discovery
             "subfinder": 500,          # Subdomain discovery

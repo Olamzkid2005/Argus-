@@ -162,6 +162,20 @@ mappings:
       - Relationship inference is heuristic; it is not a scope authority.
     reviewed_at: "2026-12-06"
 
+  - objective: RECON.SURFACE.ASSET_INVENTORY
+    capability: security_analysis
+    relationship: contributing
+    tools: [threat_intelligence_aggregator]
+    tests: External infrastructure and registration context (Shodan, Censys, VirusTotal, AbuseIPDB, crt.sh, WHOIS) that seeds and enriches the asset inventory.
+    preconditions: [Domain, IP or organisation name in scope]
+    target_kinds: [web, api, network]
+    permissions: [none]
+    evidence_types: [execution]
+    limitations:
+      - Third-party reputation and registration data can be stale and may name hosts outside scope; each candidate asset must be re-checked against scope.
+      - It supplies external context about an asset, not proof that an asset exists; it cannot satisfy the objective on its own.
+    reviewed_at: "2026-12-20"
+
   - objective: RECON.ASSETS.CLOUD_PROVIDER_ENUM
     capability: cloud_enum
     relationship: primary
@@ -308,6 +322,20 @@ mappings:
       - Only the arithmetic differential is tested; object-graph access and code execution are out of scope.
       - The template_scanning capability label is also declared by nuclei for template-based scanning; only llm_polyglot performs SSTI, so the mapping pins it explicitly.
     reviewed_at: "2026-12-06"
+
+  - objective: WEB.INJECTION.SERVER_SIDE_TEMPLATE_INJECTION
+    capability: template_scanning
+    relationship: primary
+    tools: [injector]
+    tests: Marker-wrapped arithmetic and string template differentials ({{7*7}}, ${7*7}, <%= 7*7 %>, #{7*7}, {{7*'7'}}) proving server-side evaluation.
+    preconditions: [Parameter reflected into a server-side template]
+    target_kinds: [web]
+    permissions: [none]
+    evidence_types: [execution, finding, request_response]
+    limitations:
+      - Only the marker-wrapped differential is tested; object-graph access and code execution are out of scope.
+      - Same-status body changes are recorded INCONCLUSIVE rather than confirmed.
+    reviewed_at: "2026-12-20"
 
   - objective: WEB.INJECTION.OPEN_REDIRECT
     capability: security_analysis
@@ -481,6 +509,20 @@ mappings:
     limitations:
       - The tool authenticates; it does not generate or test a default credential list.
     reviewed_at: "2026-12-06"
+
+  - objective: AUTHN.CREDENTIALS.DEFAULT_CREDENTIALS
+    capability: auth_detection
+    relationship: primary
+    tools: [hydra]
+    tests: Online credential brute-force with a bounded default list against a login form or HTTP basic-auth endpoint.
+    preconditions: [Login form or HTTP basic-auth endpoint reachable]
+    target_kinds: [web, api]
+    permissions: [authenticated_session]
+    evidence_types: [execution, finding]
+    limitations:
+      - Bounded default list; a clean result does not prove a strong password policy.
+      - Account-lockout risk is governed by engagement policy, not by the tool.
+    reviewed_at: "2026-12-20"
 
   - objective: AUTHN.CREDENTIALS.DEFAULT_CREDENTIALS
     capability: security_analysis

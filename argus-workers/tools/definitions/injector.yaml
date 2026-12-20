@@ -1,0 +1,30 @@
+name: injector
+command: python3
+description: "Deterministic payload injector (SSTI, NoSQL, LDAP): marker-wrapped template differentials and operator/filter probes across GET, POST form, JSON and GraphQL request templates"
+# Deterministic counterpart to the LLM polyglot probes: covers the injection
+# classes that otherwise only ran through nuclei tags, with safe differentials
+# and per-unit coverage ledger entries (so an incomplete run is never CLEAN).
+args:
+  - argus-workers/tools/scripts/injector_shim.py
+parameters:
+  - name: target
+    type: string
+    description: "Target URL (a page with parameters/forms or a parameterised URL)"
+    required: true
+    flag: "--target"
+  - name: vector
+    type: string
+    description: "Injection vectors to test: ssti, nosql, ldap (comma-separated) or all"
+    required: false
+    flag: "--vector"
+    default: "all"
+capabilities:
+  - template_scanning
+signal_quality: PROBABLE
+risk_level: medium
+priority: 74
+cost: medium
+timeout: 300
+phases:
+  - scan
+  - deep_scan

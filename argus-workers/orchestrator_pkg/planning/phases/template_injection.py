@@ -100,6 +100,13 @@ def _template_injection_tools(recon_context) -> list[ToolTask]:
                            "-severity", "medium,high,critical",
                            "-tags", "ssti,tech,rce,exposure"],
         ),
+        ToolTask(
+            tool_name="injector",
+            description="Deterministic SSTI differentials (marker-wrapped arithmetic)",
+            priority=30,
+            timeout=300,
+            args_template=["--target", "{target}", "--vector", "ssti"],
+        ),
     ]
     return tools
 

@@ -414,11 +414,11 @@ class TestActivatePhase:
     @pytest.mark.parametrize("phase_name,expected_tool_count", [
         ("input_validation", 2),
         ("ssrf_testing", 2),
-        ("auth_testing", 2),
+        ("auth_testing", 3),
         ("session_analysis", 2),
         ("access_control", 1),
         ("deserialization_testing", 2),
-        ("template_injection", 2),
+        ("template_injection", 3),
         ("path_traversal", 2),
         ("xxe_testing", 2),
         ("open_redirect", 2),
@@ -432,8 +432,8 @@ class TestActivatePhase:
         ("infrastructure_scan", 1),
         ("tech_deep_scan", 1),
         ("command_injection", 2),
-        ("no_sql_injection", 2),
-        ("ldap_injection", 2),
+        ("no_sql_injection", 3),
+        ("ldap_injection", 3),
         ("cloud_metadata_probe", 3),
     ])
     def test_phase_activation(self, empty_plan, phase_name, expected_tool_count):

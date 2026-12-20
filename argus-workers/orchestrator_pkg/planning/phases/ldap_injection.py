@@ -105,6 +105,13 @@ def _ldap_injection_tools(recon_context) -> list[ToolTask]:
                            "-severity", "medium,high,critical",
                            "-tags", "ldap,active-directory,exposure,disclosure"],
         ),
+        ToolTask(
+            tool_name="injector",
+            description="Deterministic LDAP filter-injection differentials",
+            priority=30,
+            timeout=300,
+            args_template=["--target", "{target}", "--vector", "ldap"],
+        ),
     ]
     return tools
 

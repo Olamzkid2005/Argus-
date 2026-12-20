@@ -1,0 +1,65 @@
+name: hydra
+command: python3
+description: "Online password cracker (THC Hydra): bounded credential brute-force against a login form or HTTP basic-auth endpoint"
+# Provisioned as a Python shim like sqlmap/arjun: it drives the real `hydra`
+# binary when it is on PATH and falls back to an equivalent native form probe
+# when it is not, honouring a CSRF token the binary form body cannot carry.
+args:
+  - argus-workers/tools/scripts/hydra_shim.py
+parameters:
+  - name: target
+    type: string
+    description: "Login page URL or base URL (the form is discovered when present)"
+    required: true
+    flag: "--target"
+  - name: login_path
+    type: string
+    description: "Path to the login form, e.g. /login"
+    required: false
+    flag: "--login-path"
+  - name: users
+    type: string
+    description: "Comma-separated usernames or a path to a username wordlist file"
+    required: false
+    flag: "--users"
+  - name: wordlist
+    type: string
+    description: "Comma-separated passwords or a path to a password wordlist file"
+    required: false
+    flag: "--wordlist"
+  - name: user_field
+    type: string
+    description: "Username form field name (auto-detected when omitted)"
+    required: false
+    flag: "--user-field"
+  - name: pass_field
+    type: string
+    description: "Password form field name (auto-detected when omitted)"
+    required: false
+    flag: "--pass-field"
+  - name: mode
+    type: string
+    description: "Authentication style: auto, form or basic"
+    required: false
+    flag: "--mode"
+    enum: [auto, form, basic]
+    default: "auto"
+  - name: threads
+    type: integer
+    description: "Parallel login tasks (clamped 1-16)"
+    required: false
+    flag: "--threads"
+    default: 4
+heads_up:
+  - "account-lockout risk: bounded default credential list and low thread count; stops at the first valid pair"
+capabilities:
+  - auth_detection
+  - credential_analysis
+signal_quality: CONFIRMED
+risk_level: high
+priority: 70
+cost: medium
+timeout: 300
+phases:
+  - scan
+  - deep_scan

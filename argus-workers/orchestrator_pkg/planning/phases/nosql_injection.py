@@ -121,6 +121,13 @@ def _nosql_injection_tools(recon_context) -> list[ToolTask]:
                            "-severity", "medium,high,critical",
                            "-tags", "nosql,injection,blind,operator,exposure"],
         ),
+        ToolTask(
+            tool_name="injector",
+            description="Deterministic NoSQL operator-injection differentials",
+            priority=30,
+            timeout=300,
+            args_template=["--target", "{target}", "--vector", "nosql"],
+        ),
     ]
     return tools
 

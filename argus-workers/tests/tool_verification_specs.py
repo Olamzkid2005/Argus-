@@ -431,9 +431,20 @@ _LIVE: dict[str, _Live] = {
         expected="XSS",
         notes="xss vector hits because the fixture reflects the query verbatim",
     ),
+    "injector": _web(
+        "/user?id=1",
+        notes="SSTI/NoSQL/LDAP differentials against the reflected parameter; "
+        "the fixture is not template-evaluated, so the run is a clean negative",
+    ),
     # Authentication / session surface
     "session_hijack": _forms(json_keys=("findings", "target", "status")),
     "jwt_tool": _forms(),
+    "hydra": _Live(
+        fixture="auth-bypass",
+        target_path="/login",
+        expected="DEFAULT_CREDENTIALS",
+        notes="bounded default list finds admin/password123 on the fixture login form",
+    ),
     # Recon / discovery
     "whatweb": _web("/user?id=1", expected="TECHNOLOGY_DETECTED"),
     "alterx": _web(
@@ -568,6 +579,8 @@ _FAMILY_OVERRIDES: dict[str, Family] = {
     "sqli_polyglot": Family.INJECTION,
     "llm_polyglot": Family.INJECTION,
     "commix": Family.INJECTION,
+    "injector": Family.INJECTION,
+    "hydra": Family.AUTH,
     "dalfox": Family.XSS,
     "playwright-xss": Family.XSS,
     "session_hijack": Family.AUTHZ,
@@ -1121,7 +1134,10 @@ class AuthToolVerifier:
 
 def build_verifier(spec: ToolSpec):
     """The capability verifier for a tool's family."""
-    if spec.family is Family.AUTH:
+    # Only the login/register tools have the bespoke auth-scenario verifier.
+    # Other auth tools (hydra) run through ToolRunVerifier against their own
+    # fixture, like every other live tool.
+    if spec.family is Family.AUTH and spec.name in ("login", "register"):
         return AuthToolVerifier(spec)
     if spec.family is Family.AGENT:
         return AgentToolVerifier(spec)

@@ -59,6 +59,8 @@ AUTH_ENV_TOOLS: frozenset[str] = frozenset({
     "sqlmap_shim",
     "llm_polyglot_shim",
     "sqli_polyglot_shim",
+    "injector",
+    "injector_shim",
     # playwright XSS reads HEADERS/COOKIES/BEARER
     "playwright-xss",
     "playwright_xss",

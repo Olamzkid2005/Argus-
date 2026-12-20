@@ -58,4 +58,13 @@ def _auth_testing_tools(recon_context) -> list[ToolTask]:
                        "-severity", "medium,high,critical",
                        "-tags", "default-login,bruteforce"],
     ))
+    # Online password cracker: bounded default credential list against the
+    # discovered login form (or HTTP basic auth). Stops at the first valid pair.
+    tools.append(ToolTask(
+        tool_name="hydra",
+        description="Online credential brute-force (bounded default list)",
+        priority=35,
+        timeout=300,
+        args_template=["--target", "{target}"],
+    ))
     return tools
