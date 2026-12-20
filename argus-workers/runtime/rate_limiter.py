@@ -18,6 +18,7 @@ Cross-tool coordination (blocker 44):
 import contextlib
 import contextvars
 import logging
+import os
 import re
 import threading
 import time
@@ -97,7 +98,7 @@ class PerHostRateLimiter:
             bp["backpressure_window_end"] = 0.0
         return bp["current_rps"]
 
-    def record_backpressure(self, host: str) -> None:
+    def record_backpressure(self, host: str, *, engagement_id: str | None = None) -> None:
         """Record a 429/rate-limited response for a host.
 
         Each consecutive 429 reduces the effective per-host rate:
@@ -132,8 +133,18 @@ class PerHostRateLimiter:
                 consecutive,
                 bp["current_rps"],
             )
+        eid = str(engagement_id or os.getenv("ARGUS_ENGAGEMENT_ID") or "").strip()
+        if eid:
+            try:
+                from runtime.engagement_rate import shared_engagement_budget
 
-    def clear_backpressure(self, host: str) -> None:
+                shared_engagement_budget().record_backpressure(
+                    eid, host, float(self.base_rps)
+                )
+            except Exception:  # noqa: BLE001 - cross-process state is best effort
+                pass
+
+    def clear_backpressure(self, host: str, *, engagement_id: str | None = None) -> None:
         """Clear backpressure for a host (called on successful non-429 response)."""
         with self._lock:
             if host in self._host_backpressure:
@@ -141,6 +152,14 @@ class PerHostRateLimiter:
                 bp["consecutive_429s"] = 0
                 bp["current_rps"] = float(self.base_rps)
                 bp["backpressure_window_end"] = 0.0
+        eid = str(engagement_id or os.getenv("ARGUS_ENGAGEMENT_ID") or "").strip()
+        if eid:
+            try:
+                from runtime.engagement_rate import shared_engagement_budget
+
+                shared_engagement_budget().clear_backpressure(eid, host)
+            except Exception:  # noqa: BLE001 - cross-process state is best effort
+                pass
 
     def acquire(self, host: str | None) -> bool:
         """
@@ -251,16 +270,32 @@ def rate_limit_acquired_by_caller():
         _ACQUIRED_BY_CALLER.reset(token)
 
 
-def acquire_for_execution(host: str | None) -> bool:
+def acquire_for_execution(
+    host: str | None, *, engagement_id: str | None = None
+) -> bool:
     """Acquire a per-host slot unless this execution already has one.
 
     Every tool-execution layer calls this (never a second limiter), so there is
     one limiter, one budget, and exactly one acquisition per execution. Direct
     ``ToolRunner`` calls — where no engine is in the path — still acquire, so
     the standalone runner keeps its backpressure guarantee.
+
+    When an engagement id is known (argument or ``ARGUS_ENGAGEMENT_ID``), the
+    slot comes from the durable per-engagement budget shared by every tool
+    process/subagent. Without one, the existing in-process limiter is used.
     """
     if _ACQUIRED_BY_CALLER.get():
         return False
+    eid = str(engagement_id or os.getenv("ARGUS_ENGAGEMENT_ID") or "").strip()
+    if eid and host:
+        try:
+            from runtime.engagement_rate import shared_engagement_budget
+
+            return shared_engagement_budget().acquire(
+                eid, host, float(PER_HOST_LIMITER.rps)
+            )
+        except Exception:  # noqa: BLE001 - fall back to in-process on store error
+            pass
     return PER_HOST_LIMITER.acquire(host)
 
 

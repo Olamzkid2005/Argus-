@@ -717,7 +717,7 @@ class AEEManager:
                 "the engagement policy declares a rate limit but this script names no "
                 "target host, so the limit cannot be enforced"
             )
-        acquire_for_execution(host)
+        acquire_for_execution(host, engagement_id=session.engagement_id)
     # ----- execution -----
 
     def _validate_script(self, session: EnvironmentSession, script: ScriptRequest) -> None:

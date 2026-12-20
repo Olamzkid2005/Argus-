@@ -1135,7 +1135,7 @@ class ToolRunner:
         # engine may already hold this execution's slot; acquire_for_execution
         # keeps it to one acquisition rather than two.
         _target_host = next((extract_host(a) for a in args if extract_host(a)), None)
-        acquire_for_execution(_target_host)
+        acquire_for_execution(_target_host, engagement_id=self.engagement_id)
 
         # Record start time
         start_time = time.time()
@@ -1300,10 +1300,14 @@ class ToolRunner:
                 if _target_host:
                     _combined_output = (proc_result.stderr + " " + proc_result.stdout).lower()
                     if "429" in _combined_output and "rate" in _combined_output:
-                        PER_HOST_LIMITER.record_backpressure(_target_host)
+                        PER_HOST_LIMITER.record_backpressure(
+                            _target_host, engagement_id=self.engagement_id
+                        )
                     elif proc_result.returncode == 0:
                         # Non-429 success — clear backpressure if active
-                        PER_HOST_LIMITER.clear_backpressure(_target_host)
+                        PER_HOST_LIMITER.clear_backpressure(
+                            _target_host, engagement_id=self.engagement_id
+                        )
 
                 # Cache only successful runs: a killed or failed result (for
                 # example a process stopped by cancel-during-call, exit -15)
@@ -1591,7 +1595,7 @@ class ToolRunner:
         # Per-host rate limiting — extract target hostname from args. Same
         # single-acquisition rule as run(): the engine, when present, owns it.
         _target_host = next((extract_host(a) for a in args if extract_host(a)), None)
-        acquire_for_execution(_target_host)
+        acquire_for_execution(_target_host, engagement_id=self.engagement_id)
 
         slog = ScanLogger("tool_runner", engagement_id=self.engagement_id or "")
         slog.tool_start(tool, [f"streaming, timeout={timeout}s"])

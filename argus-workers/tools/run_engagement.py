@@ -318,11 +318,40 @@ def attach_run(
 
     evidence_file = evidence_path(engagement_id, tool)
     rows = []
+    response_provenance: list[dict] = []
     for entry in findings:
         if not isinstance(entry, dict):
             continue
         evidence = entry.get("evidence")
         evidence = dict(evidence) if isinstance(evidence, dict) else {}
+        http_response = evidence.get("http_response")
+        if not isinstance(http_response, dict):
+            http_response = evidence.get("httpResponse")
+        provenance = None
+        if isinstance(http_response, dict):
+            try:
+                from runtime.response_provenance import (
+                    classify_response_provenance,
+                )
+
+                provenance = classify_response_provenance(http_response)
+            except Exception:
+                provenance = None
+        if provenance is None and (
+            evidence.get("status_code") is not None
+            or evidence.get("headers") is not None
+        ):
+            try:
+                from runtime.response_provenance import (
+                    classify_response_provenance,
+                )
+
+                provenance = classify_response_provenance(evidence)
+            except Exception:
+                provenance = None
+        if provenance is not None:
+            evidence["response_provenance"] = provenance
+            response_provenance.append(provenance)
         evidence["evidence_file"] = str(evidence_file)
         entry["evidence"] = evidence
         confidence = entry.get("confidence", 0.5)
@@ -359,6 +388,7 @@ def attach_run(
                 "tool": tool,
                 "target": target,
                 "outcome_class": outcome_class,
+                "response_provenance": response_provenance,
                 "finding_count": len(rows),
                 "hypotheses": list(hypotheses or []),
                 "recorded_at": datetime.now(UTC).isoformat(),
