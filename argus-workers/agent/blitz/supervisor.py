@@ -3,12 +3,13 @@
 One reusable orchestration mechanism, used by every assessment phase. It owns
 the delegation decision loop:
 
-    plan -> validate -> dispatch agents -> collect reports -> review -> more waves
-                                                                     -> synthesize
+    plan -> validate -> dispatch bounded agents -> collect reports
+         -> monitor progress / intervene -> replan or review -> synthesize
 
 It never dispatches an unvalidated plan, never creates agents outside itself
-(no recursive spawning), and degrades visibly instead of pretending a plain
-phase was a Blitz phase.
+(no recursive spawning), never lets an interrupted agent's tool silently
+continue, and degrades visibly instead of pretending a plain phase was a Blitz
+phase.
 """
 
 from __future__ import annotations
@@ -22,16 +23,26 @@ from typing import Any
 
 from . import events
 from .agent_runner import BlitzSubAgent
+from .governor import (
+    ProgressEvaluator,
+    ProgressState,
+    objective_fingerprint,
+)
+from .metrics import compute_investigation_metrics
 from .models import (
     BlitzAgentReport,
     BlitzAgentSpec,
     BlitzLimits,
     BlitzPhaseResult,
+    BlitzPlan,
     BlitzPlanError,
     UsageMeter,
 )
+from .objectives import ObjectiveTracker, submit_verified_experiences
 from .planner import BlitzPlanner, PhaseContext
 from .synthesis import synthesize
+from .telemetry import BlitzTelemetry
+from .tool_selection import ToolSelector, discoverable_facts
 
 
 @dataclass
@@ -64,6 +75,10 @@ def _levels(agents: tuple[BlitzAgentSpec, ...]) -> list[list[BlitzAgentSpec]]:
     return levels
 
 
+def _normalize_objective(value: str) -> str:
+    return " ".join(str(value or "").lower().split())
+
+
 @dataclass
 class PhaseSupervisor:
     """Adaptive multi-agent execution for one assessment phase."""
@@ -93,15 +108,82 @@ class PhaseSupervisor:
     #: meter is created so standalone use still has a usage ceiling. Every
     #: planner, review and subagent call records into the same meter.
     usage: UsageMeter | None = None
+    #: Durable telemetry (created with in-memory fallback when omitted).
+    telemetry: Any = None
+    #: Explicit artefact directory. Production paths pass default_artifact_dir;
+    #: unit tests leave it None to avoid touching the user's home directory.
+    artifact_dir: Any = None
+    #: Injectable clock shared by the governor, agents and telemetry.
+    clock: Callable[[], float] | None = None
+    #: Optional shared progress evaluator.
+    governor: ProgressEvaluator | None = None
 
     _planner: BlitzPlanner | None = None
     _state: _RunState = field(default_factory=_RunState)
     _deadline: float = 0.0
+    _governor: ProgressEvaluator | None = None
+    _telemetry: Any = None
+    _explicit_telemetry: bool = False
+    _eligibility: Any = None
+    _selector: ToolSelector | None = None
+    _objectives: ObjectiveTracker = field(default_factory=ObjectiveTracker)
+    _limits_reached: list[str] = field(default_factory=list)
+    _stalled_handled: set[str] = field(default_factory=set)
+    _replan_attempts: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    _lineage: dict[str, str] = field(default_factory=dict)
+    _replanned_from: dict[str, str] = field(default_factory=dict)
+    _recorded_reports: set[str] = field(default_factory=set)
+    _started_agents: set[str] = field(default_factory=set)
+    _started_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
         if self.usage is None:
             self.usage = UsageMeter.for_limits(self.limits)
-        self._deadline = time.time() + self.limits.phase_timeout_seconds
+        self._explicit_telemetry = self.telemetry is not None
+        if self.telemetry is None:
+            # Standalone/test supervisor: keep events in memory and do not
+            # touch the user's durable journal. Service and orchestrator pass
+            # a persistent BlitzTelemetry with the engagement's artefact dir.
+            self.telemetry = BlitzTelemetry(
+                self.engagement_id,
+                self.phase,
+                clock=self.clock,
+                emit_log=True,
+                persist=False,
+            )
+        self._telemetry = self.telemetry
+        self._deadline_clock: Callable[[], float] = self.clock or time.time
+        self._clock: Callable[[], float] = self.clock or time.monotonic
+        if self.governor is None:
+            self._governor = ProgressEvaluator(
+                review_after_seconds=self.limits.stagnation_review_seconds,
+                intervene_after_seconds=self.limits.stagnation_intervention_seconds,
+                repeated_error_review_count=self.limits.repeated_error_review_count,
+                long_running_tool_grace_seconds=(
+                    self.limits.stagnation_intervention_seconds
+                    if self.limits.stagnation_intervention_seconds > 0
+                    else 600.0
+                ),
+                clock=self._clock,
+            )
+        else:
+            self._governor = self.governor
+
+    # ── event helpers ─────────────────────────────────────────────────────
+
+    def _emit(self, event: str, **fields: Any) -> None:
+        try:
+            self._telemetry.record(event, **fields)
+        except Exception:  # noqa: BLE001 - observability is never fatal
+            pass
+
+    def _record_limit(self, limit: str, value: Any, message: str) -> None:
+        if limit not in self._limits_reached:
+            self._limits_reached.append(limit)
+        self._emit("limit_reached", limit=limit, value=value)
+        if message:
+            self._telemetry_errors = getattr(self, "_telemetry_errors", [])
+        # The caller decides where the result error is recorded.
 
     # ── construction helpers ──────────────────────────────────────────────
 
@@ -157,7 +239,7 @@ class PhaseSupervisor:
     def _cancelled(self) -> bool:
         if self._state.cancelled:
             return True
-        if self._deadline and time.time() > self._deadline:
+        if self._deadline and self._deadline_clock() > self._deadline:
             return True
         return bool(self.should_cancel and self.should_cancel())
 
@@ -251,7 +333,16 @@ class PhaseSupervisor:
         spec: BlitzAgentSpec,
         engine: Any,
         catalogue: dict[str, dict[str, Any]],
+        wave: int = 0,
     ) -> BlitzAgentReport:
+        # The monitor must only judge agents that actually started. A queued
+        # agent in a bounded pool is not stagnating while earlier agents run;
+        # reset its progress clock before exposing it to the monitor.
+        self._governor.register_agent(
+            spec.id, objective=spec.objective, now=self._clock()
+        )
+        with self._started_lock:
+            self._started_agents.add(spec.id)
         agent = BlitzSubAgent(
             spec=spec,
             phase=self.phase,
@@ -266,8 +357,68 @@ class PhaseSupervisor:
             should_cancel=self._cancelled,
             usage=self.usage,
             tokens_exhausted=self._tokens_exhausted,
+            telemetry=self._telemetry,
+            governor=self._governor,
+            eligible_tools=(
+                frozenset(self._eligibility.eligible_tools)
+                if self._eligibility is not None
+                else None
+            ),
+            clock=self.clock,
+            wave=wave,
         )
         return agent.run()
+
+    def _monitor_active(self, specs: list[BlitzAgentSpec], wave: int) -> None:
+        """Emit review/intervention signals for active agents from recorded progress."""
+        with self._started_lock:
+            started = set(self._started_agents)
+        for spec in specs:
+            if spec.id not in started:
+                continue
+            now = self._clock()
+            state = self._governor.evaluate(spec.id, now=now)
+            if state not in (ProgressState.STAGNATING, ProgressState.STALLED):
+                continue
+            if self._governor.consume_review(spec.id):
+                self._emit(
+                    "stagnation_review",
+                    agent_id=spec.id,
+                    wave=wave,
+                    state=str(state),
+                    reason="no meaningful progress within the review threshold",
+                    signals=self._governor.signals(spec.id)[-3:],
+                    last_signal=self._governor.last_signal(spec.id),
+                )
+            if self._governor.consume_intervention(spec.id):
+                self._emit(
+                    "stagnation_intervention",
+                    agent_id=spec.id,
+                    wave=wave,
+                    state=str(state),
+                    reason="stagnation intervention threshold crossed",
+                    signals=self._governor.signals(spec.id)[-3:],
+                    last_signal=self._governor.last_signal(spec.id),
+                )
+                self._governor.request_stop(spec.id, "stagnation")
+
+    def _terminate_task_processes(self, spec_ids: list[str]) -> None:
+        """Terminate task-scoped tool processes that outlived the stop grace."""
+        if not self.engagement_id or not spec_ids:
+            return
+        try:
+            from tools.process_ownership import get_process_registry
+
+            registry = get_process_registry()
+            for spec_id in spec_ids:
+                try:
+                    registry.terminate_task(
+                        self.engagement_id, f"blitz:{self.phase}", spec_id
+                    )
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
 
     def _run_level(
         self,
@@ -275,31 +426,66 @@ class PhaseSupervisor:
         engine: Any,
         catalogue: dict[str, dict[str, Any]],
         deadline: float,
+        *,
+        wave: int = 0,
+        stop_grace_seconds: float = 1.0,
     ) -> list[BlitzAgentReport]:
         if not agents:
             return []
         workers = max(1, min(self.limits.max_concurrent_agents, len(agents)))
         reports: list[BlitzAgentReport] = []
-        # Not a context manager: `ThreadPoolExecutor.__exit__` waits for running
-        # tasks, which would make the phase deadline unenforceable. On timeout
-        # or cancellation we stop waiting, record the unfinished agents, and
-        # keep every report that already completed.
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-        futures = {pool.submit(self._run_agent, spec, engine, catalogue): spec for spec in agents}
+        futures = {
+            pool.submit(self._run_agent, spec, engine, catalogue, wave): spec
+            for spec in agents
+        }
         done: set[concurrent.futures.Future] = set()
+        pending = set(futures)
         stop_reason = ""
+        stop_started_real = 0.0
         try:
-            pending = set(futures)
             while pending:
-                if self._cancelled():
-                    stop_reason = "cancelled"
+                now_real = time.monotonic()
+                if not stop_reason:
+                    if self._cancelled():
+                        stop_reason = (
+                            "timeout"
+                            if self._deadline and self._deadline_clock() > self._deadline
+                            else "cancelled"
+                        )
+                    elif deadline and self._deadline_clock() > deadline:
+                        stop_reason = "timeout"
+                    if stop_reason:
+                        stop_started_real = now_real
+                        active_ids: list[str] = []
+                        for future, spec in futures.items():
+                            if future in done:
+                                continue
+                            active_ids.append(spec.id)
+                            self._governor.request_stop(spec.id, stop_reason)
+                        self._emit(
+                            "phase_stop_requested",
+                            wave=wave,
+                            reason=stop_reason,
+                            active_agents=active_ids,
+                        )
+                # Progress monitoring: review then intervene. The agent itself
+                # also checks the same thresholds at every safe boundary, so
+                # the result does not depend on poll timing.
+                self._monitor_active(
+                    [spec for future, spec in futures.items() if future not in done],
+                    wave,
+                )
+                if stop_reason and (now_real - stop_started_real) >= stop_grace_seconds:
                     break
-                timeout = max(deadline - time.time(), 0.0)
-                if timeout <= 0:
-                    stop_reason = "timeout"
-                    break
+                if stop_reason:
+                    wait_for = 0.05
+                else:
+                    remaining = max(deadline - self._deadline_clock(), 0.0) if deadline else 0.2
+                    wait_for = min(max(remaining, 0.01), 0.1)
                 finished, pending = concurrent.futures.wait(
-                    pending, timeout=min(timeout, 1.0),
+                    pending,
+                    timeout=wait_for,
                     return_when=concurrent.futures.FIRST_COMPLETED,
                 )
                 for future in finished:
@@ -320,32 +506,460 @@ class PhaseSupervisor:
                             )
                         )
         finally:
+            unfinished = [spec for future, spec in futures.items() if future not in done]
             if stop_reason:
                 self._state.cancel()
-            for future, spec in futures.items():
+                # Terminate task-scoped process trees for agents that did not
+                # reach a safe boundary within the grace window, so a cancelled
+                # tool cannot silently keep executing.
+                self._terminate_task_processes([spec.id for spec in unfinished])
+            for future in futures:
                 if future in done:
                     continue
                 future.cancel()
+            for spec in unfinished:
                 reports.append(
                     BlitzAgentReport(
                         agent_id=spec.id,
                         role=spec.role,
                         phase=self.phase,
                         objective=spec.objective,
-                        status=(
-                            "cancelled" if stop_reason == "cancelled" else "timeout"
-                        ),
+                        status=("cancelled" if stop_reason == "cancelled" else "timeout"),
                         errors=[
                             "agent stopped before finishing; its finished evidence "
                             "was preserved"
                         ],
                         target=self.target,
+                        interrupted=True,
                     )
                 )
-            # Do not block on in-flight threads; they stop at their next
-            # cooperative cancellation/deadline check.
             pool.shutdown(wait=False, cancel_futures=True)
         return reports
+
+    # ── tool relevance & replanning ───────────────────────────────────────
+
+    def _reconsider_tools(self, reports: list[BlitzAgentReport], wave: int) -> None:
+        if self._selector is None or not reports:
+            return
+        facts = discoverable_facts(reports)
+        if not facts:
+            return
+        added = self._selector.reconsider(facts)
+        if not added:
+            return
+        previous = self._eligibility
+        eligibility = self._selector.build(objective="updated after discoveries")
+        self._eligibility = eligibility
+        self._emit(
+            "tool_relevance_reconsidered",
+            wave=wave,
+            discoveries=facts,
+            added_capabilities=added,
+            previous_eligible=sorted(getattr(previous, "eligible_tools", []) or []),
+            eligible_tools=list(eligibility.eligible_tools),
+        )
+        self._emit("tool_eligibility", **eligibility.as_dict())
+
+    def _stalled_reports(
+        self,
+        reports: list[BlitzAgentReport],
+        specs_by_id: dict[str, BlitzAgentSpec],
+    ) -> list[BlitzAgentReport]:
+        stalled: list[BlitzAgentReport] = []
+        for report in reports:
+            if report.agent_id in self._stalled_handled:
+                continue
+            if (
+                report.status == "stalled"
+                or report.stalled
+                or self._governor.stop_reason(report.agent_id) == "stagnation"
+            ):
+                stalled.append(report)
+        return stalled
+
+    def _validate_alternative(
+        self,
+        plan: BlitzPlan,
+        previous_spec: BlitzAgentSpec,
+        attempts: list[dict[str, Any]],
+        existing_ids: set[str],
+    ) -> tuple[list[BlitzAgentSpec], str]:
+        """Return accepted specs and a difference note, or raise BlitzPlanError."""
+        if not plan.delegate or not plan.agents:
+            raise BlitzPlanError("planner proposed no alternative investigation")
+        previous_objective = _normalize_objective(previous_spec.objective)
+        previous_tools = tuple(sorted(str(t).strip().lower() for t in (previous_spec.tools or ())))
+        seen_fingerprints = {str(item.get("fingerprint")) for item in attempts}
+        seen_agent_ids = set(existing_ids) | {spec.id for spec in plan.agents}
+        if len(seen_agent_ids) != len(existing_ids) + len(plan.agents):
+            raise BlitzPlanError("alternative plan reuses an existing agent id")
+        accepted: list[BlitzAgentSpec] = []
+        notes: list[str] = []
+        for spec in plan.agents:
+            fp = objective_fingerprint(spec.objective, spec.tools)
+            normalized = _normalize_objective(spec.objective)
+            tools = tuple(sorted(str(t).strip().lower() for t in (spec.tools or ())))
+            if fp in seen_fingerprints:
+                raise BlitzPlanError(
+                    "alternative repeats a previous objective/strategy fingerprint "
+                    f"({fp}); different wording or a new agent id is not a new strategy"
+                )
+            if normalized == previous_objective and tools == previous_tools:
+                raise BlitzPlanError(
+                    "alternative repeats the stalled objective with the same tool "
+                    "sequence"
+                )
+            if normalized == previous_objective and not spec.tools and not previous_tools:
+                raise BlitzPlanError(
+                    "alternative repeats the stalled objective without a different "
+                    "tool selection"
+                )
+            differences: list[str] = []
+            if normalized != previous_objective:
+                differences.append("objective_changed")
+            if tools != previous_tools:
+                differences.append("tool_sequence_changed")
+            if not differences:
+                raise BlitzPlanError(
+                    "alternative is not materially different from the stalled approach"
+                )
+            accepted.append(spec)
+            notes.append(
+                f"{spec.id}: {', '.join(differences)} vs {previous_spec.id}"
+            )
+        return accepted, "; ".join(notes)
+
+    def _maybe_replan(
+        self,
+        result: BlitzPhaseResult,
+        context: PhaseContext,
+        wave_reports: list[BlitzAgentReport],
+        wave: int,
+        spawned: set[str],
+        specs_by_id: dict[str, BlitzAgentSpec],
+        pending_replans: dict[str, dict[str, Any]],
+    ) -> BlitzPlan | None:
+        stalled = self._stalled_reports(wave_reports, specs_by_id)
+        if not stalled:
+            return None
+        accepted_specs: list[BlitzAgentSpec] = []
+        reasons: list[str] = []
+        existing_ids = set(spawned)
+        for report in stalled:
+            agent_id = report.agent_id
+            self._stalled_handled.add(agent_id)
+            previous_spec = specs_by_id.get(agent_id)
+            if previous_spec is None:
+                continue
+            root = self._lineage.get(agent_id, agent_id)
+            attempts = self._replan_attempts.setdefault(root, [])
+            if not attempts:
+                attempts.append(
+                    {
+                        "agent_id": previous_spec.id,
+                        "objective": previous_spec.objective,
+                        "tools": list(previous_spec.tools),
+                        "fingerprint": objective_fingerprint(
+                            previous_spec.objective, previous_spec.tools
+                        ),
+                        "outcome": report.status,
+                    }
+                )
+            stall_payload = {
+                "reason": self._governor.stop_reason(agent_id)
+                or "; ".join(report.errors[:2])
+                or "stagnation",
+                "signals": self._governor.signals(agent_id)[-5:],
+                "state": str(self._governor.evaluate(agent_id, now=self._clock())),
+            }
+            try:
+                plan = self.planner.replan_wave(
+                    context,
+                    wave=wave,
+                    report=report,
+                    previous_spec=previous_spec,
+                    attempts=attempts,
+                    existing_ids=existing_ids,
+                    stall=stall_payload,
+                )
+            except BlitzPlanError as exc:
+                self._emit(
+                    "replan_rejected",
+                    agent_id=agent_id,
+                    wave=wave,
+                    reason=str(exc),
+                    attempts=len(attempts),
+                )
+                result.errors.append(
+                    f"replan for agent {agent_id} was not generated: {exc}"
+                )
+                self._objectives.mark_unresolved(agent_id, f"replan unavailable: {exc}")
+                continue
+            try:
+                specs, difference_note = self._validate_alternative(
+                    plan, previous_spec, attempts, existing_ids
+                )
+            except BlitzPlanError as exc:
+                self._emit(
+                    "replan_rejected",
+                    agent_id=agent_id,
+                    wave=wave,
+                    reason=str(exc),
+                    proposed_agents=[
+                        {"id": spec.id, "objective": spec.objective[:200], "tools": list(spec.tools)}
+                        for spec in plan.agents[:6]
+                    ],
+                )
+                result.errors.append(
+                    f"replan for agent {agent_id} was refused as not materially "
+                    f"different: {exc}"
+                )
+                self._objectives.mark_unresolved(
+                    agent_id, f"replan refused: {exc}"
+                )
+                result.replans.append(
+                    {
+                        "previous_agent_id": agent_id,
+                        "wave": wave,
+                        "status": "rejected",
+                        "reason": str(exc),
+                        "attempts": len(attempts),
+                    }
+                )
+                continue
+            # Accept the alternative. Record its fingerprint immediately so a
+            # later attempt in the same phase cannot repeat it.
+            for spec in specs:
+                existing_ids.add(spec.id)
+                fp = objective_fingerprint(spec.objective, spec.tools)
+                if not any(item.get("fingerprint") == fp for item in attempts):
+                    attempts.append(
+                        {
+                            "agent_id": spec.id,
+                            "objective": spec.objective,
+                            "tools": list(spec.tools),
+                            "fingerprint": fp,
+                            "outcome": "planned",
+                        }
+                    )
+                self._lineage[spec.id] = root
+                self._replanned_from[spec.id] = agent_id
+                accepted_specs.append(spec)
+            entry = {
+                "previous_agent_id": agent_id,
+                "wave": wave,
+                "status": "accepted",
+                "reason": stall_payload["reason"],
+                "stalled_state": stall_payload["state"],
+                "failed_objective": previous_spec.objective[:300],
+                "failed_tools": list(previous_spec.tools),
+                "why_different": (plan.reasoning or "")[:500],
+                "differences": difference_note,
+                "previous_fingerprint": objective_fingerprint(
+                    previous_spec.objective, previous_spec.tools
+                ),
+                "replacement_agent_ids": [spec.id for spec in specs],
+                "alternative_objectives": [spec.objective[:300] for spec in specs],
+                "alternative_tools": [list(spec.tools) for spec in specs],
+                "new_fingerprints": [
+                    objective_fingerprint(spec.objective, spec.tools) for spec in specs
+                ],
+                "recovered": False,
+            }
+            result.replans.append(entry)
+            pending_replans[agent_id] = entry
+            reasons.append(plan.reasoning or difference_note)
+        if not accepted_specs:
+            return None
+        return BlitzPlan(
+            phase=self.phase,
+            delegate=True,
+            reasoning=(" | ".join(reasons) or "alternative strategy")[:800],
+            agents=tuple(accepted_specs),
+            wave=wave,
+        )
+
+    def _finalize_pending_replans(
+        self,
+        result: BlitzPhaseResult,
+        pending_replans: dict[str, dict[str, Any]],
+        *,
+        reason: str,
+    ) -> None:
+        for previous_id, entry in list(pending_replans.items()):
+            entry["status"] = "rejected"
+            entry["reason"] = reason
+            self._emit(
+                "replan_rejected",
+                agent_id=previous_id,
+                wave=entry.get("wave"),
+                reason=reason,
+            )
+            self._objectives.mark_unresolved(previous_id, reason)
+        pending_replans.clear()
+
+    # ── finalisation ──────────────────────────────────────────────────────
+
+    def _emit_objective_events(self, result: BlitzPhaseResult) -> None:
+        for record in self._objectives.all():
+            base = {
+                "agent_id": record.objective_id,
+                "wave": record.wave,
+                "objective": record.objective[:300],
+                "state": record.status,
+                "role": record.role,
+                "set_status": record.status,
+            }
+            if record.status == "completed":
+                self._emit(
+                    "objective_completed",
+                    evidence_refs=record.evidence_refs[:20],
+                    findings=len(record.findings),
+                    reason=record.completion_reason,
+                    **base,
+                )
+            elif record.status == "blocked":
+                self._emit(
+                    "objective_blocked",
+                    reason=record.completion_reason or "blocked",
+                    **base,
+                )
+            elif record.status == "untested":
+                self._emit(
+                    "objective_untested",
+                    reason=record.completion_reason or "no execution recorded",
+                    **base,
+                )
+            else:
+                self._emit(
+                    "objective_unresolved",
+                    reason=record.completion_reason or "unresolved",
+                    unresolved=record.unresolved[:10],
+                    blocked_paths=record.blocked_paths[:10],
+                    **base,
+                )
+
+    def _finish(
+        self,
+        result: BlitzPhaseResult,
+        started: float,
+        *,
+        terminal: str = "completed",
+        reason: str = "",
+    ) -> BlitzPhaseResult:
+        result.duration_ms = int((time.time() - started) * 1000)
+        self._emit_objective_events(result)
+        result.objectives = self._objectives.as_list()
+        result.limits_reached = list(self._limits_reached)
+        stalled_agents = sorted(
+            {
+                report.agent_id
+                for report in result.reports
+                if report.stalled or report.status == "stalled"
+            }
+            | self._stalled_handled
+        )
+        interrupted = bool(
+            result.cancelled
+            or stalled_agents
+            or any(report.interrupted for report in result.reports)
+        )
+        result.interrupted = interrupted
+        result.interruption_reason = (
+            "cancelled"
+            if result.cancelled
+            else ("stagnation_intervention" if stalled_agents else "")
+        )
+        spec_learning = {"reviewed": 0, "submitted": 0, "skipped": []}
+        if any(
+            isinstance(finding, dict)
+            and (
+                str(finding.get("proof_status") or "").lower() == "reproduced"
+                or str(
+                    (finding.get("evidence") or {}).get("proof_status")
+                    if isinstance(finding.get("evidence"), dict)
+                    else ""
+                ).lower()
+                == "reproduced"
+            )
+            for finding in result.findings
+        ):
+            spec_learning = submit_verified_experiences(
+                self.engagement_id, result.findings
+            )
+        result.governor = {
+            "states": self._governor.snapshot(now=self._clock()),
+            "limits": self.limits.as_dict(),
+            "stalled_agents": stalled_agents,
+            "replans": [dict(item) for item in result.replans],
+            "spec_learning": spec_learning,
+            "eligibility": (
+                self._eligibility.as_dict() if self._eligibility is not None else {}
+            ),
+        }
+        usage_dict = result.usage or {}
+        if terminal == "completed":
+            self._emit(
+                "blitz_completed",
+                agents=len(result.reports),
+                waves=len(result.waves),
+                findings=len(result.findings),
+                duration_ms=result.duration_ms,
+                limits_reached=list(self._limits_reached),
+                usage=usage_dict,
+                interrupted=interrupted,
+            )
+        elif terminal == "interrupted":
+            self._emit(
+                "blitz_interrupted",
+                reason=(reason or result.interruption_reason or "cancelled")[:500],
+                agents=len(result.reports),
+                waves=len(result.waves),
+                findings=len(result.findings),
+                duration_ms=result.duration_ms,
+                limits_reached=list(self._limits_reached),
+                usage=usage_dict,
+            )
+        else:
+            self._emit(
+                "blitz_failed",
+                reason=(reason or result.degraded_reason or "failed")[:500],
+                agents=len(result.reports),
+                waves=len(result.waves),
+                findings=len(result.findings),
+                duration_ms=result.duration_ms,
+            )
+        timeline = self._telemetry.timeline()
+        tokens_used = None
+        if usage_dict:
+            try:
+                tokens_used = int(usage_dict.get("tokens_used"))
+            except (TypeError, ValueError):
+                tokens_used = None
+        try:
+            metrics = compute_investigation_metrics(
+                timeline.get("events") or [],
+                duration_seconds=(timeline.get("analysis") or {}).get("duration_seconds"),
+                tokens_used=tokens_used if tokens_used and tokens_used > 0 else None,
+                cost_usd=None,
+            )
+        except Exception as exc:  # noqa: BLE001 - metrics are best effort
+            metrics = {"error": str(exc)}
+        result.governor["metrics"] = metrics
+        result.telemetry = {
+            **self._telemetry.as_dict(),
+            "event_count": timeline.get("event_count", 0),
+            "source": timeline.get("source", ""),
+            "analysis": timeline.get("analysis", {}),
+        }
+        if self.artifact_dir is not None:
+            try:
+                result.artifacts = self._telemetry.write_artifacts(
+                    self.artifact_dir, timeline=timeline
+                )
+            except Exception as exc:  # noqa: BLE001 - artifact write is non-fatal
+                result.errors.append(f"execution artefacts not written: {exc}")
+        return result
 
     # ── public entry point ────────────────────────────────────────────────
 
@@ -354,13 +968,18 @@ class PhaseSupervisor:
         result = BlitzPhaseResult(
             phase=self.phase, engagement_id=self.engagement_id
         )
-        events.emit_phase_started(
-            self.engagement_id, self.phase, self.target, self.limits.as_dict()
+        self._emit(
+            "blitz_started",
+            target=self.target,
+            limits=self.limits.as_dict(),
+            phase_index=self.phase_index,
+            phase_total=self.phase_total,
         )
-        deadline = started + min(
+        deadline = self._deadline_clock() + min(
             self.limits.phase_timeout_seconds,
             self.limits.execution_deadline_seconds,
         )
+        self._deadline = deadline
         resumed = self._resumed_reports(self.load_resume_state())
 
         try:
@@ -370,14 +989,24 @@ class PhaseSupervisor:
             result.degraded_reason = str(exc)
             result.errors.append(str(exc))
             events.emit_degraded(self.engagement_id, self.phase, str(exc))
-            result.duration_ms = int((time.time() - started) * 1000)
-            return result
+            return self._finish(result, started, terminal="failed", reason=str(exc))
 
         catalogue = {
             str(tool.get("name")): dict(tool)
             for tool in self.tool_catalogue
             if tool.get("name")
         }
+        self._selector = ToolSelector(
+            catalogue, self.capabilities, phase=self.phase
+        )
+        self._eligibility = self._selector.build(objective="phase")
+        self._emit(
+            "tool_eligibility",
+            **{
+                **self._eligibility.as_dict(),
+                "initial": True,
+            },
+        )
         context = self._context()
 
         # ── wave 0: the delegation decision ──
@@ -388,30 +1017,32 @@ class PhaseSupervisor:
             result.degraded_reason = f"delegation planning failed: {exc}"
             result.errors.append(result.degraded_reason)
             events.emit_degraded(self.engagement_id, self.phase, result.degraded_reason)
-            result.duration_ms = int((time.time() - started) * 1000)
-            return result
+            return self._finish(result, started, terminal="failed", reason=result.degraded_reason)
 
         result.activated = True
         result.decision = plan
-        events.emit_decision(
-            self.engagement_id,
-            self.phase,
+        self._emit(
+            "delegation_decision",
             wave=0,
             delegate=plan.delegate,
-            agent_count=len(plan.agents),
-            reasoning=plan.reasoning,
+            agents=len(plan.agents),
             roles=[agent.role for agent in plan.agents],
+            reasoning=(plan.reasoning or "")[:500],
         )
 
         wave = 0
         spawned: set[str] = set()
-        # No wave ceiling: the LLM decides how many waves the work needs. The
-        # engagement-wide agent/tool budgets, the overall deadline and
-        # cancellation bound the loop instead.
+        specs_by_id: dict[str, BlitzAgentSpec] = {}
+        agent_wave: dict[str, int] = {}
+        pending_replans: dict[str, dict[str, Any]] = {}
+        last_replan_plan: dict[str, Any] | None = None
+        # Bounded wave loop: bounded by max_waves_per_phase, max_agents_per_phase,
+        # the wall-clock deadlines, cancellation and the shared token allowance.
         while plan.delegate and plan.agents:
-            if self._cancelled() or time.time() > deadline:
+            if self._cancelled() or self._deadline_clock() > deadline:
                 result.cancelled = True
                 result.errors.append("phase cancelled before the next wave")
+                self._emit("phase_interrupted", reason="cancelled before next wave")
                 break
             if self._tokens_exhausted():
                 result.errors.append(
@@ -419,6 +1050,24 @@ class PhaseSupervisor:
                     "(ARGUS_BLITZ_MAX_TOTAL_TOKENS) — no further investigation "
                     "was started"
                 )
+                if "max_total_tokens" not in self._limits_reached:
+                    self._record_limit(
+                        "max_total_tokens",
+                        self.limits.max_total_tokens,
+                        "shared token allowance reached",
+                    )
+                break
+            if len(result.waves) >= max(int(self.limits.max_waves_per_phase), 1):
+                message = (
+                    f"maximum waves per phase ({self.limits.max_waves_per_phase}) "
+                    "reached; remaining work was not dispatched"
+                )
+                self._record_limit(
+                    "max_waves_per_phase",
+                    self.limits.max_waves_per_phase,
+                    message,
+                )
+                result.errors.append(message)
                 break
             newly_spawned = [a for a in plan.agents if a.id not in spawned]
             if not newly_spawned:
@@ -426,25 +1075,162 @@ class PhaseSupervisor:
                     "wave requested only agents that already ran; stopping"
                 )
                 break
+            # Enforce the explicit agent bounds; cap visibly and record the limit.
+            max_wave = max(int(self.limits.max_agents_per_wave), 1)
+            if len(newly_spawned) > max_wave:
+                self._record_limit(
+                    "max_agents_per_wave",
+                    self.limits.max_agents_per_wave,
+                    f"capped wave at {max_wave} agents",
+                )
+                result.errors.append(
+                    f"delegation plan requested {len(newly_spawned)} agents; "
+                    f"wave capped at the configured maximum of {max_wave}"
+                )
+                newly_spawned = newly_spawned[:max_wave]
+            remaining_slots = max(int(self.limits.max_agents_per_phase), 1) - len(spawned)
+            if remaining_slots <= 0:
+                message = (
+                    f"maximum agents per phase ({self.limits.max_agents_per_phase}) "
+                    "reached; no further agents were dispatched"
+                )
+                self._record_limit(
+                    "max_agents_per_phase",
+                    self.limits.max_agents_per_phase,
+                    message,
+                )
+                result.errors.append(message)
+                break
+            if len(newly_spawned) > remaining_slots:
+                self._record_limit(
+                    "max_agents_per_phase",
+                    self.limits.max_agents_per_phase,
+                    f"capped phase at {self.limits.max_agents_per_phase} agents",
+                )
+                result.errors.append(
+                    f"wave requested {len(newly_spawned)} new agents; only "
+                    f"{remaining_slots} remain within max_agents_per_phase "
+                    f"({self.limits.max_agents_per_phase})"
+                )
+                newly_spawned = newly_spawned[:remaining_slots]
+            if not newly_spawned:
+                break
+
             result.waves.append(plan)
-            events.emit_wave(
-                self.engagement_id,
-                self.phase,
+            wave_started_at = time.time()
+            self._emit(
+                "wave_started",
                 wave=wave,
-                agent_count=len(plan.agents),
-                reason=plan.reasoning or "delegation requested",
+                agents=len(newly_spawned),
+                agent_ids=[spec.id for spec in newly_spawned],
+                reason=(plan.reasoning or "delegation requested")[:400],
             )
             spawned.update(a.id for a in newly_spawned)
+            eligible_set = set(self._eligibility.eligible_tools)
+            for spec in newly_spawned:
+                agent_wave[spec.id] = wave
+                specs_by_id[spec.id] = spec
+                if spec.id in self._replanned_from:
+                    self._objectives.register_replan(
+                        self._replanned_from[spec.id], spec, wave=wave
+                    )
+                else:
+                    self._objectives.register_spec(spec, wave=wave)
+                self._governor.register_agent(
+                    spec.id, objective=spec.objective, now=self._clock()
+                )
+                assigned = spec.tools or tuple(catalogue)[:40]
+                self._emit(
+                    "agent_created",
+                    agent_id=spec.id,
+                    wave=wave,
+                    role=spec.role,
+                    objective=spec.objective[:300],
+                    eligible_tools=[name for name in assigned if name in eligible_set],
+                    ineligible_tools=[name for name in assigned if name not in eligible_set],
+                    tools=[name for name in assigned if name in eligible_set],
+                )
 
             wave_reports: list[BlitzAgentReport] = [
                 resumed[spec.id] for spec in newly_spawned if spec.id in resumed
             ]
             fresh = [spec for spec in newly_spawned if spec.id not in resumed]
             for level in _levels(tuple(fresh)):
-                wave_reports.extend(self._run_level(level, engine, catalogue, deadline))
+                wave_reports.extend(
+                    self._run_level(
+                        level, engine, catalogue, deadline, wave=wave
+                    )
+                )
             result.reports.extend(wave_reports)
+
+            # Finalize replans whose replacement agents just finished.
+            completed_ids = {report.agent_id for report in wave_reports}
+            for previous_id, entry in list(pending_replans.items()):
+                replacement_ids = set(entry.get("replacement_agent_ids") or ())
+                if not (replacement_ids & completed_ids):
+                    continue
+                recovered = any(
+                    report.agent_id in replacement_ids
+                    and report.status in ("completed", "partial")
+                    and any(execution.success for execution in report.tool_executions)
+                    for report in wave_reports
+                )
+                entry["recovered"] = recovered
+                entry["replacement_status"] = {
+                    report.agent_id: report.status
+                    for report in wave_reports
+                    if report.agent_id in replacement_ids
+                }
+                self._emit(
+                    "replan_generated",
+                    agent_id=previous_id,
+                    wave=wave,
+                    previous_agent_id=previous_id,
+                    new_agent_ids=sorted(replacement_ids),
+                    reason=entry.get("reason", "")[:300],
+                    differences=entry.get("differences", "")[:500],
+                    why_different=entry.get("why_different", "")[:500],
+                    previous_fingerprint=entry.get("previous_fingerprint", ""),
+                    new_fingerprints=entry.get("new_fingerprints", []),
+                    recovered=recovered,
+                )
+                self._emit(
+                    "agent_replanned",
+                    agent_id=previous_id,
+                    wave=wave,
+                    new_agent_ids=sorted(replacement_ids),
+                    recovered=recovered,
+                )
+                pending_replans.pop(previous_id, None)
+
             result.synthesis = synthesize(result.reports)
-            events.emit_synthesis(self.engagement_id, self.phase, result.synthesis)
+            self._emit(
+                "synthesis",
+                wave=wave,
+                agents=int(result.synthesis.get("agents", 0)),
+                findings_total=int(result.synthesis.get("findings_total", 0)),
+                findings=int(result.synthesis.get("findings_total", 0)),
+                confirmed=int(result.synthesis.get("confirmed", 0)),
+                suspected=int(result.synthesis.get("suspected", 0)),
+                conflicts=len(result.synthesis.get("conflicts") or ()),
+                duplicates_removed=int(result.synthesis.get("duplicates_removed", 0)),
+                gaps=len(result.synthesis.get("gaps") or ()),
+            )
+            self._emit(
+                "wave_completed",
+                wave=wave,
+                agents=len(wave_reports),
+                findings=sum(len(report.findings) for report in wave_reports),
+                duration_ms=int((time.time() - wave_started_at) * 1000),
+            )
+            self._reconsider_tools(wave_reports, wave)
+            for report in wave_reports:
+                if report.agent_id in self._recorded_reports:
+                    continue
+                self._recorded_reports.add(report.agent_id)
+                self._objectives.record_report(
+                    report, wave=agent_wave.get(report.agent_id, wave)
+                )
             self._save_checkpoint(result)
 
             wave += 1
@@ -454,10 +1240,33 @@ class PhaseSupervisor:
                     "(ARGUS_BLITZ_MAX_TOTAL_TOKENS) — no further investigation "
                     "waves were started"
                 )
+                if "max_total_tokens" not in self._limits_reached:
+                    self._record_limit(
+                        "max_total_tokens",
+                        self.limits.max_total_tokens,
+                        "shared token allowance reached",
+                    )
                 break
-            if self._cancelled() or time.time() > deadline:
+            if self._cancelled() or self._deadline_clock() > deadline:
                 result.cancelled = True
+                self._emit("phase_interrupted", reason="cancelled after wave")
                 break
+
+            # Stagnation replanning: for each agent that was stopped at a safe
+            # boundary, ask for a materially different bounded alternative.
+            replan_plan = self._maybe_replan(
+                result,
+                context,
+                wave_reports,
+                wave,
+                spawned,
+                specs_by_id,
+                pending_replans,
+            )
+            if replan_plan is not None:
+                plan = replan_plan
+                continue
+
             try:
                 plan = self.planner.review_wave(
                     context,
@@ -474,17 +1283,26 @@ class PhaseSupervisor:
                 events.emit_degraded(
                     self.engagement_id, self.phase, f"wave review ended: {exc}"
                 )
+                self._emit(
+                    "phase_degraded", reason=f"wave review ended: {exc}"
+                )
                 break
-            events.emit_decision(
-                self.engagement_id,
-                self.phase,
+            self._emit(
+                "delegation_decision",
                 wave=wave,
                 delegate=plan.delegate,
-                agent_count=len(plan.agents),
-                reasoning=plan.reasoning,
+                agents=len(plan.agents),
                 roles=[agent.role for agent in plan.agents],
+                reasoning=(plan.reasoning or "")[:500],
             )
 
+        # A replan accepted just before the loop stopped (wave/agent/token limit)
+        # must be closed honestly as unresolved, not left silently pending.
+        self._finalize_pending_replans(
+            result,
+            pending_replans,
+            reason="replacement investigation did not run within phase limits",
+        )
         result.synthesis = synthesize(result.reports)
         result.findings = list(result.synthesis.get("findings") or ())
         result.tools_executed = sorted(
@@ -495,7 +1313,7 @@ class PhaseSupervisor:
             }
         )
         for report in result.reports:
-            if report.status in ("failed", "timeout", "cancelled"):
+            if report.status in ("failed", "timeout", "cancelled", "stalled", "blocked"):
                 result.errors.append(
                     f"agent {report.agent_id} ({report.role}) finished {report.status}"
                     + (f": {report.errors[0]}" if report.errors else "")
@@ -519,17 +1337,14 @@ class PhaseSupervisor:
                 result.early_stop = (
                     "shared token allowance reached (ARGUS_BLITZ_MAX_TOTAL_TOKENS)"
                 )
-        result.duration_ms = int((time.time() - started) * 1000)
         # Persist the terminal state. A cancelled phase stays resumable
         # (completed=False); a phase that ran to the end is marked complete so a
         # later attempt does not replay its agent reports.
         self._save_checkpoint(result, completed=not result.cancelled)
-        events.emit_phase_completed(
-            self.engagement_id,
-            self.phase,
-            agents=len(result.reports),
-            waves=len(result.waves),
-            findings=len(result.findings),
-            duration_ms=result.duration_ms,
+        terminal = "interrupted" if result.cancelled else "completed"
+        return self._finish(
+            result,
+            started,
+            terminal=terminal,
+            reason="cancelled" if result.cancelled else "",
         )
-        return result

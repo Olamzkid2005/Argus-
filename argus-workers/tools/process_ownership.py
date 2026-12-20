@@ -26,12 +26,57 @@ import os
 import signal
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
 #: Owner key: task/session are empty for engagement-level tool processes.
 OwnerKey = tuple[str, str, str]
+
+#: Per-thread/async owner scope. When a Blitz agent runs a tool inside
+#: ``process_owner_context``, the process is registered under that task/session
+#: so an intervention can terminate only that agent's process group.
+_CURRENT_OWNER: ContextVar[OwnerKey | None] = ContextVar(
+    "argus_process_owner", default=None
+)
+
+
+def current_owner_key() -> OwnerKey | None:
+    """Owner key active in this execution context, if any."""
+    return _CURRENT_OWNER.get()
+
+
+@contextmanager
+def process_owner_context(engagement_id: str, task_id: str, session_id: str):
+    """Scope process registration to (engagement, task, session)."""
+    key = task_owner_key(engagement_id, task_id, session_id)
+    token = _CURRENT_OWNER.set(key)
+    try:
+        yield key
+    finally:
+        _CURRENT_OWNER.reset(token)
+
+
+def register_process(owner: str, process) -> None:
+    """Register *process* under the active task owner, or engagement-level."""
+    registry = get_process_registry()
+    current = current_owner_key()
+    if current is not None and current[0] == owner:
+        registry.register_task(*current, process)
+    else:
+        registry.register(owner, process)
+
+
+def unregister_process(owner: str, process) -> None:
+    """Unregister *process* from the same owner scope it was registered in."""
+    registry = get_process_registry()
+    current = current_owner_key()
+    if current is not None and current[0] == owner:
+        registry.unregister_task(*current, process)
+    else:
+        registry.unregister(owner, process)
 
 
 def task_owner_key(

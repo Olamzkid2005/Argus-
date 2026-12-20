@@ -8,6 +8,17 @@ explicitly publishes (styled after the existing swarm memory).
 Evidence rule: a finding is only accepted when it references a tool execution
 this agent actually performed. The model annotates and prioritises; it cannot
 manufacture an execution or a vulnerability.
+
+Execution rules added by the progress-aware governor:
+
+* only tools eligible for the objective's capabilities are exposed or allowed;
+* each tool executes inside a task-scoped process-owner context so an
+  intervention can terminate exactly this agent's process tree;
+* the stop flag is checked before every LLM call and again, immediately,
+  before a tool is dispatched; a stop never interrupts an in-flight tool, it
+  waits for that tool to return so the execution record is preserved;
+* wall-clock, tool-budget, cancellation and stagnation stops are reported as
+  explicit statuses, never as a silent success.
 """
 
 from __future__ import annotations
@@ -19,13 +30,36 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .events import emit_agent_action, emit_agent_finished, emit_agent_started
+from .events import (
+    emit_agent_action,
+    emit_agent_finished,
+    emit_agent_started,
+)
+from .governor import (
+    ProgressEvaluator,
+    ProgressState,
+    approach_fingerprint,
+)
 from .models import (
     BlitzAgentReport,
     BlitzAgentSpec,
     BlitzLimits,
     BlitzToolExecution,
     UsageMeter,
+)
+
+#: Failures with these markers mean authorization/scope/policy or tool
+#: eligibility stopped the work: the result is blocked, not a clean negative.
+_BLOCKED_MARKERS = (
+    "scope",
+    "policy",
+    "authoriz",
+    "refused",
+    "not eligible",
+    "blocked",
+    "permission",
+    "forbidden",
+    "denied",
 )
 
 INVESTIGATE_SYSTEM_PROMPT = """You are {role}, an independent subagent inside \
@@ -56,6 +90,13 @@ Work in a loop. On every turn return ONE JSON object:
       "verification_status": "suspected|confirmed"
     }}
   ],
+  "hypotheses": [
+    {{
+      "claim": "<one testable statement>",
+      "status": "suspected|tested|ruled_out",
+      "evidence_refs": ["<execution_id of a tool run you performed>"]
+    }}
+  ],
   "unresolved": ["<question you could not settle>"],
   "complete": false
 }}
@@ -71,12 +112,19 @@ discarded by the supervisor.
   - Never claim a tool ran or succeeded. The platform records executions, not \
 your narration.
   - Report an empty findings list when the evidence does not support a finding.
+  - A tested hypothesis that the evidence rules out is useful progress; report \
+it as ruled_out with the execution evidence instead of retrying the same test.
 """
 
 
 def _bounded(text: Any, limit: int = 1200) -> str:
     value = "" if text is None else str(text)
     return value if len(value) <= limit else value[:limit] + "…"
+
+
+def _is_blocked_error(message: str) -> bool:
+    lowered = str(message or "").lower()
+    return any(marker in lowered for marker in _BLOCKED_MARKERS)
 
 
 @dataclass
@@ -99,21 +147,74 @@ class BlitzSubAgent:
     usage: UsageMeter | None = None
     tokens_exhausted: Callable[[], bool] | None = None
     max_tokens: int = 1600
+    #: Shared telemetry and progress evaluator owned by the supervisor.
+    telemetry: Any = None
+    governor: ProgressEvaluator | None = None
+    #: Tools eligible for this objective (capability-filtered). None preserves
+    #: the legacy "everything assigned is allowed" behaviour for stand-alone use.
+    eligible_tools: frozenset[str] | None = None
+    #: Injectable monotonic clock, shared with the governor for deterministic tests.
+    clock: Callable[[], float] | None = None
+    wave: int | None = None
 
     _executions: list[BlitzToolExecution] = field(default_factory=list)
     _findings: list[dict[str, Any]] = field(default_factory=list)
     _rejected: list[dict[str, Any]] = field(default_factory=list)
     _unresolved: list[str] = field(default_factory=list)
     _errors: list[str] = field(default_factory=list)
+    _hypotheses: list[dict[str, Any]] = field(default_factory=list)
+    _seen_hypotheses: set[str] = field(default_factory=set)
+    _seen_endpoints: set[str] = field(default_factory=set)
+    _seen_assets: set[str] = field(default_factory=set)
+    _tool_fingerprints: list[str] = field(default_factory=list)
     _iteration: int = 0
     _usage_exhausted: bool = False
+    _stalled: bool = False
+    _interrupted: bool = False
+    _started_mono: float = 0.0
+
+    # ── helpers ───────────────────────────────────────────────────────────
+
+    def _mono(self) -> float:
+        return float(self.clock()) if self.clock is not None else time.monotonic()
+
+    def _governor(self) -> ProgressEvaluator:
+        if self.governor is None:
+            self.governor = ProgressEvaluator(
+                review_after_seconds=self.limits.stagnation_review_seconds,
+                intervene_after_seconds=self.limits.stagnation_intervention_seconds,
+                repeated_error_review_count=self.limits.repeated_error_review_count,
+                clock=self.clock,
+            )
+        return self.governor
+
+    def _emit(self, event: str, **fields: Any) -> None:
+        if self.telemetry is None:
+            return
+        execution_id = str(fields.pop("execution_id", "") or "")
+        evidence_refs = fields.pop("evidence_refs", ()) or ()
+        self.telemetry.record(
+            event,
+            agent_id=self.spec.id,
+            wave=self.wave,
+            execution_id=execution_id,
+            evidence_refs=list(evidence_refs),
+            **fields,
+        )
 
     # ── prompt ────────────────────────────────────────────────────────────
 
-    def _permitted_tools(self) -> tuple[str, ...]:
+    def _assigned_tools(self) -> tuple[str, ...]:
         if self.spec.tools:
             return self.spec.tools
         return tuple(self.tool_catalogue)[:40]
+
+    def _permitted_tools(self) -> tuple[str, ...]:
+        """Tools actually exposed and executable for this objective."""
+        assigned = self._assigned_tools()
+        if self.eligible_tools is None:
+            return assigned
+        return tuple(name for name in assigned if name in self.eligible_tools)
 
     def _render_tools(self) -> str:
         lines: list[str] = []
@@ -158,6 +259,7 @@ class BlitzSubAgent:
                 f"Phase: {self.phase}",
                 f"Tool executions used: {len(self._executions)}/"
                 f"{self.limits.tool_budget_per_agent}",
+                f"Eligible tools: {', '.join(self._permitted_tools()) or 'none'}",
                 "",
                 "Context you were given:",
                 context,
@@ -179,7 +281,53 @@ class BlitzSubAgent:
 
     # ── execution ─────────────────────────────────────────────────────────
 
+    def _stop_reason(self) -> str:
+        if self.should_cancel is not None and self.should_cancel():
+            return "cancelled"
+        return self._governor().stop_reason(self.spec.id)
+
+    def _check_stagnation_boundary(self) -> ProgressState:
+        """Evaluate thresholds at a safe boundary; emit review/intervention."""
+        governor = self._governor()
+        state = governor.evaluate(self.spec.id, now=self._mono())
+        if state in (ProgressState.STAGNATING, ProgressState.STALLED):
+            if governor.consume_review(self.spec.id):
+                self._emit(
+                    "stagnation_review",
+                    state=str(state),
+                    reason="no meaningful progress within the review threshold",
+                    signals=governor.signals(self.spec.id)[-3:],
+                    last_signal=governor.last_signal(self.spec.id),
+                )
+            if state == ProgressState.STALLED and governor.consume_intervention(
+                self.spec.id
+            ):
+                self._emit(
+                    "stagnation_intervention",
+                    state=str(state),
+                    reason="stagnation intervention threshold crossed",
+                    signals=governor.signals(self.spec.id)[-3:],
+                    last_signal=governor.last_signal(self.spec.id),
+                )
+                governor.request_stop(self.spec.id, "stagnation")
+        return state
+
+    def _wall_clock_exhausted(self) -> bool:
+        budget = float(self.limits.agent_wall_clock_seconds)
+        if budget <= 0:
+            return False
+        return (self._mono() - self._started_mono) >= budget
+
     def _execute(self, tool: str, arguments: dict[str, Any]) -> BlitzToolExecution | None:
+        assigned = self._assigned_tools()
+        if self.eligible_tools is not None and tool in assigned and tool not in self.eligible_tools:
+            message = (
+                f"refused tool {tool!r}: not eligible for this objective's "
+                "capabilities"
+            )
+            self._errors.append(message)
+            self._emit("tool_ineligible_refused", tool=tool, error=message)
+            return None
         permitted = self._permitted_tools()
         if tool not in permitted:
             self._errors.append(
@@ -192,13 +340,48 @@ class BlitzSubAgent:
         arguments = dict(arguments)
         if "target" not in arguments:
             arguments["target"] = self.target
-        started = time.time()
-        result = self.engine.execute(
+        fingerprint = approach_fingerprint(tool, arguments)
+        self._tool_fingerprints.append(fingerprint)
+        governor = self._governor()
+        governor.begin_tool(
+            self.spec.id,
             tool,
-            args=[],
-            timeout=self.limits.agent_timeout_seconds,
-            **arguments,
+            arguments,
+            execution_id=fingerprint,
+            now=self._mono(),
         )
+        self._emit(
+            "tool_execution_started",
+            tool=tool,
+            fingerprint=fingerprint,
+            target=str(arguments.get("target") or self.target),
+        )
+        started = time.time()
+        remaining = float(self.limits.agent_wall_clock_seconds) - (self._mono() - self._started_mono)
+        timeout = self.limits.agent_timeout_seconds
+        if self.limits.agent_wall_clock_seconds > 0 and remaining > 0:
+            timeout = min(float(timeout), remaining)
+        # Task-scoped ownership: the process registry registers this tool under
+        # (engagement, task, session) so an intervention can terminate only
+        # this agent's process tree.
+        owner_ctx = None
+        if self.engagement_id:
+            from tools.process_ownership import process_owner_context
+
+            owner_ctx = process_owner_context(
+                self.engagement_id, f"blitz:{self.phase}", self.spec.id
+            )
+            owner_ctx.__enter__()
+        try:
+            result = self.engine.execute(
+                tool,
+                args=[],
+                timeout=timeout,
+                **arguments,
+            )
+        finally:
+            if owner_ctx is not None:
+                owner_ctx.__exit__(None, None, None)
         duration_ms = int((time.time() - started) * 1000)
         success = bool(getattr(result, "success", False))
         findings = getattr(result, "findings", None) or []
@@ -217,6 +400,7 @@ class BlitzSubAgent:
                 f"tool {tool!r} returned no AEE execution id; its evidence will "
                 "not resolve to a persisted execution record"
             )
+        findings_count = len(findings) if isinstance(findings, list) else 0
         record = BlitzToolExecution(
             execution_id=aee_execution_id,
             tool=tool,
@@ -225,14 +409,90 @@ class BlitzSubAgent:
             success=success,
             status=status,
             duration_ms=duration_ms,
-            findings_count=len(findings) if isinstance(findings, list) else 0,
+            findings_count=findings_count,
             output_snippet=_bounded(
                 output if isinstance(output, str) else json.dumps(output, default=str)
             ),
             error=_bounded(error, 400),
+            fingerprint=fingerprint,
         )
         self._executions.append(record)
-        self._publish_discoveries(findings)
+
+        # Extract factual discoveries from the tool result for progress and
+        # endpoint telemetry. Never treat the mere existence of a new execution
+        # id as new investigative context.
+        endpoints, _fact_keys = _facts_from_tool_findings(findings, tool)
+        for endpoint in endpoints:
+            host = _endpoint_host(endpoint)
+            if host and host not in self._seen_assets:
+                self._seen_assets.add(host)
+                self._emit("asset_discovered", asset=host, endpoint=endpoint[:300])
+                signal_asset = governor.record_fact(
+                    self.spec.id, "new_asset", host, now=self._mono()
+                )
+                if signal_asset.meaningful:
+                    self._emit(
+                        "agent_progress",
+                        meaningful=True,
+                        kind="new_asset",
+                        state=str(signal_asset.state),
+                        reason=signal_asset.reason,
+                    )
+        evidence_ok = bool(aee_execution_id) and not aee_execution_id.startswith("unattributed-")
+        self._emit(
+            "tool_execution_completed",
+            tool=tool,
+            execution_id=aee_execution_id,
+            fingerprint=fingerprint,
+            success=success,
+            status=status,
+            duration_ms=duration_ms,
+            findings=findings_count,
+            evidence_refs=[aee_execution_id] if evidence_ok else [],
+            error=_bounded(error, 400) if not success else "",
+            target=record.target,
+        )
+        if not success:
+            self._emit(
+                "tool_execution_failed",
+                tool=tool,
+                execution_id=aee_execution_id,
+                fingerprint=fingerprint,
+                error=_bounded(error, 400) or f"tool failed with status {status}",
+            )
+
+        signal = governor.end_tool(
+            self.spec.id,
+            fingerprint,
+            success=success,
+            error=_bounded(error, 300),
+            execution_id=aee_execution_id,
+            findings_count=findings_count,
+            endpoints=endpoints,
+            now=self._mono(),
+        )
+        self._emit(
+            "agent_progress",
+            meaningful=signal.meaningful,
+            kind=signal.kind,
+            state=str(signal.state),
+            reason=signal.reason,
+            fingerprint=signal.fingerprint,
+            repeated=signal.repeated,
+            repeated_error=signal.repeated_error,
+            elapsed_since_progress=signal.elapsed_since_progress,
+        )
+        if signal.state == ProgressState.STAGNATING:
+            self._emit("agent_stalled", state="STAGNATING", reason=signal.reason)
+        elif signal.state == ProgressState.STALLED:
+            self._emit("agent_stalled", state="STALLED", reason=signal.reason)
+
+        self._publish_discoveries(
+            [
+                {"endpoint": endpoint}
+                for endpoint in endpoints
+            ]
+        )
         return record
 
     def _publish_discoveries(self, findings: Any) -> None:
@@ -300,20 +560,54 @@ class BlitzSubAgent:
             finding["phase"] = self.phase
             # A successful tool run is *supporting evidence*, not verification.
             # The LLM may describe what it saw, but it may not promote its own
-            # assertion to "confirmed": only Argus's independent verification
-            # contracts (browser/MCP probes) can do that downstream. Keep the
-            # claim for provenance and force the status to suspected.
+            # assertion to "confirmed" or inject proof-shaped fields that a
+            # later reader could mistake for a verifier's work. Only Argus's
+            # independent verification contracts can produce a proof.
             claimed = str(
                 entry.get("verification_status") or "suspected"
             ).strip().lower()
             finding["claimed_verification_status"] = claimed
             finding["verification_status"] = "suspected"
+            for key in (
+                "verification_result",
+                "proof_status",
+                "proof_evidence_refs",
+                "proof_control_refs",
+                "verification_result_id",
+                "verification_contract_id",
+                "verification_contract_version",
+                "verifier_id",
+                "verifier_version",
+                "verification_timestamp",
+                "real_http",
+            ):
+                finding.pop(key, None)
+            raw_evidence = (
+                dict(finding.get("evidence"))
+                if isinstance(finding.get("evidence"), dict)
+                else {}
+            )
+            safe_evidence = {
+                key: value
+                for key, value in raw_evidence.items()
+                if key
+                not in (
+                    "proof_status",
+                    "proof_evidence_refs",
+                    "proof_control_refs",
+                    "verification_result_id",
+                    "verification_contract_id",
+                    "verification_contract_version",
+                    "verifier_id",
+                    "verifier_version",
+                    "verification_timestamp",
+                    "real_http",
+                    "verification",
+                    "verification_status",
+                )
+            }
             finding["evidence"] = {
-                **(
-                    dict(finding.get("evidence"))
-                    if isinstance(finding.get("evidence"), dict)
-                    else {}
-                ),
+                **safe_evidence,
                 "execution_ids": grounded,
                 "tools": sorted(
                     {
@@ -324,17 +618,146 @@ class BlitzSubAgent:
                 ),
             }
             self._findings.append(finding)
+            self._emit(
+                "finding_accepted",
+                execution_id=grounded[0],
+                evidence_refs=grounded,
+                title=_bounded(finding.get("title"), 200),
+                type=str(finding.get("type") or "")[:120],
+                severity=str(finding.get("severity") or "")[:40],
+                endpoint=str(finding.get("endpoint") or finding.get("url") or "")[:300],
+            )
+            endpoint = finding.get("endpoint") or finding.get("url") or finding.get("target")
+            if isinstance(endpoint, str) and endpoint.startswith("http"):
+                if endpoint not in self._seen_endpoints:
+                    self._seen_endpoints.add(endpoint)
+                    self._emit("endpoint_discovered", endpoint=endpoint[:300])
+                if endpoint not in self._governor().seen_endpoints_for(self.spec.id):
+                    self._governor().record_fact(
+                        self.spec.id, "new_endpoint", endpoint, now=self._mono()
+                    )
+            key = "|".join(
+                str(finding.get(part) or "")
+                for part in ("title", "type", "endpoint", "url")
+            ).strip("|")
+            if key:
+                signal = self._governor().record_fact(
+                    self.spec.id, "new_findings", key, now=self._mono()
+                )
+                if signal.meaningful:
+                    self._emit(
+                        "agent_progress",
+                        meaningful=True,
+                        kind="new_findings",
+                        state=str(signal.state),
+                        reason=signal.reason,
+                        fingerprint=signal.fingerprint,
+                    )
+            claim = str(finding.get("title") or finding.get("type") or "").strip()
+            if claim and claim not in self._seen_hypotheses:
+                self._seen_hypotheses.add(claim)
+                self._emit(
+                    "hypothesis_introduced",
+                    claim=claim[:200],
+                    evidence_refs=grounded,
+                )
+
+    def _handle_hypotheses(self, raw: Any) -> None:
+        if not isinstance(raw, list):
+            return
+        known = {item.execution_id for item in self._executions}
+        succeeded = {item.execution_id for item in self._executions if item.success}
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            claim = str(entry.get("claim") or entry.get("hypothesis") or "").strip()
+            if not claim:
+                continue
+            refs = entry.get("evidence_refs")
+            if isinstance(refs, str):
+                refs = [refs]
+            refs = [str(ref) for ref in refs or () if str(ref).strip()]
+            if any(ref not in known for ref in refs):
+                self._rejected.append(
+                    {
+                        "title": _bounded(claim, 200),
+                        "reason": "hypothesis references an execution this agent never performed",
+                    }
+                )
+                continue
+            grounded = [ref for ref in refs if ref in succeeded]
+            status = str(entry.get("status") or "suspected").strip().lower()
+            if status in ("tested", "confirmed", "supported", "ruled_out", "not_reproduced", "rejected") and not grounded:
+                self._rejected.append(
+                    {
+                        "title": _bounded(claim, 200),
+                        "reason": "hypothesis claims a test result without successful execution evidence",
+                    }
+                )
+                continue
+            record = {
+                "claim": claim[:300],
+                "status": status,
+                "evidence_refs": grounded,
+            }
+            self._hypotheses.append(record)
+            if claim not in self._seen_hypotheses:
+                self._seen_hypotheses.add(claim)
+                self._emit(
+                    "hypothesis_introduced",
+                    claim=claim[:200],
+                    evidence_refs=grounded,
+                )
+                signal = self._governor().record_fact(
+                    self.spec.id, "new_hypothesis", claim, now=self._mono()
+                )
+                if signal.meaningful:
+                    self._emit(
+                        "agent_progress",
+                        meaningful=True,
+                        kind="new_hypothesis",
+                        state=str(signal.state),
+                        reason=signal.reason,
+                    )
+            if status in ("tested", "confirmed", "supported"):
+                self._emit(
+                    "hypothesis_tested",
+                    claim=claim[:200],
+                    evidence_refs=grounded,
+                    execution_id=grounded[0] if grounded else "",
+                )
+            elif status in ("ruled_out", "not_reproduced", "rejected"):
+                self._emit(
+                    "hypothesis_ruled_out",
+                    claim=claim[:200],
+                    evidence_refs=grounded,
+                    execution_id=grounded[0] if grounded else "",
+                )
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 
     def run(self) -> BlitzAgentReport:
         started = time.time()
-        emit_agent_started(
-            self.engagement_id, self.phase, self.spec.id, self.spec.role, self.spec.objective
+        self._started_mono = self._mono()
+        governor = self._governor()
+        governor.register_agent(
+            self.spec.id, objective=self.spec.objective, now=self._started_mono
         )
+        if self.telemetry is None:
+            emit_agent_started(
+                self.engagement_id, self.phase, self.spec.id, self.spec.role, self.spec.objective
+            )
+        else:
+            self._emit(
+                "agent_started",
+                role=self.spec.role,
+                objective=self.spec.objective[:300],
+                eligible_tools=sorted(self._permitted_tools()),
+            )
         status = "completed"
         summary = ""
         cancelled = False
+        stop_reason = ""
 
         if self.llm_service is None or not self.llm_service.is_available():
             status = "failed"
@@ -350,7 +773,32 @@ class BlitzSubAgent:
                 if self.should_cancel is not None and self.should_cancel():
                     status = "cancelled"
                     cancelled = True
+                    self._interrupted = True
                     self._errors.append("cancelled before the next action")
+                    break
+                self._check_stagnation_boundary()
+                governed = governor.stop_reason(self.spec.id)
+                if governed:
+                    status = "stalled"
+                    self._stalled = True
+                    self._interrupted = True
+                    stop_reason = governed
+                    self._errors.append(
+                        f"stopped at a safe boundary before the next action: {governed}"
+                    )
+                    break
+                if self._wall_clock_exhausted():
+                    status = "partial" if self._executions else "failed"
+                    self._interrupted = True
+                    self._errors.append(
+                        "agent wall-clock budget "
+                        f"({self.limits.agent_wall_clock_seconds:.0f}s) exhausted"
+                    )
+                    self._emit(
+                        "limit_reached",
+                        limit="agent_wall_clock_seconds",
+                        value=self.limits.agent_wall_clock_seconds,
+                    )
                     break
                 if self.tokens_exhausted is not None and self.tokens_exhausted():
                     self._usage_exhausted = True
@@ -391,8 +839,23 @@ class BlitzSubAgent:
                         if text not in self._unresolved:
                             self._unresolved.append(text)
                 self._accept_findings(payload.get("findings"))
+                self._handle_hypotheses(payload.get("hypotheses"))
                 action = payload.get("action")
-                if payload.get("complete") is True or action in (None, {}, []):
+                if payload.get("complete") is True:
+                    if not summary:
+                        summary = "Objective settled with the available evidence."
+                    break
+                if action in (None, {}, []):
+                    signal = governor.record_reasoning_only(
+                        self.spec.id, now=self._mono()
+                    )
+                    self._emit(
+                        "agent_progress",
+                        meaningful=False,
+                        kind="reasoning_only",
+                        state=str(signal.state),
+                        reason=signal.reason,
+                    )
                     if not summary:
                         summary = "Objective settled with the available evidence."
                     break
@@ -406,30 +869,69 @@ class BlitzSubAgent:
                 if isinstance(arguments, list):
                     first = str(arguments[0]) if arguments else self.target
                     arguments = {"target": first}
-                emit_agent_action(
-                    self.engagement_id,
-                    self.phase,
-                    self.spec.id,
-                    self.spec.role,
-                    tool or "unknown",
-                    str(payload.get("reasoning") or ""),
-                    iteration,
-                )
-                if not tool:
-                    self._errors.append("agent requested an action with no tool name")
-                    break
-                # Cancellation may have arrived while the LLM request was in
-                # flight. Re-check immediately before dispatch so a response
-                # that returned after the stop cannot start a new tool.
+                arguments = arguments if isinstance(arguments, dict) else {}
+                # Cancellation or an intervention may have arrived while the
+                # LLM request was in flight. Re-check immediately before
+                # dispatch so a response that returned after the stop cannot
+                # start a new tool.
                 if self.should_cancel is not None and self.should_cancel():
                     status = "cancelled"
                     cancelled = True
+                    self._interrupted = True
                     self._errors.append(
                         "cancelled after the LLM response and before the tool "
                         "started; no new tool was dispatched"
                     )
                     break
-                record = self._execute(tool, arguments if isinstance(arguments, dict) else {})
+                self._check_stagnation_boundary()
+                governed = governor.stop_reason(self.spec.id)
+                if governed:
+                    status = "stalled"
+                    self._stalled = True
+                    self._interrupted = True
+                    stop_reason = governed
+                    self._errors.append(
+                        "stopped at a safe boundary before the tool started: "
+                        f"{governed}"
+                    )
+                    break
+                if self._wall_clock_exhausted():
+                    status = "partial" if self._executions else "failed"
+                    self._interrupted = True
+                    self._errors.append(
+                        "agent wall-clock budget exhausted before the tool started"
+                    )
+                    break
+                fingerprint = approach_fingerprint(tool, arguments)
+                if self.telemetry is None:
+                    emit_agent_action(
+                        self.engagement_id,
+                        self.phase,
+                        self.spec.id,
+                        self.spec.role,
+                        tool or "unknown",
+                        str(payload.get("reasoning") or ""),
+                        iteration,
+                    )
+                else:
+                    self._emit(
+                        "agent_action_selected",
+                        role=self.spec.role,
+                        tool=tool or "unknown",
+                        fingerprint=fingerprint,
+                        reasoning=_bounded(payload.get("reasoning"), 400),
+                        iteration=iteration,
+                    )
+                    self._emit(
+                        "tool_selected",
+                        tool=tool or "unknown",
+                        fingerprint=fingerprint,
+                        iteration=iteration,
+                    )
+                if not tool:
+                    self._errors.append("agent requested an action with no tool name")
+                    break
+                record = self._execute(tool, arguments)
                 if record is None:
                     continue
             else:
@@ -439,16 +941,51 @@ class BlitzSubAgent:
                         f"tool budget ({self.limits.tool_budget_per_agent}) exhausted "
                         "before the objective was settled"
                     )
+                    self._emit(
+                        "limit_reached",
+                        limit="tool_budget_per_agent",
+                        value=self.limits.tool_budget_per_agent,
+                    )
 
         if cancelled:
             status = "cancelled"
-        elif self._executions and not any(item.success for item in self._executions):
+        elif self._stalled:
+            status = "stalled"
+        elif status != "blocked" and self._executions and not any(
+            item.success for item in self._executions
+        ):
             # Tool failures are not evidence: the agent reports what happened and
-            # cannot invent a completed investigation.
-            status = "failed"
-            self._errors.append("no tool execution succeeded; the agent has no evidence")
+            # cannot invent a completed investigation. If every failure was a
+            # scope/policy/eligibility refusal the objective is blocked, not a
+            # clean negative test.
+            failure_messages = [
+                item.error for item in self._executions if item.error
+            ] + list(self._errors)
+            if failure_messages and all(_is_blocked_error(msg) for msg in failure_messages):
+                status = "blocked"
+            else:
+                status = "failed"
+            self._errors.append(
+                "no tool execution succeeded; the agent has no evidence"
+            )
         elif status == "completed" and self._errors and not self._findings:
-            status = "partial" if self._executions else "failed"
+            if all(_is_blocked_error(message) for message in self._errors):
+                status = "blocked"
+            else:
+                status = "partial" if self._executions else "failed"
+
+        # Progress state closure. A completed objective closes as COMPLETED; a
+        # blocked objective as BLOCKED; an interrupted one keeps its evaluated
+        # (STAGNATED/STALLED) state.
+        if status == "completed":
+            governor.mark_completed(self.spec.id, now=self._mono())
+        elif status == "blocked":
+            governor.mark_blocked(
+                self.spec.id,
+                reason="; ".join(self._errors[:2]) or "blocked",
+                now=self._mono(),
+            )
+        progress_state = str(governor.evaluate(self.spec.id, now=self._mono()))
 
         evidence_refs = sorted(
             {ref for finding in self._findings for ref in finding.get("evidence_refs", ())}
@@ -481,24 +1018,110 @@ class BlitzSubAgent:
                 "findings": len(self._findings),
                 "rejected_findings": len(self._rejected),
                 "tools_used": sorted({item.tool for item in self._executions}),
+                "eligible_tools": sorted(self._permitted_tools()),
+                "tool_fingerprints": list(self._tool_fingerprints),
+                "progress_state": progress_state,
             },
             unresolved=list(self._unresolved),
             errors=list(self._errors),
             rejected_findings=list(self._rejected),
             duration_ms=int((time.time() - started) * 1000),
+            hypotheses=list(self._hypotheses),
+            progress_state=progress_state,
+            stalled=self._stalled,
+            interrupted=self._interrupted,
+            eligible_tools=sorted(self._permitted_tools()),
+            tool_fingerprints=list(self._tool_fingerprints),
         )
-        emit_agent_finished(
-            self.engagement_id,
-            self.phase,
-            self.spec.id,
-            self.spec.role,
-            status=report.status,
-            findings_count=len(report.findings),
-            evidence_refs=len(report.evidence_refs),
-            tools_executed=len(report.tool_executions),
-            error="; ".join(report.errors[:2]),
-        )
+        if self._stalled:
+            self._emit(
+                "agent_stalled",
+                state="STALLED",
+                reason=stop_reason or "stagnation intervention",
+                durable_state=progress_state,
+                tools_executed=len(report.tool_executions),
+            )
+        if self.telemetry is None:
+            emit_agent_finished(
+                self.engagement_id,
+                self.phase,
+                self.spec.id,
+                self.spec.role,
+                status=report.status,
+                findings_count=len(report.findings),
+                evidence_refs=len(report.evidence_refs),
+                tools_executed=len(report.tool_executions),
+                error="; ".join(report.errors[:2]),
+            )
+        elif status in ("failed", "blocked"):
+            self._emit(
+                "agent_failed",
+                role=self.spec.role,
+                status=status,
+                state=progress_state,
+                findings=len(report.findings),
+                tools_executed=len(report.tool_executions),
+                error="; ".join(report.errors[:2]),
+            )
+        elif self._interrupted:
+            self._emit(
+                "agent_interrupted",
+                role=self.spec.role,
+                status=status,
+                state=progress_state if self._stalled else "cancelled",
+                reason=stop_reason or "; ".join(report.errors[:2]),
+                findings=len(report.findings),
+                tools_executed=len(report.tool_executions),
+            )
+        else:
+            self._emit(
+                "agent_completed",
+                role=self.spec.role,
+                status=status,
+                state=progress_state,
+                findings=len(report.findings),
+                tools_executed=len(report.tool_executions),
+                evidence_refs=report.evidence_refs,
+            )
         return report
+
+
+def _facts_from_tool_findings(
+    findings: Any, tool: str
+) -> tuple[list[str], list[str]]:
+    """Bounded facts observed in a tool's structured findings."""
+    endpoints: list[str] = []
+    fact_keys: list[str] = []
+    if not isinstance(findings, list):
+        return endpoints, fact_keys
+    for entry in findings[:40]:
+        if not isinstance(entry, dict):
+            continue
+        for key in ("endpoint", "url", "target"):
+            value = entry.get(key)
+            if isinstance(value, str) and value.startswith("http"):
+                if value not in endpoints:
+                    endpoints.append(value)
+                break
+        title = str(entry.get("title") or entry.get("type") or "").strip()
+        if title:
+            endpoint = str(
+                entry.get("endpoint") or entry.get("url") or ""
+            ).strip()
+            key = f"{tool}|{title[:120]}|{endpoint[:200]}"
+            if key not in fact_keys:
+                fact_keys.append(key)
+    return endpoints, fact_keys
+
+
+def _endpoint_host(endpoint: str) -> str:
+    try:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(str(endpoint or ""))
+        return parsed.netloc.strip().lower()
+    except Exception:  # noqa: BLE001 - never fail on a malformed endpoint
+        return ""
 
 
 def deliverable_lines(rendered: str) -> str:

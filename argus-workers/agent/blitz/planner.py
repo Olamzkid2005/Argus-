@@ -97,6 +97,37 @@ agent and objective.
 tool execution evidence.
 """
 
+STAGNATION_REPLAN_SYSTEM_PROMPT = """You are the phase supervisor of Argus Blitz. \
+One subagent stopped making meaningful investigative progress and was halted \
+at a safe boundary. Its completed tool executions and accepted findings were \
+preserved.
+
+Your job is to design a MATERIALLY DIFFERENT alternative investigation, or \
+to declare the question unresolved. Do not rename the same approach.
+
+Return ONE JSON object and nothing else, using the agent plan schema:
+{
+  "phase": "<phase id>",
+  "delegate": true|false,
+  "reasoning": "<why the new approach differs from the failed one>",
+  "agents": [ ... same agent schema ... ]
+}
+
+Rules:
+  - The new objective OR the tool sequence must differ materially from every \
+previous attempt listed in the prompt. Repeating the same objective with the \
+same tools under a new agent id is refused by the platform.
+  - Agent ids must be new and not reuse any earlier id.
+  - Only name tools from the permitted list. Prefer tools that were not \
+already exhausted when they fit the objective.
+  - Use evidence discovered so far; do not re-test hypotheses that were \
+already settled with evidence.
+  - If no useful alternative exists, return delegate=false with an empty \
+`agents` list and say why the objective is unresolved.
+  - Study authorization, scope, egress policy and approval gates still apply \
+to every alternative action.
+"""
+
 
 @dataclass
 class PhaseContext:
@@ -208,13 +239,15 @@ class BlitzPlanner:
                 "",
                 budget_note
                 or (
-                    "Resource safeguards: "
+                    "Resource safeguards: at most "
+                    f"{self.limits.max_agents_per_wave} agents per wave, "
+                    f"{self.limits.max_agents_per_phase} agents and "
+                    f"{self.limits.max_waves_per_phase} waves in this phase, "
                     f"{self.limits.tool_budget_per_agent} tool executions per agent, "
+                    f"{self.limits.agent_wall_clock_seconds:.0f}s wall-clock per agent, "
                     "a shared token allowance for the whole assessment, and an overall "
-                    f"deadline of {self.limits.execution_deadline_seconds:.0f}s. There "
-                    "is no fixed agent count and no fixed wave count: create as many "
-                    "agents as the phase needs, and ask for another wave later if it "
-                    "is useful."
+                    f"deadline of {self.limits.execution_deadline_seconds:.0f}s. "
+                    "Plans above these bounds are refused or capped visibly."
                 ),
                 "",
                 f"Produce the delegation plan for wave {wave} as JSON.",
@@ -284,6 +317,61 @@ class BlitzPlanner:
             ]
         )
         payload = self._chat(REVIEW_SYSTEM_PROMPT, user)
+        return parse_plan(
+            payload,
+            phase=context.phase,
+            allowed_tools=context.allowed_tool_names(),
+            existing_ids=set(existing_ids),
+            limits=self.limits,
+            wave=wave,
+        )
+
+    def replan_wave(
+        self,
+        context: PhaseContext,
+        *,
+        wave: int,
+        report: BlitzAgentReport,
+        previous_spec: Any,
+        attempts: list[dict[str, Any]],
+        existing_ids: set[str],
+        stall: dict[str, Any] | None = None,
+    ) -> BlitzPlan:
+        """Ask for a materially different strategy after stagnation."""
+        stall = stall or {}
+        rendered_attempts = [
+            {
+                "objective": str(item.get("objective") or "")[:400],
+                "tools": list(item.get("tools") or []),
+                "strategy_fingerprint": item.get("fingerprint", ""),
+                "outcome": str(item.get("outcome") or "stagnated")[:200],
+            }
+            for item in attempts[-8:]
+        ]
+        user = "\n".join(
+            [
+                context.render(),
+                "",
+                f"Stalled subagent: {report.agent_id} ({report.role})",
+                f"Failed objective: {report.objective}",
+                f"Previous permitted tools: {', '.join(getattr(previous_spec, 'tools', ()) or ()) or 'any'}",
+                f"Execution status: {report.status}",
+                f"Completed tool executions preserved: {len(report.tool_executions)}",
+                f"Accepted findings preserved: {len(report.findings)}",
+                f"Stall reason: {stall.get('reason') or '; '.join(report.errors[:3]) or 'no meaningful progress'}",
+                "Recent progress signals:",
+                json.dumps(stall.get("signals") or [], default=str)[:3000],
+                "",
+                "Previous attempts that must not be repeated:",
+                json.dumps(rendered_attempts, default=str, indent=2)[:6000],
+                "",
+                "Do not reuse these agent ids: "
+                + ", ".join(sorted(existing_ids)),
+                "Produce a materially different bounded alternative plan, or "
+                "delegate=false if no useful alternative exists. JSON only.",
+            ]
+        )
+        payload = self._chat(STAGNATION_REPLAN_SYSTEM_PROMPT, user)
         return parse_plan(
             payload,
             phase=context.phase,

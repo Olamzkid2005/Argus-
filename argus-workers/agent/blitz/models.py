@@ -26,11 +26,18 @@ MAX_AGENT_TOOLS = 40
 #: every LLM call (planner, review, subagents) draws from the same allowance.
 #: A generous default; ``0`` means uncapped.
 DEFAULT_MAX_TOTAL_TOKENS = 5_000_000
-DEFAULT_MAX_CONCURRENT_AGENTS = 8
-DEFAULT_TOOL_BUDGET_PER_AGENT = 10
+DEFAULT_MAX_CONCURRENT_AGENTS = 4
+DEFAULT_MAX_AGENTS_PER_WAVE = 6
+DEFAULT_MAX_AGENTS_PER_PHASE = 6
+DEFAULT_MAX_WAVES_PER_PHASE = 2
+DEFAULT_TOOL_BUDGET_PER_AGENT = 5
 DEFAULT_AGENT_TIMEOUT_SECONDS = 600.0
+DEFAULT_AGENT_WALL_CLOCK_SECONDS = 900.0
 DEFAULT_PHASE_TIMEOUT_SECONDS = 1800.0
 DEFAULT_EXECUTION_DEADLINE_SECONDS = 14400.0
+DEFAULT_STAGNATION_REVIEW_SECONDS = 300.0
+DEFAULT_STAGNATION_INTERVENTION_SECONDS = 600.0
+DEFAULT_REPEATED_ERROR_REVIEW_COUNT = 3
 
 
 class BlitzPlanError(ValueError):
@@ -61,21 +68,29 @@ def _env_float(name: str, default: float, *, minimum: float = 1.0) -> float:
 
 @dataclass(frozen=True)
 class BlitzLimits:
-    """Resource safeguards and the shared usage allowance for Blitz.
+    """Resource safeguards, bounded delegation and progress thresholds.
 
-    There is deliberately no per-phase agent-count or wave-count ceiling: the
-    LLM decides how much investigation a phase needs. The single usage limit is
-    a token allowance shared by every agent and LLM call in the assessment.
-    Concurrency, the per-agent timeout, the phase timeout and cancellation
-    always apply and are not affected by the token setting.
+    The LLM still decides the shape of the investigation, but every plan is
+    bounded by configurable agent-per-wave, agent-per-phase, wave-per-phase,
+    agent wall-clock and per-agent tool limits. Per-tool execution timeout and
+    the phase/engagement deadlines remain in force. Reaching a limit is
+    recorded and partial work is preserved; the assessment is never silently
+    downgraded.
     """
 
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
     max_concurrent_agents: int = DEFAULT_MAX_CONCURRENT_AGENTS
+    max_agents_per_wave: int = DEFAULT_MAX_AGENTS_PER_WAVE
+    max_agents_per_phase: int = DEFAULT_MAX_AGENTS_PER_PHASE
+    max_waves_per_phase: int = DEFAULT_MAX_WAVES_PER_PHASE
     tool_budget_per_agent: int = DEFAULT_TOOL_BUDGET_PER_AGENT
     agent_timeout_seconds: float = DEFAULT_AGENT_TIMEOUT_SECONDS
+    agent_wall_clock_seconds: float = DEFAULT_AGENT_WALL_CLOCK_SECONDS
     phase_timeout_seconds: float = DEFAULT_PHASE_TIMEOUT_SECONDS
     execution_deadline_seconds: float = DEFAULT_EXECUTION_DEADLINE_SECONDS
+    stagnation_review_seconds: float = DEFAULT_STAGNATION_REVIEW_SECONDS
+    stagnation_intervention_seconds: float = DEFAULT_STAGNATION_INTERVENTION_SECONDS
+    repeated_error_review_count: int = DEFAULT_REPEATED_ERROR_REVIEW_COUNT
 
     @classmethod
     def from_env(cls) -> BlitzLimits:
@@ -86,11 +101,24 @@ class BlitzLimits:
             max_concurrent_agents=_env_int(
                 "ARGUS_BLITZ_MAX_CONCURRENCY", DEFAULT_MAX_CONCURRENT_AGENTS, minimum=1
             ),
+            max_agents_per_wave=_env_int(
+                "ARGUS_BLITZ_MAX_AGENTS_PER_WAVE", DEFAULT_MAX_AGENTS_PER_WAVE, minimum=1
+            ),
+            max_agents_per_phase=_env_int(
+                "ARGUS_BLITZ_MAX_AGENTS_PER_PHASE", DEFAULT_MAX_AGENTS_PER_PHASE, minimum=1
+            ),
+            max_waves_per_phase=_env_int(
+                "ARGUS_BLITZ_MAX_WAVES_PER_PHASE", DEFAULT_MAX_WAVES_PER_PHASE, minimum=1
+            ),
             tool_budget_per_agent=_env_int(
                 "ARGUS_BLITZ_TOOL_BUDGET", DEFAULT_TOOL_BUDGET_PER_AGENT, minimum=1
             ),
             agent_timeout_seconds=_env_float(
                 "ARGUS_BLITZ_AGENT_TIMEOUT_SECONDS", DEFAULT_AGENT_TIMEOUT_SECONDS
+            ),
+            agent_wall_clock_seconds=_env_float(
+                "ARGUS_BLITZ_AGENT_WALL_CLOCK_SECONDS",
+                DEFAULT_AGENT_WALL_CLOCK_SECONDS,
             ),
             phase_timeout_seconds=_env_float(
                 "ARGUS_BLITZ_PHASE_TIMEOUT_SECONDS", DEFAULT_PHASE_TIMEOUT_SECONDS
@@ -98,6 +126,21 @@ class BlitzLimits:
             execution_deadline_seconds=_env_float(
                 "ARGUS_BLITZ_EXECUTION_DEADLINE_SECONDS",
                 DEFAULT_EXECUTION_DEADLINE_SECONDS,
+            ),
+            stagnation_review_seconds=_env_float(
+                "ARGUS_BLITZ_STAGNATION_REVIEW_SECONDS",
+                DEFAULT_STAGNATION_REVIEW_SECONDS,
+                minimum=0.0,
+            ),
+            stagnation_intervention_seconds=_env_float(
+                "ARGUS_BLITZ_STAGNATION_INTERVENTION_SECONDS",
+                DEFAULT_STAGNATION_INTERVENTION_SECONDS,
+                minimum=0.0,
+            ),
+            repeated_error_review_count=_env_int(
+                "ARGUS_BLITZ_REPEATED_ERROR_REVIEW_COUNT",
+                DEFAULT_REPEATED_ERROR_REVIEW_COUNT,
+                minimum=1,
             ),
         )
 
@@ -109,10 +152,17 @@ class BlitzLimits:
         return {
             "max_total_tokens": self.max_total_tokens,
             "max_concurrent_agents": self.max_concurrent_agents,
+            "max_agents_per_wave": self.max_agents_per_wave,
+            "max_agents_per_phase": self.max_agents_per_phase,
+            "max_waves_per_phase": self.max_waves_per_phase,
             "tool_budget_per_agent": self.tool_budget_per_agent,
             "agent_timeout_seconds": self.agent_timeout_seconds,
+            "agent_wall_clock_seconds": self.agent_wall_clock_seconds,
             "phase_timeout_seconds": self.phase_timeout_seconds,
             "execution_deadline_seconds": self.execution_deadline_seconds,
+            "stagnation_review_seconds": self.stagnation_review_seconds,
+            "stagnation_intervention_seconds": self.stagnation_intervention_seconds,
+            "repeated_error_review_count": self.repeated_error_review_count,
         }
 
 
@@ -424,6 +474,13 @@ def parse_plan(
         for index, raw in enumerate(raw_agents)
     )
     if agents:
+        max_wave = max(int(limits.max_agents_per_wave), 1)
+        if len(agents) > max_wave:
+            raise BlitzPlanError(
+                f"delegation plan requests {len(agents)} agents in one wave, "
+                f"above the configured maximum of {max_wave} "
+                "(ARGUS_BLITZ_MAX_AGENTS_PER_WAVE)"
+            )
         _check_dependencies(phase, agents)
     reasoning = payload.get("reasoning")
     return BlitzPlan(
@@ -449,6 +506,7 @@ class BlitzToolExecution:
     findings_count: int = 0
     output_snippet: str = ""
     error: str = ""
+    fingerprint: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -462,6 +520,7 @@ class BlitzToolExecution:
             "findings_count": self.findings_count,
             "output_snippet": self.output_snippet,
             "error": self.error,
+            "fingerprint": self.fingerprint,
         }
 
 
@@ -486,6 +545,12 @@ class BlitzAgentReport:
     errors: list[str] = field(default_factory=list)
     rejected_findings: list[dict[str, Any]] = field(default_factory=list)
     duration_ms: int = 0
+    hypotheses: list[dict[str, Any]] = field(default_factory=list)
+    progress_state: str = ""
+    stalled: bool = False
+    interrupted: bool = False
+    eligible_tools: list[str] = field(default_factory=list)
+    tool_fingerprints: list[str] = field(default_factory=list)
 
     @property
     def succeeded(self) -> bool:
@@ -510,6 +575,12 @@ class BlitzAgentReport:
             "errors": list(self.errors),
             "rejected_findings": [dict(item) for item in self.rejected_findings],
             "duration_ms": self.duration_ms,
+            "hypotheses": [dict(item) for item in self.hypotheses],
+            "progress_state": self.progress_state,
+            "stalled": self.stalled,
+            "interrupted": self.interrupted,
+            "eligible_tools": list(self.eligible_tools),
+            "tool_fingerprints": list(self.tool_fingerprints),
         }
 
 
@@ -535,6 +606,14 @@ class BlitzPhaseResult:
     usage: dict[str, Any] = field(default_factory=dict)
     early_stop: str = ""
     duration_ms: int = 0
+    interrupted: bool = False
+    interruption_reason: str = ""
+    limits_reached: list[str] = field(default_factory=list)
+    objectives: list[dict[str, Any]] = field(default_factory=list)
+    replans: list[dict[str, Any]] = field(default_factory=list)
+    governor: dict[str, Any] = field(default_factory=dict)
+    telemetry: dict[str, Any] = field(default_factory=dict)
+    artifacts: dict[str, str] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -544,6 +623,9 @@ class BlitzPhaseResult:
             "degraded": self.degraded,
             "degraded_reason": self.degraded_reason,
             "cancelled": self.cancelled,
+            "interrupted": self.interrupted,
+            "interruption_reason": self.interruption_reason,
+            "limits_reached": list(self.limits_reached),
             "decision": self.decision.as_dict() if self.decision else None,
             "waves": [plan.as_dict() for plan in self.waves],
             "reports": [report.as_dict() for report in self.reports],
@@ -554,4 +636,9 @@ class BlitzPhaseResult:
             "usage": dict(self.usage),
             "early_stop": self.early_stop,
             "duration_ms": self.duration_ms,
+            "objectives": [dict(item) for item in self.objectives],
+            "replans": [dict(item) for item in self.replans],
+            "governor": dict(self.governor),
+            "telemetry": dict(self.telemetry),
+            "artifacts": dict(self.artifacts),
         }

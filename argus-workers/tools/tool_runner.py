@@ -38,7 +38,11 @@ from tools.circuit_breaker import (
     CircuitOpenError,
     ToolCircuitBreakerManager,
 )
-from tools.process_ownership import get_process_registry
+from tools.process_ownership import (
+    get_process_registry,
+    register_process,
+    unregister_process,
+)
 from tools.scope_config import (
     MISSING_SCOPE,
     SCOPE_UNAVAILABLE,
@@ -1441,8 +1445,7 @@ class ToolRunner:
             start_new_session=True,
         )
         owner = self.engagement_id or f"unowned-{proc.pid}"
-        registry = get_process_registry()
-        registry.register(owner, proc)
+        register_process(owner, proc)
 
         buffers: dict[str, list[str]] = {"stdout": [], "stderr": []}
         sizes: dict[str, int] = {"stdout": 0, "stderr": 0}
@@ -1495,7 +1498,7 @@ class ToolRunner:
         finally:
             for reader in readers:
                 reader.join(timeout=5)
-            registry.unregister(owner, proc)
+            unregister_process(owner, proc)
 
         return subprocess.CompletedProcess(
             args=cmd,
@@ -1615,8 +1618,7 @@ class ToolRunner:
             start_new_session=True,
         )
         _owner = self.engagement_id or f"unowned-{proc.pid}"
-        _registry = get_process_registry()
-        _registry.register(_owner, proc)
+        register_process(_owner, proc)
 
         try:
             assert proc.stdout is not None, "stdout pipe required for streaming"
@@ -1733,7 +1735,7 @@ class ToolRunner:
                         reap_err,
                     )
             finally:
-                _registry.unregister(_owner, proc)
+                unregister_process(_owner, proc)
                 _sem.release()
 
         stdout = "".join(stdout_lines)
