@@ -828,9 +828,12 @@ export class WorkflowRunner {
         // Store verification evidence on the finding so the confidence engine's
         // HIGH→VERIFIED rule can use it. Without this, even passed verification
         // doesn't cascade beyond HIGH confidence.
-        const verificationEvidence: EvidencePackage[] = (result.evidence || [])
+        const rawVerificationEvidence = Array.isArray(result.evidence)
+          ? result.evidence
+          : []
+        const verificationEvidence: EvidencePackage[] = rawVerificationEvidence
           .filter((e): e is EvidencePackage =>
-            (e as EvidencePackage).packageId !== undefined,
+            !!e && typeof e === "object" && (e as EvidencePackage).packageId !== undefined,
           )
 
         updated.push({
@@ -1170,7 +1173,9 @@ export class WorkflowRunner {
           const endpoint = finding.url ?? finding.description?.match(/(https?:\/\/[^\s]+)/)?.[1] ?? target
           const payload = finding.description?.includes("<script>")
             ? finding.description
-            : finding.evidence?.[0]?.artifacts?.[0]?.path ?? ""
+            : Array.isArray(finding.evidence)
+              ? finding.evidence[0]?.artifacts?.[0]?.path ?? ""
+              : ""
 
           // The bridge must be available — if not, skip MCP verification silently
           let result: { success: boolean; data?: { verified?: boolean; confidence?: string; reason?: string } } | null = null

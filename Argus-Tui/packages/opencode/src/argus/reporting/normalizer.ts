@@ -57,7 +57,13 @@ export function responseEvidenceFrom(
 }
 
 export function normalizeFinding(raw: unknown): NormalizedFinding {
-  const input = raw as Record<string, unknown>
+  const input = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
+  // Workers also emit free-form evidence objects (HTTP response blocks, Blitz
+  // execution ids). The normalized type is a package array; keeping the object
+  // here made every downstream `.reduce`/`.map` crash the whole run.
+  const evidence = Array.isArray(input.evidence)
+    ? (input.evidence as EvidencePackage[])
+    : undefined
 
   return {
     id: (input.id as string) ?? `find-${crypto.randomUUID()}`,
@@ -67,7 +73,7 @@ export function normalizeFinding(raw: unknown): NormalizedFinding {
     status: (input.status as NormalizedFinding["status"]) ?? "PENDING",
     description: (input.description as string) || "",
     subtype: input.subtype as string,
-    evidence: input.evidence as EvidencePackage[] | undefined,
+    evidence,
     responseEvidence: responseEvidenceFrom(input),
     cve: input.cve as string,
     cwe: input.cwe as string,

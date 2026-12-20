@@ -72,4 +72,25 @@ describe("normalizeFinding", () => {
     expect(result.severity).toBe(Severity.INFO)
     expect(result.confidence).toBe(Confidence.INFORMATIONAL)
   })
+
+  test("drops a free-form evidence object instead of keeping a non-array", () => {
+    const result = normalizeFinding({
+      title: "Worker finding",
+      evidence: { execution_ids: ["exec-1"], http_response: { status_code: 200 } },
+    })
+    expect(result.evidence).toBeUndefined()
+    expect(result.responseEvidence?.statusCode).toBe(200)
+  })
+
+  test("keeps a valid evidence package array", () => {
+    const packages = [{ packageId: "pkg-1", artifacts: [] }]
+    const result = normalizeFinding({ title: "Scanner finding", evidence: packages })
+    expect(result.evidence).toBe(packages)
+  })
+
+  test("treats a non-object raw value as an empty finding", () => {
+    const result = normalizeFinding(null)
+    expect(result.title).toBe("Unknown Finding")
+    expect(result.evidence).toBeUndefined()
+  })
 })

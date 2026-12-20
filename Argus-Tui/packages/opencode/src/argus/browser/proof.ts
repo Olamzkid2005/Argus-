@@ -210,8 +210,11 @@ export function browserProofFrom(input: BrowserProofInput): BrowserProof {
     verifiedAt: input.verifiedAt,
   })
   const artifacts: BrowserProofArtifacts["artifacts"] = []
-  for (const pkg of input.result.evidence ?? []) {
-    for (const artifact of pkg.artifacts ?? []) {
+  const evidencePackages = Array.isArray(input.result.evidence)
+    ? input.result.evidence
+    : []
+  for (const pkg of evidencePackages) {
+    for (const artifact of Array.isArray(pkg?.artifacts) ? pkg.artifacts : []) {
       if (!artifact?.path) continue
       artifacts.push({
         path: artifact.path,
